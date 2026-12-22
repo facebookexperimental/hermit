@@ -250,6 +250,16 @@ pub struct TaskStatFacts {
     /// death dumped core as the backend reports it; SIGKILL from another
     /// process. 0 for a live task.
     pub exit_code: i32,
+    /// The task's start, Linux's `task_struct::start_boottime`, which
+    /// `copy_process` sets (kernel/fork.c:2308-2309 at v6.16): the run's
+    /// global virtual time when Detcore registered the task, in its
+    /// creator's turn (`ThreadTree::task_starts`), which a `stat` shows as
+    /// its start time (field 22, [`TaskStat::start_ticks`]). Kept by exec,
+    /// as Linux keeps it (`de_thread` gives a thread that execs its leader's
+    /// start, fs/exec.c:972-982 at v6.16). `None` for a task Detcore did not
+    /// create: Hermit's own init, which the model starts at the virtual boot
+    /// instant.
+    pub start: Option<LogicalTime>,
 }
 
 /// Where a rendered `stat`'s name (field 2) comes from: decided by the
@@ -373,7 +383,10 @@ pub(crate) const HERMIT_INIT_COMM: &[u8] = b"hermit";
 /// - one thread, the listing's (`/proc/1/task` lists 1 alone);
 /// - forked without an exec (`PF_FORKNOEXEC`), exit signal `SIGCHLD`, the
 ///   default `RLIMIT_RSS`, and no CPU time: it runs no guest code, and
-///   Detcore accounts virtual CPU time to guest tasks only.
+///   Detcore accounts virtual CPU time to guest tasks only;
+/// - started at the virtual boot instant (start time 0), the
+///   `--sysinfo-uptime-offset` seconds before the run's first guest task,
+///   as the kernel's own file sanitized on ptrace shows it.
 ///
 /// Where the source is the kernel's (ptrace, DBT, SaBRe, LiteInst) the
 /// kernel beneath's `/proc/1` is Hermit's init itself, whose sanitized file
@@ -402,6 +415,7 @@ pub(crate) fn with_hermit_init(
         rsslim: RLIM_INFINITY,
         cpu: TaskCpuTimes::default(),
         exit_code: 0,
+        start: None,
     }
 }
 
@@ -467,6 +481,16 @@ pub(crate) struct TaskStat {
     /// Linux prints `startcode` and `endcode` as 1 for a task with memory
     /// and the exit code as 0 ([`render_stat`]).
     pub(crate) permitted: bool,
+    /// The task's start time, field 22: its start
+    /// ([`TaskStatFacts::start`]) in clock ticks (`USER_HZ`) since the run's
+    /// virtual boot instant, which is `--sysinfo-uptime-offset` seconds
+    /// before its epoch (`syscalls::sysinfo::VirtualUptime::stat_ticks`, the
+    /// projection `times(2)` returns, `/proc/uptime` prints and `/proc/stat`'s
+    /// `btime` names the origin of, unsigned and never wrapped), as
+    /// `do_task_stat` prints
+    /// `nsec_to_clock_t(start_boottime)` (fs/proc/array.c:586-587 at v6.16);
+    /// 0 for a task with none.
+    pub(crate) start_ticks: u64,
 }
 
 /// `stat`'s state letter for a task: `R` for the reader itself, which runs
@@ -517,6 +541,7 @@ fn flags(stat: &TaskStat) -> u64 {
 /// | 16, 17 | cutime, cstime | its process's reaped children's, in clock ticks; another process's as it last published them |
 /// | 18, 19 | priority, nice | 20, 0: nice is inert under Detcore |
 /// | 20 | num_threads | the process's tasks |
+/// | 22 | starttime | the task's start in clock ticks since the virtual boot ([`TaskStat::start_ticks`]) |
 /// | 25 | rsslim | the process's `RLIMIT_RSS` soft limit |
 /// | 26, 27 | startcode, endcode | 0; 1 where the reader is not [`TaskStat::permitted`] and the task has memory (not a zombie), as Linux prints them |
 /// | 38 | exit_signal | the leader's, -1 for another thread |
@@ -525,13 +550,14 @@ fn flags(stat: &TaskStat) -> u64 {
 /// | 52 | exit_code | a zombie's recorded exit code ([`TaskStatFacts::exit_code`]) to a permitted reader, else 0 |
 ///
 /// Every other field is 0: the fault counts (10-13), the guest time (43, 44),
-/// `itrealvalue` (21, always 0 in Linux), the start time (22), the memory
-/// sizes and addresses (23, 24, 28-30, 45-51), the four obsolete signal
-/// words (31-34, which the sanitizer zeroed on every backend before this),
-/// `wchan` (35), `nswap` and `cnswap` (36, 37) and the block-I/O delay
-/// (42). These are the fields `sanitize_stat` zeroed in the kernel's file
-/// before Detcore rendered it, with the last CPU (39), which is 0 on the
-/// single virtual CPU.
+/// `itrealvalue` (21, always 0 in Linux), the memory sizes and addresses
+/// (23, 24, 28-30, 45-51), the four obsolete signal words (31-34, which the
+/// sanitizer zeroed on every backend before this), `wchan` (35), `nswap`
+/// and `cnswap` (36, 37) and the block-I/O delay (42). These are the fields
+/// `sanitize_stat` zeroed in the kernel's file before Detcore rendered it,
+/// with the last CPU (39), which is 0 on the single virtual CPU, and the
+/// start time (22), which read 0 for every task before Detcore recorded
+/// each task's start.
 pub(crate) fn render_stat(stat: &TaskStat) -> Vec<u8> {
     let facts = &stat.facts;
     let mut line = format!("{} (", stat.pid).into_bytes();
@@ -577,7 +603,7 @@ pub(crate) fn render_stat(stat: &TaskStat) -> Vec<u8> {
         facts.num_threads.to_string(),
         // 21 itrealvalue, 22 starttime, 23 vsize, 24 rss
         "0".to_owned(),
-        "0".to_owned(),
+        stat.start_ticks.to_string(),
         "0".to_owned(),
         "0".to_owned(),
         // 25 rsslim
@@ -640,6 +666,7 @@ mod tests {
             rsslim: RLIM_INFINITY,
             cpu: TaskCpuTimes::default(),
             exit_code: 0,
+            start: None,
         }
     }
 
@@ -695,6 +722,7 @@ mod tests {
                 processor: 0,
                 cpu: modeled.cpu,
                 permitted: true,
+                start_ticks: 0,
             };
             assert_eq!(
                 String::from_utf8(render_stat(&stat)).unwrap(),
@@ -754,6 +782,7 @@ mod tests {
             processor: 3,
             cpu: TaskCpuTimes::default(),
             permitted: true,
+            start_ticks: 0,
         };
         let line = render_stat(&stat);
         let (comm, fields) = fields(&line);
@@ -814,9 +843,40 @@ mod tests {
                 children_system: ms(10) + LogicalTime::from_nanos(9_999_999),
             },
             permitted: true,
+            start_ticks: 0,
         };
         let (_, fields) = fields(&render_stat(&stat));
         assert_eq!(fields[13..17], ["123", "0", "2", "1"], "{fields:?}");
+    }
+
+    /// The start time (field 22) is the task's start in clock ticks since
+    /// the virtual boot, printed whole, and moves no other field.
+    #[test]
+    fn stat_shows_the_start_time_in_clock_ticks() {
+        let stat = TaskStat {
+            pid: 7,
+            comm: TaskComm::new(b"probe"),
+            facts: facts(),
+            reader_is_task: true,
+            ppid: 3,
+            rsslim: RLIM_INFINITY,
+            processor: 0,
+            cpu: TaskCpuTimes::default(),
+            permitted: true,
+            start_ticks: 12_345,
+        };
+        let (_, started) = fields(&render_stat(&stat));
+        assert_eq!(started.len(), 52, "{started:?}");
+        assert_eq!(started[21], "12345", "{started:?}");
+        let (_, unstarted) = fields(&render_stat(&TaskStat {
+            start_ticks: 0,
+            ..stat
+        }));
+        for (index, (with, without)) in started.iter().zip(&unstarted).enumerate() {
+            if index != 21 {
+                assert_eq!(with, without, "field {}", index + 1);
+            }
+        }
     }
 
     /// A thread that does not lead shows exit signal -1 and `PF_FORKNOEXEC`
@@ -838,6 +898,7 @@ mod tests {
             processor: 0,
             cpu: TaskCpuTimes::default(),
             permitted: true,
+            start_ticks: 0,
         };
         let (_, sibling_fields) = fields(&render_stat(&sibling));
         assert_eq!(sibling_fields.len(), 52);
@@ -880,6 +941,7 @@ mod tests {
             processor: 0,
             cpu: TaskCpuTimes::default(),
             permitted: true,
+            start_ticks: 0,
         };
         let line = render_stat(&stat);
         assert!(line.starts_with(b"1 (a)b\n\\\xff c) R 0 "), "{line:?}");
@@ -1002,6 +1064,7 @@ mod tests {
             processor: 0,
             cpu: TaskCpuTimes::default(),
             permitted: true,
+            start_ticks: 0,
         };
         let (_, permitted) = fields(&render_stat(&live));
         assert_eq!(permitted[25..27], ["0", "0"]);

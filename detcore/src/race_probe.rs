@@ -25,6 +25,11 @@
 //! every visit the same way and removes the file as it lets the visit go,
 //! so that each visit waits for a release of its own.
 //!
+//! A gate (`GATES`), a synchronous point that keeps a liveness bound from
+//! starting while it is shut, takes nothing but `hold` or `hold-each` with an
+//! existing hold directory, and Hermit refuses to start a guest under any
+//! other setting of one ([`refuse_unacknowledged_gates`]).
+//!
 //! Unset, every point is one read of an initialized `OnceLock` and a branch;
 //! nothing is logged, and no tracing event is emitted.
 //!
@@ -39,6 +44,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -107,9 +113,20 @@ pub(crate) const RECEIPT_DECISION: &str = "receipt_decision";
 /// as the host's own timing can, and the record then finds it gone. Waits
 /// through [`delay_in_launcher`].
 pub const SETUP_MOUNTS_MADE: &str = "setup_mounts_made";
+/// A synchronous gate on the release barrier's measured epoch
+/// (`Scheduler::step2_release_signaled_background`): while it is shut, a
+/// pass that finds an armed thread unposted starts no epoch and takes no
+/// sample, and waits as the barrier's waiting passes do. A test holds it
+/// (`point=hold`) until it has seen a continuation held, so the epoch it
+/// measures starts after that acknowledgement. When the barrier first
+/// samples is host timing; the gate only makes that pass later. While it is
+/// shut, neither of the barrier's limits runs, so it is one of the [`GATES`]
+/// and takes nothing but a hold its test can release. Checked through
+/// [`gate_closed`].
+pub(crate) const RELEASE_BARRIER_EPOCH: &str = "release_barrier_epoch";
 
 /// Every probe point, for validating a configuration.
-const POINTS: [&str; 9] = [
+const POINTS: [&str; 10] = [
     BG_PRE_CALL,
     BG_POST_CALL,
     BG_HARVEST_SKIP,
@@ -119,7 +136,17 @@ const POINTS: [&str; 9] = [
     EXIT_HOOK_TAIL,
     RECEIPT_DECISION,
     SETUP_MOUNTS_MADE,
+    RELEASE_BARRIER_EPOCH,
 ];
+
+/// The points that are synchronous gates ([`gate_closed`]). A shut gate can
+/// keep a liveness bound from starting, so a gate takes only `hold` or
+/// `hold-each`, released by a file its test creates in the existing
+/// directory [`RACE_PROBE_HOLD_DIR_ENV`] names. Any other item naming a gate
+/// is refused by name ([`parse_item`]), Detcore leaves a gate open unless it
+/// is so configured ([`Probes::from_settings`]), and Hermit refuses to start
+/// a guest under any other setting of one ([`refuse_unacknowledged_gates`]).
+const GATES: [&str; 1] = [RELEASE_BARRIER_EPOCH];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Spec {
@@ -170,6 +197,11 @@ fn parse_item(item: &str) -> Result<(String, Spec), String> {
             },
         ));
     }
+    if GATES.contains(&name) {
+        return Err(format!(
+            "{item:?} is not a hold (hold or hold-each), the only setting the gate {name} takes"
+        ));
+    }
     let (range, probability) = match rest.split_once('@') {
         Some((range, p)) => (
             range,
@@ -209,7 +241,8 @@ fn parse_item(item: &str) -> Result<(String, Spec), String> {
 impl Probes {
     /// The probes `config`, `seed` and `hold_dir` (the three variables'
     /// values) describe: `None` when probes are off. A malformed item is
-    /// reported and skipped, as is a hold without a hold directory.
+    /// reported and skipped, as is a hold without a hold directory, and a
+    /// gate's hold whose hold directory does not exist ([`GATES`]).
     fn from_settings(
         config: Option<&str>,
         seed: Option<&str>,
@@ -232,7 +265,14 @@ impl Probes {
                     );
                 }
                 Ok((name, spec)) => {
-                    points.insert(name, spec);
+                    // A gate stays open unless its test can release its hold.
+                    if GATES.contains(&name.as_str())
+                        && let Some(reason) = gate_hold_dir_refusal(hold_dir.as_deref())
+                    {
+                        eprintln!("race_probe: ignoring {item:?}: {reason}");
+                    } else {
+                        points.insert(name, spec);
+                    }
                 }
                 Err(error) => eprintln!("race_probe: ignoring {error}"),
             }
@@ -527,6 +567,110 @@ pub(crate) fn perturb(point: &str) -> bool {
     choose(point).is_some()
 }
 
+/// Whether the synchronous gate at `point` stays shut on this visit
+/// ([`GATES`]). Under `hold` it stays shut until the point's release file
+/// exists, saying once on stderr which file it waits for (the line
+/// `point=hold` prints); under `hold-each`, until a visit consumes that
+/// file. A gate takes no other setting, and is open unless so held. Unlike
+/// [`perturb`], it emits no tracing event per visit: a shut gate is visited
+/// on every scheduler pass. Off, it is one read of the probes' initialized
+/// `OnceLock`.
+pub(crate) fn gate_closed(point: &str) -> bool {
+    static ANNOUNCED: AtomicBool = AtomicBool::new(false);
+    let Some(probes) = probes() else {
+        return false;
+    };
+    gate_closed_with(probes.choose(point), point, &ANNOUNCED)
+}
+
+/// [`gate_closed`] for the decision `choice`, announcing a hold once through
+/// `announced`. Only a hold shuts the gate: a wait never reaches one
+/// ([`parse_item`] refuses it), and were one to, the gate would stay open
+/// rather than hold a bound off with no release.
+fn gate_closed_with(choice: Option<Perturbation>, point: &str, announced: &AtomicBool) -> bool {
+    let (release, each) = match choice {
+        None | Some(Perturbation::Wait(_)) => return false,
+        Some(Perturbation::Hold(release)) => (release, false),
+        Some(Perturbation::HoldEach(release)) => (release, true),
+    };
+    if released(point, &release, each) {
+        return false;
+    }
+    if !announced.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "race_probe: {point} holding until {} exists",
+            release.display()
+        );
+    }
+    true
+}
+
+/// Why `hold_dir` cannot release a gate's hold, if it cannot: it must be set
+/// and name an existing directory, in which the gate's test creates the
+/// release file.
+fn gate_hold_dir_refusal(hold_dir: Option<&Path>) -> Option<String> {
+    let Some(dir) = hold_dir.filter(|dir| !dir.as_os_str().is_empty()) else {
+        return Some(format!("{RACE_PROBE_HOLD_DIR_ENV} is not set"));
+    };
+    match std::fs::metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => None,
+        Ok(_) => Some(format!(
+            "{RACE_PROBE_HOLD_DIR_ENV}={} is not a directory",
+            dir.display()
+        )),
+        Err(error) => Some(format!(
+            "{RACE_PROBE_HOLD_DIR_ENV}={} is not a directory: {error}",
+            dir.display()
+        )),
+    }
+}
+
+/// Why Hermit refuses to start a guest under the race-probe settings
+/// `config` and `hold_dir` (the values of [`RACE_PROBE_ENV`] and
+/// [`RACE_PROBE_HOLD_DIR_ENV`]), if it does: an item names a gate (its text
+/// before `=`, or all of it without one, is a gate's name) and is not a hold
+/// its test can release, `hold` or `hold-each` with the hold directory set
+/// to an existing directory. Detcore would leave such a gate open
+/// ([`Probes::from_settings`]); Hermit refuses the run instead, so that a
+/// setting meant to hold a gate is never silently dropped, and none holds a
+/// liveness bound off without a release.
+fn gate_refusal(config: Option<&str>, hold_dir: Option<&Path>) -> Option<String> {
+    for item in config?.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let name = item.split_once('=').map_or(item, |(name, _)| name);
+        let Some(gate) = GATES.iter().find(|gate| **gate == name) else {
+            continue;
+        };
+        let reason = match parse_item(item) {
+            Ok(_) => gate_hold_dir_refusal(hold_dir),
+            Err(error) => Some(error),
+        };
+        if let Some(reason) = reason {
+            return Some(format!(
+                "race_probe: {RACE_PROBE_ENV} sets the gate {gate}, and is refused: {reason}. \
+                 A shut gate holds a liveness bound off, so a gate takes only a hold its test \
+                 can release: {gate}=hold or {gate}=hold-each, with {RACE_PROBE_HOLD_DIR_ENV} \
+                 naming an existing directory, in which the test creates the file {gate} to \
+                 open it"
+            ));
+        }
+    }
+    None
+}
+
+/// Refuses race-probe settings in this process's environment that set a gate
+/// any other way than as a hold its test can release (`gate_refusal`),
+/// with a message naming the gate and why. The settings are read as
+/// `probes` reads them: a [`RACE_PROBE_ENV`] that is not UTF-8 turns every
+/// probe off, gates with them. Hermit calls this before it starts a guest.
+pub fn refuse_unacknowledged_gates() -> Result<(), String> {
+    let config = std::env::var(RACE_PROBE_ENV).ok();
+    let hold_dir = std::env::var_os(RACE_PROBE_HOLD_DIR_ENV);
+    match gate_refusal(config.as_deref(), hold_dir.as_deref().map(Path::new)) {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -768,6 +912,229 @@ mod tests {
         tokio::time::timeout(Duration::ZERO, hold(FIFO_STAGING_MAPPED, &release, false))
             .await
             .expect("an existing file releases at once");
+    }
+
+    /// A gate held with `point=hold` stays shut, announcing its release file
+    /// once, until that file exists, and is open from then on; under
+    /// `point=hold-each`, each visit that consumes a release opens it once. A
+    /// gate that is not configured is open, a wait never configures one, and
+    /// a wait that reached one would leave it open.
+    #[test]
+    fn a_held_gate_stays_shut_until_its_release_file_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = Probes::from_settings(
+            Some("release_barrier_epoch=hold"),
+            Some("1"),
+            Some(dir.path()),
+        )
+        .unwrap();
+        let announced = AtomicBool::new(false);
+        let shut = || {
+            gate_closed_with(
+                held.choose(RELEASE_BARRIER_EPOCH),
+                RELEASE_BARRIER_EPOCH,
+                &announced,
+            )
+        };
+        assert!(shut());
+        assert!(announced.load(Ordering::Relaxed));
+        assert!(shut());
+        let release = dir.path().join(RELEASE_BARRIER_EPOCH);
+        std::fs::write(&release, b"").unwrap();
+        assert!(!shut());
+        assert!(!shut());
+
+        std::fs::remove_file(&release).unwrap();
+        let each = Probes::from_settings(
+            Some("release_barrier_epoch=hold-each"),
+            Some("1"),
+            Some(dir.path()),
+        )
+        .unwrap();
+        let announced = AtomicBool::new(false);
+        let shut = || {
+            gate_closed_with(
+                each.choose(RELEASE_BARRIER_EPOCH),
+                RELEASE_BARRIER_EPOCH,
+                &announced,
+            )
+        };
+        assert!(shut());
+        std::fs::write(&release, b"").unwrap();
+        assert!(!shut(), "a visit consumes the release and goes on");
+        assert!(!release.exists());
+        assert!(shut(), "the next visit waits for a release of its own");
+
+        assert!(!gate_closed_with(
+            None,
+            RELEASE_BARRIER_EPOCH,
+            &AtomicBool::new(false)
+        ));
+        for waits in ["release_barrier_epoch=0@1", "release_barrier_epoch=0"] {
+            assert!(
+                Probes::from_settings(Some(waits), Some("1"), Some(dir.path())).is_none(),
+                "{waits} configured the gate"
+            );
+        }
+        assert!(!gate_closed_with(
+            Some(Perturbation::Wait(Duration::ZERO)),
+            RELEASE_BARRIER_EPOCH,
+            &AtomicBool::new(false)
+        ));
+        // This test process sets no probes, so the process-wide gate is open.
+        assert!(!gate_closed(RELEASE_BARRIER_EPOCH));
+    }
+
+    /// A gate takes only a hold its test can release: `hold` or `hold-each`,
+    /// with the hold directory set to an existing directory. Any other item
+    /// naming one is refused, naming the gate and why: the bare point, a
+    /// trailing `=`, a wait (with or without a hold directory, whatever its
+    /// range and probability), other text, and a hold without a hold
+    /// directory or with one that is not an existing directory. Detcore
+    /// leaves each of those gates open. A later item for the gate that is not
+    /// a hold is refused beside an earlier valid one. Items naming no gate are
+    /// not this check's business, and a valid hold is accepted and holds.
+    #[test]
+    fn a_gate_takes_only_a_hold_its_test_can_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let file = dir.path().join("a-file");
+        std::fs::write(&file, b"").unwrap();
+        let some_dir = Some(dir.path());
+        let unset = format!("{RACE_PROBE_HOLD_DIR_ENV} is not set");
+        let not_a_hold = |item: &str| {
+            format!(
+                "{item:?} is not a hold (hold or hold-each), the only setting the gate \
+                 {RELEASE_BARRIER_EPOCH} takes"
+            )
+        };
+        let refused: [(&str, Option<&Path>, String); 14] = [
+            (
+                "release_barrier_epoch",
+                None,
+                "\"release_barrier_epoch\" is not point=LO[-HI][@P]".to_owned(),
+            ),
+            (
+                "release_barrier_epoch",
+                some_dir,
+                "\"release_barrier_epoch\" is not point=LO[-HI][@P]".to_owned(),
+            ),
+            (
+                "release_barrier_epoch=",
+                some_dir,
+                not_a_hold("release_barrier_epoch="),
+            ),
+            (
+                "release_barrier_epoch=0",
+                None,
+                not_a_hold("release_barrier_epoch=0"),
+            ),
+            (
+                "release_barrier_epoch=10",
+                some_dir,
+                not_a_hold("release_barrier_epoch=10"),
+            ),
+            (
+                "release_barrier_epoch=0@1",
+                some_dir,
+                not_a_hold("release_barrier_epoch=0@1"),
+            ),
+            (
+                "release_barrier_epoch=0-5@0.5",
+                some_dir,
+                not_a_hold("release_barrier_epoch=0-5@0.5"),
+            ),
+            (
+                "release_barrier_epoch=holds",
+                some_dir,
+                not_a_hold("release_barrier_epoch=holds"),
+            ),
+            (
+                "bg_post_call=hold, release_barrier_epoch=7",
+                some_dir,
+                not_a_hold("release_barrier_epoch=7"),
+            ),
+            ("release_barrier_epoch=hold", None, unset.clone()),
+            ("release_barrier_epoch=hold-each", None, unset.clone()),
+            ("release_barrier_epoch=hold", Some(Path::new("")), unset),
+            (
+                "release_barrier_epoch=hold",
+                Some(missing.as_path()),
+                format!(
+                    "{RACE_PROBE_HOLD_DIR_ENV}={} is not a directory: ",
+                    missing.display()
+                ),
+            ),
+            (
+                "release_barrier_epoch=hold-each",
+                Some(file.as_path()),
+                format!(
+                    "{RACE_PROBE_HOLD_DIR_ENV}={} is not a directory",
+                    file.display()
+                ),
+            ),
+        ];
+        let prefix = format!(
+            "race_probe: {RACE_PROBE_ENV} sets the gate {RELEASE_BARRIER_EPOCH}, and is refused: "
+        );
+        for &(config, hold_dir, ref reason) in &refused {
+            let refusal = gate_refusal(Some(config), hold_dir)
+                .unwrap_or_else(|| panic!("{config} with {hold_dir:?} was accepted"));
+            assert!(
+                refusal.starts_with(&format!("{prefix}{reason}")),
+                "{config} with {hold_dir:?}: {refusal}"
+            );
+            let choice = Probes::from_settings(Some(config), Some("1"), hold_dir)
+                .and_then(|probes| probes.choose(RELEASE_BARRIER_EPOCH));
+            assert_eq!(
+                choice, None,
+                "{config} with {hold_dir:?} configured the gate"
+            );
+        }
+        let later = gate_refusal(
+            Some("release_barrier_epoch=hold,release_barrier_epoch=5"),
+            some_dir,
+        )
+        .expect("a later wait for the gate was accepted");
+        assert!(
+            later.starts_with(&format!(
+                "{prefix}{}",
+                not_a_hold("release_barrier_epoch=5")
+            )),
+            "{later}"
+        );
+
+        for (config, hold_dir) in [
+            ("bg_post_call=hold", None),
+            ("no_such_point=1,bg_pre_call=x", None),
+            ("release_barrier_epochs=1", None),
+            ("release_barrier_epoch=hold", some_dir),
+            ("release_barrier_epoch=hold-each", some_dir),
+            ("bg_post_call=hold,release_barrier_epoch=hold", some_dir),
+        ] {
+            assert_eq!(
+                gate_refusal(Some(config), hold_dir),
+                None,
+                "{config} with {hold_dir:?}"
+            );
+        }
+        assert_eq!(gate_refusal(None, None), None);
+        let release = dir.path().join(RELEASE_BARRIER_EPOCH);
+        let held = |config: &str| {
+            Probes::from_settings(Some(config), Some("1"), some_dir)
+                .and_then(|probes| probes.choose(RELEASE_BARRIER_EPOCH))
+        };
+        assert_eq!(
+            held("release_barrier_epoch=hold"),
+            Some(Perturbation::Hold(release.clone()))
+        );
+        assert_eq!(
+            held("release_barrier_epoch=hold-each"),
+            Some(Perturbation::HoldEach(release))
+        );
+        // This test process sets no probes, so it refuses nothing.
+        assert!(std::env::var_os(RACE_PROBE_ENV).is_none());
+        assert_eq!(refuse_unacknowledged_gates(), Ok(()));
     }
 
     /// A `hold-each` visit consumes its release, renaming it away, so the

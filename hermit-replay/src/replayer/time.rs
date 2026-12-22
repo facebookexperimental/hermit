@@ -15,9 +15,10 @@ use reverie::syscalls::MemoryAccess;
 #[cfg(target_arch = "x86_64")]
 use reverie::syscalls::Time;
 
-use super::Replayer;
+use super::ReplayerWithHost;
+use crate::host::RecordHost;
 
-impl Replayer {
+impl<H: RecordHost> ReplayerWithHost<H> {
     pub(super) async fn handle_clock_gettime<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -75,7 +76,9 @@ impl Replayer {
         }
 
         if let Some(addr) = syscall.tz() {
-            guest.memory().write_value(addr, &tz)?;
+            // SAFETY: `Timezone` is two c_ints, 8 bytes, no padding, so every byte of the value is
+            // initialized. TODO(zerocopy-mirror): use a derived zerocopy mirror instead.
+            unsafe { guest.memory().write_value_unchecked(addr, &tz) }?;
         }
 
         Ok(0)

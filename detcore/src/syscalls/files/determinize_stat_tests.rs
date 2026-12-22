@@ -15,6 +15,7 @@ use std::path::Path;
 
 use chrono::TimeZone;
 use chrono::Utc;
+use detcore_model::time::LogicalTime;
 use reverie::Errno;
 use reverie::Error;
 use reverie::GlobalRPC;
@@ -31,20 +32,25 @@ use reverie::syscalls::Timespec;
 
 use super::ProcfsEntry;
 use super::rendered_entry;
+use super::utimensat_witnessed_time;
 use crate::Detcore;
 use crate::config::Config;
 use crate::procfs::RenderedFiles;
 use crate::procfs_inode;
 use crate::stat::DetStat;
+use crate::tool_global::FileTime;
+use crate::tool_global::FileTimeUpdate;
 use crate::tool_global::GlobalState;
+use crate::tool_global::set_file_times;
 use crate::types::DetInode;
 use crate::types::DetPid;
+use crate::types::RawInode;
 
 /// A thread whose RPCs reach a real global tool, and which does nothing else.
 struct StatGuest<'a> {
     config: &'a Config,
     global: &'a GlobalState,
-    thread: crate::ThreadState<()>,
+    thread: crate::ThreadState<crate::SeededMode>,
     sender: Tid,
 }
 
@@ -102,10 +108,10 @@ impl Guest<Detcore> for StatGuest<'_> {
     fn memory(&self) -> Self::Memory {
         LocalMemory::new()
     }
-    fn thread_state(&self) -> &crate::ThreadState<()> {
+    fn thread_state(&self) -> &crate::ThreadState<crate::SeededMode> {
         &self.thread
     }
-    fn thread_state_mut(&mut self) -> &mut crate::ThreadState<()> {
+    fn thread_state_mut(&mut self) -> &mut crate::ThreadState<crate::SeededMode> {
         &mut self.thread
     }
     async fn regs(&mut self) -> libc::user_regs_struct {
@@ -210,7 +216,7 @@ async fn determinize_stat_reads_the_mode_and_epoch_it_is_configured_with() {
             let process = DetPid::from_raw(7);
             let global = GlobalState::init_global_state(&config).await;
             let tool = Detcore::new(Tid::from_raw(process.as_raw()), &config);
-            let mut thread = crate::ThreadState::new(process, &config, ());
+            let mut thread = crate::ThreadState::<crate::SeededMode>::new(process, &config, ());
             thread.detpid = Some(process);
             let mut guest = StatGuest {
                 config: &config,
@@ -292,7 +298,7 @@ async fn determinize_stat_answers_a_placeholder_only_outside_record_and_replay()
         let process = DetPid::from_raw(7);
         let global = GlobalState::init_global_state(&config).await;
         let tool = Detcore::new(Tid::from_raw(process.as_raw()), &config);
-        let mut thread = crate::ThreadState::new(process, &config, ());
+        let mut thread = crate::ThreadState::<crate::SeededMode>::new(process, &config, ());
         thread.detpid = Some(process);
         let mut guest = StatGuest {
             config: &config,
@@ -344,7 +350,7 @@ async fn determinize_stat_reports_one_link_for_directories_only() {
     let process = DetPid::from_raw(7);
     let global = GlobalState::init_global_state(&config).await;
     let tool = Detcore::new(Tid::from_raw(process.as_raw()), &config);
-    let mut thread = crate::ThreadState::new(process, &config, ());
+    let mut thread = crate::ThreadState::<crate::SeededMode>::new(process, &config, ());
     thread.detpid = Some(process);
     let mut guest = StatGuest {
         config: &config,
@@ -400,7 +406,7 @@ async fn determinized(
     let process = DetPid::from_raw(7);
     let global = GlobalState::init_global_state(config).await;
     let tool = Detcore::new(Tid::from_raw(process.as_raw()), config);
-    let mut thread = crate::ThreadState::new(process, config, ());
+    let mut thread = crate::ThreadState::<crate::SeededMode>::new(process, config, ());
     thread.detpid = Some(process);
     thread.physical_tid = physical_tid;
     let mut guest = StatGuest {
@@ -609,4 +615,379 @@ async fn determinize_stat_symlink_blocks_follow_the_ext4_rule() {
 
     let stat = determinized(&cfg, None, link_stat(100, 0), ProcfsEntry::NotProcfs).await;
     assert_eq!(stat.blocks, 8, "a long symlink takes one block");
+}
+
+// Virtual-atime cases, on the `StatGuest` harness above: a guest-set atime
+// reads back from stat, `UTIME_OMIT` leaves it, `UTIME_NOW` reads as the
+// virtual now, and an unset atime reads as the epoch. The epoch-configured
+// cases above (stdio stream, rendered procfs file, placeholder) never
+// consult the inode pool and keep asserting atime = epoch.
+
+/// A plain host file stat on device 0x16 / inode 4242 (the `host_uuid_stat`
+/// identity, but a regular file Detcore numbers through the pool).
+fn host_file_stat() -> DetStat {
+    let mut stat = host_uuid_stat();
+    stat.mode = libc::S_IFREG | 0o644;
+    stat
+}
+
+#[tokio::test]
+async fn determinize_stat_reports_virtual_atime_after_explicit_set() {
+    let epoch = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let config = config(false, epoch);
+    let process = DetPid::from_raw(7);
+    let global = GlobalState::init_global_state(&config).await;
+    let tool = Detcore::new(Tid::from_raw(process.as_raw()), &config);
+    let mut thread = crate::ThreadState::new(process, &config, ());
+    thread.detpid = Some(process);
+    let mut guest = StatGuest {
+        config: &config,
+        global: &global,
+        thread,
+        sender: Tid::from_raw(process.as_raw()),
+    };
+
+    let host = host_file_stat();
+    let raw = RawInode::new(host.dev, host.inode);
+
+    // utimensat with [atime=10, mtime=20], as the gVisor cases set them.
+    set_file_times(
+        &mut guest,
+        raw,
+        Some(FileTimeUpdate::Explicit(FileTime { sec: 10, nsec: 0 })),
+        Some(FileTimeUpdate::Explicit(FileTime { sec: 20, nsec: 0 })),
+    )
+    .await;
+
+    let stat = tool
+        .determinize_stat(&mut guest, host_file_stat(), None, ProcfsEntry::NotProcfs)
+        .await
+        .unwrap();
+    assert_eq!(
+        stat.atime,
+        Timespec {
+            tv_sec: 10,
+            tv_nsec: 0
+        },
+        "stat must report the virtual atime, not the epoch"
+    );
+    assert_eq!(
+        stat.mtime,
+        Timespec {
+            tv_sec: 20,
+            tv_nsec: 0
+        }
+    );
+    // ctime/btime stay epoch: the kernel owns them and guests cannot set them.
+    let epoch_tp = Timespec {
+        tv_sec: epoch.timestamp(),
+        tv_nsec: epoch.timestamp_subsec_nanos() as i64,
+    };
+    assert_eq!(stat.ctime, epoch_tp);
+    assert_eq!(stat.btime, epoch_tp);
+
+    // UTIME_OMIT shape: atime omitted (None), mtime replaced. Atime survives.
+    set_file_times(
+        &mut guest,
+        raw,
+        None,
+        Some(FileTimeUpdate::Explicit(FileTime { sec: 30, nsec: 0 })),
+    )
+    .await;
+    let stat = tool
+        .determinize_stat(&mut guest, host_file_stat(), None, ProcfsEntry::NotProcfs)
+        .await
+        .unwrap();
+    assert_eq!(stat.atime.tv_sec, 10, "UTIME_OMIT must leave atime alone");
+    assert_eq!(stat.mtime.tv_sec, 30);
+}
+
+#[tokio::test]
+async fn determinize_stat_reports_epoch_atime_until_one_is_set() {
+    let epoch = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let config = config(false, epoch);
+    let process = DetPid::from_raw(7);
+    let global = GlobalState::init_global_state(&config).await;
+    let tool = Detcore::new(Tid::from_raw(process.as_raw()), &config);
+    let mut thread = crate::ThreadState::new(process, &config, ());
+    thread.detpid = Some(process);
+    let mut guest = StatGuest {
+        config: &config,
+        global: &global,
+        thread,
+        sender: Tid::from_raw(process.as_raw()),
+    };
+
+    // No set at all: unresolved atime reads as the epoch. This pins the
+    // neighbour behaviour `detcore/tests/lit/fstat` FileChecks
+    // (`st_atime: 1767225600` for untouched files).
+    let stat = tool
+        .determinize_stat(&mut guest, host_file_stat(), None, ProcfsEntry::NotProcfs)
+        .await
+        .unwrap();
+    assert_eq!(stat.atime.tv_sec, 1_767_225_600);
+
+    // An explicit zero is a value, not "unresolved": it must read back as 0
+    // (the `UtimeTest.ZeroAtimeandMtime` shape).
+    let host = host_file_stat();
+    set_file_times(
+        &mut guest,
+        RawInode::new(host.dev, host.inode),
+        Some(FileTimeUpdate::Explicit(FileTime { sec: 0, nsec: 0 })),
+        Some(FileTimeUpdate::Explicit(FileTime { sec: 0, nsec: 0 })),
+    )
+    .await;
+    let stat = tool
+        .determinize_stat(&mut guest, host_file_stat(), None, ProcfsEntry::NotProcfs)
+        .await
+        .unwrap();
+    assert_eq!(
+        stat.atime,
+        Timespec {
+            tv_sec: 0,
+            tv_nsec: 0
+        }
+    );
+    assert_eq!(
+        stat.mtime,
+        Timespec {
+            tv_sec: 0,
+            tv_nsec: 0
+        }
+    );
+}
+
+#[tokio::test]
+async fn determinize_stat_reports_virtual_now_after_utime_now() {
+    let epoch = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let config = config(false, epoch);
+    let process = DetPid::from_raw(7);
+    let global = GlobalState::init_global_state(&config).await;
+    let tool = Detcore::new(Tid::from_raw(process.as_raw()), &config);
+    let mut thread = crate::ThreadState::new(process, &config, ());
+    thread.detpid = Some(process);
+    let mut guest = StatGuest {
+        config: &config,
+        global: &global,
+        thread,
+        sender: Tid::from_raw(process.as_raw()),
+    };
+    let host = host_file_stat();
+    let raw = RawInode::new(host.dev, host.inode);
+
+    // At t0 virtual now is the epoch: UTIME_NOW reads back as the epoch,
+    // indistinguishable in value from unset, and must not read as host now.
+    set_file_times(
+        &mut guest,
+        raw,
+        Some(FileTimeUpdate::Now),
+        Some(FileTimeUpdate::Now),
+    )
+    .await;
+    let stat = tool
+        .determinize_stat(&mut guest, host_file_stat(), None, ProcfsEntry::NotProcfs)
+        .await
+        .unwrap();
+    let epoch_tp = Timespec {
+        tv_sec: epoch.timestamp(),
+        tv_nsec: epoch.timestamp_subsec_nanos() as i64,
+    };
+    assert_eq!(stat.atime, epoch_tp, "UTIME_NOW at t0 must read as epoch");
+    assert_eq!(stat.mtime, epoch_tp, "UTIME_NOW at t0 must read as epoch");
+
+    // Advance virtual time past the epoch, then UTIME_NOW on both fields:
+    // stat must read that virtual now exactly, never host now.
+    let advanced = LogicalTime::from_nanos(
+        u64::try_from(epoch.timestamp_nanos_opt().unwrap()).unwrap() + 42_000_000_005,
+    );
+    guest.thread.thread_logical_time.advance_to(advanced);
+    set_file_times(
+        &mut guest,
+        raw,
+        Some(FileTimeUpdate::Now),
+        Some(FileTimeUpdate::Now),
+    )
+    .await;
+    let stat = tool
+        .determinize_stat(&mut guest, host_file_stat(), None, ProcfsEntry::NotProcfs)
+        .await
+        .unwrap();
+    let expected = Timespec {
+        tv_sec: epoch.timestamp() + 42,
+        tv_nsec: 5,
+    };
+    assert_eq!(stat.atime, expected, "UTIME_NOW atime must be virtual now");
+    assert_eq!(stat.mtime, expected, "UTIME_NOW mtime must be virtual now");
+}
+
+// Explicit stored times outside the logical clock's range, on the same
+// harness: each field goes through the witness a successful `utimensat`
+// applies (`utimensat_witnessed_time`), the SetFileTimes RPC and the stat,
+// and reads back as the kernel stored it. The virtual time used to clamp a
+// time before 1970 to 0 and saturate one past the clock's range.
+
+/// A thread of process 7 on the `StatGuest` harness.
+fn file_guest<'a>(config: &'a Config, global: &'a GlobalState) -> StatGuest<'a> {
+    let process = DetPid::from_raw(7);
+    let mut thread = crate::ThreadState::new(process, config, ());
+    thread.detpid = Some(process);
+    StatGuest {
+        config,
+        global,
+        thread,
+        sender: Tid::from_raw(process.as_raw()),
+    }
+}
+
+/// A time half a second before the epoch, as a guest requests it and as a
+/// filesystem with nanosecond timestamps stores it.
+const BEFORE_1970: Timespec = Timespec {
+    tv_sec: -1,
+    tv_nsec: 500_000_000,
+};
+
+/// An explicit pre-1970 atime with the mtime omitted (`UTIME_OMIT`) is
+/// stored and read back exactly, and the mtime stays as it was.
+#[tokio::test]
+async fn determinize_stat_reports_a_pre_1970_atime_exactly() {
+    let epoch = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let config = config(false, epoch);
+    let global = GlobalState::init_global_state(&config).await;
+    let tool = Detcore::new(Tid::from_raw(7), &config);
+    let mut guest = file_guest(&config, &global);
+    let host = host_file_stat();
+    let raw = RawInode::new(host.dev, host.inode);
+
+    // A distinct mtime first, so that the unchanged mtime is not the epoch.
+    let mtime = Timespec {
+        tv_sec: 1_333_333_333,
+        tv_nsec: 0,
+    };
+    set_file_times(
+        &mut guest,
+        raw,
+        None,
+        utimensat_witnessed_time(Some(mtime), mtime.tv_sec, mtime.tv_nsec),
+    )
+    .await;
+    let before = tool
+        .determinize_stat(&mut guest, host_file_stat(), None, ProcfsEntry::NotProcfs)
+        .await
+        .unwrap();
+    assert_eq!(before.mtime, mtime);
+
+    // The kernel stored the request as it was.
+    let atime = utimensat_witnessed_time(Some(BEFORE_1970), -1, 500_000_000);
+    assert_eq!(
+        atime,
+        Some(FileTimeUpdate::Explicit(FileTime {
+            sec: -1,
+            nsec: 500_000_000,
+        })),
+        "the witness keeps the stored seconds, negative as they are"
+    );
+    let omitted = utimensat_witnessed_time(None, mtime.tv_sec, mtime.tv_nsec);
+    assert_eq!(omitted, None, "UTIME_OMIT leaves the mtime alone");
+    set_file_times(&mut guest, raw, atime, omitted).await;
+
+    let stat = tool
+        .determinize_stat(&mut guest, host_file_stat(), None, ProcfsEntry::NotProcfs)
+        .await
+        .unwrap();
+    assert_eq!(stat.atime, BEFORE_1970, "the atime is read back exactly");
+    assert_eq!(stat.mtime, before.mtime, "the omitted mtime is unchanged");
+}
+
+/// The mirror case: an explicit pre-1970 mtime with the atime omitted is
+/// stored and read back exactly, and the atime stays as it was.
+#[tokio::test]
+async fn determinize_stat_reports_a_pre_1970_mtime_exactly() {
+    let epoch = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let config = config(false, epoch);
+    let global = GlobalState::init_global_state(&config).await;
+    let tool = Detcore::new(Tid::from_raw(7), &config);
+    let mut guest = file_guest(&config, &global);
+    let host = host_file_stat();
+    let raw = RawInode::new(host.dev, host.inode);
+
+    // A distinct atime first, so that the unchanged atime is not the epoch.
+    let atime = Timespec {
+        tv_sec: 1_111_111_111,
+        tv_nsec: 0,
+    };
+    set_file_times(
+        &mut guest,
+        raw,
+        utimensat_witnessed_time(Some(atime), atime.tv_sec, atime.tv_nsec),
+        None,
+    )
+    .await;
+    let before = tool
+        .determinize_stat(&mut guest, host_file_stat(), None, ProcfsEntry::NotProcfs)
+        .await
+        .unwrap();
+    assert_eq!(before.atime, atime);
+
+    let omitted = utimensat_witnessed_time(None, atime.tv_sec, atime.tv_nsec);
+    assert_eq!(omitted, None, "UTIME_OMIT leaves the atime alone");
+    // The kernel stored the request as it was.
+    let mtime = utimensat_witnessed_time(Some(BEFORE_1970), -1, 500_000_000);
+    assert_eq!(
+        mtime,
+        Some(FileTimeUpdate::Explicit(FileTime {
+            sec: -1,
+            nsec: 500_000_000,
+        })),
+        "the witness keeps the stored seconds, negative as they are"
+    );
+    set_file_times(&mut guest, raw, omitted, mtime).await;
+
+    let stat = tool
+        .determinize_stat(&mut guest, host_file_stat(), None, ProcfsEntry::NotProcfs)
+        .await
+        .unwrap();
+    assert_eq!(stat.mtime, BEFORE_1970, "the mtime is read back exactly");
+    assert_eq!(stat.atime, before.atime, "the omitted atime is unchanged");
+}
+
+/// A stored time past the logical clock's range (its u64 nanoseconds end
+/// in 2554) is read back exactly, not saturated, on both fields; and a
+/// stored time outside the granularity window below the request is no
+/// witness.
+#[tokio::test]
+async fn determinize_stat_reports_a_far_future_time_unsaturated() {
+    let epoch = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let config = config(false, epoch);
+    let global = GlobalState::init_global_state(&config).await;
+    let tool = Detcore::new(Tid::from_raw(7), &config);
+    let mut guest = file_guest(&config, &global);
+    let host = host_file_stat();
+    let raw = RawInode::new(host.dev, host.inode);
+
+    let far = Timespec {
+        tv_sec: 20_000_000_000,
+        tv_nsec: 123,
+    };
+    let update = utimensat_witnessed_time(Some(far), far.tv_sec, far.tv_nsec);
+    assert_eq!(
+        update,
+        Some(FileTimeUpdate::Explicit(FileTime {
+            sec: 20_000_000_000,
+            nsec: 123,
+        }))
+    );
+    set_file_times(&mut guest, raw, update, update).await;
+    let stat = tool
+        .determinize_stat(&mut guest, host_file_stat(), None, ProcfsEntry::NotProcfs)
+        .await
+        .unwrap();
+    assert_eq!(stat.atime, far, "the atime is not saturated");
+    assert_eq!(stat.mtime, far, "the mtime is not saturated");
+
+    // Stored a whole second below the request, or above it: no witness.
+    assert_eq!(
+        utimensat_witnessed_time(Some(far), far.tv_sec - 1, far.tv_nsec),
+        None
+    );
+    assert_eq!(utimensat_witnessed_time(Some(BEFORE_1970), 0, 0), None);
 }

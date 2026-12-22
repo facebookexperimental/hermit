@@ -97,6 +97,17 @@ pub const POST_SPLIT_CORE_NODES: &[ExtensionNode] = &[
         deps: &["build.rust_scripts"],
         populations: &[],
     },
+    // The slow release-barrier cli case, expected-pass in the super tier.
+    ExtensionNode {
+        tag: "super.release_barrier_held_past_thirty_seconds",
+        labels: &["super"],
+        deps: &[
+            "pre.reverie_pin",
+            "quick-super-gate.manifest",
+            "super.build_workspace",
+        ],
+        populations: &[],
+    },
     ExtensionNode {
         tag: "e2e.manifest_rr",
         labels: &["full", "portable"],
@@ -238,6 +249,39 @@ pub const POST_SPLIT_CORE_NODES: &[ExtensionNode] = &[
             "build.workspace_in_pinned_root",
             "gate.manifest",
             "pre.reverie_pin",
+            "setup.pinned_root_fetch",
+        ],
+        populations: &[],
+    },
+    // The skid-refusal cohort: its producer pair and its consumer. The
+    // consumer is full-only, since its audited runs need the exact branch
+    // counter, so the producers are too.
+    ExtensionNode {
+        tag: "build.hermit_skid_refusal_compile_in_pinned_root",
+        labels: &["full"],
+        deps: &["pre.reverie_pin", "setup.pinned_root_fetch"],
+        populations: &[],
+    },
+    ExtensionNode {
+        tag: "build.hermit_skid_refusal_in_pinned_root",
+        labels: &["full"],
+        deps: &[
+            "build.hermit_skid_refusal_compile_in_pinned_root",
+            "build.rust_scripts_in_pinned_root",
+            "pre.reverie_pin",
+            "setup.pinned_root_fetch",
+        ],
+        populations: &[],
+    },
+    ExtensionNode {
+        tag: "test.skid_refusal_ranking",
+        labels: &["full"],
+        deps: &[
+            "build.hermit_skid_refusal_in_pinned_root",
+            "build.rust_scripts_in_pinned_root",
+            "gate.manifest",
+            "pre.reverie_pin",
+            "privileged-pmu.preemption",
             "setup.pinned_root_fetch",
         ],
         populations: &[],

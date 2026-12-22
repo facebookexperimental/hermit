@@ -445,6 +445,296 @@ fn container_init_exits_when_its_hermit_parent_died_before_it_armed() {
     );
 }
 
+/// The staged guest `/etc` directories in `temp`: each run stages one there,
+/// as `<directory>/etc`, before it forks its container init.
+fn staged_etc_dirs(temp: &Path) -> Vec<std::path::PathBuf> {
+    let mut staged: Vec<_> = fs::read_dir(temp)
+        .expect("the run's TMPDIR")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            fs::symlink_metadata(path.join("etc")).is_ok_and(|metadata| metadata.is_dir())
+        })
+        .collect();
+    staged.sort();
+    staged
+}
+
+/// Run `hermit run -- /bin/true` with `TMPDIR` at `tmpdir`, as the next run
+/// beside an earlier one, and require it to succeed.
+fn run_next_beside(tmpdir: &str) {
+    let mut next = Command::new(hermit_bin());
+    next.args(["run", "--", "/bin/true"]).env("TMPDIR", tmpdir);
+    hermit_test::configure_guest_execution(&mut next);
+    let output = next.stdin(Stdio::null()).output().expect("the next run");
+    assert!(
+        output.status.success(),
+        "the next run in {tmpdir} failed: {:?}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The staged guest `/etc` directories in `staged` that still exist.
+fn still_staged(staged: &[std::path::PathBuf]) -> Vec<&std::path::PathBuf> {
+    staged.iter().filter(|stage| stage.exists()).collect()
+}
+
+/// Remove `dir` and everything in it, read-only directories included (a
+/// staged `/etc` keeps host directory modes).
+fn remove_tree(dir: &Path) {
+    fn grant(path: &Path) {
+        if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
+            let _ = fs::set_permissions(
+                path,
+                <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+            );
+            for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+                grant(&entry.path());
+            }
+        }
+    }
+    grant(dir);
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// Hold `init` stopped, so that it neither sees its parent die nor exits, and
+/// wait until it is.
+fn stop_and_wait(init: i32) {
+    // SAFETY: `kill` takes a pid and a signal number and touches no caller
+    // memory. `init` was observed alive just before.
+    assert_eq!(unsafe { libc::kill(init, libc::SIGSTOP) }, 0);
+    let stopped = poll_until(STARTUP_BUDGET, || {
+        ProcStat::read(init)
+            .is_some_and(|stat| stat.state.as_deref() == Some("T"))
+            .then_some(())
+    });
+    assert!(stopped.is_some(), "container init {init} did not stop");
+}
+
+/// A run killed outright in container setup -- every process of it, by
+/// SIGKILL, as a CPU-budget kill (`cgroup.kill`) or a deadline's `kill -9`
+/// does -- runs no cleanup, so its staged guest `/etc` stays in TMPDIR. The
+/// next run in that TMPDIR must remove it: the stage must not outlive its run
+/// for good.
+#[test]
+fn a_staged_etc_left_by_a_run_killed_in_setup_is_removed_by_the_next_run() {
+    let _lock = HERMIT_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let tmpdir = temp.path().to_str().expect("TMPDIR is UTF-8");
+
+    let mut argv = vec![hermit_bin(), "run", "--"];
+    argv.extend_from_slice(SPINNER);
+    let (mut hermit, guard, init) =
+        start_hung_run(&argv, &[("TMPDIR", tmpdir), (ARMING_STALL_ENV, "1")]);
+    let stalled = poll_until(STARTUP_BUDGET, || {
+        let comm = fs::read_to_string(format!("/proc/{init}/comm")).ok()?;
+        (comm.trim_end() == ARMING_STALL_COMM).then_some(())
+    });
+    assert!(
+        stalled.is_some(),
+        "container init {init} never showed the {ARMING_STALL_COMM:?} thread name, so the \
+         run is not held in container setup and this test cannot kill it there. The \
+         hermit under test ignores {ARMING_STALL_ENV}; is it older than this test?"
+    );
+    let staged = staged_etc_dirs(temp.path());
+    assert!(
+        !staged.is_empty(),
+        "the run held in container setup staged no guest /etc in its TMPDIR {tmpdir}, so \
+         there is nothing for this test to see removed"
+    );
+
+    kill_session(guard.0);
+    let status = hermit.wait().expect("failed to wait for hermit");
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+    assert_session_drains(guard.0, "a run killed outright in container setup");
+    for stage in &staged {
+        assert!(
+            stage.exists(),
+            "the staged /etc {} was removed by the run killed outright; this test assumes \
+             no cleanup survives SIGKILL",
+            stage.display()
+        );
+    }
+
+    run_next_beside(tmpdir);
+    let left = still_staged(&staged);
+    assert!(
+        left.is_empty(),
+        "the staged /etc of a run killed in container setup is still in its TMPDIR after \
+         the next run there: {left:?}"
+    );
+    assert_eq!(
+        staged_etc_dirs(temp.path()),
+        Vec::<std::path::PathBuf>::new(),
+        "the next run left a staged /etc of its own"
+    );
+}
+
+/// The container init holds its run's stage lock as the hermit process does:
+/// with hermit killed by SIGKILL and its init still alive (held in setup and
+/// stopped, so that it neither sees its parent die nor exits), the next run
+/// in the same TMPDIR keeps the stage; once the init is gone too, the next
+/// run removes it. A change that left the lock to the hermit process alone
+/// would remove a stage its init still serves, and fail here.
+#[test]
+fn a_staged_etc_stays_while_the_container_init_of_a_killed_hermit_lives() {
+    let _lock = HERMIT_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let tmpdir = temp.path().to_str().expect("TMPDIR is UTF-8");
+
+    let mut argv = vec![hermit_bin(), "run", "--"];
+    argv.extend_from_slice(SPINNER);
+    let (mut hermit, guard, init) =
+        start_hung_run(&argv, &[("TMPDIR", tmpdir), (ARMING_STALL_ENV, "1")]);
+    let stalled = poll_until(STARTUP_BUDGET, || {
+        let comm = fs::read_to_string(format!("/proc/{init}/comm")).ok()?;
+        (comm.trim_end() == ARMING_STALL_COMM).then_some(())
+    });
+    assert!(
+        stalled.is_some(),
+        "container init {init} never showed the {ARMING_STALL_COMM:?} thread name, so the \
+         run is not held in container setup"
+    );
+    let staged = staged_etc_dirs(temp.path());
+    assert!(
+        !staged.is_empty(),
+        "the held run staged no guest /etc in {tmpdir}"
+    );
+    stop_and_wait(init);
+
+    let outer = hermit.id() as i32;
+    // SAFETY: `kill` takes a pid and a signal number and touches no caller
+    // memory. `outer` is our own child and has not been reaped yet.
+    assert_eq!(unsafe { libc::kill(outer, libc::SIGKILL) }, 0);
+    let status = hermit.wait().expect("failed to wait for hermit");
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+    assert!(
+        alive(init),
+        "container init {init} died with its hermit parent, so this test cannot show that \
+         the init alone keeps the stage"
+    );
+
+    run_next_beside(tmpdir);
+    let kept = still_staged(&staged);
+    assert_eq!(
+        kept.len(),
+        staged.len(),
+        "the next run removed the staged /etc of a run whose container init {init} still \
+         lives: kept {kept:?} of {staged:?}"
+    );
+
+    kill_session(guard.0);
+    assert_session_drains(guard.0, "the stopped container init of a killed hermit");
+    run_next_beside(tmpdir);
+    let left = still_staged(&staged);
+    assert!(
+        left.is_empty(),
+        "the staged /etc is still in its TMPDIR after its container init died and the next \
+         run came: {left:?}"
+    );
+}
+
+/// Under `--namespace-only` hermit execs the guest itself as PID 1 of its
+/// namespace. Such a guest can clear its parent-death signal and outlive a
+/// hermit killed by SIGKILL, still using its staged `/etc`, which no lock of
+/// its holds. The next run in the same TMPDIR must keep that stage, and the
+/// guest's `/etc` with it. (A stage that is never removed stays in TMPDIR
+/// once the guest is gone, as every killed run's stage did before; this test
+/// removes it itself.)
+#[test]
+fn a_namespace_only_guest_that_outlives_hermit_keeps_its_staged_etc() {
+    let _lock = HERMIT_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let tmpdir = temp.path().to_str().expect("TMPDIR is UTF-8");
+    // prctl(PR_SET_PDEATHSIG, 0) clears the parent-death signal hermit armed.
+    const GUEST: &str = "import ctypes, signal; ctypes.CDLL(None).prctl(1, 0, 0, 0, 0); \
+                         print('ready', flush=True); signal.pause()";
+
+    let stderr_path = spawn_stderr_path();
+    let mut command = Command::new(hermit_bin());
+    command
+        .args([
+            "run",
+            "--namespace-only",
+            "--",
+            "/usr/bin/python3",
+            "-c",
+            GUEST,
+        ])
+        .env("TMPDIR", tmpdir);
+    hermit_test::configure_guest_execution(&mut command);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(fs::File::create(&stderr_path).unwrap());
+    // SAFETY: `setsid` is async-signal-safe, allocates nothing, and cannot fail
+    // in the forked child, which is not a session leader.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut hermit = command.spawn().expect("spawn hermit --namespace-only");
+    let session = hermit.id() as i32;
+    let guard = SessionGuard(session);
+    let stdout = hermit.stdout.take().unwrap();
+    let (ready_sender, ready) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = io::BufRead::read_line(&mut io::BufReader::new(stdout), &mut line);
+        let _ = ready_sender.send(line);
+    });
+    let line = ready.recv_timeout(STARTUP_BUDGET).unwrap_or_default();
+    assert_eq!(
+        line,
+        "ready\n",
+        "the --namespace-only guest never said it was ready; stderr:\n{}",
+        fs::read_to_string(&stderr_path).unwrap_or_default()
+    );
+    let guest = pids_in_session(session)
+        .into_iter()
+        .find(|pid| is_namespace_init(*pid))
+        .expect("the --namespace-only guest, PID 1 of its namespace");
+    let staged = staged_etc_dirs(temp.path());
+    assert!(
+        !staged.is_empty(),
+        "the run staged no guest /etc in {tmpdir}"
+    );
+
+    // SAFETY: `kill` takes a pid and a signal number and touches no caller
+    // memory. `session` is our own child, hermit, not yet reaped.
+    assert_eq!(unsafe { libc::kill(session, libc::SIGKILL) }, 0);
+    let status = hermit.wait().expect("failed to wait for hermit");
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+    sleep(Duration::from_millis(500));
+    assert!(
+        alive(guest),
+        "the --namespace-only guest {guest} died with hermit, though it cleared its \
+         parent-death signal, so this test shows nothing"
+    );
+    let group = format!("/proc/{guest}/root/etc/group");
+    let before = fs::read(&group).expect("the guest's /etc/group, through its root");
+
+    run_next_beside(tmpdir);
+    let kept = still_staged(&staged);
+    let after = fs::read(&group);
+    assert!(
+        kept.len() == staged.len() && after.as_ref().is_ok_and(|after| *after == before),
+        "the next run removed the staged /etc of a --namespace-only guest that still runs \
+         ({guest}): kept {kept:?} of {staged:?}; the guest's /etc/group now reads {after:?}"
+    );
+
+    kill_session(guard.0);
+    assert_session_drains(guard.0, "a --namespace-only guest that outlived hermit");
+    for stage in &staged {
+        remove_tree(stage);
+    }
+}
+
 /// Isolates the stop-signal handlers: signal only the container init, leaving
 /// its `hermit` parent alive so the parent-death signal cannot be what ends the
 /// run. Each of these is discarded outright while the container init leaves the

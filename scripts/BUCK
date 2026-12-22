@@ -4,6 +4,7 @@
 # the validation-plan sources that the ci/manifest-plan library maps.
 
 load("@fbcode_macros//build_defs:export_files.bzl", "buck_export_file")
+load("@fbcode_macros//build_defs:native_rules.bzl", "buck_filegroup")
 
 oncall("hermit")
 
@@ -76,3 +77,23 @@ buck_export_file(
         "validate_super.rs",
     ]
 ]
+
+# This package's Rust sources and Cargo manifests, at their paths, for the
+# pinned-rustfmt contract test (fb-only/contract_checks:check-rustfmt-roots-gate),
+# which assembles its tree from every Hermit package's :rustfmt-sources.
+buck_filegroup(
+    name = "rustfmt-sources",
+    srcs = glob([
+        "**/*.rs",
+        "**/Cargo.toml",
+    ]),
+    visibility = ["//hermetic_infra/hermit/fb-only/contract_checks:"],
+)
+
+# The pinned-rustfmt check: the rust-script fb-only/contract_checks builds
+# unchanged and runs over the tree of every Hermit package's
+# :rustfmt-sources.
+buck_export_file(
+    name = "check-rustfmt-roots.rs",
+    visibility = ["//hermetic_infra/hermit/fb-only/contract_checks:"],
+)

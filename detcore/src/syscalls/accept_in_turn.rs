@@ -42,12 +42,11 @@ use reverie::syscalls::SyscallInfo;
 use reverie::syscalls::Sysno;
 
 use crate::fd::ReceiveTimeout;
-use crate::record_or_replay::RecordOrReplay;
 use crate::resources::Permission;
 use crate::resources::ResourceID;
 use crate::resources::Resources;
+use crate::run_mode::RunMode;
 use crate::syscalls::helpers::record_retry_event;
-use crate::syscalls::helpers::refuse_reached_socket_timeout;
 use crate::tool_global::ResumeStatus;
 use crate::tool_global::resource_request;
 use crate::tool_global::thread_observe_time;
@@ -299,7 +298,7 @@ impl Drop for AcceptWait {
     }
 }
 
-impl<T: RecordOrReplay> Detcore<T> {
+impl<T: RunMode> Detcore<T> {
     /// Run the guest's `accept4` on a listener eligible for accept in turn
     /// (`DetFd::is_accept_in_turn_listener`).
     ///
@@ -310,9 +309,7 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// `SO_RCVTIMEO` from Detcore's model (`DetFd::receive_timeout`), which
     /// record first checks against the kernel's value, and retries one
     /// nonblocking attempt per turn until an attempt does not report `EAGAIN`.
-    /// It ends with `EAGAIN` at the virtual deadline (while recording, where
-    /// that deadline could come early on the guest's clock, the recording is
-    /// refused instead: `refuse_reached_socket_timeout`), and on a signal with
+    /// It ends with `EAGAIN` at the virtual deadline, and on a signal with
     /// `EINTR` when timed and `ERESTARTSYS` otherwise, which is the mapping of
     /// Linux's `sock_intr_errno`, so `SA_RESTART` restarts only an untimed
     /// accept. Unlike Linux, any signal that reaches the thread ends the wait,
@@ -421,18 +418,46 @@ impl<T: RecordOrReplay> Detcore<T> {
         let mut rsrc = Resources::new(guest.thread_state().dettid);
         rsrc.insert(ResourceID::InternalIOPolling, Permission::W);
         rsrc.fyi(call.name());
+        // What a signal that ends the wait returns: Linux's `sock_intr_errno`.
+        let signal_errno = if timeout.is_some() {
+            Errno::EINTR
+        } else {
+            Errno::ERESTARTSYS
+        };
+        // Under `hermit record` with real time, a timed accept also carries
+        // a host deadline, made once here from one recorded read; every
+        // attempt's request below carries it. A signal that stops the read
+        // ends the call as an interrupted arming read maps `signal_errno`.
+        if let Some(timeout) = timeout
+            && self.timed_waits_on_host_clock()
+            && let Some(deadline) = deadline
+        {
+            let thread_state = guest.thread_state_mut();
+            thread_state.host_poll_seq += 1;
+            let seq = thread_state.host_poll_seq;
+            rsrc.host_deadline = Some(
+                self.recorded_host_monotonic_ns_arming(
+                    guest,
+                    crate::scheduler::expiry_log::ExpiryKind::Accept,
+                    signal_errno,
+                )
+                .await?
+                .saturating_add(u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX)),
+            );
+            rsrc.host_poll = Some(crate::resources::HostPollSpec {
+                kind: crate::scheduler::expiry_log::ExpiryKind::Accept,
+                seq,
+                virtual_deadline: deadline,
+            });
+        }
         loop {
-            if matches!(
-                resource_request(guest, rsrc.clone()).await,
-                ResumeStatus::Signaled(_)
-            ) {
-                let errno = if timeout.is_some() {
-                    Errno::EINTR
-                } else {
-                    Errno::ERESTARTSYS
-                };
-                return Err(errno.into());
+            let resumed = resource_request(guest, rsrc.clone()).await;
+            if matches!(resumed, ResumeStatus::Signaled(_)) {
+                return Err(signal_errno.into());
             }
+            // A host-clock accept ends by Expired (its final attempt runs
+            // on that grant), never by the virtual clock.
+            let expired = matches!(resumed, ResumeStatus::Expired);
             // Checked before every bracket, attempt 0 included: the request
             // above yields the turn even then, so a sibling can pass the
             // listener over SCM_RIGHTS after `handle_accept4` found it
@@ -530,15 +555,10 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
             rsrc.poll_attempt += 1;
             if let Some(deadline) = deadline
-                && thread_observe_time(guest).await >= deadline
+                && (expired
+                    || (rsrc.host_deadline.is_none()
+                        && thread_observe_time(guest).await >= deadline))
             {
-                // While recording, this virtual deadline could pass before
-                // the guest's own clock, the host's, reaches it: refuse
-                // instead of failing at a time that could be early
-                // (`refuses_reached_socket_timeouts`).
-                if self.refuses_reached_socket_timeouts() {
-                    refuse_reached_socket_timeout(guest, call.name()).await;
-                }
                 return Err(Errno::EAGAIN.into());
             }
             record_retry_event(guest, call).await;

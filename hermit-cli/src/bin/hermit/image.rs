@@ -80,7 +80,8 @@ const DEV_SYMLINKS: &[(&str, &str)] = &[
 /// image root is often mode `0555` and can carry entries owned by unmapped
 /// sub-UIDs, so hermit cannot reliably rewrite or delete a tree it already
 /// produced -- but it can always create a new one beside it. Superseded trees are
-/// left on disk; clearing `~/.cache/hermit/oci-rootfs` reclaims them.
+/// left on disk; clearing `~/.cache/hermit/oci-rootfs-store` (store images)
+/// and `~/.cache/hermit/oci-rootfs-local` (local images) reclaims them.
 const ROOTFS_LAYOUT_VERSION: &str = "rootfs-layout-v4-dev";
 
 /// Which tree of an image a run gets.
@@ -292,6 +293,51 @@ pub(crate) fn resolved_image_identity(
     }
 }
 
+/// The content identity of the image at `image_ref` and the run config of
+/// that same content, read once. `check` sees the identity before the config
+/// is read or parsed, so a refusal by identity is never pre-empted by a
+/// config that does not load. A local image's config is the one its identity
+/// names ([`crate::app::image_source::bind_local_image`]); a store image's is
+/// the store's config for the image ID resolved here, never for the
+/// reference resolved again.
+pub(crate) fn bind_image(
+    image_ref: &str,
+    check: impl FnOnce(&crate::app::manifest::Image) -> Result<(), Error>,
+) -> Result<
+    (
+        crate::app::manifest::Image,
+        crate::app::podman_store::ImageRunConfig,
+    ),
+    Error,
+> {
+    use crate::app::image_source::ImageSourceRef;
+
+    match crate::app::image_source::parse_image_source(image_ref) {
+        ImageSourceRef::Local { kind, path } => {
+            let (identity, config) =
+                crate::app::image_source::bind_local_image(kind, &path, |identity| {
+                    check(&image_from_local_identity(kind, identity)?)
+                })?;
+            Ok((image_from_local_identity(kind, &identity)?, config))
+        }
+        ImageSourceRef::BareRelative { kind, remainder } => Err(
+            crate::app::image_source::bare_relative_error(kind, &remainder),
+        ),
+        ImageSourceRef::StoreReference => {
+            let store = crate::app::podman_store::PodmanStore::probe()?.ok_or_else(|| {
+                Error::msg(format!(
+                    "cannot resolve image {image_ref:?}: no local podman store is available"
+                ))
+            })?;
+            let resolved = store.resolve(image_ref)?;
+            let image = image_from_resolved(image_ref, &resolved)?;
+            check(&image)?;
+            let config = store.config(&resolved)?;
+            Ok((image, config))
+        }
+    }
+}
+
 /// Compute the cache directory that holds materialized rootfs trees. Keyed by
 /// the SHA-256 of the complete image reference so distinct references cannot
 /// alias after filesystem sanitization.
@@ -303,6 +349,26 @@ fn rootfs_cache_dir(image_ref: &str) -> Result<PathBuf, Error> {
 /// exactly the key [`rootfs_cache_dir`] has always computed; the audited
 /// tree's key adds a third NUL-separated field, so the two never alias.
 fn rootfs_cache_dir_for(image_ref: &str, variant: RootfsVariant) -> Result<PathBuf, Error> {
+    Ok(hermit_cache_root()
+        .join(STORE_ROOTFS_DIR)
+        .join(rootfs_cache_key(image_ref, variant)))
+}
+
+/// The directory of store images' trees. Earlier Hermits kept every tree,
+/// store and local, in `oci-rootfs`; this Hermit never reads, writes or
+/// prunes that directory. The earlier Hermits' own prune keeps managing their
+/// trees there, so nothing this Hermit does can delete a tree an earlier
+/// Hermit uses, and the directory empties as those Hermits retire.
+const STORE_ROOTFS_DIR: &str = "oci-rootfs-store";
+
+/// The directory Hermit keeps its rootfs caches in: `hermit` under
+/// `$XDG_CACHE_HOME`, else under `$HOME/.cache`, else under the temp dir.
+/// A test may hold its own root in place of all three.
+fn hermit_cache_root() -> PathBuf {
+    #[cfg(test)]
+    if let Some(root) = crate::app::image_source::test_seam::cache_root() {
+        return root;
+    }
     let base = if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
         PathBuf::from(xdg)
     } else if let Ok(home) = std::env::var("HOME") {
@@ -310,6 +376,12 @@ fn rootfs_cache_dir_for(image_ref: &str, variant: RootfsVariant) -> Result<PathB
     } else {
         std::env::temp_dir()
     };
+    base.join("hermit")
+}
+
+/// The cache key of `image_ref`'s tree of `variant` (the basename of its
+/// cache entry).
+fn rootfs_cache_key(image_ref: &str, variant: RootfsVariant) -> String {
     // NUL-separate the two fields so no image reference can collide with a
     // different (reference, layout) pair by concatenation.
     let mut keyed = Vec::from(image_ref.as_bytes());
@@ -319,9 +391,17 @@ fn rootfs_cache_dir_for(image_ref: &str, variant: RootfsVariant) -> Result<PathB
         keyed.push(0);
         keyed.extend_from_slice(AUDITED_ROOTFS_LAYOUT.as_bytes());
     }
-    let key = Digest::new(&keyed).to_string();
-    Ok(base.join("hermit").join("oci-rootfs").join(key))
+    Digest::new(&keyed).to_string()
 }
+
+/// The directory of local images' trees, beside [`STORE_ROOTFS_DIR`].
+/// Earlier Hermits kept every tree in `oci-rootfs`, and their `hermit image
+/// prune` walks it without a lock. No earlier Hermit walks this directory, so
+/// none can reach a tree this Hermit publishes; and this Hermit never looks
+/// in `oci-rootfs`, so it never reuses a tree built before the verified layer
+/// copies existed. This Hermit prunes its two directories under their locks
+/// ([`prune_cache_dirs`]).
+const LOCAL_ROOTFS_DIR: &str = "oci-rootfs-local";
 
 /// The cache directory for a verified local-image identity
 /// (`oci-dir@sha256:...` / `docker-archive@sha256:...`). The key input is
@@ -329,9 +409,14 @@ fn rootfs_cache_dir_for(image_ref: &str, variant: RootfsVariant) -> Result<PathB
 /// reference cannot contain a NUL byte, so no raw store reference string
 /// (for example the literal `oci-dir@sha256:...`) can ever alias a local
 /// key. Store keys and the layout version mixed in by `rootfs_cache_dir`
-/// are unchanged.
+/// are unchanged. The entry lives in [`LOCAL_ROOTFS_DIR`].
 fn local_rootfs_cache_dir(identity: &str, variant: RootfsVariant) -> Result<PathBuf, Error> {
-    rootfs_cache_dir_for(&format!("\0hermit-local-image\0{identity}"), variant)
+    Ok(hermit_cache_root()
+        .join(LOCAL_ROOTFS_DIR)
+        .join(rootfs_cache_key(
+            &format!("\0hermit-local-image\0{identity}"),
+            variant,
+        )))
 }
 
 /// The cache directory for any `--image` value. Store references keep the
@@ -356,33 +441,93 @@ fn cache_dir_for(image_ref: &str, variant: RootfsVariant) -> Result<PathBuf, Err
 }
 
 /// Basenames under `base` whose readiness marker records a local-image
-/// identity. Local materializations are identified by that marker content
-/// and treated as live by prune, since no store listing can name them.
-fn local_live_keys_in(base: &Path) -> std::collections::BTreeSet<String> {
+/// identity ([`local_marker`]). Local materializations are identified by that
+/// marker content and treated as live by prune, since no store listing can
+/// name them. An entry whose marker exists but cannot be read is kept as
+/// well: prune fails closed ([`LocalMarker::Unreadable`]). `names` are the
+/// entries of `base`, read by the caller's one scan.
+fn local_live_keys(
+    base: &Path,
+    names: &[std::ffi::OsString],
+) -> std::collections::BTreeSet<String> {
     let mut keys = std::collections::BTreeSet::new();
-    let Ok(entries) = std::fs::read_dir(base) else {
-        return keys;
-    };
-    for entry in entries.flatten() {
-        let Ok(marker) = std::fs::read_to_string(ready_marker(&entry.path())) else {
-            continue;
-        };
-        let marker = marker.trim();
-        if marker.starts_with("oci-dir@sha256:") || marker.starts_with("docker-archive@sha256:") {
-            keys.insert(entry.file_name().to_string_lossy().into_owned());
+    for name in names {
+        match local_marker(&base.join(name)) {
+            LocalMarker::Local(_) | LocalMarker::Unreadable(_) => {
+                keys.insert(name.to_string_lossy().into_owned());
+            }
+            LocalMarker::NotLocal => {}
         }
     }
     keys
 }
 
-/// Basenames of cache entries still referenced by `live_refs`, for GC.
-/// Entries whose marker identifies a local image are live as well: prune
-/// has no store listing that could name them, and deleting a local cache
-/// merely forces a re-materialization from a source path a later run may
-/// still hold.
-pub(crate) fn live_cache_keys(
-    live_refs: &[String],
-) -> Result<std::collections::BTreeSet<String>, Error> {
+/// [`local_live_keys`] of every entry of `base`, for tests.
+#[cfg(test)]
+fn local_live_keys_in(base: &Path) -> std::collections::BTreeSet<String> {
+    let names: Vec<std::ffi::OsString> = std::fs::read_dir(base)
+        .map(|entries| entries.flatten().map(|entry| entry.file_name()).collect())
+        .unwrap_or_default();
+    local_live_keys(base, &names)
+}
+
+/// What a cache entry's readiness marker says, read once.
+enum LocalMarker {
+    /// A local image's identity (`oci-dir@sha256:...` or
+    /// `docker-archive@sha256:...`), the marker every local materialization
+    /// writes.
+    Local(String),
+    /// No marker (or no entry), or a marker that is not a local identity (a
+    /// store image's).
+    NotLocal,
+    /// A marker that exists but cannot be read. Every step that deletes keeps
+    /// such an entry: a publish refuses to replace it, and prune counts it
+    /// live.
+    Unreadable(std::io::Error),
+}
+
+/// Reads the readiness marker of the cache entry `cache`. A local marker is
+/// recognized as before: its trimmed text begins with a local identity.
+fn local_marker(cache: &Path) -> LocalMarker {
+    match std::fs::read(ready_marker(cache)) {
+        Ok(bytes) => std::str::from_utf8(&bytes)
+            .ok()
+            .map(str::trim)
+            .filter(|identity| {
+                identity.starts_with("oci-dir@sha256:")
+                    || identity.starts_with("docker-archive@sha256:")
+            })
+            .map_or(LocalMarker::NotLocal, |identity| {
+                LocalMarker::Local(identity.to_string())
+            }),
+        // No marker, or an entry that is not a directory, so it can hold none.
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                || err.raw_os_error() == Some(libc::ENOTDIR) =>
+        {
+            LocalMarker::NotLocal
+        }
+        Err(err) => LocalMarker::Unreadable(err),
+    }
+}
+
+/// Whether `cache` holds a ready tree of the local image `identity`: its
+/// marker is exactly that identity. Another identity's marker, or no marker,
+/// is not ready, so the tree is materialized again and the old entry is
+/// replaced when the new one is published. A marker that cannot be read is
+/// not ready either; the publish, which would delete the entry, keeps it and
+/// refuses instead ([`LocalMarker::Unreadable`]). Only this Hermit writes
+/// into [`LOCAL_ROOTFS_DIR`], and only trees built from verified layer
+/// copies ([`crate::app::image_source::PendingLocalImage::verify`]), so no
+/// tree built before those copies existed can be found there.
+fn local_tree_ready(cache: &Path, identity: &str) -> bool {
+    matches!(local_marker(cache), LocalMarker::Local(found) if found == identity)
+}
+
+/// Basenames of the store cache entries still referenced by `live_refs`, for
+/// GC. Local entries are live by their markers instead ([`local_live_keys`]):
+/// prune has no store listing that could name them.
+fn store_live_keys(live_refs: &[String]) -> Result<std::collections::BTreeSet<String>, Error> {
     let mut keys = std::collections::BTreeSet::new();
     for r in live_refs {
         // A live image keeps both of its trees: the plain one and, where an
@@ -394,13 +539,15 @@ pub(crate) fn live_cache_keys(
             }
         }
     }
-    if let Some(base) = cache_base()? {
-        keys.extend(local_live_keys_in(&base));
-    }
     Ok(keys)
 }
 
-/// The oci-rootfs cache base directory, when it exists.
+/// The local images' cache directory ([`LOCAL_ROOTFS_DIR`]), when it exists.
+pub(crate) fn local_cache_base() -> Option<PathBuf> {
+    Some(hermit_cache_root().join(LOCAL_ROOTFS_DIR)).filter(|p| p.is_dir())
+}
+
+/// The store images' cache directory ([`STORE_ROOTFS_DIR`]), when it exists.
 pub(crate) fn cache_base() -> Result<Option<PathBuf>, Error> {
     // Any ref works: only the parent of the keyed dir is wanted.
     let probe = rootfs_cache_dir("probe")?;
@@ -408,6 +555,83 @@ pub(crate) fn cache_base() -> Result<Option<PathBuf>, Error> {
         .parent()
         .map(|p| p.to_path_buf())
         .filter(|p| p.is_dir()))
+}
+
+/// [`prune_cache_dirs`] of the one directory `base`, for tests.
+#[cfg(test)]
+pub(crate) fn prune_cache_dir(
+    base: &Path,
+    live_refs: &[String],
+    remove: impl FnMut(&Path) -> Result<(), Error>,
+) -> Result<(usize, usize), Error> {
+    prune_cache_dirs(&[(base, live_refs)], remove)
+}
+
+/// Prunes the rootfs cache directories `dirs`, each with the store
+/// references that keep its entries live: every entry that is not live (a
+/// store key of its references, or a local entry by its marker,
+/// [`local_live_keys`]) is handed to `remove`, except an in-progress local
+/// materialization staging directory, which is not an unreferenced cache (its
+/// owner cleans it up). Returns how many entries were handed to `remove` and
+/// how many keys were live.
+///
+/// It plans, then deletes. Every directory is locked ([`CacheDirLock`]), then
+/// read in one complete scan, and every entry is judged from that scan,
+/// before anything is removed: any error reading any directory aborts the
+/// whole prune with nothing removed. The locks are held through the last
+/// removal. A ready local tree reaches the final location only through a
+/// publish under its directory's lock, so no entry judged unreferenced here
+/// can become a ready tree before it is removed.
+pub(crate) fn prune_cache_dirs(
+    dirs: &[(&Path, &[String])],
+    mut remove: impl FnMut(&Path) -> Result<(), Error>,
+) -> Result<(usize, usize), Error> {
+    let mut _pruning = Vec::with_capacity(dirs.len());
+    for (base, _) in dirs {
+        _pruning.push(lock_cache_dir(base)?);
+    }
+    let mut doomed = Vec::new();
+    let mut live = 0usize;
+    for (base, live_refs) in dirs {
+        let mut names = Vec::new();
+        let scan = |err: std::io::Error| {
+            Error::from(err).context(format!(
+                "Failed to read rootfs cache dir {}; nothing was pruned",
+                base.display()
+            ))
+        };
+        for entry in read_cache_dir(base).map_err(scan)? {
+            names.push(entry.map_err(scan)?.file_name());
+        }
+        let mut keys = store_live_keys(live_refs)?;
+        keys.extend(local_live_keys(base, &names));
+        live += keys.len();
+        for name in names {
+            let text = name.to_string_lossy();
+            if !keys.contains(text.as_ref()) && !text.contains(".staging-") {
+                doomed.push(base.join(&name));
+            }
+        }
+    }
+    let mut removed = 0usize;
+    for path in &doomed {
+        #[cfg(test)]
+        crate::app::image_source::test_seam::before_clear(path);
+        remove(path)?;
+        removed += 1;
+    }
+    Ok((removed, live))
+}
+
+/// Reads the rootfs cache directory `base` (a test can make the read fail).
+fn read_cache_dir(base: &Path) -> std::io::Result<std::fs::ReadDir> {
+    #[cfg(test)]
+    if crate::app::image_source::test_seam::scan_fails() {
+        return Err(std::io::Error::other(
+            "injected cache directory scan failure",
+        ));
+    }
+    std::fs::read_dir(base)
 }
 
 /// A rootfs is considered already materialized if the marker file is present.
@@ -549,6 +773,37 @@ pub(crate) fn read_image_config(image_ref: &str) -> Result<ImageConfig, Error> {
         return Ok(in_root);
     }
     Ok(ImageConfig::default())
+}
+
+/// The text of a materialized tree's Env file for `config`.
+fn env_text(config: &crate::app::podman_store::ImageRunConfig) -> String {
+    config
+        .env
+        .iter()
+        .map(|(k, v)| format!("{k}={v}\n"))
+        .collect()
+}
+
+/// The text of a materialized tree's WorkingDir file for `config`.
+fn workdir_text(config: &crate::app::podman_store::ImageRunConfig) -> String {
+    config
+        .workdir
+        .as_deref()
+        .map(|w| format!("{w}\n"))
+        .unwrap_or_default()
+}
+
+/// `config`'s Env and WorkingDir as a run reads them back from a
+/// materialized tree's config files ([`read_image_config`]), so that a run
+/// holding the config it bound sees exactly what a run reading those files
+/// sees. Cmd and Entrypoint are carried as they are.
+pub(crate) fn persisted_view(config: &crate::app::podman_store::ImageRunConfig) -> ImageConfig {
+    ImageConfig {
+        env: parse_env(&env_text(config)),
+        workdir: parse_workdir(&workdir_text(config)),
+        cmd: config.cmd.clone(),
+        entrypoint: config.entrypoint.clone(),
+    }
 }
 
 fn parse_env(contents: &str) -> Vec<(String, String)> {
@@ -757,6 +1012,49 @@ fn remove_tree(path: &Path) {
     }
 }
 
+/// An exclusive `flock` on the rootfs cache directory (the cache entries'
+/// parent), held by a local-image publish from its readiness check through
+/// the rename into place. Every such publish re-checks readiness under it
+/// and clears only an entry that is not a ready tree; and since a ready tree
+/// reaches the final location only through such a publish, none can appear
+/// between that check and the clear. A ready tree is therefore never deleted
+/// by a publish. Prune holds it from its live set through its last removal
+/// ([`prune_cache_dirs`]), so prune never removes one either. Released when
+/// dropped, and by the kernel if the process dies.
+struct CacheDirLock {
+    _held: std::fs::File,
+}
+
+/// Takes [`CacheDirLock`] on `base`, waiting for any other holder. A failure
+/// to open or lock refuses the publish (or prune) rather than racing it.
+fn lock_cache_dir(base: &Path) -> Result<CacheDirLock, Error> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(base)
+        .with_context(|| {
+            format!(
+                "Failed to open rootfs cache dir {} to lock it",
+                base.display()
+            )
+        })?;
+    loop {
+        // SAFETY: the descriptor is open for the duration of the call.
+        if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(CacheDirLock { _held: dir });
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(Error::from(err).context(format!(
+                "Failed to lock rootfs cache dir {}",
+                base.display()
+            )));
+        }
+    }
+}
+
 /// Materialize a local image input (`oci-dir:`/`docker-archive:`) into the
 /// rootfs cache, keyed by its verified content identity; podman is never
 /// invoked on this path.
@@ -777,7 +1075,16 @@ fn remove_tree(path: &Path) {
 /// therefore leaves only a staging directory — cleaned up on entry — and
 /// never a partial, possibly `0555`-locked tree at the final location.
 /// If a concurrent materializer publishes the same identity first, the
-/// completed tree is reused and the staging copy is discarded.
+/// completed tree is reused and the staging copy is discarded. The publish
+/// (readiness check, clearing a stale entry, rename) runs under
+/// [`CacheDirLock`], so a concurrent winner is never cleared.
+///
+/// Readiness is a marker naming exactly this identity ([`local_tree_ready`]),
+/// checked on the initial hit and on both concurrent-winner branches. This
+/// covers local `oci-dir:` and `docker-archive:` images in both cache
+/// variants (plain and audited), which share [`materialize_local_at`]. The
+/// podman-store path keeps its own marker: podman verifies the layers of its
+/// own store, and that path does not apply local layer blobs.
 fn materialize_via_local_source(
     kind: crate::app::image_source::LocalImageKind,
     path: &Path,
@@ -794,6 +1101,22 @@ fn materialize_via_local_source(
     )
 }
 
+/// A staging tree, removed when this value is dropped unless it was
+/// published: on every path out of a materialization, error and panic
+/// included, nothing of it is left behind.
+struct StagingTree {
+    path: PathBuf,
+    published: bool,
+}
+
+impl Drop for StagingTree {
+    fn drop(&mut self) {
+        if !self.published {
+            remove_tree(&self.path);
+        }
+    }
+}
+
 /// [`materialize_via_local_source`] with the cache directory given, adding
 /// the layer bytes it hashes to `hashed` (none on a cache hit).
 fn materialize_local_at(
@@ -806,7 +1129,7 @@ fn materialize_local_at(
     let image_identity = pending.identity();
     let identity = Some(image_from_local_identity(kind, &image_identity)?);
     let rootfs = cache.join("rootfs");
-    if ready_marker(cache).exists() {
+    if local_tree_ready(cache, &image_identity) {
         tracing::info!(
             "Reusing cached OCI rootfs for {} at {}",
             image_identity,
@@ -847,64 +1170,68 @@ fn materialize_local_at(
             }
         }
     }
-    // A miss: verify every layer before anything is created or applied.
+    // A miss: verify every layer before anything is created or applied. The
+    // verified image's layers are Hermit's own private copies, written by
+    // that one verifying read; only they are applied, so no byte of the
+    // image's own blobs is read again.
     let loaded = pending.verify(hashed)?;
     std::fs::create_dir_all(&base)
         .with_context(|| format!("Failed to create rootfs cache dir {}", base.display()))?;
-    let staging = base.join(format!("{key}.staging-{my_pid}"));
-    let staging_rootfs = staging.join("rootfs");
-    let apply = (|| -> Result<(), Error> {
-        tracing::info!("Materializing OCI rootfs for {}", loaded.identity);
-        std::fs::create_dir_all(&staging_rootfs).with_context(|| {
-            format!(
-                "Failed to create rootfs staging dir {}",
-                staging_rootfs.display()
-            )
-        })?;
-        crate::app::image_source::apply_layers(&loaded, &staging_rootfs)?;
-        finish_materialized_rootfs(&staging, &staging_rootfs, &loaded.config, variant)?;
-        std::fs::write(ready_marker(&staging), loaded.identity.as_bytes())
-            .context("Failed to write OCI rootfs readiness marker")?;
-        Ok(())
-    })();
-    if let Err(e) = apply {
-        remove_tree(&staging);
-        return Err(e);
+    let mut staging = StagingTree {
+        path: base.join(format!("{key}.staging-{my_pid}")),
+        published: false,
+    };
+    let staging_rootfs = staging.path.join("rootfs");
+    tracing::info!("Materializing OCI rootfs for {}", loaded.identity);
+    std::fs::create_dir_all(&staging_rootfs).with_context(|| {
+        format!(
+            "Failed to create rootfs staging dir {}",
+            staging_rootfs.display()
+        )
+    })?;
+    crate::app::image_source::apply_layers(&loaded, &staging_rootfs)?;
+    finish_materialized_rootfs(&staging.path, &staging_rootfs, &loaded.config, variant)?;
+    std::fs::write(ready_marker(&staging.path), loaded.identity.as_bytes())
+        .context("Failed to write OCI rootfs readiness marker")?;
+    // Publish, under the cache dir lock: the readiness check, the clear and
+    // the rename are one step for every publisher of this cache. A complete
+    // tree of this identity that appeared meanwhile (a concurrent
+    // materializer) wins. An entry whose marker cannot be read is kept, and
+    // the publish refused. Any other final entry is cleared to unblock the
+    // rename: it can only be a leftover from before staging existed, because
+    // this path never writes to the final location directly.
+    let published = MaterializedRootfs {
+        path: rootfs,
+        identity,
+    };
+    let _publishing = lock_cache_dir(&base)?;
+    match local_marker(cache) {
+        LocalMarker::Local(found) if found == loaded.identity => return Ok(published),
+        LocalMarker::Unreadable(err) => {
+            return Err(Error::from(err).context(format!(
+                "Cannot read the readiness marker of the cached rootfs {}: Hermit keeps that \
+                 entry and does not replace it. Remove it by hand if it is not wanted.",
+                cache.display()
+            )));
+        }
+        LocalMarker::Local(_) | LocalMarker::NotLocal => {}
     }
-    // Publish. A complete tree that appeared meanwhile (concurrent
-    // materializer) wins; an incomplete final entry can only be a leftover
-    // from before staging existed, because this path never writes to the
-    // final location directly, so it is cleared to unblock the rename.
-    if ready_marker(cache).exists() {
-        remove_tree(&staging);
-        return Ok(MaterializedRootfs {
-            path: rootfs,
-            identity,
-        });
-    }
+    #[cfg(test)]
+    crate::app::image_source::test_seam::before_clear(cache);
     if std::fs::symlink_metadata(cache).is_ok() {
         remove_tree(cache);
     }
-    match std::fs::rename(&staging, cache) {
-        Ok(()) => Ok(MaterializedRootfs {
-            path: rootfs,
-            identity,
-        }),
-        Err(rename_err) => {
-            if ready_marker(cache).exists() {
-                remove_tree(&staging);
-                Ok(MaterializedRootfs {
-                    path: rootfs,
-                    identity,
-                })
-            } else {
-                Err(Error::from(rename_err).context(format!(
-                    "Failed to move materialized rootfs for {} into place at {}",
-                    loaded.identity,
-                    cache.display()
-                )))
-            }
+    match std::fs::rename(&staging.path, cache) {
+        Ok(()) => {
+            staging.published = true;
+            Ok(published)
         }
+        Err(_) if local_tree_ready(cache, &loaded.identity) => Ok(published),
+        Err(rename_err) => Err(Error::from(rename_err).context(format!(
+            "Failed to move materialized rootfs for {} into place at {}",
+            loaded.identity,
+            cache.display()
+        ))),
     }
 }
 
@@ -1089,16 +1416,8 @@ fn finish_materialized_rootfs(
             .with_context(|| format!("Failed to create /dev symlink {link}"))?;
     }
     // Persist the image config beside and inside the rootfs, as a container runtime does, so later runs never re-read the store for Env/WorkingDir.
-    let env_text: String = config
-        .env
-        .iter()
-        .map(|(k, v)| format!("{k}={v}\n"))
-        .collect();
-    let workdir_text: String = config
-        .workdir
-        .as_deref()
-        .map(|w| format!("{w}\n"))
-        .unwrap_or_default();
+    let env_text = env_text(config);
+    let workdir_text = workdir_text(config);
     std::fs::write(env_file(cache), &env_text).context("Failed to write OCI env file")?;
     std::fs::write(workdir_file(cache), &workdir_text)
         .context("Failed to write OCI workdir file")?;
@@ -1180,7 +1499,10 @@ fn apply_overlay_layer(layer: &Path, rootfs: &Path) -> Result<(), Error> {
     let started = std::time::Instant::now();
     let mut attempt = 0;
     loop {
-        let output = Command::new("podman")
+        let mut command = Command::new("podman");
+        #[cfg(test)]
+        crate::app::podman_store::isolate_for_test(&mut command);
+        let output = command
             .args(["unshare", "cp", "-a"])
             .arg(format!("{}/.", layer.display()))
             .arg(format!("{}/", rootfs.display()))
@@ -1341,6 +1663,9 @@ mod tests {
 
     #[test]
     fn canonical_ref_falls_back_for_unresolvable_references() {
+        // It reaches podman: keep podman's storage in this test's own folder.
+        let isolated_home = tempfile::tempdir().expect("an isolated cache root and podman home");
+        let _isolated = crate::app::image_source::test_seam::cache_root_at(isolated_home.path());
         // No store holds this reference, so resolution cannot succeed and the
         // buildah pull-on-first-use spelling must survive unchanged.
         assert_eq!(
@@ -1594,6 +1919,9 @@ mod tests {
 
     #[test]
     fn resolved_identity_refuses_bare_relative_and_unresolved_store_refs() {
+        // It reaches podman: keep podman's storage in this test's own folder.
+        let isolated_home = tempfile::tempdir().expect("an isolated cache root and podman home");
+        let _isolated = crate::app::image_source::test_seam::cache_root_at(isolated_home.path());
         let bare = resolved_image_identity("oci-dir:my-image").unwrap_err();
         assert!(format!("{bare:#}").contains("./my-image"), "{bare:#}");
         let missing = resolved_image_identity("localhost.invalid/muse-prov/missing:1").unwrap_err();
@@ -2051,5 +2379,429 @@ mod tests {
                 "{what}: only the live materializer's staging may remain"
             );
         }
+    }
+}
+
+/// Controls for the local cache: a materialization publishes a tree only
+/// under the cache dir lock, never clears a ready tree another materializer
+/// published, keeps an entry whose marker cannot be read, and reuses a ready
+/// tree as is; prune plans before it deletes, under the same lock.
+#[cfg(test)]
+mod layer_proof_tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::app::image_source::LayerHashCount;
+    use crate::app::image_source::LocalImageKind;
+    use crate::app::image_source::PendingLocalImage;
+    use crate::app::image_source::test_seam;
+    use crate::app::image_source::test_support::one_file_layer;
+    use crate::app::image_source::test_support::write_oci_dir;
+
+    /// What a materialization left in `base`, the cache entries' parent.
+    fn left_in(base: &Path) -> Vec<String> {
+        std::fs::read_dir(base)
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// An oci-dir image of one layer holding `verified`, opened: its index,
+    /// manifest and config are verified, and its layer is left for the
+    /// materialization to verify.
+    fn opened_image(tmp: &Path) -> PendingLocalImage {
+        let dir = tmp.join("oci");
+        write_oci_dir(
+            &dir,
+            &one_file_layer("verified", b"the verified layer"),
+            serde_json::json!({}),
+        );
+        crate::app::image_source::open_local_image(LocalImageKind::OciDir, &dir).unwrap()
+    }
+
+    /// [`materialize_local_at`] of `pending` at `cache`, as a plain tree.
+    fn materialize(pending: PendingLocalImage, cache: &Path) -> Result<MaterializedRootfs, Error> {
+        materialize_local_at(
+            LocalImageKind::OciDir,
+            pending,
+            cache,
+            RootfsVariant::Plain,
+            &mut LayerHashCount::default(),
+        )
+    }
+
+    /// A cache entry at `cache` holding a tree with `stale` in it, under the
+    /// readiness marker `marker`, or under none.
+    fn cached_entry(cache: &Path, marker: Option<&str>) {
+        std::fs::create_dir_all(cache.join("rootfs")).unwrap();
+        std::fs::write(cache.join("rootfs").join("stale"), b"an older tree").unwrap();
+        if let Some(marker) = marker {
+            std::fs::write(ready_marker(cache), marker).unwrap();
+        }
+    }
+
+    /// Control (d), by name: a file put in the copy's place between its two
+    /// passes is never applied; the second pass reads the copy it opened.
+    #[test]
+    fn a_copy_replaced_between_its_passes_is_not_what_is_applied() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pending = opened_image(tmp.path());
+        let _hook = test_seam::between_passes_hook(|copy: &Path| {
+            let replacement = copy.with_extension("replacement");
+            std::fs::write(
+                &replacement,
+                one_file_layer("swapped", b"not the verified layer"),
+            )
+            .unwrap();
+            std::fs::rename(&replacement, copy).unwrap();
+        });
+        let base = tmp.path().join("cache");
+        let materialized = materialize(pending, &base.join("entry")).unwrap();
+        assert_eq!(
+            std::fs::read(materialized.path.join("verified")).unwrap(),
+            b"the verified layer"
+        );
+        assert!(
+            !materialized.path.join("swapped").exists(),
+            "the file put in the copy's place was applied"
+        );
+    }
+
+    /// A stand-in for a concurrent materializer of `identity`, acting at the
+    /// point between a negative check of a final cache entry and its
+    /// clearing. It publishes as every publisher does: holding the lock on
+    /// `cache_dir` (tried here without waiting), it re-checks the entry and,
+    /// finding it not ready, clears it and renames its ready `tree` into
+    /// place. It records whether it found the lock held, and so published
+    /// nothing, or published.
+    struct StandIn {
+        found_held: std::rc::Rc<std::cell::Cell<bool>>,
+        published: std::rc::Rc<std::cell::Cell<bool>>,
+        _hook: test_seam::Guard,
+    }
+
+    fn stand_in(cache_dir: &Path, tree: &Path, identity: &str) -> StandIn {
+        use std::os::fd::AsRawFd;
+        let found_held = std::rc::Rc::new(std::cell::Cell::new(false));
+        let published = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (held, meanwhile) = (found_held.clone(), published.clone());
+        let (cache_dir, tree, identity) = (
+            cache_dir.to_path_buf(),
+            tree.to_path_buf(),
+            identity.to_string(),
+        );
+        let hook = test_seam::before_clear_hook(move |entry: &Path| {
+            let dir = std::fs::File::open(&cache_dir).unwrap();
+            // SAFETY: the descriptor is open for the duration of the call.
+            if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                let err = std::io::Error::last_os_error();
+                assert_eq!(err.raw_os_error(), Some(libc::EWOULDBLOCK), "{err}");
+                held.set(true);
+                return;
+            }
+            if local_tree_ready(entry, &identity) {
+                return;
+            }
+            remove_tree(entry);
+            std::fs::rename(&tree, entry).unwrap();
+            meanwhile.set(true);
+        });
+        StandIn {
+            found_held,
+            published,
+            _hook: hook,
+        }
+    }
+
+    /// A completed, ready tree for `identity` at `tree`, as a concurrent
+    /// materializer's staging holds it just before its rename; returns its
+    /// inode.
+    fn ready_tree(tree: &Path, identity: &str) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::create_dir_all(tree.join("rootfs")).unwrap();
+        std::fs::write(tree.join("rootfs").join("verified"), b"the verified layer").unwrap();
+        std::fs::write(ready_marker(tree), identity).unwrap();
+        std::fs::metadata(tree).unwrap().ino()
+    }
+
+    /// The inode of the entry at `path`, if there is one.
+    fn inode_at(path: &Path) -> Option<u64> {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).map(|meta| meta.ino()).ok()
+    }
+
+    /// Control (b): a concurrent materializer of the same image that
+    /// publishes its ready tree after this publish's readiness check found
+    /// the entry not ready is never deleted by this publish's clear. Where
+    /// nothing holds the cache dir lock across that point, the stand-in
+    /// publishes there and the clear deletes its tree. Where the publish
+    /// holds it, the stand-in finds it held and publishes nothing; it would
+    /// take the lock afterwards and find a ready tree.
+    #[test]
+    fn a_ready_tree_published_after_the_readiness_check_is_never_cleared() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pending = opened_image(tmp.path());
+        let identity = pending.identity();
+        let base = tmp.path().join("cache");
+        let cache = base.join("entry");
+        // An incomplete leftover (no marker), so the publish's readiness
+        // check is negative.
+        cached_entry(&cache, None);
+        let winner = tmp.path().join("winner");
+        let winner_inode = ready_tree(&winner, &identity);
+        let other = stand_in(&base, &winner, &identity);
+        let materialized = materialize(pending, &cache).unwrap();
+        if other.published.get() {
+            assert_eq!(
+                inode_at(&cache),
+                Some(winner_inode),
+                "the concurrent winner was deleted by the clear"
+            );
+        }
+        assert!(
+            other.found_held.get(),
+            "the publish did not hold the cache dir lock between its check and its clear"
+        );
+        assert!(winner.exists(), "the stand-in's tree was taken");
+        assert!(local_tree_ready(&cache, &identity));
+        assert!(!materialized.path.join("stale").exists());
+        assert_eq!(
+            std::fs::read(materialized.path.join("verified")).unwrap(),
+            b"the verified layer"
+        );
+    }
+
+    /// Control (b), prune: a ready tree published into an entry after prune
+    /// judged it unreferenced (it has no marker) is never removed by that
+    /// prune. Where prune does not hold the cache dir lock between its
+    /// judgement and its removal, the stand-in publishes there and prune
+    /// removes the ready tree. Where it does, the stand-in finds it held and
+    /// publishes nothing, and prune removes the leftover entry.
+    #[test]
+    fn prune_never_removes_a_ready_tree_published_after_its_judgement() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().join("cache");
+        let entry = base.join("entry");
+        let identity = "oci-dir@sha256:abc";
+        cached_entry(&entry, None);
+        let winner = tmp.path().join("winner");
+        let winner_inode = ready_tree(&winner, identity);
+        let other = stand_in(&base, &winner, identity);
+        let (removed, _) = prune_cache_dir(&base, &[], |path| {
+            remove_tree(path);
+            Ok(())
+        })
+        .unwrap();
+        if other.published.get() {
+            assert_eq!(
+                inode_at(&entry),
+                Some(winner_inode),
+                "prune removed a ready tree published after it judged the entry unreferenced"
+            );
+        }
+        assert!(
+            other.found_held.get(),
+            "prune did not hold the cache dir lock between its judgement and its removal"
+        );
+        assert_eq!(removed, 1);
+        assert!(!entry.exists(), "the leftover entry was not pruned");
+        assert!(winner.exists(), "the stand-in's tree was taken");
+    }
+
+    /// Control (1), the layout: the prune of a released Hermit walks
+    /// `hermit/oci-rootfs` under the cache root (as released code builds it),
+    /// takes no lock, skips staging, and keeps only entries whose marker
+    /// begins with a local identity. Local trees of this Hermit live in
+    /// their own directory, so that prune, run exactly so over a temp dir
+    /// laid out as the real cache is, never sees them, in either variant.
+    #[test]
+    fn a_released_prune_never_reaches_a_local_tree() {
+        let identity =
+            "oci-dir@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let root_real = hermit_cache_root();
+        let walked_real = root_real.join("oci-rootfs");
+        let tmp = tempfile::TempDir::new().unwrap();
+        let walked = tmp
+            .path()
+            .join(walked_real.strip_prefix(&root_real).unwrap());
+        std::fs::create_dir_all(&walked).unwrap();
+        let mut local = Vec::new();
+        for variant in [RootfsVariant::Plain, RootfsVariant::Audited] {
+            let real = local_rootfs_cache_dir(identity, variant).unwrap();
+            assert!(
+                !real.starts_with(&walked_real),
+                "a local tree's entry {} is under the directory a released prune walks",
+                real.display()
+            );
+            let entry = tmp.path().join(real.strip_prefix(&root_real).unwrap());
+            cached_entry(&entry, Some(identity));
+            local.push(entry);
+        }
+        // The released prune, over the directory it walks.
+        for entry in std::fs::read_dir(&walked).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let marker = std::fs::read_to_string(ready_marker(&path)).unwrap_or_default();
+            if marker.starts_with("oci-dir@sha256:")
+                || marker.starts_with("docker-archive@sha256:")
+                || name.contains(".staging-")
+            {
+                continue;
+            }
+            remove_tree(&path);
+        }
+        for entry in &local {
+            assert!(
+                local_tree_ready(entry, identity),
+                "a released prune removed the local tree {}",
+                entry.display()
+            );
+        }
+    }
+
+    /// Control (2), prune: an entry whose readiness marker exists but cannot
+    /// be read is kept. The marker here is a directory, so reading it fails
+    /// for every user, root included.
+    #[test]
+    fn prune_keeps_an_entry_whose_marker_cannot_be_read() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().join("cache");
+        let entry = base.join("entry");
+        std::fs::create_dir_all(entry.join("rootfs")).unwrap();
+        std::fs::create_dir_all(ready_marker(&entry)).unwrap();
+        let (removed, _) = prune_cache_dir(&base, &[], |path| {
+            remove_tree(path);
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            entry.join("rootfs").is_dir(),
+            "prune removed an entry whose marker could not be read"
+        );
+        assert_eq!(removed, 0);
+    }
+
+    /// Control (2), publish: a publish that finds, at the final location, an
+    /// entry whose readiness marker exists but cannot be read keeps that
+    /// entry and refuses, naming it, rather than clearing and replacing it.
+    #[test]
+    fn a_publish_keeps_an_entry_whose_marker_cannot_be_read() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pending = opened_image(tmp.path());
+        let base = tmp.path().join("cache");
+        let cache = base.join("entry");
+        std::fs::create_dir_all(cache.join("rootfs")).unwrap();
+        std::fs::write(cache.join("rootfs").join("stale"), b"an older tree").unwrap();
+        std::fs::create_dir_all(ready_marker(&cache)).unwrap();
+        let err = materialize(pending, &cache)
+            .err()
+            .expect("a publish replaced an entry whose marker could not be read");
+        assert!(
+            cache.join("rootfs").join("stale").exists(),
+            "the entry whose marker could not be read was cleared"
+        );
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Cannot read the readiness marker"), "{msg}");
+        assert!(msg.contains(&cache.display().to_string()), "{msg}");
+        assert_eq!(left_in(&base), vec!["entry".to_string()]);
+    }
+
+    /// Control (hold 1): this Hermit never deletes in the legacy directory,
+    /// `hermit/oci-rootfs`, where earlier Hermits keep their trees. Trees of
+    /// every kind there (a store image's, a local image's under its identity
+    /// marker, and a stray entry) survive this Hermit's prune of each
+    /// directory it prunes: the store trees' (the parent of
+    /// `rootfs_cache_dir("probe")`) and the local trees'. The directories are
+    /// laid out under a temp dir exactly as the real cache is.
+    #[test]
+    fn prune_never_deletes_in_the_legacy_directory() {
+        let identity =
+            "oci-dir@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let root_real = hermit_cache_root();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let at = |real: &Path| tmp.path().join(real.strip_prefix(&root_real).unwrap());
+        let legacy = tmp.path().join("oci-rootfs");
+        let earlier = [
+            ("store", Some("an earlier Hermit's store tree")),
+            ("legacylocal", Some(identity)),
+            ("stray", None),
+        ];
+        for (name, marker) in earlier {
+            cached_entry(&legacy.join(name), marker);
+        }
+        let store_dir = at(rootfs_cache_dir("probe").unwrap().parent().unwrap());
+        let local_dir = at(local_rootfs_cache_dir(identity, RootfsVariant::Plain)
+            .unwrap()
+            .parent()
+            .unwrap());
+        for dir in [&store_dir, &local_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+            prune_cache_dir(dir, &[], |path| {
+                remove_tree(path);
+                Ok(())
+            })
+            .unwrap();
+        }
+        for (name, _) in earlier {
+            assert!(
+                legacy.join(name).join("rootfs").is_dir(),
+                "this Hermit's prune deleted {name} in the legacy directory"
+            );
+        }
+    }
+
+    /// Control (hold 2): a prune whose first directory scan fails removes
+    /// nothing and fails. The scan is made to fail through the test seam;
+    /// without one complete scan before any removal, the failed first scan
+    /// leaves the live set empty and a later scan removes every entry, a
+    /// ready local tree included.
+    #[test]
+    fn prune_removes_nothing_when_its_first_scan_fails() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().join("cache");
+        let entries = [("local", Some("oci-dir@sha256:abc")), ("leftover", None)];
+        for (name, marker) in entries {
+            cached_entry(&base.join(name), marker);
+        }
+        let _fail = test_seam::fail_scans(1);
+        let pruned = prune_cache_dir(&base, &[], |path| {
+            remove_tree(path);
+            Ok(())
+        });
+        for (name, _) in entries {
+            assert!(
+                base.join(name).join("rootfs").is_dir(),
+                "a prune whose first scan failed removed {name}"
+            );
+        }
+        assert!(
+            pruned.is_err(),
+            "a prune whose first scan failed reported success"
+        );
+    }
+
+    /// An entry whose marker is the image's identity is reused as is, and its
+    /// layers are never read: the opened image is never verified.
+    #[test]
+    fn a_ready_entry_is_reused() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pending = opened_image(tmp.path());
+        let identity = pending.identity();
+        let cache = tmp.path().join("cache").join("entry");
+        cached_entry(&cache, Some(&identity));
+        let mut hashed = LayerHashCount::default();
+        let materialized = materialize_local_at(
+            LocalImageKind::OciDir,
+            pending,
+            &cache,
+            RootfsVariant::Plain,
+            &mut hashed,
+        )
+        .unwrap();
+        assert!(materialized.path.join("stale").exists());
+        assert_eq!(hashed, LayerHashCount::default());
     }
 }

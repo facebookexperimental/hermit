@@ -305,7 +305,8 @@ impl Scheduler {
     /// `Name:` line is the leader's `comm`, which need not be UTF-8,
     /// and only the ASCII signal lines are parsed from it.
     fn shared_pending_from_status_file(process: DetPid) -> Option<u64> {
-        let status = std::fs::read(format!("/proc/{}/status", process.as_raw())).ok()?;
+        let status =
+            crate::syscalls::read_proc_status(reverie::Pid::from_raw(process.as_raw()), None)?;
         crate::syscalls::KernelSignalState::parse_bytes(&status).map(|state| state.shared_pending)
     }
 
@@ -548,6 +549,71 @@ mod tests {
         assert_eq!(pending, Some(0));
     }
 
+    /// The production process-status read goes through the
+    /// kept-descriptor cache: with keeping enabled in this test
+    /// thread, reading a forked child's shared pending set keeps
+    /// its process entry (the sentinel tid 0), and a second read
+    /// still answers. The key is the child's private pid, never
+    /// this test process's: another status test keeps and forgets
+    /// `(getpid(), 0)` in the same process-global map, and sharing
+    /// that key could make this kept assertion pass or fail on
+    /// the other test's timing alone. Reverting this site to a
+    /// plain path read would fail the kept assertion here.
+    #[test]
+    fn the_production_shared_pending_read_keeps_the_process_status_file() {
+        std::thread::spawn(|| {
+            crate::syscalls::keep_status_files_open();
+            let mut fds = [0; 2];
+            assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+            // SAFETY: the child only reports and pauses; the parent
+            // kills and reaps it on every path.
+            let child = unsafe { libc::fork() };
+            assert!(child >= 0);
+            if child == 0 {
+                unsafe {
+                    let ready: u8 = b'R';
+                    let _ = libc::write(fds[1], &ready as *const u8 as *const libc::c_void, 1);
+                    loop {
+                        libc::pause();
+                    }
+                }
+            }
+            let mut report: u8 = 0;
+            let read = unsafe {
+                libc::close(fds[1]);
+                libc::read(fds[0], &mut report as *mut u8 as *mut libc::c_void, 1)
+            };
+            let child_pid = DetPid::from_raw(child);
+            let outcome = (|| -> Result<(), String> {
+                if read != 1 || report != b'R' {
+                    return Err("the forked child never reported ready".into());
+                }
+                if Scheduler::shared_pending_from_status_file(child_pid).is_none() {
+                    return Err("the first shared-pending read did not answer".into());
+                }
+                if !crate::syscalls::status_file_kept_for_test(
+                    reverie::Pid::from_raw(child),
+                    reverie::Pid::from_raw(0),
+                ) {
+                    return Err("the shared-pending read kept no process status file".into());
+                }
+                if Scheduler::shared_pending_from_status_file(child_pid).is_none() {
+                    return Err("the second shared-pending read did not answer".into());
+                }
+                Ok(())
+            })();
+            crate::syscalls::forget_thread_status(reverie::Pid::from_raw(child));
+            unsafe {
+                libc::kill(child, libc::SIGKILL);
+                libc::waitpid(child, std::ptr::null_mut(), 0);
+                libc::close(fds[0]);
+            }
+            outcome.unwrap();
+        })
+        .join()
+        .unwrap();
+    }
+
     /// A traced scheduler with one single-threaded process 100 whose
     /// periodic 1 ms ITIMER_REAL first expires at 1 ms, and whose leader
     /// neither blocks nor ignores SIGALRM.
@@ -577,6 +643,7 @@ mod tests {
             at(PERIOD),
             at(PERIOD),
             Signal::SIGALRM,
+            None,
         );
         (scheduler, process, leader)
     }
@@ -805,6 +872,7 @@ mod tests {
             at(PERIOD),
             at(PERIOD),
             Signal::SIGALRM,
+            None,
         );
         assert_eq!((old, interval), (LogicalTime::ZERO, at(PERIOD)));
     }
@@ -1022,6 +1090,7 @@ mod tests {
             Some(at(1_500_000)),
             LogicalTime::ZERO,
             Signal::SIGALRM.into(),
+            None,
         );
         pop_at(&mut scheduler, 1_500_000);
         assert_eq!(

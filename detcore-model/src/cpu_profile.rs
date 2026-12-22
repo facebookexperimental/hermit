@@ -36,17 +36,19 @@ pub enum CpuProfile {
     X86_64V2,
     /// The pre-psABI x86-64-v2 table (a Broadwell-era capture that
     /// also advertises AVX, BMI1, HLE, AVX2, BMI2, RTM and ADX;
-    /// facebookexperimental/hermit#124), kept bit-for-bit so stored
-    /// documents rerun against the CPU they ran with. No serialized
-    /// form written before the split names it: recording metadata of
-    /// that era says `x86-64-v2` (or nothing) and is migrated here by
-    /// recording version at load, although replay refuses such a
-    /// recording by its version since recording version 0x1aa. Its
-    /// public name, `x86-64-v2-legacy`, is what documents a migrated
-    /// run writes carry, so a rerun presents this table by name; it
-    /// may also be named explicitly to rerun what a pre-split document
-    /// ran. Never recorded (recording refuses it) and never chosen by
-    /// auto: resolution chooses it only for a pre-split document,
+    /// facebookexperimental/hermit#124), kept bit-for-bit so a
+    /// pre-split run document reruns against the CPU it ran with. No
+    /// serialized form written before the split names it: recording
+    /// metadata of that era says `x86-64-v2` (or nothing) and is
+    /// migrated here by recording version at load, but replay
+    /// refuses every recording of that era by its version (since
+    /// recording version 0x1aa) before any guest runs, so no replay
+    /// presents this table. Its public name, `x86-64-v2-legacy`, is
+    /// what documents a migrated run writes carry, so a rerun
+    /// presents this table by name; it may also be named explicitly
+    /// to rerun what a pre-split document ran. Never recorded
+    /// (recording refuses it) and never chosen by auto: resolution
+    /// chooses it only for a pre-split document,
     /// because that document's `x86-64-v2` named this table.
     #[value(name = "x86-64-v2-legacy")]
     #[serde(rename = "x86-64-v2-legacy", alias = "x86-64-v2-legacy-broadwell")]
@@ -304,7 +306,8 @@ pub const CPU_PROFILE_LONG_HELP: &str = concat!(
      library launch reads the executable's and interpreter's declarations alone. The chosen profile and why are logged at debug level and written to \
      the run's manifest, and a recording holds the profile; replays and reruns use it and \
      never choose again. x86-64-v2 is exactly the psABI level; recordings made before it \
-     meant that replay on the legacy table they recorded with, under their stored name. \
+     were made on the legacy table and are refused by their recording version, as every \
+     recording made before the current record format is. \
      x86-64-v2-legacy is that legacy table's public name: a pre-split manifest or run \
      config reruns on it, documents such a run writes name it explicitly so a rerun of a \
      rerun presents the same CPU, and an explicit --cpu-profile on the command line always \

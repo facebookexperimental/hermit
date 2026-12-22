@@ -20,8 +20,9 @@ The integration harness is `hermit-cli/tests/stress_suite.rs`. Its fast tier
 runs ten fixed chaos seeds with the random scheduling heuristic at 2, 4, 8, and
 16 threads. The slow tier runs 100 seeds for the sparse 16-thread
 producer/consumer and condition-variable races. A separate PMU-dependent tier
-searches the existing CAS handoff race with imprecise timers, records a failing
-preemption schedule, and requires a precise replay of that failure.
+searches the existing CAS handoff race with `--imprecise-timers` set while
+recording — recorded slice ends arm precisely despite the flag — records a
+failing preemption schedule, and requires a precise replay of that failure.
 
 Run the tiers with:
 

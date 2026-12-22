@@ -825,6 +825,10 @@ fn bounded_output(command: &mut Command, bound: Duration, description: &str) -> 
                 }
             }
         });
+    // Before any caller judges the run. The timed-out placeholder above has
+    // no exit code, so the hook passes it by, and a command that is not a
+    // Hermit launch requests no x86-64-v3.
+    hermit_test::abort_on_host_fact_v3_refusal(description, command, &output);
     match error {
         Some(error) => Err(error),
         None => Ok(output),
@@ -1010,8 +1014,38 @@ fn terminal_scheduler_deadlock_reports_and_tears_down_tracees() {
         .take()
         .expect("Hermit stdout was not piped");
 
-    let ready = read_ready_line(&mut stdout, &mut owned, deadline)
-        .expect("failed while waiting for the held scheduler-deadlock guest");
+    let ready = read_ready_line(&mut stdout, &mut owned, deadline);
+    if ready.is_err() && hermit_test::v3_skip_enabled_for(&command) {
+        // Hermit refuses a run before its guest starts, so a refused run
+        // never holds the guest: its status and stderr go to the shared hook
+        // before the expect below fails the case on the missing readiness
+        // line. Hermit may close the guest's stdout just before it exits, so
+        // its status is awaited, within the test's own bound.
+        let status = loop {
+            match owned.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL_INTERVAL),
+                Ok(None) | Err(_) => break None,
+            }
+        };
+        let mut stderr_bytes = Vec::new();
+        if let Some(status) = status
+            && stderr.seek(SeekFrom::Start(0)).is_ok()
+            && stderr.read_to_end(&mut stderr_bytes).is_ok()
+        {
+            let output = Output {
+                status,
+                stdout: Vec::new(),
+                stderr: stderr_bytes,
+            };
+            hermit_test::abort_on_host_fact_v3_refusal(
+                "terminal_scheduler_deadlock_reports_and_tears_down_tracees",
+                &command,
+                &output,
+            );
+        }
+    }
+    let ready = ready.expect("failed while waiting for the held scheduler-deadlock guest");
     assert_eq!(ready, b"ready\n", "unexpected guest readiness output");
 
     let snapshot = stable_descendants(owned.root.identity, deadline);

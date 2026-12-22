@@ -12,7 +12,11 @@ for _key in [k for k in os.environ if k.startswith("HERMIT_CENSUS_")]:
     del os.environ[_key]
 
 
-def _run(tmp_path, base, cand, dropped=None):
+def _label(i, fact="xinuse-unstable", bead="dh-38lkn5", kind="host-capability", check="x86-64-v3-qualification"):
+    return {"id": i, "kind": kind, "check": check, "fact": fact, "bead": bead}
+
+
+def _run(tmp_path, base, cand, dropped=None, labels=None):
     import uuid
     root = tmp_path / uuid.uuid4().hex
     b, c = root / "base", root / "cand"
@@ -21,6 +25,8 @@ def _run(tmp_path, base, cand, dropped=None):
         (b / f"{suite}.listed-ids").write_text("".join(f"{i}\n" for i in ids))
     for suite, rows in cand.items():
         (c / f"{suite}.outcomes.json").write_text(json.dumps({"outcomes": rows}))
+    for suite, rows in (labels or {}).items():
+        (c / f"{suite}.labels.json").write_text(json.dumps(rows))
     args = [sys.executable, str(TOOL), "--base", str(b), "--candidate", str(c)]
     if dropped is not None:
         d = tmp_path / "dropped.txt"; d.write_text(dropped); args += ["--dropped", str(d)]
@@ -40,9 +46,27 @@ def test_unlisted_disappearance_fails_naming_the_id(tmp_path):
 
 
 def test_skip_with_reason_passes_and_is_reported(tmp_path):
+    # A reason alone no longer accepts a skip: the typed
+    # host-capability label beside it is what accepts it.
     r = _run(tmp_path, {"s": ["a", "b"]},
-             {"s": [_row("a"), _row("b", "skipped", "flaky on KVM, #1234")]})
+             {"s": [_row("a"), _row("b", "skipped", "SKIP-ISSUE: dh-38lkn5: host-inapplicable: x")]},
+             labels={"s": [_label("b")]})
     assert r.returncode == 0 and "skipped=1" in r.stdout
+
+
+def test_skip_with_forged_text_but_no_label_fails(tmp_path):
+    # Printed SKIP-ISSUE text earns no label: without the typed
+    # record the capability check minted, the skip fails by name.
+    r = _run(tmp_path, {"s": ["a", "b"]},
+             {"s": [_row("a"), _row("b", "skipped", "SKIP-ISSUE: dh-38lkn5: host-inapplicable: x")]})
+    _assert_named_failure(r, "without a host-capability label record", "b")
+
+
+def test_skip_with_unknown_fact_fails(tmp_path):
+    r = _run(tmp_path, {"s": ["a", "b"]},
+             {"s": [_row("a"), _row("b", "skipped", "SKIP-ISSUE: dh-38lkn5: host-inapplicable: x")]},
+             labels={"s": [_label("b", fact="calibration")]})
+    _assert_named_failure(r, "unknown label fact", "b")
 
 
 def test_new_test_appears_and_passes(tmp_path):
@@ -57,7 +81,7 @@ def test_added_unknown_outcome_fails(tmp_path):
 
 def test_added_skipped_without_reason_fails(tmp_path):
     r = _run(tmp_path, {"s": []}, {"s": [_row("x", "skipped")]})
-    _assert_named_failure(r, "without a reason", "x")
+    _assert_named_failure(r, "without a host-capability label record", "x")
 
 
 def test_candidate_only_suite_unknown_outcome_fails(tmp_path):
@@ -153,14 +177,14 @@ def test_whitespace_only_skip_reason_fails(tmp_path):
         {"outcomes": [{"id": "a", "outcome": "skipped", "reason": "   "}]}))
     r = subprocess.run([sys.executable, str(TOOL), "--base", str(b),
                         "--candidate", str(c)], capture_output=True, text=True)
-    _assert_named_failure(r, "without a reason", "a")
+    _assert_named_failure(r, "without a host-capability label record", "a")
 
 
 CHECK = Path(__file__).parent / "census-check.sh"
 
 
 def _check(tmp_path, base_ids, cand_ids=None, cand_outcomes=None,
-           dropped=None, report_only=False):
+           dropped=None, report_only=False, cand_labels=None):
     import uuid
     root = tmp_path / uuid.uuid4().hex
     root.mkdir(parents=True)
@@ -173,6 +197,9 @@ def _check(tmp_path, base_ids, cand_ids=None, cand_outcomes=None,
         (root / "cand.outcomes.json").write_text(
             json.dumps({"outcomes": cand_outcomes}))
         args += ["--candidate-outcomes", str(root / "cand.outcomes.json")]
+        if cand_labels is not None:
+            (root / "cand.labels.json").write_text(json.dumps(cand_labels))
+            args += ["--candidate-labels", str(root / "cand.labels.json")]
     else:
         (root / "cand.listed-ids").write_text(
             "".join(f"{i}\n" for i in (cand_ids or [])))
@@ -195,10 +222,12 @@ def test_wired_listed_removal_fails_naming_it(tmp_path):
 
 
 def test_wired_skip_with_reason_passes_and_is_reported(tmp_path):
-    # (b): skipped with a reason passes and is reported in the totals.
+    # (b): skipped with its typed host-capability label passes and
+    # is reported in the totals, through the wired census-check.
     r = _check(tmp_path, ["pkg/bin/a", "pkg/bin/b"],
                cand_outcomes=[_row("pkg/bin/a"),
-                              _row("pkg/bin/b", "skipped", "flaky on KVM, #1234")])
+                              _row("pkg/bin/b", "skipped", "SKIP-ISSUE: dh-38lkn5: host-inapplicable: x")],
+               cand_labels=[_label("pkg/bin/b")])
     assert r.returncode == 0 and "skipped=1" in r.stdout
 
 
@@ -314,6 +343,14 @@ def test_wired_truncated_base_refused_by_name(tmp_path):
                        ["pkg/bin/a", "pkg/bin/b"], declared=3)
     assert r.returncode == 2 and "census-base-truncated" in r.stderr
     assert "count=3" in r.stderr and "holds 2" in r.stderr
+
+
+def test_wired_header_only_base_refused_by_name(tmp_path):
+    # Header declares 1 ID, file holds none: counting the IDs must
+    # yield 0 and reach the truncated refusal, never abort early.
+    r = _check_stamped(tmp_path, [], ["pkg/bin/a"], declared=1)
+    assert r.returncode == 2 and "census-base-truncated" in r.stderr
+    assert "count=1" in r.stderr and "holds 0" in r.stderr
 
 
 def test_wired_base_without_provenance_refused(tmp_path):
@@ -491,7 +528,7 @@ def test_declared_drop_passes_and_unreasoned_skip_fails(tmp_path):
              dropped="Test-Dropped: pkg/pkg/old -- removed with its backend, #999\n")
     assert r.returncode == 0 and "omitted=1" in r.stdout
     r2 = _run(tmp_path, {"s": ["a"]}, {"s": [_row("a", "skipped")]})
-    assert r2.returncode == 1 and "without a reason" in r2.stderr
+    assert r2.returncode == 1 and "without a host-capability label record" in r2.stderr
 
 
 # The trailer hermit a4ea58535823 landed, verbatim: the nextest filter form

@@ -118,13 +118,107 @@ pub(crate) fn wait_for_podman_lock(attempt: u32, started: std::time::Instant) ->
     true
 }
 
+/// In a test build, podman never runs with the user's home or the host's
+/// store: a test must hold its own cache root
+/// (`image_source::test_seam::cache_root_at`), and `command` then runs with
+/// its home in `<root>/podman-home` and with two configuration files the seam
+/// writes there. The storage configuration puts graphroot and runroot inside
+/// that home: HOME alone moves only rootless podman, and rootful podman (uid
+/// 0, as on CI hosts) takes its store from storage.conf whatever HOME says.
+/// The engine override puts podman's temporary directory (its liveness
+/// markers, events log and exit files) inside that home too, with file locks
+/// kept there, instead of the host's /run/libpod and its shared memory lock
+/// table, which concurrent tests with separate stores would otherwise share.
+/// The two move together, so a test's podman never pairs its own temporary
+/// directory with the host's lock table. The XDG base directories and the
+/// environment's CONTAINERS_CONF are removed. A test that reaches podman
+/// without a cache root panics here, naming the seam, rather than writing
+/// podman's storage into the user's home or the host's. Not compiled outside
+/// tests.
+#[cfg(test)]
+pub(crate) fn isolate_for_test(command: &mut Command) {
+    let Some(root) = crate::app::image_source::test_seam::cache_root() else {
+        panic!(
+            "a test reached podman without its own cache root: hold \
+             image_source::test_seam::cache_root_at(<a temporary folder>) for the test, \
+             so podman's storage never goes into the user's home"
+        );
+    };
+    let home = root.join("podman-home");
+    std::fs::create_dir_all(&home).expect("a test's podman home in its own cache root");
+    let storage_conf = test_conf(
+        &home,
+        "storage.conf",
+        &format!(
+            "[storage]\ngraphroot = \"{}\"\nrunroot = \"{}\"\n",
+            toml_path(&home.join("storage")),
+            toml_path(&home.join("run")),
+        ),
+    );
+    let engine_conf = test_conf(
+        &home,
+        "containers-override.conf",
+        &format!(
+            "[engine]\ntmp_dir = \"{}\"\nlock_type = \"file\"\n",
+            toml_path(&home.join("libpod-tmp")),
+        ),
+    );
+    command
+        .env("HOME", home)
+        .env("CONTAINERS_STORAGE_CONF", storage_conf)
+        .env("CONTAINERS_CONF_OVERRIDE", engine_conf)
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("CONTAINERS_CONF");
+}
+
+/// `path` as the body of a TOML basic string, refusing what would need escaping.
+#[cfg(test)]
+fn toml_path(path: &std::path::Path) -> String {
+    let text = path
+        .to_str()
+        .expect("a test's podman home is UTF-8")
+        .to_owned();
+    assert!(
+        !text.contains(['"', '\\', '\n']),
+        "a test's podman home {text:?} cannot be written as a TOML string as it is"
+    );
+    text
+}
+
+/// Write `contents` as `<home>/<name>` for a test's podman. Each call writes the
+/// same bytes to a file of its own and renames it into place, so a concurrent
+/// reader never sees a partial file.
+#[cfg(test)]
+fn test_conf(home: &std::path::Path, name: &str, contents: &str) -> std::path::PathBuf {
+    let conf = home.join(name);
+    let staged = home.join(format!(
+        ".{name}.{}.{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::write(&staged, contents).expect("writing a test's podman configuration");
+    std::fs::rename(&staged, &conf).expect("placing a test's podman configuration");
+    conf
+}
+
 /// Run a podman command and capture stdout, mapping a nonzero exit to an error
 /// that includes podman's own stderr (which is where its diagnostics go).
 fn podman_output(args: &[&str]) -> Result<String, Error> {
+    podman_output_from(PODMAN, args)
+}
+
+/// [`podman_output`] from `program`, so a test can name its own fixture
+/// instead of depending on whatever podman the host has.
+fn podman_output_from(program: &str, args: &[&str]) -> Result<String, Error> {
     let started = std::time::Instant::now();
     let mut attempt = 0;
     loop {
-        let output = Command::new(PODMAN)
+        let mut command = Command::new(program);
+        #[cfg(test)]
+        isolate_for_test(&mut command);
+        let output = command
             .args(args)
             .stdin(Stdio::null())
             .output()
@@ -155,7 +249,12 @@ impl PodmanStore {
     /// Detect a usable local image store. Returns `Ok(None)` when podman is
     /// absent or reports no store, so callers can fall back rather than fail.
     pub fn probe() -> Result<Option<Self>, Error> {
-        match podman_output(&["info", "--format", "{{.Store.GraphRoot}}"]) {
+        Self::probe_from(PODMAN)
+    }
+
+    /// [`Self::probe`] from `program`; see [`podman_output_from`].
+    fn probe_from(program: &str) -> Result<Option<Self>, Error> {
+        match podman_output_from(program, &["info", "--format", "{{.Store.GraphRoot}}"]) {
             Ok(graph_root) if !graph_root.is_empty() => Ok(Some(Self { graph_root })),
             // A podman that exists but cannot report a store is not usable, and
             // neither is a missing podman. Both are "no store here".
@@ -295,7 +394,7 @@ impl PodmanStore {
 }
 
 /// The subset of an image's config that affects how hermit runs it.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct ImageRunConfig {
     pub env: Vec<(String, String)>,
     pub workdir: Option<String>,
@@ -358,6 +457,172 @@ fn normalize_image_id(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Write an executable fixture that answers podman's two `info`
+    /// queries from the configuration the isolation seam gave it, and
+    /// refuses anything else.
+    ///
+    /// The fixture isn't a podman, and it doesn't claim to be: what this
+    /// module owns is which home, storage configuration and engine override
+    /// every podman command runs with, plus how the probe reads the answer.
+    /// The fixture checks that contract from inside the child process (the
+    /// configuration lives under `$HOME`, the XDG directories and an
+    /// inherited `CONTAINERS_CONF` are gone, locks are files) and reports
+    /// the graphroot and runroot the configuration names, marking its
+    /// temporary directory as podman does on first use. A host's real podman
+    /// can't make those assertions deterministic: it may be absent, or
+    /// present but unable to set up a user namespace, and neither fact says
+    /// anything about this code.
+    fn podman_fixture(dir: &std::path::Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("podman-fixture");
+        std::fs::write(
+            &path,
+            r##"#!/bin/sh
+fail() { echo "podman fixture: $1" >&2; exit 42; }
+[ -n "${HOME:-}" ] || fail "HOME is unset"
+[ -n "${CONTAINERS_STORAGE_CONF:-}" ] || fail "CONTAINERS_STORAGE_CONF is unset"
+[ -n "${CONTAINERS_CONF_OVERRIDE:-}" ] || fail "CONTAINERS_CONF_OVERRIDE is unset"
+[ -z "${XDG_DATA_HOME:-}" ] || fail "XDG_DATA_HOME survived"
+[ -z "${XDG_CONFIG_HOME:-}" ] || fail "XDG_CONFIG_HOME survived"
+[ -z "${XDG_CACHE_HOME:-}" ] || fail "XDG_CACHE_HOME survived"
+[ -z "${CONTAINERS_CONF:-}" ] || fail "CONTAINERS_CONF survived"
+case "$CONTAINERS_STORAGE_CONF" in "$HOME"/*) ;; *) fail "storage.conf is outside HOME" ;; esac
+case "$CONTAINERS_CONF_OVERRIDE" in "$HOME"/*) ;; *) fail "the engine override is outside HOME" ;; esac
+value() { sed -n "s/^$2 = \"\([^\"]*\)\"$/\1/p" "$1"; }
+graph=$(value "$CONTAINERS_STORAGE_CONF" graphroot)
+run=$(value "$CONTAINERS_STORAGE_CONF" runroot)
+tmp=$(value "$CONTAINERS_CONF_OVERRIDE" tmp_dir)
+[ "$(value "$CONTAINERS_CONF_OVERRIDE" lock_type)" = file ] || fail "locks aren't files"
+for path in "$graph" "$run" "$tmp"; do
+    case "$path" in "$HOME"/*) ;; *) fail "$path is outside HOME" ;; esac
+done
+mkdir -p "$tmp/locks" || fail "can't make the temporary directory"
+: > "$tmp/alive" || fail "can't mark the temporary directory alive"
+case "$*" in
+    'info --format {{.Store.GraphRoot}}') printf '%s\n' "$graph" ;;
+    'info --format {{.Store.RunRoot}}') printf '%s\n' "$run" ;;
+    *) fail "unexpected arguments: $*" ;;
+esac
+"##,
+        )
+        .expect("write the podman fixture");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("make the podman fixture executable");
+        path
+    }
+
+    /// With a test's own cache root held, the store podman reports, its
+    /// graphroot and its runroot, lies under that root's podman home, never in
+    /// the user's home or the host's store, whatever the uid; and podman's
+    /// temporary directory and its file locks are there too. Without the
+    /// isolation the fixture refuses, because it finds no configuration under
+    /// its home. An inherited home, XDG directories and `CONTAINERS_CONF`
+    /// don't survive the seam either.
+    #[test]
+    fn a_held_cache_root_puts_podmans_store_under_it() {
+        let root = tempfile::tempdir().expect("a test cache root");
+        let fixture_dir = tempfile::tempdir().expect("a fixture directory");
+        let fixture = podman_fixture(fixture_dir.path());
+        let program = fixture.to_str().expect("a UTF-8 fixture path");
+        let _root = crate::app::image_source::test_seam::cache_root_at(root.path());
+        let home = root.path().join("podman-home");
+
+        // Poison every variable the seam owns, then let it run: the fixture
+        // checks from inside that none of them survived.
+        let mut poisoned = Command::new(&fixture);
+        poisoned
+            .env("HOME", "/nonexistent/poison")
+            .env("XDG_DATA_HOME", "/nonexistent/poison")
+            .env("XDG_CONFIG_HOME", "/nonexistent/poison")
+            .env("XDG_CACHE_HOME", "/nonexistent/poison")
+            .env("CONTAINERS_CONF", "/nonexistent/poison.conf");
+        isolate_for_test(&mut poisoned);
+        let output = poisoned
+            .args(["info", "--format", "{{.Store.GraphRoot}}"])
+            .stdin(Stdio::null())
+            .output()
+            .expect("run the fixture under the seam");
+        assert!(
+            output.status.success(),
+            "the fixture refused the isolated environment: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            home.join("storage").to_str().unwrap()
+        );
+
+        // The same fixture without the seam refuses, so the assertions above
+        // discriminate: they aren't true of any environment.
+        let unisolated = Command::new(&fixture)
+            .env("HOME", root.path())
+            .env_remove("CONTAINERS_STORAGE_CONF")
+            .env_remove("CONTAINERS_CONF_OVERRIDE")
+            .args(["info", "--format", "{{.Store.GraphRoot}}"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            !unisolated.status.success(),
+            "the fixture accepted no isolation"
+        );
+
+        let store = PodmanStore::probe_from(program)
+            .expect("probing podman under the test's own home")
+            .expect("the fixture reports a store, so the probe must find one");
+        assert_eq!(store.graph_root(), home.join("storage").to_str().unwrap());
+        let run_root = podman_output_from(program, &["info", "--format", "{{.Store.RunRoot}}"])
+            .expect("podman reports its run root under the test's own home");
+        assert_eq!(run_root.trim(), home.join("run").to_str().unwrap());
+        for entry in ["alive", "locks"] {
+            let path = home.join("libpod-tmp").join(entry);
+            assert!(
+                path.exists(),
+                "podman did not use the test's own temporary directory: {} is missing",
+                path.display()
+            );
+        }
+    }
+
+    /// A podman that can't initialize reports no store, and the error that
+    /// says why reaches the caller. The probe's `None` is the product
+    /// contract (callers fall back), not a test passing over a failure: the
+    /// fixture fails the way rootless podman fails without a user namespace,
+    /// and this pins both halves.
+    #[test]
+    fn a_podman_that_cannot_initialize_reports_no_store_and_keeps_its_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().expect("a test cache root");
+        let fixture_dir = tempfile::tempdir().expect("a fixture directory");
+        let fixture = fixture_dir.path().join("podman-failing");
+        std::fs::write(
+            &fixture,
+            "#!/bin/sh\necho 'Error: cannot set up namespace using \"/usr/bin/newuidmap\": \
+             exit status 1' >&2\nexit 125\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let program = fixture.to_str().unwrap();
+        let _root = crate::app::image_source::test_seam::cache_root_at(root.path());
+        let error = podman_output_from(program, &["info", "--format", "{{.Store.GraphRoot}}"])
+            .expect_err("a podman that can't initialize isn't a success");
+        let detail = format!("{error:#}");
+        assert!(
+            detail.contains("failed") && detail.contains("cannot set up namespace"),
+            "{detail}"
+        );
+        assert!(
+            PodmanStore::probe_from(program).unwrap().is_none(),
+            "an unusable podman reports no store here"
+        );
+        // A podman that isn't there at all takes the same contract.
+        assert!(
+            PodmanStore::probe_from("/nonexistent/hermit-no-such-podman")
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn normalize_image_id_accepts_bare_and_prefixed_hex() {

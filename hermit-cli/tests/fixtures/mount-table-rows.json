@@ -1,0 +1,59 @@
+{
+  "about": "The cases of the host-storage rule that holds a checked-in recording's mount table to the neutral container root (see recordings/README.md). A row is [root, mountpoint, source, mount_options, super_options], each the text of one field of a recorded mount table. A neutral row must give no finding; a refused row must give every finding text listed, and no finding may copy the account id of the tmpfs case. The in-tree test the_host_storage_rule_accepts_a_neutral_root_and_refuses_host_rows reads this file; so does any other checker of the same rule.",
+  "account_id": "54321",
+  "neutral_rows": [
+    { "what": "a RAM-backed root", "row": ["/", "/", "ramfs", "rw,relatime", "rw"] },
+    { "what": "procfs", "row": ["/", "/proc", "proc", "rw,nosuid,nodev,noexec,relatime", "rw"] },
+    { "what": "sysfs, read only", "row": ["/", "/sys", "none", "ro,relatime", "ro"] },
+    { "what": "a file under the neutral directory", "row": ["/tmp/v2record/tmp/.tmpAbC123/etc", "/etc", "ramfs", "rw", "rw"] },
+    { "what": "the neutral directory itself", "row": ["/tmp/v2record", "/tmp", "tmpfs", "rw,nosuid,nodev", "rw,size=65536k"] },
+    { "what": "an overlay whose layers all lie in the neutral directory", "row": ["/", "/", "overlay", "rw", "rw,lowerdir=/tmp/v2record/a:/tmp/v2record/b,upperdir=/tmp/v2record/u,workdir=/tmp/v2record/w"] },
+    { "what": "an escaped colon inside a neutral path", "row": ["/", "/", "overlay", "rw", "rw,lowerdir=/tmp/v2record/a\\:/scratch/b"] },
+    { "what": "an escaped comma inside a neutral path", "row": ["/", "/", "overlay", "rw", "rw,lowerdir=/tmp/v2record/a\\,b:/tmp/v2record/c"] },
+    { "what": "an escaped backslash inside a neutral path", "row": ["/", "/", "overlay", "rw", "rw,lowerdir=/tmp/v2record/a\\\\b"] },
+    { "what": "data layers after a double colon", "row": ["/", "/", "overlay", "rw", "rw,lowerdir=/tmp/v2record/a::/tmp/v2record/data"] },
+    { "what": "the append forms and the upper and work directories", "row": ["/", "/", "overlay", "rw", "rw,lowerdir+=/tmp/v2record/a,lowerdir+=/tmp/v2record/b,datadir+=/tmp/v2record/d,upperdir=/tmp/v2record/u,workdir=/tmp/v2record/w"] },
+    { "what": "a colon in an append-form value is part of its one path", "row": ["/", "/", "overlay", "rw", "rw,lowerdir+=/tmp/v2record/a:/scratch/b"] }
+  ],
+  "refused_rows": [
+    { "what": "a host directory as a root", "row": ["/scratch/host-dir", "/", "ramfs", "rw", "rw"], "findings": ["root /scratch/host-dir is outside /tmp/v2record"] },
+    { "what": "a relative root", "row": ["host-dir/x", "/", "ramfs", "rw", "rw"], "findings": ["root host-dir/x is outside /tmp/v2record"] },
+    { "what": "a sibling that shares the neutral prefix", "row": ["/tmp/v2record-other/x", "/", "ramfs", "rw", "rw"], "findings": ["is outside /tmp/v2record"] },
+    { "what": "a root that climbs out of the neutral directory", "row": ["/tmp/v2record/../scratch", "/", "ramfs", "rw", "rw"], "findings": ["is outside /tmp/v2record"] },
+    { "what": "a mountpoint that is a host directory", "row": ["/", "/storage/data", "ramfs", "rw", "rw"], "findings": ["mountpoint /storage/data is outside the container's own directories"] },
+    { "what": "a mountpoint that climbs out of a container directory", "row": ["/", "/etc/../storage", "ramfs", "rw", "rw"], "findings": ["is outside the container's own directories"] },
+    { "what": "a relative mountpoint", "row": ["/", "data", "ramfs", "rw", "rw"], "findings": ["mountpoint data is outside the container's own directories"] },
+    { "what": "a device path as a source", "row": ["/", "/", "/storage/disk0", "rw", "rw"], "findings": ["source /storage/disk0 is a path"] },
+    { "what": "a relative path as a source", "row": ["/", "/", "storage/disk0", "rw", "rw"], "findings": ["source storage/disk0 is a path"] },
+    { "what": "a storage subvolume", "row": ["/", "/", "ramfs", "rw", "rw,subvolid=256,subvol=/scratch"], "findings": ["the option subvolid", "the option subvol,"] },
+    { "what": "a tmpfs mounted in a user namespace", "row": ["/", "/", "tmpfs", "rw,nosuid,nodev", "rw,nosuid,uid=54321,gid=54321"], "findings": ["super_options has the option uid", "super_options has the option gid"] },
+    { "what": "an option that carries a path", "row": ["/", "/", "overlay", "rw", "lowerdir=/storage/lower"], "findings": ["the option lowerdir"] },
+    { "what": "mixed good and bad layers", "row": ["/", "/", "overlay", "rw", "rw,lowerdir=/tmp/v2record/a:/scratch/b"], "findings": ["the option lowerdir", "layer 2 is outside /tmp/v2record"] },
+    { "what": "a bad layer after a double colon", "row": ["/", "/", "overlay", "rw", "rw,lowerdir=/tmp/v2record/a::/scratch/data"], "findings": ["layer 2 is outside /tmp/v2record"] },
+    { "what": "an escaped backslash does not escape the colon after it", "row": ["/", "/", "overlay", "rw", "rw,lowerdir=/tmp/v2record/a\\\\:/scratch/b"], "findings": ["layer 2 is outside /tmp/v2record"] },
+    { "what": "a bad append layer after a good one", "row": ["/", "/", "overlay", "rw", "rw,lowerdir+=/tmp/v2record/a,lowerdir+=/scratch/b"], "findings": ["the option lowerdir+, whose layer 1 is outside /tmp/v2record"] },
+    { "what": "a bad data layer", "row": ["/", "/", "overlay", "rw", "rw,lowerdir+=/tmp/v2record/a,datadir+=/scratch/d"], "findings": ["the option datadir+, whose layer 1 is outside /tmp/v2record"] },
+    { "what": "a bad upper directory", "row": ["/", "/", "overlay", "rw", "rw,upperdir=/scratch/u,workdir=/tmp/v2record/w"], "findings": ["the option upperdir, whose layer 1 is outside /tmp/v2record"] },
+    { "what": "a bad work directory", "row": ["/", "/", "overlay", "rw", "rw,upperdir=/tmp/v2record/u,workdir=/scratch/w"], "findings": ["the option workdir, whose layer 1 is outside /tmp/v2record"] },
+    { "what": "a relative layer", "row": ["/", "/", "overlay", "rw", "rw,lowerdir=a:/tmp/v2record/b"], "findings": ["layer 1 is not an absolute path"] },
+    { "what": "a layer that climbs out of the neutral directory", "row": ["/", "/", "overlay", "rw", "rw,lowerdir=/tmp/v2record/a:/tmp/v2record/../scratch"], "findings": ["layer 2 is outside /tmp/v2record"] },
+    { "what": "a list that begins with a colon", "row": ["/", "/", "overlay", "rw", "rw,lowerdir=:/tmp/v2record/a"], "findings": ["the option lowerdir, which the scan cannot read: it begins with a colon"] },
+    { "what": "three colons in a row", "row": ["/", "/", "overlay", "rw", "rw,lowerdir=/tmp/v2record/a:::/tmp/v2record/b"], "findings": ["the option lowerdir, which the scan cannot read: it has three colons in a row"] },
+    { "what": "a list that ends in a colon", "row": ["/", "/", "overlay", "rw", "rw,lowerdir=/tmp/v2record/a:"], "findings": ["the option lowerdir, which the scan cannot read: it ends in a colon"] },
+    { "what": "an escape the scan does not read", "row": ["/", "/", "overlay", "rw", "rw,lowerdir=/tmp/v2record/a\\054b"], "findings": ["the option lowerdir, which the scan cannot read: it has an escape the scan does not read"] },
+    { "what": "a lone backslash at the end", "row": ["/", "/", "overlay", "rw", "rw,workdir=/tmp/v2record/w\\"], "findings": ["the option workdir, which the scan cannot read: it ends in a lone backslash"] },
+    { "what": "a bad layer after a good option", "row": ["/", "/", "overlay", "rw", "rw,index=off,lowerdir=/tmp/v2record/a,upperdir=/scratch/u"], "findings": ["the option upperdir, whose layer 1 is outside /tmp/v2record"] }
+  ],
+  "neutral_rewrites": [
+    { "what": "a rewrite that names only Hermit's own synthetic root", "rewrite": { "deterministic_root": "/tmpvol/.hermit/etc", "raw_root_prefix": null, "deterministic_root_prefix": null, "raw_mountpoint_prefix": null, "deterministic_mountpoint_prefix": null } },
+    { "what": "a rewrite with prefixes inside the neutral directory", "rewrite": { "deterministic_root": "/tmpvol/.hermit/tmp", "raw_root_prefix": "/tmp/v2record/tmp/.tmpAbC123", "deterministic_root_prefix": "/tmpvol/.hermit/tmp", "raw_mountpoint_prefix": "/tmp/v2record/tmp/.tmpAbC123", "deterministic_mountpoint_prefix": "/tmp" } }
+  ],
+  "refused_rewrites": [
+    { "what": "a deterministic root that is a host name", "rewrite": { "deterministic_root": "/storage/x", "raw_root_prefix": null, "deterministic_root_prefix": null, "raw_mountpoint_prefix": null, "deterministic_mountpoint_prefix": null }, "findings": ["deterministic_root /storage/x is not under /tmpvol/.hermit/"] },
+    { "what": "a deterministic root that climbs out", "rewrite": { "deterministic_root": "/tmpvol/.hermit/../x", "raw_root_prefix": null, "deterministic_root_prefix": null, "raw_mountpoint_prefix": null, "deterministic_mountpoint_prefix": null }, "findings": ["is not under /tmpvol/.hermit/"] },
+    { "what": "a raw root prefix outside the neutral directory", "rewrite": { "deterministic_root": "/tmpvol/.hermit/tmp", "raw_root_prefix": "/storage/.tmpAbC123", "deterministic_root_prefix": "/tmpvol/.hermit/tmp", "raw_mountpoint_prefix": null, "deterministic_mountpoint_prefix": null }, "findings": ["raw_root_prefix /storage/.tmpAbC123 is outside /tmp/v2record"] },
+    { "what": "a raw mountpoint prefix outside the neutral directory", "rewrite": { "deterministic_root": "/tmpvol/.hermit/tmp", "raw_root_prefix": null, "deterministic_root_prefix": null, "raw_mountpoint_prefix": "/storage/.tmpAbC123", "deterministic_mountpoint_prefix": "/tmp" }, "findings": ["raw_mountpoint_prefix /storage/.tmpAbC123 is outside /tmp/v2record"] },
+    { "what": "a deterministic root prefix that is a host name", "rewrite": { "deterministic_root": "/tmpvol/.hermit/tmp", "raw_root_prefix": "/tmp/v2record/tmp/.tmpAbC123", "deterministic_root_prefix": "/storage/tmp", "raw_mountpoint_prefix": null, "deterministic_mountpoint_prefix": null }, "findings": ["deterministic_root_prefix /storage/tmp is not under /tmpvol/.hermit/"] },
+    { "what": "a deterministic mountpoint prefix that is a host name", "rewrite": { "deterministic_root": "/tmpvol/.hermit/tmp", "raw_root_prefix": null, "deterministic_root_prefix": null, "raw_mountpoint_prefix": "/tmp/v2record/tmp/.tmpAbC123", "deterministic_mountpoint_prefix": "/storage/tmp" }, "findings": ["deterministic_mountpoint_prefix /storage/tmp is outside the container's own directories"] }
+  ]
+}

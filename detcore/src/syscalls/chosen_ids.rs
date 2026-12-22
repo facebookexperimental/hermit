@@ -56,7 +56,7 @@ use tracing::debug;
 use tracing::warn;
 
 use crate::Detcore;
-use crate::record_or_replay::RecordOrReplay;
+use crate::run_mode::RunMode;
 use crate::types::DetTid;
 
 #[cfg(test)]
@@ -71,7 +71,8 @@ pub(crate) const CLONE_ARGS_SIZE_VER2: usize = 88;
 const CLONE_ARGS_SIZE_VER1: usize = 80;
 /// The first version, through `tls`: the smallest size the kernel accepts.
 const CLONE_ARGS_SIZE_VER0: usize = 64;
-const SET_TID_OFFSET: usize = 64;
+/// Where `struct clone_args` carries `set_tid` (a pointer) and `set_tid_size`.
+pub(crate) const SET_TID_OFFSET: usize = 64;
 
 /// The end of user memory as `clone3_stack_valid`'s `access_ok` sees it with
 /// 4-level page tables (`TASK_SIZE_MAX`). With 5-level page tables a stack
@@ -83,7 +84,7 @@ const USER_ADDRESS_LIMIT: u64 = (1 << 47) - 4096;
 /// with 52-bit ones a stack above it is taken as inexpressible.
 #[cfg(not(target_arch = "x86_64"))]
 const USER_ADDRESS_LIMIT: u64 = 1 << 48;
-const SET_TID_SIZE_OFFSET: usize = 72;
+pub(crate) const SET_TID_SIZE_OFFSET: usize = 72;
 
 /// What becomes of a clone-family call when Detcore chooses the IDs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -411,6 +412,49 @@ pub(crate) struct ChosenId {
     guest_entries: bool,
 }
 
+#[cfg(test)]
+impl ChosenId {
+    /// A plan that gives the call whose `struct clone_args` is `args`
+    /// (`set_tid` unset) of `size` bytes the ID `id` in Hermit's namespace, for
+    /// the tests of how a plan is issued, outside this module.
+    pub(crate) fn for_test(args: [u8; CLONE_ARGS_SIZE_VER2], size: usize, id: i32) -> Self {
+        Self {
+            set_tid: vec![id],
+            id: Some(id),
+            fresh_allocation: false,
+            restart: None,
+            args,
+            size,
+            untraced: false,
+            guest_entries: false,
+        }
+    }
+
+    /// A plan for the call whose `struct clone_args` is `args` (its `set_tid`
+    /// fields as the guest passed them, naming an array of its own, `own`) of
+    /// `size` bytes, which adds the ID `id` in Hermit's namespace to that
+    /// array.
+    pub(crate) fn for_test_with_guest_array(
+        args: [u8; CLONE_ARGS_SIZE_VER2],
+        size: usize,
+        own: &[libc::pid_t],
+        id: i32,
+    ) -> Self {
+        let mut set_tid = own.to_vec();
+        set_tid.push(id);
+        Self {
+            set_tid,
+            id: Some(id),
+            fresh_allocation: false,
+            restart: None,
+            args,
+            size,
+            untraced: false,
+            guest_entries: true,
+        }
+    }
+}
+
 /// Evidence that adding the outer entry did not introduce an EINVAL cause.
 ///
 /// This is conditional on pid_max staying stable across this attempt. The
@@ -468,7 +512,15 @@ impl AddedIdEvidence {
         };
         let mut original_args = [0; CLONE_ARGS_SIZE_VER2];
         original_args[..bytes.len()].copy_from_slice(&bytes);
-        if original_args != chosen.args {
+        // The call is the staged copy of the struct the plan was made from, and
+        // it names the staged copy of the guest's array where the plan's bytes
+        // name the guest's own: the array pointer is the one field that differs
+        // by construction. What it leads to is compared below, entry by entry;
+        // every other byte must be the plan's.
+        let mut comparable = original_args;
+        comparable[SET_TID_OFFSET..SET_TID_OFFSET + 8]
+            .copy_from_slice(&chosen.args[SET_TID_OFFSET..SET_TID_OFFSET + 8]);
+        if comparable != chosen.args {
             return None;
         }
         let flags = u64::from_ne_bytes(original_args[..8].try_into().unwrap());
@@ -495,6 +547,52 @@ impl AddedIdEvidence {
             id,
             maximum,
             args: original_args,
+            size: chosen.size,
+            set_tid: chosen.set_tid.clone(),
+        })
+    }
+
+    /// The evidence of a call that is issued from the reserved-input page: its
+    /// unchanged input is the plan's own bytes and entries, which Detcore read
+    /// once and holds, so there is no copy in guest memory to sample. The
+    /// conditions are those of [`Self::capture`], less the ones that compare
+    /// a second reading with the plan. `call` is the guest's own call, whose
+    /// size must be the one the plan passes.
+    fn of_plan(tid: i32, call: &Syscall, chosen: &ChosenId, maximum: Option<i32>) -> Option<Self> {
+        let id = chosen.id?;
+        let maximum = maximum?;
+        if !chosen.fresh_allocation || id <= 0 || id >= maximum {
+            return None;
+        }
+        let Syscall::Clone3(original) = call else {
+            return None;
+        };
+        if original.size() != chosen.size
+            || !(CLONE_ARGS_SIZE_VER1..=CLONE_ARGS_SIZE_VER2).contains(&chosen.size)
+        {
+            return None;
+        }
+        let flags = u64::from_ne_bytes(chosen.args[..8].try_into().unwrap());
+        let depth = pid_namespace_depth(tid, flags)?;
+        if chosen.set_tid.len() != depth + 1
+            || chosen.set_tid.len() > MAX_SET_TID
+            || chosen.set_tid.last() != Some(&id)
+        {
+            return None;
+        }
+        if !chosen.guest_entries
+            && (chosen.args[SET_TID_OFFSET..SET_TID_SIZE_OFFSET + 8] != [0; 16]
+                || !(depth == 0
+                    || (depth == 1
+                        && flags & libc::CLONE_NEWPID as u64 != 0
+                        && chosen.set_tid[0] == 1)))
+        {
+            return None;
+        }
+        Some(Self {
+            id,
+            maximum,
+            args: chosen.args,
             size: chosen.size,
             set_tid: chosen.set_tid.clone(),
         })
@@ -595,7 +693,16 @@ fn reserved_clone_image(
     }
     let array_address = layout.base;
     let args_address = layout.base + array.len() as u64;
-    let staged_args = ChosenIdCall::with_set_tid(args, array_address, entries.len());
+    // A call with no entries is the guest's own call, whose guest gave no
+    // array (the rewrite of a chosen ID always has an entry): its struct names
+    // none, and keeps the fields as they were read, which the kernel takes as
+    // the guest passed them (an address without a count, or a count without an
+    // address, is its own EINVAL).
+    let staged_args = if entries.is_empty() {
+        args
+    } else {
+        ChosenIdCall::with_set_tid(args, array_address, entries.len())
+    };
     let image = ReservedInputImage::new(
         layout,
         &[
@@ -643,7 +750,7 @@ pub(crate) enum ClonePlan {
     GuestChosen,
 }
 
-impl<T: RecordOrReplay> Detcore<T> {
+impl<T: RunMode> Detcore<T> {
     /// Decide how the guest's clone-family call `call` is issued, and, when
     /// Detcore chooses the IDs (`GuestIds::Chosen`), take the ID of the task
     /// it is to create: in the caller's turn, before anything the call does
@@ -658,10 +765,20 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// ID), and the call's own errors come back as they are. Only a call that
     /// cannot carry a chosen ID takes the host-ID path, which ends a run that
     /// needs every ID chosen here, before any task exists.
+    ///
+    /// `clone3_read` is the call's `struct clone_args` as the caller read it,
+    /// and `set_tid` the `set_tid` array it names, read right after it: each
+    /// once for the whole call (`Detcore::handle_clone_family`). The plan, and
+    /// the call it rewrites, are made from those and never from a second read
+    /// of the guest's struct or array. `clone3_read` is `Some` for a `clone3`
+    /// and for no other call, and `set_tid` for one whose struct was read
+    /// whole (`read_clone3_set_tid`).
     pub(crate) async fn plan_clone_id<G: Guest<Self>>(
         &self,
         guest: &mut G,
         call: &Syscall,
+        clone3_read: Option<&Clone3Read>,
+        set_tid: Option<&SetTidRead>,
     ) -> Result<ClonePlan, Error> {
         let detcore_model::pid::GuestIds::Chosen {
             refuse_host_ids, ..
@@ -669,16 +786,16 @@ impl<T: RecordOrReplay> Detcore<T> {
         else {
             return Ok(ClonePlan::Kernel);
         };
+        // The plan is made from the reads it is given, and is wrong for a call
+        // made from another call's: cheap to check, so checked in every build.
+        assert_eq!(matches!(call, Syscall::Clone3(_)), clone3_read.is_some());
+        assert_eq!(
+            matches!(clone3_read, Some(Clone3Read::Bytes(_))),
+            set_tid.is_some()
+        );
         let (sysno, args) = call.into_parts();
-        // The calling thread's own maps: the leader's are empty once it has
-        // exited, while the others still run on the same memory.
-        let tid = guest.tid().as_raw();
-        let witness = FaultWitness::for_backend(&guest.config().backend, tid);
-        let clone3_read = match call {
-            Syscall::Clone3(clone) => Some(read_clone_args(&guest.memory(), witness, clone)),
-            _ => None,
-        };
-        if clone3_read == Some(Clone3Read::Refused) {
+        let clone3_read = clone3_read.cloned();
+        if matches!(clone3_read, Some(Clone3Read::Refused(_))) {
             return Ok(ClonePlan::KernelRefuses);
         }
         // A task the tracer does not follow would run outside Detcore's
@@ -745,11 +862,12 @@ impl<T: RecordOrReplay> Detcore<T> {
                 // EINVAL or EFAULT is the guest's. One Detcore cannot read
                 // though it is mapped could still be read by the kernel, so
                 // it may create a task whose ID in Hermit's namespace the
-                // kernel picks.
-                let tids = match read_guest_set_tid(&guest.memory(), witness, &args) {
-                    Ok(tids) => tids,
-                    Err(SetTidUnread::Refused) => return Ok(ClonePlan::GuestChosen),
-                    Err(SetTidUnread::Unreadable) => {
+                // kernel picks. The array is the one read with the struct
+                // (`set_tid`), which only a struct read whole has.
+                let tids = match set_tid {
+                    Some(Ok(tids)) => tids.clone(),
+                    Some(Err(SetTidUnread::Refused)) => return Ok(ClonePlan::GuestChosen),
+                    Some(Err(SetTidUnread::Unreadable)) | None => {
                         let why = "Detcore could not read its set_tid array with the guest's own \
                                    access"
                             .to_owned();
@@ -1148,6 +1266,32 @@ impl<T: RecordOrReplay> Detcore<T> {
         chosen: ChosenId,
         vfork: bool,
     ) -> Result<i64, Errno> {
+        match self
+            .attempt_chosen_id(guest, call, EvidenceFrom::Sample, chosen)
+            .await
+        {
+            ChosenAttempt::Finished(result) => result,
+            ChosenAttempt::AsMade(own) => {
+                self.issue_as_made(guest, call, &own.cause, own.untraced, vfork)
+                    .await
+            }
+        }
+    }
+
+    /// The attempt that [`Self::inject_with_chosen_id`] makes: issue the call
+    /// rewritten with the chosen ID from sealed input, and say how it ended:
+    /// the call's outcome is decided, or the guest's own call is to be issued
+    /// as made (`AsMade`), which this function never does itself, so that the
+    /// caller picks where the guest's own call is issued from. `call` is the
+    /// guest's own call, for the evidence and the checks that name its input,
+    /// and `evidence` where the evidence for an EINVAL comes from.
+    async fn attempt_chosen_id<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: Syscall,
+        evidence: EvidenceFrom,
+        chosen: ChosenId,
+    ) -> ChosenAttempt {
         let refuse_host_ids = matches!(
             self.cfg.guest_ids,
             detcore_model::pid::GuestIds::Chosen {
@@ -1164,14 +1308,17 @@ impl<T: RecordOrReplay> Detcore<T> {
         let mut attribution = (self.cfg.sequentialize_threads
             && self.cfg.inherited_seccomp == detcore_model::config::InheritedSeccomp::Disabled
             && self.clone3_could_fare_otherwise(guest).is_none())
-        .then(|| {
-            AddedIdEvidence::capture(
+        .then(|| match evidence {
+            EvidenceFrom::Sample => AddedIdEvidence::capture(
                 &guest.memory(),
                 guest.tid().as_raw(),
                 &call,
                 &chosen,
                 maximum_before,
-            )
+            ),
+            EvidenceFrom::Plan => {
+                AddedIdEvidence::of_plan(guest.tid().as_raw(), &call, &chosen, maximum_before)
+            }
         })
         .flatten();
         if let Some(evidence) = &attribution
@@ -1189,6 +1336,14 @@ impl<T: RecordOrReplay> Detcore<T> {
             untraced,
             guest_entries,
         } = chosen;
+        // The entries of the guest's own array, which its call is issued with
+        // when it is issued as made: none where the guest gave no array, and
+        // the plan's array less the entry Detcore added otherwise.
+        let own_entries: Vec<libc::pid_t> = match (guest_entries, id) {
+            (false, _) => Vec::new(),
+            (true, Some(_)) => set_tid[..set_tid.len() - 1].to_vec(),
+            (true, None) => set_tid.clone(),
+        };
         // Reject a known bad added ID before rewriting. The sample alone
         // does not establish attribution of a later EINVAL.
         if let Some(cause) = id.and_then(|id| chosen_id_range_refusal(id, maximum_before)) {
@@ -1204,9 +1359,13 @@ impl<T: RecordOrReplay> Detcore<T> {
                 )
                 .await
             }
-            return self
-                .issue_as_made(guest, call, &cause, untraced, vfork)
-                .await;
+            return ChosenAttempt::AsMade(AsMade {
+                cause,
+                untraced,
+                args,
+                size,
+                entries: own_entries,
+            });
         }
         let cause = match self
             .stage_chosen_clone(guest, call, args, &set_tid, size, attribution.as_ref())
@@ -1226,7 +1385,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     && !crate::tool_global::thread_id_refused(guest, DetTid::from_raw(evidence.id))
                         .await
                 {
-                    return Err(Errno::EINVAL);
+                    return ChosenAttempt::Finished(Err(Errno::EINVAL));
                 }
                 match result {
                     Ok(child) => {
@@ -1235,7 +1394,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                             guest.thread_state().dettid,
                             call.number()
                         );
-                        return Ok(child);
+                        return ChosenAttempt::Finished(Ok(child));
                     }
                     // Linux restarts the guest's call whole; it keeps its ID.
                     Err(errno) if is_restart(errno) => {
@@ -1243,10 +1402,10 @@ impl<T: RecordOrReplay> Detcore<T> {
                             guest.thread_state_mut().restarted_clone_id =
                                 Some(RestartedCloneId { id, call });
                         }
-                        return Err(errno);
+                        return ChosenAttempt::Finished(Err(errno));
                     }
                     Err(errno) => match id.and_then(|_| set_tid_failure(errno)) {
-                        None => return Err(errno),
+                        None => return ChosenAttempt::Finished(Err(errno)),
                         Some(SetTidFailure::Taken) => {
                             let id = id.unwrap();
                             let cause = if guest_entries {
@@ -1309,8 +1468,13 @@ impl<T: RecordOrReplay> Detcore<T> {
             )
             .await
         }
-        self.issue_as_made(guest, call, &cause, untraced, vfork)
-            .await
+        ChosenAttempt::AsMade(AsMade {
+            cause,
+            untraced,
+            args,
+            size,
+            entries: own_entries,
+        })
     }
 
     /// Issue the guest's own call `call`, whose task, if it creates one, has
@@ -1327,15 +1491,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         vfork: bool,
     ) -> Result<i64, Errno> {
         if untraced {
-            refuse_untraced(
-                guest,
-                format!(
-                    "this {} cannot create its task with its chosen ID ({cause}), and the guest's \
-                     own call would create a task the tracer does not follow (CLONE_UNTRACED)",
-                    call.number()
-                ),
-            )
-            .await
+            refuse_untraced(guest, untraced_as_made_reason(call, cause)).await
         }
         if vfork {
             return self.issue_reported_vfork(guest, call, cause).await;
@@ -1346,6 +1502,150 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
         original
     }
+
+    /// Issue the guest's `clone3` as made, `own` carrying what Detcore read of
+    /// it, from an image in the reserved-input page, the page the rewrite of a
+    /// chosen ID is issued from: nothing is staged in the guest's memory, so
+    /// no byte of its stack is written, and the kernel reads the image and
+    /// nothing a thread of the guest could rewrite. `None` where the page
+    /// cannot hold the image now (its input, or an output, names the page; an
+    /// earlier call left the page exposed): the call has not been issued.
+    ///
+    /// `call` is the guest's own call, named only for the check that its
+    /// input does not name the page; it is not issued. The size passed is
+    /// `own.size`, the bytes the image holds (at most the 88 that Detcore
+    /// knows: the tail of a longer struct was read, and is zero, or the call
+    /// was answered): the kernel reads that many bytes of the image and
+    /// nothing past it, where the guest's own size would make it read on
+    /// through the page, and, for a struct of more than the page holds after
+    /// the image (3968 bytes), past the page's end. A task the call creates
+    /// has a host ID, which is reported.
+    async fn issue_as_made_from_page<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: Syscall,
+        own: &AsMade,
+    ) -> Option<Result<i64, Errno>> {
+        match self
+            .stage_chosen_clone(guest, call, own.args, &own.entries, own.size, None)
+            .await
+        {
+            Ok((result, _)) => {
+                if let Ok(child) = result {
+                    self.gave_host_id(guest, child, &own.cause).await;
+                }
+                Some(result)
+            }
+            Err(InputInjectionError::Unavailable(_)) => None,
+            Err(InputInjectionError::Fatal(error)) => {
+                panic!("reserved-input native ownership failure: {error}")
+            }
+        }
+    }
+
+    /// Issue a `clone3` that [`Detcore::plan_clone_id`] planned as
+    /// [`ClonePlan::Chosen`], in a run that has the reserved-input page, from
+    /// that page: the rewrite with the chosen ID, and, where the guest's own
+    /// call is to be issued as made instead (a taken ID, no permission to
+    /// choose, an ID out of range), that call too, from an image of the struct
+    /// that was read. The page is memory the guest can neither write nor unmap,
+    /// so no copy of the call lies where a thread of the guest could rewrite
+    /// it, and none is read back. No byte of the guest's stack is written
+    /// either, so a child that does not share the caller's memory sees the
+    /// memory the caller had, whatever the guest keeps below its stack pointer.
+    ///
+    /// `clone` is the guest's own call, named for the check that its struct,
+    /// array and outputs do not name the page, and not issued. A call that
+    /// cannot be issued from the page is returned for the caller to issue as
+    /// made from copies on the guest's stack
+    /// ([`ChosenFromPage::AsMadeOnStack`]): a `CLONE_VFORK` call, whose task
+    /// is reported before the call is issued (its parent returns only once
+    /// the task has run), and one that finds the page unavailable (a pointer
+    /// of the call names the page, or an earlier call left it exposed).
+    pub(crate) async fn issue_chosen_clone3_from_page<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        clone: syscalls::Clone3,
+        chosen: ChosenId,
+        vfork: bool,
+    ) -> ChosenFromPage {
+        let call = Syscall::Clone3(clone);
+        let own = match self
+            .attempt_chosen_id(guest, call, EvidenceFrom::Plan, chosen)
+            .await
+        {
+            ChosenAttempt::Finished(result) => return ChosenFromPage::Issued(result),
+            ChosenAttempt::AsMade(own) => own,
+        };
+        if own.untraced {
+            refuse_untraced(guest, untraced_as_made_reason(call, &own.cause)).await
+        }
+        if !vfork && let Some(result) = self.issue_as_made_from_page(guest, call, &own).await {
+            return ChosenFromPage::Issued(result);
+        }
+        ChosenFromPage::AsMadeOnStack { reason: own.cause }
+    }
+}
+
+/// Why the guest's own call is not issued where its chosen ID cannot be
+/// given, for a call with `CLONE_UNTRACED`: its task would not be followed.
+fn untraced_as_made_reason(call: Syscall, cause: &str) -> String {
+    format!(
+        "this {} cannot create its task with its chosen ID ({cause}), and the guest's own \
+         call would create a task the tracer does not follow (CLONE_UNTRACED)",
+        call.number()
+    )
+}
+
+/// Where the evidence for the EINVAL of a rewrite with a chosen ID comes from.
+#[derive(Clone, Copy, Debug)]
+enum EvidenceFrom {
+    /// A sample of the call the guest's memory holds, taken in this turn
+    /// ([`AddedIdEvidence::capture`]): the call is the copies staged on the
+    /// guest's stack, or the guest's own call.
+    Sample,
+    /// The plan's own bytes and entries ([`AddedIdEvidence::of_plan`]): the
+    /// call is issued from the reserved-input page, so there is no copy in
+    /// guest memory to sample.
+    Plan,
+}
+
+/// How [`Detcore::attempt_chosen_id`] ended.
+enum ChosenAttempt {
+    /// The call's outcome is decided: it ran with the chosen ID, or failed
+    /// with an error that is the guest's own, or is to be restarted.
+    Finished(Result<i64, Errno>),
+    /// The chosen ID cannot be used: the guest's own call is to be issued as
+    /// made.
+    AsMade(AsMade),
+}
+
+/// The guest's own call, to be issued as made because its chosen ID cannot be
+/// used, with what Detcore read of it.
+struct AsMade {
+    /// Why: a host ID is reported with it.
+    cause: String,
+    /// The call passed `CLONE_UNTRACED`, which `args` no longer do.
+    untraced: bool,
+    /// The call's `struct clone_args` less `CLONE_UNTRACED`, its `set_tid`
+    /// fields as the guest passed them (unset where it gave no array).
+    args: [u8; CLONE_ARGS_SIZE_VER2],
+    /// How many of those bytes the plan passes.
+    size: usize,
+    /// The entries of the guest's own `set_tid` array: none where it gave
+    /// none.
+    entries: Vec<libc::pid_t>,
+}
+
+/// How [`Detcore::issue_chosen_clone3_from_page`] ended.
+#[derive(Debug)]
+pub(crate) enum ChosenFromPage {
+    /// The call was issued, from the page, with this outcome.
+    Issued(Result<i64, Errno>),
+    /// The guest's own call is to be issued as made, from copies on the
+    /// guest's stack, for `reason`: its task, if it creates one, has a host
+    /// ID.
+    AsMadeOnStack { reason: String },
 }
 
 /// A legacy `clone`'s arguments `args` without `CLONE_UNTRACED`, in its
@@ -1451,7 +1751,7 @@ fn set_tid_failure(errno: Errno) -> Option<SetTidFailure> {
 
 /// The kernel's limit on PID namespace nesting (`MAX_PID_NS_LEVEL`), and so
 /// on `set_tid_size`.
-const MAX_SET_TID: usize = 32;
+pub(crate) const MAX_SET_TID: usize = 32;
 
 /// A guest `clone3`'s own `set_tid` array, from its `struct clone_args`
 /// `args`, or `None` where the kernel refuses the call on that array before
@@ -1465,33 +1765,46 @@ fn read_guest_set_tid<M: MemoryAccess>(
     args: &[u8; CLONE_ARGS_SIZE_VER2],
 ) -> Result<Vec<libc::pid_t>, SetTidUnread> {
     let (address, size) = guest_set_tid_shape(args).ok_or(SetTidUnread::Refused)?;
-    let mut bytes = vec![0u8; size * std::mem::size_of::<libc::pid_t>()];
-    if !within_user_memory(address as usize, bytes.len()) {
-        return Err(if range_faults(witness, address as usize, bytes.len()) {
-            SetTidUnread::Refused
-        } else {
-            SetTidUnread::Unreadable
-        });
+    let (address, len) = (address as usize, size * std::mem::size_of::<libc::pid_t>());
+    let mut tids = vec![0 as libc::pid_t; size];
+    // Only a range within user memory is read, and exactly the array, with
+    // the guest's own access, as copy_from_user reads it: a debugger read
+    // could reach past it into an unmapped page.
+    if within_user_memory(address, len) && read_pid_array(memory, address, &mut tids).is_some() {
+        return Ok(tids);
     }
-    // Exactly the array, with the guest's own access, as copy_from_user
-    // reads it: a debugger read could reach past it into an unmapped page.
-    let read = memory.read_exact_with_user_access(
-        Addr::<u8>::from_raw(address as usize).ok_or(SetTidUnread::Refused)?,
-        &mut bytes,
-    );
-    if read.is_err() {
-        return Err(if range_faults(witness, address as usize, bytes.len()) {
-            SetTidUnread::Refused
-        } else {
-            SetTidUnread::Unreadable
-        });
-    }
-    Ok(bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| libc::pid_t::from_ne_bytes(*chunk))
-        .collect())
+    Err(if range_faults(witness, address, len) {
+        SetTidUnread::Refused
+    } else {
+        SetTidUnread::Unreadable
+    })
+}
+
+/// What reading a guest `clone3`'s `set_tid` array gave: its entries, or why
+/// they were not read.
+pub(crate) type SetTidRead = Result<Vec<libc::pid_t>, SetTidUnread>;
+
+/// The `set_tid` array that the `struct clone_args` held by `read` names, read
+/// as the kernel reads it, right after the struct
+/// (`copy_clone_args_from_user`): once for the whole call, beside the read of
+/// the struct (`Detcore::handle_clone_family`), for every check and plan of
+/// the call and for the copy of the array it issues. The guest's own array
+/// can change while Detcore handles the call, whenever a sibling thread runs
+/// meanwhile, as its struct can. `None` where `read` holds no struct bytes,
+/// and so names no array.
+pub(crate) fn read_clone3_set_tid<M: MemoryAccess>(
+    memory: &M,
+    witness: FaultWitness,
+    read: &Clone3Read,
+) -> Option<SetTidRead> {
+    let Clone3Read::Bytes(bytes) = read else {
+        return None;
+    };
+    // Zero-extended, as the kernel extends a shorter struct.
+    let mut args = [0; CLONE_ARGS_SIZE_VER2];
+    let len = bytes.len().min(args.len());
+    args[..len].copy_from_slice(&bytes[..len]);
+    Some(read_guest_set_tid(memory, witness, &args))
 }
 
 /// Read the guest's `pid_t` array at `address` into `tids` exactly, as
@@ -1517,7 +1830,7 @@ pub(crate) fn read_pid_array<M: MemoryAccess>(
 
 /// Why a guest `clone3`'s own `set_tid` array was not read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SetTidUnread {
+pub(crate) enum SetTidUnread {
     /// Every kernel refuses the call before creating a task: the array's
     /// address and size disagree, or it is longer than `MAX_PID_NS_LEVEL`
     /// (`EINVAL`), or reading it is proved to fault (`EFAULT`,
@@ -1605,75 +1918,146 @@ pub(crate) fn read_clone_args<M: MemoryAccess>(
     };
     let size = clone.size();
     let raw = clone.args().map_or(0, |args| args.as_raw());
-    // Only a range within user memory is read: past it there is nothing to
-    // read, and the address arithmetic of a read near the top of the address
-    // space would overflow.
-    let address = Addr::<u8>::from_raw(raw).filter(|_| within_user_memory(raw, size));
     clone3_read_decision(
         size,
         page,
-        || {
-            // Exactly the struct, with the guest's own access, as
-            // copy_from_user reads it. Detcore cannot read NULL at all.
-            let mut bytes = vec![0u8; size];
+        raw,
+        |offset, len| {
+            // These bytes of the struct, with the guest's own access, as
+            // copy_from_user reads them: only a range within user memory is
+            // read (past it there is nothing to read, and the address
+            // arithmetic of a read near the top of the address space would
+            // overflow), and Detcore cannot read NULL at all. Only bytes this
+            // read gets decide anything the kernel would: a byte that only the
+            // tracer can read says nothing of what the kernel reads.
+            let start = raw.checked_add(offset)?;
+            if !within_user_memory(start, len) {
+                return None;
+            }
+            let mut bytes = vec![0u8; len];
             memory
-                .read_exact_with_user_access(address?, &mut bytes)
+                .read_exact_with_user_access(Addr::<u8>::from_raw(start)?, &mut bytes)
                 .ok()
                 .map(|()| bytes)
         },
-        || range_faults(witness, raw, size),
+        |offset, len| range_faults(witness, raw.saturating_add(offset), len),
         || {
             // Its flags, read past the protection, still say whether the
             // call is untraced.
+            let address = Addr::<u8>::from_raw(raw).filter(|_| within_user_memory(raw, 8))?;
             let mut flags = [0u8; 8];
             memory
-                .read_exact(address?, &mut flags)
+                .read_exact(address, &mut flags)
                 .ok()
                 .map(|()| u64::from_ne_bytes(flags))
         },
     )
 }
 
-/// How a guest `clone3`'s `struct clone_args` of `size` bytes is taken, on
-/// pages of `page` bytes: refused before any read (`EINVAL` under the first
-/// version, `E2BIG` over a page, as `copy_clone_args_from_user` checks), its
-/// bytes if `read` gets them, refused if reading it is proved to fault
-/// (`faults`, NULL included: page 0 can be mapped), else unreadable, with
+/// How a guest `clone3`'s `struct clone_args` of `size` bytes, at address
+/// `start`, is taken, on pages of `page` bytes: refused before any read
+/// (`EINVAL` under the first version, `E2BIG` over a page, as
+/// `copy_clone_args_from_user` checks), its bytes if `read` gets them whole
+/// (`read(offset, len)` reads that range of the struct with the guest's own
+/// access), else in the kernel's own order (`copy_struct_from_user`): a tail
+/// past the 88 bytes it knows is scanned from its start for a nonzero byte, as
+/// `check_zeroed_user` does, which faults by pages, and only then are the
+/// first 88 bytes copied. A nonzero byte that the guest's access reads before
+/// the first range that it cannot is `E2BIG`, whatever lies after it; a first
+/// failure is `EFAULT` where reading that range is proved to fault (`faults`,
+/// NULL included: page 0 can be mapped), else the struct is unreadable, with
 /// the flags `flags` gets, if any.
 fn clone3_read_decision(
     size: usize,
     page: usize,
-    read: impl FnOnce() -> Option<Vec<u8>>,
-    faults: impl FnOnce() -> bool,
+    start: usize,
+    read: impl Fn(usize, usize) -> Option<Vec<u8>>,
+    faults: impl Fn(usize, usize) -> bool,
     flags: impl FnOnce() -> Option<u64>,
 ) -> Clone3Read {
-    if size < CLONE_ARGS_SIZE_VER0 || size > page {
-        return Clone3Read::Refused;
+    // The kernel's own order: the two size checks, then the read.
+    if size > page {
+        return Clone3Read::Refused(Errno::E2BIG);
     }
-    if let Some(bytes) = read() {
+    if size < CLONE_ARGS_SIZE_VER0 {
+        return Clone3Read::Refused(Errno::EINVAL);
+    }
+    if let Some(bytes) = read(0, size) {
         return Clone3Read::Bytes(bytes);
     }
-    if faults() {
-        return Clone3Read::Refused;
+    // The read failed: the first range the kernel's order meets that fails is
+    // the one that decides.
+    let known = size.min(CLONE_ARGS_SIZE_VER2);
+    let failed = 'scan: {
+        let mut at = known;
+        while at < size {
+            let boundary = (start.saturating_add(at) / page)
+                .saturating_add(1)
+                .saturating_mul(page);
+            let end = size.min(boundary.saturating_sub(start).max(at + 1));
+            match read(at, end - at) {
+                Some(chunk) if chunk.iter().any(|byte| *byte != 0) => {
+                    return Clone3Read::Refused(Errno::E2BIG);
+                }
+                Some(_) => at = end,
+                None => break 'scan (at, end - at),
+            }
+        }
+        if known < size {
+            // The tail was read and is zero: the first 88 bytes decide.
+            if let Some(mut bytes) = read(0, known) {
+                bytes.resize(size, 0);
+                return Clone3Read::Bytes(bytes);
+            }
+        }
+        (0, known)
+    };
+    if faults(failed.0, failed.1) {
+        return Clone3Read::Refused(Errno::EFAULT);
     }
     Clone3Read::Unreadable { flags: flags() }
 }
 
-/// A guest `clone3`'s `struct clone_args`, as Detcore read it to plan the
-/// call.
+/// A guest `clone3`'s `struct clone_args`, as Detcore read it: once, for every
+/// check, record and plan of the call and for the copy it issues
+/// (`Detcore::handle_clone_family`). Linux reads the struct once too
+/// (`copy_clone_args_from_user`) and acts on that copy only; the guest's own
+/// struct can change while Detcore handles the call, whenever a sibling thread
+/// runs meanwhile. The `set_tid` array it names is read once beside it
+/// ([`read_clone3_set_tid`]), for the same reason.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Clone3Read {
     /// Its bytes, read as `copy_from_user` reads them.
     Bytes(Vec<u8>),
-    /// Every kernel refuses the call before creating a task: the struct is
-    /// shorter than its first version (`EINVAL`) or larger than a page
-    /// (`E2BIG`), or reading it is proved to fault (`EFAULT`,
-    /// [`range_faults`]).
-    Refused,
+    /// Every kernel refuses the call before creating a task, with this
+    /// errno, which Linux gives as the first checks of
+    /// `copy_clone_args_from_user` and `copy_struct_from_user` do: the struct
+    /// is larger than a page (`E2BIG`) or shorter than its first version
+    /// (`EINVAL`), or has a nonzero byte past the 88 it knows that the guest's
+    /// access reads before any byte it cannot (`E2BIG`), or reading it is
+    /// proved to fault first (`EFAULT`, [`range_faults`]).
+    Refused(Errno),
     /// Detcore could not read it with the guest's access, and no fault is
     /// proved: the kernel may read it (a page mapped writable, not
     /// readable). Its flags, if Detcore could read them otherwise.
     Unreadable { flags: Option<u64> },
+}
+
+impl Clone3Read {
+    /// The 8-byte field at `offset` of the struct, from the bytes read: `None`
+    /// where the read holds none that reach it, which is every field of a
+    /// struct that was not read whole but the flags (offset 0) of one whose
+    /// flags were.
+    pub(crate) fn field(&self, offset: usize) -> Option<u64> {
+        match self {
+            Self::Bytes(bytes) => {
+                let word = bytes.get(offset..offset.checked_add(8)?)?;
+                Some(u64::from_ne_bytes(word.try_into().ok()?))
+            }
+            Self::Unreadable { flags } if offset == 0 => *flags,
+            Self::Unreadable { .. } | Self::Refused(_) => None,
+        }
+    }
 }
 
 /// The end of user memory, exclusive (`TASK_SIZE_MAX`, page aligned), from
@@ -1904,7 +2288,7 @@ fn range_faults_in(smaps: &str, limit: usize, address: usize, len: usize) -> boo
 /// status.
 async fn refuse_host_id<T, G>(guest: &mut G, reason: String) -> !
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let reason = format!(
@@ -1924,7 +2308,7 @@ where
 /// ends with Hermit's policy-refusal status.
 async fn refuse_untraced<T, G>(guest: &mut G, reason: String) -> !
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let reason = format!(
@@ -2547,19 +2931,46 @@ VmFlags: rd wr mr mw me gd ac
     fn a_clone3_struct_is_refused_only_when_every_kernel_refuses_it() {
         use super::Clone3Read;
         let decide = |size: usize, read: Option<Vec<u8>>, faults: bool, flags: Option<u64>| {
-            super::clone3_read_decision(size, 4096, || read, || faults, || flags)
+            super::clone3_read_decision(
+                size,
+                4096,
+                0,
+                |offset, len| {
+                    read.as_ref()
+                        .map(|bytes| bytes[offset..offset + len].to_vec())
+                },
+                |_, _| faults,
+                || flags,
+            )
         };
+        // Linux's own answer, by the size alone (kernel/fork.c:
+        // `copy_clone_args_from_user`, E2BIG over a page, then EINVAL under the
+        // first version), whether or not the bytes could be read.
         assert_eq!(
             decide(32, Some(vec![0; 32]), false, None),
-            Clone3Read::Refused
+            Clone3Read::Refused(Errno::EINVAL)
         );
-        assert_eq!(decide(8192, None, false, None), Clone3Read::Refused);
+        assert_eq!(
+            decide(63, None, true, None),
+            Clone3Read::Refused(Errno::EINVAL)
+        );
+        assert_eq!(
+            decide(8192, None, false, None),
+            Clone3Read::Refused(Errno::E2BIG)
+        );
+        assert_eq!(
+            decide(4097, Some(vec![0; 4097]), false, None),
+            Clone3Read::Refused(Errno::E2BIG)
+        );
         assert_eq!(
             decide(88, Some(vec![1; 88]), false, None),
             Clone3Read::Bytes(vec![1; 88])
         );
         // NULL, or any other address: unread, and a fault proved or not.
-        assert_eq!(decide(88, None, true, None), Clone3Read::Refused);
+        assert_eq!(
+            decide(88, None, true, None),
+            Clone3Read::Refused(Errno::EFAULT)
+        );
         assert_eq!(
             decide(88, None, false, None),
             Clone3Read::Unreadable { flags: None }
@@ -2568,6 +2979,93 @@ VmFlags: rd wr mr mw me gd ac
             decide(88, None, false, Some(7)),
             Clone3Read::Unreadable { flags: Some(7) }
         );
+    }
+
+    /// A field of the struct is taken from the one read of it: from the bytes
+    /// where they reach it, never past them, and from a struct not read whole
+    /// only the flags, where they were read alone.
+    #[test]
+    fn a_clone3_read_gives_the_fields_its_bytes_reach() {
+        use super::Clone3Read;
+        let mut bytes = vec![0u8; CLONE_ARGS_SIZE_VER0];
+        for (offset, value) in [
+            (0, 0x1234_u64),
+            (8, 9),
+            (16, 0x7000),
+            (32, 17),
+            (56, 0xabcd),
+        ] {
+            bytes[offset..offset + 8].copy_from_slice(&value.to_ne_bytes());
+        }
+        let read = Clone3Read::Bytes(bytes);
+        assert_eq!(read.field(0), Some(0x1234));
+        assert_eq!(read.field(8), Some(9));
+        assert_eq!(read.field(16), Some(0x7000));
+        assert_eq!(read.field(32), Some(17));
+        // The last word of the first version is the last this read has: a
+        // word that is not all in the bytes is not given.
+        assert_eq!(read.field(56), Some(0xabcd));
+        assert_eq!(read.field(57), None);
+        assert_eq!(read.field(64), None);
+        assert_eq!(read.field(usize::MAX), None);
+        assert_eq!(Clone3Read::Unreadable { flags: Some(7) }.field(0), Some(7));
+        assert_eq!(Clone3Read::Unreadable { flags: Some(7) }.field(32), None);
+        assert_eq!(Clone3Read::Unreadable { flags: None }.field(0), None);
+        assert_eq!(Clone3Read::Refused(Errno::EFAULT).field(0), None);
+    }
+
+    /// The `set_tid` array a struct names is read once, with the guest's own
+    /// access, from the struct bytes that were read: zero-extended as the
+    /// kernel extends a shorter struct, and given only for a struct read
+    /// whole.
+    #[test]
+    fn a_clone3_set_tid_array_is_read_from_the_struct_that_names_it() {
+        let memory = reverie::syscalls::LocalMemory::new();
+        let array: [libc::pid_t; 3] = [7, 8, 9];
+        let at = array.as_ptr() as usize;
+        // A struct of `len` bytes naming `entries` entries at `address`.
+        let naming = |address: usize, entries: u64, len: usize| {
+            let mut bytes = vec![0u8; len];
+            bytes[SET_TID_OFFSET..SET_TID_OFFSET + 8]
+                .copy_from_slice(&(address as u64).to_ne_bytes());
+            if len >= SET_TID_SIZE_OFFSET + 8 {
+                bytes[SET_TID_SIZE_OFFSET..SET_TID_SIZE_OFFSET + 8]
+                    .copy_from_slice(&entries.to_ne_bytes());
+            }
+            Clone3Read::Bytes(bytes)
+        };
+        let read = |named: &Clone3Read| read_clone3_set_tid(&memory, FaultWitness::Unproven, named);
+        // The array, by a struct of either size that carries it, and as many
+        // entries as `set_tid_size` says.
+        for len in [CLONE_ARGS_SIZE_VER1, CLONE_ARGS_SIZE_VER2] {
+            assert_eq!(read(&naming(at, 3, len)), Some(Ok(vec![7, 8, 9])), "{len}");
+        }
+        assert_eq!(
+            read(&naming(at, 2, CLONE_ARGS_SIZE_VER2)),
+            Some(Ok(vec![7, 8]))
+        );
+        // Zero-extended: a struct that ends before `set_tid_size` has none.
+        assert_eq!(
+            read(&naming(at, 3, SET_TID_SIZE_OFFSET)),
+            Some(Err(SetTidUnread::Refused))
+        );
+        // An address without a size, a size without an address, or more
+        // entries than PID namespaces nest: `EINVAL` on every kernel.
+        for (address, entries) in [(at, 0), (0, 3), (at, MAX_SET_TID as u64 + 1)] {
+            assert_eq!(
+                read(&naming(address, entries, CLONE_ARGS_SIZE_VER2)),
+                Some(Err(SetTidUnread::Refused)),
+                "{address:#x} {entries}"
+            );
+        }
+        // An array in unmapped memory, where no fault is proved, is unread.
+        assert_eq!(
+            read(&naming(0x1000, 1, CLONE_ARGS_SIZE_VER2)),
+            Some(Err(SetTidUnread::Unreadable))
+        );
+        // A struct that was not read whole names no array that was read.
+        assert_eq!(read(&Clone3Read::Refused(Errno::EINVAL)), None);
+        assert_eq!(read(&Clone3Read::Unreadable { flags: Some(0) }), None);
     }
 
     /// A legacy clone issued without CLONE_UNTRACED keeps every other bit

@@ -33,6 +33,7 @@
 //! copies in forked children share. Recording refuses a mapping of the
 //! object's own file (`/proc/<pid>/map_files`).
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::hash_map::Entry;
@@ -70,10 +71,12 @@ use reverie::syscalls::ProtFlags;
 use reverie::syscalls::Recvmsg;
 use reverie::syscalls::Socketpair;
 
-use super::Replayer;
+use super::ReplayerWithHost;
 use crate::event::MadviseRefill;
 use crate::event::MmapEvent;
 use crate::event::SharedMapping;
+use crate::host::DescriptorAccess;
+use crate::host::RecordHost;
 
 const PAGE_SIZE: usize = 4096;
 
@@ -240,31 +243,49 @@ struct SharedBacking {
     /// made in replay). Each is held open, so its inode cannot name another
     /// file while it is linked here.
     objects: Vec<(FileId, OwnedFd)>,
+    /// `eventfd-id`s of placeholder descriptors of mappings of
+    /// this file, for descriptors that name no replay object (a
+    /// virtual open under the rr-like default). The description
+    /// registry owns the pin that keeps each id from being
+    /// reused; this list is scrubbed when a description drops.
+    placeholders: Vec<String>,
 }
 
 impl SharedBacking {
     /// A new backing: a file of a fresh name beneath the replay root `root`,
-    /// or a memfd when none can be made there.
-    fn new(root: OwnedFd) -> io::Result<Self> {
+    /// or a memfd when none can be made there — or directly when
+    /// `prefer_memfd` (the rr-like replay default, 6805 slice 4: no
+    /// backing file is created in the root at all).
+    fn new(root: OwnedFd, prefer_memfd: bool) -> io::Result<Self> {
         let name = backing_name();
         let path = std::ffi::CString::new(name.as_str()).expect("a backing name holds no NUL");
         // SAFETY: the path is a valid C string; the result is checked.
-        let fd = unsafe {
-            libc::openat(
-                root.as_raw_fd(),
-                path.as_ptr(),
-                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600,
-            )
+        let fd = if prefer_memfd {
+            -1
+        } else {
+            unsafe {
+                libc::openat(
+                    root.as_raw_fd(),
+                    path.as_ptr(),
+                    libc::O_RDWR
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o600,
+                )
+            }
         };
         let (file, name) = if fd >= 0 {
             // SAFETY: openat returned a new descriptor that nothing else owns.
             (unsafe { OwnedFd::from_raw_fd(fd) }, Some(name))
         } else {
-            tracing::debug!(
-                error = %io::Error::last_os_error(),
-                "cannot make a file beneath the replay root; backing a shared file with a memfd"
-            );
+            if !prefer_memfd {
+                tracing::debug!(
+                    error = %io::Error::last_os_error(),
+                    "cannot make a file beneath the replay root; backing a shared file with a memfd"
+                );
+            }
             // SAFETY: the name is a valid C string; the result is checked.
             let fd = unsafe {
                 libc::memfd_create(c"hermit-replay-shared-file".as_ptr(), libc::MFD_CLOEXEC)
@@ -282,6 +303,7 @@ impl SharedBacking {
             root,
             name,
             objects: Vec::new(),
+            placeholders: Vec::new(),
         };
         Ok(backing)
     }
@@ -305,6 +327,647 @@ fn shared_backings() -> MutexGuard<'static, SharedBackings> {
         .get_or_init(Default::default)
         .lock()
         .expect("should not be poisoned: no code panics while holding it")
+}
+
+/// Run-owned descriptor-table/description state for placeholder
+/// coherence (6805 round 3). Table identity is not derived here:
+/// the Detcore lifecycle bridge delivers each new thread's
+/// shared-versus-copied relationship, and this state only keeps
+/// the replay-specific rows that hang off it. Resolution is by
+/// the kernel eventfd id first (a held pin makes the id name
+/// exactly one live description); the (table, fd) alias row is a
+/// consistency cross-check, never the primary key.
+#[derive(Default)]
+struct ReplayFileState {
+    next_table: u64,
+    next_thread: u64,
+    /// Stable per-ThreadState membership token -> descriptor table.
+    /// The token travels in `ReplayerThreadState`, so an exec that
+    /// transfers that state to the leader TID does not alias the
+    /// displaced leader's membership merely because both callbacks
+    /// name the same physical TID.
+    thread_table: BTreeMap<u64, u64>,
+    /// Current physical TID -> membership token, for syscall-time
+    /// lookups and for a parent lookup at clone delivery. The
+    /// post-exec handoff rewrites this map for the survivor token.
+    tid_thread: BTreeMap<libc::pid_t, u64>,
+    /// Survivor alias rows preserved at Detcore's exec
+    /// preparation, by membership token, with one description
+    /// reference already taken for each row. After a successful
+    /// exec another holder of the old shared table may run before
+    /// the survivor's continuation, so the commit installs these
+    /// owned rows instead of copying whatever the old table then
+    /// holds. A failed exec abandons (and un-counts) them.
+    pending_exec: BTreeMap<u64, BTreeMap<RawFd, Alias>>,
+    tables: BTreeMap<u64, DescriptorTable>,
+    descriptions: BTreeMap<String, OpenDescription>,
+}
+
+#[derive(Default)]
+struct DescriptorTable {
+    users: usize,
+    aliases: BTreeMap<RawFd, Alias>,
+}
+
+#[derive(Clone)]
+struct Alias {
+    id: String,
+    cloexec: bool,
+}
+
+struct OpenDescription {
+    recorded: FileId,
+    root: FileId,
+    #[allow(dead_code, reason = "held open so its eventfd-id cannot be reused")]
+    pin: OwnedFd,
+    aliases: usize,
+}
+
+fn replay_file_state() -> MutexGuard<'static, ReplayFileState> {
+    static STATE: OnceLock<Mutex<ReplayFileState>> = OnceLock::new();
+    STATE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poison| {
+            // A named refusal can panic while this guard is held
+            // (for example binding for a thread with no delivered
+            // table). Recover the state so the original refusal is
+            // the failure other tasks observe, not a secondary
+            // poisoned-lock panic during shutdown.
+            poison.into_inner()
+        })
+}
+
+impl ReplayFileState {
+    fn fresh_table(&mut self) -> u64 {
+        let id = self.next_table;
+        self.next_table += 1;
+        self.tables.insert(
+            id,
+            DescriptorTable {
+                users: 0,
+                aliases: BTreeMap::new(),
+            },
+        );
+        id
+    }
+
+    fn thread_for(&self, tid: Pid) -> Option<u64> {
+        self.tid_thread.get(&tid.as_raw()).copied()
+    }
+
+    fn table_of_thread(&self, thread: u64) -> Option<u64> {
+        self.thread_table.get(&thread).copied()
+    }
+
+    fn table_of(&self, tid: Pid) -> Option<u64> {
+        self.thread_for(tid)
+            .and_then(|thread| self.table_of_thread(thread))
+    }
+
+    fn drop_alias(&mut self, id: &str) {
+        let Some(description) = self.descriptions.get_mut(id) else {
+            return;
+        };
+        description.aliases = description.aliases.saturating_sub(1);
+        if description.aliases == 0 {
+            self.descriptions.remove(id);
+        }
+    }
+
+    fn retire_alias(&mut self, table: u64, fd: RawFd) {
+        let Some(alias) = self
+            .tables
+            .get_mut(&table)
+            .and_then(|table| table.aliases.remove(&fd))
+        else {
+            return;
+        };
+        self.drop_alias(&alias.id);
+    }
+
+    fn drop_pending(&mut self, thread: u64) {
+        if let Some(rows) = self.pending_exec.remove(&thread) {
+            for alias in rows.values() {
+                self.drop_alias(&alias.id);
+            }
+        }
+    }
+
+    fn drop_table(&mut self, table: u64) {
+        let Some(table) = self.tables.remove(&table) else {
+            return;
+        };
+        for alias in table.aliases.values() {
+            if let Some(description) = self.descriptions.get_mut(&alias.id) {
+                description.aliases = description.aliases.saturating_sub(1);
+            }
+        }
+        self.descriptions.retain(|_, d| d.aliases > 0);
+    }
+}
+
+/// Attaches a new thread to its descriptor table, as delivered by
+/// the lifecycle bridge before the child's state exists: shared
+/// joins the parent's table, copied clones its alias rows under a
+/// fresh table, and the root thread starts one. Returns the
+/// stable membership token `init_thread_state` stores in the
+/// child's ThreadState; a later exec transfers that state (and
+/// thus this membership) even when the physical TID changes.
+pub(super) fn table_init(
+    child: Pid,
+    parent: Option<Pid>,
+    init: reverie::DescriptorTableInit,
+) -> u64 {
+    let mut state = replay_file_state();
+    let thread = state.next_thread;
+    state.next_thread += 1;
+    let table = match init {
+        reverie::DescriptorTableInit::Fresh => state.fresh_table(),
+        reverie::DescriptorTableInit::SharedWithParent => {
+            match parent.and_then(|parent| state.table_of(parent)) {
+                Some(table) => table,
+                None => state.fresh_table(),
+            }
+        }
+        reverie::DescriptorTableInit::CopiedFromParent => {
+            let rows = parent
+                .and_then(|parent| state.table_of(parent))
+                .and_then(|table| state.tables.get(&table))
+                .map(|table| table.aliases.clone())
+                .unwrap_or_default();
+            let table = state.fresh_table();
+            for alias in rows.values() {
+                if let Some(description) = state.descriptions.get_mut(&alias.id) {
+                    description.aliases += 1;
+                }
+            }
+            if let Some(new_table) = state.tables.get_mut(&table) {
+                new_table.aliases = rows;
+            }
+            table
+        }
+    };
+    if let Some(table) = state.tables.get_mut(&table) {
+        table.users += 1;
+    }
+    state.thread_table.insert(thread, table);
+    state.tid_thread.insert(child.as_raw(), thread);
+    thread
+}
+
+/// The membership token the lifecycle bridge just delivered for
+/// `child`, for `init_thread_state` to carry in its ThreadState.
+pub(super) fn table_thread_for(child: Pid) -> Option<u64> {
+    replay_file_state().thread_for(child)
+}
+
+/// Binds descriptor `fd` of `tid`'s table to the description for
+/// placeholder identity `id` and recorded file `recorded`,
+/// creating the description (and its one pin) on first bind. A
+/// live description whose recorded file or run disagrees is a
+/// named refusal: one eventfd names one recorded file per run.
+pub(super) fn bind_placeholder(
+    tid: Pid,
+    fd: RawFd,
+    id: String,
+    pin: OwnedFd,
+    recorded: (u64, u64),
+    root: (u64, u64),
+    cloexec: bool,
+) {
+    let recorded = FileId {
+        device: recorded.0,
+        inode: recorded.1,
+    };
+    let root = FileId {
+        device: root.0,
+        inode: root.1,
+    };
+    let mut state = replay_file_state();
+    let Some(table) = state.table_of(tid) else {
+        refuse(
+            "bind a placeholder for a thread with no descriptor table",
+            "no table delivered for this thread",
+        )
+    };
+    match state.descriptions.get(&id) {
+        Some(description) if description.recorded != recorded || description.root != root => {
+            refuse(
+                "bind a placeholder to its recorded file",
+                format_args!(
+                    "placeholder id {id} already names recorded file {:?} of another run/file",
+                    description.recorded
+                ),
+            );
+        }
+        Some(_) => {}
+        None => {
+            state.descriptions.insert(
+                id.clone(),
+                OpenDescription {
+                    recorded,
+                    root,
+                    pin,
+                    aliases: 0,
+                },
+            );
+        }
+    }
+    state.retire_alias(table, fd);
+    if let Some(description) = state.descriptions.get_mut(&id) {
+        description.aliases += 1;
+    }
+    if let Some(table) = state.tables.get_mut(&table) {
+        table.aliases.insert(fd, Alias { id, cloexec });
+    }
+    // Rebinding this number may have retired the description that
+    // kept a mapped link's eventfd id un-reusable; that link dies
+    // with it rather than resolving a later recycled id.
+    scrub_link_pins(&state);
+}
+
+/// The recorded file a placeholder identity names in this run,
+/// with its root key.
+fn description_recorded_in(state: &ReplayFileState, id: &str) -> Option<(FileId, FileId)> {
+    state
+        .descriptions
+        .get(id)
+        .map(|description| (description.root, description.recorded))
+}
+
+/// Resolves placeholder identity `id` on descriptor `fd` of
+/// `tid` to its recorded (root, file), cross-checking the alias
+/// row when one exists; a mismatch is an error, never a guess.
+fn resolve_placeholder(
+    state: &ReplayFileState,
+    tid: Pid,
+    fd: RawFd,
+    id: &str,
+) -> io::Result<Option<(FileId, FileId)>> {
+    let Some(found) = description_recorded_in(state, id) else {
+        return Ok(None);
+    };
+    if let Some(alias) = state
+        .table_of(tid)
+        .and_then(|table| state.tables.get(&table))
+        .and_then(|table| table.aliases.get(&fd))
+        && alias.id != id
+    {
+        return Err(io::Error::other(format!(
+            "placeholder identity mismatch: descriptor names eventfd {id} but its alias row names {}",
+            alias.id
+        )));
+    }
+    Ok(Some(found))
+}
+
+/// Ends the alias at (`tid`'s table, `fd`), as a close does.
+pub(super) fn retire_placeholder_binding(tid: Pid, fd: RawFd) {
+    let mut state = replay_file_state();
+    let Some(table) = state.table_of(tid) else {
+        return;
+    };
+    state.retire_alias(table, fd);
+    scrub_link_pins(&state);
+}
+
+/// Ends or reflags aliases in `[first, last]` of `tid`'s table,
+/// as `close_range` does. A CLOEXEC range only flags them.
+pub(super) fn retire_placeholder_bindings_in_range(
+    tid: Pid,
+    first: RawFd,
+    last: RawFd,
+    cloexec_only: bool,
+) {
+    let mut state = replay_file_state();
+    let Some(table_id) = state.table_of(tid) else {
+        return;
+    };
+    if cloexec_only {
+        if let Some(table) = state.tables.get_mut(&table_id) {
+            for (fd, alias) in &mut table.aliases {
+                if (first..=last).contains(fd) {
+                    alias.cloexec = true;
+                }
+            }
+        }
+        return;
+    }
+    let fds: Vec<RawFd> = state
+        .tables
+        .get(&table_id)
+        .map(|table| {
+            table
+                .aliases
+                .keys()
+                .copied()
+                .filter(|fd| (first..=last).contains(fd))
+                .collect()
+        })
+        .unwrap_or_default();
+    for fd in fds {
+        state.retire_alias(table_id, fd);
+    }
+    scrub_link_pins(&state);
+}
+
+/// Sets or clears one alias's close-on-exec bit, as F_SETFD and
+/// FIOCLEX/FIONCLEX do.
+pub(super) fn set_placeholder_cloexec(tid: Pid, fd: RawFd, cloexec: bool) {
+    let mut state = replay_file_state();
+    let Some(table) = state.table_of(tid) else {
+        return;
+    };
+    if let Some(alias) = state
+        .tables
+        .get_mut(&table)
+        .and_then(|table| table.aliases.get_mut(&fd))
+    {
+        alias.cloexec = cloexec;
+    }
+}
+
+/// Adds an alias row for `newfd` cloned from `oldfd`'s, as every
+/// dup form does: the target number's previous alias and link
+/// end first (dup2 onto itself keeps its own).
+pub(super) fn follow_binding_through_dup(tid: Pid, oldfd: RawFd, newfd: RawFd, cloexec: bool) {
+    if oldfd == newfd {
+        // Linux `dup2(fd, fd)` is a no-op and leaves FD_CLOEXEC
+        // exactly as it was; it does not apply the call's flags.
+        return;
+    }
+    retire_placeholder_binding(tid, newfd);
+    let mut state = replay_file_state();
+    let Some(table) = state.table_of(tid) else {
+        return;
+    };
+    let Some(mut alias) = state
+        .tables
+        .get(&table)
+        .and_then(|table| table.aliases.get(&oldfd).cloned())
+    else {
+        return;
+    };
+    alias.cloexec = cloexec;
+    if let Some(description) = state.descriptions.get_mut(&alias.id) {
+        description.aliases += 1;
+    }
+    if let Some(table) = state.tables.get_mut(&table) {
+        table.aliases.insert(newfd, alias);
+    }
+}
+
+/// Joins descriptor `fd` returned by `pidfd_getfd` to the live
+/// placeholder description its eventfd id names. The kernel
+/// returns a fresh close-on-exec alias of the *same* open file
+/// description, so it must independently keep that description
+/// (and its pin/backing association) alive after every source
+/// alias closes. An untracked or non-placeholder result has no
+/// replay placeholder lifetime to join.
+pub(super) fn follow_binding_through_pidfd_getfd(tid: Pid, fd: RawFd, id: Option<String>) {
+    let Some(id) = id else {
+        return;
+    };
+    let mut state = replay_file_state();
+    let Some(table_id) = state.table_of(tid) else {
+        return;
+    };
+    if !state.descriptions.contains_key(&id) {
+        return;
+    }
+    let existing = state
+        .tables
+        .get(&table_id)
+        .and_then(|table| table.aliases.get(&fd).cloned());
+    if let Some(existing) = &existing
+        && existing.id == id
+    {
+        if let Some(alias) = state
+            .tables
+            .get_mut(&table_id)
+            .and_then(|table| table.aliases.get_mut(&fd))
+        {
+            alias.cloexec = true;
+        }
+        return;
+    }
+    if let Some(description) = state.descriptions.get_mut(&id) {
+        description.aliases += 1;
+    }
+    if let Some(table) = state.tables.get_mut(&table_id) {
+        table.aliases.insert(fd, Alias { id, cloexec: true });
+    }
+    if let Some(existing) = existing {
+        state.drop_alias(&existing.id);
+    }
+    scrub_link_pins(&state);
+}
+
+/// Preserves the survivor alias rows at Detcore's exec
+/// preparation, while the exec'ing thread still holds its turn:
+/// clones exactly the rows whose numbers Detcore's prepared
+/// post-exec table retains and takes one description reference
+/// for each, so no later old-table mutation by another sharer
+/// can lose or replace the survivor's associations. Committed
+/// by [`exec_detach_table`] on success and discarded by
+/// [`abandon_exec_table`] on failure.
+pub(super) fn prepare_exec_table(tid: Pid, surviving_fds: &[RawFd], unaccounted: bool) {
+    let mut state = replay_file_state();
+    let Some(thread) = state.thread_for(tid) else {
+        return;
+    };
+    let Some(old_table) = state.table_of_thread(thread) else {
+        return;
+    };
+    state.drop_pending(thread);
+    let surviving: std::collections::BTreeSet<RawFd> = surviving_fds.iter().copied().collect();
+    // With unaccounted receipts Detcore's survivor set may omit
+    // a descriptor it never modelled; keep every non-CLOEXEC row
+    // as well rather than losing its association (lost
+    // coherence is the only cost of the omission).
+    let rows: BTreeMap<RawFd, Alias> = state
+        .tables
+        .get(&old_table)
+        .map(|table| {
+            table
+                .aliases
+                .iter()
+                .filter(|(fd, alias)| surviving.contains(fd) || (unaccounted && !alias.cloexec))
+                .map(|(fd, alias)| (*fd, alias.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    for alias in rows.values() {
+        if let Some(description) = state.descriptions.get_mut(&alias.id) {
+            description.aliases += 1;
+        }
+    }
+    state.pending_exec.insert(thread, rows);
+}
+
+/// Discards a failed exec's preserved rows, un-counting their
+/// description references; the old table runs on untouched.
+pub(super) fn abandon_exec_table(tid: Pid) {
+    let mut state = replay_file_state();
+    if let Some(thread) = state.thread_for(tid) {
+        state.drop_pending(thread);
+        scrub_link_pins(&state);
+    }
+}
+
+/// Detaches the exec'ing thread into the private table Detcore
+/// delivered for the successful exec. Its rows are the owned
+/// snapshot [`prepare_exec_table`] took at the authoritative
+/// transition — never a copy of whatever the old shared table
+/// holds by the time the survivor's continuation runs (another
+/// holder may have closed or rebound a number meanwhile). Only
+/// an exec Detcore did not prepare (a launcher-resolved image)
+/// falls back to copying the current rows. This state does not
+/// decide close-on-exec or table copying itself; it only moves
+/// its replay-specific rows and description references.
+pub(super) fn exec_detach_table(tid: Pid, surviving_fds: &[RawFd], unaccounted: bool) {
+    let mut state = replay_file_state();
+    let Some(thread) = state.thread_for(tid) else {
+        return;
+    };
+    let Some(old_table) = state.table_of_thread(thread) else {
+        state.drop_pending(thread);
+        return;
+    };
+    let surviving: std::collections::BTreeSet<RawFd> = surviving_fds.iter().copied().collect();
+    let rows: BTreeMap<RawFd, Alias> = match state.pending_exec.remove(&thread) {
+        Some(mut pending) => {
+            // The snapshot's references were taken at
+            // preparation. A number the delivered survivor set
+            // does not retain is not installed; un-count it.
+            pending.retain(|fd, alias| {
+                let keep = unaccounted || surviving.contains(fd);
+                if !keep {
+                    state.drop_alias(&alias.id);
+                }
+                keep
+            });
+            pending
+        }
+        None => {
+            let rows: BTreeMap<RawFd, Alias> = state
+                .tables
+                .get(&old_table)
+                .map(|table| {
+                    table
+                        .aliases
+                        .iter()
+                        .filter(|(fd, alias)| {
+                            surviving.contains(fd) || (unaccounted && !alias.cloexec)
+                        })
+                        .map(|(fd, alias)| (*fd, alias.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            // Take the survivor table's references first. If
+            // another user still holds the old table, its rows
+            // keep their own references and only this thread's
+            // *user* count leaves it below. If this was its last
+            // user, dropping it after the copy decrements all old
+            // rows: surviving rows net to the same count, while
+            // dropped rows lose their one reference. Reversing
+            // this order transiently drops sole-owner descriptions
+            // (and their pins) before the survivor rows are counted.
+            for alias in rows.values() {
+                if let Some(description) = state.descriptions.get_mut(&alias.id) {
+                    description.aliases += 1;
+                }
+            }
+            rows
+        }
+    };
+    let new_table = state.fresh_table();
+    if let Some(table) = state.tables.get_mut(&new_table) {
+        table.users = 1;
+        table.aliases = rows;
+    }
+    state.thread_table.insert(thread, new_table);
+
+    let drop_old = match state.tables.get_mut(&old_table) {
+        Some(table) => {
+            table.users = table.users.saturating_sub(1);
+            table.users == 0
+        }
+        None => false,
+    };
+    if drop_old {
+        state.drop_table(old_table);
+    }
+    scrub_link_pins(&state);
+}
+
+/// Rebinds a transferred ThreadState's membership token to the
+/// physical TID it runs under after exec. The token (not the old
+/// TID) is the membership identity, so the displaced leader's
+/// exit callback, also delivered under this TID with *its* state
+/// token, cannot release the survivor's table.
+pub(super) fn exec_thread_handoff(thread: Option<u64>, tid: Pid) {
+    let Some(thread) = thread else {
+        return;
+    };
+    let mut state = replay_file_state();
+    if !state.thread_table.contains_key(&thread) {
+        return;
+    }
+    state.tid_thread.retain(|_, candidate| *candidate != thread);
+    state.tid_thread.insert(tid.as_raw(), thread);
+}
+
+/// Releases the membership carried by one exiting ThreadState,
+/// identified by its stable token rather than the physical TID
+/// in the callback. The table's last user drops it and aliases.
+pub(super) fn release_table_thread(thread: u64) {
+    let mut state = replay_file_state();
+    state.drop_pending(thread);
+    let Some(table) = state.thread_table.remove(&thread) else {
+        return;
+    };
+    state.tid_thread.retain(|_, candidate| *candidate != thread);
+    let drop_it = match state.tables.get_mut(&table) {
+        Some(table) => {
+            table.users = table.users.saturating_sub(1);
+            table.users == 0
+        }
+        None => false,
+    };
+    if drop_it {
+        state.drop_table(table);
+    }
+    scrub_link_pins(&state);
+}
+
+/// Removes one run's descriptions (and the alias rows naming
+/// them) at materialization-scope drop, leaving other runs'
+/// state untouched.
+pub(super) fn clear_file_state_for_root(root: (u64, u64)) {
+    let root = FileId {
+        device: root.0,
+        inode: root.1,
+    };
+    let mut state = replay_file_state();
+    state.descriptions.retain(|_, d| d.root != root);
+    let live: std::collections::HashSet<String> = state.descriptions.keys().cloned().collect();
+    for table in state.tables.values_mut() {
+        table.aliases.retain(|_, alias| live.contains(&alias.id));
+    }
+    scrub_link_pins(&state);
+}
+
+/// Drops mapped-link placeholder ids whose description is gone:
+/// a link pin must not outlive the description whose identity it
+/// kept un-reusable.
+fn scrub_link_pins(state: &ReplayFileState) {
+    for backing in shared_backings().values_mut() {
+        backing
+            .placeholders
+            .retain(|id| state.descriptions.contains_key(id));
+    }
 }
 
 /// Every guest task replay has started (`track_task`), whose mappings decide
@@ -462,7 +1125,12 @@ enum Opening {
 /// `TempChroot`, `super::replay_root_of`) whatever root the process chrooted
 /// into, and is made beneath that real root; without a known replay root,
 /// the process's own root stands for it.
-fn backing_of(pid: Pid, recorded: FileId, end: u64) -> io::Result<(SharedFile, File, Opening)> {
+fn backing_of(
+    pid: Pid,
+    recorded: FileId,
+    end: u64,
+    prefer_memfd: bool,
+) -> io::Result<(SharedFile, File, Opening)> {
     let own = FileId::of(&std::fs::metadata(format!("/proc/{}/root", pid.as_raw()))?);
     let (root, real_root) = match super::replay_root_of(pid) {
         Some(((device, inode), real_root)) => (FileId { device, inode }, Some(real_root)),
@@ -474,10 +1142,13 @@ fn backing_of(pid: Pid, recorded: FileId, end: u64) -> io::Result<(SharedFile, F
         prune(&mut backings);
         let backing = match backings.entry(file) {
             Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(SharedBacking::new(match real_root {
-                Some(real_root) => real_root,
-                None => crate::record_replay_path::open_process_root(pid)?,
-            })?),
+            Entry::Vacant(entry) => entry.insert(SharedBacking::new(
+                match real_root {
+                    Some(real_root) => real_root,
+                    None => crate::record_replay_path::open_process_root(pid)?,
+                },
+                prefer_memfd,
+            )?),
         };
         let opening = match &backing.name {
             None => Opening::Receive,
@@ -582,11 +1253,65 @@ fn replay_object_with(
 /// Links the replay object descriptor `fd` of thread `tid` in process `pid`
 /// names to `file`'s backing, so that replayed writes through it reach the
 /// backing too.
-fn link_object(file: SharedFile, pid: Pid, tid: Pid, fd: RawFd) -> io::Result<()> {
+fn link_object<H: RecordHost, G>(
+    access: &DescriptorAccess<'_, H, G>,
+    file: SharedFile,
+    pid: Pid,
+    tid: Pid,
+    fd: RawFd,
+) -> io::Result<()> {
     let object = replay_object(tid, fd)?;
+    if object.is_none() {
+        // No replay object: under the rr-like default the descriptor
+        // may be a placeholder eventfd for a virtual open. Link it
+        // only when its virtual open bound it to this recorded file:
+        // a placeholder with no binding (a /dev/zero descriptor, each
+        // of whose mappings is a distinct recorded object through
+        // the same descriptor) cannot be keyed by descriptor at
+        // all, and writes through it are not regular-file writes.
+        // The duplicate pin keeps the eventfd id from being reused
+        // while the link lives (Astra B1).
+        if let Some(id) = super::placeholder_eventfd_id::<H, G>(access, fd)?
+            && description_recorded_in(&replay_file_state(), &id)
+                == Some((file.root, file.recorded))
+        {
+            return link_placeholder_in(&mut shared_backings(), file, id);
+        }
+        return Ok(());
+    }
     link_object_in(&mut shared_backings(), file, object, || {
-        crate::fd::duplicate_guest_thread_fd(pid, tid, fd)
+        H::duplicate_guest_thread_fd(access, pid, tid, fd)
     })
+}
+
+/// Links placeholder eventfd `id` to `file`'s backing, with the same
+/// one-name-one-file rule as [`link_object_in`]. `pin` is a duplicate
+/// of the placeholder held open for the link's life: the kernel
+/// reuses an eventfd id once its last descriptor closes, so only the
+/// pin keeps the name from coming to name another descriptor while
+/// it is linked here (Astra B1).
+fn link_placeholder_in(
+    backings: &mut SharedBackings,
+    file: SharedFile,
+    id: String,
+) -> io::Result<()> {
+    if backings
+        .iter()
+        .any(|(other, backing)| *other != file && backing.placeholders.contains(&id))
+    {
+        return Err(io::Error::other(
+            "replay object already backs another shared file",
+        ));
+    }
+    let Some(backing) = backings.get_mut(&file) else {
+        return Err(io::Error::other(
+            "shared file backing disappeared before object pinning",
+        ));
+    };
+    if !backing.placeholders.contains(&id) {
+        backing.placeholders.push(id);
+    }
+    Ok(())
 }
 
 fn link_object_in(
@@ -619,15 +1344,123 @@ fn link_object_in(
     Ok(())
 }
 
+/// The replay-root identity `backing_of` keys this task's
+/// backings by: the replay's real root when known, else the
+/// process's own root. Recorded-file resolution must carry the
+/// same key, or two runs sharing a recorded identity could select
+/// each other's backing.
+pub(super) fn root_file_id(tid: Pid) -> io::Result<(u64, u64)> {
+    match super::replay_root_of(tid) {
+        Some((identity, _)) => Ok(identity),
+        None => {
+            let identity = FileId::of(&std::fs::metadata(format!("/proc/{}/root", tid.as_raw()))?);
+            Ok((identity.device, identity.inode))
+        }
+    }
+}
+
 /// The backing that descriptor `fd` of thread `tid` writes, if it names a
 /// replay object linked to one. `tid`'s own descriptor table is the one
 /// read: a thread made without `CLONE_FILES` has a table of its own.
-fn object_backing(tid: Pid, fd: RawFd) -> io::Result<Option<File>> {
-    object_backing_in(
-        &shared_backings(),
-        || replay_object(tid, fd),
-        OwnedFd::try_clone,
-    )
+/// The placeholder identity is read through the same run-bound
+/// descriptor interface that registered it (Astra B5): a failed
+/// required lookup is an error, never "no backing".
+fn object_backing<H: RecordHost, G>(
+    access: &DescriptorAccess<'_, H, G>,
+    tid: Pid,
+    fd: RawFd,
+) -> io::Result<Option<File>> {
+    // Lock order is file state before backings everywhere (the
+    // retire paths scrub backing links while holding the state).
+    let file_state = replay_file_state();
+    let backings = shared_backings();
+    // A placeholder descriptor names no replay object; resolve it by
+    // the eventfd id a shared view linked for it, or by the recorded
+    // file its virtual open bound it to, before the file-identity
+    // lookup real descriptors take. The fdinfo read happens only
+    // when a placeholder link or binding could resolve it.
+    // No backing can resolve anything until a shared mapping has
+    // made one, so the fdinfo read is skipped entirely then: this
+    // lookup sits on every replayed regular-file write.
+    let want_id = !backings.is_empty()
+        && (backings
+            .values()
+            .any(|backing| !backing.placeholders.is_empty())
+            || !file_state.descriptions.is_empty());
+    let id = if want_id {
+        match H::fdinfo_text_at(access, fd)? {
+            Some(fdinfo) => super::parse_eventfd_id(&fdinfo),
+            None => None,
+        }
+    } else {
+        None
+    };
+    if let Some(id) = &id
+        && let Some(backing) =
+            placeholder_backing_for(&file_state, &backings, tid, fd, id, OwnedFd::try_clone)?
+    {
+        return Ok(Some(backing));
+    }
+    object_backing_in(&backings, || replay_object(tid, fd), OwnedFd::try_clone)
+}
+
+/// The linked backing for an inspected placeholder id, only
+/// where that link names `expected`. A failed required identity
+/// inspection propagates; it is never "no backing".
+fn placeholder_backing_in(
+    backings: &SharedBackings,
+    expected: SharedFile,
+    inspect: impl FnOnce() -> io::Result<Option<String>>,
+    duplicate: impl Fn(&OwnedFd) -> io::Result<OwnedFd>,
+) -> io::Result<Option<File>> {
+    if backings.is_empty() {
+        return Ok(None);
+    }
+    let Some(id) = inspect()? else {
+        return Ok(None);
+    };
+    let Some((linked_file, backing)) = backings
+        .iter()
+        .find(|(_, backing)| backing.placeholders.contains(&id))
+    else {
+        return Ok(None);
+    };
+    if *linked_file != expected {
+        return Err(io::Error::other(format!(
+            "placeholder identity mismatch: eventfd {id} is linked to {linked_file:?} \
+             but its live description names {expected:?}"
+        )));
+    }
+    Ok(Some(File::from(duplicate(&backing.file)?)))
+}
+
+/// The backing for placeholder `id` on (`tid`, `fd`), through
+/// the production resolution path: kernel identity first, the
+/// alias row as a cross-check, and a mapped link only for the
+/// same recorded file that live description still names. A
+/// stale link left by a dropped description resolves nothing,
+/// so a recycled eventfd id cannot write the old file.
+fn placeholder_backing_for(
+    state: &ReplayFileState,
+    backings: &SharedBackings,
+    tid: Pid,
+    fd: RawFd,
+    id: &str,
+    duplicate: impl Fn(&OwnedFd) -> io::Result<OwnedFd>,
+) -> io::Result<Option<File>> {
+    let Some((root, recorded)) = resolve_placeholder(state, tid, fd, id)? else {
+        return Ok(None);
+    };
+    let file = SharedFile { root, recorded };
+    if let Some(backing) =
+        placeholder_backing_in(backings, file, || Ok(Some(id.to_owned())), &duplicate)?
+    {
+        return Ok(Some(backing));
+    }
+    let Some(backing) = backings.get(&file) else {
+        return Ok(None);
+    };
+    Ok(Some(File::from(duplicate(&backing.file)?)))
 }
 
 fn object_backing_in(
@@ -663,20 +1496,25 @@ fn pin_shared_object(pin: impl FnOnce() -> io::Result<()>) {
 
 /// Whether replayed writes through descriptor `fd` of thread `tid` reach a
 /// shared file's backing.
-pub(super) fn writes_shared_backing(tid: Pid, fd: RawFd) -> bool {
-    shared_write_target(|| object_backing(tid, fd)).is_some()
+pub(super) fn writes_shared_backing<H: RecordHost>(
+    access: &DescriptorAccess<'_, H, ()>,
+    tid: Pid,
+    fd: RawFd,
+) -> bool {
+    shared_write_target(|| object_backing(access, tid, fd)).is_some()
 }
 
 /// Applies a replayed write of `bytes` at `offset` through descriptor `fd` of
 /// thread `tid` to the backing of the shared file it names, as Linux applies
 /// a write to the pages every mapping of the file maps.
-pub(super) fn write_shared_backing(
+pub(super) fn write_shared_backing<H: RecordHost>(
+    access: &DescriptorAccess<'_, H, ()>,
     tid: Pid,
     fd: RawFd,
     bytes: &[u8],
     offset: u64,
 ) -> io::Result<()> {
-    match shared_write_target(|| object_backing(tid, fd)) {
+    match shared_write_target(|| object_backing(access, tid, fd)) {
         Some(backing) => backing.write_all_at(bytes, offset),
         None => Ok(()),
     }
@@ -687,10 +1525,100 @@ pub(super) fn write_shared_backing(
 /// `length` read as zeros again, as Linux drops a truncated file's pages.
 /// The backing keeps its size, so a mapping past the end reads zeros where
 /// Linux would raise SIGBUS, as replay's copies always did.
-pub(super) fn truncate_shared_backing(tid: Pid, fd: RawFd, length: u64) -> io::Result<()> {
-    let Some(backing) = shared_write_target(|| object_backing(tid, fd)) else {
+pub(super) fn truncate_shared_backing<H: RecordHost>(
+    access: &DescriptorAccess<'_, H, ()>,
+    tid: Pid,
+    fd: RawFd,
+    length: u64,
+) -> io::Result<()> {
+    let Some(backing) = shared_write_target(|| object_backing(access, tid, fd)) else {
         return Ok(());
     };
+    truncate_backing_file(&backing, length)
+}
+
+/// Applies a replayed hole-punching/zeroing `fallocate` through
+/// descriptor `fd` of thread `tid` to the backing it names, as one
+/// sparse kernel operation on the backing file: the range is
+/// resolved once and never materialized as allocated zero writes,
+/// however large `len` is (Astra round-2 finding 2). No backing,
+/// no work.
+pub(super) fn punch_shared_backing<H: RecordHost>(
+    access: &DescriptorAccess<'_, H, ()>,
+    tid: Pid,
+    fd: RawFd,
+    mode: libc::c_int,
+    offset: u64,
+    len: u64,
+) -> io::Result<()> {
+    let Some(backing) = shared_write_target(|| object_backing(access, tid, fd)) else {
+        return Ok(());
+    };
+    let (offset, len) = (
+        libc::off_t::try_from(offset).map_err(io::Error::other)?,
+        libc::off_t::try_from(len).map_err(io::Error::other)?,
+    );
+    // SAFETY: backing is an open file; mode/offset/len are the
+    // recorded call's own, which Linux accepted.
+    let result = unsafe { libc::fallocate(backing.as_raw_fd(), mode, offset, len) };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() != Some(libc::EOPNOTSUPP) {
+        return Err(error);
+    }
+    // No sparse punch on this filesystem: zero only the part of
+    // the range the backing actually holds, bounded by its size.
+    let size = backing.metadata()?.len();
+    let start = u64::try_from(offset).map_err(io::Error::other)?;
+    if start >= size {
+        return Ok(());
+    }
+    let end = start
+        .saturating_add(u64::try_from(len).map_err(io::Error::other)?)
+        .min(size);
+    let zeros = vec![0u8; 64 * 1024];
+    let mut at = start;
+    while at < end {
+        let chunk = usize::try_from(end - at).map_or(zeros.len(), |left| left.min(zeros.len()));
+        backing.write_all_at(&zeros[..chunk], at)?;
+        at += chunk as u64;
+    }
+    Ok(())
+}
+
+/// Truncates the backing of recorded file `recorded`, if one exists,
+/// as a successful virtual `O_TRUNC` open of that file does (Astra
+/// B2): the recorded result stands either way, and mapped loads
+/// must not keep reading bytes the truncation dropped.
+pub(super) fn truncate_recorded_backing(tid: Pid, recorded: (u64, u64)) -> io::Result<()> {
+    truncate_recorded_backing_to(tid, recorded, 0)
+}
+
+/// Truncates the backing of recorded file `recorded` in `tid`'s
+/// replay run to `length`, if one exists.
+pub(super) fn truncate_recorded_backing_to(
+    tid: Pid,
+    recorded: (u64, u64),
+    length: u64,
+) -> io::Result<()> {
+    let recorded = FileId {
+        device: recorded.0,
+        inode: recorded.1,
+    };
+    let root = root_file_id(tid).map(|(device, inode)| FileId { device, inode })?;
+    let backings = shared_backings();
+    let Some(backing) = backings
+        .get(&SharedFile { root, recorded })
+        .map(|backing| backing.file.try_clone())
+    else {
+        return Ok(());
+    };
+    truncate_backing_file(&File::from(backing?), length)
+}
+
+fn truncate_backing_file(backing: &File, length: u64) -> io::Result<()> {
     let size = backing.metadata()?.len();
     if length >= size {
         return Ok(());
@@ -888,7 +1816,7 @@ struct GuestDescriptor {
     restore: Option<libc::rlimit64>,
 }
 
-impl Replayer {
+impl<H: RecordHost> ReplayerWithHost<H> {
     pub(super) async fn handle_mmap<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -995,12 +1923,21 @@ impl Replayer {
             .ok()
             .and_then(|len| shared.offset.checked_add(len))
             .unwrap_or_else(|| refuse("size the backing", "offset and length overflow"));
-        let (file, backing, opening) = backing_of(pid, recorded_file, end)
-            .unwrap_or_else(|error| refuse("make the backing", error));
+        let (file, backing, opening) =
+            backing_of(pid, recorded_file, end, !self.write_output_files)
+                .unwrap_or_else(|error| refuse("make the backing", error));
         backing
             .write_all_at(recorded, shared.offset)
             .unwrap_or_else(|error| refuse("write the recorded bytes", error));
-        pin_shared_object(|| link_object(file, pid, tid, syscall.fd()));
+        pin_shared_object(|| {
+            link_object::<H, G>(
+                &DescriptorAccess::guest_bound(&self.init, &mut *guest, tid),
+                file,
+                pid,
+                tid,
+                syscall.fd(),
+            )
+        });
 
         let opened = match &opening {
             Opening::Name(name) => Some(self.open_view(guest, name, shared.access).await),
@@ -1145,8 +2082,13 @@ impl Replayer {
             }
             Err(errno) => refuse("make a socketpair", errno),
         };
-        let sender = crate::fd::duplicate_guest_thread_fd(pid, tid, pair[0])
-            .unwrap_or_else(|error| refuse("take the socketpair's sending end", error));
+        let sender = H::duplicate_guest_thread_fd(
+            &DescriptorAccess::guest_bound(&self.init, &mut *guest, tid),
+            pid,
+            tid,
+            pair[0],
+        )
+        .unwrap_or_else(|error| refuse("take the socketpair's sending end", error));
         self.close_guest_descriptor(guest, pair[0]).await;
         send_descriptor(sender.as_fd(), backing)
             .unwrap_or_else(|error| refuse("send the backing", error));
@@ -1194,21 +2136,27 @@ impl Replayer {
         let control = stack.reserve::<[u8; CONTROL]>();
         let header = stack.reserve::<[u8; HEADER]>();
         let guard = stack.commit().map_err(|errno| errno.to_string())?;
-        guest
-            .memory()
-            .write_value(
+        // SAFETY: `iovec` is a pointer and a usize, 16 bytes, no padding, so every byte of the
+        // value is initialized. TODO(zerocopy-mirror): use a derived zerocopy mirror instead.
+        unsafe {
+            guest.memory().write_value_unchecked(
                 iov.cast::<libc::iovec>(),
                 &libc::iovec {
                     iov_base: byte.as_raw() as *mut libc::c_void,
                     iov_len: 1,
                 },
             )
-            .map_err(|errno| errno.to_string())?;
+        }
+        .map_err(|errno| errno.to_string())?;
         guest
             .memory()
             .write_value(
-                header.cast::<libc::msghdr>(),
-                &receive_header(iov.as_raw(), control.as_raw(), CONTROL),
+                header.cast::<detcore::guest_abi::GuestMsghdr>(),
+                &detcore::guest_abi::GuestMsghdr::from(&receive_header(
+                    iov.as_raw(),
+                    control.as_raw(),
+                    CONTROL,
+                )),
             )
             .map_err(|errno| errno.to_string())?;
         let received = guest
@@ -1262,9 +2210,9 @@ impl Replayer {
             )
             .await
             .unwrap_or_else(|errno| refuse("read the descriptor limit", errno));
-        let limit = guest
-            .memory()
-            .read_value(old)
+        // SAFETY: `rlimit64` holds only two integers, so every bit pattern is a valid value.
+        // TODO(zerocopy-mirror): use a derived zerocopy mirror instead.
+        let limit = unsafe { guest.memory().read_value_unchecked(old) }
             .unwrap_or_else(|errno| refuse("read the descriptor limit", errno));
         drop(guard);
         let raised = limit
@@ -1387,7 +2335,7 @@ impl Replayer {
     }
 }
 
-impl Replayer {
+impl<H: RecordHost> ReplayerWithHost<H> {
     /// Writes `refill.bytes[offset..offset + len]`. Shared file views use the
     /// owned writable backing without changing guest permissions. Private
     /// stand-ins and positively identified anonymous shmem retain the original
@@ -1885,7 +2833,7 @@ mod tests {
         assert_eq!(mapped_files([1, 2, 3, 4], read(Some(3))).0, None);
 
         let directory = tempfile::tempdir().unwrap();
-        let backing = || SharedBacking::new(path_descriptor(directory.path())).unwrap();
+        let backing = || SharedBacking::new(path_descriptor(directory.path()), false).unwrap();
         let key = |inode| SharedFile {
             root: mapped,
             recorded: FileId { device: 1, inode },
@@ -1921,8 +2869,8 @@ mod tests {
     #[test]
     fn a_backing_opens_by_its_name_and_is_unlinked_when_dropped() {
         let directory = tempfile::tempdir().unwrap();
-        let backing = SharedBacking::new(path_descriptor(directory.path())).unwrap();
-        let other = SharedBacking::new(path_descriptor(directory.path())).unwrap();
+        let backing = SharedBacking::new(path_descriptor(directory.path()), false).unwrap();
+        let other = SharedBacking::new(path_descriptor(directory.path()), false).unwrap();
         let name = backing
             .name
             .clone()
@@ -1942,9 +2890,29 @@ mod tests {
     /// the backing, through which no mapping can be made writable; a
     /// read-write one's is the backing's own.
     #[test]
+    fn a_preferred_memfd_backing_leaves_the_root_empty() {
+        let directory = tempfile::tempdir().unwrap();
+        let memfd = SharedBacking::new(path_descriptor(directory.path()), true).unwrap();
+        assert_eq!(memfd.name, None, "a preferred memfd backing took a name");
+        assert_eq!(
+            std::fs::read_dir(directory.path()).unwrap().count(),
+            0,
+            "a preferred memfd backing left a file in the retained root"
+        );
+        let named = SharedBacking::new(path_descriptor(directory.path()), false).unwrap();
+        assert!(named.name.is_some(), "a named backing lost its name");
+        assert_eq!(
+            std::fs::read_dir(directory.path()).unwrap().count(),
+            1,
+            "a named backing made no file in the retained root"
+        );
+    }
+
+    #[test]
     fn a_read_only_hand_off_cannot_be_made_writable() {
         // A root no file can be made in (procfs) forces the memfd fallback.
-        let fallback = SharedBacking::new(path_descriptor(std::path::Path::new("/proc"))).unwrap();
+        let fallback =
+            SharedBacking::new(path_descriptor(std::path::Path::new("/proc")), false).unwrap();
         assert_eq!(fallback.name, None, "a file was made in /proc");
         let backing = File::from(fallback.file.try_clone().unwrap());
         backing.set_len(PAGE_SIZE as u64).unwrap();
@@ -1996,7 +2964,7 @@ mod tests {
         let real = tempfile::tempdir().unwrap();
         let chrooted = real.path().join("chrooted");
         std::fs::create_dir(&chrooted).unwrap();
-        let backing = SharedBacking::new(path_descriptor(real.path())).unwrap();
+        let backing = SharedBacking::new(path_descriptor(real.path()), false).unwrap();
         let name = backing
             .name
             .clone()
@@ -2028,7 +2996,7 @@ mod tests {
     #[test]
     fn a_pushed_backing_arrives_as_the_same_file() {
         let directory = tempfile::tempdir().unwrap();
-        let backing = SharedBacking::new(path_descriptor(directory.path())).unwrap();
+        let backing = SharedBacking::new(path_descriptor(directory.path()), false).unwrap();
         let mut pair = [0; 2];
         // SAFETY: pair has room for the two descriptors.
         assert_eq!(
@@ -2138,7 +3106,7 @@ mod tests {
         );
     }
     fn local_backing(directory: &std::path::Path, inode: u64) -> (SharedFile, SharedBacking, File) {
-        let backing = SharedBacking::new(path_descriptor(directory)).unwrap();
+        let backing = SharedBacking::new(path_descriptor(directory), false).unwrap();
         let file = File::from(backing.file.try_clone().unwrap());
         let key = SharedFile {
             root: FileId::of(&std::fs::metadata(directory).unwrap()),
@@ -2148,6 +3116,540 @@ mod tests {
             },
         };
         (key, backing, file)
+    }
+
+    #[test]
+    fn a_placeholder_id_links_and_resolves_its_backing() {
+        let directory = tempfile::tempdir().unwrap();
+        let (key, backing, _file) = local_backing(directory.path(), 1);
+        let (other_key, other, _other_file) = local_backing(directory.path(), 2);
+        let mut backings = SharedBackings::from([(key, backing), (other_key, other)]);
+        link_placeholder_in(&mut backings, key, "41".to_owned()).unwrap();
+        // Idempotent for the same file, refused for another.
+        link_placeholder_in(&mut backings, key, "41".to_owned()).unwrap();
+        assert!(
+            link_placeholder_in(&mut backings, other_key, "41".to_owned()).is_err(),
+            "one placeholder id linked two shared files"
+        );
+        assert_eq!(
+            backings[&key].placeholders.len(),
+            1,
+            "relinking one placeholder linked it twice"
+        );
+        let resolved = placeholder_backing_in(
+            &backings,
+            key,
+            || Ok(Some("41".to_owned())),
+            |fd| fd.try_clone(),
+        )
+        .unwrap();
+        assert!(resolved.is_some(), "linked placeholder did not resolve");
+        let missing = placeholder_backing_in(
+            &backings,
+            key,
+            || Ok(Some("99".to_owned())),
+            |fd| fd.try_clone(),
+        )
+        .unwrap();
+        assert!(missing.is_none(), "unlinked placeholder id resolved");
+        // A failed required identity lookup is an error, not "no
+        // backing" (Astra B5).
+        assert!(
+            placeholder_backing_in(
+                &backings,
+                key,
+                || Err(io::Error::other("fdinfo read failed")),
+                |fd| fd.try_clone(),
+            )
+            .is_err(),
+            "a failed placeholder lookup resolved as no backing"
+        );
+    }
+
+    #[test]
+    fn a_bound_placeholder_resolves_by_recorded_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let (key, backing, _file) = local_backing(directory.path(), 7);
+        let mut backings = SharedBackings::from([(key, backing)]);
+        let tid = Pid::from_raw(990_701);
+        let thread = table_init(tid, None, reverie::DescriptorTableInit::Fresh);
+        bind_placeholder(
+            tid,
+            9,
+            "bound-43".to_owned(),
+            std::fs::File::open(directory.path()).unwrap().into(),
+            (key.recorded.device, key.recorded.inode),
+            (key.root.device, key.root.inode),
+            false,
+        );
+        // An independent open bound to the same recorded file
+        // resolves the backing a mapping of it made (Astra B2).
+        let state = replay_file_state();
+        let found = resolve_placeholder(&state, tid, 9, "bound-43").unwrap();
+        assert_eq!(found, Some((key.root, key.recorded)));
+        assert!(backings.contains_key(&key));
+        let unbound = resolve_placeholder(&state, tid, 9, "bound-44").unwrap();
+        assert!(unbound.is_none(), "unbound placeholder id resolved");
+        drop(state);
+
+        // Rebinding the *same* descriptor number replaces its one
+        // row, retires the old description (and pin), and counts
+        // exactly the new identity (the assertions an earlier
+        // rewrite dropped; Astra round-3 N3).
+        let replacement = FileId {
+            device: key.recorded.device,
+            inode: 99,
+        };
+        bind_placeholder(
+            tid,
+            9,
+            "bound-44".to_owned(),
+            std::fs::File::open(directory.path()).unwrap().into(),
+            (replacement.device, replacement.inode),
+            (key.root.device, key.root.inode),
+            false,
+        );
+        {
+            let state = replay_file_state();
+            assert!(
+                !state.descriptions.contains_key("bound-43"),
+                "the replaced descriptor kept its old description"
+            );
+            assert_eq!(
+                state
+                    .descriptions
+                    .get("bound-44")
+                    .map(|description| description.aliases),
+                Some(1),
+                "the replacement description must have exactly one alias"
+            );
+            let table = state.table_of(tid).expect("bound thread has a table");
+            let aliases = &state.tables[&table].aliases;
+            assert_eq!(aliases.len(), 1, "same-fd rebind kept two rows");
+            assert_eq!(aliases[&9].id, "bound-44");
+            assert_eq!(
+                resolve_placeholder(&state, tid, 9, "bound-44").unwrap(),
+                Some((key.root, replacement))
+            );
+            assert_eq!(
+                resolve_placeholder(&state, tid, 9, "bound-43").unwrap(),
+                None,
+                "the retired identity still resolves"
+            );
+        }
+
+        // The production resolution path refuses both a link and
+        // an alias row that disagree with the live description.
+        link_placeholder_in(&mut backings, key, "bound-44".to_owned()).unwrap();
+        {
+            let state = replay_file_state();
+            assert!(
+                placeholder_backing_for(&state, &backings, tid, 9, "bound-44", OwnedFd::try_clone)
+                    .is_err(),
+                "a link naming another recorded file resolved through object backing"
+            );
+        }
+        bind_placeholder(
+            tid,
+            10,
+            "bound-45".to_owned(),
+            std::fs::File::open(directory.path()).unwrap().into(),
+            (replacement.device, replacement.inode),
+            (key.root.device, key.root.inode),
+            false,
+        );
+        {
+            let state = replay_file_state();
+            assert!(
+                resolve_placeholder(&state, tid, 10, "bound-44").is_err(),
+                "an alias/identity mismatch resolved instead of refusing"
+            );
+            assert!(
+                placeholder_backing_for(&state, &backings, tid, 10, "bound-44", OwnedFd::try_clone)
+                    .is_err(),
+                "the production backing path bypassed the alias cross-check"
+            );
+        }
+        // Once the description is gone, its stale mapped link in
+        // this local registry resolves nothing.
+        retire_placeholder_binding(tid, 9);
+        {
+            let state = replay_file_state();
+            assert!(
+                placeholder_backing_for(&state, &backings, tid, 9, "bound-44", OwnedFd::try_clone)
+                    .unwrap()
+                    .is_none(),
+                "a stale placeholder link resolved after its description dropped"
+            );
+        }
+        release_table_thread(thread);
+    }
+
+    fn bind_test_placeholder(
+        directory: &std::path::Path,
+        tid: Pid,
+        fd: RawFd,
+        id: &str,
+        cloexec: bool,
+    ) {
+        bind_placeholder(
+            tid,
+            fd,
+            id.to_owned(),
+            std::fs::File::open(directory).unwrap().into(),
+            (44, 55),
+            (66, 77),
+            cloexec,
+        );
+    }
+
+    #[test]
+    fn copied_and_shared_tables_follow_the_delivered_relation() {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = Pid::from_raw(990_720);
+        let copied = Pid::from_raw(990_721);
+        let shared = Pid::from_raw(990_722);
+        let parent_thread = table_init(parent, None, reverie::DescriptorTableInit::Fresh);
+        bind_test_placeholder(directory.path(), parent, 3, "copy-shared-1", false);
+
+        let copied_thread = table_init(
+            copied,
+            Some(parent),
+            reverie::DescriptorTableInit::CopiedFromParent,
+        );
+        {
+            let state = replay_file_state();
+            assert_ne!(state.table_of(parent), state.table_of(copied));
+            assert_eq!(
+                state
+                    .descriptions
+                    .get("copy-shared-1")
+                    .map(|description| description.aliases),
+                Some(2)
+            );
+        }
+        retire_placeholder_binding(copied, 3);
+        {
+            let state = replay_file_state();
+            assert_eq!(
+                state
+                    .descriptions
+                    .get("copy-shared-1")
+                    .map(|description| description.aliases),
+                Some(1),
+                "a copied table's close ended the parent's alias"
+            );
+            assert!(
+                resolve_placeholder(&state, parent, 3, "copy-shared-1")
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        let shared_thread = table_init(
+            shared,
+            Some(parent),
+            reverie::DescriptorTableInit::SharedWithParent,
+        );
+        bind_test_placeholder(directory.path(), shared, 4, "copy-shared-2", false);
+        {
+            let state = replay_file_state();
+            assert_eq!(state.table_of(parent), state.table_of(shared));
+            assert!(
+                resolve_placeholder(&state, parent, 4, "copy-shared-2")
+                    .unwrap()
+                    .is_some(),
+                "a shared table's new row is not in the parent's table"
+            );
+        }
+        release_table_thread(shared_thread);
+        {
+            let state = replay_file_state();
+            assert!(
+                state.table_of(parent).is_some(),
+                "one shared user dropped the table"
+            );
+        }
+        release_table_thread(copied_thread);
+        release_table_thread(parent_thread);
+    }
+
+    #[test]
+    fn exec_preserves_survivor_references_and_shared_old_table() {
+        let directory = tempfile::tempdir().unwrap();
+        let leader = Pid::from_raw(990_730);
+        let worker = Pid::from_raw(990_731);
+        let sharer = Pid::from_raw(990_732);
+        let leader_thread = table_init(leader, None, reverie::DescriptorTableInit::Fresh);
+        let worker_thread = table_init(
+            worker,
+            Some(leader),
+            reverie::DescriptorTableInit::SharedWithParent,
+        );
+        let sharer_thread = table_init(
+            sharer,
+            Some(leader),
+            reverie::DescriptorTableInit::SharedWithParent,
+        );
+        bind_test_placeholder(directory.path(), leader, 3, "exec-shared-a", false);
+        bind_test_placeholder(directory.path(), leader, 4, "exec-shared-b", true);
+        bind_test_placeholder(directory.path(), leader, 5, "exec-shared-c", true);
+        // F_SETFD clearing close-on-exec is reflected in the row
+        // Detcore's survivor set below retains.
+        set_placeholder_cloexec(leader, 5, false);
+        follow_binding_through_dup(leader, 3, 6, false);
+
+        exec_detach_table(worker, &[3, 5, 6], false);
+        {
+            let state = replay_file_state();
+            assert_ne!(state.table_of(leader), state.table_of(worker));
+            assert_eq!(state.table_of(leader), state.table_of(sharer));
+            assert_eq!(
+                state
+                    .descriptions
+                    .get("exec-shared-a")
+                    .map(|description| description.aliases),
+                Some(4),
+                "old and survivor tables each hold both aliases"
+            );
+            assert_eq!(
+                state
+                    .descriptions
+                    .get("exec-shared-b")
+                    .map(|description| description.aliases),
+                Some(1),
+                "the shared old table lost a row it still holds"
+            );
+            assert_eq!(
+                state
+                    .descriptions
+                    .get("exec-shared-c")
+                    .map(|description| description.aliases),
+                Some(2)
+            );
+            let worker_table = state.table_of(worker).unwrap();
+            assert_eq!(
+                state.tables[&worker_table]
+                    .aliases
+                    .keys()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                vec![3, 5, 6]
+            );
+        }
+        release_table_thread(leader_thread);
+        release_table_thread(sharer_thread);
+        {
+            let state = replay_file_state();
+            assert_eq!(
+                state
+                    .descriptions
+                    .get("exec-shared-a")
+                    .map(|description| description.aliases),
+                Some(2),
+                "dropping the old shared table must leave only survivor aliases"
+            );
+            assert!(!state.descriptions.contains_key("exec-shared-b"));
+            assert!(
+                resolve_placeholder(&state, worker, 3, "exec-shared-a")
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        release_table_thread(worker_thread);
+    }
+
+    #[test]
+    fn prepared_exec_snapshot_survives_a_sharers_close_and_rebind() {
+        let directory = tempfile::tempdir().unwrap();
+        let leader = Pid::from_raw(990_780);
+        let worker = Pid::from_raw(990_781);
+        let sharer = Pid::from_raw(990_782);
+        let leader_thread = table_init(leader, None, reverie::DescriptorTableInit::Fresh);
+        let worker_thread = table_init(
+            worker,
+            Some(leader),
+            reverie::DescriptorTableInit::SharedWithParent,
+        );
+        let sharer_thread = table_init(
+            sharer,
+            Some(leader),
+            reverie::DescriptorTableInit::SharedWithParent,
+        );
+        bind_test_placeholder(directory.path(), leader, 3, "exec-race-a", false);
+
+        prepare_exec_table(worker, &[3], false);
+        // Another holder of the old shared table runs first and
+        // closes, then rebinds, the survivor's number.
+        retire_placeholder_binding(sharer, 3);
+        bind_test_placeholder(directory.path(), sharer, 3, "exec-race-c", false);
+        exec_detach_table(worker, &[3], false);
+        {
+            let state = replay_file_state();
+            assert!(
+                resolve_placeholder(&state, worker, 3, "exec-race-a")
+                    .unwrap()
+                    .is_some(),
+                "the prepared snapshot lost the survivor's association"
+            );
+            assert!(
+                resolve_placeholder(&state, leader, 3, "exec-race-c")
+                    .unwrap()
+                    .is_some(),
+                "the sharer's rebind should stay in the old table"
+            );
+            assert_eq!(
+                state
+                    .descriptions
+                    .get("exec-race-a")
+                    .map(|description| description.aliases),
+                Some(1)
+            );
+        }
+        // A failed exec abandons its snapshot and un-counts it.
+        prepare_exec_table(leader, &[3], false);
+        assert_eq!(
+            replay_file_state()
+                .descriptions
+                .get("exec-race-c")
+                .map(|description| description.aliases),
+            Some(2)
+        );
+        abandon_exec_table(leader);
+        {
+            let state = replay_file_state();
+            assert_eq!(
+                state
+                    .descriptions
+                    .get("exec-race-c")
+                    .map(|description| description.aliases),
+                Some(1),
+                "abandoning a failed exec kept its snapshot reference"
+            );
+            assert!(
+                resolve_placeholder(&state, leader, 3, "exec-race-c")
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        release_table_thread(worker_thread);
+        release_table_thread(sharer_thread);
+        release_table_thread(leader_thread);
+    }
+
+    #[test]
+    fn sole_owner_exec_keeps_non_cloexec_and_dup2_self_keeps_flag() {
+        let directory = tempfile::tempdir().unwrap();
+        let tid = Pid::from_raw(990_740);
+        let thread = table_init(tid, None, reverie::DescriptorTableInit::Fresh);
+        bind_test_placeholder(directory.path(), tid, 3, "exec-sole-a", false);
+        bind_test_placeholder(directory.path(), tid, 4, "exec-sole-b", true);
+        bind_test_placeholder(directory.path(), tid, 5, "exec-sole-c", true);
+        // dup2(fd, fd) must not clear the flag it is handed.
+        follow_binding_through_dup(tid, 5, 5, false);
+        {
+            let state = replay_file_state();
+            let table = state.table_of(tid).unwrap();
+            assert!(state.tables[&table].aliases[&5].cloexec);
+        }
+        exec_detach_table(tid, &[3], false);
+        {
+            let state = replay_file_state();
+            assert_eq!(
+                state
+                    .descriptions
+                    .get("exec-sole-a")
+                    .map(|description| description.aliases),
+                Some(1)
+            );
+            assert!(!state.descriptions.contains_key("exec-sole-b"));
+            assert!(!state.descriptions.contains_key("exec-sole-c"));
+        }
+        release_table_thread(thread);
+    }
+
+    #[test]
+    fn non_leader_exec_handoff_rebinds_the_transferred_state_token() {
+        let directory = tempfile::tempdir().unwrap();
+        let leader = Pid::from_raw(990_750);
+        let worker = Pid::from_raw(990_751);
+        let leader_thread = table_init(leader, None, reverie::DescriptorTableInit::Fresh);
+        let worker_thread = table_init(
+            worker,
+            Some(leader),
+            reverie::DescriptorTableInit::SharedWithParent,
+        );
+        exec_detach_table(worker, &[], false);
+        // The displaced leader's exit callback names the leader
+        // TID but carries the leader's state token.
+        release_table_thread(leader_thread);
+        exec_thread_handoff(Some(worker_thread), leader);
+        bind_test_placeholder(directory.path(), leader, 3, "exec-handoff-a", false);
+        {
+            let state = replay_file_state();
+            assert_eq!(state.thread_for(leader), Some(worker_thread));
+            assert!(
+                resolve_placeholder(&state, leader, 3, "exec-handoff-a")
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        release_table_thread(worker_thread);
+        assert!(replay_file_state().table_of(leader).is_none());
+    }
+
+    #[test]
+    fn pidfd_getfd_alias_keeps_the_description_after_source_close() {
+        let directory = tempfile::tempdir().unwrap();
+        let tid = Pid::from_raw(990_760);
+        let thread = table_init(tid, None, reverie::DescriptorTableInit::Fresh);
+        bind_test_placeholder(directory.path(), tid, 3, "pidfd-alias-a", false);
+        follow_binding_through_pidfd_getfd(tid, 4, Some("pidfd-alias-a".to_owned()));
+        {
+            let state = replay_file_state();
+            assert_eq!(
+                state
+                    .descriptions
+                    .get("pidfd-alias-a")
+                    .map(|description| description.aliases),
+                Some(2)
+            );
+            let table = state.table_of(tid).unwrap();
+            assert!(state.tables[&table].aliases[&4].cloexec);
+        }
+        retire_placeholder_binding(tid, 3);
+        {
+            let state = replay_file_state();
+            assert_eq!(
+                state
+                    .descriptions
+                    .get("pidfd-alias-a")
+                    .map(|description| description.aliases),
+                Some(1),
+                "the imported alias did not keep its description"
+            );
+            assert!(
+                resolve_placeholder(&state, tid, 4, "pidfd-alias-a")
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        release_table_thread(thread);
+    }
+
+    #[test]
+    fn a_bind_refusal_does_not_poison_the_file_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let tid = Pid::from_raw(990_770);
+        let refusal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            bind_test_placeholder(directory.path(), tid, 3, "poison-a", false)
+        }));
+        assert!(refusal.is_err(), "binding with no table must refuse");
+        // The state remains usable: the refusal is the failure,
+        // not a later poisoned-lock panic.
+        let thread = table_init(tid, None, reverie::DescriptorTableInit::Fresh);
+        bind_test_placeholder(directory.path(), tid, 3, "poison-a", false);
+        release_table_thread(thread);
     }
 
     fn assert_shared_refusal(action: impl FnOnce(), step: &str) {

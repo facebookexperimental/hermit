@@ -7,6 +7,7 @@
  */
 
 use reverie::Errno;
+use reverie::Error;
 use reverie::Guest;
 use reverie::syscalls::Accept4;
 use reverie::syscalls::AddrMut;
@@ -28,12 +29,15 @@ use reverie::syscalls::Syscall;
 use reverie::syscalls::Timespec;
 use reverie::syscalls::family::SockOptFamily;
 
-use super::Replayer;
+use super::ReplayerWithHost;
+use super::diverged;
+use super::recorded_result_diverged;
 use crate::event::InterruptedPoll;
 use crate::event::PollEvent;
 use crate::event::PpollEvent;
 use crate::event::SelectEvent;
 use crate::event::fd_set_bytes;
+use crate::host::RecordHost;
 
 fn replay_pollfds<M: MemoryAccess>(
     memory: &mut M,
@@ -65,7 +69,12 @@ fn replay_pollfds<M: MemoryAccess>(
             assert_eq!(fds.len(), nfds);
         }
         let address = fds_address.expect("recorded pollfd output requires a pointer");
-        let write_result = memory.write_values(address, &fds);
+        // SAFETY: `PollFd` is `repr(C)` `c_int` + `c_short` + `c_short`
+        // (`PollFlags` is bitflags over `c_short`): 8 bytes, asserted below,
+        // with no padding, so every byte written is initialized.
+        // TODO(zerocopy-mirror): derive a zerocopy mirror instead.
+        const _: () = assert!(std::mem::size_of::<PollFd>() == 8);
+        let write_result = unsafe { memory.write_values_unchecked(address, &fds) };
         if matches!(result, Err(Errno::EFAULT)) {
             // The same page boundary that made Linux return EFAULT can make
             // this replay write fault after restoring an earlier prefix. Keep
@@ -252,24 +261,13 @@ fn scm_rights_fds(control: &[u8]) -> Vec<i32> {
     fds
 }
 
-/// A replay divergence is an internal error (dh-mvz7y): print the ERROR
-/// line and exit with the internal-failure status, never panic.
-/// `HERMIT_INTERNAL_FAILURE_EXIT` in detcore-model (125): hermit-replay does
-/// not depend on detcore-model, so the pinned value is spelled here.
-const REPLAY_DESYNC_EXIT: i32 = 125;
-
-fn diverged(context: &str) -> ! {
-    eprintln!("ERROR HERMIT_REPLAY_DESYNC {context}");
-    std::process::exit(REPLAY_DESYNC_EXIT);
-}
-
-impl Replayer {
+impl<H: RecordHost> ReplayerWithHost<H> {
     #[cfg(target_arch = "x86_64")]
     pub(super) async fn handle_epoll_wait<G: Guest<Self>>(
         &self,
         guest: &mut G,
         syscall: EpollWait,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         self.replay_epoll_wait(
             guest,
             Syscall::EpollWait(syscall),
@@ -285,7 +283,7 @@ impl Replayer {
         &self,
         guest: &mut G,
         syscall: EpollPwait,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         self.replay_epoll_wait(
             guest,
             Syscall::EpollPwait(syscall),
@@ -301,7 +299,7 @@ impl Replayer {
         &self,
         guest: &mut G,
         syscall: Syscall,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         let Syscall::Other(_, args) = syscall else {
             unreachable!("handle_epoll_pwait2 called for {syscall:?}");
         };
@@ -318,15 +316,23 @@ impl Replayer {
         syscall: Syscall,
         events: Option<usize>,
         maxevents: libc::c_int,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         let event = next_event!(guest, EpollWait)?;
+        // Kernel epoll state is advanced exactly when the recording
+        // says the wait ran in the kernel, under both output
+        // policies: it is kernel-object state, not an output file.
         if event.replay_kernel_side_effect {
             let actual = guest.inject(syscall).await;
-            assert_eq!(
-                actual,
-                Ok(event.updated as i64),
-                "replayed epoll_wait kernel side effect diverged"
-            );
+            let recorded = Ok(event.updated as i64);
+            if actual != recorded {
+                return Err(recorded_result_diverged(
+                    guest,
+                    "epoll_wait",
+                    syscall,
+                    recorded,
+                    actual,
+                ));
+            }
         }
         assert_eq!(
             event.events.len(),
@@ -432,7 +438,7 @@ impl Replayer {
         &self,
         guest: &mut G,
         syscall: Accept4,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         let event = next_event!(guest, Accept)?;
 
         // Reproduce the recorded copy-out before any descriptor exists, in
@@ -441,31 +447,33 @@ impl Replayer {
         // same address space, so a failure here means replay has diverged.
         if let Some(addr_len) = event.addr_len {
             let Some(len_address) = syscall.addrlen() else {
-                diverged("replay diverged: recorded accept4 wrote addrlen, replay passed none")
+                return Err(diverged(
+                    "replay diverged: recorded accept4 wrote addrlen, replay passed none",
+                ));
             };
-            guest
+            if let Err(error) = guest
                 .memory()
                 .write_value(len_address.cast::<libc::socklen_t>(), &addr_len)
-                .unwrap_or_else(|error| {
-                    diverged(&format!(
-                        "replay diverged: cannot write the recorded accept4 addrlen: {error}"
-                    ))
-                });
+            {
+                return Err(diverged(&format!(
+                    "replay diverged: cannot write the recorded accept4 addrlen: {error}"
+                )));
+            }
         }
         if !event.addr.is_empty() {
             let Some(sockaddr) = syscall.sockaddr() else {
-                diverged(
+                return Err(diverged(
                     "replay diverged: recorded accept4 wrote a peer address, replay passed none",
-                )
+                ));
             };
-            guest
+            if let Err(error) = guest
                 .memory()
                 .write_exact(sockaddr.cast::<u8>(), &event.addr)
-                .unwrap_or_else(|error| {
-                    diverged(&format!(
-                        "replay diverged: cannot write the recorded accept4 peer address: {error}"
-                    ))
-                });
+            {
+                return Err(diverged(&format!(
+                    "replay diverged: cannot write the recorded accept4 peer address: {error}"
+                )));
+            }
         }
 
         // A copy-out that failed during recording released the connection
@@ -477,7 +485,7 @@ impl Replayer {
         // it is served from the log, as for descriptors received over
         // `SCM_RIGHTS`.
         let cloexec = syscall.flags().contains(SockFlag::SOCK_CLOEXEC);
-        self.reserve_accept_stand_in(guest, fd, cloexec).await;
+        self.reserve_accept_stand_in(guest, fd, cloexec).await?;
 
         Ok(i64::from(fd))
     }
@@ -510,15 +518,18 @@ impl Replayer {
         &self,
         guest: &mut G,
         syscall: Recvmsg,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         let event = next_event!(guest, Recvmsg)?;
         let cloexec = syscall.flags() & libc::MSG_CMSG_CLOEXEC != 0;
         for fd in scm_rights_fds(&event.control) {
-            self.reserve_received_stand_in(guest, fd, cloexec).await;
+            self.reserve_received_stand_in(guest, fd, cloexec).await?;
         }
 
         let message_address = syscall.msg().ok_or(Errno::EFAULT)?;
-        let mut message: libc::msghdr = guest.memory().read_value(message_address)?;
+        // SAFETY: `msghdr` holds only raw pointers and integers, so every bit pattern is a valid
+        // value. TODO(zerocopy-mirror): use a derived zerocopy mirror instead.
+        let message: libc::msghdr =
+            unsafe { guest.memory().read_value_unchecked(message_address) }?;
         let iovecs = crate::read_iovecs(&guest.memory(), &message)?;
         assert_eq!(iovecs.len(), event.iovs.len());
 
@@ -532,10 +543,16 @@ impl Replayer {
         write_bytes(&mut guest.memory(), message.msg_name, &event.name)?;
         write_bytes(&mut guest.memory(), message.msg_control, &event.control)?;
 
-        message.msg_namelen = event.name_len;
-        message.msg_controllen = event.control_len;
-        message.msg_flags = event.flags;
-        guest.memory().write_value(message_address, &message)?;
+        // Linux's recvmsg stores only these three fields (`__put_user` in
+        // net/socket.c), so every other byte of the guest's header, padding
+        // included, keeps the value the guest left there.
+        let header_address = message_address.cast::<detcore::guest_abi::GuestMsghdr>();
+        let mut header: detcore::guest_abi::GuestMsghdr =
+            guest.memory().read_value(header_address)?;
+        header.msg_namelen = event.name_len;
+        header.msg_controllen = event.control_len;
+        header.msg_flags = event.flags;
+        guest.memory().write_value(header_address, &header)?;
 
         Ok(event.result)
     }
@@ -691,6 +708,7 @@ mod current_main_tests {
     use reverie::syscalls::LocalMemory;
     use reverie::syscalls::MemoryAccess;
     use reverie::syscalls::PollFlags;
+    use reverie::syscalls::RemoteIoVec;
 
     use super::*;
 
@@ -700,18 +718,36 @@ mod current_main_tests {
     }
 
     impl MemoryAccess for FailSecondWrite {
+        const NUMERIC_VECTORED: bool = true;
+
         fn read_vectored(
             &self,
             read_from: &[io::IoSlice],
             write_to: &mut [io::IoSliceMut],
         ) -> Result<usize, Errno> {
-            self.memory.read_vectored(read_from, write_to)
+            reverie::syscalls::read_vectored_by_number(self, read_from, write_to)
         }
 
         fn write_vectored(
             &mut self,
+            read_from: &[io::IoSlice],
+            write_to: &mut [io::IoSliceMut],
+        ) -> Result<usize, Errno> {
+            reverie::syscalls::write_vectored_by_number(self, read_from, write_to)
+        }
+
+        fn read_remote_vectored(
+            &self,
+            read_from: &[RemoteIoVec],
+            write_to: &mut [io::IoSliceMut],
+        ) -> Result<usize, Errno> {
+            self.memory.read_remote_vectored(read_from, write_to)
+        }
+
+        fn write_remote_vectored(
+            &mut self,
             _read_from: &[io::IoSlice],
-            _write_to: &mut [io::IoSliceMut],
+            _write_to: &[RemoteIoVec],
         ) -> Result<usize, Errno> {
             unreachable!("write_exact dispatches through the overridden write method")
         }

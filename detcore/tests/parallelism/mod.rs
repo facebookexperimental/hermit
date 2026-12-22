@@ -136,6 +136,7 @@ mod mem_race {
 
     use detcore_testutils::check_fn_with_config;
     use detcore_testutils::det_test_fn_with_config;
+    use detcore_testutils::emit;
     use detcore_testutils::expect_success;
     const NUM_ELEMENTS: usize = 20_000_000;
 
@@ -183,8 +184,8 @@ mod mem_race {
         handle.join().unwrap();
 
         let switch_points = super::count_switch_points(&shared_data);
-        let s: String = format!("Switch points: {}\n", switch_points);
-        println!("{}", s); // Print a bit more atomically.
+        // Two newlines, as formatting one and then printing it made.
+        emit(&format!("Switch points: {switch_points}\n\n"));
         // Only when running deterministically:
         switch_points
     }
@@ -237,11 +238,33 @@ mod mem_race {
                 "Expecting deterministic preemptions when using RCB timers"
             );
         }
+        // The switch-point count is the stdout payload the repetition
+        // harness compares across runs. Require it on every run, so a
+        // runner that swallows the guest's printing can't pass on
+        // empty stdout comparing equal to itself.
+        let expect_switch_points = |output: &reverie::process::Output, state| {
+            expect_success(output, state);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let switches = stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("Switch points: "));
+            if !switches.is_some_and(|switches| switches.parse::<u64>().is_ok()) {
+                // The forked driver reports a child panic without its
+                // message, so write the reason to stderr directly.
+                use std::io::Write;
+                let why = format!(
+                    "the guest switch-point line didn't reach the harness, so \
+                     its output can't be compared: {stdout:?}"
+                );
+                let _ = writeln!(std::io::stderr().lock(), "{why}");
+                panic!("{why}");
+            }
+        };
         let cfg = cfg.clone();
         if cfg.sequentialize_threads {
-            det_test_fn_with_config(true, run_seq_mode, cfg, expect_success);
+            det_test_fn_with_config(true, run_seq_mode, cfg, expect_switch_points);
         } else {
-            det_test_fn_with_config(false, raw_run_par_mode_reverie, cfg, expect_success);
+            det_test_fn_with_config(false, raw_run_par_mode_reverie, cfg, expect_switch_points);
         }
     }
 

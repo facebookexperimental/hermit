@@ -987,6 +987,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zerocopy",
 ]
 
 [[package]]
@@ -1172,7 +1173,6 @@ dependencies = [
  "reverie-core",
  "reverie-inguest",
  "reverie-kvm",
- "reverie-linuxemu-ext-procfs",
  "reverie-liteinst",
  "reverie-liteinst-artifact",
  "reverie-loader",
@@ -1199,6 +1199,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hermit-run-choices"
+version = "0.5.8"
+dependencies = [
+ "hermit-detcore",
+ "reverie-core",
+ "reverie-ptrace",
+]
+
+[[package]]
 name = "hermit-run-kvm"
 version = "0.5.8"
 dependencies = [
@@ -1211,6 +1220,7 @@ name = "hermit-run-ptrace"
 version = "0.5.8"
 dependencies = [
  "hermit-detcore",
+ "hermit-run-choices",
  "reverie-core",
  "reverie-ptrace",
 ]
@@ -1397,25 +1407,21 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 [[package]]
 name = "liteinst"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38e2e683117ef65c460ef78aa3d4e80a8ba5f8c81890bed76c799cc7a0b7d828"
 dependencies = [
  "iced-x86",
  "libc",
  "liteinst-x86",
  "memmap2",
- "nix 0.31.3",
+ "nix 0.32.0",
 ]
 
 [[package]]
 name = "liteinst-aarch64"
 version = "0.2.0"
-source = "git+https://github.com/rrnewton/liteinst2?rev=4a6092fe5207866b35eb50c152cabcdc0bda0371#4a6092fe5207866b35eb50c152cabcdc0bda0371"
 
 [[package]]
 name = "liteinst-aarch64-patch"
 version = "0.1.0"
-source = "git+https://github.com/rrnewton/liteinst2?rev=4a6092fe5207866b35eb50c152cabcdc0bda0371#4a6092fe5207866b35eb50c152cabcdc0bda0371"
 dependencies = [
  "libc",
  "liteinst-aarch64",
@@ -1424,8 +1430,6 @@ dependencies = [
 [[package]]
 name = "liteinst-x86"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c663b904c7a56bd98d1acc594d0b26d4eee1c96a6c50eb4a982505f0ced3bad3"
 dependencies = [
  "iced-x86",
 ]
@@ -1520,9 +1524,9 @@ dependencies = [
 
 [[package]]
 name = "nix"
-version = "0.31.3"
+version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
 dependencies = [
  "bitflags 2.13.1",
  "cfg-if",
@@ -1870,6 +1874,7 @@ dependencies = [
  "procfs",
  "raw-cpuid",
  "reverie-process",
+ "reverie-signal",
  "reverie-syscalls",
  "serde",
  "syscalls",
@@ -1940,22 +1945,12 @@ dependencies = [
  "futures 0.3.33",
  "goblin",
  "libc",
+ "nix 0.30.1",
  "reverie-core",
  "reverie-kvm-core",
  "reverie-proc-grammar",
  "reverie-signal",
  "thiserror",
- "tracing",
-]
-
-[[package]]
-name = "reverie-linuxemu-ext-procfs"
-version = "0.5.8"
-dependencies = [
- "libc",
- "reverie-linuxemu",
- "reverie-proc-grammar",
- "serde",
  "tracing",
 ]
 
@@ -2051,6 +2046,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unwind",
+ "zerocopy",
 ]
 
 [[package]]
@@ -2089,6 +2085,7 @@ dependencies = [
  "reverie-memory",
  "serde",
  "syscalls",
+ "zerocopy",
 ]
 
 [[package]]

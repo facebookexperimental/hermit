@@ -253,6 +253,68 @@ static void descriptor_marker(const char *tag, const char *base, long fd) {
     capability(key, path);
 }
 
+/*
+ * The fdinfo reads of another task's descriptors (pid 1's and its
+ * tasks'), deferred to a phase of their own (other_tables_fdinfo_last)
+ * between the REQUIRED_COMPLETE record, which follows every other
+ * observation and the barrier, and the COMPLETE trailer, which ends the
+ * whole report. A backend that refuses such a read by name, which ends a
+ * strict run, then refuses it after every other observation is printed.
+ * Each keeps its key and the order it was asked in, and an FDINFO_READ
+ * record names it before its read, so the read in flight when a run ends
+ * is in the report. Its FILE record is a later sample than the
+ * STAT and LINK records of the same key.
+ */
+struct deferred_file {
+    char *key;
+    char *path;
+};
+static struct deferred_file *deferred_files;
+static size_t deferred_count, deferred_capacity;
+
+static void defer_file(const char *key, const char *path) {
+    if (deferred_count == deferred_capacity) {
+        size_t capacity = deferred_capacity ? 2 * deferred_capacity : 64;
+        struct deferred_file *grown = realloc(deferred_files, capacity * sizeof(*grown));
+        if (!grown) {
+            /* Out of memory: read it now rather than lose it. */
+            file(key, path);
+            return;
+        }
+        deferred_files = grown;
+        deferred_capacity = capacity;
+    }
+    deferred_files[deferred_count].key = strdup(key);
+    deferred_files[deferred_count].path = strdup(path);
+    if (!deferred_files[deferred_count].key || !deferred_files[deferred_count].path) {
+        free(deferred_files[deferred_count].key);
+        free(deferred_files[deferred_count].path);
+        file(key, path);
+        return;
+    }
+    ++deferred_count;
+}
+
+static size_t other_tables_fdinfo_last(void) {
+    /* Everything observed so far, and each record of this phase, reaches
+     * the observer before a read a backend may refuse by ending the run,
+     * which would drop what stdio still holds. */
+    fflush(stdout);
+    for (size_t n = 0; n < deferred_count; ++n) {
+        printf("FDINFO_READ %s\n", deferred_files[n].key);
+        fflush(stdout);
+        file(deferred_files[n].key, deferred_files[n].path);
+        fflush(stdout);
+        free(deferred_files[n].key);
+        free(deferred_files[n].path);
+    }
+    size_t reads = deferred_count;
+    free(deferred_files);
+    deferred_files = NULL;
+    deferred_count = deferred_capacity = 0;
+    return reads;
+}
+
 static void descriptor_probe(const char *tag, const char *base, long fd) {
     char path[PATH_MAX], key[128];
     snprintf(key, sizeof(key), "%s/%ld", tag, fd);
@@ -260,7 +322,8 @@ static void descriptor_probe(const char *tag, const char *base, long fd) {
     stat_path(key, path);
     link_path(key, path);
     snprintf(path, sizeof(path), "%s/fdinfo/%ld", base, fd);
-    file(key, path);
+    if (!strcmp(tag, "self")) file(key, path);
+    else defer_file(key, path);
     if (!strcmp(tag, "self")) {
         errno = 0;
         int flags = fcntl((int)fd, F_GETFD);
@@ -514,6 +577,11 @@ int main(int argc, char **argv) {
         int error = count < 0 ? errno : 0;
         printf("BARRIER stdin rc=%ld errno=%d byte=%u\n", (long)count, error, acknowledgment);
     }
-    puts("COMPLETE backend-isolation-v1");
+    /* Every required observation is made, the barrier included: all but the
+     * other tables' fdinfo. */
+    puts("REQUIRED_COMPLETE backend-isolation-v1");
+    size_t reads = other_tables_fdinfo_last();
+    /* The whole report: those too, each in its FILE record. */
+    printf("COMPLETE backend-isolation-v1 reads=%zu\n", reads);
     return ferror(stdout) ? 2 : 0;
 }

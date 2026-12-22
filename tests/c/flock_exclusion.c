@@ -1077,11 +1077,23 @@ static int scenario_pidfd_getfd(void) {
     close(release[1]);
     int foreign = open_lock(lock_path("pidfd-getfd-foreign"));
     char token = 0;
-    if (foreign < 0 ||
+    if (foreign < 0 || lseek(foreign, 23, SEEK_SET) != 23 ||
+        flock(foreign, LOCK_EX) != 0 ||
         write(ready[1], &foreign, sizeof(foreign)) != sizeof(foreign) ||
         read(release[0], &token, sizeof(token)) != sizeof(token)) {
       _exit(HARNESS_FAILURE);
     }
+    // The parent's duplicate shares this open file description: the
+    // offset the parent moved through it shows here, and the LOCK_UN
+    // the parent issued through it (before the release token) released
+    // this description's lock, so a fresh description can take it.
+    int second = open_lock(lock_path("pidfd-getfd-foreign"));
+    if (second < 0 || lseek(foreign, 0, SEEK_CUR) != 41 ||
+        flock(second, LOCK_EX | LOCK_NB) != 0) {
+      _exit(1);
+    }
+    flock(second, LOCK_UN);
+    close(second);
     close(foreign);
     _exit(0);
   }
@@ -1099,13 +1111,38 @@ static int scenario_pidfd_getfd(void) {
     printf("FAIL: pidfd_open child failed (errno=%d)\n", errno);
     return HARNESS_FAILURE;
   }
+  // Linux: a foreign pidfd_getfd succeeds. The result is the lowest
+  // free descriptor, carries FD_CLOEXEC, and shares the child's open
+  // file description (offset and flock state).
+  int probe = open("/dev/null", O_RDONLY);
+  if (probe < 0) {
+    printf("FAIL: could not probe the lowest free descriptor (errno=%d)\n", errno);
+    return HARNESS_FAILURE;
+  }
+  close(probe);
   errno = 0;
-  if (syscall(SYS_pidfd_getfd, child_pidfd, foreign, 0) != -1 ||
-      errno != EOPNOTSUPP) {
-    printf("FAIL: foreign pidfd_getfd did not fail closed (errno=%d)\n", errno);
+  int foreign_duplicate = (int)syscall(SYS_pidfd_getfd, child_pidfd, foreign, 0);
+  if (foreign_duplicate < 0) {
+    printf("FAIL: foreign pidfd_getfd failed (errno=%d)\n", errno);
     return 1;
   }
-  printf("flock-pidfd-foreign-source-refused errno=%d\n", errno);
+  if (foreign_duplicate != probe || (fcntl(foreign_duplicate, F_GETFD) & FD_CLOEXEC) == 0 ||
+      lseek(foreign_duplicate, 0, SEEK_CUR) != 23) {
+    printf(
+        "FAIL: foreign duplicate is not the lowest cloexec alias at the child's offset (fd=%d errno=%d)\n",
+        foreign_duplicate,
+        errno);
+    return 1;
+  }
+  printf("flock-pidfd-foreign-duplicate-ok\n");
+  if (lseek(foreign_duplicate, 41, SEEK_SET) != 41 || flock(foreign_duplicate, LOCK_UN) != 0) {
+    printf(
+        "FAIL: foreign duplicate does not share the child's description (errno=%d)\n",
+        errno);
+    return 1;
+  }
+  printf("flock-pidfd-foreign-shared-offset\n");
+  close(foreign_duplicate);
   char token = 'x';
   if (write(release[1], &token, sizeof(token)) != sizeof(token)) {
     printf("FAIL: could not release foreign-pidfd child (errno=%d)\n", errno);
@@ -1120,6 +1157,7 @@ static int scenario_pidfd_getfd(void) {
         errno);
     return HARNESS_FAILURE;
   }
+  printf("flock-pidfd-foreign-flock-released\n");
   close(child_pidfd);
   close(ready[0]);
   close(release[1]);

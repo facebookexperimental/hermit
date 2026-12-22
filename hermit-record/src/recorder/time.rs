@@ -16,11 +16,12 @@ use reverie::syscalls::MemoryAccess;
 use reverie::syscalls::Time;
 use reverie::syscalls::Timespec;
 
-use super::Recorder;
+use super::RecorderWithHost;
 use crate::event::SyscallEvent;
 use crate::event::TimespecEvent;
+use crate::host::RecordHost;
 
-impl Recorder {
+impl<H: RecordHost> RecorderWithHost<H> {
     pub(super) async fn handle_clock_gettime<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -93,7 +94,9 @@ impl Recorder {
                 };
 
                 let tz = match syscall.tz() {
-                    Some(addr) => guest.memory().read_value(addr)?,
+                    // SAFETY: `Timezone` holds only two c_ints, so every bit pattern is a valid
+                    // value. TODO(zerocopy-mirror): use a derived zerocopy mirror instead.
+                    Some(addr) => unsafe { guest.memory().read_value_unchecked(addr) }?,
                     None => Default::default(),
                 };
 

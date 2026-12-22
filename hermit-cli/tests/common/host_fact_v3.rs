@@ -9,8 +9,7 @@
 //! The typed x86-64-v3 host-fact refusal of one finished Hermit run,
 //! shared by the integration-test harnesses that convert it into a
 //! counted skip. A host fact is a refusal Hermit itself treats as a
-//! fact of the host (`cacheable_refusal` in
-//! hermit-cli/src/cpu_profile_admission.rs): the FPU-reload XINUSE
+//! fact of the host (the forms [`is_host_fact_reason`] accepts): the FPU-reload XINUSE
 //! instability and the XCR0 coverage/pairing sentences, plus the
 //! kernel floor checked before the probe. Load- or timing-dependent
 //! refusals (interrupt-counter calibration, an inconclusive cell,
@@ -27,6 +26,17 @@ use detcore_model::HERMIT_POLICY_REFUSAL_EXIT;
 /// by request checking, never by the host-fact probe, so no launch
 /// this detector qualifies is a KVM one.)
 pub const SKIP_ISSUE_XSAVE: &str = "dh-38lkn5";
+/// The typed host-capability label kind a host fact can
+/// mint. No gate accepts a skip on this record yet: census is not
+/// fed outcomes in production and the zero-skips gate does not
+/// read labels; wiring the two is the named follow-up. A
+/// free-text skip reason never earns one regardless. `fact` is
+/// one of the [`host_fact_fact`] values.
+pub const LABEL_KIND_HOST_CAPABILITY: &str = "host-capability";
+pub const LABEL_CHECK_X86_64_V3: &str = "x86-64-v3-qualification";
+pub const FACT_XINUSE_UNSTABLE: &str = "xinuse-unstable";
+pub const FACT_XSTATE_PRE_5_16: &str = "xstate-pre-5.16";
+pub const FACT_XCR0_COVERAGE: &str = "xcr0-coverage";
 /// The panic payload a harness abort on a host-fact refusal carries,
 /// so the runner can tell the refusal that ended the case from a
 /// marker recorded beside an unrelated later failure.
@@ -50,71 +60,108 @@ const XCR0_FORMS: &[&str] = &[
     "enables PKRU but the kernel has not enabled protection keys",
 ];
 
-const REUSED_MARKER: &str = " (reused refusal: measured by another Hermit process on this host ";
-
-/// The original refusal reason under the probe's reuse marker, or
-/// the reason itself when unmarked. Every reuse line is built by
-/// `reused_refusal` in hermit-cli/src/xstate_probe/mod.rs as
-/// `{reason} (reused refusal: measured by another Hermit process on
-/// this host {age}s ago and reused for up to {bound}s instead of
-/// measuring again)`, optionally followed by the host-naming suffix
-/// admission appends, so the original reason is always present
-/// verbatim before the marker. Any other shape containing the
-/// marker text — including a marker with no reason before it —
-/// fails closed as `None`: the run's refusal is then a named
-/// failure, never a skip.
-fn core_reason(reason: &str) -> Option<&str> {
-    let Some((core, tail)) = reason.split_once(REUSED_MARKER) else {
-        if reason.contains("(reused refusal:") {
-            return None;
-        }
-        return Some(reason);
-    };
-    if core.is_empty() {
-        return None;
-    }
-    let (age, tail) = tail.split_once("s ago and reused for up to ")?;
-    if age.is_empty() || !age.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let (bound, tail) = tail.split_once("s instead of measuring again)")?;
-    if bound.is_empty() || !bound.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    if !tail.is_empty() && !tail.starts_with(" (host CPU ") {
-        return None;
-    }
-    Some(core)
-}
-
 /// Whether `reason` (the text after `--cpu-profile x86-64-v3
 /// refused: `) is a host fact, in the exact producer forms Hermit
 /// caches: the FPU-reload instability (any XSTATE_BV pair or
 /// component suffix), an `XCR0 0x…` coverage/pairing sentence, or
-/// the kernel floor. A refusal reused from another Hermit process
-/// on this host is classified by its original reason
-/// ([`core_reason`]): the probe publishes every refusal it
-/// measures — calibration included — for reuse within 60 s, so a
-/// reused calibration refusal stays transient while a reused
-/// FPU-reload refusal is the same host fact the measuring process
-/// saw.
+/// the kernel floor. A decided calibration disagreement
+/// is not a host fact on any host: it stays a named failure
+/// (lead's HIGH-1 fallback (b)). A
+/// reuse-marked reason (the removed sharing's form) is rejected
+/// outright; a decided-cached hit is classified by what remains
+/// after its one marker is stripped.
 pub fn is_host_fact_reason(reason: &str) -> bool {
-    let Some(reason) = core_reason(reason) else {
-        return false;
-    };
+    host_fact_fact(reason).is_some()
+}
+
+/// Which host fact `reason` is, by its label fact name, or `None`
+/// unless [`is_host_fact_reason`]: the one classification both the
+/// skip decision and the typed label read, so a label can never
+/// name a fact the predicate does not decide. A reuse-marked
+/// reason (the removed sharing's form) is rejected outright, and a
+/// decided-cached hit is classified by what remains after its one
+/// marker is stripped. A decided calibration disagreement never
+/// qualifies here: under fallback (b) it stays a named failure on
+/// every host.
+pub fn host_fact_fact(reason: &str) -> Option<&'static str> {
+    if reason.contains("(reused refusal:") || reason.contains("(decided: reused") {
+        return None;
+    }
+    let stripped = strip_decided_cached_marker(reason)?;
+    let reason = &*stripped;
     if reason.starts_with(FPU_RELOAD_PREFIX) {
-        return true;
+        return Some(FACT_XINUSE_UNSTABLE);
     }
     if reason.starts_with("Linux ") && reason.contains(" predates the 5.16 xstate queries") {
-        return true;
+        return Some(FACT_XSTATE_PRE_5_16);
     }
-    let Some(rest) = reason.strip_prefix("XCR0 0x") else {
-        return false;
+    let rest = reason.strip_prefix("XCR0 0x")?;
+    let (_, sentence) = rest.split_once(' ')?;
+    XCR0_FORMS
+        .iter()
+        .any(|form| sentence.starts_with(form))
+        .then_some(FACT_XCR0_COVERAGE)
+}
+
+fn strip_decided_cached_marker(reason: &str) -> Option<std::borrow::Cow<'_, str>> {
+    const MARKER: &str = " (decided-cached: boot ";
+    if reason.matches("(decided-cached:").count() > 1 {
+        return None;
+    }
+    let Some(start) = reason.find(MARKER) else {
+        if reason.contains("(decided-cached:") {
+            return None;
+        }
+        return Some(std::borrow::Cow::Borrowed(reason));
     };
-    let Some((_, sentence)) = rest.split_once(' ') else {
-        return false;
-    };
-    XCR0_FORMS.iter().any(|form| sentence.starts_with(form))
+    if start == 0 {
+        return None;
+    }
+    let payload_start = start + MARKER.len();
+    if reason[payload_start..].contains("(decided-cached:") {
+        return None;
+    }
+    let close = payload_start + reason[payload_start..].find(')')?;
+    let payload = &reason[payload_start..close];
+    if payload.is_empty()
+        || payload
+            .chars()
+            .any(|character| character.is_whitespace() || matches!(character, '(' | ')'))
+    {
+        return None;
+    }
+    let remainder = &reason[close + 1..];
+    let mut tail = remainder;
+    if let Some(host_suffix) = tail.strip_prefix(" (host CPU ") {
+        let host_close = host_suffix.find(')')?;
+        tail = &host_suffix[host_close + 1..];
+    }
+    if !(tail.is_empty()
+        || (tail.starts_with("; auto chose x86-64-v3 because the C library at ")
+            && tail.ends_with(
+                "declares that it needs x86-64-v3 or above; \
+                 pass --cpu-profile=x86-64-v2 if the guest really runs at x86-64-v2",
+            )))
+    {
+        return None;
+    }
+    let mut stripped = reason[..start].to_owned();
+    stripped.push_str(remainder);
+    Some(std::borrow::Cow::Owned(stripped))
+}
+
+/// The ONE shared skip guard for v3-outcome manifest skips:
+/// only a decided host fact - the manifest reason is exactly
+/// `qualification-refused` AND its detail is a host fact
+/// ([`is_host_fact_reason`]) - may reach a counted skip. Every
+/// v3-outcome skip in the harnesses calls this first, so an
+/// undecided or otherwise load-dependent outcome fails by name
+/// instead of skipping.
+pub fn assert_decided_host_fact(reason: &str, detail: &str) {
+    assert!(
+        reason == "qualification-refused" && is_host_fact_reason(detail),
+        "only a decided host fact may skip: reason={reason} detail={detail}"
+    );
 }
 
 /// The first host-fact refusal reason of one finished command,
@@ -200,6 +247,20 @@ pub fn env_forbids_skip(mut get: impl FnMut(&str) -> Option<String>) -> bool {
     get(REQUIRE_V3_ENV).as_deref() == Some("1")
         || get(XCR0_SEAM_ENV).is_some()
         || get(PROBE_REFUSAL_SEAM_ENV).is_some()
+}
+
+/// Exit code for ONE bare refusal reason (the `--cpu-profile --json`
+/// verdict's `refusal` field), the `host-fact-v3-verdict --reason`
+/// mode's whole logic: 0 iff the launch environment does not forbid
+/// the skip ([`env_forbids_skip`]) AND the reason is a host fact
+/// ([`is_host_fact_reason`]); 1 otherwise. Framing (at most one
+/// trailing newline) is trimmed by the caller; empty input is the
+/// caller's usage error (2), never seen here. Pure in `get`.
+pub fn reason_exit_code(reason: &str, get: impl FnMut(&str) -> Option<String>) -> i32 {
+    if env_forbids_skip(get) {
+        return 1;
+    }
+    i32::from(!is_host_fact_reason(reason))
 }
 
 /// The `SKIP-ISSUE: <bead>: <reason>` skip-marker reason for a

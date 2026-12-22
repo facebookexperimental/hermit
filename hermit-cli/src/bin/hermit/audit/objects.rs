@@ -18,8 +18,6 @@ use std::ffi::CString;
 use std::fs::File;
 use std::io::Read;
 use std::io::Write;
-use std::os::fd::AsRawFd;
-use std::os::fd::FromRawFd;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -27,6 +25,9 @@ use std::sync::atomic::Ordering;
 use detcore::Digest;
 use detcore::DigestBuilder;
 use hermit::Error;
+use nix::fcntl::OFlag;
+use nix::sys::stat::Mode;
+use nix::unistd::UnlinkatFlags;
 
 /// Where the objects live, relative to a record directory.
 pub(crate) const OBJECTS_DIR: &str = "objects/sha256";
@@ -224,36 +225,46 @@ impl ObjectDir {
         Self::open(record_dir)
     }
 
-    /// Opens an existing `record_dir/objects/sha256`.
+    /// Opens an existing `record_dir/objects/sha256`, one component at a
+    /// time, as a directory of the record's own: a component that is a
+    /// symbolic link or not a directory (a FIFO included, which is never
+    /// waited on) is refused, naming it.
     pub(crate) fn open(record_dir: &Path) -> Result<Self, Error> {
-        let path = record_dir.join(OBJECTS_DIR);
-        let dir = File::open(&path)
-            .map_err(|e| anyhow::anyhow!("cannot open {}: {e}", path.display()))?;
-        anyhow::ensure!(
-            dir.metadata()?.is_dir(),
-            "{} is not a directory",
-            path.display()
-        );
+        let mut dir = File::open(record_dir)
+            .map_err(|e| anyhow::anyhow!("cannot open {}: {e}", record_dir.display()))?;
+        let mut path = record_dir.to_path_buf();
+        for component in OBJECTS_DIR.split('/') {
+            path.push(component);
+            dir = open_dir_at(&dir, component).map_err(|e| match e.raw_os_error() {
+                // The open has refused it already; this only names why. With
+                // `O_DIRECTORY`, Linux reports a symbolic link as ENOTDIR.
+                Some(libc::ENOTDIR | libc::ELOOP)
+                    if std::fs::symlink_metadata(&path)
+                        .is_ok_and(|meta| meta.file_type().is_symlink()) =>
+                {
+                    anyhow::anyhow!(
+                        "{} is a symbolic link, not a directory of the record's own",
+                        path.display()
+                    )
+                }
+                Some(libc::ENOTDIR | libc::ELOOP) => {
+                    anyhow::anyhow!("{} is not a directory", path.display())
+                }
+                _ => anyhow::anyhow!("cannot open {}: {e}", path.display()),
+            })?;
+        }
         Ok(ObjectDir { dir })
     }
 
-    fn open_at(&self, name: &str, flags: libc::c_int) -> std::io::Result<File> {
+    fn open_at(&self, name: &str, flags: OFlag) -> std::io::Result<File> {
         let c_name = CString::new(name)?;
-        // SAFETY: `c_name` is NUL-terminated and `self.dir` is an open
-        // directory descriptor.
-        let fd = unsafe {
-            libc::openat(
-                self.dir.as_raw_fd(),
-                c_name.as_ptr(),
-                flags | libc::O_CLOEXEC,
-                0o444 as libc::c_uint,
-            )
-        };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: `openat` returned a fresh descriptor that nothing else owns.
-        Ok(unsafe { File::from_raw_fd(fd) })
+        let fd = nix::fcntl::openat(
+            &self.dir,
+            c_name.as_c_str(),
+            flags | OFlag::O_CLOEXEC,
+            Mode::S_IRUSR | Mode::S_IRGRP | Mode::S_IROTH,
+        )?;
+        Ok(File::from(fd))
     }
 
     /// Copies everything `reader` yields into the store, under a temporary
@@ -262,7 +273,7 @@ impl ObjectDir {
     pub(crate) fn store(&self, reader: impl Read) -> Result<(Digest, u64), Error> {
         let partial = partial_name();
         let mut file = self
-            .open_at(&partial, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)
+            .open_at(&partial, OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL)
             .map_err(|e| anyhow::anyhow!("cannot create object {partial}: {e}"))?;
         let mut tee = Tee {
             reader,
@@ -314,7 +325,7 @@ impl ObjectDir {
     ) -> Result<StoredExpected, StoreExpectedError> {
         let partial = partial_name();
         let mut file = self
-            .open_at(&partial, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)
+            .open_at(&partial, OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL)
             .map_err(|e| {
                 let message = format!("cannot create object {partial}: {e}");
                 StoreExpectedError::Failed(anyhow::Error::msg(message))
@@ -379,18 +390,10 @@ impl ObjectDir {
     fn rename_partial(&self, partial: &str, name: &str) -> Result<(), Error> {
         let old = CString::new(partial)?;
         let new = CString::new(name)?;
-        // SAFETY: both names are NUL-terminated and relative to the open
-        // directory descriptor.
-        let renamed = unsafe {
-            libc::renameat(
-                self.dir.as_raw_fd(),
-                old.as_ptr(),
-                self.dir.as_raw_fd(),
-                new.as_ptr(),
-            )
-        };
-        if renamed != 0 {
-            let error = std::io::Error::last_os_error();
+        if let Err(errno) =
+            nix::fcntl::renameat(&self.dir, old.as_c_str(), &self.dir, new.as_c_str())
+        {
+            let error = std::io::Error::from(errno);
             self.remove(partial);
             anyhow::bail!("cannot name object {name}: {error}");
         }
@@ -399,8 +402,8 @@ impl ObjectDir {
 
     fn remove(&self, name: &str) {
         if let Ok(c_name) = CString::new(name) {
-            // SAFETY: NUL-terminated name relative to an open directory.
-            unsafe { libc::unlinkat(self.dir.as_raw_fd(), c_name.as_ptr(), 0) };
+            // Best effort: a name that cannot be removed stays.
+            let _ = nix::unistd::unlinkat(&self.dir, c_name.as_c_str(), UnlinkatFlags::NoRemoveDir);
         }
     }
 
@@ -413,7 +416,10 @@ impl ObjectDir {
             return Err(mismatch(name, "the name is not a SHA-256".to_owned()));
         }
         let file = self
-            .open_at(name, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open_at(
+                name,
+                OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
+            )
             .map_err(|e| mismatch(name, format!("cannot be opened: {e}")))?;
         let meta = file
             .metadata()
@@ -461,6 +467,24 @@ fn partial_name() -> String {
     )
 }
 
+/// Opens directory `name` in `parent` without following a symbolic link and
+/// without waiting: with `O_DIRECTORY | O_NOFOLLOW` the open fails at once on
+/// anything that is not a directory, a symbolic link and a FIFO included.
+fn open_dir_at(parent: &File, name: &str) -> std::io::Result<File> {
+    let c_name = CString::new(name)?;
+    let fd = nix::fcntl::openat(
+        parent,
+        c_name.as_c_str(),
+        OFlag::O_RDONLY
+            | OFlag::O_DIRECTORY
+            | OFlag::O_NOFOLLOW
+            | OFlag::O_NONBLOCK
+            | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?;
+    Ok(File::from(fd))
+}
+
 fn mismatch(name: &str, detail: String) -> ObjectMismatch {
     ObjectMismatch {
         name: name.to_owned(),
@@ -482,7 +506,51 @@ fn check_digest(name: &str, digest: &Digest) -> Result<(), ObjectMismatch> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::AsRawFd;
+    use std::os::fd::FromRawFd;
+
     use super::*;
+
+    fn mkfifo(path: &Path) {
+        let c_path = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    /// A record's `objects` or `objects/sha256` that is a symbolic link, or
+    /// a FIFO, is refused by name, and a FIFO is not waited on (a wait would
+    /// hang this test, since nothing opens the FIFO's other end).
+    #[test]
+    fn an_objects_directory_that_is_a_link_or_a_fifo_is_refused_by_name() {
+        let real = tempfile::TempDir::new().unwrap();
+        ObjectDir::create(real.path()).unwrap();
+
+        let linked = tempfile::TempDir::new().unwrap();
+        std::os::unix::fs::symlink(real.path().join("objects"), linked.path().join("objects"))
+            .unwrap();
+        let error = format!("{:#}", ObjectDir::open(linked.path()).unwrap_err());
+        assert!(error.contains("objects is a symbolic link"), "{error}");
+
+        let inner = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(inner.path().join("objects")).unwrap();
+        std::os::unix::fs::symlink(
+            real.path().join(OBJECTS_DIR),
+            inner.path().join(OBJECTS_DIR),
+        )
+        .unwrap();
+        let error = format!("{:#}", ObjectDir::open(inner.path()).unwrap_err());
+        assert!(error.contains("sha256 is a symbolic link"), "{error}");
+
+        let fifo = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(fifo.path().join("objects")).unwrap();
+        mkfifo(&fifo.path().join(OBJECTS_DIR));
+        let error = format!("{:#}", ObjectDir::open(fifo.path()).unwrap_err());
+        assert!(error.contains("sha256 is not a directory"), "{error}");
+
+        // Control: the real directory opens.
+        ObjectDir::open(real.path()).unwrap();
+    }
 
     #[test]
     fn stored_bytes_are_named_by_their_digest_and_checked() {

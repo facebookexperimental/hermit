@@ -9,15 +9,17 @@
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::FileExt;
-use std::os::unix::fs::FileTypeExt;
-use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::OpenOptionsExt;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use reverie::Errno;
 use reverie::Guest;
 use reverie::Stack;
 use reverie::syscalls::Addr;
 use reverie::syscalls::AddrMut;
+use reverie::syscalls::Fallocate;
 use reverie::syscalls::Ftruncate;
 use reverie::syscalls::Getcwd;
 #[cfg(target_arch = "x86_64")]
@@ -30,14 +32,17 @@ use reverie::syscalls::Read;
 use reverie::syscalls::ReadAddr;
 #[cfg(target_arch = "x86_64")]
 use reverie::syscalls::Readlink;
+use reverie::syscalls::Readlinkat;
 use reverie::syscalls::Sendfile;
 use reverie::syscalls::Statx;
 use reverie::syscalls::Syscall;
+use reverie::syscalls::Truncate;
 use reverie::syscalls::family::StatFamily;
 use reverie::syscalls::family::WriteFamily;
 use reverie::syscalls::ioctl;
 
-use super::Recorder;
+use super::RecorderWithHost;
+use crate::event::FallocateEvent;
 use crate::event::FileCloneEvent;
 use crate::event::FileCloneImage;
 use crate::event::FileExtent;
@@ -47,10 +52,154 @@ use crate::event::ReplayFdKind;
 use crate::event::SendfileEvent;
 use crate::event::StatEvent;
 use crate::event::SyscallEvent;
+use crate::event::TruncateEvent;
 use crate::event::WriteEvent;
 use crate::event::deterministic_ioctl_error;
 use crate::event::xattr_query_output;
+use crate::host::DescriptorAccess;
+use crate::host::DescriptorKind;
+use crate::host::RecordHost;
 use crate::vectored_offset;
+
+/// Why a recording that holds a successful `TIOCLINUX` cannot be replayed.
+/// The recording keeps the call's return value (`successful_ioctl_event`),
+/// not the byte some subcommands store through the argument.
+pub(crate) const TIOCLINUX_SUCCESS_REASON: &str = "TIOCLINUX succeeded on a virtual console; its \
+    result depends on its subcommand, and this recording keeps only the value it returned, not \
+    the byte some subcommands write through the argument";
+
+/// The recorder's decision on a forwarded ioctl `call` and its `result`: a
+/// successful `TIOCLINUX` (which Linux gives only on a virtual console),
+/// however its command is spelled (`detcore::linux_ioctl_request`), is
+/// recorded as its return value and marks the recording as one replay
+/// refuses, with the returned reason; a failure is recorded exactly, and
+/// marks nothing; any other request marks nothing.
+pub(crate) fn tioclinux_replay_refusal(
+    call: Ioctl,
+    result: &Result<i64, Errno>,
+) -> Option<&'static str> {
+    (matches!(
+        detcore::linux_ioctl_request(call),
+        ioctl::Request::TIOCLINUX(_)
+    ) && result.is_ok())
+    .then_some(TIOCLINUX_SUCCESS_REASON)
+}
+
+/// The event the recorder writes for a successful forwarded ioctl `call` that
+/// returned `ret`, other than FICLONE and FICLONERANGE.
+///
+/// A successful TIOCLINUX, however its command is spelled, is recorded as its
+/// return value, decided as its mark is (`tioclinux_replay_refusal`) and
+/// before the decoded output, because replay's refusal reads a `Return` event
+/// for it and its return value depends on its subcommand. The decoder captures
+/// TIOCLINUX's one byte as an output, so deciding after `read_output` would
+/// record that byte instead of the return value. FIOCLEX, FIONCLEX and FIONBIO
+/// are recorded as their return value. Any other request with a decoded output
+/// is recorded as that output, and the rest as their return value.
+pub(crate) fn successful_ioctl_event<M: MemoryAccess>(
+    call: Ioctl,
+    ret: i64,
+    memory: &M,
+) -> Result<SyscallEvent, Errno> {
+    let request = call.request();
+    if tioclinux_replay_refusal(call, &Ok(ret)).is_some()
+        || matches!(
+            request,
+            ioctl::Request::FIOCLEX | ioctl::Request::FIONCLEX | ioctl::Request::FIONBIO(_)
+        )
+    {
+        return Ok(SyscallEvent::Return(ret));
+    }
+    match request.read_output(memory).transpose() {
+        Some(output) => output.map(SyscallEvent::Ioctl),
+        None => Ok(SyscallEvent::Return(ret)),
+    }
+}
+
+/// Test-only fault hook, like `HERMIT_TEST_ACCEPT_BRACKET_FAULT`: set to a
+/// `u32` n, the first forwarded `TIOCLINUX`'s result becomes `Ok(n)`, the one
+/// way a test makes the recorder see a success, which Linux gives only on a
+/// virtual console. Runtime-enabled code in the production binary, read from
+/// the Hermit process's own environment, never the guest's; unset or
+/// malformed, it changes nothing. It names itself in the recording's
+/// `replay_refused`, the end-of-record banner and on stderr.
+/// An n above `i32::MAX` gives `Ok(i32::MAX)` instead (`tioclinux_result_hook`),
+/// and the hook fires at most once per recording (`tioclinux_hook_latch`).
+const TIOCLINUX_RESULT_HOOK: &str = "HERMIT_TEST_TIOCLINUX_RESULT";
+
+/// The hook's setting for a thread the recorder starts
+/// (`Recorder::init_thread_state`): a recording's root thread reads it once,
+/// with `read`, as the recording starts, and every later thread, in any of
+/// the recording's processes, takes its creator's (`inherited`). The setting
+/// is thus the recording's, read neither at every ioctl nor once per
+/// process: a recording that starts after the variable is unset is not armed,
+/// whatever an earlier recording in the same process read.
+pub(super) fn tioclinux_hook_setting(
+    inherited: Option<&Option<String>>,
+    read: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    inherited.cloned().unwrap_or_else(read)
+}
+
+/// The hook's setting in the Hermit process's own environment, never the
+/// guest's: `tioclinux_hook_setting`'s `read` as a recording starts.
+pub(super) fn read_tioclinux_hook_setting() -> Option<String> {
+    tioclinux_hook_setting_in(|name| std::env::var(name).ok())
+}
+
+/// The hook's setting in `environment`, asked for the hook's variable at
+/// each call, never cached: the process's own environment in
+/// `read_tioclinux_hook_setting`, an injected one in the tests, which so
+/// never change the process's environment.
+fn tioclinux_hook_setting_in(environment: impl FnOnce(&str) -> Option<String>) -> Option<String> {
+    environment(TIOCLINUX_RESULT_HOOK)
+}
+
+/// The hook's latch for a thread the recorder starts
+/// (`Recorder::init_thread_state`): a recording's root thread starts a new
+/// one, unfired, and every later thread, in any of the recording's
+/// processes, shares its creator's (`inherited`). The hook thus fires at most
+/// once per recording, and a later recording in the same process fires its
+/// own.
+pub(super) fn tioclinux_hook_latch(inherited: Option<&Arc<AtomicBool>>) -> Arc<AtomicBool> {
+    inherited.cloned().unwrap_or_default()
+}
+
+/// `raw`, the forwarded `call`'s result, through the hook set to `setting`:
+/// `Ok(n)` and the note naming the hook, n and Linux's answer, when `setting`
+/// is a `u32` n, `call` is a `TIOCLINUX` however spelled, and `fired` was
+/// unset (which this sets); otherwise `raw`, with `fired` untouched.
+/// An n above `i32::MAX` becomes `Ok(i32::MAX)`, and the note says it was
+/// clamped: ioctl(2) returns an `int`, and a larger value would reach the
+/// guest's libc as a negative `int` with errno unchanged (`u32::MAX` as -1,
+/// 2147483648 as `INT_MIN`).
+fn tioclinux_result_hook(
+    call: Ioctl,
+    raw: Result<i64, Errno>,
+    setting: Option<&str>,
+    fired: &AtomicBool,
+) -> (Result<i64, Errno>, Option<String>) {
+    let Some(value) = setting.and_then(|setting| setting.parse::<u32>().ok()) else {
+        return (raw, None);
+    };
+    let tioclinux = matches!(
+        detcore::linux_ioctl_request(call),
+        ioctl::Request::TIOCLINUX(_)
+    );
+    if !tioclinux || fired.swap(true, Ordering::SeqCst) {
+        return (raw, None);
+    }
+    let linux = raw.map_or_else(|errno| format!("{errno:?}"), |ret| ret.to_string());
+    let (result, clamped) = match i32::try_from(value) {
+        Ok(result) => (result, String::new()),
+        Err(_) => (i32::MAX, format!(", clamped to {}", i32::MAX)),
+    };
+    let note = format!(
+        "TIOCLINUX's result was replaced by the test hook {TIOCLINUX_RESULT_HOOK}={value}{clamped} \
+         (Linux returned {linux}); this recording does not reflect Linux"
+    );
+    (Ok(i64::from(result)), Some(note))
+}
 
 /// Read the first `length` output bytes of a vectored read from the guest's
 /// `iovec` array, flattened in read order. `length` is the syscall return value,
@@ -76,7 +225,9 @@ fn read_iovec_output<M: MemoryAccess>(
         };
         iovcnt
     ];
-    memory.read_values(addr, &mut iovecs)?;
+    // SAFETY: `iovec` holds only a raw pointer and a usize, so every bit pattern is a valid value.
+    // TODO(zerocopy-mirror): use a derived zerocopy mirror instead.
+    unsafe { memory.read_values_unchecked(addr, &mut iovecs) }?;
 
     let mut filled = 0;
     for iovec in iovecs {
@@ -94,11 +245,8 @@ fn read_iovec_output<M: MemoryAccess>(
     Ok(buf)
 }
 
-fn consumed_sigpipe_count(pid: libc::pid_t, fd: libc::c_int, bytes: &[u8]) -> u64 {
-    let path = format!("/proc/{pid}/fd/{fd}");
-    if !std::fs::read_link(path)
-        .is_ok_and(|target| target == std::path::Path::new("anon_inode:[signalfd]"))
-    {
+fn consumed_sigpipe_count(is_signalfd: bool, bytes: &[u8]) -> u64 {
+    if !is_signalfd {
         return 0;
     }
 
@@ -142,11 +290,38 @@ impl WritePlacement {
     }
 }
 
+/// One write-like result with the descriptor classification that
+/// accompanies it into its recorded `WriteEvent`.
+struct ClassifiedWrite {
+    result: Result<i64, Errno>,
+    metadata: Option<reverie::DescriptorMetadata>,
+}
+
 fn write_advances_output_offset(placement: WritePlacement) -> bool {
     match placement {
         WritePlacement::Position => true,
         WritePlacement::Pwritev2 { offset, .. } => offset == -1,
         WritePlacement::Explicit(_) => false,
+    }
+}
+
+/// The one required descriptor classification for a successful
+/// recorded `fallocate`: both a failed fact read and unavailable
+/// facts refuse the recording by name, so no apparently valid
+/// unclassified extent event can be emitted.
+fn required_fallocate_metadata(
+    metadata: std::io::Result<Option<reverie::DescriptorMetadata>>,
+) -> reverie::DescriptorMetadata {
+    match metadata {
+        Ok(Some(metadata)) => metadata,
+        Ok(None) => panic!(
+            "could not classify the recorded fallocate target without \
+             changing its meaning: descriptor facts unavailable"
+        ),
+        Err(error) => panic!(
+            "could not classify the recorded fallocate target without \
+             changing its meaning: descriptor facts failed: {error}"
+        ),
     }
 }
 
@@ -157,7 +332,7 @@ fn uses_append_offset(status_flags: libc::c_int, write_flags: libc::c_int) -> bo
 
 #[cfg(test)]
 fn shares_open_file_description(left: libc::c_int, right: libc::c_int) -> bool {
-    match crate::fd::same_open_file_description(left, right) {
+    match crate::host::PtraceHost::same_open_file_description(left, right) {
         Ok(shared) => shared,
         Err(error) => {
             tracing::debug!(
@@ -171,18 +346,18 @@ fn shares_open_file_description(left: libc::c_int, right: libc::c_int) -> bool {
     }
 }
 
-fn output_file_offset(
-    pid: libc::pid_t,
+fn output_file_offset<H: RecordHost, G>(
+    access: &DescriptorAccess<'_, H, G>,
     fd: libc::c_int,
     placement: WritePlacement,
-    metadata: &std::fs::Metadata,
+    metadata: &reverie::DescriptorMetadata,
     count: i64,
 ) -> Option<i64> {
-    if !metadata.file_type().is_file() {
+    if !metadata.is_file() {
         return None;
     }
 
-    let fdinfo = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).ok()?;
+    let fdinfo = H::fdinfo_text_at(access, fd).ok().flatten()?;
     let position = fdinfo
         .lines()
         .find_map(|line| line.strip_prefix("pos:\t"))
@@ -197,7 +372,7 @@ fn output_file_offset(
         _ => 0,
     };
     if uses_append_offset(status_flags, write_flags) {
-        return i64::try_from(metadata.len()).ok()?.checked_sub(count);
+        return i64::try_from(metadata.len).ok()?.checked_sub(count);
     }
 
     match placement {
@@ -364,33 +539,32 @@ fn recorder_sendfile(
 /// copied by the recorder when its file-size limit is the guest's
 /// (`copy_under_the_guests_limit`); anything else fails with EFAULT, as
 /// Linux's call does, but without the copy Linux would have made.
-async fn copy_at_offset<G: Guest<Recorder>>(
+async fn copy_at_offset<H: RecordHost, G: Guest<RecorderWithHost<H>>>(
+    init: &H::InitStorage,
     guest: &mut G,
     pid: reverie::Pid,
     task: reverie::Pid,
     syscall: Sendfile,
     position: libc::loff_t,
 ) -> Result<Result<i64, Errno>, Errno> {
-    // SAFETY: kcmp only compares two of the task's descriptors.
-    let order = unsafe {
-        libc::syscall(
-            libc::SYS_kcmp,
-            task.as_raw(),
-            task.as_raw(),
-            0, // KCMP_FILE
-            libc::c_long::from(syscall.in_fd()),
-            libc::c_long::from(syscall.out_fd()),
-        )
+    let (descriptions, input, output_file) = {
+        let access = DescriptorAccess::guest_bound(init, &mut *guest, task);
+        let order = match H::guest_fds_share_description(&access, syscall.in_fd(), syscall.out_fd())
+        {
+            Ok(true) => 0,
+            Ok(false) => 1,
+            Err(_) => -1,
+        };
+        let input_file = H::fd_metadata(&access, syscall.in_fd()).ok().flatten();
+        let output_file = H::fd_metadata(&access, syscall.out_fd()).ok().flatten();
+        let same_file = input_file
+            .as_ref()
+            .zip(output_file.as_ref())
+            .map(|(input, output)| (input.device, input.inode) == (output.device, output.inode));
+        let descriptions = Descriptions::of(order, same_file);
+        let input = H::duplicate_guest_thread_fd(&access, pid, task, syscall.in_fd()).ok();
+        (descriptions, input, output_file)
     };
-    let metadata =
-        |fd: libc::c_int| std::fs::metadata(format!("/proc/{}/fd/{fd}", task.as_raw())).ok();
-    let (input_file, output_file) = (metadata(syscall.in_fd()), metadata(syscall.out_fd()));
-    let same_file = input_file
-        .as_ref()
-        .zip(output_file.as_ref())
-        .map(|(input, output)| (input.dev(), input.ino()) == (output.dev(), output.ino()));
-    let descriptions = Descriptions::of(order, same_file);
-    let input = crate::fd::duplicate_guest_thread_fd(pid, task, syscall.in_fd()).ok();
     if descriptions == Descriptions::Distinct
         && let Some(input) = &input
     {
@@ -410,12 +584,16 @@ async fn copy_at_offset<G: Guest<Recorder>>(
     // output: the call runs in the recorder's process, where SIGPIPE cannot
     // arise for a regular file and the file-size limit is the recorder's.
     let pair = input
-        .filter(|_| {
-            output_file
-                .as_ref()
-                .is_some_and(|output| output.file_type().is_file())
-        })
-        .zip(crate::fd::duplicate_guest_thread_fd(pid, task, syscall.out_fd()).ok());
+        .filter(|_| output_file.as_ref().is_some_and(|output| output.is_file()))
+        .zip(
+            H::duplicate_guest_thread_fd(
+                &DescriptorAccess::guest_bound(init, &mut *guest, task),
+                pid,
+                task,
+                syscall.out_fd(),
+            )
+            .ok(),
+        );
     if let Some((input, output)) = &pair
         && recorder_copy_fits(pid, output, syscall.count()).unwrap_or(false)
     {
@@ -453,7 +631,7 @@ async fn copy_at_offset<G: Guest<Recorder>>(
 /// guest's own SIGXFSZ, with the native signal information, and refuses the
 /// write (EFBIG). Different limits cannot be copied this way: EFAULT without
 /// the copy.
-async fn copy_under_the_guests_limit<G: Guest<Recorder>>(
+async fn copy_under_the_guests_limit<H: RecordHost, G: Guest<RecorderWithHost<H>>>(
     guest: &mut G,
     pid: reverie::Pid,
     syscall: Sendfile,
@@ -511,20 +689,22 @@ enum SendfileStart {
 /// Callers handle either error by falling back to read and write, which record
 /// their bytes. `offset` is the guest's offset argument, if it passed one,
 /// with the value it held if readable.
-fn sendfile_source(
+fn sendfile_source<H: RecordHost, G>(
+    access: &DescriptorAccess<'_, H, G>,
     pid: reverie::Pid,
     task: reverie::Pid,
     syscall: Sendfile,
     offset: Option<Option<i64>>,
 ) -> Result<Option<(std::fs::File, SendfileStart)>, Errno> {
-    let metadata = |fd: libc::c_int| std::fs::metadata(format!("/proc/{}/fd/{fd}", task.as_raw()));
-    let (Ok(input), Ok(output)) = (metadata(syscall.in_fd()), metadata(syscall.out_fd())) else {
+    let metadata = |fd: libc::c_int| H::fd_metadata(access, fd).ok().flatten();
+    let (Some(input), Some(output)) = (metadata(syscall.in_fd()), metadata(syscall.out_fd()))
+    else {
         return Ok(None);
     };
-    let same_file = output.file_type().is_file()
-        && input.file_type().is_file()
-        && (input.dev(), input.ino()) == (output.dev(), output.ino());
-    let file = crate::fd::duplicate_guest_thread_fd(pid, task, syscall.in_fd())
+    let same_file = output.is_file()
+        && input.is_file()
+        && (input.device, input.inode) == (output.device, output.inode);
+    let file = H::duplicate_guest_thread_fd(access, pid, task, syscall.in_fd())
         .map(std::fs::File::from)
         .map_err(|error| match error.raw_os_error() {
             Some(libc::EBADF) => Errno::EBADF,
@@ -768,14 +948,15 @@ fn capture_clone_snapshot(
     spool_clone_snapshot(source, source_offset, length, data)
 }
 
-fn private_clone_snapshot(
+fn private_clone_snapshot<H: RecordHost, G>(
+    access: &DescriptorAccess<'_, H, G>,
     pid: reverie::Pid,
     destination_fd: libc::c_int,
     source: &std::fs::File,
     source_offset: u64,
     length: u64,
 ) -> std::io::Result<std::fs::File> {
-    let destination = std::fs::read_link(format!("/proc/{}/fd/{destination_fd}", pid.as_raw()))?;
+    let destination = H::fd_link(access, destination_fd)?;
     let relative = destination.strip_prefix("/").map_err(|_| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -820,7 +1001,7 @@ fn private_clone_snapshot(
     Ok(private)
 }
 
-impl Recorder {
+impl<H: RecordHost> RecorderWithHost<H> {
     /// Records the vectored read family (`readv`/`preadv`/`preadv2`). Writes only
     /// need their return count (see `handle_write_family`), but vectored reads
     /// scatter output across guest `iovec` buffers, so we capture the exact
@@ -835,21 +1016,37 @@ impl Recorder {
     ) -> Result<i64, Errno> {
         let result = guest.inject(syscall).await;
 
-        self.record_event(
-            guest,
-            result.and_then(|length| {
-                let bytes = read_iovec_output(&guest.memory(), iov_addr, iovcnt, length as usize)?;
-                Ok(SyscallEvent::ReadvV2(ReadEvent {
-                    consumed_sigpipe_count: consumed_sigpipe_count(
-                        guest.pid().as_raw(),
-                        fd,
-                        &bytes,
-                    ),
-                    replay_fd_kind: self.fd_replay_kind(guest.pid(), fd),
-                    bytes,
-                }))
-            }),
-        );
+        let event = match result {
+            Ok(length) => {
+                match read_iovec_output(&guest.memory(), iov_addr, iovcnt, length as usize) {
+                    Ok(bytes) => {
+                        let pid = guest.pid();
+                        let kind = H::classify_fd(
+                            &mut DescriptorAccess::guest_bound(&self.init, &mut *guest, pid),
+                            fd,
+                        )
+                        .await;
+                        Ok(SyscallEvent::ReadvV2(ReadEvent {
+                            consumed_sigpipe_count: consumed_sigpipe_count(
+                                kind == DescriptorKind::Signalfd,
+                                &bytes,
+                            ),
+                            replay_fd_kind: match kind {
+                                DescriptorKind::Eventfd => ReplayFdKind::Eventfd,
+                                DescriptorKind::RegularFile => ReplayFdKind::RegularFile,
+                                DescriptorKind::Signalfd | DescriptorKind::Other => {
+                                    ReplayFdKind::None
+                                }
+                            },
+                            bytes,
+                        }))
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        };
+        self.record_event(guest, event);
 
         result
     }
@@ -861,27 +1058,48 @@ impl Recorder {
     ) -> Result<i64, Errno> {
         let result = guest.inject(syscall).await;
 
-        self.record_event(
-            guest,
-            result.and_then(|length| {
+        let event = match result {
+            Ok(length) => {
                 let mut buf = vec![0; length as usize];
                 // A read that transfers nothing never touches the buffer,
                 // which may then be NULL.
-                if !buf.is_empty() {
-                    let addr = syscall.buf().ok_or(Errno::EFAULT)?;
-                    guest.memory().read_exact(addr, &mut buf)?;
+                let copied = if buf.is_empty() {
+                    Ok(())
+                } else {
+                    syscall
+                        .buf()
+                        .ok_or(Errno::EFAULT)
+                        .and_then(|addr| guest.memory().read_exact(addr, &mut buf))
+                };
+                match copied {
+                    Ok(()) => {
+                        let pid = guest.pid();
+                        let kind = H::classify_fd(
+                            &mut DescriptorAccess::guest_bound(&self.init, &mut *guest, pid),
+                            syscall.fd(),
+                        )
+                        .await;
+                        Ok(SyscallEvent::ReadV2(ReadEvent {
+                            consumed_sigpipe_count: consumed_sigpipe_count(
+                                kind == DescriptorKind::Signalfd,
+                                &buf,
+                            ),
+                            bytes: buf,
+                            replay_fd_kind: match kind {
+                                DescriptorKind::Eventfd => ReplayFdKind::Eventfd,
+                                DescriptorKind::RegularFile => ReplayFdKind::RegularFile,
+                                DescriptorKind::Signalfd | DescriptorKind::Other => {
+                                    ReplayFdKind::None
+                                }
+                            },
+                        }))
+                    }
+                    Err(error) => Err(error),
                 }
-                Ok(SyscallEvent::ReadV2(ReadEvent {
-                    consumed_sigpipe_count: consumed_sigpipe_count(
-                        guest.pid().as_raw(),
-                        syscall.fd(),
-                        &buf,
-                    ),
-                    bytes: buf,
-                    replay_fd_kind: self.fd_replay_kind(guest.pid(), syscall.fd()),
-                }))
-            }),
-        );
+            }
+            Err(error) => Err(error),
+        };
+        self.record_event(guest, event);
 
         result
     }
@@ -917,14 +1135,16 @@ impl Recorder {
     ) -> Result<i64, Errno> {
         let result = guest.inject(Syscall::from(syscall)).await;
         let pid = guest.pid();
-        let event = self.write_event(
-            &*guest,
-            pid,
-            pid,
-            syscall.fd(),
-            WritePlacement::of(syscall),
-            result,
-        );
+        let event = self
+            .write_event(
+                guest,
+                pid,
+                pid,
+                syscall.fd(),
+                WritePlacement::of(syscall),
+                result,
+            )
+            .await;
         self.record_event(guest, Ok(SyscallEvent::WriteV2(event)));
 
         result
@@ -979,7 +1199,13 @@ impl Recorder {
         // gives.
         let offset_fault =
             matches!(offset, Some(Some(_))) && permissions.is_some_and(|(_, writable)| !writable);
-        let source = match sendfile_source(pid, task, syscall, offset) {
+        let source = match sendfile_source::<H, G>(
+            &DescriptorAccess::guest_bound(&self.init, &mut *guest, task),
+            pid,
+            task,
+            syscall,
+            offset,
+        ) {
             Ok(source) => source,
             Err(error) => {
                 self.record_event(guest, Err(error));
@@ -988,7 +1214,7 @@ impl Recorder {
         };
         let result = match (offset_fault, offset.flatten()) {
             (true, Some(position)) => {
-                match copy_at_offset(guest, pid, task, syscall, position).await {
+                match copy_at_offset(&self.init, guest, pid, task, syscall, position).await {
                     Ok(result) => result,
                     Err(error) => {
                         self.record_event(guest, Err(error));
@@ -998,14 +1224,16 @@ impl Recorder {
             }
             _ => guest.inject(Syscall::Sendfile(syscall)).await,
         };
-        let write = self.write_event(
-            &*guest,
-            pid,
-            task,
-            syscall.out_fd(),
-            WritePlacement::Position,
-            result,
-        );
+        let write = self
+            .write_event(
+                guest,
+                pid,
+                task,
+                syscall.out_fd(),
+                WritePlacement::Position,
+                result,
+            )
+            .await;
         let bytes = match (result, source) {
             (Ok(count), Some((file, start))) if count > 0 => {
                 let start = match start {
@@ -1058,21 +1286,59 @@ impl Recorder {
     /// task `task` of process `pid`, placed as `placement`: the captured
     /// output it reaches, the regular-file offset replay writes at, and the
     /// SIGPIPE the kernel generated.
-    fn write_event<G: Guest<Self>>(
+    async fn write_event<G: Guest<Self>>(
         &self,
-        guest: &G,
+        guest: &mut G,
         pid: reverie::Pid,
         task: reverie::Pid,
         fd: libc::c_int,
         placement: WritePlacement,
         result: Result<i64, Errno>,
     ) -> WriteEvent {
-        let metadata = std::fs::metadata(format!("/proc/{}/fd/{fd}", task.as_raw())).ok();
+        let metadata = H::fd_metadata(
+            &DescriptorAccess::guest_bound(&self.init, &mut *guest, task),
+            fd,
+        )
+        .ok()
+        .flatten();
+        self.write_event_classified(
+            guest,
+            pid,
+            task,
+            fd,
+            placement,
+            ClassifiedWrite { result, metadata },
+        )
+        .await
+    }
+
+    /// `write_event` with the descriptor classification supplied
+    /// by the caller, for handlers whose recorded effect makes
+    /// that classification a required fact. It is consumed here
+    /// exactly once; there is no second best-effort lookup.
+    async fn write_event_classified<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        pid: reverie::Pid,
+        task: reverie::Pid,
+        fd: libc::c_int,
+        placement: WritePlacement,
+        classified: ClassifiedWrite,
+    ) -> WriteEvent {
+        let ClassifiedWrite { result, metadata } = classified;
         let outputs = guest.thread_state().outputs;
         let (output_fd, shares_output_ofd) = metadata.as_ref().map_or((None, false), |metadata| {
             let (stdout_matches, stderr_matches) = outputs.matching(metadata);
-            let candidate = (metadata.file_type().is_file() && (stdout_matches || stderr_matches))
-                .then(|| crate::fd::duplicate_guest_thread_fd(pid, task, fd).ok())
+            let candidate = (metadata.is_file() && (stdout_matches || stderr_matches))
+                .then(|| {
+                    H::duplicate_guest_thread_fd(
+                        &DescriptorAccess::guest_bound(&self.init, &mut *guest, task),
+                        pid,
+                        task,
+                        fd,
+                    )
+                    .ok()
+                })
                 .flatten();
             let stdout_shares = stdout_matches
                 && candidate.as_ref().is_some_and(|candidate| {
@@ -1096,20 +1362,22 @@ impl Recorder {
             }
         });
         let file_offset = match (result, metadata.as_ref()) {
-            (Ok(count), Some(metadata)) => {
-                output_file_offset(task.as_raw(), fd, placement, metadata, count)
-            }
+            (Ok(count), Some(metadata)) => output_file_offset::<H, G>(
+                &DescriptorAccess::guest_bound(&self.init, &mut *guest, task),
+                fd,
+                placement,
+                metadata,
+                count,
+            ),
             _ => None,
         };
         let output_offset = output_fd.and(file_offset);
         let advances_output_offset =
             output_offset.is_some() && shares_output_ofd && write_advances_output_offset(placement);
         let generated_sigpipe = result == Err(Errno::EPIPE)
-            && metadata.is_some_and(|metadata| {
-                metadata.file_type().is_fifo() || metadata.file_type().is_socket()
-            });
+            && metadata.is_some_and(|metadata| metadata.is_fifo() || metadata.is_socket());
         let replay_fd_kind = if result.is_ok() && output_fd.is_none() {
-            self.fd_replay_kind(task, fd)
+            self.fd_replay_kind(guest, task, fd).await
         } else {
             ReplayFdKind::None
         };
@@ -1137,12 +1405,15 @@ impl Recorder {
         syscall: Ftruncate,
     ) -> Result<i64, Errno> {
         let result = guest.inject(syscall).await;
-        let metadata = std::fs::metadata(format!(
-            "/proc/{}/fd/{}",
-            guest.pid().as_raw(),
-            syscall.fd()
-        ))
-        .ok();
+        let metadata = {
+            let pid = guest.pid();
+            H::fd_metadata(
+                &DescriptorAccess::guest_bound(&self.init, &mut *guest, pid),
+                syscall.fd(),
+            )
+            .ok()
+            .flatten()
+        };
         let outputs = guest.thread_state().outputs;
         let output_fd = if result.is_ok() {
             metadata
@@ -1162,11 +1433,130 @@ impl Recorder {
                 output_fd,
                 length: syscall.length(),
                 replay_regular_file: result.is_ok()
-                    && metadata.is_some_and(|metadata| metadata.file_type().is_file()),
+                    && metadata.is_some_and(|metadata| metadata.is_file()),
             })),
         );
         result
     }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(6805): recorded fallocate file effects.
+    pub(super) async fn handle_fallocate<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        syscall: Fallocate,
+    ) -> Result<i64, Errno> {
+        let (pid, task) = (guest.pid(), guest.tid());
+        let result = guest.inject(syscall).await;
+        // Extent effects are required facts. Read the target's
+        // classification once and thread that same fact into the
+        // event construction below; do not discard it and let a
+        // second best-effort lookup silently encode `None`.
+        let metadata = result.is_ok().then(|| {
+            required_fallocate_metadata(H::fd_metadata(
+                &DescriptorAccess::guest_bound(&self.init, &mut *guest, task),
+                syscall.fd(),
+            ))
+        });
+        // The descriptor classification a write through it gets:
+        // captured output, shared-backing regular file, or neither.
+        let write = self
+            .write_event_classified(
+                guest,
+                pid,
+                task,
+                syscall.fd(),
+                WritePlacement::Explicit(syscall.offset()),
+                ClassifiedWrite { result, metadata },
+            )
+            .await;
+        self.record_event(guest, Ok(SyscallEvent::Fallocate(FallocateEvent { write })));
+        result
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(6805): recorded pathname truncate.
+    pub(super) async fn handle_truncate<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        syscall: Truncate,
+    ) -> Result<i64, Errno> {
+        let result = guest.inject(syscall).await;
+        let file_id = if result.is_ok() {
+            Some(self.truncated_file_identity(guest, syscall).await)
+        } else {
+            None
+        };
+        self.record_event(
+            guest,
+            Ok(SyscallEvent::Truncate(TruncateEvent {
+                result,
+                file_id,
+                length: syscall.length(),
+            })),
+        );
+        result
+    }
+
+    /// The identity of the file `syscall` just truncated, named
+    /// with a guest `newfstatat` (flags 0, so a final symlink is
+    /// followed exactly as `truncate` follows it) whose stat
+    /// buffer lives on a guest stack slot this probe reserves:
+    /// no guest descriptor is allocated, so a full descriptor
+    /// table records exactly as Linux ran. Identity here is
+    /// required, not best-effort: any failure refuses the
+    /// recording by name rather than recording a truncate replay
+    /// cannot route.
+    async fn truncated_file_identity<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        syscall: Truncate,
+    ) -> (u64, u64) {
+        use reverie::Stack as _;
+        use reverie::syscalls::Newfstatat;
+
+        let mut stack = guest.stack().await;
+        let statbuf = stack.reserve::<libc::stat>();
+        let _guard = stack.commit().unwrap_or_else(|error| {
+            panic!(
+                "could not name the recorded truncate target without changing \
+                 its meaning: could not reserve a guest stat buffer: {error:?}"
+            )
+        });
+        let result = guest
+            .inject_with_retry(
+                Newfstatat::new()
+                    .with_dirfd(libc::AT_FDCWD)
+                    .with_path(syscall.path())
+                    .with_stat(Some(reverie::syscalls::StatPtr(statbuf)))
+                    .with_flags(reverie::syscalls::AtFlags::empty()),
+            )
+            .await;
+        let stat = match result {
+            Ok(_) => statbuf
+                .cast::<detcore::guest_abi::GuestStat>()
+                .read(&guest.memory())
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "could not name the recorded truncate target without changing \
+                     its meaning: could not read its stat: {error:?}"
+                    )
+                }),
+            Err(error) => panic!(
+                "could not name the recorded truncate target without changing \
+                 its meaning: stat probe failed: {error:?}"
+            ),
+        };
+        drop(_guard);
+        if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+            panic!(
+                "could not name the recorded truncate target without changing \
+                 its meaning: target is not a regular file"
+            );
+        }
+        (stat.st_dev, stat.st_ino)
+    }
+
     pub(super) async fn handle_stat_family<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -1244,9 +1634,34 @@ impl Recorder {
             return Err(error);
         }
 
-        let ret = guest.inject(syscall).await.inspect_err(|&err| {
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(https://github.com/facebookexperimental/hermit/issues/546):
+        // Review the TIOCLINUX test hook. Every route Reverie takes returns
+        // through this one await, and the hook sees its result before an
+        // errno is recorded or returned.
+        let raw = guest.inject(syscall).await;
+        let state = guest.thread_state();
+        let setting = state.tioclinux_hook_setting.as_deref();
+        let fired = &state.tioclinux_hook_fired;
+        let (raw, note) = tioclinux_result_hook(syscall, raw, setting, fired);
+        if let Some(note) = note {
+            detcore::detlog::note_test_hook(state.recording, &note);
+        }
+        let ret = raw.inspect_err(|&err| {
             self.record_event(guest, Err(err));
         })?;
+
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(https://github.com/facebookexperimental/hermit/issues/546):
+        // Review the mark on a successful TIOCLINUX.
+        // A successful TIOCLINUX, however its command is spelled, keeps Linux's
+        // answer for the guest, and is recorded below as its return value, but
+        // replay cannot reproduce it (`tioclinux_replay_refusal`), so the
+        // recording is marked.
+        if let Some(reason) = tioclinux_replay_refusal(syscall, &Ok(ret)) {
+            tracing::error!("[record] ioctl(TIOCLINUX) returned {ret}: {reason}");
+            detcore::detlog::record_replay_refusal(reason);
+        }
 
         if matches!(
             request,
@@ -1256,10 +1671,12 @@ impl Recorder {
                 match request {
                     ioctl::Request::FICLONE(fd) => (fd, 0, None, 0, true),
                     ioctl::Request::FICLONERANGE(Some(address)) => {
-                        let range: libc::file_clone_range = guest
-                            .memory()
-                            .read_value(address)
-                            .expect("successful FICLONERANGE has a readable argument");
+                        // SAFETY: `file_clone_range` holds only an i64 and three u64s, so every bit
+                        // pattern is a valid value. TODO(zerocopy-mirror): use a derived zerocopy
+                        // mirror instead.
+                        let range: libc::file_clone_range =
+                            unsafe { guest.memory().read_value_unchecked(address) }
+                                .expect("successful FICLONERANGE has a readable argument");
                         (
                             range.src_fd as libc::c_int,
                             range.src_offset,
@@ -1273,10 +1690,17 @@ impl Recorder {
                     }
                     _ => unreachable!(),
                 };
-            let source = std::fs::File::from(
-                crate::fd::duplicate_guest_fd(guest.pid(), source_fd)
+            let source = {
+                let pid = guest.pid();
+                std::fs::File::from(
+                    H::duplicate_guest_fd(
+                        &DescriptorAccess::guest_bound(&self.init, &mut *guest, pid),
+                        pid,
+                        source_fd,
+                    )
                     .expect("failed to duplicate clone source descriptor"),
-            );
+                )
+            };
             let source_length = source
                 .metadata()
                 .expect("failed to stat clone source descriptor")
@@ -1286,8 +1710,10 @@ impl Recorder {
                     .checked_sub(source_offset)
                     .expect("successful clone source offset exceeds file length")
             });
-            let private = private_clone_snapshot(
-                guest.pid(),
+            let clone_pid = guest.pid();
+            let private = private_clone_snapshot::<H, G>(
+                &DescriptorAccess::guest_bound(&self.init, &mut *guest, clone_pid),
+                clone_pid,
                 syscall.fd(),
                 &source,
                 source_offset,
@@ -1296,12 +1722,25 @@ impl Recorder {
             .unwrap_or_else(|error| panic!("failed to make private clone snapshot: {error}"));
             let image = capture_clone_snapshot(&private, 0, replacement_length, &self.data)
                 .unwrap_or_else(|error| panic!("failed to snapshot private clone: {error}"));
-            let destination_path = format!("/proc/{}/fd/{}", guest.pid().as_raw(), syscall.fd());
-            let length = std::fs::metadata(&destination_path)
-                .unwrap_or_else(|error| {
-                    panic!("failed to stat cloned destination {destination_path}: {error}")
-                })
-                .len();
+            let length = {
+                let pid = guest.pid();
+                match H::fd_metadata(
+                    &DescriptorAccess::guest_bound(&self.init, &mut *guest, pid),
+                    syscall.fd(),
+                ) {
+                    Ok(Some(metadata)) => metadata.len,
+                    Ok(None) => panic!(
+                        "failed to stat cloned destination fd {}: descriptor is closed",
+                        syscall.fd()
+                    ),
+                    Err(error) => {
+                        panic!(
+                            "failed to stat cloned destination fd {}: {error}",
+                            syscall.fd()
+                        )
+                    }
+                }
+            };
             self.record_event(
                 guest,
                 Ok(SyscallEvent::FileClone(FileCloneEvent {
@@ -1327,11 +1766,13 @@ impl Recorder {
                 .ok_or(Errno::EFAULT)
                 .and_then(|buffer| guest.memory().read_exact(buffer, &mut bytes));
             self.record_event(guest, read.map(|()| SyscallEvent::Bytes(bytes)));
-        } else if let Some(output) = request.read_output(&guest.memory()).transpose() {
-            // This ioctl request has an associated output.
-            self.record_event(guest, output.map(SyscallEvent::Ioctl));
         } else {
-            self.record_event(guest, Ok(SyscallEvent::Return(ret)));
+            // Every other typed request, through the decoder, with a
+            // successful TIOCLINUX kept as its return value. The arms above
+            // keep the requests this recorder already represented exactly
+            // (status only, or status plus the int the call wrote), so a
+            // recording's shape for them does not change here.
+            self.record_event(guest, successful_ioctl_event(syscall, ret, &guest.memory()));
         }
 
         Ok(ret)
@@ -1342,6 +1783,28 @@ impl Recorder {
         &self,
         guest: &mut G,
         syscall: Readlink,
+    ) -> Result<i64, Errno> {
+        let result = guest.inject(syscall).await;
+
+        self.record_event(
+            guest,
+            result.and_then(|length| {
+                let mut buf = vec![0; length as usize];
+                let addr = syscall.buf().ok_or(Errno::EFAULT)?.cast::<u8>();
+                guest.memory().read_exact(addr, &mut buf)?;
+                Ok(SyscallEvent::Bytes(buf))
+            }),
+        );
+
+        result
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(6805): recorded ordinary-path readlinkat.
+    pub(super) async fn handle_readlinkat<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        syscall: Readlinkat,
     ) -> Result<i64, Errno> {
         let result = guest.inject(syscall).await;
 
@@ -1487,6 +1950,271 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn required_fallocate_metadata_passes_the_one_fact_through() {
+        let metadata = reverie::DescriptorMetadata::from(reverie::DescriptorMetadataFields {
+            mode: libc::S_IFREG,
+            rdev: 0,
+            device: 7,
+            inode: 11,
+            len: 13,
+        });
+        assert_eq!(required_fallocate_metadata(Ok(Some(metadata))), metadata);
+    }
+
+    #[test]
+    #[should_panic(expected = "descriptor facts unavailable")]
+    fn required_fallocate_metadata_rejects_unavailable_facts() {
+        let _ = required_fallocate_metadata(Ok(None));
+    }
+
+    #[test]
+    #[should_panic(expected = "descriptor facts failed")]
+    fn required_fallocate_metadata_rejects_a_failed_fact_read() {
+        let _ = required_fallocate_metadata(Err(std::io::Error::other("fdinfo failed")));
+    }
+
+    /// A successful TIOCLINUX, zero or a positive value, marks the recording
+    /// with its reason, whether its command is spelled as Linux's 32-bit
+    /// `TIOCLINUX` or with high bits set, which Linux reads as the same
+    /// request; a failure, which is recorded exactly, marks nothing, and so
+    /// does a success of any other request.
+    #[test]
+    fn only_a_successful_tioclinux_marks_the_recording() {
+        let call = |command: usize| {
+            Ioctl::new()
+                .with_fd(3)
+                .with_request(ioctl::Request::from_raw(command, 0x1000))
+        };
+        for command in [0x541c, 0x1_0000_541c, 0xffff_ffff_0000_541c] {
+            for success in [Ok(0), Ok(7)] {
+                assert_eq!(
+                    tioclinux_replay_refusal(call(command), &success),
+                    Some(TIOCLINUX_SUCCESS_REASON),
+                    "{command:#x} {success:?}"
+                );
+            }
+            for failure in [Err(Errno::ENOTTY), Err(Errno::EBADF)] {
+                assert_eq!(
+                    tioclinux_replay_refusal(call(command), &failure),
+                    None,
+                    "{command:#x} {failure:?}"
+                );
+            }
+        }
+        // FIOASYNC, canonical and with high bits set, and a command whose low
+        // 32 bits are not TIOCLINUX.
+        for command in [0x5452, 0x1_0000_5452, 0x541c_0000] {
+            assert_eq!(
+                tioclinux_replay_refusal(call(command), &Ok(0)),
+                None,
+                "{command:#x}"
+            );
+        }
+        assert!(TIOCLINUX_SUCCESS_REASON.starts_with("TIOCLINUX succeeded"));
+    }
+
+    /// The event the recorder writes for a successful TIOCLINUX is its return
+    /// value, the `Return` event replay's refusal reads, for the canonical
+    /// command and for spellings with high bits set, although the decoder
+    /// captures the canonical command's byte as an output. CI has no virtual
+    /// console, so this checks the recorder's choice at unit level, on memory
+    /// that holds a subcommand byte. A request with a decoded output (TIOCOUTQ,
+    /// an `int`) is still recorded as that output.
+    #[test]
+    fn a_successful_tioclinux_is_recorded_as_its_return_value() {
+        let memory = reverie::syscalls::LocalMemory::new();
+        let mut argument = [6u8, 0xc5];
+        let address = argument.as_mut_ptr() as usize;
+        assert_eq!(
+            ioctl::Request::from_raw(0x541c, address).read_output(&memory),
+            Ok(Some(ioctl::Output::Other(vec![6]))),
+            "the decoder captures the canonical TIOCLINUX byte"
+        );
+        for command in [0x541c, 0x1_0000_541c, 0xffff_ffff_0000_541c] {
+            let call = Ioctl::new()
+                .with_fd(3)
+                .with_request(ioctl::Request::from_raw(command, address));
+            for ret in [0, 7] {
+                let event = successful_ioctl_event(call, ret, &memory);
+                assert!(
+                    matches!(event, Ok(SyscallEvent::Return(value)) if value == ret),
+                    "{command:#x} returned {ret}: {event:?}"
+                );
+            }
+        }
+
+        let mut queued = 7i32.to_ne_bytes();
+        let call = Ioctl::new()
+            .with_fd(3)
+            .with_request(ioctl::Request::from_raw(
+                0x5411,
+                queued.as_mut_ptr() as usize,
+            ));
+        let event = successful_ioctl_event(call, 0, &memory);
+        assert!(
+            matches!(&event, Ok(SyscallEvent::Ioctl(ioctl::Output::Other(bytes))) if bytes[..] == queued[..]),
+            "TIOCOUTQ: {event:?}"
+        );
+    }
+
+    /// The TIOCLINUX test hook: unset, malformed (empty, negative,
+    /// overflowing, not a number) or on another request, it is the identity
+    /// and leaves its latch; set to n, it replaces the first TIOCLINUX
+    /// result, however the command is spelled, with `Ok(n)`, once, clamping
+    /// an n above `i32::MAX` to it rather than wrapping, and its note names
+    /// n, any clamp and Linux's answer.
+    #[test]
+    fn the_tioclinux_test_hook_replaces_one_tioclinux_result_and_names_itself() {
+        let call = |command: usize| {
+            Ioctl::new()
+                .with_fd(3)
+                .with_request(ioctl::Request::from_raw(command, 0x1000))
+        };
+        let fired = AtomicBool::new(false);
+        let enotty = Err(Errno::ENOTTY);
+        for setting in [None, Some(""), Some("-1"), Some("4294967296"), Some("7x")] {
+            let unchanged = tioclinux_result_hook(call(0x541c), enotty, setting, &fired);
+            assert_eq!(unchanged, (enotty, None), "{setting:?}");
+        }
+        for command in [0x5452, 0x541c_0000] {
+            let unchanged = tioclinux_result_hook(call(command), enotty, Some("7"), &fired);
+            assert_eq!(unchanged, (enotty, None), "{command:#x}");
+        }
+        assert!(!fired.load(Ordering::SeqCst));
+        let (result, note) = tioclinux_result_hook(call(0x1_0000_541c), enotty, Some("7"), &fired);
+        assert_eq!(result, Ok(7));
+        assert_eq!(
+            note.as_deref(),
+            Some(
+                "TIOCLINUX's result was replaced by the test hook HERMIT_TEST_TIOCLINUX_RESULT=7 \
+                 (Linux returned ENOTTY); this recording does not reflect Linux"
+            )
+        );
+        let again = tioclinux_result_hook(call(0x541c), enotty, Some("0"), &fired);
+        assert_eq!(again, (enotty, None), "it fires once");
+        let fresh = AtomicBool::new(false);
+        let max = Some("4294967295");
+        let (result, note) = tioclinux_result_hook(call(0x541c), Ok(3), max, &fresh);
+        assert_eq!(result, Ok(2_147_483_647));
+        let clamped = "=4294967295, clamped to 2147483647 (Linux returned 3);";
+        assert!(note.unwrap().contains(clamped));
+        let fresh = AtomicBool::new(false);
+        let largest = Some("2147483647");
+        let (result, note) = tioclinux_result_hook(call(0x541c), Ok(3), largest, &fresh);
+        assert_eq!(result, Ok(2_147_483_647));
+        assert!(note.unwrap().contains("=2147483647 (Linux returned 3);"));
+    }
+
+    /// The TIOCLINUX hook's setting is a recording's. Recording A starts
+    /// with the variable set, and a later thread of A inherits it without
+    /// reading again; recording B starts in the same process after the
+    /// variable is unset, so B and its later threads are not armed. With B's
+    /// own latch, which has not fired, B's TIOCLINUX keeps Linux's answer and
+    /// no note, and A's later thread still fires through A's latch. The
+    /// environment is never touched: each recording's read at its start is
+    /// the injected `read`.
+    #[test]
+    fn a_recording_started_after_the_tioclinux_hook_is_unset_is_not_armed() {
+        fn unread() -> Option<String> {
+            panic!("a later thread reads no setting")
+        }
+        let call = Ioctl::new()
+            .with_fd(3)
+            .with_request(ioctl::Request::from_raw(0x541c, 0x1000));
+        let enotty = Err(Errno::ENOTTY);
+        let first = tioclinux_hook_setting(None, || Some("7".to_owned()));
+        let first_later = tioclinux_hook_setting(Some(&first), unread);
+        let second = tioclinux_hook_setting(None, || None);
+        let second_later = tioclinux_hook_setting(Some(&second), unread);
+        assert_eq!(first_later.as_deref(), Some("7"));
+        let first_latch = tioclinux_hook_latch(None);
+        let second_latch = tioclinux_hook_latch(None);
+        for setting in [&second, &second_later] {
+            let unchanged = tioclinux_result_hook(call, enotty, setting.as_deref(), &second_latch);
+            assert_eq!(unchanged, (enotty, None), "B is not armed");
+        }
+        assert!(!second_latch.load(Ordering::SeqCst));
+        let later_latch = tioclinux_hook_latch(Some(&first_latch));
+        let setting = first_later.as_deref();
+        let (result, note) = tioclinux_result_hook(call, enotty, setting, &later_latch);
+        assert_eq!(result, Ok(7));
+        let named = "HERMIT_TEST_TIOCLINUX_RESULT=7 (Linux returned ENOTTY);";
+        assert!(note.unwrap().contains(named));
+    }
+
+    /// The TIOCLINUX hook fires at most once per recording. Each recording's
+    /// root thread starts a latch of its own, which every later thread of
+    /// that recording shares: recording A fires once, and A's later thread
+    /// then does not; recording B, later in the same process and armed the
+    /// same way, fires its own hook once, through any of its threads, and then
+    /// no more.
+    #[test]
+    fn a_second_recording_in_the_same_process_fires_its_own_hook_once() {
+        let call = Ioctl::new()
+            .with_fd(3)
+            .with_request(ioctl::Request::from_raw(0x541c, 0x1000));
+        let enotty = Err(Errno::ENOTTY);
+        let armed = Some("7");
+        let first = tioclinux_hook_latch(None);
+        let first_later = tioclinux_hook_latch(Some(&first));
+        let (result, note) = tioclinux_result_hook(call, enotty, armed, &first);
+        assert_eq!((result, note.is_some()), (Ok(7), true), "A fires");
+        let again = tioclinux_result_hook(call, enotty, armed, &first_later);
+        assert_eq!(again, (enotty, None), "A's later thread shares A's latch");
+        let second = tioclinux_hook_latch(None);
+        let second_later = tioclinux_hook_latch(Some(&second));
+        assert!(!second.load(Ordering::SeqCst), "B's latch is its own");
+        let (result, note) = tioclinux_result_hook(call, enotty, armed, &second_later);
+        assert_eq!((result, note.is_some()), (Ok(7), true), "B fires");
+        let again = tioclinux_result_hook(call, enotty, armed, &second);
+        assert_eq!(again, (enotty, None), "B fires once");
+        assert!(first.load(Ordering::SeqCst), "A's latch stays fired");
+    }
+
+    /// Each read of the TIOCLINUX hook's setting asks the environment for the
+    /// hook's variable as it is then: set, the read returns its value; unset
+    /// after that, the next read returns nothing; set again to another value,
+    /// the read returns that one. A cached read in `tioclinux_hook_setting_in`
+    /// (a `LazyLock` or any static) would keep the first value, and so arm a
+    /// recording that starts after the variable is unset. The environment is
+    /// injected (`tioclinux_hook_setting_in`), so this test never changes the
+    /// process's own, which other tests' threads may read at the same time.
+    /// It does not call `read_tioclinux_hook_setting`, the one-line delegate
+    /// to `std::env::var` that recordings use: a cache added there would not
+    /// fail it.
+    #[test]
+    fn each_read_of_the_tioclinux_hook_setting_sees_the_environment_as_it_is_then() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let environment = |value: Option<&'static str>| {
+            let asked = &asked;
+            move |name: &str| {
+                asked.borrow_mut().push(name.to_owned());
+                value.map(str::to_owned)
+            }
+        };
+        assert_eq!(
+            tioclinux_hook_setting_in(environment(Some("7"))).as_deref(),
+            Some("7")
+        );
+        assert_eq!(
+            tioclinux_hook_setting_in(environment(None)),
+            None,
+            "the variable was unset after the first read; a cached read (a LazyLock or any \
+             static) would still return the first value, 7"
+        );
+        assert_eq!(
+            tioclinux_hook_setting_in(environment(Some("9"))).as_deref(),
+            Some("9"),
+            "the read returns the injected environment's value"
+        );
+        assert_eq!(
+            asked.into_inner(),
+            [TIOCLINUX_RESULT_HOOK; 3],
+            "each read asks the environment for the hook's variable, once"
+        );
+    }
 
     /// Whether a user access can read and write sendfile's offset argument
     /// decides how it is recorded

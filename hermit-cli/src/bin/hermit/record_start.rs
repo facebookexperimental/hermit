@@ -40,14 +40,18 @@ use reverie::process::Mount;
 use reverie::process::MountFlags;
 
 use super::container::IdentityGuard;
+use super::container::PlanStep;
 use super::container::PlannedMount;
 use super::container::container_proc_mount;
+use super::container::host_mount_rows;
 use super::container::identity_hardening_mounts;
 use super::container::is_below_dev_shm;
 use super::container::namespace_container;
 use super::container::private_dev_shm;
 use super::container::private_mqueue;
 use super::container::refuse_bind_from_host_dev_shm;
+use super::container::refuse_binds_on_autofs;
+use super::container::refuse_mounts_landing_on_root;
 use super::gdb_client::CLIENT_EXITED_BEFORE_CONNECTING;
 use super::gdb_client::GdbClientWatch;
 use super::global_opts::GlobalOpts;
@@ -267,6 +271,8 @@ pub struct StartOpts {
     base_env: BaseEnv,
 
     /// Mount a file, directory, or fresh filesystem for recording and an immediate verify replay.
+    /// As for `hermit run`, every mount at `/` is refused, a bind of `/` itself included: Hermit
+    /// does not enter a mount made at `/`.
     #[clap(long)]
     mount: Vec<Mount>,
 
@@ -651,44 +657,63 @@ impl StartOpts {
         !self.no_pin_threads
     }
 
-    /// The recording's container, with `backend_mounts` (e9patch's overlay
-    /// of the rewritten program) installed as a backend's own before the
-    /// private `/dev/shm`, so that their sources are still the host's.
-    fn configured_container(
-        &self,
-        network: NetworkingMode,
-        backend_mounts: Vec<Mount>,
-    ) -> Result<(Container, IdentityGuard), Error> {
-        // This subcommand's own flags under the default policy, never a policy
-        // another subcommand of this process set.
-        super::pinned_cpu::set_settings(
-            self.pinned_cpu_placement
-                .settings(super::pinned_cpu::PinnedCpuPolicy::Share, None),
-        );
-        let mut container = namespace_container(self.pins_threads(), None)?;
-        network.configure(&mut container, false);
-        let (mut identity_mounts, mut identity_guard) = identity_hardening_mounts(None)?;
+    /// The private shared-memory filesystem (`GUEST_DEV_SHM`) the recording's
+    /// container mounts, if any, and the caller's `--mount`s as its setup
+    /// splits them: those below it, which go into the private one after it,
+    /// then the others.
+    fn dev_shm_split(&self) -> (Option<Mount>, Vec<&Mount>, Vec<&Mount>) {
         let dev_shm = private_dev_shm(self.mount.iter().map(Mount::get_target));
-        // The caller's mounts below `/dev/shm`, which go into the private one.
-        let (into_dev_shm, user_mounts): (Vec<_>, Vec<_>) = self
+        let (into_dev_shm, user_mounts) = self
             .mount
             .iter()
             .partition(|mount| dev_shm.is_some() && is_below_dev_shm(mount.get_target()));
-        for mount in &self.mount {
-            let user_target = mount.get_target();
-            if into_dev_shm.contains(&mount) {
-                refuse_bind_from_host_dev_shm(mount)?;
-            } else {
-                identity_guard.discard_mounts_shadowed_by(&mut identity_mounts, user_target);
-            }
-            if mount.get_source().is_some() && super::container::is_bind_mount(mount) {
-                identity_guard.add_user_bind(user_target, None);
-            }
+        (dev_shm, into_dev_shm, user_mounts)
+    }
+
+    /// The caller's `--mount`s as [`Self::mount_plan`] installs them, for
+    /// [`refuse_mounts_landing_on_root`]: the others first, then the private
+    /// shared-memory filesystem and the mounts that go into it.
+    ///
+    /// Hermit's own mounts are not part of it, and none of them moves a
+    /// caller's step onto `/`, but for the one limit below:
+    /// - the identity mounts come before the caller's: the staged `/etc`,
+    ///   which mirrors the host's `/etc` at setup, its links recreated with
+    ///   the same bodies, so a lookup through it resolves as on the host; and
+    ///   the empty nscd directory, which only makes components missing, so a
+    ///   target there fails at setup rather than land anywhere;
+    /// - `backend_mounts` (e9patch's overlay of the rewritten program) come
+    ///   after the caller's mounts, and precede only the steps into the
+    ///   private shared-memory filesystem;
+    /// - the private `/dev/mqueue` comes last.
+    ///
+    /// The limit: the container's own `/proc` comes first, and the check
+    /// answers a lookup below `/proc` from Hermit's own process at check time,
+    /// while the setup answers its per-task links (`self`, `fd`, `cwd`,
+    /// `task`) from the setup process in the guest's PID namespace. It has
+    /// been so since the check's first revision.
+    fn caller_mount_plan(&self) -> Vec<PlanStep<'_>> {
+        fn caller(mount: &Mount) -> PlanStep<'_> {
+            PlanStep::caller("--mount", mount.get_target(), mount, None)
         }
-        // The mount plan, `/proc` first, installed by the container's setup
-        // and recorded in its init (`IdentityGuard::record_plan`). The private
-        // `/dev/shm` follows every mount sourced from a host path, as in
-        // `hermit run`, and precedes the mounts that go into it.
+        let (dev_shm, into_dev_shm, user_mounts) = self.dev_shm_split();
+        let mut plan: Vec<_> = user_mounts.into_iter().map(caller).collect();
+        plan.extend(dev_shm.map(|mount| PlanStep::Fresh(mount.get_target().to_path_buf())));
+        plan.extend(into_dev_shm.into_iter().map(caller));
+        plan
+    }
+
+    /// The recording's mount plan, `/proc` first, installed by the container's
+    /// setup and recorded in its init (`IdentityGuard::record_plan`):
+    /// `identity_mounts`, the caller's mounts and `backend_mounts`, then the
+    /// private shared-memory filesystem, which follows every mount sourced
+    /// from a host path, as in `hermit run`, and precedes the mounts that go
+    /// into it.
+    fn mount_plan(
+        &self,
+        identity_mounts: Vec<PlannedMount>,
+        backend_mounts: Vec<Mount>,
+    ) -> Result<Vec<PlannedMount>, Error> {
+        let (dev_shm, into_dev_shm, user_mounts) = self.dev_shm_split();
         let mut plan = vec![PlannedMount::hermit(container_proc_mount())];
         plan.extend(identity_mounts);
         plan.extend(user_mounts.into_iter().cloned().map(PlannedMount::hermit));
@@ -702,6 +727,40 @@ impl StartOpts {
         plan.extend(
             private_mqueue(self.mount.iter().map(Mount::get_target))?.map(PlannedMount::hermit),
         );
+        Ok(plan)
+    }
+
+    /// The recording's container, with `backend_mounts` (e9patch's overlay
+    /// of the rewritten program) installed as a backend's own before the
+    /// private shared-memory filesystem, so that their sources are still the
+    /// host's.
+    fn configured_container(
+        &self,
+        network: NetworkingMode,
+        backend_mounts: Vec<Mount>,
+    ) -> Result<(Container, IdentityGuard), Error> {
+        // This subcommand's own flags under the default policy, never a policy
+        // another subcommand of this process set.
+        super::pinned_cpu::set_settings(
+            self.pinned_cpu_placement
+                .settings(super::pinned_cpu::PinnedCpuPolicy::Share, None),
+        );
+        let mut container = namespace_container(self.pins_threads(), None, false)?;
+        network.configure(&mut container, false);
+        let (mut identity_mounts, mut identity_guard) = identity_hardening_mounts(None)?;
+        let (_, into_dev_shm, _) = self.dev_shm_split();
+        for mount in &self.mount {
+            let user_target = mount.get_target();
+            if into_dev_shm.contains(&mount) {
+                refuse_bind_from_host_dev_shm(mount)?;
+            } else {
+                identity_guard.discard_mounts_shadowed_by(&mut identity_mounts, user_target);
+            }
+            if mount.get_source().is_some() && super::container::is_bind_mount(mount) {
+                identity_guard.add_user_bind(user_target, None, mount.get_source());
+            }
+        }
+        let plan = self.mount_plan(identity_mounts, backend_mounts)?;
         identity_guard.set_plan(&mut container, plan)?;
         if let Some(workdir) = &self.workdir {
             container.current_dir(workdir);
@@ -806,6 +865,13 @@ impl StartOpts {
         global: &GlobalOpts,
         preparation: RecordPreparation<'_>,
     ) -> Result<ExitStatus, Error> {
+        // First, as `hermit run` refuses it in its option validation: a
+        // `--mount` at the root that the guest would not enter, before the
+        // program is resolved through the mounts or anything is launched.
+        // Then a bind the container could not make because of a host autofs
+        // mount, which its container (`namespace_container`) makes unbindable.
+        refuse_mounts_landing_on_root(self.caller_mount_plan())?;
+        refuse_binds_on_autofs(self.caller_mount_plan(), &host_mount_rows()?)?;
         // A `--verify-replay-of` run never execs the original program: it
         // replays the first run's recording, whose metadata names the
         // recorded profile. Classifying the (possibly changed or missing)
@@ -1925,6 +1991,45 @@ mod tests {
         options.inexact_branch_counter = || None;
         let (result, lines) = admit(&options);
         assert!(result.is_ok() && lines.is_empty(), "{lines:?}");
+    }
+
+    /// The root check judges the mounts the recording's container really
+    /// installs: `caller_mount_plan` names the same caller mounts, at the same
+    /// targets, in the same order around the private shared-memory filesystem,
+    /// as [`StartOpts::mount_plan`], which `configured_container` installs.
+    #[test]
+    fn the_root_checks_plan_agrees_with_the_recordings_mount_plan() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[clap(flatten)]
+            start: StartOpts,
+        }
+        let source = tempfile::tempdir().unwrap();
+        let src = source.path().display().to_string();
+        let shm = super::super::container::GUEST_DEV_SHM;
+        for flags in [
+            vec![
+                format!("--mount=type=bind,source={src},target=/srv/r"),
+                "--mount=type=tmpfs,target=/srv/r/t".to_string(),
+            ],
+            vec![
+                format!("--mount=type=tmpfs,target={shm}/x"),
+                format!("--mount=type=bind,source={src},target=/srv/s"),
+            ],
+        ] {
+            let mut argv = vec!["start"];
+            argv.extend(flags.iter().map(String::as_str));
+            argv.push("/bin/true");
+            let options = <Cli as clap::Parser>::try_parse_from(&argv).unwrap().start;
+            let installed: Vec<Mount> = options
+                .mount_plan(Vec::new(), Vec::new())
+                .unwrap()
+                .into_iter()
+                .map(|planned| planned.mount)
+                .collect();
+            super::super::container::plan_agrees_with(&options.caller_mount_plan(), &installed)
+                .unwrap_or_else(|why| panic!("{flags:?}: {why}"));
+        }
     }
 
     /// The refusal needs `--strict` and an inexact counter, including the common

@@ -81,6 +81,10 @@ pub(crate) const WALL_CEILING_EXCEPTIONS: &[(&str, &str)] = &[
         "derived from build.hermit_native_exec_compile_in_pinned_root, which it copies and extends with the detcore-liteinst runtime build: that node passed at up to 592 s and was WALL-killed at 606 s (P1 bead dh-59uah3); 1.5 times the kill wall needs 909 s",
     ),
     (
+        "build.hermit_skid_refusal_compile_in_pinned_root",
+        "derived from build.hermit_exec_stop_launcher_compile_in_pinned_root, whose wall it copies: the same package and profile with fewer features, fewer targets and no runtime build, and that node's 960 s is the bucket above 1.5 times the 606 s kill wall it was derived from; not yet measured for this selection",
+    ),
+    (
         "check.script_unit_tests",
         "2 WALL kills at up to 901 s under concurrent validations to 2026-11-02 (553 passing runs, largest wall 896 s), which set 1500 s (1.5 times the kill wall); raised 2026-11-25 to 2400 s with the five-job width cut (review estimate of the worst five-job wall about 1,580 s; re-derive from the measured in-full five-job walls once they exist)",
     ),

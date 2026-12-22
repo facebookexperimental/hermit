@@ -20,6 +20,7 @@ use std::fs::File;
 use std::io;
 use std::io::Seek;
 use std::io::SeekFrom;
+use std::marker::PhantomData;
 use std::ops::Deref;
 use std::ops::DerefMut;
 use std::os::fd::AsRawFd;
@@ -66,39 +67,28 @@ use reverie::syscalls::ReadAddr;
 use reverie::syscalls::Syscall;
 use reverie::syscalls::SyscallInfo;
 use reverie::syscalls::Sysno;
+use reverie::syscalls::Truncate;
 use reverie::syscalls::Unlinkat;
 use reverie::syscalls::Whence;
 use serde::Deserialize;
 use serde::Serialize;
-fn capture_guest_fd(pid: Pid, fd: libc::c_int) -> (Option<std::os::fd::OwnedFd>, Option<String>) {
-    match crate::fd::duplicate_guest_fd(pid, fd) {
+fn capture_guest_fd<H: crate::host::RecordHost, G>(
+    access: &DescriptorAccess<'_, H, G>,
+    fd: libc::c_int,
+) -> (Option<std::os::fd::OwnedFd>, Option<String>) {
+    match H::duplicate_guest_fd(access, access.pid(), fd) {
         Ok(duplicate) => (Some(duplicate), None),
         Err(error) if error.raw_os_error() == Some(libc::EBADF) => (None, None),
         Err(error) => (None, Some(error.to_string())),
     }
 }
 
-fn same_guest_open_file_description(
-    pid: Pid,
+fn same_guest_open_file_description<H: RecordHost, G>(
+    access: &DescriptorAccess<'_, H, G>,
     left: libc::c_int,
     right: libc::c_int,
 ) -> io::Result<bool> {
-    const KCMP_FILE: libc::c_int = 0;
-    let comparison = unsafe {
-        libc::syscall(
-            libc::SYS_kcmp,
-            pid.as_raw(),
-            pid.as_raw(),
-            KCMP_FILE,
-            left,
-            right,
-        )
-    };
-    if comparison == -1 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(comparison == 0)
-    }
+    H::guest_fds_share_description(access, left, right)
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -112,6 +102,13 @@ impl ReplayFileIdentity {
         Self {
             device: metadata.dev(),
             inode: metadata.ino(),
+        }
+    }
+
+    fn from_descriptor_metadata(metadata: &reverie::DescriptorMetadata) -> Self {
+        Self {
+            device: metadata.device,
+            inode: metadata.inode,
         }
     }
 }
@@ -217,6 +214,10 @@ impl Drop for ReplayMaterializationScope {
                         .contains(&pending_placeholder_key(pending))
                 });
         }
+        // This run's placeholder descriptions die with its scope,
+        // keyed by its root, so a later run cannot resolve a
+        // recycled descriptor through stale state.
+        mmap::clear_file_state_for_root((self.identity.device, self.identity.inode));
         replay_roots()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -271,7 +272,7 @@ fn register_materialized(root: ReplayFileIdentity, object: OwnedFd) -> io::Resul
     Ok(())
 }
 
-fn materialized_file_is_registered(pid: Pid, metadata: &std::fs::Metadata) -> bool {
+fn materialized_file_is_registered(pid: Pid, metadata: &reverie::DescriptorMetadata) -> bool {
     let Ok(root) = replay_root_identity(pid) else {
         return false;
     };
@@ -279,7 +280,9 @@ fn materialized_file_is_registered(pid: Pid, metadata: &std::fs::Metadata) -> bo
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(&root)
-        .is_some_and(|files| files.contains_key(&ReplayFileIdentity::from_metadata(metadata)))
+        .is_some_and(|files| {
+            files.contains_key(&ReplayFileIdentity::from_descriptor_metadata(metadata))
+        })
 }
 
 fn unexpected_pidfd_getfd_fd(
@@ -303,6 +306,78 @@ pub(super) const ACCEPT_SLOT_REFUSAL: &str = "replay refused: an accepted connec
     descriptor slot differs from the recording, because record does not log where a \
     backgrounded accept took its slot (https://github.com/rrnewton/hermit/issues/3880)";
 
+/// Replay's named refusal of a recording whose accepted connection cannot
+/// take its recorded descriptor slot ([#3880](https://github.com/rrnewton/hermit/issues/3880),
+/// [#566](https://github.com/facebookexperimental/hermit/issues/566)).
+///
+/// Returned as `reverie::Error::Tool` so the run ends as an ordinary
+/// reported failure with confirmed cleanup; `hermit-cli` classifies it as
+/// a policy refusal (exit 122). It must never panic: a panic here unwinds
+/// through the scheduler poll, poisons the ptrace owner, and reports as
+/// `container-child-panic` (exit 125) with cleanup unconfirmed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AcceptSlotRefusal {
+    /// The accepted connection's own placeholder landed elsewhere:
+    /// `accept` recorded `recorded`, the lowest free slot was
+    /// `lowest_free`.
+    Accept {
+        /// The descriptor `accept` returned during recording.
+        recorded: libc::c_int,
+        /// The lowest free descriptor at replay.
+        lowest_free: i64,
+    },
+    /// Another descriptor's placeholder could not take `slot` because an
+    /// accepted connection's stand-in already holds it.
+    HeldByStandIn {
+        /// The recorded slot the placeholder needed.
+        slot: libc::c_int,
+        /// The lowest free descriptor at replay.
+        lowest_free: i64,
+    },
+}
+
+impl std::fmt::Display for AcceptSlotRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Accept {
+                recorded,
+                lowest_free,
+            } => write!(
+                f,
+                "{ACCEPT_SLOT_REFUSAL}: accept recorded {recorded}, lowest free {lowest_free}"
+            ),
+            Self::HeldByStandIn { slot, lowest_free } => write!(
+                f,
+                "{ACCEPT_SLOT_REFUSAL}: slot {slot}, recorded for another descriptor, holds an \
+                 accepted connection's stand-in; lowest free {lowest_free}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AcceptSlotRefusal {}
+
+/// Why installing a replay placeholder failed: it landed in another slot,
+/// or the eventfd injection itself failed.
+enum ReserveReplayFdError {
+    /// Linux placed the placeholder in this slot instead of the recorded
+    /// one; the stray placeholder has been closed.
+    LandedElsewhere(i64),
+    /// Injecting the placeholder eventfd failed with this errno.
+    InjectFailed(Errno),
+}
+
+impl ReserveReplayFdError {
+    /// The tool error for a placeholder that could not be injected at all.
+    /// An injection failure is not a slot verdict, so it keeps its own
+    /// wording and is never the named slot refusal.
+    fn inject_error(fd: libc::c_int, error: Errno) -> Error {
+        Error::Tool(anyhow::anyhow!(
+            "could not reserve replay FD {fd} with an eventfd: {error}"
+        ))
+    }
+}
+
 /// How replay refuses a recorded `flock` whose descriptor it cannot
 /// materialize beneath the replay root (dh-gg5uv): the descriptor was
 /// served a placeholder at its recorded open and nothing since put a
@@ -313,6 +388,33 @@ pub(super) const ACCEPT_SLOT_REFUSAL: &str = "replay refused: an accepted connec
 pub(super) const FLOCK_OUTSIDE_REPLAY_ROOT_REFUSAL: &str = "replay refused: cannot replay flock side effects for a descriptor outside the \
      replay root that replay could not materialize; returning the recorded result \
      would falsely claim a lock was acquired";
+
+/// How replay refuses a descriptor that took a different slot than it did
+/// during recording, whatever created it. One cause is the accept path's:
+/// record runs `accept` in the background and does not log where it took its
+/// slot among other threads' descriptor calls, so a later call can find its
+/// recorded slot taken. The message itself doesn't claim that cause, since
+/// an errno divergence may have another one, and callers that know a
+/// stand-in holds the slot say so themselves. A descriptor call carries
+/// this name in its typed replay divergence, so the replay still ends
+/// cleanly; the open paths that have no error to return panic with it, like
+/// [`ACCEPT_SLOT_REFUSAL`]. Either way downstream tooling can match the name.
+pub(super) const SLOT_REFUSAL: &str =
+    "replay refused: a descriptor's slot differs from the recording";
+
+/// Checks a replayed descriptor call against its recorded result. Equal
+/// results pass unchanged; anything else is the named slot refusal, since
+/// continuing would let the guest act on a descriptor the recording never
+/// gave it.
+fn require_recorded_descriptor(
+    operation: &str,
+    actual: Result<i64, Errno>,
+    recorded: Result<i64, Errno>,
+) {
+    if actual != recorded {
+        panic!("{SLOT_REFUSAL}: {operation} recorded {recorded:?}, replay observed {actual:?}");
+    }
+}
 
 /// The initial count of the eventfd that stands in for an accepted
 /// connection. Every other replay placeholder starts at 0, and replay serves
@@ -345,9 +447,17 @@ fn parse_eventfd_id(fdinfo: &str) -> Option<String> {
 }
 
 /// The `eventfd-id` of descriptor `fd` in thread `tid`'s table.
-fn placeholder_eventfd_id(tid: Pid, fd: libc::c_int) -> Option<String> {
-    let fdinfo = std::fs::read_to_string(format!("/proc/{}/fdinfo/{fd}", tid.as_raw())).ok()?;
-    parse_eventfd_id(&fdinfo)
+/// A descriptor whose fdinfo vanished has no identity; a failed
+/// fdinfo read is an error the registration paths refuse by name,
+/// never a silent "not a placeholder" (6805 round-2 finding 5).
+fn placeholder_eventfd_id<H: RecordHost, G>(
+    access: &DescriptorAccess<'_, H, G>,
+    fd: libc::c_int,
+) -> std::io::Result<Option<String>> {
+    let Some(fdinfo) = H::fdinfo_text_at(access, fd)? else {
+        return Ok(None);
+    };
+    Ok(parse_eventfd_id(&fdinfo))
 }
 
 /// The `eventfd-count` line of an fdinfo file, present for eventfds. Linux
@@ -357,6 +467,121 @@ fn parse_eventfd_count(fdinfo: &str) -> Option<u64> {
         .lines()
         .find_map(|line| line.strip_prefix("eventfd-count:"))?;
     u64::from_str_radix(count.trim(), 16).ok()
+}
+
+/// The end of a replay that diverged from its recording at a point the
+/// replayer names: the `ERROR HERMIT_REPLAY_DESYNC` line printed when it
+/// diverged says where. A handler returns it as the tool's error, so the run
+/// ends the way any failed run does: the tracer tears the guest down, and
+/// the replay's owner unwinds, removing the replay root, and reports
+/// Hermit's internal failure.
+#[derive(Debug)]
+pub struct NamedDivergence {
+    context: String,
+}
+
+impl NamedDivergence {
+    /// The divergence `context` names: the text after
+    /// `ERROR HERMIT_REPLAY_DESYNC `.
+    pub fn new(context: String) -> Self {
+        Self { context }
+    }
+}
+
+impl std::fmt::Display for NamedDivergence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "replay diverged from its recording: {}", self.context)
+    }
+}
+
+impl std::error::Error for NamedDivergence {}
+
+/// A replay divergence is an internal error, never a panic: prints the
+/// ERROR line and returns the error that ends the replay
+/// ([`NamedDivergence`]).
+fn diverged(context: &str) -> Error {
+    eprintln!("ERROR HERMIT_REPLAY_DESYNC {context}");
+    Error::Tool(anyhow::Error::new(NamedDivergence::new(context.to_owned())))
+}
+
+/// Ends a replay whose live path side effect (`what`) cannot reproduce its
+/// recorded success `expected`: a replay divergence that names the thread,
+/// the event, the call and both results.
+fn path_side_effect_diverged<H: RecordHost, G: Guest<ReplayerWithHost<H>>>(
+    guest: &G,
+    what: &str,
+    syscall: Syscall,
+    expected: i64,
+    observed: Result<i64, Errno>,
+) -> Error {
+    diverged(&format!(
+        "thread={} event={} expected=replayed {what} {syscall:?} returns the recorded {expected} observed={}",
+        guest.tid(),
+        guest.thread_state().count,
+        describe_result(observed),
+    ))
+}
+
+/// A syscall result as a replay divergence line words it.
+fn describe_result(result: Result<i64, Errno>) -> String {
+    match result {
+        Ok(value) => format!("returned {value}"),
+        Err(error) => format!("failed with {error}"),
+    }
+}
+
+/// Ends a replay whose live side effect (`what`) gave a result other than
+/// the recorded one, which may itself be an error: a replay divergence that
+/// names the thread, the event, the call and both results.
+fn recorded_result_diverged<H: RecordHost, G: Guest<ReplayerWithHost<H>>>(
+    guest: &G,
+    what: &str,
+    syscall: Syscall,
+    recorded: Result<i64, Errno>,
+    observed: Result<i64, Errno>,
+) -> Error {
+    diverged(&format!(
+        "thread={} event={} expected=replayed {what} {syscall:?} matches the recorded result, which {} observed={}",
+        guest.tid(),
+        guest.thread_state().count,
+        describe_result(recorded),
+        describe_result(observed),
+    ))
+}
+
+/// The slot refusal as a named replay divergence: a descriptor call whose
+/// live result differs from the recording ends the replay cleanly, with
+/// [`SLOT_REFUSAL`] in the line so downstream tooling can match the name.
+fn descriptor_slot_diverged<H: RecordHost, G: Guest<ReplayerWithHost<H>>>(
+    guest: &G,
+    what: &str,
+    syscall: Syscall,
+    recorded: Result<i64, Errno>,
+    observed: Result<i64, Errno>,
+) -> Error {
+    diverged(&format!(
+        "thread={} event={} {SLOT_REFUSAL}: expected=replayed {what} {syscall:?} matches the recorded result, which {} observed={}",
+        guest.tid(),
+        guest.thread_state().count,
+        describe_result(recorded),
+        describe_result(observed),
+    ))
+}
+
+/// Ends a replayed working directory change that cannot end in the recorded
+/// directory `entered`: a replay divergence that names the thread, the event,
+/// the call, the recorded directory and what replay `observed` instead.
+fn working_directory_diverged<H: RecordHost, G: Guest<ReplayerWithHost<H>>>(
+    guest: &G,
+    syscall: Syscall,
+    entered: &Path,
+    observed: &str,
+) -> Error {
+    diverged(&format!(
+        "thread={} event={} expected=replayed {syscall:?} enters the recorded {entered:?} observed={observed}",
+        guest.tid(),
+        guest.thread_state().count,
+    ))
 }
 
 /// How many times a replayed `close` is injected while a signal stops it
@@ -389,41 +614,75 @@ async fn inject_physical_close<T: Tool, G: Guest<T>>(
 /// Whether `fd` in the table of thread `tid` holds a placeholder installed
 /// for an accepted connection. `/proc/<tid>` shows that thread's own table,
 /// which is not the leader's for a thread cloned without `CLONE_FILES`.
-fn holds_accept_stand_in(tid: Pid, fd: libc::c_int) -> bool {
-    std::fs::read_to_string(format!("/proc/{}/fdinfo/{fd}", tid.as_raw()))
+fn holds_accept_stand_in<H: RecordHost, G>(
+    access: &DescriptorAccess<'_, H, G>,
+    fd: libc::c_int,
+) -> bool {
+    H::fdinfo_text_at(access, fd)
         .ok()
+        .flatten()
         .and_then(|fdinfo| parse_eventfd_count(&fdinfo))
         == Some(u64::from(ACCEPT_STAND_IN_COUNT))
 }
 
-/// Why a placeholder for slot `fd` landed in `placeholder` instead: the
-/// named #3880 refusal when an accepted connection's stand-in holds the slot,
-/// and the generic divergence otherwise.
-fn slot_divergence_message(tid: Pid, fd: libc::c_int, placeholder: i64) -> String {
-    if holds_accept_stand_in(tid, fd) {
-        format!(
-            "{ACCEPT_SLOT_REFUSAL}: slot {fd}, recorded for another descriptor, holds an \
-             accepted connection's stand-in; lowest free {placeholder}"
-        )
+/// The tool error for a placeholder that landed in `placeholder` instead
+/// of slot `fd`. Every divergence gets a named refusal downstream tooling
+/// can match; the typed [`AcceptSlotRefusal`] stays when a stand-in is
+/// known to hold the slot, since that detail tells the reader which
+/// descriptor moved, and it ends the run without panicking.
+fn slot_divergence_error<H: RecordHost, G>(
+    access: &DescriptorAccess<'_, H, G>,
+    fd: libc::c_int,
+    placeholder: i64,
+) -> Error {
+    if holds_accept_stand_in::<H, G>(access, fd) {
+        Error::Tool(anyhow::Error::new(AcceptSlotRefusal::HeldByStandIn {
+            slot: fd,
+            lowest_free: placeholder,
+        }))
     } else {
-        format!(
-            "replay FD namespace diverged: expected slot {fd}, placeholder returned {placeholder}"
-        )
+        Error::Tool(anyhow::anyhow!(
+            "{SLOT_REFUSAL}: placeholder expected slot {fd}, replay observed {placeholder}"
+        ))
+    }
+}
+
+/// Refuses a replayed dup whose target an accepted connection's stand-in
+/// holds. The kernel would happily replace the stand-in, and the recorded
+/// result would match, so no slot check afterwards can catch it. A dup2 onto
+/// its own descriptor replaces nothing, so it passes; Linux refuses a
+/// same-descriptor dup3 with EINVAL before this guard matters. A guest eventfd that
+/// happens to sit at the stand-in count still reads as a stand-in, which is
+/// the marker's stated limit.
+fn refuse_stand_in_replacement<H: RecordHost, G>(
+    access: &DescriptorAccess<'_, H, G>,
+    operation: &str,
+    oldfd: libc::c_int,
+    target: libc::c_int,
+) {
+    if oldfd != target && holds_accept_stand_in::<H, G>(access, target) {
+        panic!(
+            "{SLOT_REFUSAL}: {operation} target slot {target} holds an accepted connection's stand-in"
+        );
     }
 }
 
 /// Whether descriptor `fd` of thread `tid` names an eventfd, which is what
 /// `reserve_replay_fd` installs as a placeholder.
-fn fd_is_eventfd(tid: Pid, fd: libc::c_int) -> bool {
-    std::fs::read_link(format!("/proc/{}/fd/{fd}", tid.as_raw()))
+fn fd_is_eventfd<H: RecordHost, G>(access: &DescriptorAccess<'_, H, G>, fd: libc::c_int) -> bool {
+    H::fd_link(access, fd)
         .is_ok_and(|target| target == std::path::Path::new("anon_inode:[eventfd]"))
 }
 
 /// Whether descriptor `fd` of thread `tid` is an `AF_UNIX` socket: its socket
 /// inode is listed in the `/proc/<tid>/net/unix` table of the thread's network
 /// namespace.
-fn fd_is_unix_socket(tid: Pid, fd: libc::c_int) -> io::Result<bool> {
-    let target = std::fs::read_link(format!("/proc/{}/fd/{fd}", tid.as_raw()))?;
+fn fd_is_unix_socket<H: RecordHost, G>(
+    access: &DescriptorAccess<'_, H, G>,
+    fd: libc::c_int,
+) -> io::Result<bool> {
+    let tid = access.table();
+    let target = H::fd_link(access, fd)?;
     let Some(inode) = socket_inode(&target) else {
         return Ok(false);
     };
@@ -464,8 +723,12 @@ fn unix_table_lists_inode(table: &[u8], inode: u64) -> bool {
 /// Without this guard, `handle_flock` admitted such a placeholder and
 /// locked the shared `anon_inode` instead of the recorded object, so
 /// distinct recorded objects falsely contended (dh-gg5uv review).
-fn file_is_beneath_replay_root(pid: Pid, fd: libc::c_int) -> bool {
-    let Ok(link) = std::fs::read_link(format!("/proc/{}/fd/{fd}", pid.as_raw())) else {
+fn file_is_beneath_replay_root<H: RecordHost, G>(
+    access: &DescriptorAccess<'_, H, G>,
+    fd: libc::c_int,
+) -> bool {
+    let pid = access.table();
+    let Ok(link) = H::fd_link(access, fd) else {
         return false;
     };
     let link = link.to_string_lossy().into_owned();
@@ -486,8 +749,12 @@ fn file_is_beneath_replay_root(pid: Pid, fd: libc::c_int) -> bool {
     crate::record_replay_path::directory_is_beneath(&root, &directory).unwrap_or(false)
 }
 
-fn remember_materialized_file(pid: Pid, fd: libc::c_int) {
-    let Ok(metadata) = std::fs::metadata(format!("/proc/{}/fd/{fd}", pid.as_raw())) else {
+fn remember_materialized_file<H: RecordHost, G>(
+    access: &DescriptorAccess<'_, H, G>,
+    fd: libc::c_int,
+) {
+    let pid = access.table();
+    let Ok(Some(metadata)) = H::fd_metadata(access, fd) else {
         return;
     };
     // FIFOs register beside regular files: the registry is keyed by object
@@ -496,7 +763,7 @@ fn remember_materialized_file(pid: Pid, fd: libc::c_int) {
     // object must be judged by. A per-thread set of bare descriptor
     // numbers could not do that — it stayed stale across close/reuse and
     // disagreed across `CLONE_FILES` threads (dh-gg5uv review).
-    if metadata.file_type().is_file() || metadata.file_type().is_fifo() {
+    if metadata.is_file() || metadata.is_fifo() {
         let Ok(root) = replay_root_identity(pid) else {
             return;
         };
@@ -549,6 +816,50 @@ use crate::event_stream::DebugEvent;
 use crate::event_stream::EventReader;
 use crate::event_stream::EventStreamId;
 use crate::event_stream::normalize_unused_args;
+use crate::host::DescriptorAccess;
+use crate::host::PtraceHost;
+use crate::host::RecordHost;
+
+/// Thread states that exited without a descriptor-table bridge
+/// token in this process. A bridged replay state always carries
+/// one; a missing token means its table membership was never
+/// released by identity, which exact replay must not pass over.
+/// The count is process-wide: two exact replays running at once
+/// in one process conservatively charge either's anomaly to
+/// both (fail closed and loud, never silently exact).
+static TOKENLESS_DESCRIPTOR_TABLE_EXITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// The number of tokenless descriptor-table exits so far in
+/// this process, for an exact replay's end-of-run check against
+/// the baseline it took at spawn.
+pub fn descriptor_table_tokenless_exits() -> usize {
+    TOKENLESS_DESCRIPTOR_TABLE_EXITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn note_tokenless_descriptor_table_exit(tid: Tid) {
+    let count =
+        TOKENLESS_DESCRIPTOR_TABLE_EXITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    tracing::error!(
+        "[replayer] thread state for {tid} exited without its descriptor-table \
+         token (occurrence {count}); no membership released by physical tid"
+    );
+}
+
+/// The end-of-replay enforcement for tokenless exits: any that
+/// occurred since `baseline` (of `now`, the count at replay
+/// completion) fail an exact replay by name. Kept outside the
+/// exit callback, which only logs and counts.
+pub fn check_descriptor_table_tokens(baseline: usize, now: usize) -> Result<(), String> {
+    if now > baseline {
+        return Err(format!(
+            "replay descriptor-table token missing: {} thread state(s) exited \
+             without a descriptor-table token during this replay",
+            now - baseline
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct ReplayerThreadState {
@@ -559,7 +870,20 @@ pub struct ReplayerThreadState {
     interrupted_poll: Option<InterruptedPoll>,
     stream_id: EventStreamId,
     child_stream_ids: ChildEventStreamIds,
+    /// Stable descriptor-table membership token delivered by the
+    /// lifecycle bridge for this exact ThreadState. It travels
+    /// with the state when an exec backend transfers it to the
+    /// leader TID, unlike a physical-TID key.
+    #[serde(skip)]
+    descriptor_thread: Option<u64>,
     bootstrapped: bool,
+    /// Minted only for a fresh root state (init with no parent) and
+    /// consumed once at `handle_thread_start`: whether root output
+    /// capture is still owed for this state. Inherited and restored
+    /// states carry `false`, preserving the root bundle they
+    /// inherited; a forked leader never recaptures its own endpoints.
+    #[serde(default)]
+    fresh_root_capture: bool,
     /// The root guest's captured output endpoints (`ReplayOutputs`), which
     /// every thread inherits from the thread that created it.
     #[serde(skip)]
@@ -699,7 +1023,11 @@ fn tgid_is_self_or_ancestor(ancestor: libc::pid_t, tid: Pid) -> bool {
 /// second, divergent object for the one recorded open; its recorded
 /// `flock` then refuses by name instead of locking a different open
 /// file description than the recording's.
-fn take_pending_placeholder_open(tid: Pid, fd: libc::c_int) -> Option<PendingPlaceholderOpen> {
+fn take_pending_placeholder_open<H: RecordHost, G>(
+    access: &DescriptorAccess<'_, H, G>,
+    tid: Pid,
+    fd: libc::c_int,
+) -> Option<PendingPlaceholderOpen> {
     let root = replay_root_identity(tid).ok()?;
     let (tgid, _) = guest_tgid_ppid(tid)?;
     // Cross-table tiers (thread group, ancestor) must prove this
@@ -709,7 +1037,12 @@ fn take_pending_placeholder_open(tid: Pid, fd: libc::c_int) -> Option<PendingPla
     // here would lock the sibling's file. The opening thread's own
     // entry may spend when no id could be pinned (its table is the
     // one the reservation landed in).
-    let current_id = placeholder_eventfd_id(tid, fd);
+    let current_id = placeholder_eventfd_id::<H, G>(access, fd).unwrap_or_else(|error| {
+        panic!(
+            "could not prove the placeholder identity for a pending-open spend \
+             without changing its meaning: {error}"
+        )
+    });
     let id_matches = |pending: &PendingPlaceholderOpen| {
         pending.placeholder_id.is_some() && pending.placeholder_id == current_id
     };
@@ -752,16 +1085,19 @@ fn take_pending_placeholder_open(tid: Pid, fd: libc::c_int) -> Option<PendingPla
 /// placeholder may be swapped for a pending entry's real object;
 /// anything else at that number is a real descriptor (or another
 /// stand-in) that a pending spend must not clobber.
-fn fd_is_plain_placeholder(tid: Pid, fd: libc::c_int) -> bool {
-    if !fd_is_eventfd(tid, fd) {
+fn fd_is_plain_placeholder<H: RecordHost, G>(
+    access: &DescriptorAccess<'_, H, G>,
+    fd: libc::c_int,
+) -> bool {
+    if !fd_is_eventfd::<H, G>(access, fd) {
         return false;
     }
-    match std::fs::read_to_string(format!("/proc/{}/fdinfo/{fd}", tid.as_raw())) {
-        Ok(fdinfo) => parse_eventfd_count(&fdinfo) == Some(0),
+    match H::fdinfo_text_at(access, fd) {
+        Ok(Some(fdinfo)) => parse_eventfd_count(&fdinfo) == Some(0),
         // Unreadable fdinfo proves nothing about this descriptor, and
         // this guard exists to keep a spend from clobbering a real
         // descriptor: fail closed.
-        Err(_) => false,
+        Ok(None) | Err(_) => false,
     }
 }
 
@@ -900,7 +1236,8 @@ fn guest_absolute_open_path(tid: Pid, dirfd: libc::c_int, path: &Path) -> Option
 /// Returns `None` when the opening thread's root or thread group
 /// cannot be identified; the recorded `flock` then refuses by name
 /// rather than materializing on a guess.
-fn pending_placeholder_open(
+fn pending_placeholder_open<H: RecordHost, G>(
+    access: &DescriptorAccess<'_, H, G>,
     tid: Pid,
     fd: libc::c_int,
     dirfd: libc::c_int,
@@ -929,7 +1266,12 @@ fn pending_placeholder_open(
         mode,
         parent: pins.parent,
         object: pins.object,
-        placeholder_id: placeholder_eventfd_id(tid, fd),
+        placeholder_id: placeholder_eventfd_id::<H, G>(access, fd).unwrap_or_else(|error| {
+            panic!(
+                "could not register the reserved placeholder identity without \
+                 changing its meaning: {error}"
+            )
+        }),
     })
 }
 
@@ -1295,9 +1637,9 @@ pub struct ReplayOutputs {
 }
 
 impl ReplayOutputs {
-    fn capture(pid: Pid) -> Self {
-        let (stdout, stdout_error) = capture_guest_fd(pid, libc::STDOUT_FILENO);
-        let (stderr, stderr_error) = capture_guest_fd(pid, libc::STDERR_FILENO);
+    fn capture<H: RecordHost, G>(access: &DescriptorAccess<'_, H, G>) -> Self {
+        let (stdout, stdout_error) = capture_guest_fd::<H, G>(access, libc::STDOUT_FILENO);
+        let (stderr, stderr_error) = capture_guest_fd::<H, G>(access, libc::STDERR_FILENO);
         Self {
             stdout,
             stderr,
@@ -1332,28 +1674,49 @@ impl Default for ReplayerThreadState {
 /// A Reverie tool that replays syscalls. Note that only syscalls that cannot be
 /// made deterministic are forwarded to this tool.
 #[derive(Serialize, Deserialize)]
-pub struct Replayer {
+pub struct ReplayerWithHost<H: RecordHost> {
+    /// The backend host this replayer queries for descriptor state and
+    /// descriptor duplication ([`RecordHost`]); stateless, never stored.
+    #[serde(skip)]
+    _host: PhantomData<H>,
+    /// The host's installed descriptor provider for this run,
+    /// installed at `handle_thread_start` before output capture.
+    #[serde(skip)]
+    init: H::InitStorage,
     // Keep track of the data directory. Each thread uses this path to open its
     // event stream.
     data: PathBuf,
-    /// Duplicates of this process's descriptors 1 and 2 when it was created.
-    /// Only the root guest's are the captured output endpoints, so only the
-    /// root thread takes them (`ReplayerThreadState::outputs`).
+    /// The captured output endpoints template: the ready bundle
+    /// itself for eager-capture hosts (built in `new`), an empty
+    /// placeholder replaced per fresh root state for deferred hosts.
     #[serde(skip)]
     outputs: std::sync::Arc<ReplayOutputs>,
+    /// `hermit replay --write-output-files`: re-apply regular-file
+    /// writes and materialize recorded opens in the replay root, as
+    /// replay did before the rr-like default. Without it, regular-file
+    /// writes and opens are answered from the recording and no output
+    /// file is produced.
+    write_output_files: bool,
 }
 
-impl Default for Replayer {
+/// The replayer on the ptrace backend's host; what `hermit replay`
+/// instantiates today.
+pub type Replayer = ReplayerWithHost<PtraceHost>;
+
+impl<H: RecordHost> Default for ReplayerWithHost<H> {
     fn default() -> Self {
         Self {
+            _host: PhantomData,
             data: PathBuf::new(),
+            init: H::InitStorage::default(),
             outputs: Default::default(),
+            write_output_files: false,
         }
     }
 }
 
 #[reverie::tool]
-impl Tool for Replayer {
+impl<H: RecordHost> Tool for ReplayerWithHost<H> {
     fn stream_role() -> reverie::ToolStreamRole {
         reverie::ToolStreamRole::BinaryReplay
     }
@@ -1362,10 +1725,106 @@ impl Tool for Replayer {
     type ThreadState = ReplayerThreadState;
 
     fn new(pid: Pid, cfg: &<Self::GlobalState as GlobalTool>::Config) -> Self {
+        let init = H::InitStorage::default();
+        let outputs = if H::CAPTURE_AT_CONSTRUCTION {
+            std::sync::Arc::new(ReplayOutputs::capture::<H, ()>(&DescriptorAccess::task(
+                &init, pid, pid,
+            )))
+        } else {
+            Default::default()
+        };
         Self {
+            _host: PhantomData,
             data: cfg.replay_data.as_ref().unwrap().clone(),
-            outputs: std::sync::Arc::new(ReplayOutputs::capture(pid)),
+            init,
+            outputs,
+            write_output_files: cfg.replay_write_output_files,
         }
+    }
+
+    /// First pre-execution guest boundary: install the run's
+    /// descriptor provider, then build the complete captured-output
+    /// bundle only into a fresh root state (consuming its one-use
+    /// flag), before any descriptor-mutating injection or replayed
+    /// write. Descendants inherit the published bundle; a forked
+    /// leader never recaptures its own endpoints.
+    async fn handle_thread_start<G: Guest<Self>>(&self, guest: &mut G) -> Result<(), Error> {
+        H::install(&self.init, guest.descriptor_provider());
+        if !H::CAPTURE_AT_CONSTRUCTION && guest.thread_state().fresh_root_capture {
+            let table = guest.tid();
+            let outputs = std::sync::Arc::new(ReplayOutputs::capture::<H, G>(
+                &DescriptorAccess::guest_bound(&self.init, &mut *guest, table),
+            ));
+            let state = guest.thread_state_mut();
+            state.outputs = outputs;
+            state.fresh_root_capture = false;
+        }
+        Ok(())
+    }
+
+    /// The descriptor-table relationship Detcore normalized from
+    /// its clone context, delivered before this child's state is
+    /// built: attach the thread to its replay file state's table.
+    fn on_descriptor_table_init(
+        &self,
+        child: Tid,
+        parent: Option<Tid>,
+        init: reverie::DescriptorTableInit,
+    ) {
+        mmap::table_init(child, parent, init);
+    }
+
+    /// Detcore's exec preparation, while the exec'ing thread
+    /// still holds its turn: preserve this thread's survivor
+    /// alias rows before another holder of a shared old table
+    /// can run and mutate them.
+    fn on_descriptor_table_exec_prepare(&self, prepare: reverie::DescriptorTableExecPrepare<'_>) {
+        mmap::prepare_exec_table(
+            prepare.former,
+            prepare.surviving_fds,
+            prepare.unaccounted_receipts,
+        );
+    }
+
+    /// A prepared exec failed: discard its preserved rows; the
+    /// old table and image run on.
+    fn on_descriptor_table_exec_abandon(&self, former: Tid) {
+        mmap::abandon_exec_table(former);
+    }
+
+    /// Detcore's successful-exec table transition: move this
+    /// survivor's replay rows into the private post-exec table
+    /// whose surviving descriptor numbers Detcore delivers. The
+    /// physical-TID handoff itself completes in
+    /// `handle_post_exec`, from the transferred state's token.
+    fn on_descriptor_table_exec(&self, exec: reverie::DescriptorTableExec<'_>) {
+        mmap::exec_detach_table(exec.former, exec.surviving_fds, exec.unaccounted_receipts);
+    }
+
+    /// The thread's table membership ends with the exact state
+    /// being retired; its token distinguishes a survivor from a
+    /// displaced leader when both callbacks name the leader TID.
+    async fn on_exit_thread<G: reverie::GlobalRPC<Self::GlobalState>>(
+        &self,
+        tid: Tid,
+        _global_state: &G,
+        thread_state: Self::ThreadState,
+        _exit_status: reverie::ExitStatus,
+    ) -> Result<(), reverie::Error> {
+        // No token means this state never took a bridge
+        // membership (or was restored without one): releasing by
+        // physical TID could remove a *different* state's table
+        // after an exec transfer, so there is nothing to release.
+        // A bridged replay state must always carry its token;
+        // count and log the anomaly rather than panicking inside
+        // a teardown callback.
+        if thread_state.descriptor_thread.is_none() {
+            note_tokenless_descriptor_table_exit(tid);
+        }
+        if let Some(thread) = thread_state.descriptor_thread {
+            mmap::release_table_thread(thread);
+        }
+        Ok(())
     }
 
     fn init_thread_state(
@@ -1390,7 +1849,9 @@ impl Tool for Replayer {
             stream_id,
             child_stream_ids: ChildEventStreamIds::default(),
             interrupted_poll: None,
+            descriptor_thread: mmap::table_thread_for(child),
             bootstrapped: parent.is_some_and(|(_, state)| state.bootstrapped),
+            fresh_root_capture: parent.is_none() && !H::CAPTURE_AT_CONSTRUCTION,
             outputs: match parent {
                 None => self.outputs.clone(),
                 Some((_, state)) => state.outputs.clone(),
@@ -1495,7 +1956,7 @@ impl Tool for Replayer {
                 )
                 .await?),
             Syscall::Recvfrom(syscall) => self.handle_recvfrom(guest, syscall).await,
-            Syscall::Recvmsg(syscall) => self.handle_recvmsg(guest, syscall).await,
+            Syscall::Recvmsg(syscall) => return self.handle_recvmsg(guest, syscall).await,
             Syscall::Write(syscall) => Ok(self.handle_write_family(guest, syscall.into()).await?),
             Syscall::Pwrite64(syscall) => {
                 Ok(self.handle_write_family(guest, syscall.into()).await?)
@@ -1515,7 +1976,7 @@ impl Tool for Replayer {
             }
             #[cfg(target_arch = "x86_64")]
             Syscall::Access(_) => self.handle_simple(guest, syscall).await,
-            Syscall::Lseek(_) => self.handle_optional_fd_position(guest, syscall).await,
+            Syscall::Lseek(_) => Ok(self.handle_optional_fd_position(guest, syscall).await?),
             #[cfg(target_arch = "x86_64")]
             Syscall::Stat(syscall) => self.handle_stat_family(guest, syscall.into()).await,
             Syscall::Fstat(syscall) => self.handle_stat_family(guest, syscall.into()).await,
@@ -1535,15 +1996,15 @@ impl Tool for Replayer {
             // AUTONOMOUS-BOT-IMPLEMENTED
             Syscall::Madvise(syscall) => self.handle_madvise(guest, syscall).await,
             Syscall::Munmap(_) => self.let_through(guest, syscall).await,
-            Syscall::Openat(_) => self.handle_virtual_fd_create(guest, syscall).await,
+            Syscall::Openat(_) => return self.handle_virtual_fd_create(guest, syscall).await,
             #[cfg(target_arch = "x86_64")]
-            Syscall::Open(_) => self.handle_virtual_fd_create(guest, syscall).await,
-            Syscall::Openat2(call) => self.handle_openat2(guest, call).await,
+            Syscall::Open(_) => return self.handle_virtual_fd_create(guest, syscall).await,
+            Syscall::Openat2(call) => return self.handle_openat2(guest, call).await,
             Syscall::Close(_) => self.handle_close(guest, syscall).await,
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(#3598)
             Syscall::Chdir(_) | Syscall::Fchdir(_) => {
-                self.handle_working_directory_change(guest, syscall).await
+                Ok(self.handle_working_directory_change(guest, syscall).await?)
             }
             // AUTONOMOUS-BOT-IMPLEMENTED
             Syscall::Getcwd(call) => self.handle_getcwd(guest, call).await,
@@ -1555,16 +2016,16 @@ impl Tool for Replayer {
                 self.handle_simple(guest, syscall).await
             }
             // AUTONOMOUS-BOT-IMPLEMENTED
-            Syscall::Fchmod(_) | Syscall::Fchown(_) => {
-                self.handle_descriptor_metadata_change(guest, syscall).await
-            }
+            Syscall::Fchmod(_) | Syscall::Fchown(_) => Ok(self
+                .handle_descriptor_metadata_change(guest, syscall)
+                .await?),
             // AUTONOMOUS-BOT-IMPLEMENTED
             Syscall::Fsetxattr(_)
             | Syscall::Fremovexattr(_)
             | Syscall::Setxattr(_)
             | Syscall::Lsetxattr(_)
             | Syscall::Removexattr(_)
-            | Syscall::Lremovexattr(_) => self.handle_xattr_change(guest, syscall).await,
+            | Syscall::Lremovexattr(_) => Ok(self.handle_xattr_change(guest, syscall).await?),
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(PR-3601)
             Syscall::Getxattr(_)
@@ -1575,17 +2036,30 @@ impl Tool for Replayer {
             | Syscall::Flistxattr(_) => self.handle_xattr_query(guest, syscall).await,
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(#2373)
-            Syscall::Flock(call) => self.handle_flock(guest, call).await,
+            Syscall::Flock(call) => Ok(self.handle_flock(guest, call).await?),
             Syscall::Ftruncate(syscall) => Ok(self.handle_ftruncate(guest, syscall).await?),
-            Syscall::Dup(_) => self.handle_dup_family(guest, syscall, "dup").await,
-            #[cfg(target_arch = "x86_64")]
-            Syscall::Dup2(_) => self.handle_dup2(guest, syscall).await,
-            Syscall::Dup3(_) => self.handle_dup_family(guest, syscall, "dup3").await,
-            Syscall::Ioctl(syscall) => self.handle_ioctl(guest, syscall).await,
-            Syscall::Socket(_) => {
-                self.handle_replayed_side_effect(guest, syscall, "socket")
-                    .await
+            // AUTONOMOUS-BOT-IMPLEMENTED
+            // TODO-HUMAN-REVIEW(6805): recorded passthrough effects.
+            Syscall::Fallocate(syscall) => Ok(self.handle_fallocate(guest, syscall).await?),
+            Syscall::Truncate(call) => Ok(self.handle_truncate_path(guest, call).await?),
+            // Advisory/flush effects with no guest-visible state a
+            // live call reads back: the recorded result stands.
+            Syscall::Readahead(_) | Syscall::SyncFileRange(_) => {
+                self.handle_simple(guest, syscall).await
             }
+            // A root change is namespace state every later path
+            // resolution observes: reapplied live in both modes.
+            Syscall::Chroot(_) => Ok(self
+                .handle_replayed_side_effect(guest, syscall, "chroot")
+                .await?),
+            Syscall::Dup(_) => Ok(self.handle_dup_family(guest, syscall, "dup").await?),
+            #[cfg(target_arch = "x86_64")]
+            Syscall::Dup2(_) => Ok(self.handle_dup2(guest, syscall).await?),
+            Syscall::Dup3(_) => Ok(self.handle_dup_family(guest, syscall, "dup3").await?),
+            Syscall::Ioctl(syscall) => Ok(self.handle_ioctl(guest, syscall).await?),
+            Syscall::Socket(_) => Ok(self
+                .handle_descriptor_creator(guest, syscall, "socket")
+                .await?),
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(PR-979): recreate and validate the pidfd on
             // replay. pidfd_open returns a real kernel fd that later modeled
@@ -1593,28 +2067,36 @@ impl Tool for Replayer {
             // it and assert the fd matches the recorded value, catching
             // fd-allocation or target-lifetime drift rather than blindly
             // substituting the recorded number.
-            Syscall::PidfdOpen(_) => {
-                self.handle_replayed_side_effect(guest, syscall, "pidfd_open")
-                    .await
-            }
+            Syscall::PidfdOpen(_) => Ok(self
+                .handle_descriptor_creator(guest, syscall, "pidfd_open")
+                .await?),
             Syscall::ClockGettime(syscall) => self.handle_clock_gettime(guest, syscall).await,
             Syscall::ClockGetres(syscall) => self.handle_clock_getres(guest, syscall).await,
             Syscall::Gettimeofday(syscall) => self.handle_gettimeofday(guest, syscall).await,
             Syscall::Settimeofday(_) => self.handle_simple(guest, syscall).await,
             #[cfg(target_arch = "x86_64")]
             Syscall::Time(syscall) => self.handle_time(guest, syscall).await,
-            Syscall::Setsockopt(_) => self.handle_setsockopt(guest, syscall).await,
+            Syscall::Setsockopt(_) => Ok(self.handle_setsockopt(guest, syscall).await?),
             Syscall::Fcntl(call)
                 if matches!(
                     call.cmd(),
                     FcntlCmd::F_DUPFD(_) | FcntlCmd::F_DUPFD_CLOEXEC(_)
                 ) =>
             {
-                self.handle_dup_family(guest, syscall, "fcntl_dupfd").await
+                Ok(self
+                    .handle_dup_family(guest, syscall, "fcntl_dupfd")
+                    .await?)
             }
             Syscall::Fcntl(call) if matches!(call.cmd(), FcntlCmd::F_SETFD(_)) => {
-                self.handle_replayed_side_effect(guest, syscall, "fcntl_setfd")
-                    .await
+                let (fd, cloexec) = match call.cmd() {
+                    FcntlCmd::F_SETFD(flags) => (call.fd(), flags & libc::FD_CLOEXEC != 0),
+                    _ => unreachable!("guarded above"),
+                };
+                let recorded = self
+                    .handle_replayed_side_effect(guest, syscall, "fcntl_setfd")
+                    .await?;
+                mmap::set_placeholder_cloexec(guest.tid(), fd, cloexec);
+                Ok(recorded)
             }
             Syscall::Fcntl(call) if crate::event::fcntl_output(&call).is_some() => {
                 self.handle_fcntl_output(guest, call).await
@@ -1631,9 +2113,9 @@ impl Tool for Replayer {
             // peer, so the calls that set up and tear down a connection are
             // served from the log like `connect`.
             Syscall::Bind(_) | Syscall::Listen(_) => self.handle_simple(guest, syscall).await,
-            Syscall::Shutdown(_) => self.handle_shutdown(guest, syscall).await,
-            Syscall::Accept(call) => self.handle_accept4(guest, call.into()).await,
-            Syscall::Accept4(call) => self.handle_accept4(guest, call).await,
+            Syscall::Shutdown(_) => Ok(self.handle_shutdown(guest, syscall).await?),
+            Syscall::Accept(call) => Ok(self.handle_accept4(guest, call.into()).await?),
+            Syscall::Accept4(call) => Ok(self.handle_accept4(guest, call).await?),
             Syscall::Sendto(_) => self.handle_simple(guest, syscall).await,
             Syscall::Sendmsg(_) => self.handle_simple(guest, syscall).await,
             #[cfg(target_arch = "x86_64")]
@@ -1643,10 +2125,10 @@ impl Tool for Replayer {
             Syscall::Select(syscall) => self.handle_select(guest, syscall).await,
             Syscall::Pselect6(syscall) => self.handle_pselect6(guest, syscall).await,
             #[cfg(target_arch = "x86_64")]
-            Syscall::EpollWait(syscall) => self.handle_epoll_wait(guest, syscall).await,
-            Syscall::EpollPwait(syscall) => self.handle_epoll_pwait(guest, syscall).await,
+            Syscall::EpollWait(syscall) => Ok(self.handle_epoll_wait(guest, syscall).await?),
+            Syscall::EpollPwait(syscall) => Ok(self.handle_epoll_pwait(guest, syscall).await?),
             Syscall::Other(Sysno::epoll_pwait2, _) => {
-                self.handle_epoll_pwait2(guest, syscall).await
+                Ok(self.handle_epoll_pwait2(guest, syscall).await?)
             }
             Syscall::Getsockopt(syscall) => self.handle_sockopt_family(guest, syscall.into()).await,
             Syscall::Getpeername(syscall) => {
@@ -1659,13 +2141,19 @@ impl Tool for Replayer {
             #[cfg(target_arch = "x86_64")]
             Syscall::Readlink(syscall) => self.handle_readlink(guest, syscall).await,
             // AUTONOMOUS-BOT-IMPLEMENTED
-            #[cfg(target_arch = "x86_64")]
-            Syscall::Mkdir(_) => self.handle_mkdir(guest, syscall, false).await,
-            #[cfg(target_arch = "x86_64")]
-            Syscall::Unlink(_) => self.handle_optional_path_removal(guest, syscall).await,
-            Syscall::Unlinkat(call) => self.handle_unlinkat(guest, call).await,
+            // TODO-HUMAN-REVIEW(6805): recorded readlinkat/inotify.
+            Syscall::Readlinkat(syscall) => self.handle_readlinkat(guest, syscall).await,
+            Syscall::InotifyAddWatch(_) | Syscall::InotifyRmWatch(_) => {
+                self.handle_simple(guest, syscall).await
+            }
             // AUTONOMOUS-BOT-IMPLEMENTED
-            Syscall::Mkdirat(_) => self.handle_mkdir(guest, syscall, true).await,
+            #[cfg(target_arch = "x86_64")]
+            Syscall::Mkdir(_) => Ok(self.handle_mkdir(guest, syscall, false).await?),
+            #[cfg(target_arch = "x86_64")]
+            Syscall::Unlink(_) => Ok(self.handle_optional_path_removal(guest, syscall).await?),
+            Syscall::Unlinkat(call) => Ok(self.handle_unlinkat(guest, call).await?),
+            // AUTONOMOUS-BOT-IMPLEMENTED
+            Syscall::Mkdirat(_) => Ok(self.handle_mkdir(guest, syscall, true).await?),
             Syscall::Mknodat(_)
             | Syscall::Fchownat(_)
             | Syscall::Linkat(_)
@@ -1673,7 +2161,11 @@ impl Tool for Replayer {
             | Syscall::Renameat2(_)
             | Syscall::Symlinkat(_)
             | Syscall::Fchmodat(_)
-            | Syscall::Utimensat(_) => self.handle_confined_path_mutation(guest, syscall).await,
+            // AUTONOMOUS-BOT-IMPLEMENTED (6805 Astra B3)
+            | Syscall::Fchmodat2(_)
+            | Syscall::Utimensat(_) => {
+                Ok(self.handle_confined_path_mutation(guest, syscall).await?)
+            }
             // AUTONOMOUS-BOT-IMPLEMENTED
             #[cfg(target_arch = "x86_64")]
             Syscall::Rename(_)
@@ -1682,24 +2174,36 @@ impl Tool for Replayer {
             | Syscall::Chmod(_)
             | Syscall::Chown(_)
             | Syscall::Lchown(_)
-            | Syscall::Mknod(_) => self.handle_confined_path_mutation(guest, syscall).await,
+            | Syscall::Mknod(_) => Ok(self.handle_confined_path_mutation(guest, syscall).await?),
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(#3598): rmdir shares unlink's optional removal.
             #[cfg(target_arch = "x86_64")]
-            Syscall::Rmdir(_) => self.handle_optional_path_removal(guest, syscall).await,
+            Syscall::Rmdir(_) => Ok(self.handle_optional_path_removal(guest, syscall).await?),
             // AUTONOMOUS-BOT-IMPLEMENTED
-            Syscall::Other(Sysno::close_range, _) => self.handle_close_range(guest, syscall).await,
+            Syscall::Other(Sysno::close_range, _) => {
+                Ok(self.handle_close_range(guest, syscall).await?)
+            }
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(#2407): pidfd_getfd is raw in the pinned
             // Reverie. Replay must materialize its real OFD alias and validate
             // both successful fd allocation and failure errno.
-            Syscall::Other(Sysno::pidfd_getfd, _) => self.handle_pidfd_getfd(guest, syscall).await,
+            Syscall::Other(Sysno::pidfd_getfd, _) => {
+                Ok(self.handle_pidfd_getfd(guest, syscall).await?)
+            }
+            // As in the recorder: Detcore forwards syscalls outside
+            // the tools' subscription too; execute them live. Only
+            // the subscribed set is answered from the recording (the
+            // agreement test in hermit-record guards that set).
             unsupported => return Ok(guest.inject_with_retry(unsupported).await?),
         }?)
     }
 
     // TODO-HUMAN-REVIEW(#2370)
     async fn handle_post_exec<G: Guest<Self>>(&self, guest: &mut G) -> Result<(), Errno> {
+        // This state may have been transferred from the exec'ing
+        // worker to the leader task; rebind its stable membership
+        // token to the TID it now runs under before any syscall.
+        mmap::exec_thread_handoff(guest.thread_state().descriptor_thread, guest.tid());
         guest.thread_state_mut().bootstrapped = true;
         Ok(())
     }
@@ -1714,7 +2218,7 @@ impl Tool for Replayer {
     }
 }
 
-impl Replayer {
+impl<H: RecordHost> ReplayerWithHost<H> {
     // TODO-HUMAN-REVIEW(#2370)
     async fn handle_exec<G: Guest<Self>>(
         &self,
@@ -1740,6 +2244,12 @@ impl Replayer {
                 .retain(|pending| {
                     !(pending.flags.contains(OFlag::O_CLOEXEC) && pending.tgid == exec_tgid)
                 });
+            // The descriptor-table transition itself is delivered
+            // by Detcore after the successful exec, through
+            // `on_descriptor_table_exec`, from its own post-exec
+            // table. Detaching here would re-derive that model
+            // (and would run for a recorded success even if the
+            // physical exec then diverged).
         }
         let actual_request = self
             .read_exec_request(guest, syscall)
@@ -1933,7 +2443,16 @@ impl Replayer {
             Err(error) => return Err(error),
         };
         if !target_metadata.file_type().is_file()
-            || !materialized_file_is_registered(guest.pid(), &target_metadata)
+            || !materialized_file_is_registered(
+                guest.pid(),
+                &reverie::DescriptorMetadata::from(reverie::DescriptorMetadataFields {
+                    mode: target_metadata.mode(),
+                    rdev: target_metadata.rdev(),
+                    device: target_metadata.dev(),
+                    inode: target_metadata.ino(),
+                    len: target_metadata.len(),
+                }),
+            )
         {
             return Ok(false);
         }
@@ -2095,7 +2614,12 @@ impl Replayer {
             if ReplayFileIdentity::from_metadata(&metadata) != target_identity {
                 continue;
             }
-            if same_guest_open_file_description(guest.pid(), descriptor.target_fd, fd)? {
+            let pid = guest.pid();
+            if same_guest_open_file_description::<H, G>(
+                &DescriptorAccess::guest_bound(&self.init, &mut *guest, pid),
+                descriptor.target_fd,
+                fd,
+            )? {
                 let descriptor_flags = guest
                     .inject_with_retry(Fcntl::new().with_fd(fd).with_cmd(FcntlCmd::F_GETFD))
                     .await
@@ -2263,7 +2787,13 @@ impl Replayer {
                         ),
                     ));
                 }
-                remember_materialized_file(guest.pid(), alias.fd);
+                {
+                    let pid = guest.pid();
+                    remember_materialized_file::<H, G>(
+                        &DescriptorAccess::guest_bound(&self.init, &mut *guest, pid),
+                        alias.fd,
+                    );
+                }
             }
             Ok(())
         }
@@ -2413,9 +2943,20 @@ impl Replayer {
         guest: &mut G,
         fd: i32,
         cloexec: bool,
-    ) {
-        if let Err(placeholder) = self.try_reserve_replay_fd(guest, fd, cloexec, 0).await {
-            panic!("{}", slot_divergence_message(guest.tid(), fd, placeholder));
+    ) -> Result<(), Error> {
+        match self.try_reserve_replay_fd(guest, fd, cloexec, 0).await {
+            Ok(()) => Ok(()),
+            Err(ReserveReplayFdError::LandedElsewhere(placeholder)) => {
+                let tid = guest.tid();
+                Err(slot_divergence_error::<H, G>(
+                    &DescriptorAccess::guest_bound(&self.init, &mut *guest, tid),
+                    fd,
+                    placeholder,
+                ))
+            }
+            Err(ReserveReplayFdError::InjectFailed(error)) => {
+                Err(ReserveReplayFdError::inject_error(fd, error))
+            }
         }
     }
 
@@ -2427,12 +2968,23 @@ impl Replayer {
         guest: &mut G,
         fd: i32,
         cloexec: bool,
-    ) {
-        if let Err(placeholder) = self
+    ) -> Result<(), Error> {
+        match self
             .try_reserve_replay_fd(guest, fd, cloexec, RECEIVED_STAND_IN_COUNT)
             .await
         {
-            panic!("{}", slot_divergence_message(guest.tid(), fd, placeholder));
+            Ok(()) => Ok(()),
+            Err(ReserveReplayFdError::LandedElsewhere(placeholder)) => {
+                let tid = guest.tid();
+                Err(slot_divergence_error::<H, G>(
+                    &DescriptorAccess::guest_bound(&self.init, &mut *guest, tid),
+                    fd,
+                    placeholder,
+                ))
+            }
+            Err(ReserveReplayFdError::InjectFailed(error)) => {
+                Err(ReserveReplayFdError::inject_error(fd, error))
+            }
         }
     }
 
@@ -2443,12 +2995,21 @@ impl Replayer {
         guest: &mut G,
         fd: i32,
         cloexec: bool,
-    ) {
-        if let Err(placeholder) = self
+    ) -> Result<(), Error> {
+        match self
             .try_reserve_replay_fd(guest, fd, cloexec, ACCEPT_STAND_IN_COUNT)
             .await
         {
-            panic!("{ACCEPT_SLOT_REFUSAL}: accept recorded {fd}, lowest free {placeholder}");
+            Ok(()) => Ok(()),
+            Err(ReserveReplayFdError::LandedElsewhere(placeholder)) => {
+                Err(Error::Tool(anyhow::Error::new(AcceptSlotRefusal::Accept {
+                    recorded: fd,
+                    lowest_free: placeholder,
+                })))
+            }
+            Err(ReserveReplayFdError::InjectFailed(error)) => {
+                Err(ReserveReplayFdError::inject_error(fd, error))
+            }
         }
     }
 
@@ -2462,7 +3023,7 @@ impl Replayer {
         fd: i32,
         cloexec: bool,
         count: u32,
-    ) -> Result<(), i64> {
+    ) -> Result<(), ReserveReplayFdError> {
         let flags = if cloexec {
             EfdFlags::EFD_CLOEXEC
         } else {
@@ -2471,24 +3032,23 @@ impl Replayer {
         let placeholder = guest
             .inject_with_retry(Eventfd2::new().with_count(count).with_flags(flags))
             .await
-            .unwrap_or_else(|error| {
-                panic!("could not reserve replay FD {fd} with an eventfd: {error}")
-            });
+            .map_err(ReserveReplayFdError::InjectFailed)?;
         if placeholder != i64::from(fd) {
             let _ = guest.inject(Close::new().with_fd(placeholder as i32)).await;
-            return Err(placeholder);
+            return Err(ReserveReplayFdError::LandedElsewhere(placeholder));
         }
         Ok(())
     }
     pub(super) fn fd_is_in_replay_root(&self, pid: Pid, fd: libc::c_int) -> bool {
-        let path = format!("/proc/{}/fd/{fd}", pid.as_raw());
-        let Ok(metadata) = std::fs::metadata(&path) else {
+        let Ok(Some(metadata)) =
+            H::fd_metadata(&DescriptorAccess::<H, ()>::task(&self.init, pid, pid), fd)
+        else {
             return false;
         };
-        if metadata.file_type().is_file() || metadata.file_type().is_fifo() {
+        if metadata.is_file() || metadata.is_fifo() {
             return materialized_file_is_registered(pid, &metadata);
         }
-        if !metadata.file_type().is_dir() {
+        if !metadata.is_dir() {
             return false;
         }
         // Compare directory objects, not procfs link text. The guest may live in
@@ -2644,8 +3204,16 @@ impl Replayer {
                     // been served virtually), and requiring it here made a
                     // later flock on the descriptor panic (issue 5007).
                     // Register it now and materialize the open for real.
-                    if !materialized_file_is_registered(pid, &found)
-                        && let Ok(root_identity) = replay_root_identity(pid)
+                    if !materialized_file_is_registered(
+                        pid,
+                        &reverie::DescriptorMetadata::from(reverie::DescriptorMetadataFields {
+                            mode: found.mode(),
+                            rdev: found.rdev(),
+                            device: found.dev(),
+                            inode: found.ino(),
+                            len: found.len(),
+                        }),
+                    ) && let Ok(root_identity) = replay_root_identity(pid)
                         && let Ok(object) = duplicate_controller_fd(resolved.object.as_raw_fd())
                     {
                         let _ = register_materialized(root_identity, object);
@@ -2735,14 +3303,83 @@ impl Replayer {
         Ok(true)
     }
 
+    /// Binds a just-reserved placeholder to the recorded file its
+    /// open named, so writes and truncates through any independent
+    /// open of that file resolve to the one shared backing, and a
+    /// truncating virtual open drops the backing's bytes as the
+    /// recorded truncation did (6805 Astra B2). Memory coherence is
+    /// not an output file: this runs under both output policies.
+    fn bind_virtual_open<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        pending: Option<&PendingPlaceholderOpen>,
+        tid: Pid,
+        fd: libc::c_int,
+        flags: OFlag,
+        file_id: Option<(u64, u64)>,
+    ) {
+        let Some(file_id) = file_id else {
+            return;
+        };
+        // The identity usually comes from the pending-open entry
+        // just remembered for this descriptor; when flock
+        // bookkeeping has none, binding reads it directly instead
+        // of silently skipping coherence (round-2 finding 5).
+        let id = match pending.and_then(|pending| pending.placeholder_id.clone()) {
+            Some(id) => Some(id),
+            None => placeholder_eventfd_id::<H, G>(
+                &DescriptorAccess::guest_bound(&self.init, &mut *guest, tid),
+                fd,
+            )
+            .unwrap_or_else(|error| {
+                panic!(
+                    "could not read the placeholder identity to bind it without \
+                     changing its meaning: {error}"
+                )
+            }),
+        };
+        let Some(id) = id else {
+            panic!(
+                "could not bind the reserved placeholder without its identity:                  the descriptor names no eventfd"
+            );
+        };
+        {
+            let pid = guest.pid();
+            let pin = H::duplicate_guest_thread_fd(
+                &DescriptorAccess::guest_bound(&self.init, &mut *guest, tid),
+                pid,
+                tid,
+                fd,
+            )
+            .unwrap_or_else(|error| mmap::refuse("pin a bound placeholder descriptor", error));
+            let root = mmap::root_file_id(tid).unwrap_or_else(|error| {
+                mmap::refuse("name the replay root for a placeholder binding", error)
+            });
+            mmap::bind_placeholder(
+                tid,
+                fd,
+                id,
+                pin,
+                file_id,
+                root,
+                flags.contains(OFlag::O_CLOEXEC),
+            );
+        }
+        if flags.contains(OFlag::O_TRUNC) {
+            mmap::truncate_recorded_backing(tid, file_id).unwrap_or_else(|error| {
+                mmap::refuse("truncate the shared backing after virtual open", error)
+            });
+        }
+    }
+
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(#662): Audit replay-root file and directory materialization.
     async fn handle_virtual_fd_create<G: Guest<Self>>(
         &self,
         guest: &mut G,
         syscall: Syscall,
-    ) -> Result<i64, Errno> {
-        let event = next_event!(guest, Open)?;
+    ) -> Result<i64, Error> {
+        let event = next_event!(guest, OpenV2)?;
         let recorded = event.result;
         if let Ok(fd) = recorded {
             let ((dirfd, path, flags), mode) = self
@@ -2762,6 +3399,14 @@ impl Replayer {
                     Some(absolute) => (libc::AT_FDCWD, absolute),
                     None => (dirfd, path.clone()),
                 };
+            // rr-like default (6805): without --write-output-files a
+            // recorded regular-file open stays virtual (placeholder
+            // descriptor, recorded result), exactly as a refused
+            // materialization above already leaves it. Directories
+            // are namespace scaffolding in the disposable root, not
+            // output files: later live path operations (mkdir,
+            // unlink, exec by dirfd) observe them, so they are
+            // materialized under both policies (Astra/Claude seats).
             let materialize = match event.materialize {
                 OpenMaterialization::Directory => self
                     .materialize_recorded_directory(
@@ -2775,24 +3420,26 @@ impl Replayer {
                         panic!("failed to materialize recorded open directory: {error}")
                     }),
                 OpenMaterialization::RegularFile => {
-                    match self.open_materialization_refusal(
-                        guest.tid(),
-                        materialization_dirfd,
-                        &materialization_path,
-                        flags,
-                    ) {
-                        None => true,
-                        Some(reason) => {
-                            // A regular file that replay answers with a
-                            // placeholder here is exactly the descriptor a
-                            // later flock must materialize or refuse; say
-                            // which gate made it a placeholder.
-                            tracing::debug!(
-                                ?syscall,
-                                reason,
-                                "recorded regular-file open stays virtual"
-                            );
-                            false
+                    self.write_output_files && {
+                        match self.open_materialization_refusal(
+                            guest.tid(),
+                            materialization_dirfd,
+                            &materialization_path,
+                            flags,
+                        ) {
+                            None => true,
+                            Some(reason) => {
+                                // A regular file that replay answers with a
+                                // placeholder here is exactly the descriptor a
+                                // later flock must materialize or refuse; say
+                                // which gate made it a placeholder.
+                                tracing::debug!(
+                                    ?syscall,
+                                    reason,
+                                    "recorded regular-file open stays virtual"
+                                );
+                                false
+                            }
                         }
                     }
                 }
@@ -2801,16 +3448,28 @@ impl Replayer {
             if materialize {
                 match guest.inject_with_retry(syscall).await {
                     Ok(actual) => {
-                        assert_eq!(
-                            actual, fd,
-                            "replay materialized open returned a different descriptor"
-                        );
-                        remember_materialized_file(guest.tid(), actual as libc::c_int);
+                        require_recorded_descriptor("materialized open", Ok(actual), Ok(fd));
+                        {
+                            let tid = guest.tid();
+                            remember_materialized_file::<H, G>(
+                                &DescriptorAccess::guest_bound(&self.init, &mut *guest, tid),
+                                actual as libc::c_int,
+                            );
+                        }
                         if flags.contains(OFlag::O_TRUNC) {
-                            mmap::truncate_shared_backing(guest.tid(), actual as libc::c_int, 0)
-                                .unwrap_or_else(|error| {
-                                    mmap::refuse("truncate the shared backing after open", error)
-                                });
+                            mmap::truncate_shared_backing(
+                                &DescriptorAccess::<H, ()>::task(
+                                    &self.init,
+                                    guest.tid(),
+                                    guest.tid(),
+                                ),
+                                guest.tid(),
+                                actual as libc::c_int,
+                                0,
+                            )
+                            .unwrap_or_else(|error| {
+                                mmap::refuse("truncate the shared backing after open", error)
+                            });
                         }
                     }
                     Err(error) => {
@@ -2820,48 +3479,71 @@ impl Replayer {
                             "replay path unavailable; reserving a virtual descriptor"
                         );
                         self.reserve_replay_fd(guest, fd as i32, flags.contains(OFlag::O_CLOEXEC))
-                            .await;
-                        if let Some(pending) = pending_placeholder_open(
-                            guest.tid(),
+                            .await?;
+                        let tid = guest.tid();
+                        let pending = pending_placeholder_open::<H, G>(
+                            &DescriptorAccess::guest_bound(&self.init, &mut *guest, tid),
+                            tid,
                             fd as libc::c_int,
                             dirfd,
                             path.clone(),
                             flags,
                             mode,
-                        ) {
+                        );
+                        self.bind_virtual_open(
+                            guest,
+                            pending.as_ref(),
+                            tid,
+                            fd as libc::c_int,
+                            flags,
+                            event.file_id,
+                        );
+                        if let Some(pending) = pending {
                             remember_pending_placeholder_open(pending);
                         }
                     }
                 }
-            } else if self
-                .try_materialize_fifo_open(
-                    guest,
-                    syscall,
-                    materialization_dirfd,
-                    &materialization_path,
-                    flags,
-                    fd,
-                )
-                .await
+            } else if self.write_output_files
+                && self
+                    .try_materialize_fifo_open(
+                        guest,
+                        syscall,
+                        materialization_dirfd,
+                        &materialization_path,
+                        flags,
+                        fd,
+                    )
+                    .await
             {
                 // The recorded open now names the real fifo in this
                 // descriptor table, registered by identity inside.
             } else {
                 self.reserve_replay_fd(guest, fd as i32, flags.contains(OFlag::O_CLOEXEC))
-                    .await;
-                if let Some(pending) = pending_placeholder_open(
-                    guest.tid(),
+                    .await?;
+                let tid = guest.tid();
+                let pending = pending_placeholder_open::<H, G>(
+                    &DescriptorAccess::guest_bound(&self.init, &mut *guest, tid),
+                    tid,
                     fd as libc::c_int,
                     dirfd,
                     path.clone(),
                     flags,
                     mode,
-                ) {
+                );
+                self.bind_virtual_open(
+                    guest,
+                    pending.as_ref(),
+                    tid,
+                    fd as libc::c_int,
+                    flags,
+                    event.file_id,
+                );
+                if let Some(pending) = pending {
                     remember_pending_placeholder_open(pending);
                 }
             }
         }
-        recorded
+        recorded.map_err(Error::from)
     }
 
     /// Materializes a recorded fifo open for real, in the opening
@@ -2922,10 +3604,7 @@ impl Replayer {
                 return false;
             }
         };
-        assert_eq!(
-            actual, fd,
-            "replay materialized fifo open returned a different descriptor"
-        );
+        require_recorded_descriptor("materialized fifo open", Ok(actual), Ok(fd));
         if nonblocking_reissue {
             const SETTABLE: libc::c_int = libc::O_APPEND
                 | libc::O_ASYNC
@@ -2943,7 +3622,13 @@ impl Replayer {
                     panic!("could not restore materialized fifo open status flags: {error}")
                 });
         }
-        remember_materialized_file(guest.tid(), fd as libc::c_int);
+        {
+            let tid = guest.tid();
+            remember_materialized_file::<H, G>(
+                &DescriptorAccess::guest_bound(&self.init, &mut *guest, tid),
+                fd as libc::c_int,
+            );
+        }
         true
     }
 
@@ -3042,21 +3727,28 @@ impl Replayer {
     /// Replays successful mkdir side effects. A successful mkdir proves that
     /// every parent directory existed at record time, so replay first creates
     /// that parent chain in the fresh chroot; a standalone replay otherwise
-    /// lacks any host directory the guest only mkdir'd beneath. For a recorded
-    /// `EEXIST` caused by a directory, it reconstructs that directory in the
-    /// fresh chroot while still returning the recorded error to the guest.
+    /// lacks any host directory the guest only mkdir'd beneath. A replayed
+    /// mkdir whose live result differs from the recorded success, except for
+    /// the errors a confined `mkdirat` keeps virtual, ends the replay with the
+    /// named divergence. For a recorded `EEXIST` caused by a directory, it
+    /// reconstructs that directory in the fresh chroot while still returning
+    /// the recorded error to the guest; a directory it cannot reconstruct
+    /// ends the replay the same way.
     async fn handle_mkdir<G: Guest<Self>>(
         &self,
         guest: &mut G,
         syscall: Syscall,
         confined_dirfd: bool,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         let event = next_event!(guest, Mkdir)?;
         if event.result == Err(Errno::EEXIST) && event.existing_directory {
-            self.materialize_recorded_mkdir(guest, syscall, false)
-                .unwrap_or_else(|error| {
-                    panic!("failed to materialize recorded mkdir directory: {error}")
-                });
+            if let Err(error) = self.materialize_recorded_mkdir(guest, syscall, false) {
+                return Err(diverged(&format!(
+                    "thread={} event={} expected=replayed directory creation {syscall:?} finds the recorded existing directory observed=could not rebuild it: {error}",
+                    guest.tid(),
+                    guest.thread_state().count,
+                )));
+            }
         } else if let Ok(expected) = event.result {
             if (!confined_dirfd || self.path_mutation_dirfds_are_confined(guest.pid(), syscall))
                 && let Err(error) = self.materialize_recorded_mkdir(guest, syscall, true)
@@ -3066,26 +3758,37 @@ impl Replayer {
                 tracing::debug!(?syscall, %error, "replay could not create the mkdir parent");
             }
             if !confined_dirfd {
-                let actual = guest.inject_with_retry(syscall).await;
-                assert_eq!(actual, Ok(expected), "mkdir side effects diverged");
+                match guest.inject_with_retry(syscall).await {
+                    Ok(actual) if actual == expected => {}
+                    observed => {
+                        return Err(path_side_effect_diverged(
+                            guest,
+                            "directory creation",
+                            syscall,
+                            expected,
+                            observed,
+                        ));
+                    }
+                }
             } else if self.path_mutation_dirfds_are_confined(guest.pid(), syscall) {
                 match guest.inject_with_retry(syscall).await {
-                    Ok(actual) => assert_eq!(
-                        actual, expected,
-                        "replayed mkdirat returned a different result"
-                    ),
+                    Ok(actual) if actual == expected => {}
                     Err(error @ (Errno::ENOENT | Errno::ENOTDIR | Errno::EROFS)) => {
                         tracing::debug!(?syscall, %error, "replay mkdirat kept virtual");
                     }
-                    Err(error) => {
-                        panic!(
-                            "replayed mkdirat {syscall:?} failed after recording returned {expected}: {error}"
-                        );
+                    observed => {
+                        return Err(path_side_effect_diverged(
+                            guest,
+                            "directory creation",
+                            syscall,
+                            expected,
+                            observed,
+                        ));
                     }
                 }
             }
         }
-        event.result
+        Ok(event.result?)
     }
 
     fn dirfd_is_confined(&self, pid: Pid, fd: libc::c_int) -> bool {
@@ -3098,6 +3801,10 @@ impl Replayer {
             Syscall::Mknodat(call) => self.dirfd_is_confined(pid, call.dirfd()),
             Syscall::Fchownat(call) => self.dirfd_is_confined(pid, call.dirfd()),
             Syscall::Fchmodat(call) => self.dirfd_is_confined(pid, call.dirfd()),
+            Syscall::Fchmodat2(call) => self.dirfd_is_confined(pid, call.dirfd()),
+            // The legacy form resolves against the working directory,
+            // like AT_FDCWD.
+            Syscall::Truncate(_) => true,
             // TODO-HUMAN-REVIEW(#3598): the legacy forms resolve relative
             // paths against the working directory, like AT_FDCWD.
             #[cfg(target_arch = "x86_64")]
@@ -3130,7 +3837,7 @@ impl Replayer {
         &self,
         guest: &mut G,
         syscall: reverie::syscalls::Openat2,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         let recorded = next_event!(guest, Return);
         if let Ok(fd) = recorded {
             // Remember a placeholder reserve below for a following
@@ -3163,8 +3870,10 @@ impl Replayer {
                 if mode.is_none() && how.mode != 0 {
                     return;
                 }
-                if let Some(pending) = pending_placeholder_open(
-                    guest.tid(),
+                let tid = guest.tid();
+                if let Some(pending) = pending_placeholder_open::<H, G>(
+                    &DescriptorAccess::guest_bound(&self.init, &mut *guest, tid),
+                    tid,
                     fd as libc::c_int,
                     syscall.dirfd(),
                     path,
@@ -3177,7 +3886,7 @@ impl Replayer {
             if self.dirfd_is_confined(guest.tid(), syscall.dirfd()) {
                 match guest.inject_with_retry(syscall).await {
                     Ok(actual) => {
-                        assert_eq!(actual, fd, "replayed openat2 returned a different fd")
+                        require_recorded_descriptor("confined openat2", Ok(actual), Ok(fd))
                     }
                     Err(error) => {
                         tracing::debug!(%error, "replay openat2 path unavailable");
@@ -3188,7 +3897,7 @@ impl Replayer {
                                 how.flags & u64::from(libc::O_CLOEXEC as u32) != 0
                             }),
                         )
-                        .await;
+                        .await?;
                         remember(guest);
                     }
                 }
@@ -3218,11 +3927,11 @@ impl Replayer {
                     fd as i32,
                     how.is_some_and(|how| how.flags & u64::from(libc::O_CLOEXEC as u32) != 0),
                 )
-                .await;
+                .await?;
                 remember(guest);
             }
         }
-        recorded
+        recorded.map_err(Error::from)
     }
 
     /// The plain-`openat` form of a recorded `openat2`, for eager fifo
@@ -3259,27 +3968,78 @@ impl Replayer {
         &self,
         guest: &mut G,
         syscall: Syscall,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         let recorded = next_event!(guest, Return);
+        // Path mutations are replay-root namespace state later live
+        // calls observe (mkdir EEXIST, unlink ENOTEMPTY, exec by
+        // path), not output files: they are applied in the
+        // disposable root under both policies (6805 seat findings).
         if let Ok(expected) = recorded
             && self.path_mutation_dirfds_are_confined(guest.pid(), syscall)
         {
             match guest.inject_with_retry(syscall).await {
-                Ok(actual) => assert_eq!(
-                    actual, expected,
-                    "replayed path mutation returned a different result"
-                ),
+                Ok(actual) if actual == expected => {}
                 Err(error @ (Errno::ENOENT | Errno::ENOTDIR | Errno::EROFS)) => {
                     tracing::debug!(?syscall, %error, "replay path mutation kept virtual");
                 }
-                Err(error) => {
-                    panic!(
-                        "replayed path mutation {syscall:?} failed after recording returned {expected}: {error}"
-                    );
+                observed => {
+                    return Err(path_side_effect_diverged(
+                        guest,
+                        "path mutation",
+                        syscall,
+                        expected,
+                        observed,
+                    ));
                 }
             }
         }
-        recorded
+        Ok(recorded?)
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(6805): recorded pathname truncate.
+    /// Replays a pathname `truncate`: the recorded file identity
+    /// routes the content effect to that file's shared backing in
+    /// both policies (a mapped load must not keep bytes the
+    /// truncation dropped), and the pathname mutation itself is
+    /// applied in the disposable root like its confined siblings.
+    async fn handle_truncate_path<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: Truncate,
+    ) -> Result<i64, Errno> {
+        let event = next_event!(guest, Truncate)?;
+        if event.result.is_ok() {
+            if let Some(file_id) = event.file_id
+                && let Ok(length) = u64::try_from(event.length)
+            {
+                mmap::truncate_recorded_backing_to(guest.tid(), file_id, length).unwrap_or_else(
+                    |error| {
+                        mmap::refuse("truncate the shared backing after pathname truncate", error)
+                    },
+                );
+            }
+            let syscall = Syscall::Truncate(call);
+            if self.path_mutation_dirfds_are_confined(guest.pid(), syscall) {
+                match guest.inject_with_retry(syscall).await {
+                    Ok(actual) => assert_eq!(
+                        Ok(actual),
+                        event.result,
+                        "replayed pathname truncate returned a different result"
+                    ),
+                    Err(error @ (Errno::ENOENT | Errno::ENOTDIR | Errno::EROFS)) => {
+                        tracing::debug!(%error, "replay pathname truncate kept virtual");
+                    }
+                    Err(error) => {
+                        panic!(
+                            "replayed pathname truncate failed after recording returned {:?}: {error}",
+                            event.result
+                        );
+                    }
+                }
+            }
+        }
+        event.result
     }
 
     // TODO-HUMAN-REVIEW(PR-3601)
@@ -3287,34 +4047,40 @@ impl Replayer {
     /// A placeholder descriptor has no metadata to change, so the recorded
     /// result stands alone. A file in the replay root gets the change
     /// reapplied, because later path calls such as chmod run there and must
-    /// find what the recording found.
+    /// find what the recording found; a live result other than the recorded
+    /// success ends the replay with the named divergence.
     async fn handle_descriptor_metadata_change<G: Guest<Self>>(
         &self,
         guest: &mut G,
         syscall: Syscall,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         let fd = match syscall {
             Syscall::Fchmod(call) => call.fd(),
             Syscall::Fchown(call) => call.fd(),
             _ => unreachable!("descriptor metadata handler received {syscall:?}"),
         };
         let recorded = next_event!(guest, Return);
+        // As with path mutations: descriptor metadata of a real
+        // replay-root file is namespace state, applied in both
+        // policies; placeholders are not in the root and keep the
+        // recorded result alone.
         if let Ok(expected) = recorded
             && self.fd_is_in_replay_root(guest.pid(), fd)
         {
             match guest.inject_with_retry(syscall).await {
-                Ok(actual) => assert_eq!(
-                    actual, expected,
-                    "replayed descriptor metadata change returned a different result"
-                ),
-                Err(error) => {
-                    panic!(
-                        "replayed descriptor metadata change {syscall:?} failed after recording returned {expected}: {error}"
-                    );
+                Ok(actual) if actual == expected => {}
+                observed => {
+                    return Err(path_side_effect_diverged(
+                        guest,
+                        "descriptor metadata change",
+                        syscall,
+                        expected,
+                        observed,
+                    ));
                 }
             }
         }
-        recorded
+        Ok(recorded?)
     }
 
     // TODO-HUMAN-REVIEW(PR-3601)
@@ -3327,8 +4093,8 @@ impl Replayer {
     /// access and exec; `trusted.` is read by filesystems such as overlayfs.
     /// Those govern calls replay runs live, so a change to one of them that
     /// the recording saw succeed on a file in the replay root must establish
-    /// its end state there, even a read-only one (EROFS), or replay refuses to
-    /// continue. A `user.` change is carried over where the replay root can
+    /// its end state there, even a read-only one (EROFS), or the replay ends
+    /// with the named divergence. A `user.` change is carried over where the replay root can
     /// take it and otherwise kept virtual: nothing that replay runs live can
     /// observe it.
     ///
@@ -3348,7 +4114,7 @@ impl Replayer {
         &self,
         guest: &mut G,
         syscall: Syscall,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         let pid = guest.pid();
         // The path calls take no dirfd; a relative path resolves against the
         // working directory, which replay keeps inside the root.
@@ -3394,6 +4160,8 @@ impl Replayer {
         });
         let governs_live_calls = !name.to_bytes().starts_with(b"user.");
         // A placeholder descriptor names a file the replay root lacks.
+        // Attributes are namespace state live calls observe (the doc
+        // above), not output files: established under both policies.
         let outcome = if in_replay_root {
             guest.inject_with_retry(live_call).await.map(drop)
         } else {
@@ -3408,9 +4176,15 @@ impl Replayer {
             Err(error) if !governs_live_calls => {
                 tracing::debug!(?syscall, %error, "replay xattr change kept virtual");
             }
-            Err(error) => panic!(
-                "replay root could not take recorded change to {name:?} {syscall:?}: {error}"
-            ),
+            Err(error) => {
+                return Err(path_side_effect_diverged(
+                    guest,
+                    &format!("xattr change to {name:?}"),
+                    syscall,
+                    recorded,
+                    Err(error),
+                ));
+            }
         }
         Ok(recorded)
     }
@@ -3425,27 +4199,33 @@ impl Replayer {
     /// replay root lacks, and the descriptor may be a replay placeholder. Every
     /// later `AT_FDCWD`-relative or legacy relative-path replay mutation trusts
     /// `/proc/<pid>/cwd`, so a stale or wrong directory would land them
-    /// elsewhere; the resulting cwd is checked against the recording.
+    /// elsewhere; the resulting cwd is checked against the recording. A
+    /// directory replay cannot rebuild or enter, or a working directory other
+    /// than the recorded one, ends the replay with the named divergence.
     async fn handle_working_directory_change<G: Guest<Self>>(
         &self,
         guest: &mut G,
         syscall: Syscall,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         let entered = PathBuf::from(std::ffi::OsString::from_vec(next_event!(guest, Bytes)?));
         assert!(
             entered.is_absolute(),
             "recorded {syscall:?} entered a relative directory {entered:?}"
         );
-        self.materialize_recorded_directory(
+        if let Err(error) = self.materialize_recorded_directory(
             guest,
             syscall,
             libc::AT_FDCWD,
             &entered,
             OFlag::empty(),
-        )
-        .unwrap_or_else(|error| {
-            panic!("failed to materialize recorded working directory {entered:?}: {error}")
-        });
+        ) {
+            return Err(working_directory_diverged(
+                guest,
+                syscall,
+                &entered,
+                &format!("could not rebuild it: {error}"),
+            ));
+        }
         // The injection stack holds well under PATH_MAX, so enter the directory
         // in pieces: the root first, then runs of components, each of which
         // fits the buffer. A single component is at most NAME_MAX bytes.
@@ -3482,15 +4262,24 @@ impl Replayer {
                 .inject_with_retry(Chdir::new().with_path(Some(path_ptr)))
                 .await
             {
-                panic!("replayed {syscall:?} into recorded {entered:?} failed: {error}");
+                return Err(working_directory_diverged(
+                    guest,
+                    syscall,
+                    &entered,
+                    &format!("chdir failed with {error}"),
+                ));
             }
         }
         let actual = crate::record_replay_path::process_cwd_path(guest.tid())
             .unwrap_or_else(|error| panic!("could not read replayed working directory: {error}"));
-        assert_eq!(
-            actual, entered,
-            "replayed {syscall:?} entered a different directory than the recording"
-        );
+        if actual != entered {
+            return Err(working_directory_diverged(
+                guest,
+                syscall,
+                &entered,
+                &format!("entered {actual:?}"),
+            ));
+        }
         Ok(0)
     }
 
@@ -3627,7 +4416,7 @@ impl Replayer {
         // every path panics on it. Stage the smallest tier that holds
         // the path, and refuse by name when no tier fits the stack
         // this guest actually has.
-        async fn inject_open<const N: usize, G: Guest<Replayer>>(
+        async fn inject_open<const N: usize, G: Guest<ReplayerWithHost<H2>>, H2: RecordHost>(
             guest: &mut G,
             pending: &PendingPlaceholderOpen,
             path_bytes: &[u8],
@@ -3665,12 +4454,14 @@ impl Replayer {
                 .map_err(|error| format!("re-issued open of {:?} failed: {error}", pending.path))
         }
         let opened = match path_bytes.len() + 1 {
-            0..=256 => inject_open::<256, _>(guest, pending, path_bytes, inject_flags).await,
-            257..=512 => inject_open::<512, _>(guest, pending, path_bytes, inject_flags).await,
-            513..=768 => inject_open::<768, _>(guest, pending, path_bytes, inject_flags).await,
-            769..=896 => inject_open::<896, _>(guest, pending, path_bytes, inject_flags).await,
-            897..=2048 => inject_open::<2048, _>(guest, pending, path_bytes, inject_flags).await,
-            2049..=4096 => inject_open::<4096, _>(guest, pending, path_bytes, inject_flags).await,
+            0..=256 => inject_open::<256, _, H>(guest, pending, path_bytes, inject_flags).await,
+            257..=512 => inject_open::<512, _, H>(guest, pending, path_bytes, inject_flags).await,
+            513..=768 => inject_open::<768, _, H>(guest, pending, path_bytes, inject_flags).await,
+            769..=896 => inject_open::<896, _, H>(guest, pending, path_bytes, inject_flags).await,
+            897..=2048 => inject_open::<2048, _, H>(guest, pending, path_bytes, inject_flags).await,
+            2049..=4096 => {
+                inject_open::<4096, _, H>(guest, pending, path_bytes, inject_flags).await
+            }
             _ => Err(format!(
                 "recorded open path {:?} is too long to re-issue",
                 pending.path
@@ -3770,7 +4561,13 @@ impl Replayer {
                 ));
             }
         }
-        remember_materialized_file(guest.tid(), pending.fd);
+        {
+            let tid = guest.tid();
+            remember_materialized_file::<H, G>(
+                &DescriptorAccess::guest_bound(&self.init, &mut *guest, tid),
+                pending.fd,
+            );
+        }
         Ok(())
     }
 
@@ -3820,7 +4617,13 @@ impl Replayer {
         &self,
         guest: &mut G,
         syscall: Flock,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
+        // rr-like default (6805): locks have no consumer outside the
+        // recording; the recorded result is the whole answer and no
+        // placeholder is materialized to lock against.
+        if !self.write_output_files {
+            return Ok(next_event!(guest, Return)?);
+        }
         // The calling thread's descriptor table, not the leader's
         // (`guest.pid()`): a thread made without CLONE_FILES holds a
         // different file at this number in the leader's table.
@@ -3838,8 +4641,20 @@ impl Replayer {
         // only where this thread's descriptor really is the plain
         // placeholder, so a thread with a split descriptor table
         // cannot spend its sibling's entry over its own real file.
-        if fd_is_plain_placeholder(tid, syscall.fd())
-            && let Some(pending) = take_pending_placeholder_open(tid, syscall.fd())
+        let plain = fd_is_plain_placeholder::<H, G>(
+            &DescriptorAccess::guest_bound(&self.init, &mut *guest, tid),
+            syscall.fd(),
+        );
+        let taken = if plain {
+            take_pending_placeholder_open::<H, G>(
+                &DescriptorAccess::guest_bound(&self.init, &mut *guest, tid),
+                tid,
+                syscall.fd(),
+            )
+        } else {
+            None
+        };
+        if let Some(pending) = taken
             && let Err(reason) = self
                 .materialize_pending_open_for_flock(guest, &pending)
                 .await
@@ -3857,9 +4672,15 @@ impl Replayer {
         // later lock or unlock through any descriptor for the same
         // object is judged the same way.
         if !self.fd_is_in_replay_root(tid, syscall.fd())
-            && file_is_beneath_replay_root(tid, syscall.fd())
+            && file_is_beneath_replay_root::<H, G>(
+                &DescriptorAccess::guest_bound(&self.init, &mut *guest, tid),
+                syscall.fd(),
+            )
         {
-            remember_materialized_file(tid, syscall.fd());
+            remember_materialized_file::<H, G>(
+                &DescriptorAccess::guest_bound(&self.init, &mut *guest, tid),
+                syscall.fd(),
+            );
         }
         if !self.fd_is_in_replay_root(tid, syscall.fd()) {
             panic!(
@@ -3870,26 +4691,26 @@ impl Replayer {
         let recorded = next_event!(guest, Return);
         let call = Syscall::from(syscall);
         let actual = guest.inject_with_retry(call).await;
-        assert_eq!(
-            actual, recorded,
-            "flock side effects diverged: replay observed {actual:?} where the recording \
-             observed {recorded:?} for {call:?}"
-        );
-        recorded
+        if actual != recorded {
+            return Err(recorded_result_diverged(
+                guest, "flock", call, recorded, actual,
+            ));
+        }
+        Ok(recorded?)
     }
 
     async fn handle_unlinkat<G: Guest<Self>>(
         &self,
         guest: &mut G,
         syscall: Unlinkat,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         if syscall.dirfd() == libc::AT_FDCWD
             || self.fd_is_in_replay_root(guest.pid(), syscall.dirfd())
         {
             self.handle_optional_path_removal(guest, syscall.into())
                 .await
         } else {
-            self.handle_simple(guest, syscall.into()).await
+            Ok(self.handle_simple(guest, syscall.into()).await?)
         }
     }
 
@@ -3897,14 +4718,11 @@ impl Replayer {
         &self,
         guest: &mut G,
         syscall: Syscall,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         let recorded = next_event!(guest, Return);
         if let Ok(expected) = recorded {
             match guest.inject_with_retry(syscall).await {
-                Ok(actual) => assert_eq!(
-                    actual, expected,
-                    "replayed path removal returned a different result"
-                ),
+                Ok(actual) if actual == expected => {}
                 Err(error @ (Errno::ENOENT | Errno::ENOTDIR)) => {
                     tracing::debug!(
                         ?syscall,
@@ -3912,21 +4730,25 @@ impl Replayer {
                         "replay path unavailable; keeping path removal virtual"
                     );
                 }
-                Err(error) => {
-                    panic!(
-                        "replayed path removal {syscall:?} failed after recording returned {expected}: {error}"
-                    );
+                observed => {
+                    return Err(path_side_effect_diverged(
+                        guest,
+                        "path removal",
+                        syscall,
+                        expected,
+                        observed,
+                    ));
                 }
             }
         }
-        recorded
+        Ok(recorded?)
     }
 
     async fn handle_optional_fd_position<G: Guest<Self>>(
         &self,
         guest: &mut G,
         syscall: Syscall,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         let Syscall::Lseek(call) = syscall else {
             unreachable!("descriptor-position handler received {syscall:?}");
         };
@@ -3936,7 +4758,7 @@ impl Replayer {
         // https://github.com/rrnewton/hermit/pull/4406).
         let thread = guest.tid();
         if !self.fd_is_in_replay_root(thread, call.fd()) {
-            return self.handle_simple(guest, syscall).await;
+            return Ok(self.handle_simple(guest, syscall).await?);
         }
         // A directory's position is its file system's: SEEK_END is its size
         // on btrfs and a hash cookie on ext4, and the positions telldir gives
@@ -3945,18 +4767,29 @@ impl Replayer {
         // the replay (https://github.com/rrnewton/hermit/issues/4373). Replay
         // serves getdents from the recording (`handle_getdents64`), which no
         // physical position feeds, so the recorded result is the whole answer.
-        let link = format!("/proc/{}/fd/{}", thread.as_raw(), call.fd());
-        if std::fs::metadata(&link).is_ok_and(|metadata| metadata.is_dir()) {
-            return next_event!(guest, Return);
+        if H::fd_metadata(
+            &DescriptorAccess::guest_bound(&self.init, &mut *guest, thread),
+            call.fd(),
+        )
+        .ok()
+        .flatten()
+        .is_some_and(|metadata| metadata.is_dir())
+        {
+            return Ok(next_event!(guest, Return)?);
         }
         if matches!(call.whence(), Whence::SEEK_DATA | Whence::SEEK_HOLE) {
             let recorded = next_event!(guest, Return);
             if let Ok(expected) = recorded {
-                let duplicate =
-                    crate::fd::duplicate_guest_thread_fd(guest.pid(), thread, call.fd())
-                        .unwrap_or_else(|error| {
-                            panic!("failed to duplicate replay file for extent seek: {error}")
-                        });
+                let pid = guest.pid();
+                let duplicate = H::duplicate_guest_thread_fd(
+                    &DescriptorAccess::guest_bound(&self.init, &mut *guest, thread),
+                    pid,
+                    thread,
+                    call.fd(),
+                )
+                .unwrap_or_else(|error| {
+                    panic!("failed to duplicate replay file for extent seek: {error}")
+                });
                 // SAFETY: duplicate owns the same open-file description and the
                 // recorded extent seek returned this nonnegative offset.
                 let actual =
@@ -3966,15 +4799,12 @@ impl Replayer {
                     "failed to restore replay position after extent seek"
                 );
             }
-            return recorded;
+            return Ok(recorded?);
         }
         let recorded = next_event!(guest, Return);
         if let Ok(expected) = recorded {
             match guest.inject_with_retry(syscall).await {
-                Ok(actual) => assert_eq!(
-                    actual, expected,
-                    "replayed descriptor position returned a different offset"
-                ),
+                Ok(actual) if actual == expected => {}
                 Err(error @ (Errno::EBADF | Errno::ESPIPE)) => {
                     tracing::debug!(
                         ?syscall,
@@ -3982,14 +4812,18 @@ impl Replayer {
                         "replay descriptor is virtual; keeping position change virtual"
                     );
                 }
-                Err(error) => {
-                    panic!(
-                        "replayed descriptor position {syscall:?} failed after recording returned {expected}: {error}"
-                    );
+                observed => {
+                    return Err(path_side_effect_diverged(
+                        guest,
+                        "descriptor position",
+                        syscall,
+                        expected,
+                        observed,
+                    ));
                 }
             }
         }
-        recorded
+        Ok(recorded?)
     }
 
     /// Replays the recorded result of `close` while preserving its physical FD
@@ -4000,6 +4834,11 @@ impl Replayer {
         syscall: Syscall,
     ) -> Result<i64, Errno> {
         let recorded = next_event!(guest, Return);
+        if !matches!(recorded, Err(Errno::EBADF | Errno::ERESTARTSYS))
+            && let Syscall::Close(call) = syscall
+        {
+            mmap::retire_placeholder_binding(guest.tid(), call.fd());
+        }
 
         // Linux releases a descriptor even when close reports EINTR, EIO,
         // ENOSPC, or EDQUOT. EBADF leaves the namespace unchanged, while
@@ -4167,6 +5006,9 @@ impl Replayer {
         syscall: Syscall,
     ) -> Result<i64, Errno> {
         let recorded = next_event!(guest, Return);
+        // Epoll set state is kernel-object state the kernel-replayed
+        // waits below read, not an output file: reapplied under both
+        // policies (6805 seat findings).
         if recorded.is_ok() {
             let actual = guest.inject_with_retry(syscall).await;
             if actual != recorded {
@@ -4186,22 +5028,47 @@ impl Replayer {
         &self,
         guest: &mut G,
         syscall: Syscall,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         let recorded = next_event!(guest, Return);
         if recorded.is_ok() {
+            if let Syscall::Dup2(call) = syscall {
+                let tid = guest.tid();
+                refuse_stand_in_replacement::<H, G>(
+                    &DescriptorAccess::guest_bound(&self.init, &mut *guest, tid),
+                    "dup2",
+                    call.oldfd(),
+                    call.newfd(),
+                );
+            }
             let actual = guest.inject_with_retry(syscall).await;
             // Some source descriptors are virtual: open-family syscalls replay
             // their recorded return value without creating a live kernel fd.
             // Preserve that behavior when there is nothing to duplicate in the
             // replay process.
             if actual != Err(Errno::EBADF) {
-                assert_eq!(actual, recorded, "dup2 fd-table mutation diverged");
+                if actual != recorded {
+                    return Err(descriptor_slot_diverged(
+                        guest, "dup2", syscall, recorded, actual,
+                    ));
+                }
                 if let Syscall::Dup2(call) = syscall {
+                    // The replaced target's binding ends and the
+                    // source's alias row follows onto the target
+                    // (a dup2 onto itself keeps its own).
+                    if call.oldfd() != call.newfd() {
+                        mmap::retire_placeholder_binding(guest.tid(), call.newfd());
+                    }
+                    mmap::follow_binding_through_dup(
+                        guest.tid(),
+                        call.oldfd(),
+                        call.newfd(),
+                        false,
+                    );
                     follow_pending_through_dup(guest.tid(), call.oldfd(), call.newfd(), false);
                 }
             }
         }
-        recorded
+        Ok(recorded?)
     }
 
     /// A recorded dup-family call (`dup`, `dup3`, `fcntl(F_DUPFD*)`):
@@ -4213,7 +5080,7 @@ impl Replayer {
         guest: &mut G,
         syscall: Syscall,
         operation: &str,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         let (oldfd, cloexec) = match syscall {
             Syscall::Dup(call) => (call.oldfd(), false),
             Syscall::Dup3(call) => (call.oldfd(), call.flags().contains(OFlag::O_CLOEXEC)),
@@ -4223,29 +5090,71 @@ impl Replayer {
             ),
             _ => unreachable!("dup-family handler received {syscall:?}"),
         };
-        let recorded = self
-            .handle_replayed_side_effect(guest, syscall, operation)
-            .await;
-        if let Ok(newfd) = recorded {
-            follow_pending_through_dup(guest.tid(), oldfd, newfd as libc::c_int, cloexec);
-        }
-        recorded
+        let newfd = self
+            .handle_descriptor_creator(guest, syscall, operation)
+            .await?;
+        mmap::follow_binding_through_dup(guest.tid(), oldfd, newfd as libc::c_int, cloexec);
+        follow_pending_through_dup(guest.tid(), oldfd, newfd as libc::c_int, cloexec);
+        Ok(newfd)
     }
 
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(#663)
+    /// Replayed side effects stay injected under the rr-like default
+    /// (6805) on purpose: the callers (dup family, socket/pidfd
+    /// creation, fcntl FD_CLOEXEC, close/close_range, pidfd_getfd,
+    /// fd-flag ioctls) change only the guest's own descriptor table
+    /// — placeholder numbering and open-file-description identity
+    /// later log-served handlers rely on — and touch no host file.
+    /// Skipping them would corrupt descriptor numbering, not save
+    /// a host effect.
     async fn handle_replayed_side_effect<G: Guest<Self>>(
         &self,
         guest: &mut G,
         syscall: Syscall,
         operation: &str,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         let recorded = next_event!(guest, Return);
         if recorded.is_ok() {
             let actual = guest.inject_with_retry(syscall).await;
-            assert_eq!(actual, recorded, "{operation} side effects diverged");
+            if actual != recorded {
+                return Err(recorded_result_diverged(
+                    guest, operation, syscall, recorded, actual,
+                ));
+            }
         }
-        recorded
+        Ok(recorded?)
+    }
+
+    /// A recorded call that creates a descriptor: replayed for real, and
+    /// refused by name when the descriptor doesn't land where the recording
+    /// put it. Other side effects keep their plain divergence, since a slot
+    /// refusal wouldn't describe what diverged.
+    async fn handle_descriptor_creator<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        syscall: Syscall,
+        operation: &str,
+    ) -> Result<i64, Error> {
+        let recorded = next_event!(guest, Return);
+        if recorded.is_ok() {
+            if let Syscall::Dup3(call) = syscall {
+                let tid = guest.tid();
+                refuse_stand_in_replacement::<H, G>(
+                    &DescriptorAccess::guest_bound(&self.init, &mut *guest, tid),
+                    operation,
+                    call.oldfd(),
+                    call.newfd(),
+                );
+            }
+            let actual = guest.inject_with_retry(syscall).await;
+            if actual != recorded {
+                return Err(descriptor_slot_diverged(
+                    guest, operation, syscall, recorded, actual,
+                ));
+            }
+        }
+        Ok(recorded?)
     }
 
     /// `setsockopt` changes kernel socket state that later live calls can
@@ -4261,12 +5170,23 @@ impl Replayer {
         &self,
         guest: &mut G,
         syscall: Syscall,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         let Syscall::Setsockopt(call) = syscall else {
             unreachable!("handle_setsockopt called for {syscall:?}");
         };
-        if fd_is_eventfd(guest.tid(), call.fd()) {
-            return next_event!(guest, Return);
+        // Socket state is not an output file: later live calls (for
+        // example a Detcore-forwarded `sendmmsg`) observe it, so the
+        // rr-like default does not suppress it in either mode (6805
+        // Astra B4). The placeholder exception below is the only
+        // log-served case.
+        let table = guest.tid();
+        if H::fd_is_eventfd(
+            &mut DescriptorAccess::guest_bound(&self.init, &mut *guest, table),
+            call.fd(),
+        )
+        .await
+        {
+            return Ok(next_event!(guest, Return)?);
         }
         self.handle_replayed_side_effect(guest, syscall, "setsockopt")
             .await
@@ -4290,36 +5210,50 @@ impl Replayer {
         &self,
         guest: &mut G,
         syscall: Syscall,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         let Syscall::Shutdown(call) = syscall else {
             unreachable!("handle_shutdown called for {syscall:?}");
         };
-        if fd_is_eventfd(guest.tid(), call.fd()) {
-            return next_event!(guest, Return);
+        // As in `handle_setsockopt`: shutdown state is observed by
+        // later live calls, so it is reapplied under both output
+        // policies (6805 Astra B4).
+        let table = guest.tid();
+        if H::fd_is_eventfd(
+            &mut DescriptorAccess::guest_bound(&self.init, &mut *guest, table),
+            call.fd(),
+        )
+        .await
+        {
+            return Ok(next_event!(guest, Return)?);
         }
         let recorded = next_event!(guest, Return);
         if recorded.is_ok() {
             let actual = guest.inject_with_retry(syscall).await;
             let unconnected = actual == Err(Errno::ENOTCONN)
-                && !fd_is_unix_socket(guest.tid(), call.fd()).unwrap_or_else(|error| {
+                && !fd_is_unix_socket::<H, G>(
+                    &DescriptorAccess::guest_bound(&self.init, &mut *guest, table),
+                    call.fd(),
+                )
+                .unwrap_or_else(|error| {
                     panic!(
                         "cannot tell whether shutdown's fd {} is a Unix socket: {error}",
                         call.fd()
                     )
                 });
-            assert!(
-                actual == recorded || unconnected,
-                "shutdown side effects diverged: replay observed {actual:?}, recording observed {recorded:?}"
-            );
+            if actual != recorded && !unconnected {
+                return Err(recorded_result_diverged(
+                    guest, "shutdown", syscall, recorded, actual,
+                ));
+            }
         }
-        recorded
+        Ok(recorded?)
     }
 
     async fn handle_pidfd_getfd<G: Guest<Self>>(
         &self,
         guest: &mut G,
         syscall: Syscall,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         let recorded = next_event!(guest, Return);
         let actual = guest.inject_with_retry(syscall).await;
         if let Some(fd) = unexpected_pidfd_getfd_fd(&recorded, &actual) {
@@ -4330,11 +5264,37 @@ impl Replayer {
                 "pidfd_getfd replay diverged and cleanup of unexpected fd {fd} failed"
             );
         }
-        assert_eq!(
-            actual, recorded,
-            "pidfd_getfd side effects diverged: replay observed {actual:?}, recording observed {recorded:?}"
-        );
-        recorded
+        if actual != recorded {
+            return Err(descriptor_slot_diverged(
+                guest,
+                "pidfd_getfd",
+                syscall,
+                recorded,
+                actual,
+            ));
+        }
+        if let Ok(returned) = actual {
+            let fd = libc::c_int::try_from(returned).unwrap_or_else(|_| {
+                panic!("pidfd_getfd returned out-of-range descriptor {returned}")
+            });
+            // The returned descriptor is a new alias of the source
+            // open file description. If that description is a
+            // tracked placeholder, this alias must keep it alive
+            // independently of every source alias (Astra r3.3).
+            let tid = guest.tid();
+            let id = placeholder_eventfd_id::<H, G>(
+                &DescriptorAccess::guest_bound(&self.init, &mut *guest, tid),
+                fd,
+            )
+            .unwrap_or_else(|error| {
+                panic!(
+                    "could not read the pidfd_getfd result identity without \
+                     changing its meaning: {error}"
+                )
+            });
+            mmap::follow_binding_through_pidfd_getfd(tid, fd, id);
+        }
+        Ok(recorded?)
     }
 
     // TODO-HUMAN-REVIEW(#557): Audit close_range fd-table replay semantics.
@@ -4342,13 +5302,32 @@ impl Replayer {
         &self,
         guest: &mut G,
         syscall: Syscall,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         let recorded = next_event!(guest, Return);
         if recorded.is_ok() {
+            if let Syscall::Other(_, args) = syscall {
+                // CLOSE_RANGE_CLOEXEC (1 << 2) only flags the range.
+                let first = args.arg0 as libc::c_int;
+                let last = args.arg1.min(libc::c_int::MAX as usize) as libc::c_int;
+                mmap::retire_placeholder_bindings_in_range(
+                    guest.tid(),
+                    first,
+                    last,
+                    args.arg2 & 0b100 != 0,
+                );
+            }
             let actual = guest.inject_with_retry(syscall).await;
-            assert_eq!(actual, recorded, "close_range side effects diverged");
+            if actual != recorded {
+                return Err(recorded_result_diverged(
+                    guest,
+                    "close_range",
+                    syscall,
+                    recorded,
+                    actual,
+                ));
+            }
         }
-        recorded
+        Ok(recorded?)
     }
 }
 
@@ -4429,9 +5408,21 @@ mod pending_flock_tests {
         let open_id = 0xf10c_0001;
         remember_pending_placeholder_open(entry(1_000_001, open_id, None));
         remember_pending_placeholder_open(entry(1_000_002, open_id, None));
-        assert!(take_pending_placeholder_open(pid, 1_000_001).is_some());
         assert!(
-            take_pending_placeholder_open(pid, 1_000_002).is_none(),
+            take_pending_placeholder_open::<PtraceHost, ()>(
+                &DescriptorAccess::task(&(), pid, pid),
+                pid,
+                1_000_001
+            )
+            .is_some()
+        );
+        assert!(
+            take_pending_placeholder_open::<PtraceHost, ()>(
+                &DescriptorAccess::task(&(), pid, pid),
+                pid,
+                1_000_002
+            )
+            .is_none(),
             "the dup alias of a spent recorded open must not materialize again"
         );
     }
@@ -4449,7 +5440,8 @@ mod pending_flock_tests {
         std::fs::write(nested.join("9"), b"perf").unwrap();
         let dir_file = File::open(&nested).unwrap();
         let pid = Pid::from_raw(std::process::id() as i32);
-        let pending = pending_placeholder_open(
+        let pending = pending_placeholder_open::<PtraceHost, ()>(
+            &DescriptorAccess::task(&(), pid, pid),
             pid,
             1_000_004,
             dir_file.as_raw_fd(),
@@ -4678,6 +5670,26 @@ mod exec_snapshot_tests {
 }
 
 #[cfg(test)]
+mod tokenless_exit_tests {
+    use super::*;
+
+    #[test]
+    fn a_planted_tokenless_exit_fails_the_end_of_replay_check() {
+        let baseline = descriptor_table_tokenless_exits();
+        assert!(check_descriptor_table_tokens(baseline, baseline).is_ok());
+        note_tokenless_descriptor_table_exit(Pid::from_raw(990_900));
+        let now = descriptor_table_tokenless_exits();
+        let failure = check_descriptor_table_tokens(baseline, now)
+            .expect_err("a tokenless exit during the replay must fail it");
+        assert!(
+            failure.contains("replay descriptor-table token missing"),
+            "{failure}"
+        );
+        assert!(check_descriptor_table_tokens(now, now).is_ok());
+    }
+}
+
+#[cfg(test)]
 mod pidfd_getfd_replay_tests {
     use super::*;
 
@@ -4721,7 +5733,36 @@ mod accept_stand_in_tests {
     }
 
     fn is_generic(message: &str) -> bool {
-        message.starts_with("replay FD namespace diverged:") && !message.contains("3880")
+        message.starts_with(SLOT_REFUSAL) && !message.contains("stand-in")
+    }
+
+    #[test]
+    fn a_shifted_descriptor_refuses_by_name() {
+        require_recorded_descriptor("dup", Ok(7), Ok(7));
+        require_recorded_descriptor("dup", Err(Errno::EBADF), Err(Errno::EBADF));
+        for (actual, recorded) in [
+            (Ok(8), Ok(7)),
+            (Err(Errno::EBADF), Ok(7)),
+            (Ok(7), Err(Errno::EBADF)),
+            (Err(Errno::EINVAL), Err(Errno::EBADF)),
+        ] {
+            let panic =
+                std::panic::catch_unwind(|| require_recorded_descriptor("dup", actual, recorded));
+            let message = *panic.unwrap_err().downcast::<String>().unwrap();
+            assert!(message.starts_with(SLOT_REFUSAL), "{message}");
+            assert!(message.contains("dup recorded"), "{message}");
+        }
+    }
+
+    fn divergence_text(fd: libc::c_int, placeholder: i64) -> String {
+        match slot_divergence_error::<PtraceHost, ()>(
+            &DescriptorAccess::task(&(), pid(), pid()),
+            fd,
+            placeholder,
+        ) {
+            Error::Tool(inner) => format!("{inner}"),
+            other => panic!("slot divergence must be a tool error, got {other:?}"),
+        }
     }
 
     #[test]
@@ -4739,9 +5780,91 @@ mod accept_stand_in_tests {
         let stand_in = eventfd(ACCEPT_STAND_IN_COUNT);
         let duplicate = stand_in.try_clone().unwrap();
         for fd in [stand_in.as_raw_fd(), duplicate.as_raw_fd()] {
-            assert!(holds_accept_stand_in(pid(), fd));
-            assert!(slot_divergence_message(pid(), fd, 9).starts_with(ACCEPT_SLOT_REFUSAL));
+            assert!(holds_accept_stand_in::<PtraceHost, ()>(
+                &DescriptorAccess::task(&(), pid(), pid()),
+                fd
+            ));
+            assert!(divergence_text(fd, 9).starts_with(ACCEPT_SLOT_REFUSAL));
         }
+    }
+
+    #[test]
+    fn accept_slot_mismatch_is_a_named_refusal_not_a_panic() {
+        // #566: the mismatch that used to panic at reserve_accept_stand_in
+        // is a typed refusal value whose text is byte-for-byte the former
+        // panic message, naming both slots.
+        let refusal = AcceptSlotRefusal::Accept {
+            recorded: 4,
+            lowest_free: 3,
+        };
+        assert_eq!(
+            refusal.to_string(),
+            format!("{ACCEPT_SLOT_REFUSAL}: accept recorded 4, lowest free 3")
+        );
+        // The held-by-stand-in form is the same refusal by type, with the
+        // former panic text on a real stand-in descriptor.
+        let stand_in = eventfd(ACCEPT_STAND_IN_COUNT);
+        let held = slot_divergence_error::<PtraceHost, ()>(
+            &DescriptorAccess::task(&(), pid(), pid()),
+            stand_in.as_raw_fd(),
+            9,
+        );
+        let inner = match held {
+            Error::Tool(inner) => inner,
+            other => panic!("held slot must refuse as a tool error, got {other:?}"),
+        };
+        assert!(inner.is::<AcceptSlotRefusal>(), "{inner:#}");
+        assert_eq!(
+            format!("{inner}"),
+            AcceptSlotRefusal::HeldByStandIn {
+                slot: stand_in.as_raw_fd(),
+                lowest_free: 9
+            }
+            .to_string()
+        );
+        // The generic divergence carries the slot name: same non-panic transport,
+        // never the typed refusal.
+        let placeholder = eventfd(0);
+        let generic = slot_divergence_error::<PtraceHost, ()>(
+            &DescriptorAccess::task(&(), pid(), pid()),
+            placeholder.as_raw_fd(),
+            9,
+        );
+        let inner = match generic {
+            Error::Tool(inner) => inner,
+            other => panic!("generic divergence must be a tool error, got {other:?}"),
+        };
+        assert!(!inner.is::<AcceptSlotRefusal>(), "{inner:#}");
+        assert!(is_generic(&format!("{inner}")), "{inner:#}");
+    }
+
+    #[test]
+    fn replacing_a_stand_in_refuses_by_name() {
+        let stand_in = eventfd(ACCEPT_STAND_IN_COUNT);
+        let ordinary = eventfd(0);
+        let panic = std::panic::catch_unwind(|| {
+            refuse_stand_in_replacement::<PtraceHost, ()>(
+                &DescriptorAccess::task(&(), pid(), pid()),
+                "dup2",
+                ordinary.as_raw_fd(),
+                stand_in.as_raw_fd(),
+            )
+        });
+        let message = *panic.unwrap_err().downcast::<String>().unwrap();
+        assert!(message.starts_with(SLOT_REFUSAL), "{message}");
+        // An ordinary target passes, and so does a dup2 onto its own slot.
+        refuse_stand_in_replacement::<PtraceHost, ()>(
+            &DescriptorAccess::task(&(), pid(), pid()),
+            "dup3",
+            stand_in.as_raw_fd(),
+            ordinary.as_raw_fd(),
+        );
+        refuse_stand_in_replacement::<PtraceHost, ()>(
+            &DescriptorAccess::task(&(), pid(), pid()),
+            "dup2",
+            stand_in.as_raw_fd(),
+            stand_in.as_raw_fd(),
+        );
     }
 
     #[test]
@@ -4749,8 +5872,11 @@ mod accept_stand_in_tests {
         let placeholder = eventfd(0);
         let (reader, _writer) = nix::unistd::pipe().unwrap();
         for fd in [placeholder.as_raw_fd(), reader.as_raw_fd(), -1] {
-            assert!(!holds_accept_stand_in(pid(), fd));
-            assert!(is_generic(&slot_divergence_message(pid(), fd, 9)));
+            assert!(!holds_accept_stand_in::<PtraceHost, ()>(
+                &DescriptorAccess::task(&(), pid(), pid()),
+                fd
+            ));
+            assert!(is_generic(&divergence_text(fd, 9)));
         }
     }
 
@@ -4763,12 +5889,170 @@ mod accept_stand_in_tests {
         // Linux usually hands the freed id straight back out. Whether or not
         // it did here, the new placeholder must not read as a stand-in.
         let _reused = eventfd_id(placeholder.as_raw_fd()) == stand_in_id;
-        assert!(!holds_accept_stand_in(pid(), placeholder.as_raw_fd()));
-        assert!(is_generic(&slot_divergence_message(
-            pid(),
-            placeholder.as_raw_fd(),
-            9
-        )));
+        assert!(!holds_accept_stand_in::<PtraceHost, ()>(
+            &DescriptorAccess::task(&(), pid(), pid()),
+            placeholder.as_raw_fd()
+        ));
+        assert!(is_generic(&divergence_text(placeholder.as_raw_fd(), 9)));
+    }
+
+    /// A guest whose injected `eventfd2` lands in a scripted slot, so the
+    /// production reservation path can be driven without a traced task.
+    /// Everything the reservation path never touches panics by name.
+    struct SlotGuest {
+        config: detcore::Config,
+        thread: ReplayerThreadState,
+        placeholder: i64,
+        closes: u32,
+    }
+
+    struct UnusedStack;
+    struct UnusedStackGuard;
+    impl Drop for UnusedStackGuard {
+        fn drop(&mut self) {}
+    }
+    impl Stack for UnusedStack {
+        type StackGuard = UnusedStackGuard;
+        fn size(&self) -> usize {
+            panic!("slot reservation needs no scratch stack")
+        }
+        fn capacity(&self) -> usize {
+            panic!("slot reservation needs no scratch stack")
+        }
+        fn push<'a, T>(&mut self, _: T) -> reverie::syscalls::Addr<'a, T> {
+            panic!("slot reservation needs no scratch stack")
+        }
+        fn reserve<'a, T>(&mut self) -> AddrMut<'a, T> {
+            panic!("slot reservation needs no scratch stack")
+        }
+        fn commit(self) -> Result<Self::StackGuard, Errno> {
+            panic!("slot reservation needs no scratch stack")
+        }
+    }
+
+    #[reverie::tool]
+    impl reverie::GlobalRPC<detcore::GlobalState> for SlotGuest {
+        async fn send_rpc(
+            &self,
+            _message: <detcore::GlobalState as GlobalTool>::Request,
+        ) -> <detcore::GlobalState as GlobalTool>::Response {
+            panic!("slot reservation sends no RPC")
+        }
+
+        fn config(&self) -> &detcore::Config {
+            &self.config
+        }
+    }
+
+    #[reverie::tool]
+    impl Guest<Replayer> for SlotGuest {
+        type Memory = reverie::syscalls::LocalMemory;
+        type Stack = UnusedStack;
+        fn pid(&self) -> Pid {
+            Pid::from_raw(std::process::id() as i32)
+        }
+        fn tid(&self) -> Pid {
+            Pid::from_raw(std::process::id() as i32)
+        }
+        fn ppid(&self) -> Option<Pid> {
+            None
+        }
+        fn memory(&self) -> reverie::syscalls::LocalMemory {
+            reverie::syscalls::LocalMemory::new()
+        }
+        fn thread_state(&self) -> &ReplayerThreadState {
+            &self.thread
+        }
+        fn thread_state_mut(&mut self) -> &mut ReplayerThreadState {
+            &mut self.thread
+        }
+        async fn regs(&mut self) -> libc::user_regs_struct {
+            panic!("slot reservation needs no registers")
+        }
+        async fn stack(&mut self) -> UnusedStack {
+            panic!("slot reservation needs no scratch stack")
+        }
+        async fn daemonize(&mut self) {
+            panic!("slot reservation must not daemonize")
+        }
+        async fn inject<S: SyscallInfo>(&mut self, call: S) -> Result<i64, Errno> {
+            match call.number() {
+                Sysno::eventfd2 => Ok(self.placeholder),
+                Sysno::close => {
+                    self.closes += 1;
+                    Ok(0)
+                }
+                other => panic!("slot reservation injected unexpected {other:?}"),
+            }
+        }
+        async fn tail_inject<S: SyscallInfo>(&mut self, _: S) -> reverie::Never {
+            panic!("slot reservation is not tail-injected")
+        }
+        fn set_timer(&mut self, _: reverie::TimerSchedule) -> Result<(), Error> {
+            panic!("no timer is configured")
+        }
+        fn set_timer_precise(&mut self, _: reverie::TimerSchedule) -> Result<(), Error> {
+            panic!("no timer is configured")
+        }
+        fn read_clock(&mut self) -> Result<u64, Error> {
+            panic!("no PMU clock is configured")
+        }
+    }
+
+    fn slot_guest(placeholder: i64) -> (Replayer, SlotGuest, tempfile::TempDir) {
+        let data = tempfile::tempdir().expect("replay data dir");
+        let writer = crate::event_stream::EventWriter::create(
+            data.path(),
+            &crate::event_stream::EventStreamId::root(),
+        )
+        .expect("create root event stream");
+        drop(writer);
+        let config = detcore::Config {
+            replay_data: Some(data.path().to_path_buf()),
+            ..Default::default()
+        };
+        let tool = <Replayer as Tool>::new(pid(), &config);
+        let thread =
+            <Replayer as Tool>::init_thread_state(&tool, Tid::from_raw(pid().as_raw()), None);
+        let guest = SlotGuest {
+            config,
+            thread,
+            placeholder,
+            closes: 0,
+        };
+        (tool, guest, data)
+    }
+
+    #[tokio::test]
+    async fn reserve_accept_stand_in_refuses_a_mismatched_slot_by_name() {
+        // Mismatch: accept recorded 4, the placeholder lands in 3. The
+        // production arm must return the typed refusal (never panic) and
+        // close the stray placeholder.
+        let (tool, mut guest, _data) = slot_guest(3);
+        let refused = tool
+            .reserve_accept_stand_in(&mut guest, 4, false)
+            .await
+            .expect_err("a mismatched accept slot must refuse");
+        let Error::Tool(inner) = refused else {
+            panic!("mismatch must refuse as a tool error, got {refused:?}");
+        };
+        let refusal = inner
+            .downcast_ref::<AcceptSlotRefusal>()
+            .expect("the refusal keeps its type for classification");
+        assert_eq!(
+            *refusal,
+            AcceptSlotRefusal::Accept {
+                recorded: 4,
+                lowest_free: 3
+            }
+        );
+        assert_eq!(guest.closes, 1, "the stray placeholder is closed");
+        // Control: the placeholder lands in the recorded slot.
+        let (tool, mut guest, _data) = slot_guest(4);
+        tool.reserve_accept_stand_in(&mut guest, 4, false)
+            .await
+            .expect("a matching accept slot reserves");
+        assert_eq!(guest.closes, 0, "nothing is closed on a match");
     }
 
     fn eventfd_id(fd: libc::c_int) -> Option<String> {
@@ -4799,11 +6083,12 @@ mod shutdown_replay_tests {
         };
         let (reader, _writer) = nix::unistd::pipe().unwrap();
 
-        assert!(fd_is_unix_socket(pid, left.as_raw_fd()).unwrap());
-        assert!(fd_is_unix_socket(pid, right.as_raw_fd()).unwrap());
-        assert!(!fd_is_unix_socket(pid, tcp.as_raw_fd()).unwrap());
-        assert!(!fd_is_unix_socket(pid, reader.as_raw_fd()).unwrap());
-        assert!(fd_is_unix_socket(pid, -1).is_err());
+        let access = DescriptorAccess::<PtraceHost, ()>::task(&(), pid, pid);
+        assert!(fd_is_unix_socket::<PtraceHost, ()>(&access, left.as_raw_fd()).unwrap());
+        assert!(fd_is_unix_socket::<PtraceHost, ()>(&access, right.as_raw_fd()).unwrap());
+        assert!(!fd_is_unix_socket::<PtraceHost, ()>(&access, tcp.as_raw_fd()).unwrap());
+        assert!(!fd_is_unix_socket::<PtraceHost, ()>(&access, reader.as_raw_fd()).unwrap());
+        assert!(fd_is_unix_socket::<PtraceHost, ()>(&access, -1).is_err());
     }
 
     #[test]

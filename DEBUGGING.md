@@ -188,14 +188,18 @@ could not serve: one whose `--gdbserver` would be refused (with
 `--backend=liteinst` or `--backend=kvm`, for example), one with `--verify` (which runs the
 program twice, and the adapter serves one session), `--namespace-only`
 (which has no GDB server) or `--image` (whose program lives in the image),
-`--gdbserver-port=0` (it must know the port to give the debugger), and an
-address that does not parse or cannot be listened on. A program that does not exist is reported
+and an address that does not parse or cannot be listened on. A program that does not exist is reported
 as in any run, with status 127, and other refusals of the run come before
 any complaint about a missing `hermit-dap`.
 
 `hermit run` binds the address itself and supervises two children: the run,
 and, once the run's GDB server listens, `hermit-dap`, to which it hands the
-listening socket. `hermit-dap` runs beside `hermit`, outside the guest; the
+listening socket. With `--gdbserver-port=0` the run binds a port the system
+picks and reports it to `hermit run`, which names that port in the attach
+request; no port is chosen first and released, for another process to take
+before the run binds it. A report from any other process, a report that names
+no port, or no report within 60 s ends the run, and `hermit run` fails naming
+which. `hermit-dap` runs beside `hermit`, outside the guest; the
 program waits for the client's `attach` before its first instruction.
 `--dap-gdb PATH` chooses the GDB the adapter runs.
 
@@ -241,7 +245,15 @@ With `--replay ID`, `hermit-dap` starts and manages
 `hermit replay ID --serve-only` itself, advertises `supportsStepBack`, and
 implements DAP `stepBack` and `reverseContinue`. `--data-dir DIR` and
 `--gdbserver-port PORT` (default 1234) are passed to that replay, and the
-client's `attach` request names that port as its `target`.
+client's `attach` request names that port as its `target`. With
+`--gdbserver-port 0`, each replay, the first and every one a reverse request
+starts again, binds a port the system picks and reports it to `hermit-dap`,
+which aims GDB at it; no port is chosen first and released. `hermit-dap` then
+names the first replay's port on its stderr before the client's `attach`
+(`hermit-dap: managed replay serves its gdbserver on 127.0.0.1:PORT; its attach
+request needs "target": "127.0.0.1:PORT"`), and `hermit replay --dap-listen`
+names only the `program`. A report that does not come, comes from another
+process, or names no port, fails the session with its reason.
 
 The shortest way to start such a session is from `hermit replay`:
 

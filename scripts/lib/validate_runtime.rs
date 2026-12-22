@@ -1897,7 +1897,7 @@ pub fn enter_cleanup_critical_section() {
 // ------------------------------------------------------------------ self-test
 
 /// The whole-run CPU account against the shapes measured at c4de94bb (validate
-/// claude-coord-c4de94bb16b3-...-54695dd8): getrusage 7,465 s, the 100 nodes'
+/// run c4de94bb16b3-...-54695dd8): getrusage 7,465 s, the 100 nodes'
 /// cgroups 18,900 s, validate-lock's COST ACTUAL 23,559 s.
 pub fn whole_run_cpu_self_test() -> Result<(), String> {
     let stat = "usage_usec 30146781\nuser_usec 20000000\nsystem_usec 10146781\nnr_periods 0\n";
@@ -2186,7 +2186,7 @@ pub fn self_test() -> Result<String, String> {
             ));
         }
     }
-    // User-bus fixture leak (dh-u9f0w): the planted refusal line must only
+    // User-bus fixture leak: the planted refusal line must only
     // classify when it is the terminal detail. (a) fixture + bracket success
     // + a later real SELF-TEST FAILED is a product failure, not a non-run.
     let leaked_fixture = "Failed to connect to user scope bus via local transport: \

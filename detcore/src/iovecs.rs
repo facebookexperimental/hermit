@@ -151,6 +151,8 @@ mod tests {
     use std::io::IoSlice;
     use std::io::IoSliceMut;
 
+    use reverie::syscalls::RemoteIoVec;
+
     use super::*;
 
     struct ArrayMemory {
@@ -170,11 +172,37 @@ mod tests {
     }
 
     impl MemoryAccess for ArrayMemory {
-        fn read_vectored(&self, _: &[IoSlice], _: &mut [IoSliceMut]) -> Result<usize, Errno> {
+        const NUMERIC_VECTORED: bool = true;
+
+        fn read_vectored(
+            &self,
+            read_from: &[IoSlice],
+            write_to: &mut [IoSliceMut],
+        ) -> Result<usize, Errno> {
+            reverie::syscalls::read_vectored_by_number(self, read_from, write_to)
+        }
+
+        fn write_vectored(
+            &mut self,
+            read_from: &[IoSlice],
+            write_to: &mut [IoSliceMut],
+        ) -> Result<usize, Errno> {
+            reverie::syscalls::write_vectored_by_number(self, read_from, write_to)
+        }
+
+        fn read_remote_vectored(
+            &self,
+            _: &[RemoteIoVec],
+            _: &mut [IoSliceMut],
+        ) -> Result<usize, Errno> {
             panic!("import must use reads that honor user protections")
         }
 
-        fn write_vectored(&mut self, _: &[IoSlice], _: &mut [IoSliceMut]) -> Result<usize, Errno> {
+        fn write_remote_vectored(
+            &mut self,
+            _: &[IoSlice],
+            _: &[RemoteIoVec],
+        ) -> Result<usize, Errno> {
             panic!("import must not write memory")
         }
 

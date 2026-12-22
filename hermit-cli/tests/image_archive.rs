@@ -612,9 +612,10 @@ fn stderr_of(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-/// The single materialized rootfs under a per-test XDG cache.
+/// The single materialized rootfs under a per-test XDG cache. Local images'
+/// trees live in their own cache directory, `oci-rootfs-local`.
 fn find_rootfs(cache: &Path) -> PathBuf {
-    let base = cache.join("hermit").join("oci-rootfs");
+    let base = cache.join("hermit").join("oci-rootfs-local");
     let mut rootfs_dirs: Vec<PathBuf> = std::fs::read_dir(&base)
         .unwrap_or_else(|e| panic!("cache base {} unreadable: {e}", base.display()))
         .filter_map(|entry| entry.ok().map(|e| e.path().join("rootfs")))

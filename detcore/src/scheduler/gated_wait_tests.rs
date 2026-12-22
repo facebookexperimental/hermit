@@ -120,7 +120,7 @@ fn park(scheduler: &mut Scheduler, thread: DetTid, kind: Kind, mask: u64) {
                     pid: thread.as_raw(),
                     tid: thread.as_raw(),
                 });
-            scheduler.sleep_futex_waiter(&thread, futex, None, u32::MAX, watch);
+            scheduler.sleep_futex_waiter(&thread, futex, None, u32::MAX, watch, None);
         }
     }
 }
@@ -341,7 +341,13 @@ fn grant(scheduler: &mut Scheduler, thread: DetTid, rid: &ResourceID) -> Result<
         scheduler.runqueue_push_back(thread);
     }
     assert_eq!(scheduler.run_queue.tentative_pop_tid(thread), Some(thread));
-    scheduler.block_for_one_resource(thread, rid, &Permission::RW, None, None, &Ivar::new())
+    scheduler.block_for_one_resource(
+        thread,
+        rid,
+        &Permission::RW,
+        BlockingRequest::new(None, None),
+        &Ivar::new(),
+    )
 }
 
 /// D44's committed-state query (A5 step 3c.1c): for each kernel-run

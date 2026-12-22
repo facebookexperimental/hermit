@@ -84,6 +84,16 @@ pub enum FailureKind {
     /// run was unwound and finished, rather than through the outcome's status,
     /// which it exits with when its backend cannot unwind the guest.
     TerminalOutcome(detcore::TerminalOutcome),
+    /// A replay ended with the replayer's named divergence
+    /// ([`hermit_replay::NamedDivergence`]): the child printed the
+    /// `ERROR HERMIT_REPLAY_DESYNC` line and unwound the replay, removing its
+    /// root. The divergence used to end the child with
+    /// `std::process::exit(125)`, which the parent reported as a container
+    /// child that exited 125, and the parent still reports it that way, so
+    /// that what callers and verification records see is unchanged: its class
+    /// line still says the child exited unexpectedly, although the child
+    /// reported the divergence.
+    NamedDivergence,
 }
 
 /// ⚠️ THE `kind` FIELD IS THE THIRD AND LAST OF ONE CHAIN OF FLATTENINGS.
@@ -221,11 +231,13 @@ fn is_policy_refusal(err: &Error) -> bool {
             || cause.is::<detcore::preemptions::RecordAdmissionRefusal>()
             || cause.is::<detcore::preemptions::RecordFormatRefusal>()
             || cause.is::<detcore::ChosenBinaryInputRefusal>()
+            || cause.is::<detcore::ReplayConfigurationRefusal>()
             || cause.is::<detcore::PidfdSelfQualificationRefusal>()
             || cause.is::<detcore::TerminalReplayRefusal>()
             || cause.is::<detcore::PriorityHistoryRefusal>()
             || cause.is::<detcore::UntrapPassthroughRefusal>()
             || cause.is::<detcore::ReplayDepartureError>()
+            || cause.is::<hermit_replay::AcceptSlotRefusal>()
             || cause.is::<reverie_ptrace::UntracedStubSyscall>()
             || is_restart_policy_refusal(cause)
             || is_chosen_root_id_taken(cause)
@@ -429,6 +441,11 @@ fn classify_unwrapped(error: &Error) -> FailureKind {
         FailureKind::PolicyRefusal
     } else if error.downcast_ref::<crate::GuestTimedOut>().is_some() {
         FailureKind::RunTimeout
+    } else if error
+        .downcast_ref::<hermit_replay::NamedDivergence>()
+        .is_some()
+    {
+        FailureKind::NamedDivergence
     } else if let Some(ended) = error.downcast_ref::<crate::SchedulerEndedRun>() {
         FailureKind::TerminalOutcome(ended.outcome)
     } else if error.downcast_ref::<crate::BackendRunFailure>().is_some() {
@@ -565,6 +582,31 @@ mod tests {
         ));
     }
 
+    /// The replayer's named divergence is a ptrace run's primary failure, as
+    /// its handler returns it inside reverie's `Tool` error, and keeps its
+    /// own kind there and when it reaches the container boundary bare.
+    #[test]
+    fn a_named_replay_divergence_keeps_its_kind_as_the_runs_primary() {
+        let divergence = || {
+            anyhow::Error::new(hermit_replay::NamedDivergence::new(
+                "thread=3 event=41 expected=replayed directory creation".to_owned(),
+            ))
+        };
+        assert_eq!(
+            classify_ptrace_primary(&reverie::Error::Tool(divergence())),
+            FailureKind::NamedDivergence
+        );
+        assert_eq!(
+            SerializableError::from(divergence()).kind(),
+            FailureKind::NamedDivergence
+        );
+        // Another tool error stays the generic kind.
+        assert_eq!(
+            classify_ptrace_primary(&reverie::Error::Tool(anyhow::anyhow!("other"))),
+            FailureKind::Error
+        );
+    }
+
     #[test]
     fn record_format_refusal_keeps_its_kind_through_context_and_reverie() {
         use detcore::preemptions::RecordFormatRefusal;
@@ -621,6 +663,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn replay_accept_slot_refusal_classifies_as_policy_refusal() {
+        // #566: the replayer's typed descriptor-slot refusal is a policy
+        // refusal (exit 122), never a panic or an internal failure, and
+        // the classification is by type, not by matching its prose.
+        let refusal = hermit_replay::AcceptSlotRefusal::Accept {
+            recorded: 4,
+            lowest_free: 3,
+        };
+        let tool_error = Error::new(reverie::Error::Tool(Error::new(refusal)));
+        assert_eq!(
+            SerializableError::from(tool_error).kind(),
+            FailureKind::PolicyRefusal
+        );
+        let prose = Error::msg(refusal.to_string());
+        assert_eq!(SerializableError::from(prose).kind(), FailureKind::Error);
     }
 
     #[test]
@@ -1070,6 +1130,41 @@ mod tests {
         assert_eq!(serialized.kind(), FailureKind::PolicyRefusal);
         assert!(
             serialized.error.contains("self sentinel -10001"),
+            "{}",
+            serialized.error
+        );
+    }
+
+    /// The replay tool's refusal of a configuration that is not a replay
+    /// configuration (`hermit_replay::spawn_tracer`), and a record or replay
+    /// tool's typed refusal of an event with its reason
+    /// (`detcore::unserviceable_operation_error`), are policy refusals,
+    /// through ptrace's Tool wrapper and across the container boundary.
+    #[test]
+    fn replay_configuration_and_event_refusals_are_policy_refusals() {
+        let configuration =
+            || reverie::Error::Tool(Error::new(detcore::ReplayConfigurationRefusal));
+        let event = || {
+            detcore::unserviceable_operation_error(
+                reverie::syscalls::Sysno::ioctl,
+                "a successful TIOCLINUX cannot be replayed",
+            )
+        };
+        for primary in [configuration(), event()] {
+            assert_eq!(
+                classify_ptrace_primary(&primary),
+                FailureKind::PolicyRefusal,
+                "{primary}"
+            );
+        }
+        for primary in [configuration(), event()] {
+            let wrapped = Error::new(primary).context("the ptrace backend failed");
+            assert_eq!(classify_unwrapped(&wrapped), FailureKind::PolicyRefusal);
+        }
+        let serialized = SerializableError::from(Error::new(event()));
+        assert_eq!(serialized.kind(), FailureKind::PolicyRefusal);
+        assert!(
+            serialized.error.contains("TIOCLINUX"),
             "{}",
             serialized.error
         );

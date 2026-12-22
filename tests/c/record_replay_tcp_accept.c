@@ -211,6 +211,34 @@ static int accept_round(
       peer_len != sizeof peer || strcmp(host, "127.0.0.1") != 0;
 }
 
+/*
+ * Accepts one connection, echoes, then opens /dev/null in the same thread
+ * while the accepted descriptor is still open. Replay tests rewrite the
+ * recorded open descriptor onto the accepted descriptor's slot to force
+ * the open-route slot refusal deterministically.
+ */
+static int open_after_accept_round(
+    int listener,
+    const struct sockaddr_in* server) {
+  pid_t pid = spawn_client(server);
+  if (pid < 0) {
+    return 1;
+  }
+  int conn = accept(listener, NULL, NULL);
+  ssize_t got = conn < 0 ? -1 : echo(conn, 0);
+  int failed = wait_for(pid);
+  int opened = conn < 0 ? -1 : open("/dev/null", O_RDONLY);
+  printf("server open-after-accept: echoed=%zd conn=%d opened=%d\n", got,
+         conn, opened);
+  if (opened >= 0) {
+    close(opened);
+  }
+  if (conn >= 0) {
+    close(conn);
+  }
+  return failed || got != 4 || conn < 0 || opened < 0 || opened == conn;
+}
+
 static int accept4_round(
     const char* self,
     int listener,
@@ -317,6 +345,11 @@ int main(int argc, char** argv) {
       getsockname(listener, (struct sockaddr*)&server, &server_len) != 0) {
     fprintf(stderr, "listener: %s\n", strerror(errno));
     return 2;
+  }
+  if (argc == 2 && strcmp(argv[1], "open-after-accept") == 0) {
+    int failed = open_after_accept_round(listener, &server);
+    close(listener);
+    return failed ? 16 : 0;
   }
   int failed = accept_round(argv[0], listener, &server);
   failed |= accept4_round(argv[0], listener, &server);

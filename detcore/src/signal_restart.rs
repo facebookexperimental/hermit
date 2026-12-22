@@ -20,56 +20,18 @@
 //! same return sees the result the first one left (`-EINTR`, or the call's
 //! number to run again), which is no longer a restart code.
 
-/// The kernel's private restart codes, as negative results
-/// (include/linux/errno.h v6.12 lines 14-18,
-/// <https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/include/linux/errno.h?h=v6.12#n14>).
-pub const ERESTARTSYS: i64 = -512;
-/// See [`ERESTARTSYS`].
-pub const ERESTARTNOINTR: i64 = -513;
-/// See [`ERESTARTSYS`].
-pub const ERESTARTNOHAND: i64 = -514;
-/// See [`ERESTARTSYS`].
-pub const ERESTART_RESTARTBLOCK: i64 = -516;
-
-/// What the guest's syscall does once the caught signal's frame is built.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CaughtSignalReturn {
-    /// The call returns this raw result to the guest: `-EINTR` in place of a
-    /// restart code, or the call's own result, which is not one.
-    Returns(i64),
-    /// The call runs again once the handler returns: the result register
-    /// holds the syscall's number again and the instruction pointer moves
-    /// back over the `syscall` instruction, so the guest executes it again.
-    Restarts,
-}
-
-/// The syscall's outcome when a caught signal whose action has `sa_flags` is
-/// delivered at its return with raw result `result` (an errno as its
-/// negative): Linux's `handle_signal`, arch/x86/kernel/signal.c v6.12 lines
-/// 264-282,
-/// <https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/arch/x86/kernel/signal.c?h=v6.12#n264>:
-/// - `-ERESTART_RESTARTBLOCK` and `-ERESTARTNOHAND` return `-EINTR`;
-/// - `-ERESTARTSYS` returns `-EINTR` without `SA_RESTART`, and restarts
-///   with it;
-/// - `-ERESTARTNOINTR` restarts, whatever the flags;
-/// - any other result is returned as it is.
-///
-/// Only for the first caught delivery at the return. With no handler at all,
-/// the kernel restarts instead (lines 343-357): `-ERESTARTNOHAND`,
-/// `-ERESTARTSYS` and `-ERESTARTNOINTR` run the same call again, and
-/// `-ERESTART_RESTARTBLOCK` runs `restart_syscall` (lines 353-356), not the
-/// same call. Neither that case nor a default-fatal delivery, which ends the
-/// process, comes here.
-pub fn caught_signal_return(result: i64, sa_flags: u64) -> CaughtSignalReturn {
-    const EINTR: i64 = -(libc::EINTR as i64);
-    let sa_restart = libc::SA_RESTART as u32 as u64;
-    match result {
-        ERESTART_RESTARTBLOCK | ERESTARTNOHAND => CaughtSignalReturn::Returns(EINTR),
-        ERESTARTSYS if sa_flags & sa_restart == 0 => CaughtSignalReturn::Returns(EINTR),
-        ERESTARTSYS | ERESTARTNOINTR => CaughtSignalReturn::Restarts,
-        other => CaughtSignalReturn::Returns(other),
-    }
-}
+/// The table itself lives in Reverie's signal crate, which reexports it as
+/// `reverie::signal_restart`, so the executor that ends a wait and the
+/// backend that writes the registers read one copy of Linux's rows rather
+/// than two that could drift. This module keeps Detcore's own account of
+/// when it applies them, above, and the tests below pin every row through
+/// this path.
+pub use reverie::signal_restart::CaughtSignalReturn;
+pub use reverie::signal_restart::ERESTART_RESTARTBLOCK;
+pub use reverie::signal_restart::ERESTARTNOHAND;
+pub use reverie::signal_restart::ERESTARTNOINTR;
+pub use reverie::signal_restart::ERESTARTSYS;
+pub use reverie::signal_restart::caught_signal_return;
 
 #[cfg(test)]
 mod tests {

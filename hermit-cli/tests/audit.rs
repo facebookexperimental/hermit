@@ -17,8 +17,20 @@
 //! from /dev/urandom, printed in hex), `cat:P` (file bytes to stdout, NULs
 //! as `\0` text), `splice:P` (file bytes to stdout raw, through splice),
 //! `stat:P` (`st_dev st_ino`, or the errno), `lsdir:P` (entry names, one
-//! per line), `sleep:N` (nanosleep N seconds) and `exit:N`. Each test has
-//! its own `XDG_CACHE_HOME`, so no test sees another's image trees.
+//! per line), `sleep:N` (nanosleep N seconds), `acl:P` (sets an access ACL
+//! on P, silently; `acl-failed` on stderr if it cannot), `cap:P` (sets a
+//! file capability on P, silently; `cap-failed` on stderr if it cannot) and
+//! `exit:N`. Each test has its own `XDG_CACHE_HOME`, so no test sees
+//! another's image trees.
+//!
+//! Every test but the refusals that come before any guest
+//! (`unauditable_options_and_stdin_are_refused_by_name`,
+//! `bisect_refuses_audit_by_name`; `hermit analyze` is covered by a unit
+//! test) runs an audited guest, which
+//! needs CPUID faulting and an exact branch counter: on a host without the
+//! counter, `--audit` refuses the run, because the preemption timer would be
+//! an input drawn from the host. The validate DAG runs only those two where
+//! the hosts have no counter (`test.hermit_integration_on_host`).
 
 #[path = "common/hermit_binary.rs"]
 mod hermit_test;
@@ -33,6 +45,7 @@ use std::process::Stdio;
 use std::sync::OnceLock;
 
 use detcore_model::HERMIT_POLICY_REFUSAL_EXIT;
+use hermit_test::test_skip;
 
 static GUEST: OnceLock<PathBuf> = OnceLock::new();
 
@@ -45,6 +58,32 @@ static inline long sys3(long n, long a, long b, long c) {
                      : "rcx", "r11", "memory");
     return ret;
 }
+static inline long sys5(long n, long a, long b, long c, long d, long e) {
+    long ret;
+    register long r10 __asm__("r10") = d;
+    register long r8 __asm__("r8") = e;
+    __asm__ volatile("syscall" : "=a"(ret)
+                     : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
+/* An access ACL beyond the mode bits (user:0:r-- and a mask), in the
+ * posix_acl_xattr format, version 2: the kernel keeps it as an attribute. */
+static const unsigned char acl[44] = {
+    2, 0, 0, 0,
+    0x01, 0, 6, 0, 0xff, 0xff, 0xff, 0xff,
+    0x02, 0, 4, 0, 0, 0, 0, 0,
+    0x04, 0, 4, 0, 0xff, 0xff, 0xff, 0xff,
+    0x10, 0, 4, 0, 0xff, 0xff, 0xff, 0xff,
+    0x20, 0, 4, 0, 0xff, 0xff, 0xff, 0xff,
+};
+/* A file capability, vfs_cap_data revision 2: cap_net_bind_service (10)
+ * permitted, nothing inheritable, not effective. */
+static const unsigned char fcap[20] = {
+    0, 0, 0, 2,
+    0, 4, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+};
 static u64 slen(const char *s) { u64 n = 0; while (s[n] != '\0') n++; return n; }
 static void put(long fd, const char *s, u64 n) {
     while (n > 0) { long w = sys3(1, fd, (long)s, (long)n); if (w <= 0) return; s += w; n -= (u64)w; }
@@ -190,6 +229,17 @@ void guest_main(long *stack) {
             do_sleep(parse(a + 6));
         } else if (has_prefix(a, "exit:")) {
             status = parse(a + 5);
+        } else if (has_prefix(a, "acl:")) {
+            /* setxattr(path, "system.posix_acl_access", acl, 44, 0): silent
+             * when it works, so that leaving it out changes nothing else. */
+            long r = sys5(188, (long)(a + 4), (long)"system.posix_acl_access", (long)acl,
+                          (long)sizeof(acl), 0);
+            if (r < 0) put(2, "acl-failed\n", 11);
+        } else if (has_prefix(a, "cap:")) {
+            /* setxattr(path, "security.capability", fcap, 20, 0), silent. */
+            long r = sys5(188, (long)(a + 4), (long)"security.capability", (long)fcap,
+                          (long)sizeof(fcap), 0);
+            if (r < 0) put(2, "cap-failed\n", 11);
         }
     }
     sys3(231, status, 0, 0);
@@ -252,8 +302,21 @@ fn write_blob(root: &Path, bytes: &[u8]) -> String {
 
 /// An `oci-dir` image whose one layer holds `/bin/guest` and the empty
 /// directories `/srv` and, when `outbox` is given, `/outbox` with those
-/// files in it.
+/// files in it. Its config runs `/bin/guest` by default (`Cmd`).
 fn write_image(root: &Path, outbox: Option<&[(&str, &[u8])]>) {
+    write_image_with_config(
+        root,
+        outbox,
+        serde_json::json!({"Env": ["PATH=/bin"], "Cmd": ["/bin/guest"]}),
+    );
+}
+
+/// [`write_image`] with `run_config` as the image config's `config`.
+fn write_image_with_config(
+    root: &Path,
+    outbox: Option<&[(&str, &[u8])]>,
+    run_config: serde_json::Value,
+) {
     let guest = std::fs::read(guest_binary()).unwrap();
     let mut builder = tar::Builder::new(Vec::new());
     let mut add = |path: &str, kind: tar::EntryType, mode: u32, data: &[u8]| {
@@ -288,7 +351,7 @@ fn write_image(root: &Path, outbox: Option<&[(&str, &[u8])]>) {
     let config = serde_json::to_vec(&serde_json::json!({
         "architecture": "amd64",
         "os": "linux",
-        "config": {"Env": ["PATH=/bin"], "Cmd": ["/bin/guest"]},
+        "config": run_config,
         "rootfs": {"type": "layers", "diff_ids": [format!("sha256:{}", sha256_hex(&layer))]},
     }))
     .unwrap();
@@ -588,6 +651,24 @@ fn an_audited_run_records_its_output_and_reproduces() {
     let execution = read_json(&scratch.record.join("execution.json"));
     assert_eq!(execution["schema"], "hermit-step-execution/v1");
     assert_eq!(execution["step"], step_id);
+    // Where the image was is a fact of this execution, never of the shared
+    // record, which names the image by content.
+    let locator = format!("oci-dir:{}", scratch.image.display());
+    assert_eq!(execution["image_locator"], locator.as_str());
+    assert!(
+        !text(&step_bytes).contains(&scratch.image.display().to_string()),
+        "step.json names the image's host path: {}",
+        text(&step_bytes)
+    );
+    assert!(step["inputs"]["run"].get("image").is_none(), "{step}");
+    assert_eq!(step["image"]["source"], "oci-dir");
+    // The epoch, given here through HERMIT_EPOCH, is recorded and printed in
+    // one spelling.
+    assert_eq!(step["inputs"]["run"]["epoch"], "2026-01-01T00:00:00Z");
+    assert!(
+        stderr.contains("epoch 2026-01-01T00:00:00Z (given)"),
+        "{stderr}"
+    );
 
     let reproduced = reproduce_with(&scratch, hermit_test::hermit_binary());
     assert_eq!(
@@ -1300,6 +1381,139 @@ fn reproduce_into_an_existing_record_is_refused_and_writes_no_verdict() {
     assert_eq!(snapshot(&scratch.record), before);
 }
 
+/// A record directory whose `reproductions` is a symbolic link to another
+/// directory is refused before any rerun, and the link's target gains
+/// nothing: the rerun's record is never written outside the record
+/// directory. Control: with the link removed, the same record reproduces into
+/// its own `reproductions/1`.
+#[test]
+fn a_symlinked_reproductions_directory_is_refused_and_its_target_gains_nothing() {
+    let scratch = scratch(None);
+    let output = audit(&scratch, &[], &["out:hello"]);
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let elsewhere = scratch.record.parent().unwrap().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::write(
+        elsewhere.join("marker.txt"),
+        b"the reproducer's own directory\n",
+    )
+    .unwrap();
+    let link = scratch.record.join("reproductions");
+    std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+    let before = snapshot(&elsewhere);
+    let refused = reproduce_with(&scratch, hermit_test::hermit_binary());
+    assert_eq!(
+        refused.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "{}",
+        describe(&refused)
+    );
+    let stderr = text(&refused.stderr);
+    assert!(
+        stderr.contains("reproductions is a symbolic link"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("HERMIT_POLICY_REFUSAL"), "{stderr}");
+    assert!(
+        !text(&refused.stdout).contains("REPRODUCED"),
+        "{}",
+        describe(&refused)
+    );
+    assert_eq!(snapshot(&elsewhere), before);
+
+    std::fs::remove_file(&link).unwrap();
+    let reproduced = reproduce_with(&scratch, hermit_test::hermit_binary());
+    assert_eq!(
+        reproduced.status.code(),
+        Some(0),
+        "{}",
+        describe(&reproduced)
+    );
+    assert!(
+        text(&reproduced.stdout).starts_with("REPRODUCED step "),
+        "{}",
+        describe(&reproduced)
+    );
+    assert!(scratch.record.join("reproductions/1/step.json").is_file());
+    assert_eq!(snapshot(&elsewhere), before);
+}
+
+/// `hermit reproduce RECORD` under a WALL backstop of 120 s (`timeout`), so a
+/// refusal that regressed into a wait on a FIFO fails its test with exit 124
+/// instead of hanging it. A refusal takes well under a second.
+fn reproduce_bounded(scratch: &Scratch) -> Output {
+    let mut command = Command::new("timeout");
+    command
+        .args(["-k", "10", "120"])
+        .arg(hermit_test::hermit_binary())
+        .arg("reproduce")
+        .arg(&scratch.record)
+        .env("XDG_CACHE_HOME", &scratch.cache)
+        .stdin(Stdio::null());
+    hermit_test::hermit_output("hermit reproduce, bounded", &mut command)
+}
+
+fn mkfifo(path: &Path) {
+    let status = Command::new("mkfifo").arg(path).status().unwrap();
+    assert!(status.success(), "mkfifo {}: {status}", path.display());
+}
+
+/// Each of a record's files, and its objects directory, is read only as a
+/// file or directory of the record's own: one replaced by a FIFO is refused
+/// at once, by name, never waited on; step.json replaced by a symbolic link
+/// to its own bytes is refused too. No reproduction directory is made.
+/// Control: restored, the record reproduces.
+#[test]
+fn record_files_that_are_fifos_or_links_are_refused_promptly() {
+    let scratch = scratch(None);
+    let output = audit(&scratch, &[], &["out:hello"]);
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let aside = scratch.record.parent().unwrap().join("aside");
+    let refuse = |what: &str, expected: &str| {
+        let refused = reproduce_bounded(&scratch);
+        assert_eq!(
+            refused.status.code(),
+            Some(HERMIT_POLICY_REFUSAL_EXIT),
+            "{what}: {}",
+            describe(&refused)
+        );
+        let stderr = text(&refused.stderr);
+        assert!(stderr.contains(expected), "{what}: {stderr}");
+        assert!(
+            !scratch.record.join("reproductions").exists(),
+            "{what}: {}",
+            describe(&refused)
+        );
+    };
+    for (name, expected) in [
+        ("step.json", "step.json is not a regular file"),
+        ("listing.json", "listing.json is not a regular file"),
+        ("execution.json", "execution.json is not a regular file"),
+        ("objects/sha256", "objects/sha256 is not a directory"),
+    ] {
+        let path = scratch.record.join(name);
+        std::fs::rename(&path, &aside).unwrap();
+        mkfifo(&path);
+        refuse(name, expected);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&aside, &path).unwrap();
+    }
+    let step = scratch.record.join("step.json");
+    std::fs::rename(&step, &aside).unwrap();
+    std::os::unix::fs::symlink(&aside, &step).unwrap();
+    refuse("step.json as a link", "step.json is a symbolic link");
+    std::fs::remove_file(&step).unwrap();
+    std::fs::rename(&aside, &step).unwrap();
+
+    let reproduced = reproduce_with(&scratch, hermit_test::hermit_binary());
+    assert_eq!(
+        reproduced.status.code(),
+        Some(0),
+        "{}",
+        describe(&reproduced)
+    );
+}
+
 /// A record whose inputs name output options, which hermit never records,
 /// is refused before any rerun, naming each, and nothing is written: no file
 /// the options name, an existing one is left as it was, and no reproduction
@@ -1469,12 +1683,16 @@ fn unauditable_options_and_stdin_are_refused_by_name() {
     );
     assert!(!scratch.record.exists());
 
+    // `--max-timeslice=disabled` names the timer setting, so that on a host
+    // without an exact branch counter the run reaches the stdin check rather
+    // than being refused for an input drawn from the host.
     let mut command = Command::new(hermit_test::hermit_binary());
     command
         .args([
             "run".to_owned(),
             format!("--image=oci-dir:{}", scratch.image.display()),
             "--cpu-profile=x86-64-v2".to_owned(),
+            "--max-timeslice=disabled".to_owned(),
             format!("--audit={}", scratch.record.display()),
             "--".to_owned(),
             "/bin/guest".to_owned(),
@@ -1494,6 +1712,320 @@ fn unauditable_options_and_stdin_are_refused_by_name() {
         describe(&output)
     );
     assert!(!scratch.record.exists());
+}
+
+/// `hermit bisect`, whose trials apply none of `--audit`, refuses it by name
+/// before reading anything, as it refuses `--verify`.
+#[test]
+fn bisect_refuses_audit_by_name() {
+    let scratch = scratch(None);
+    let output = hermit(
+        &scratch,
+        hermit_test::hermit_binary(),
+        &[
+            "bisect".to_owned(),
+            "--good=/nonexistent/good.json".to_owned(),
+            "--bad=/nonexistent/bad.json".to_owned(),
+            "--".to_owned(),
+            format!("--audit={}", scratch.record.display()),
+            format!("--image=oci-dir:{}", scratch.image.display()),
+            "/bin/guest".to_owned(),
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "{}",
+        describe(&output)
+    );
+    assert!(
+        text(&output.stderr).contains("--audit"),
+        "{}",
+        describe(&output)
+    );
+    assert!(!scratch.record.exists());
+}
+
+/// With neither `--epoch` nor `HERMIT_EPOCH`, an audited run's clock starts
+/// at the documented default, which the record holds and the summary line
+/// prints as the default.
+#[test]
+fn the_default_epoch_is_recorded_and_printed() {
+    let scratch = scratch(None);
+    let mut command = Command::new(hermit_test::hermit_binary());
+    command
+        .args([
+            "run".to_owned(),
+            format!("--image=oci-dir:{}", scratch.image.display()),
+            "--cpu-profile=x86-64-v2".to_owned(),
+            format!("--audit={}", scratch.record.display()),
+            "--".to_owned(),
+            "/bin/guest".to_owned(),
+            "out:x".to_owned(),
+        ])
+        .env("XDG_CACHE_HOME", &scratch.cache)
+        // Removed by the command itself, so the test helpers keep it removed.
+        .env_remove("HERMIT_EPOCH")
+        .stdin(Stdio::null());
+    let output = hermit_test::hermit_output("hermit run --audit (default epoch)", &mut command);
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let step = read_json(&scratch.record.join("step.json"));
+    assert_eq!(step["inputs"]["run"]["epoch"], "2026-01-01T00:00:00Z");
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("epoch 2026-01-01T00:00:00Z (the --audit default)"),
+        "{stderr}"
+    );
+}
+
+/// The listing holds the access ACL a guest sets, so a rerun that loses it
+/// is DIFFERENT, with the ACL as the first difference: the guest's output
+/// is otherwise identical.
+#[test]
+fn an_acl_difference_makes_the_result_different() {
+    const TEST: &str = "an_acl_difference_makes_the_result_different";
+    let scratch = scratch(None);
+    let output = audit(&scratch, &[], &["write:/outbox/a:kept", "acl:/outbox/a"]);
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    if text(&output.stderr).contains("acl-failed") {
+        test_skip::record_test_skip(
+            TEST,
+            "this host's tmpfs refuses POSIX ACLs (setxattr system.posix_acl_access)",
+        );
+        return;
+    }
+    let listing = read_json(&scratch.record.join("listing.json"));
+    let entry = listing["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["path"] == "/outbox/a")
+        .unwrap();
+    assert_eq!(
+        entry["xattrs"][0][0], "system.posix_acl_access",
+        "{listing}"
+    );
+    edit_step(&scratch.record, |step| {
+        step["command"]["args"] = serde_json::json!(["write:/outbox/a:kept"]);
+    });
+    let different = reproduce_with(&scratch, hermit_test::hermit_binary());
+    // EXIT-CLASS: hermit. reproduce's DIFFERENT verdict (HERMIT_VERIFICATION_DIVERGENCE_EXIT).
+    assert_eq!(different.status.code(), Some(1), "{}", describe(&different));
+    let stdout = text(&different.stdout);
+    assert!(
+        stdout.contains("first difference: /outbox/a: xattrs is"),
+        "{stdout}"
+    );
+}
+
+/// The listing holds the file capability a guest sets, so a rerun that loses
+/// it is DIFFERENT, with the capability as the first difference.
+#[test]
+fn a_file_capability_difference_makes_the_result_different() {
+    const TEST: &str = "a_file_capability_difference_makes_the_result_different";
+    let scratch = scratch(None);
+    let output = audit(&scratch, &[], &["write:/outbox/b:kept", "cap:/outbox/b"]);
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    if text(&output.stderr).contains("cap-failed") {
+        test_skip::record_test_skip(
+            TEST,
+            "this host refuses file capabilities on the guest's tmpfs (setxattr \
+             security.capability)",
+        );
+        return;
+    }
+    let listing = read_json(&scratch.record.join("listing.json"));
+    let entry = listing["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["path"] == "/outbox/b")
+        .unwrap();
+    assert_eq!(entry["xattrs"][0][0], "security.capability", "{listing}");
+    edit_step(&scratch.record, |step| {
+        step["command"]["args"] = serde_json::json!(["write:/outbox/b:kept"]);
+    });
+    let different = reproduce_with(&scratch, hermit_test::hermit_binary());
+    // EXIT-CLASS: hermit. reproduce's DIFFERENT verdict (HERMIT_VERIFICATION_DIVERGENCE_EXIT).
+    assert_eq!(different.status.code(), Some(1), "{}", describe(&different));
+    let stdout = text(&different.stdout);
+    assert!(
+        stdout.contains("first difference: /outbox/b: xattrs is"),
+        "{stdout}"
+    );
+}
+
+/// A changed image is refused before any rerun, naming the image and both
+/// identities, never reported as DIFFERENT; `--image` naming the recorded
+/// content reproduces.
+#[test]
+fn a_changed_image_is_refused_before_any_rerun() {
+    let scratch = scratch(None);
+    let output = audit(&scratch, &[], &["out:x"]);
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    // Keep the recorded image elsewhere, then change the one at its path.
+    let kept = scratch.image.with_file_name("image-as-recorded");
+    write_image(&kept, None);
+    std::fs::remove_dir_all(&scratch.image).unwrap();
+    write_image(&scratch.image, Some(&[]));
+    let refused = reproduce_with(&scratch, hermit_test::hermit_binary());
+    assert_eq!(
+        refused.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "{}",
+        describe(&refused)
+    );
+    let stderr = text(&refused.stderr);
+    assert!(
+        stderr.contains("the image at oci-dir:") && stderr.contains("changed"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("HERMIT_REPRODUCE_DIFFERENT"), "{stderr}");
+    assert!(!scratch.record.join("reproductions/1").exists());
+    // The same content found elsewhere reproduces.
+    let reproduced = hermit(
+        &scratch,
+        hermit_test::hermit_binary(),
+        &[
+            "reproduce".to_owned(),
+            scratch.record.display().to_string(),
+            format!("--image=oci-dir:{}", kept.display()),
+        ],
+    );
+    assert_eq!(
+        reproduced.status.code(),
+        Some(0),
+        "{}",
+        describe(&reproduced)
+    );
+    assert!(text(&reproduced.stdout).starts_with("REPRODUCED step "));
+}
+
+/// An image swapped between `hermit reproduce`'s check and its rerun is
+/// refused by the rerun, naming both identities, before the image is
+/// materialized or the guest starts, and no record is written. The rerun is
+/// launched as `hermit reproduce` launches it, expecting the recorded image
+/// (`--audit-expect-image`), while the checked locator now holds other
+/// content: the state after such a swap.
+#[test]
+fn an_image_swapped_after_the_check_is_refused_by_the_rerun() {
+    let scratch = scratch(None);
+    let recorded = audit(&scratch, &[], &["out:x"]);
+    assert_eq!(recorded.status.code(), Some(0), "{}", describe(&recorded));
+    let image = read_json(&scratch.record.join("step.json"))["image"].clone();
+    let expected = image["identity"].as_str().unwrap().to_owned();
+    // The swap: the locator the check approved now holds other content.
+    std::fs::remove_dir_all(&scratch.image).unwrap();
+    write_image(&scratch.image, Some(&[]));
+    let rerun = scratch.record.with_file_name("rerun");
+    let output = hermit(
+        &scratch,
+        hermit_test::hermit_binary(),
+        &[
+            "run".to_owned(),
+            format!("--image=oci-dir:{}", scratch.image.display()),
+            "--cpu-profile=x86-64-v2".to_owned(),
+            format!("--audit={}", rerun.display()),
+            format!("--audit-expect-image={image}"),
+            "--".to_owned(),
+            "/bin/guest".to_owned(),
+            "out:the-swapped-guest-ran".to_owned(),
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "{}",
+        describe(&output)
+    );
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("the image at oci-dir:")
+            && stderr.contains(&format!(
+                "this rerun expects oci-dir manifest sha256 {expected}, the content"
+            ))
+            && stderr.contains("the image changed after that check"),
+        "{stderr}"
+    );
+    let found = stderr
+        .split(" is oci-dir manifest sha256 ")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .unwrap_or_else(|| panic!("the refusal names no found identity: {stderr}"));
+    assert_ne!(found, expected, "{stderr}");
+    assert!(
+        !text(&output.stdout).contains("the-swapped-guest-ran"),
+        "the guest ran: {}",
+        describe(&output)
+    );
+    assert!(
+        !rerun.exists(),
+        "the refused rerun left {}",
+        rerun.display()
+    );
+}
+
+/// An image whose `Entrypoint` wraps the command. The guest runs the
+/// Entrypoint and then the command, each exactly once; the record holds the
+/// command as given; and `hermit reproduce` reruns that same argument
+/// vector (the Entrypoint applied once more, not twice) and reports
+/// REPRODUCED.
+#[test]
+fn an_entrypoint_image_reproduces_its_exact_command() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let scratch = Scratch {
+        cache: dir.path().join("cache"),
+        image: dir.path().join("image"),
+        record: dir.path().join("record"),
+        _dir: dir,
+    };
+    write_image_with_config(
+        &scratch.image,
+        None,
+        serde_json::json!({"Env": ["PATH=/bin"], "Entrypoint": ["/bin/guest", "out:[entrypoint]"]}),
+    );
+    let output = hermit(
+        &scratch,
+        hermit_test::hermit_binary(),
+        &[
+            "run".to_owned(),
+            format!("--image=oci-dir:{}", scratch.image.display()),
+            "--cpu-profile=x86-64-v2".to_owned(),
+            format!("--audit={}", scratch.record.display()),
+            "--".to_owned(),
+            "out:[program]".to_owned(),
+            "out:[argument]".to_owned(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let argv = "[entrypoint][program][argument]";
+    assert_eq!(text(&output.stdout), argv);
+    let step = read_json(&scratch.record.join("step.json"));
+    assert_eq!(step["command"]["program"], "out:[program]", "{step}");
+    assert_eq!(
+        step["command"]["args"],
+        serde_json::json!(["out:[argument]"]),
+        "{step}"
+    );
+
+    let reproduced = reproduce_with(&scratch, hermit_test::hermit_binary());
+    assert_eq!(
+        reproduced.status.code(),
+        Some(0),
+        "{}",
+        describe(&reproduced)
+    );
+    assert!(
+        text(&reproduced.stdout).starts_with("REPRODUCED step "),
+        "{}",
+        describe(&reproduced)
+    );
+    let rerun = read_json(&scratch.record.join("reproductions/1/step.json"));
+    assert_eq!(
+        rerun["result"]["stdout"]["sha256"],
+        sha256_hex(argv.as_bytes())
+    );
+    assert_eq!(rerun["command"], step["command"]);
 }
 
 /// An audited run leaves the image's cached trees as they were, never
@@ -1518,7 +2050,7 @@ fn an_audited_run_leaves_the_cached_trees_untouched() {
     let first = audit(&scratch, &[], &["write:/outbox/a:kept"]);
     assert_eq!(first.status.code(), Some(0), "{}", describe(&first));
     let trees = || -> BTreeMap<String, BTreeMap<String, String>> {
-        let base = scratch.cache.join("hermit/oci-rootfs");
+        let base = scratch.cache.join("hermit/oci-rootfs-local");
         std::fs::read_dir(&base)
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -1662,10 +2194,11 @@ fn reproduce_with_another_hermit_is_refused_before_any_rerun() {
     assert!(!scratch.record.join("reproductions/1").exists());
 }
 
-/// The audited command, run without `--audit`, passes at L2 (ptrace
-/// backend, default log level, no relaxations): canonical bitwise parity
-/// over a nonempty INFO log. The image tree has no `/outbox`, so this run
-/// mounts one; its own cache keeps that from reaching any other test.
+/// The audited command passes at L2 (ptrace backend, default log level, no
+/// relaxations): `--audit` with `--verify --verify-strict` runs the T1 guest
+/// command, `exit:3` included (`--verify-allow=failure`), twice on the
+/// audited image tree with its `/outbox`, and gives canonical bitwise parity
+/// over a nonempty INFO log. It writes no record.
 #[test]
 fn the_audited_command_passes_at_l2() {
     let scratch = scratch(None);
@@ -1674,22 +2207,36 @@ fn the_audited_command_passes_at_l2() {
         "run".to_owned(),
         format!("--image=oci-dir:{}", scratch.image.display()),
         "--cpu-profile=x86-64-v2".to_owned(),
-        "--strict".to_owned(),
+        format!("--audit={}", scratch.record.display()),
         "--verify".to_owned(),
         "--verify-strict".to_owned(),
+        "--verify-allow=failure".to_owned(),
         format!("--verify-json={}", report.display()),
-        "--mount=type=tmpfs,target=/outbox".to_owned(),
         "--".to_owned(),
         "/bin/guest".to_owned(),
     ];
-    args.extend(
-        T1_OPS
-            .iter()
-            .filter(|op| !op.starts_with("exit:"))
-            .map(|op| op.to_string()),
-    );
+    args.extend(T1_OPS.iter().map(|op| op.to_string()));
     let output = hermit(&scratch, hermit_test::hermit_binary(), &args);
-    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    assert_eq!(output.status.code(), Some(3), "{}", describe(&output));
+    assert!(
+        text(&output.stderr).contains("writes no record"),
+        "{}",
+        describe(&output)
+    );
+    assert!(
+        !scratch.record.exists(),
+        "--audit with --verify wrote a record"
+    );
+    // The pair ran on the audited tree: the only tree in this test's cache,
+    // and it has the audit mount point.
+    let base = scratch.cache.join("hermit/oci-rootfs-local");
+    let trees: Vec<PathBuf> = std::fs::read_dir(&base)
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("rootfs"))
+        .filter(|rootfs| rootfs.is_dir())
+        .collect();
+    assert_eq!(trees.len(), 1, "{trees:?}");
+    assert!(trees[0].join("outbox").is_dir(), "{trees:?}");
     let report = read_json(&report);
     let compared = |side: &str| report["compared_log_messages"][side].as_u64().unwrap_or(0);
     assert!(
@@ -1700,6 +2247,24 @@ fn the_audited_command_passes_at_l2() {
             && compared("left") == compared("right"),
         "not canonical bitwise parity over a nonempty log: {report}"
     );
+}
+
+/// `--audit` with `--verify` leaves the record directory exactly as it
+/// was, here one that holds an earlier record.
+#[test]
+fn audit_with_verify_leaves_the_record_directory_unchanged() {
+    let scratch = scratch(None);
+    let output = audit(&scratch, &[], &["write:/outbox/a:kept", "out:x"]);
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let before = snapshot(&scratch.record);
+    let verified = audit(&scratch, &["--verify"], &["write:/outbox/a:kept", "out:x"]);
+    assert_eq!(verified.status.code(), Some(0), "{}", describe(&verified));
+    assert!(
+        text(&verified.stderr).contains("writes no record"),
+        "{}",
+        describe(&verified)
+    );
+    assert_eq!(snapshot(&scratch.record), before);
 }
 
 /// Every entry of a tree, with its kind, mode and content digest.

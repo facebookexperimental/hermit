@@ -41,14 +41,18 @@ use reverie::syscalls::linux_abi::Msghdr;
 #[cfg(target_arch = "x86_64")]
 use tracing::debug;
 use tracing::trace;
+use zerocopy::FromBytes;
+use zerocopy::Immutable;
+use zerocopy::IntoBytes;
 
 use crate::config::SchedHeuristic;
 use crate::fd::FdType;
-use crate::record_or_replay::RecordOrReplay;
 use crate::resources::LOOPBACK_POLL_YIELD_FYI;
 use crate::resources::Permission;
 use crate::resources::ResourceID;
 use crate::resources::Resources;
+use crate::resources::SignalWakeContract;
+use crate::run_mode::RunMode;
 use crate::scheduler::runqueue::FIRST_PRIORITY;
 use crate::syscalls::files::SocketRole;
 use crate::syscalls::helpers::GuestHeldPollProof;
@@ -93,6 +97,7 @@ use crate::tool_global::*;
 use crate::tool_local::Detcore;
 use crate::types::DetTid;
 use crate::types::LogicalTime;
+use crate::r#unsafe::GuestCopies;
 
 mod temporary_mask_forms;
 
@@ -106,11 +111,19 @@ fn print_poll(call: &syscalls::Poll) {
         return;
     };
     // TODO: nicer API for reading arrays from the guest:
-    unsafe {
-        for i in 0..len {
-            debug!("POLL: fd {} = {}", i, fds.offset(i as isize));
-        }
+    for i in 0..len {
+        debug!("POLL: fd {} = {:#x}", i, guest_element_address(fds, i));
     }
+}
+
+/// The guest address of element `index` of the array at `start`, by number and wrapping
+/// on overflow: the guest's array need not be valid, so no address value is formed.
+#[cfg(target_arch = "x86_64")]
+fn guest_element_address<T>(start: AddrMut<T>, index: u64) -> usize {
+    let stride = std::mem::size_of::<T>();
+    start
+        .as_raw()
+        .wrapping_add((index as usize).wrapping_mul(stride))
 }
 
 /// Build the scheduler request for a zero-timeout poll.
@@ -143,7 +156,7 @@ const KERNEL_SIGSET_SIZE: usize = std::mem::size_of::<u64>();
 pub(super) const PSELECT6_INTERNAL_MAX_NFDS: i32 =
     (std::mem::size_of::<libc::c_ulong>() * 8) as i32;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable)]
 #[repr(C)]
 pub(super) struct Pselect6SigmaskArg {
     pub(super) sigmask: usize,
@@ -255,7 +268,7 @@ impl<Guard> StagedCells<Guard> {
     fn release<G, T>(self, guest: &mut G)
     where
         G: Guest<Detcore<T>>,
-        T: RecordOrReplay,
+        T: RunMode,
     {
         if let StagedCellsStorage::RedZone { at, len, saved } = self.storage
             && let Err(errno) = AddrMut::<u8>::from_raw(at)
@@ -299,7 +312,7 @@ async fn stage_private_cells<G, T>(
 ) -> Result<Option<StagedCells<<G::Stack as Stack>::StackGuard>>, Errno>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let len = cells.len();
     let mut stack = guest.stack().await;
@@ -389,7 +402,7 @@ async fn entry_pselect6_temporary_mask<G, T>(
 ) -> Result<Option<KernelSigset>, Error>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let Some(wrapper) = call.sigmask() else {
         return Ok(None);
@@ -423,7 +436,7 @@ where
 fn pselect6_names_no_mask<G, T>(guest: &mut G, call: syscalls::Pselect6) -> bool
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let Some(wrapper) = call.sigmask() else {
         return true;
@@ -444,7 +457,7 @@ fn read_pselect6_argument<G, T>(
 ) -> Option<Pselect6SigmaskArg>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let mut bytes = [0u8; std::mem::size_of::<Pselect6SigmaskArg>()];
     guest
@@ -474,7 +487,7 @@ fn replayed_pselect6_temporary_mask<G, T>(
 ) -> Option<KernelSigset>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let wrapper = call.sigmask()?;
     let argument: Pselect6SigmaskArg = guest.memory().read_value(wrapper.cast()).ok()?;
@@ -503,7 +516,7 @@ where
 async fn replayed_pselect6_delivery_fits<G, T>(guest: &mut G, call: syscalls::Pselect6) -> bool
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let Some(wrapper) = call.sigmask() else {
         return true;
@@ -554,7 +567,7 @@ async fn end_replayed_pselect6_under_its_temporary_mask<G, T>(
     temporary_mask: KernelSigset,
 ) where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let Ok(state) = crate::syscalls::read_guest_thread_signal_state(guest) else {
         return;
@@ -595,7 +608,7 @@ async fn end_replayed_pselect6_under_its_temporary_mask<G, T>(
 async fn inject_signal_delivery<G, T>(guest: &mut G, mask: usize, zero_timeout: usize)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let _ = guest
         .inject(
@@ -613,6 +626,64 @@ pub(super) fn pselect6_fd_set_len(nfds: i32) -> Result<usize, Errno> {
     let nfds = usize::try_from(nfds).map_err(|_| Errno::EINVAL)?;
     let bits_per_word = std::mem::size_of::<libc::c_ulong>() * 8;
     Ok(nfds.div_ceil(bits_per_word) * std::mem::size_of::<libc::c_ulong>())
+}
+
+/// The errno a `select` or `pselect6` returns when the scheduler's `Signaled`
+/// answer ends it, on a backend whose kernel reports no signal state for the
+/// wait to check (`KernelSignalWait` is absent) and with the in-guest gate off.
+///
+/// Linux's own answer is `-ERESTARTNOHAND` when `do_select` found nothing
+/// ready and a signal is pending (`core_sys_select`, fs/select.c:677-686 at
+/// v7.1.3; the code is include/linux/errno.h:16). `poll_select_finish`
+/// restores the saved mask unless the code is `-ERESTARTNOHAND`
+/// (fs/select.c:301), skips the timeout update for a zero timeout (lines
+/// 309-311), otherwise writes the remaining timeout, and turns the code
+/// into `-EINTR` on the sticky path (lines 361-364; the whole function is
+/// lines 295-365). The return to user mode then settles it:
+/// a handler makes it `-EINTR` whatever `SA_RESTART` says
+/// (`handle_signal`, arch/x86/kernel/signal.c:255-282), while
+/// `get_signal` discarding ignored copies and delivering nothing makes the
+/// call run again (kernel/signal.c:2914-2951 and
+/// `arch_do_signal_or_restart`, arch/x86/kernel/signal.c:333-365). Ptrace records
+/// exactly that, because its wait checks the kernel's state and hands the code
+/// to the kernel. Detcore used to pre-convert it to `EINTR` here, which left
+/// the guest's result right for a caught signal but put a different message in
+/// the canonical log, and that was the sole difference in
+/// `c-programs/pselect6-simulation`.
+///
+/// Only a backend that owns signal delivery
+/// (`provides_process_signal_control`, KVM today) can take the code: its
+/// runtime resolves every restart class at the syscall-return boundary, after
+/// that return's signal selection, so the private value never
+/// reaches the guest. The other backends that reach this path have no such
+/// boundary, and the gate's own checkpoint refuses a restart code with no
+/// recorded end, so they keep `EINTR`.
+fn scheduler_woken_select_errno(backend: &reverie::BackendCapabilities) -> Errno {
+    if backend.provides_process_signal_control {
+        Errno::ERESTARTNOHAND
+    } else {
+        Errno::EINTR
+    }
+}
+
+/// A `pselect6` result from a backend that runs the call itself, with
+/// Linux's restart code put back. Such a backend answers a scalar, so its
+/// executor returns `EINTR` for a pending signal the call's mask lets in,
+/// where the kernel returns `-ERESTARTNOHAND` and lets the return to user
+/// mode decide. That probe, not the scheduler's hint, is what ends an
+/// unmasked wait on KVM today: the turn's probe runs first and finds the
+/// signal pending. Restoring the code here is what lets the runtime apply
+/// Linux's rule at its boundary, and what makes the log read as ptrace's
+/// does. A backend with no such boundary keeps `EINTR`, as
+/// [`scheduler_woken_select_errno`] decides.
+fn pselect6_result_from_backend(
+    backend: &reverie::BackendCapabilities,
+    result: Result<i64, Errno>,
+) -> Result<i64, Errno> {
+    match result {
+        Err(Errno::EINTR) => Err(scheduler_woken_select_errno(backend)),
+        result => result,
+    }
 }
 
 fn pselect6_probe_result(result: Result<i64, Errno>) -> Result<i64, Errno> {
@@ -646,7 +717,7 @@ fn pselect6_probe_result(result: Result<i64, Errno>) -> Result<i64, Errno> {
 async fn inject_ppoll_probe<G, T>(guest: &mut G, probe: syscalls::Ppoll) -> Result<i64, Errno>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     loop {
         let result = guest.inject(probe).await;
@@ -680,7 +751,7 @@ fn ignored_signals_let_in(sets: &reverie::SignalSets, mask: KernelSigset) -> Opt
 fn ignored_signals_let_in_now<G, T>(guest: &G, mask: KernelSigset) -> Option<KernelSigset>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     guest
         .signal_sets(guest.tid())
@@ -774,7 +845,7 @@ fn masked_pselect6_refusal_reason_now<G, T>(
 ) -> &'static str
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     masked_pselect6_refusal_reason(guest.signal_sets(guest.tid()).ok().as_ref(), mask, nfds)
 }
@@ -785,7 +856,7 @@ pub(super) fn read_pselect6_fd_set<T, G>(
     len: usize,
 ) -> Result<Option<Vec<u8>>, Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let Some(address) = address else {
@@ -807,7 +878,7 @@ pub(super) fn write_pselect6_fd_set<T, G>(
     bytes: &Option<Vec<u8>>,
 ) -> Result<(), Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     if let (Some(address), Some(bytes)) = (address, bytes)
@@ -828,7 +899,7 @@ fn copy_pselect6_fd_set<T, G>(
     len: usize,
 ) -> Result<(), Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     if let (Some(source), Some(destination)) = (source, destination)
@@ -895,7 +966,7 @@ fn check_recvmmsg_call<M: MemoryAccess>(
 /// probe. `LogicalTime + Duration` saturates, where a nanosecond count cast to
 /// u64 would wrap a 2^64 ns timeout to none at all (Claude review of
 /// https://github.com/rrnewton/hermit/pull/4235).
-async fn ppoll_start<G: Guest<Detcore<T>>, T: RecordOrReplay>(
+async fn ppoll_start<G: Guest<Detcore<T>>, T: RunMode>(
     guest: &mut G,
     timeout: Option<Duration>,
 ) -> (Option<LogicalTime>, Option<LogicalTime>) {
@@ -912,7 +983,7 @@ async fn ppoll_start<G: Guest<Detcore<T>>, T: RecordOrReplay>(
 /// EINVAL for a size the kernel rejects. `first` says the read is the call's
 /// first injection, so a signal that stops it restarts the call
 /// (`restart_if_first_probe_not_run`).
-async fn read_ppoll_mask<G: Guest<Detcore<T>>, T: RecordOrReplay>(
+async fn read_ppoll_mask<G: Guest<Detcore<T>>, T: RunMode>(
     guest: &mut G,
     call: syscalls::Ppoll,
     first: bool,
@@ -1124,7 +1195,7 @@ fn canonicalize_written_timestamps(
 /// the receive's.
 fn written_control_length<T, G>(guest: &G, header: usize) -> usize
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     Addr::<usize>::from_raw(header + std::mem::offset_of!(Msghdr, msg_controllen))
@@ -1451,7 +1522,7 @@ fn remaining_poll_millis(now: Instant, end: Instant) -> i32 {
     i32::try_from(left.div_ceil(1_000_000)).unwrap_or(i32::MAX)
 }
 
-impl<T: RecordOrReplay> Detcore<T> {
+impl<T: RunMode> Detcore<T> {
     /// poll syscall (MAYHANG)
     ///
     /// `restart` is the record the thread's previous syscall kept for its
@@ -1854,7 +1925,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     .settle_masked_pselect6_enosys(guest, call, sanitize_ppoll_signal_mask(mask))
                     .await;
             }
-            return Ok(result?);
+            return Ok(pselect6_result_from_backend(&self.cfg.backend, result)?);
         }
 
         // Linux clamps raw fd-set copies to the process fd table's current max_fds.
@@ -2261,7 +2332,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     // the Codex review of https://github.com/rrnewton/hermit/pull/5259).
                     if signals.is_none() && signaled && !gated && probe_mask_cell.is_none() {
                         self.write_pselect6_remaining(guest, call, deadline).await?;
-                        return Err(Errno::EINTR.into());
+                        return Err(scheduler_woken_select_errno(&self.cfg.backend).into());
                     }
                     guest.memory().write_value(
                         probe_timeout,
@@ -2333,6 +2404,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                                 .await;
                         }
                     }
+                    let result = pselect6_result_from_backend(&self.cfg.backend, result);
                     if result != Ok(0) {
                         let copy_result = if result.is_ok() {
                             self.copy_pselect6_results(guest, probe, call, len)
@@ -2581,7 +2653,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             let zero_timeout = call.timeout().is_some_and(|timeout| {
                 guest
                     .memory()
-                    .read_value(timeout)
+                    .read_plain(timeout)
                     .is_ok_and(|timeout: libc::timeval| timeout.tv_sec == 0 && timeout.tv_usec == 0)
             });
             return self
@@ -2597,7 +2669,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             let may_wait = !call.timeout().is_some_and(|timeout| {
                 guest
                     .memory()
-                    .read_value(timeout)
+                    .read_plain(timeout)
                     .is_ok_and(|timeout: libc::timeval| timeout.tv_sec == 0 && timeout.tv_usec == 0)
             });
             return self.inject_shielded_wait(guest, call, may_wait).await;
@@ -2609,7 +2681,7 @@ impl<T: RecordOrReplay> Detcore<T> {
 
         let raw_timeout = match call.timeout() {
             Some(timeout) => {
-                let timeout: libc::timeval = guest.memory().read_value(timeout)?;
+                let timeout: libc::timeval = guest.memory().read_plain(timeout)?;
                 Some(timeout)
             }
             None => None,
@@ -2765,9 +2837,9 @@ impl<T: RecordOrReplay> Detcore<T> {
                     // the call before the probe.
                     if signals.is_none() && signaled && !gated {
                         self.write_select_remaining(guest, call, deadline).await?;
-                        return Err(Errno::EINTR.into());
+                        return Err(scheduler_woken_select_errno(&self.cfg.backend).into());
                     }
-                    guest.memory().write_value(
+                    guest.memory().write_plain(
                         probe_timeout,
                         &libc::timeval {
                             tv_sec: 0,
@@ -2911,7 +2983,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             };
             // select's timeout is a writable in-out kernel timeval reporting the
             // time not slept; derive it from deterministic virtual time.
-            if let Err(error) = guest.memory().write_value(timeout, &remaining) {
+            if let Err(error) = guest.memory().write_plain(timeout, &remaining) {
                 // Linux preserves the select result when remaining-time copyout faults.
                 trace!(?error, "ignoring select timeout writeback failure");
             }
@@ -3337,6 +3409,10 @@ impl<T: RecordOrReplay> Detcore<T> {
         rsrc.insert(ResourceID::InternalIOPolling, Permission::W);
         rsrc.fyi("ppoll");
         rsrc.set_signal_interrupt_errno(Errno::EINTR);
+        // Null temporary mask only (this branch): the EINTR-class wake
+        // contract for the Detcore-owned retry route (dh-ng607m first
+        // slice). Masked ppoll above keeps its existing routes/refusals.
+        rsrc.set_signal_wake_contract(SignalWakeContract::Interruptible);
         rsrc.signal_state_task = guest_signal_state_task(guest);
         rsrc.relies_on_guest_held_marks = poll_targets_guest_held(
             guest,
@@ -3829,6 +3905,10 @@ impl<T: RecordOrReplay> Detcore<T> {
         rsrc.insert(ResourceID::InternalIOPolling, Permission::W);
         rsrc.fyi("poll");
         rsrc.set_signal_interrupt_errno(Errno::EINTR);
+        // The EINTR-class wake contract for the Detcore-owned retry
+        // route (dh-ng607m first slice); the scheduler decides by route
+        // whether it may wake this poll.
+        rsrc.set_signal_wake_contract(SignalWakeContract::Interruptible);
         rsrc.signal_state_task = guest_signal_state_task(guest);
         rsrc.relies_on_guest_held_marks = poll_targets_guest_held(
             guest,
@@ -3880,6 +3960,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             guest.thread_state_mut().restart_block = Some(crate::syscalls::helpers::RestartBlock {
                 rip,
                 deadline,
+                host_deadline: None,
                 call: RestartCall::PollRerun(call),
             });
         }
@@ -4142,13 +4223,16 @@ impl<T: RecordOrReplay> Detcore<T> {
             } else {
                 crate::syscalls::timerfd::refuse_host_wait(guest, "epoll_pwait with a signal mask");
             }
-            return Ok(self.record_or_replay(guest, call).await?);
+            return self
+                .record_or_replay_preserving_tool_errors(guest, call)
+                .await;
         }
         if self.cfg.recordreplay_modes && call.timeout() == 0 {
             // Cannot block, but still yield a scheduler turn so a polling thread
             // cannot monopolize the guest between preemptions.
             resource_request(guest, Resources::new(guest.thread_state().dettid)).await;
-            Ok(self.record_or_replay(guest, call).await?)
+            self.record_or_replay_preserving_tool_errors(guest, call)
+                .await
         } else if !self.cfg.sequentialize_threads || self.cfg.recordreplay_modes {
             self.record_or_replay_shielded_wait(guest, Syscall::EpollPwait(call))
                 .await
@@ -4460,9 +4544,8 @@ impl<T: RecordOrReplay> Detcore<T> {
             crate::syscalls::helpers::IgnoredSignalShield::raise(guest).await?
         };
         let result = self
-            .record_or_replay(guest, call)
-            .await
-            .map_err(Error::from);
+            .record_or_replay_preserving_tool_errors(guest, call)
+            .await;
         shield.lower(guest).await?;
         result
     }
@@ -4700,7 +4783,8 @@ impl<T: RecordOrReplay> Detcore<T> {
             // This cannot block, but still yield a scheduler turn so a polling thread cannot
             // monopolize the guest between preemptions.
             resource_request(guest, Resources::new(guest.thread_state().dettid)).await;
-            Ok(self.record_or_replay(guest, call).await?)
+            self.record_or_replay_preserving_tool_errors(guest, call)
+                .await
         } else if !self.cfg.sequentialize_threads || self.cfg.recordreplay_modes {
             self.record_or_replay_shielded_wait(guest, Syscall::EpollWait(call))
                 .await
@@ -4824,7 +4908,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     if addrlen < std::mem::size_of::<libc::sockaddr_in>() {
                         return Ok(None);
                     }
-                    let address: libc::sockaddr_in = guest.memory().read_value(address.cast())?;
+                    let address: libc::sockaddr_in = guest.memory().read_plain(address.cast())?;
                     Ok(Some(
                         Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes()).is_loopback(),
                     ))
@@ -4832,7 +4916,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     if addrlen < std::mem::size_of::<libc::sockaddr_in6>() {
                         return Ok(None);
                     }
-                    let address: libc::sockaddr_in6 = guest.memory().read_value(address.cast())?;
+                    let address: libc::sockaddr_in6 = guest.memory().read_plain(address.cast())?;
                     Ok(Some(
                         Ipv6Addr::from(address.sin6_addr.s6_addr).is_loopback(),
                     ))
@@ -5022,7 +5106,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             return;
         }
         let Some(credentials) =
-            socket_option::<libc::ucred, _, _>(guest, fd, libc::SO_PEERCRED).await
+            socket_option::<crate::guest_abi::GuestUcred, _, _>(guest, fd, libc::SO_PEERCRED).await
         else {
             return;
         };
@@ -5556,7 +5640,7 @@ impl<T: RecordOrReplay> Detcore<T> {
 /// send passes out of the guest.
 fn clear_guest_created<T, G>(guest: &G, sent: &[RawFd])
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     for &fd in sent {
@@ -5576,13 +5660,13 @@ where
 /// a `msg_len` may cover.
 fn msg_len_may_overwrite_control<T, G>(guest: &G, sent: &[usize], read_back: &[usize]) -> bool
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let mut controls = Vec::with_capacity(read_back.len());
     for &header in read_back {
         let Some(message) = Addr::<Msghdr>::from_raw(header)
-            .and_then(|header| guest.memory().read_value::<_, Msghdr>(header).ok())
+            .and_then(|header| guest.memory().read_plain::<_, Msghdr>(header).ok())
         else {
             return !sent.is_empty();
         };
@@ -5604,11 +5688,11 @@ where
 /// data names `SCM_RIGHTS` descriptors, or is too long to read here.
 fn uncounted_entry_may_carry_rights<T, G>(guest: &G, header: usize) -> bool
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let Some(message) = Addr::<Msghdr>::from_raw(header)
-        .and_then(|header| guest.memory().read_value::<_, Msghdr>(header).ok())
+        .and_then(|header| guest.memory().read_plain::<_, Msghdr>(header).ok())
     else {
         return false;
     };
@@ -5641,7 +5725,7 @@ fn sent_rights<T, G>(
     sent_bytes: impl Fn(usize) -> usize,
 ) -> SentRights
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let mut rights = SentRights::default();
@@ -5652,7 +5736,7 @@ where
                 // Whether the message named its destination: a header whose
                 // name length cannot be read counts as one that did.
                 let addressed = Addr::<Msghdr>::from_raw(header)
-                    .and_then(|header| guest.memory().read_value::<_, Msghdr>(header).ok())
+                    .and_then(|header| guest.memory().read_plain::<_, Msghdr>(header).ok())
                     .is_none_or(|header| header.msg_namelen != 0);
                 rights.messages.push((sent, sent_bytes(header), addressed));
             }
@@ -5666,12 +5750,12 @@ where
 /// (`Detcore::note_peer_gone`).
 fn sends_to_a_name<T, G>(guest: &G, headers: &[usize]) -> bool
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     headers.first().is_none_or(|&header| {
         Addr::<Msghdr>::from_raw(header)
-            .and_then(|header| guest.memory().read_value::<_, Msghdr>(header).ok())
+            .and_then(|header| guest.memory().read_plain::<_, Msghdr>(header).ok())
             .is_none_or(|header| header.msg_namelen != 0)
     })
 }
@@ -5732,7 +5816,7 @@ fn send_headers(call: Syscall) -> Option<(RawFd, Vec<usize>)> {
 /// Never true for one message (`sendmsg`, or a one-entry batch).
 pub(crate) fn batch_results_may_feed_control<T, G>(guest: &G, headers: &[usize]) -> bool
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     // Every entry but the last writes a result a later entry may read; every
@@ -5768,11 +5852,11 @@ where
 /// buffer (`____sys_sendmsg` copies `msg_controllen` bytes).
 fn reads_control_data<T, G>(guest: &G, header: usize) -> bool
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     Addr::<Msghdr>::from_raw(header)
-        .and_then(|header| guest.memory().read_value::<_, Msghdr>(header).ok())
+        .and_then(|header| guest.memory().read_plain::<_, Msghdr>(header).ok())
         .is_none_or(|message| message.msg_controllen != 0)
 }
 
@@ -5797,7 +5881,7 @@ pub(crate) fn tool_runs_in_guest_process(backend: &reverie::BackendCapabilities)
 /// the list may be incomplete (`mark_exported_listeners`).
 pub(crate) fn sent_descriptors<T, G>(guest: &G, headers: &[usize]) -> (Vec<RawFd>, bool)
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let mut sent: Vec<RawFd> = Vec::new();
@@ -5808,7 +5892,7 @@ where
         let Some(header) = Addr::<Msghdr>::from_raw(*header) else {
             continue;
         };
-        let Ok(header) = guest.memory().read_value::<_, Msghdr>(header) else {
+        let Ok(header) = guest.memory().read_plain::<_, Msghdr>(header) else {
             unread = true;
             continue;
         };
@@ -5833,7 +5917,7 @@ where
     (sent, unread)
 }
 
-impl<T: RecordOrReplay> Detcore<T> {
+impl<T: RunMode> Detcore<T> {
     /// Sends a message batch and invalidates process-wide flock knowledge when the
     /// kernel reports at least one message sent. This intentionally includes
     /// descriptors named only by an unsent tail message: the mutable guest array is
@@ -6144,7 +6228,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         // Snapshot every input field before the receive. Linux permits the
         // control buffer to overlap this header, so rereading it afterward can
         // turn a successful consuming receive into an artificial EFAULT.
-        let message: Msghdr = guest.memory().read_value(message_address)?;
+        let message: Msghdr = guest.memory().read_plain(message_address)?;
         if message.msg_control.is_null() || message.msg_controllen == 0 {
             return self
                 .handle_socket_receive(guest, call, call.sockfd(), true)
@@ -6261,7 +6345,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         // staging value immediately overwritten by `read_values`.
         let mut iovecs: Vec<libc::iovec> =
             (0..count).map(|_| unsafe { std::mem::zeroed() }).collect();
-        guest.memory().read_values(address.into(), &mut iovecs)?;
+        guest
+            .memory()
+            .read_plain_values(address.into(), &mut iovecs)?;
         Ok(iovecs
             .iter()
             .map(|iov| (iov.iov_base as usize, iov.iov_len))
@@ -6280,7 +6366,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         let mut datagrams = Vec::with_capacity(headers.len());
         for &header in headers {
             let address: AddrMut<'_, Msghdr> = AddrMut::from_raw(header).ok_or(Errno::EFAULT)?;
-            let message: Msghdr = guest.memory().read_value(address)?;
+            let message: Msghdr = guest.memory().read_plain(address)?;
             datagrams.push(Self::read_iov_segments(
                 guest,
                 message.msg_iov as usize,
@@ -6543,7 +6629,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         // array). Scoped so the `msghdr`'s raw pointers are dropped before the
         // await below: holding one would make this future non-`Send`.
         let segments = {
-            let message: Msghdr = guest.memory().read_value(message_address)?;
+            let message: Msghdr = guest.memory().read_plain(message_address)?;
             Self::read_iov_segments(guest, message.msg_iov as usize, message.msg_iovlen)?
         };
 
@@ -6603,7 +6689,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .collect();
             guest
                 .memory()
-                .read_values(messages_address.into(), &mut headers)?;
+                .read_plain_values(messages_address.into(), &mut headers)?;
             let mut geometry = Vec::with_capacity(headers.len());
             for header in &headers {
                 geometry.push(Self::read_iov_segments(
@@ -6630,7 +6716,9 @@ impl<T: RecordOrReplay> Detcore<T> {
             let mut headers: Vec<Mmsghdr> = (0..vlen as usize)
                 .map(|_| unsafe { std::mem::zeroed() })
                 .collect();
-            guest.memory().read_values(address.into(), &mut headers)?;
+            guest
+                .memory()
+                .read_plain_values(address.into(), &mut headers)?;
             headers.iter().map(|h| h.msg_len as usize).collect()
         };
         for (index, segments) in geometry.iter().enumerate().take(delivered) {
@@ -6740,7 +6828,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .collect();
             guest
                 .memory()
-                .read_values(messages_address.into(), &mut messages)?;
+                .read_plain_values(messages_address.into(), &mut messages)?;
 
             let mut controls = Vec::with_capacity(messages.len());
             for message in &messages {
@@ -6861,7 +6949,7 @@ impl<T: RecordOrReplay> Detcore<T> {
 /// writes less than a whole `T`.
 async fn socket_option<T, D, G>(guest: &mut G, fd: RawFd, optname: libc::c_int) -> Option<T>
 where
-    T: Copy,
+    T: Copy + FromBytes + IntoBytes,
     D: reverie::Tool,
     G: Guest<D>,
 {
@@ -7279,6 +7367,30 @@ mod tests {
         });
     }
 
+    // x86_64 only, as above.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn print_poll_prints_wrapping_guest_addresses_by_number() {
+        // The second eight-byte pollfd of an array at usize::MAX - 7 is at address zero:
+        // printed as a number, with no address value formed.
+        let start = AddrMut::<libc::pollfd>::from_raw(usize::MAX - 7).unwrap();
+        assert_eq!(guest_element_address(start, 0), usize::MAX - 7);
+        assert_eq!(guest_element_address(start, 1), 0);
+        assert_eq!(guest_element_address(start, 2), 8);
+
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let call = syscalls::Poll::new()
+                .with_fds(AddrMut::from_raw(usize::MAX - 7))
+                .with_nfds(2)
+                .with_timeout(1);
+            print_poll(&call);
+        });
+    }
+
     #[test]
     fn zero_timeout_socket_poll_requests_a_strong_one_turn_yield() {
         let request = zero_timeout_poll_request(DetTid::from_raw(17), true);
@@ -7531,6 +7643,29 @@ mod tests {
             Err(Errno::EINVAL)
         );
         assert_eq!(pselect6_probe_result(Err(Errno::EINTR)), Err(Errno::EINTR));
+    }
+
+    #[test]
+    fn only_a_backend_owning_delivery_takes_the_select_restart_code() {
+        // KVM resolves ERESTARTNOHAND at its return boundary; a backend with
+        // no such boundary would hand the private code to the guest, so it
+        // keeps EINTR however its other signal facts stand.
+        for (owns_delivery, kernel_state, expected) in [
+            (true, false, Errno::ERESTARTNOHAND),
+            (true, true, Errno::ERESTARTNOHAND),
+            (false, false, Errno::EINTR),
+            (false, true, Errno::EINTR),
+        ] {
+            let config = crate::config::Config::default().with_backend(|backend| {
+                backend.provides_process_signal_control = owns_delivery;
+                backend.supports_blocked_wait_signal_interruption = kernel_state;
+            });
+            assert_eq!(
+                scheduler_woken_select_errno(&config.backend),
+                expected,
+                "owns_delivery={owns_delivery} kernel_state={kernel_state}"
+            );
+        }
     }
 
     // x86_64 only: it tests select's timeval timeout, and aarch64 has no

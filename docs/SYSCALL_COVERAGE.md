@@ -66,6 +66,153 @@ turns it off by default), its helper now runs, cannot attach to threads that
 are already traced, and LeakSanitizer reports that it does not work under
 ptrace, as under any tracer.
 
+### `clone3` Arguments Are Read Once
+
+Linux reads a `clone3`'s `struct clone_args`, and the `set_tid` array it names,
+once (`copy_clone_args_from_user`, kernel/fork.c) and acts on those copies.
+Detcore does the same: it reads the struct once, and the array right after it,
+takes every check, plan and record of the call from those reads (the flags a
+child's initialization consumes, its exit signal, its tid addresses, the id the
+reused-id refusal asks about), and issues the call from copies of those bytes,
+staged in the backend's stack scratch as the `CLONE_UNTRACED` copy above is (on
+ptrace that is the guest's own stack below its red zone; another backend lends
+an arena of its own) or, for the calls named below, as an image in the
+reserved-input page: the copy of the struct names the copy of the array.
+Before, the backend read the guest's struct and array again, so a sibling
+thread that rewrote them in between (possible without sequentialized threads)
+left Detcore recording a child that the backend did not make (the first task of
+a new PID namespace, say, for a plain fork), or let the kernel give a child an
+id that the reused-id refusal never saw.
+
+No `clone3` is issued from the guest's own struct, since the backend would read
+it a second time, and that holds whatever the plan for the child's ID: the call
+a plan makes, the guest's own call that a chosen-ID plan falls back to when it
+cannot be given its ID, the call made as made for a host ID, and the sample of
+that call which a plan takes as evidence all use the one copy.
+
+A struct that every kernel fails before it creates anything is answered with
+Linux's errno from the one read, in the kernel's order: E2BIG over a page,
+EINVAL under 64 bytes, then the read of the struct, whose first failure
+decides. The tail past the 88 bytes the kernel knows is scanned from its start,
+page by page, as `check_zeroed_user` does, so a nonzero byte that the guest's
+own access reads before the first range it cannot is E2BIG, and a fault that
+comes first is EFAULT (`copy_struct_from_user`, include/linux/uaccess.h and
+lib/usercopy.c). A struct whose last nonzero byte lies at offset 512 or beyond
+(the copy holds 512 bytes) is E2BIG too, since the kernel's struct is 88 bytes.
+
+What Detcore cannot do, it refuses by name, whatever the call's flags and plan,
+and nothing reaches the backend: with `--allow-unsupported-syscalls` the guest
+gets EFAULT for what it cannot read and ENOMEM, what a clone that Linux could
+not complete gets, for what it cannot stage.
+
+- Cannot read, though the kernel may (a page mapped writable and not readable):
+  the struct, and a `set_tid` array that Linux would read.
+- Cannot stage: a pointer of the struct that the call's flags make the kernel
+  use leads into the copies (`pidfd` with `CLONE_PIDFD`, `child_tid` with
+  `CLONE_CHILD_SETTID` or `CLONE_CHILD_CLEARTID`, `parent_tid` with
+  `CLONE_PARENT_SETTID`; at the addresses the backend's scratch gave them,
+  wherever that scratch is) or to them through a second mapping of the same
+  shared memory (a memfd mapped twice, say, which the host's mappings of the
+  guest thread show on ptrace, and which are refused if they cannot be read);
+  the stack of a child that shares the caller's memory reaches them; the
+  stack pointer is below the 1024 bytes of scratch that ptrace's stack checks
+  out below it; the stack below it cannot be read or written; or the backend's
+  scratch states a capacity below what the copies take (512 bytes for the
+  struct, 640 with an array; ptrace's holds 896).
+
+A pointer whose flag is not set is never used by Linux, so it is not checked,
+and nor is any pointer of a call that Linux fails before it uses its pointers
+(a shape, flags, exit signal or stack that it refuses, or a nonzero tail): such
+a call is staged and issued, and the kernel's answer is the guest's. Its
+`set_tid` array is another matter, because Linux copies the array after the
+size, tail, shape and exit-signal-bits checks and before it tests the flags and
+the stack (kernel/fork.c at v7.1.3: the copy at 2926, `clone3_args_valid` at
+3022): a call that fails only by its flags has had its array read, so an array
+that Detcore could not read although the kernel may is refused by name for it
+too, and one that Detcore proved unreadable gives the kernel's EFAULT. A
+`set_tid` array that Detcore holds none of stays the guest's own, named by the
+copy of the struct, where every kernel fails the call before it reads one (a
+nonzero tail, a shape or an exit signal's bits that `copy_clone_args_from_user`
+refuses first), or fails the read, or where the reused-id refusal has refused by
+name any call that could create a task under an id it cannot check. An array
+that Detcore proved
+unreadable (the host's mappings show that every kernel's read of it faults) is
+staged as one that cannot be read, an address in the kernel's half of the
+address space, so that a mapping that a task sharing the caller's memory makes
+at the guest's array meanwhile cannot make the kernel read an array that
+Detcore never saw: the
+kernel's read still fails with EFAULT, at its place among its checks.
+
+Where a run has the backend's reserved-input page (a run that chooses the
+guest's IDs, as `--no-namespace` does, on a backend that gives one: ptrace
+does, KVM does not), a call planned for a chosen ID is issued from an image in
+that page, and so is the guest's own call, in a run that takes host IDs, where
+its chosen ID cannot be used: the page is the backend's sealed, read-only
+mapping (the ptrace backend checks that, `r--p` and sealed, before every use),
+so nothing is read back, and no byte of the guest's stack is written. The
+guest's own call is passed with the size its image holds, at most the 88 bytes
+that Detcore knows (the tail of a longer struct was read, and is zero): the
+guest's own size would make the kernel read on through the page, and past its
+end for a struct of more than 3968 bytes. Every other call is issued from
+copies in the backend's stack scratch, where threads are sequentialized, and is
+answered `ENOSYS` where they are not (below): a run's calls that are issued as
+made from the start (a call that names its own IDs, one whose task takes a host
+ID), a `CLONE_VFORK` call that falls back to its own, a call the page cannot
+hold (a pointer of it, its own struct or its own `set_tid` array names the page,
+or an earlier call left it exposed), and every call of a run without a page.
+
+The copies in the stack scratch lie in memory that a sibling thread may be able
+to write, so a call is issued from them only where no sibling thread can run
+between the commit of the copies and the kernel's read of them, which is where
+threads are sequentialized: the caller holds its turn, and a `CLONE_VFORK`
+parent, which gives its turn up before it issues the call, waits in the
+scheduler's vfork barrier, which commits no turn until the child has
+registered; the child is created after the kernel's read. A `CLONE_VFORK` call
+is read back after the call, as a check on that barrier: a call that failed
+with a changed copy (a store, or the page made inaccessible) is refused by name
+(ENOMEM with `--allow-unsupported-syscalls`), and a call that created a task
+with one ends the run with Hermit's policy-refusal status, since what Detcore
+recorded for that task is not known to be what the backend ran. A copy that was
+changed is not written over by the restore, and a restore that fails ends the
+run by policy, by name.
+
+Where threads are not sequentialized (`--no-sequentialize-threads`, which
+`--strace-only` lowers to) a sibling can store into a copy before the kernel
+reads it and put the old bytes back before the call returns, which nothing read
+after the call can see, so no `clone3` is issued from the stack there. The call
+is answered `ENOSYS`, as a kernel without `clone3` (before Linux 5.3) answers,
+nothing is written to the stack, and the log names the answer once per run at
+warn level and later at debug level. The run goes on: glibc 2.34 and later call
+`clone`, whose arguments are in registers, when `clone3` answers `ENOSYS`, so a
+guest that makes its threads with `pthread_create` runs as it does natively. A
+program that calls `clone3` itself and has no fallback sees `ENOSYS` in those
+modes. What Hermit answers or refuses itself from its one read of the arguments,
+before it stages anything, keeps its answer in every mode. A call planned for a
+chosen ID, in a run that has the reserved-input page, is issued from the sealed
+page with or without sequentialized threads, unless the page cannot hold it; the
+other calls of such a run are answered `ENOSYS` there as above.
+
+A child that shares the caller's own stack (`CLONE_VM` with no stack of its
+own) writes below the stack pointer as it runs, where ptrace's copies are, so
+once a call has created it a change of the copies cannot be told from a
+sibling's. That is the `CLONE_VFORK` call of a run whose threads are
+sequentialized, as ordinary Linux makes it, which runs on its parent's stack:
+once it has created its child, its copies are not read back. That is a named
+limit of the check: what the child writes to the shared stack after the kernel's
+read cannot be told from a sibling's store. It is bounded by the scheduling:
+only one task runs at a time, and the kernel reads the copies before the child
+runs, so no sibling's store can precede that read. A call that failed created no
+child, and is read back. On a backend that lends an arena of its own the child
+does not reach the copies, and they are read back whatever the child shares.
+
+A child that does not share the caller's memory (a fork) starts from a private
+copy of it, taken while the copies lay where the guest's bytes were, and puts
+those bytes back before it runs a guest instruction, so it sees what native
+Linux shows it. Storage that is the tool's own in every mode, which the guest
+cannot write or unmap, would let the calls of the modes that answer `ENOSYS`
+run; the reserved-input page is such storage, and only a run that chooses the
+guest's IDs has one.
+
 ### Post-Snapshot Timer And Accounting Policy
 
 The historical counts below also predate Detcore's interval/POSIX timer

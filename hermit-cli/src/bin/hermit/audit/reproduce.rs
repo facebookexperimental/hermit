@@ -40,6 +40,7 @@ use super::listing::unescape_bytes;
 use super::objects::ObjectDir;
 use super::record;
 use super::record::Execution;
+use super::record::RecordFileError;
 use super::record::Reproduction;
 use super::record::StepRecord;
 use crate::app::container::PolicyRefusal;
@@ -48,6 +49,9 @@ use crate::app::container::PolicyRefusal;
 pub(crate) const REPRODUCED: &str = "REPRODUCED";
 /// The verdict line of a step whose rerun differs.
 pub(crate) const DIFFERENT: &str = "DIFFERENT";
+/// The verdict a refused rerun's execution record notes: it did not run the
+/// recorded invocation, so it is not a reproduction.
+pub(crate) const REFUSED: &str = "REFUSED";
 
 /// Rerun an audited step (`hermit run --audit=DIR`) and check that it
 /// produces the output its record holds.
@@ -55,11 +59,14 @@ pub(crate) const DIFFERENT: &str = "DIFFERENT";
 pub(crate) struct ReproduceOpts {
     /// The record directory `hermit run --audit=DIR` wrote. The checks before
     /// the rerun refuse (exit 122) a record whose step.json, listing.json or
-    /// objects were changed, a hermit other than the recorded one, and a host
-    /// without a capability the recorded host had. The rerun's own record is
-    /// written to DIR/reproductions/N. Exit 0 for REPRODUCED, 1 for DIFFERENT
-    /// (with the first difference printed), 122 for a refusal, 124 when the
-    /// rerun's --timeout ended it, 125 for a failure.
+    /// objects were changed, a hermit other than the recorded one, a host
+    /// without CPUID faulting or an exact branch counter where the recorded
+    /// host had them, and an image whose content is not the recorded image's.
+    /// The rerun's own record is written to DIR/reproductions/N. Exit 0 for
+    /// REPRODUCED, 1 for DIFFERENT (the same invocation with a different
+    /// output; the first difference is printed), 122 for a refusal (including
+    /// a rerun that did not run the recorded invocation), 124 when the rerun's
+    /// --timeout ended it, 125 for a failure.
     #[clap(value_name = "DIR")]
     dir: PathBuf,
 
@@ -68,6 +75,12 @@ pub(crate) struct ReproduceOpts {
     /// DIR/reproductions/N.
     #[clap(long, value_name = "DIR")]
     into: Option<PathBuf>,
+
+    /// Where to find the step's image, as `hermit run --image` takes it,
+    /// instead of where the recorded execution found it (DIR/execution.json).
+    /// Its content must be the recorded image's.
+    #[clap(long, value_name = "OCI-REFERENCE")]
+    image: Option<String>,
 }
 
 fn refused(message: String) -> Error {
@@ -85,13 +98,30 @@ struct Checked {
 impl ReproduceOpts {
     pub(crate) fn main(&self) -> Result<ExitStatus, Error> {
         let checked = check_record(&self.dir)?;
-        check_binary(&checked.record)?;
-        check_host(&self.dir)?;
+        let execution = read_execution(&self.dir)?;
+        check_binary(&checked.record, execution.as_ref())?;
+        check_host(execution.as_ref())?;
+        let locator = match (
+            &self.image,
+            execution.as_ref().and_then(|e| e.image_locator.clone()),
+        ) {
+            (Some(image), _) => image.clone(),
+            (None, Some(recorded)) => recorded,
+            (None, None) => {
+                return Err(refused(format!(
+                    "{} does not say where the step's image was; pass --image REFERENCE \
+                     naming an image with the recorded content ({})",
+                    self.dir.join(record::EXECUTION_FILE).display(),
+                    checked.record.image.describe()
+                )));
+            }
+        };
+        check_image(&locator, &checked.record.image)?;
         let (into, created) = match &self.into {
             Some(into) => (into.clone(), claim_into(into)?),
             None => (next_reproduction_dir(&self.dir)?, true),
         };
-        let rerun = rerun(&checked, &into);
+        let rerun = rerun(&checked, &locator, &into);
         if created && !matches!(rerun, Ok(Rerun::Recorded(_))) {
             // The rerun wrote no record: give back the directory claimed for
             // it (`remove_dir` removes only an empty directory).
@@ -101,6 +131,26 @@ impl ReproduceOpts {
             Rerun::Recorded(rerun) => rerun,
             Rerun::Failed(status) => return Ok(status),
         };
+        // Outputs are compared only for the same invocation: a rerun that ran
+        // anything else is not a reproduction, so it is refused, never
+        // reported as DIFFERENT.
+        let (recorded, again) = (checked.record.invocation()?, rerun.record.invocation()?);
+        if recorded != again {
+            let path = first_json_difference(&recorded, &again, String::new())
+                .unwrap_or_else(|| "/".to_owned());
+            let difference = format!("the rerun's invocation differs at {path}");
+            // The rerun's directory keeps its record, marked as refused, so it
+            // never passes for an ordinary record.
+            note_verdict(&into, &checked.step_id, REFUSED, Some(&difference))?;
+            return Err(refused(format!(
+                "the rerun did not run the recorded invocation; first difference at {path}. \
+                 Its record is in {}, marked refused in its execution.json. A reproduction \
+                 compares outputs only for the same invocation. The Hermit binary is the \
+                 recorded one, so if step.json was not edited this is a Hermit defect: report \
+                 it with both record directories.",
+                into.display()
+            )));
+        }
         let difference = first_difference(&checked, &rerun)?;
         let verdict = if difference.is_none() {
             REPRODUCED
@@ -111,10 +161,12 @@ impl ReproduceOpts {
         match difference {
             None => {
                 println!(
-                    "{REPRODUCED} step {}: whole output equal (sha256 {}), exit {}",
+                    "{REPRODUCED} step {}: whole output equal (sha256 {}), exit {}, same \
+                     invocation (sha256 {})",
                     checked.step_id,
                     checked.record.result.output,
                     record::exit_text(&checked.record.result.exit),
+                    checked.record.invocation_digest()?,
                 );
                 for kept in &checked.record.result.kept {
                     println!("  {} equal (sha256 {})", kept.path, kept.sha256);
@@ -161,12 +213,13 @@ fn refuse_recorded_outputs(step_path: &Path, record: &StepRecord) -> Result<(), 
 /// Checks 1 and 2: the record's own files.
 fn check_record(dir: &Path) -> Result<Checked, Error> {
     let step_path = dir.join(record::STEP_FILE);
-    let bytes = std::fs::read(&step_path).map_err(|error| {
-        anyhow::anyhow!(
-            "cannot read {}: {error}. Give the directory `hermit run --audit=DIR` wrote.",
-            step_path.display()
-        )
-    })?;
+    let bytes = record::read_record_file(dir, record::STEP_FILE, record::MAX_RECORD_JSON_BYTES)
+        .map_err(|error| match error {
+            RecordFileError::Refused(reason) => refused(reason),
+            RecordFileError::Missing(message) | RecordFileError::Io(message) => {
+                anyhow::anyhow!("{message}. Give the directory `hermit run --audit=DIR` wrote.")
+            }
+        })?;
     let record = StepRecord::parse(&bytes).map_err(|error| {
         refused(format!(
             "{} is not a valid audited step record: {error:#}",
@@ -184,8 +237,9 @@ fn check_record(dir: &Path) -> Result<Checked, Error> {
     let step_id = detcore::Digest::new(&bytes).to_string();
 
     let listing_path = dir.join(record::LISTING_FILE);
-    let listing_bytes = std::fs::read(&listing_path)
-        .map_err(|error| refused(format!("cannot read {}: {error}", listing_path.display())))?;
+    let listing_bytes =
+        record::read_record_file(dir, record::LISTING_FILE, record::MAX_LISTING_BYTES)
+            .map_err(|error| refused(error.to_string()))?;
     let listing_digest = detcore::Digest::new(&listing_bytes).to_string();
     if listing_digest != record.result.listing.sha256 {
         return Err(refused(format!(
@@ -250,113 +304,157 @@ fn check_record(dir: &Path) -> Result<Checked, Error> {
     })
 }
 
+/// The recorded execution (`execution.json`), which names the host it ran
+/// on, the hermit path and where the image was. A record without one is
+/// still checked and rerun, with a note that the host check is skipped. One
+/// that does not load is refused, naming the file.
+fn read_execution(dir: &Path) -> Result<Option<Execution>, Error> {
+    let path = dir.join(record::EXECUTION_FILE);
+    match record::read_record_file(dir, record::EXECUTION_FILE, record::MAX_RECORD_JSON_BYTES) {
+        Ok(bytes) => Execution::parse(&bytes)
+            .map(Some)
+            .map_err(|error| refused(format!("{}: {error:#}", path.display()))),
+        Err(RecordFileError::Missing(_)) => {
+            eprintln!(
+                "hermit: note: {} is missing, so the recorded host is unknown and the host \
+                 check is skipped",
+                path.display()
+            );
+            Ok(None)
+        }
+        Err(error) => Err(refused(error.to_string())),
+    }
+}
+
 /// Check 3: the running hermit is the recorded one.
-fn check_binary(record: &StepRecord) -> Result<(), Error> {
+fn check_binary(record: &StepRecord, execution: Option<&Execution>) -> Result<(), Error> {
     let running = record::hermit_binary_sha256()?;
     if running != record.hermit.binary_sha256 {
+        let recorded_path = execution
+            .map(|execution| {
+                format!(
+                    ", which the recorded execution ran as {}",
+                    execution.hermit.path
+                )
+            })
+            .unwrap_or_default();
         return Err(refused(format!(
             "this hermit's executable has SHA-256 {running}, and the step was recorded by one \
-             with SHA-256 {} ({}). Another Hermit can schedule the guest differently, so the \
-             comparison would not test the record. Run `hermit reproduce` with the recorded \
-             hermit executable.",
+             with SHA-256 {} ({}{recorded_path}). Another Hermit can schedule the guest \
+             differently, so the comparison would not test the record. Run `hermit reproduce` \
+             with the recorded hermit executable.",
             record.hermit.binary_sha256, record.hermit.version
         )));
     }
     Ok(())
 }
 
-/// Check 4: this host has every capability the recorded execution's host
-/// had. A record without `execution.json` names no host, and is not checked;
-/// one whose `execution.json` cannot be read is refused.
-fn check_host(dir: &Path) -> Result<(), Error> {
-    let path = dir.join(record::EXECUTION_FILE);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(refused(format!("cannot read {}: {error}", path.display()))),
+/// The host capabilities an audited run relies on: the ptrace backend's
+/// CPUID faulting and the exact branch counter that drives virtual time. A
+/// capability no audited run uses (KVM) is not compared.
+const RELIED_ON: &[(&str, &[&str])] = &[
+    (
+        "cpuid-faulting",
+        &["host_capabilities", "cpuid-faulting", "present"],
+    ),
+    ("exact-branch-counter", &["exact_branch_counter", "present"]),
+];
+
+/// Check 4: this host has each capability the run relies on that the
+/// recorded execution's host had.
+fn check_host(execution: Option<&Execution>) -> Result<(), Error> {
+    let Some(execution) = execution else {
+        return Ok(());
     };
-    let execution = Execution::parse(&bytes)
-        .map_err(|error| refused(format!("{}: {error:#}", path.display())))?;
     let current = serde_json::to_value(
         detcore_model::host_capability::HostCapabilitiesReport::probe(
             crate::app::host_capabilities::exact_branch_counter_verdict(),
         ),
     )?;
-    let mut missing = Vec::new();
-    missing_capabilities(&execution.host, &current, String::new(), &mut missing);
+    let missing = missing_capabilities(&execution.host, &current);
     if missing.is_empty() {
         Ok(())
     } else {
         Err(refused(format!(
             "the recorded execution's host had {}, which this host does not; rerun on a host \
              that has them (see `hermit host-capabilities`)",
-            missing.join(", ")
+            missing.join(" and ")
         )))
     }
 }
 
-/// Collects, as JSON paths, each capability `recorded` reports present
-/// (`"present": true`) that `current` does not.
-fn missing_capabilities(
-    recorded: &serde_json::Value,
-    current: &serde_json::Value,
-    path: String,
-    missing: &mut Vec<String>,
-) {
-    use serde_json::Value;
-    match recorded {
-        Value::Object(map) => {
-            if map.get("present") == Some(&Value::Bool(true))
-                && current.get("present").and_then(Value::as_bool) != Some(true)
-            {
-                missing.push(if path.is_empty() {
-                    "/".to_owned()
-                } else {
-                    path.clone()
-                });
-            }
-            for (key, value) in map {
-                if key != "present" {
-                    missing_capabilities(
-                        value,
-                        current.get(key).unwrap_or(&Value::Null),
-                        format!("{path}/{key}"),
-                        missing,
-                    );
-                }
-            }
-        }
-        Value::Array(items) => {
-            for (index, value) in items.iter().enumerate() {
-                missing_capabilities(
-                    value,
-                    current.get(index).unwrap_or(&Value::Null),
-                    format!("{path}/{index}"),
-                    missing,
-                );
-            }
-        }
-        _ => {}
+/// The capabilities in [`RELIED_ON`] that `recorded` (a host capabilities
+/// report) has present and `current` does not.
+fn missing_capabilities(recorded: &serde_json::Value, current: &serde_json::Value) -> Vec<String> {
+    let present = |report: &serde_json::Value, path: &[&str]| {
+        path.iter()
+            .try_fold(report, |value, key| value.get(*key))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    };
+    RELIED_ON
+        .iter()
+        .filter(|(_, path)| present(recorded, path) && !present(current, path))
+        .map(|(name, _)| (*name).to_owned())
+        .collect()
+}
+
+/// Check 5: the image at `locator` has the recorded content. A rerun on any
+/// other image would not test the record, so it is refused here, before the
+/// rerun, naming both identities.
+fn check_image(locator: &str, recorded: &record::StepImage) -> Result<(), Error> {
+    let found = crate::app::image::resolved_image_identity(locator).map_err(|error| {
+        refused(format!(
+            "cannot resolve the step's image at {locator}: {error:#}. Pass --image naming an \
+             image with the recorded content ({})",
+            recorded.describe()
+        ))
+    })?;
+    let found = record::StepImage::of(&found);
+    if found != *recorded {
+        return Err(refused(format!(
+            "the image at {locator} is {}, and the step ran on {}: the image changed after the \
+             step was recorded, so a rerun would not test the record. Pass --image naming an \
+             image with the recorded content",
+            found.describe(),
+            recorded.describe()
+        )));
     }
+    Ok(())
 }
 
 /// Claims the first free `DIR/reproductions/N`, from 1, by creating it: one
 /// that another reproduction created first is taken, and the next is tried.
+/// `DIR/reproductions` must be a directory of the record's own, never a
+/// symbolic link: the record's structure is as much someone else's as its
+/// contents, and a link would put the rerun's record wherever it points.
 fn next_reproduction_dir(dir: &Path) -> Result<PathBuf, Error> {
     let parent = dir.join("reproductions");
-    std::fs::create_dir_all(&parent)
-        .map_err(|error| anyhow::anyhow!("cannot create {}: {error}", parent.display()))?;
+    let unusable = |path: &Path, error: std::io::Error| {
+        refused(format!(
+            "cannot create {}: {error}. Give the rerun's record another directory with \
+             --into DIR",
+            path.display()
+        ))
+    };
+    // `create_dir_all` accepts a symbolic link to an existing directory, and
+    // creates nothing through it; the check below refuses one.
+    std::fs::create_dir_all(&parent).map_err(|error| unusable(&parent, error))?;
+    let meta = std::fs::symlink_metadata(&parent).map_err(|error| unusable(&parent, error))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(refused(format!(
+            "{} is a symbolic link, not a directory of the record's own, so the rerun's \
+             record would be written outside the record directory. Remove it, or give the \
+             rerun's record another directory with --into DIR",
+            parent.display()
+        )));
+    }
     for n in 1u32.. {
         let candidate = parent.join(n.to_string());
         match std::fs::create_dir(&candidate) {
             Ok(()) => return Ok(candidate),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                return Err(anyhow::anyhow!(
-                    "cannot create {}: {error}",
-                    candidate.display()
-                ));
-            }
+            Err(error) => return Err(unusable(&candidate, error)),
         }
     }
     Err(anyhow::anyhow!(
@@ -422,17 +520,50 @@ enum Rerun {
     Failed(ExitStatus),
 }
 
-/// Reruns the step: this hermit's `run --config FILE --audit INTO`, where
-/// FILE holds the record's options and command. Variables in this process's
-/// environment that set hermit options (`HERMIT_*`) are removed, so that the
-/// rerun runs exactly the recorded options; its stdin is `/dev/null`.
-fn rerun(checked: &Checked, into: &Path) -> Result<Rerun, Error> {
+/// The rerun: `EXE run --config CONFIG --audit INTO --audit-expect-image
+/// IMAGE`, where CONFIG holds the record's options and command and IMAGE is
+/// the record's image. The rerun resolves the image at its locator again,
+/// after `check_image`, and refuses content other than IMAGE before it
+/// reads the image's config, materializes the image or starts the guest
+/// (`RunOpts::bind_audit_image`), so an image that changes
+/// between the check and the rerun is refused by name, never run. Variables
+/// in this process's environment that set hermit options (`HERMIT_*`) are
+/// removed, so that the rerun runs exactly the recorded options; its stdin
+/// is `/dev/null`.
+fn rerun_command(
+    exe: &Path,
+    config: &Path,
+    into: &Path,
+    image: &record::StepImage,
+) -> Result<std::process::Command, Error> {
+    let mut command = std::process::Command::new(exe);
+    command
+        .arg("run")
+        .arg("--config")
+        .arg(config)
+        .arg("--audit")
+        .arg(into)
+        .arg("--audit-expect-image")
+        .arg(serde_json::to_string(image)?)
+        .stdin(std::process::Stdio::null());
+    for (name, _) in std::env::vars_os() {
+        if name.as_encoded_bytes().starts_with(b"HERMIT_") {
+            command.env_remove(name);
+        }
+    }
+    Ok(command)
+}
+
+/// Reruns the step ([`rerun_command`]), with `--image` the checked image
+/// `locator`.
+fn rerun(checked: &Checked, locator: &str, into: &Path) -> Result<Rerun, Error> {
     let record = &checked.record;
-    let config = crate::app::run_config::from_step_inputs(
+    let mut config = crate::app::run_config::from_step_inputs(
         &record.inputs,
         &record.command,
         &record.hermit.version,
     )?;
+    config.run.insert("image".to_owned(), locator.into());
     let file = tempfile::Builder::new()
         .prefix("hermit-reproduce-")
         .suffix(".yaml")
@@ -440,20 +571,7 @@ fn rerun(checked: &Checked, into: &Path) -> Result<Rerun, Error> {
     crate::app::run_config::write(file.path(), &config)?;
     let exe = std::env::current_exe()
         .map_err(|error| anyhow::anyhow!("cannot locate this hermit: {error}"))?;
-    let mut command = std::process::Command::new(exe);
-    command
-        .arg("run")
-        .arg("--config")
-        .arg(file.path())
-        .arg("--audit")
-        .arg(into)
-        .stdin(std::process::Stdio::null());
-    for (name, _) in std::env::vars_os() {
-        if name.as_encoded_bytes().starts_with(b"HERMIT_") {
-            command.env_remove(name);
-        }
-    }
-    let output = command
+    let output = rerun_command(&exe, file.path(), into, &record.image)?
         .output()
         .map_err(|error| anyhow::anyhow!("cannot start the rerun: {error}"))?;
     let step_path = into.join(record::STEP_FILE);
@@ -502,25 +620,11 @@ fn read_rerun_step(step_path: &Path) -> Result<Option<Vec<u8>>, Error> {
     }
 }
 
-/// The first difference between the record and its rerun, or `None` when
-/// the rerun reproduced it.
+/// The first difference between the outputs of the record and of its rerun
+/// of the same invocation, or `None` when the rerun reproduced it.
 fn first_difference(checked: &Checked, rerun: &RerunRecord) -> Result<Option<String>, Error> {
     let original = &checked.record;
     let again = &rerun.record;
-    if original.invocation_digest()? != again.invocation_digest()? {
-        let strip = |record: &StepRecord| -> Result<serde_json::Value, Error> {
-            let mut value = serde_json::to_value(record)?;
-            if let Some(map) = value.as_object_mut() {
-                map.remove("result");
-            }
-            Ok(value)
-        };
-        let path = first_json_difference(&strip(original)?, &strip(again)?, String::new())
-            .unwrap_or_else(|| "/".to_owned());
-        return Ok(Some(format!(
-            "the rerun's invocation differs from the record's at {path}"
-        )));
-    }
     let (a, b) = (&original.result, &again.result);
     if a.output == b.output {
         // The listing holds each kept file's digest, so these agree; they
@@ -747,6 +851,45 @@ mod tests {
         }
     }
 
+    /// The rerun carries the record's image as `--audit-expect-image`, so it
+    /// refuses content that changed after `check_image`, and the value it
+    /// passes is the record's image exactly, parsed as the rerun parses it.
+    #[test]
+    fn the_rerun_expects_the_records_image() {
+        let image = super::super::record::tests::sample().image;
+        let command = rerun_command(
+            Path::new("/bin/hermit"),
+            Path::new("/tmp/config.yaml"),
+            Path::new("/tmp/into"),
+            &image,
+        )
+        .unwrap();
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_str().unwrap().to_owned())
+            .collect();
+        let at = args
+            .iter()
+            .position(|arg| arg == "--audit-expect-image")
+            .unwrap_or_else(|| panic!("no --audit-expect-image in {args:?}"));
+        assert_eq!(
+            args[at + 1].parse::<record::StepImage>().unwrap(),
+            image,
+            "{args:?}"
+        );
+        assert_eq!(
+            &args[..at],
+            [
+                "run",
+                "--config",
+                "/tmp/config.yaml",
+                "--audit",
+                "/tmp/into"
+            ],
+            "{args:?}"
+        );
+    }
+
     fn listing(entries: Vec<Entry>) -> Listing {
         Listing {
             schema: super::super::listing::LISTING_SCHEMA.to_owned(),
@@ -802,35 +945,84 @@ mod tests {
     }
 
     #[test]
-    fn a_capability_present_on_the_recorded_host_and_absent_here_is_named() {
-        let recorded = serde_json::json!({
-            "exact_branch_counter": {"present": true, "evidence": "x"},
-            "host_capabilities": [["cpuid-faulting", {"present": true}], ["kvm", {"present": false}]],
-        });
-        let same = recorded.clone();
-        let mut missing = Vec::new();
-        missing_capabilities(&recorded, &same, String::new(), &mut missing);
-        assert!(missing.is_empty(), "{missing:?}");
-        let current = serde_json::json!({
-            "exact_branch_counter": {"present": true, "evidence": "y"},
-            "host_capabilities": [["cpuid-faulting", {"present": false}], ["kvm", {"present": true}]],
-        });
-        missing_capabilities(&recorded, &current, String::new(), &mut missing);
-        assert_eq!(missing, ["/host_capabilities/0/1"]);
+    fn a_relied_on_capability_present_on_the_recorded_host_and_absent_here_is_named() {
+        // The report's real shape: a map of capabilities, and the counter.
+        let report = |cpuid: bool, kvm: bool, counter: bool| {
+            serde_json::to_value(detcore_model::host_capability::HostCapabilitiesReport {
+                schema: 1,
+                host_capabilities: [
+                    (
+                        detcore_model::host_capability::HostCapability::CpuidFaulting,
+                        detcore_model::host_capability::CapabilityVerdict {
+                            present: cpuid,
+                            evidence: "e".to_owned(),
+                        },
+                    ),
+                    (
+                        detcore_model::host_capability::HostCapability::Kvm,
+                        detcore_model::host_capability::CapabilityVerdict {
+                            present: kvm,
+                            evidence: "e".to_owned(),
+                        },
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+                exact_branch_counter: detcore_model::host_capability::CapabilityVerdict {
+                    present: counter,
+                    evidence: "e".to_owned(),
+                },
+            })
+            .unwrap()
+        };
+        let recorded = report(true, true, true);
+        assert!(missing_capabilities(&recorded, &recorded).is_empty());
+        // KVM is not relied on: its absence here is not refused.
+        assert!(missing_capabilities(&recorded, &report(true, false, true)).is_empty());
+        assert_eq!(
+            missing_capabilities(&recorded, &report(false, true, true)),
+            ["cpuid-faulting"]
+        );
+        assert_eq!(
+            missing_capabilities(&recorded, &report(false, true, false)),
+            ["cpuid-faulting", "exact-branch-counter"]
+        );
+        // A capability the recorded host lacked is not required here.
+        assert!(
+            missing_capabilities(&report(false, false, false), &report(false, false, false))
+                .is_empty()
+        );
     }
 
-    /// An `execution.json` that cannot be read (here a directory) is refused,
-    /// naming it: only a missing one skips the host check.
+    /// An `execution.json` that is not a regular file (here a directory) is
+    /// refused, naming it: only a missing one skips the host check.
     #[test]
     fn an_unreadable_execution_record_is_refused() {
         let dir = tempfile::TempDir::new().unwrap();
-        check_host(dir.path()).unwrap();
+        assert!(read_execution(dir.path()).unwrap().is_none());
         std::fs::create_dir(dir.path().join(record::EXECUTION_FILE)).unwrap();
-        let error = check_host(dir.path()).err().unwrap();
+        let error = read_execution(dir.path()).err().unwrap();
         assert!(error.downcast_ref::<PolicyRefusal>().is_some(), "{error:#}");
         let message = format!("{error:#}");
-        assert!(message.contains("cannot read"), "{message}");
+        assert!(message.contains("is not a regular file"), "{message}");
         assert!(message.contains(record::EXECUTION_FILE), "{message}");
+    }
+
+    /// A `reproductions` that is a symbolic link to a directory is refused,
+    /// naming it, and the link's target gains nothing.
+    #[test]
+    fn a_symlinked_reproductions_directory_is_refused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let elsewhere = tempfile::TempDir::new().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), dir.path().join("reproductions")).unwrap();
+        let error = next_reproduction_dir(dir.path()).unwrap_err();
+        assert!(error.downcast_ref::<PolicyRefusal>().is_some(), "{error:#}");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("reproductions is a symbolic link"),
+            "{message}"
+        );
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
     }
 
     /// Each reproduction claims its numbered directory by creating it, so two

@@ -75,12 +75,18 @@ fn guest(test: &str) -> (PathBuf, PathBuf) {
     (guest, root)
 }
 
-/// Runs `hermit <global> run <run_args> -- <guest> <guest_args>`.
+/// Runs `hermit run <run_args> -- <guest> <guest_args>`.
 fn hermit(run_args: &[&str], guest: &Path, guest_args: &[&str]) -> Output {
+    hermit_with(&[], run_args, guest, guest_args)
+}
+
+/// Runs `hermit <global> run <run_args> -- <guest> <guest_args>`.
+fn hermit_with(global: &[&str], run_args: &[&str], guest: &Path, guest_args: &[&str]) -> Output {
     let mut command = Command::new("timeout");
     command
         .args(["--kill-after", "5s", "120s"])
         .arg(env!("CARGO_BIN_EXE_hermit"))
+        .args(global)
         .args(["run", "--base-env=minimal"])
         .args(run_args)
         .arg("--")
@@ -195,6 +201,60 @@ fn a_segfault_keeps_one_core_and_reports_what_it_would_without_one() {
     assert!(
         core.windows(MARKER.len()).any(|window| window == MARKER),
         "the core does not hold the guest's heap"
+    );
+}
+
+/// With `--log-file`, the report goes to the log file as one controller
+/// record, and the run's stderr is exactly what the same run without
+/// `--fatal-core-dir` prints: Hermit's stderr is also the guest's. Without
+/// `--log-file` the report stays on stderr (the test above).
+#[test]
+fn with_a_log_file_the_report_goes_there_and_not_to_the_guests_stderr() {
+    let (guest, root) = guest("segfault-log-file");
+    let cores = root.join("cores");
+    let dir = cores.to_str().unwrap();
+    let log_without = root.join("without.log");
+    let log_with = root.join("with.log");
+
+    let without = hermit_with(
+        &["--log-file", log_without.to_str().unwrap()],
+        &[],
+        &guest,
+        &["segv"],
+    );
+    let with = hermit_with(
+        &["--log-file", log_with.to_str().unwrap()],
+        &["--fatal-core-dir", dir],
+        &guest,
+        &["segv"],
+    );
+
+    assert!(
+        !without.status.success(),
+        "the guest must die:\n{}",
+        stderr(&without)
+    );
+    assert_eq!(with.status, without.status);
+    assert_eq!(with.stdout, without.stdout);
+    assert_eq!(
+        stderr(&with),
+        stderr(&without),
+        "the fatal-core report reached the guest's stderr"
+    );
+    let kept = files(&cores);
+    assert_eq!(kept.len(), 1, "expected one core, found {kept:?}");
+    let (name, _) = &kept[0];
+    let log = fs::read_to_string(&log_with).expect("read the log file");
+    let reports: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("hermit: fatal core for thread "))
+        .collect();
+    assert_eq!(reports.len(), 1, "log:\n{log}");
+    assert!(
+        reports[0].contains(" DEBUG hermit::controller: hermit: fatal core for thread ")
+            && reports[0].ends_with(&format!(" (SIGSEGV): kept as {name}")),
+        "{}",
+        reports[0]
     );
 }
 

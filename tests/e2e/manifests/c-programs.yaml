@@ -5358,7 +5358,7 @@ test:
           bitwise_parity: true
         backends_disabled:
           dbt: Config::backend_supports_blocked_wait_signal_interruption is false on DBT, so the scheduler does not model signal targets and a cross-task signal to a thread parked in an emulated pause or nanosleep is not recorded for the step2 drain (https://github.com/rrnewton/hermit/issues/3982); qualify DBT separately
-          kvm: 'NAMED REFUSAL (https://github.com/rrnewton/hermit/issues/5036, https://github.com/rrnewton/hermit/issues/4485): Detcore refuses by name the guest''s first kill of its child, a SIGTERM whose default action ends the process (`KVM cannot yet carry out for a signal another process sends (stage X1 slice F)`), a fail-closed policy refusal (HERMIT_POLICY_REFUSAL); its caught signals to a child parked in pause or nanosleep wait for slice D; ptrace passes'
+          kvm: 'NAMED REFUSAL (https://github.com/rrnewton/hermit/issues/5036, https://github.com/rrnewton/hermit/issues/4485): Detcore refuses by name pause-stop''s kill of its child, a SIGTSTP whose default action stops the process (`KVM does not support (stage X2)`), a fail-closed policy refusal (HERMIT_POLICY_REFUSAL), after pause-fatal, pause-caught and pause-ignored pass (stage X1 slices D1 and F-minimal), so sleep-fatal and sleep-caught do not run in this program on KVM; ptrace passes'
           sabre: Config::backend_supports_blocked_wait_signal_interruption is false on SaBRe, so the scheduler does not model signal targets and a cross-task signal to a thread parked in an emulated pause or nanosleep is not recorded for the step2 drain (https://github.com/rrnewton/hermit/issues/3982); qualify SaBRe separately
           liteinst: Owner reset 2026-10-04 - the ptrace-owned LiteInst hybrid is being replaced by in-guest Detcore, and LiteInst cells return only on the new architecture (https://github.com/rrnewton/hermit/issues/3745, step 1 of https://github.com/rrnewton/hermit/issues/3520)
           in-guest-trap: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)
@@ -5788,6 +5788,8 @@ test:
           dbt:
             - "8192"
           sabre:
+            - "8192"
+          kvm:
             - "8192"
           liteinst:
             - "8192"
@@ -7892,6 +7894,73 @@ test:
           in-guest-trap: Chaos scheduling is unsupported by in-guest LiteInst, which in-guest-trap runs with syscall site patching off
       custom:
         ci: false
+        backends_enabled: []
+        backends_disabled:
+          ptrace: No custom edge-case arguments have been calibrated for this C guest
+          dbt: No custom edge-case arguments have been calibrated for this C guest
+          kvm: No custom edge-case arguments have been calibrated for this C guest
+          sabre: No custom edge-case arguments have been calibrated for this C guest
+          liteinst: No custom edge-case arguments have been calibrated for this C guest
+          in-guest-trap: No custom edge-case arguments have been calibrated for in-guest-trap
+  - id: c-programs/pty-gptpeer
+    description: Strict verification for tests/c/pty_gptpeer.c
+    lane: portable
+    requires:
+      - linux
+      - x86_64
+      - userns
+      - ptrace
+      - cc
+    occasional: false
+    proc: standard
+    program: tests/c/pty_gptpeer.c
+    observation:
+      status: true
+      stdout: true
+      stderr: false
+      artifacts: []
+    modes:
+      verify:
+        ci: true
+        backends_enabled:
+          - ptrace
+        backends_disabled:
+          kvm: 'KVM cannot serve this guest yet: its executor refuses the guest''s grantpt ioctl (TIOCGPTN answers ENOTTY under the KVM backend), as hermit-cli/tests/pty_blocking_read.rs records for the same pair setup'
+          sabre: 'Not yet run for this guest: this change qualified it on ptrace only (2026-12-08), and SaBRe forwards descriptors on its own path, so a sabre run must qualify this cell before it is enabled'
+          dbt: 'Not yet run for this guest: this change qualified it on ptrace only (2026-12-08), and DBT discovers an unknown descriptor by its device number on its own path, so a dbt run must qualify this cell before it is enabled'
+          liteinst: 'Not yet run for this guest: this change qualified it on ptrace only (2026-12-08), and in-guest LiteInst discovers and registers descriptors through its own model, so a liteinst run must qualify this cell before it is enabled'
+          in-guest-trap: 'Not yet run for this guest: this change qualified it on ptrace only (2026-12-08), and in-guest LiteInst discovers and registers descriptors through its own model, so an in-guest-trap run must qualify this cell before it is enabled'
+      naked:
+        ci: false
+        ci_disabled_reason: This migration inventories strict verification; it does not assert native nondeterminism
+        backends_enabled: []
+        backends_disabled:
+          native: This migration inventories strict verification; it does not assert native nondeterminism
+      replay:
+        ci: false
+        ci_disabled_reason: 'NOT-EXERCISED: Detcore refuses TIOCGPTPEER by name under record and replay (a replay never opens the peer descriptor), so this guest cannot be recorded'
+        backends_enabled: []
+        backends_disabled:
+          ptrace: Detcore refuses TIOCGPTPEER by name under record and replay, so this guest cannot be recorded
+          dbt: Record/replay is unsupported by DBT
+          kvm: Record/replay is unsupported by KVM
+          sabre: Record/replay is unsupported by SaBRe
+          liteinst: Record/replay is unsupported by LiteInst
+          in-guest-trap: Record/replay is unsupported by in-guest LiteInst, which in-guest-trap runs with syscall site patching off
+      chaos:
+        ci: false
+        ci_disabled_reason: Chaos scheduling is only meaningful for guests with an explicit schedule-diversity oracle
+        backends_enabled: []
+        backends_disabled:
+          ptrace: Chaos scheduling is only meaningful for guests with an explicit schedule-diversity oracle
+          dbt: Chaos scheduling is unsupported by DBT
+          kvm: Chaos scheduling is unsupported by KVM
+          sabre: Chaos scheduling is unsupported by SaBRe
+          liteinst: Chaos scheduling is unsupported by LiteInst
+          in-guest-trap: Chaos scheduling is unsupported by in-guest LiteInst, which in-guest-trap runs with syscall site patching off
+      custom:
+        ci: false
+        ci_disabled_reason: No custom edge-case arguments have been calibrated for this C guest
         backends_enabled: []
         backends_disabled:
           ptrace: No custom edge-case arguments have been calibrated for this C guest

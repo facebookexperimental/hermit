@@ -6424,12 +6424,13 @@ pub fn build_spec(
         // One cache directory for every Hermit cell. Image cells share the
         // materialized-rootfs cache (keyed by resolved image ID; roots are
         // read-only), so each cell does not copy the image again inside its
-        // CPU budget. Every cell shares Hermit's host qualification cache:
-        // with no profile named, Hermit qualifies the host for x86-64-v3
-        // (seconds) and caches a pass by host, boot and binary, which each
-        // cell's isolated HOME would otherwise measure again. Hermit reads
-        // the variable itself; the guest's environment is RUNNER_GUEST_ENV
-        // alone, and a naked cell's program gets nothing extra.
+        // CPU budget. Hermit's x86-64-v3 qualification cache does
+        // not live under this variable either: a decided verdict
+        // is cached per boot beside the probe lock in the runtime
+        // directory, so this variable serves the image cache only.
+        // Hermit reads the variable itself; the guest's environment
+        // is RUNNER_GUEST_ENV alone, and a naked cell's program gets
+        // nothing extra.
         if cell.image.is_some() || cell.id.mode != "naked" {
             env.insert(
                 "XDG_CACHE_HOME".into(),
@@ -10112,11 +10113,25 @@ const HIGHEST_AUTO_PROFILE_LEVEL: u8 = 3;
 
 /// The reasons a run manifest gives for a CPU profile the host chose
 /// (hermit-cli/src/cpu_profile_admission.rs, `ProfileReason::host_dependent`:
-/// `admitted`, `hypervisor`, `qualification-refused`). Under any other reason
+/// the 4 provenance reasons `admitted`, `hypervisor`,
+/// `qualification-refused`, `qualification-undecided` - distinct
+/// from the 3 that authorize interpreter-refusal classification
+/// below). Under any other reason
 /// (`explicit`, `declared`, `request-not-admissible`) the same command
 /// presents the same CPU on every host, so its refusal is the cell's own. A
 /// test pins this copy to hermit-cli's source.
-const HOST_DEPENDENT_PROFILE_REASONS: [&str; 3] =
+const HOST_DEPENDENT_PROFILE_REASONS: [&str; 4] = [
+    "admitted",
+    "hypervisor",
+    "qualification-refused",
+    "qualification-undecided",
+];
+
+/// The subset of host-dependent reasons under which a host-image
+/// interpreter refusal is authorized: an undecided qualification
+/// is host-drawn but is not a refusal, so it never authorizes
+/// that classification.
+const INTERPRETER_REFUSAL_PROFILE_REASONS: [&str; 3] =
     ["admitted", "hypervisor", "qualification-refused"];
 
 /// The x86-64 level glibc's fatal ISA line in `line` names: the decimal
@@ -10286,6 +10301,13 @@ fn host_dependent_refusal_error(needs: u8, presented: &PresentedCpuProfile) -> O
     if !HOST_DEPENDENT_PROFILE_REASONS.contains(&presented.reason.as_str()) {
         return Some(format!(
             "the run manifests give {} for {}, which the host did not choose",
+            presented.reason, presented.profile
+        ));
+    }
+    if !INTERPRETER_REFUSAL_PROFILE_REASONS.contains(&presented.reason.as_str()) {
+        return Some(format!(
+            "the run manifests give {} for {}, which is not a refusal \
+             the interpreter-refusal classification covers",
             presented.reason, presented.profile
         ));
     }
@@ -27779,6 +27801,29 @@ backends_disabled:
         assert!(hermit_cli_host_dependent_reasons(&unnamed).is_err());
     }
 
+    /// An undecided qualification is host-drawn but never
+    /// authorizes the interpreter-refusal classification: the
+    /// presented profile was chosen by the host, yet no refusal
+    /// stands behind it.
+    #[test]
+    fn an_undecided_qualification_is_host_dependent_but_not_authorizing() {
+        assert!(
+            HOST_DEPENDENT_PROFILE_REASONS.contains(&"qualification-undecided"),
+            "undecided is host-drawn"
+        );
+        assert!(
+            !INTERPRETER_REFUSAL_PROFILE_REASONS.contains(&"qualification-undecided"),
+            "undecided never authorizes interpreter-refusal classification"
+        );
+        let presented = PresentedCpuProfile {
+            profile: "x86-64-v2".to_owned(),
+            reason: "qualification-undecided".to_owned(),
+        };
+        let error =
+            host_dependent_refusal_error(3, &presented).expect("undecided must not authorize");
+        assert!(error.contains("qualification-undecided"), "{error}");
+    }
+
     /// An interpreter built for more than x86-64-v3 is refused under every
     /// profile Hermit presents automatically, on every host, so its FAIL
     /// stands; the same attempt naming x86-64-v3 is a refusal.
@@ -28869,12 +28914,6 @@ exit "$(cat "$PWD/exit-status")"
                 "`--kvm` adds the guest's KVM-only madvise advice checks",
             ),
             (
-                "c-programs/pipe2-errno-precedence",
-                "kvm",
-                "the kvm cell passes no expected pipe capacity (ptrace, dbt and sabre pass \
-                 8192), so its guest prints F_GETPIPE_SZ without asserting Detcore's pin",
-            ),
-            (
                 "c-programs/proc-own-links",
                 "dbt",
                 "`--no-leader-exit`, `--no-exe-changes` and `--base-exe-truncation` skip the \
@@ -28982,6 +29021,7 @@ exit "$(cat "$PWD/exit-status")"
                     && cell.id.backend.as_deref() == Some("kvm"))
         );
         let mut unequal = BTreeMap::new();
+        let mut pipe2 = BTreeSet::new();
         for cell in candidates {
             let candidate = cell.id.backend.as_deref().unwrap();
             let (theirs, ours) = (
@@ -28994,6 +29034,14 @@ exit "$(cat "$PWD/exit-status")"
                     format!("{theirs:?} vs ptrace {ours:?}"),
                 );
             }
+            if cell.id.test == "c-programs/pipe2-errno-precedence" {
+                // Every backend now checks Detcore's pinned capacity, KVM
+                // included, so this cell left DELIBERATELY_UNEQUAL by becoming
+                // equal-input rather than by dropping out of the population.
+                pipe2.insert(candidate.to_string());
+                assert_eq!(theirs, ["8192"], "{candidate}");
+                assert_eq!(ours, ["8192"], "{candidate}");
+            }
             if cell.id.test == "c-programs/readdir-order-identity" {
                 let required = [
                     "--require-small-determinized",
@@ -29003,6 +29051,14 @@ exit "$(cat "$PWD/exit-status")"
                 assert_eq!(ours, required);
             }
         }
+        assert_eq!(
+            pipe2,
+            ["dbt", "in-guest-trap", "kvm", "liteinst"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<BTreeSet<_>>(),
+            "the pipe2 candidates full validation selects"
+        );
         let pinned = DELIBERATELY_UNEQUAL
             .iter()
             .map(|(test, backend, _)| (test.to_string(), backend.to_string()))

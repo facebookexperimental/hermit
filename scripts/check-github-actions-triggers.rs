@@ -1113,7 +1113,7 @@ const RELEASE_CAPTURE_BLOCK_FNV1A64: u64 = 0xd47269f7822be906;
 const RELEASE_FINALIZE_BLOCK_FNV1A64: u64 = 0x2391b53a25c3213a;
 // The upload step is the last of buck-release-evidence, so its block runs to
 // oss-buck2's first step and includes oss-buck2's job header. That header's
-// one `if:` line, the temporary dh-2y5z03 mirror skip, is the only difference
+// one `if:` line, the temporary mirror skip, is the only difference
 // from the reviewed block (hash 0x729e01b3370e7f6f without it).
 const RELEASE_UPLOAD_BLOCK_FNV1A64: u64 = 0xeea2b5ddfeac99ef;
 const LEGACY_REVERIE_BLOCK_FNV1A64: u64 = 0x560c7d2fcc02b62f;
@@ -1515,7 +1515,7 @@ mod tests {
         parse_triggers(source).expect("fixture should parse")
     }
 
-    /// D131563454's skip step, reduced: `run: echo "...: ..."` is a plain
+    /// The nightly's mirror-skip step, reduced: `run: echo "...: ..."` is a plain
     /// scalar, and a plain scalar may not contain ": ". GitHub refused the
     /// whole file ("You have an error in your yaml syntax on line 35").
     const UNQUOTED_COLON_STEP: &str = "on:\n  workflow_dispatch:\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    steps:\n      - name: say\n        run: echo \"SKIPPED on the mirror: not exported\"\n";

@@ -23,10 +23,13 @@ pub mod helpers;
 pub(crate) use files::NameRemovals;
 pub(crate) use files::SyscallCwd;
 pub(crate) use files::descriptor_directory::SendInspection;
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) use files::descriptor_directory::fdlink_staged_sysnos;
 /// Re-exported so `procfs` can report the SAME ceiling that `F_SETPIPE_SZ`
 /// enforces. Two values that must agree are one value.
 pub(crate) use files::deterministic_pipe_capacity_bytes;
 pub(crate) use files::entry_mtime::changes_entries;
+pub(crate) use files::kernel_view_of_call;
 pub(crate) use files::may_name_file_or_descriptor;
 pub(crate) use files::procfs_levels::take_proc_device;
 pub(crate) use files::read_guest_exact;
@@ -110,6 +113,7 @@ pub(crate) use threads::read_guest_task_signal_state;
 pub(crate) use threads::read_guest_thread_signal_state;
 pub(crate) use threads::read_guest_wait_signal_state;
 pub(crate) use threads::read_kernel_signal_state;
+pub(crate) use threads::read_proc_status;
 pub(crate) use threads::read_thread_signal_state;
 pub(crate) use threads::reads_signal_state_from_backend;
 pub(crate) use threads::real_uid;
@@ -120,6 +124,8 @@ pub(crate) use threads::retires_others_at_fatal_delivery;
 pub(crate) use threads::signal_sets_errno;
 #[cfg(test)]
 pub(crate) use threads::signal_state_read_seam;
+#[cfg(test)]
+pub(crate) use threads::status_file_kept_for_test;
 pub(crate) use threads::thread_is_gone;
 pub(crate) mod time;
 pub(crate) mod timerfd;

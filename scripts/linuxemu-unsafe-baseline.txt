@@ -3,10 +3,10 @@
 # that moves unsafe; see that file for the counting method.
 # An increase for a file requires a justify line below,
 # written with --justify <path>=<reason> and judged by the seat.
-total 643
+total 642
 capture_identity.rs 7
 core_dump.rs 3
-credentials.rs 6
+credentials.rs 5
 elf.rs 13
 executor/abi.rs 2
 executor/event_fds.rs 13

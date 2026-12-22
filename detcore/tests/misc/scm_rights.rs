@@ -39,6 +39,7 @@ use std::ptr;
 
 use detcore::Config;
 use detcore_testutils::det_test_fn_with_config_repetitions;
+use detcore_testutils::emit_line;
 use libc::c_int;
 use reverie::ExitStatus;
 
@@ -307,7 +308,9 @@ fn received_pipe_end_shares_the_open_file() {
     );
     write_all(received, b"through the received end");
     assert_eq!(read_exact(read_end, 24), b"through the received end");
-    println!("descriptor {received} names the open file of {write_end}");
+    emit_line(format!(
+        "descriptor {received} names the open file of {write_end}"
+    ));
 }
 
 /// Detcore keeps pipes nonblocking in the kernel. A blocking read through a
@@ -344,7 +347,9 @@ fn blocking_read_on_a_received_pipe_waits_for_the_writer() {
     let mut status = 0;
     assert_eq!(unsafe { libc::waitpid(writer, &mut status, 0) }, writer);
     assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
-    println!("blocking read on {received} returned the writer's bytes");
+    emit_line(format!(
+        "blocking read on {received} returned the writer's bytes"
+    ));
 }
 
 /// A random device from another process is Detcore's random stream, as one
@@ -368,7 +373,7 @@ fn random_device_from_a_child_reads_the_deterministic_stream() {
     let mut status = 0;
     assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
     assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
-    println!("received /dev/urandom read {bytes:02x?}");
+    emit_line(format!("received /dev/urandom read {bytes:02x?}"));
 }
 
 /// Reads `fd` to its end.
@@ -421,10 +426,10 @@ fn rendered_procfs_file_from_a_child_reads_as_the_file() {
         String::from_utf8_lossy(&received),
         String::from_utf8_lossy(&expected)
     );
-    println!(
+    emit_line(format!(
         "received /proc/<child>/cgroup reads {:?}",
         String::from_utf8_lossy(&received)
-    );
+    ));
 }
 
 /// `recvmmsg` registers the descriptors of every message it delivers.
@@ -469,7 +474,7 @@ fn recvmmsg_registers_every_message() {
     write_all(second, b"two");
     assert_eq!(read_exact(first_read, 3), b"one");
     assert_eq!(read_exact(second_read, 3), b"two");
-    println!("recvmmsg delivered {first} and {second}");
+    emit_line(format!("recvmmsg delivered {first} and {second}"));
 }
 
 /// `MSG_CMSG_CLOEXEC` sets close-on-exec on the received descriptor only.
@@ -493,7 +498,7 @@ fn msg_cmsg_cloexec_marks_received_descriptors() {
     assert_eq!(fcntl(write_end, libc::F_GETFD) & libc::FD_CLOEXEC, 0);
     write_all(plain, b"p");
     write_all(cloexec, b"c");
-    println!("{cloexec} is close-on-exec, {plain} is not");
+    emit_line(format!("{cloexec} is close-on-exec, {plain} is not"));
 }
 
 fn eventfd(initial: u32, flags: c_int) -> c_int {
@@ -533,7 +538,9 @@ fn received_eventfd_shares_the_counter() {
     ];
     assert_eq!((through_original, through_received), (5, 7));
     assert_eq!(units, [1, 1]);
-    println!("eventfd {received} shares {original}'s counter, semaphore units {units:?}");
+    emit_line(format!(
+        "eventfd {received} shares {original}'s counter, semaphore units {units:?}"
+    ));
 }
 
 /// A pipe end received from another process that keeps it names the open
@@ -571,7 +578,9 @@ fn pipe_end_from_a_process_that_keeps_it_shares_the_open_file() {
         libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
         "the sender did not read what was written through the received end"
     );
-    println!("descriptor {received} names the open file its sender holds");
+    emit_line(format!(
+        "descriptor {received} names the open file its sender holds"
+    ));
 }
 
 /// An abstract `AF_UNIX` address for `name`, which starts with its NUL:
@@ -638,7 +647,9 @@ fn descriptors_over_a_connection_from_a_child_share_their_open_files() {
         libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
         "the child did not read what was written through the received end"
     );
-    println!("descriptor {received} from a child's connection names the child's open file");
+    emit_line(format!(
+        "descriptor {received} from a child's connection names the child's open file"
+    ));
 }
 
 /// A connection the process made to its own listener carries open files as
@@ -676,9 +687,9 @@ fn descriptors_over_a_connection_to_an_own_listener_share_their_open_files() {
     eventfd_write(received_counter, 9);
     let count = u64::from_ne_bytes(read_exact_once(counter));
     assert_eq!(count, 9);
-    println!(
+    emit_line(format!(
         "pipe end {received_end} and eventfd {received_counter} name their senders' open files"
-    );
+    ));
 }
 
 /// The status flags of descriptor `received`, an eventfd, as a line to
@@ -756,10 +767,10 @@ fn a_connection_through_a_relative_path_does_not_shift_the_pairing() {
     let [received] = recv_fds(first, 0)[..] else {
         panic!("expected one descriptor");
     };
-    println!(
-        "{}",
-        blocking_eventfd_status(received, "first accepted connection")
-    );
+    emit_line(blocking_eventfd_status(
+        received,
+        "first accepted connection",
+    ));
     let [_] = recv_fds(second, 0)[..] else {
         panic!("expected one descriptor");
     };
@@ -887,10 +898,10 @@ fn a_connection_from_a_chroot_does_not_shift_the_pairing() {
     let [received] = recv_fds(accepted, 0)[..] else {
         panic!("expected one descriptor");
     };
-    println!(
-        "{}",
-        blocking_eventfd_status(received, "outside listener's connection")
-    );
+    emit_line(blocking_eventfd_status(
+        received,
+        "outside listener's connection",
+    ));
     write_all(go.1, b"e");
     let mut status = 0;
     assert_eq!(
@@ -929,7 +940,7 @@ fn an_addressed_datagram_does_not_take_the_peers_queue() {
     let [received] = recv_fds(right, 0)[..] else {
         panic!("expected one descriptor");
     };
-    println!("{}", blocking_eventfd_status(received, "peer"));
+    emit_line(blocking_eventfd_status(received, "peer"));
     let [_] = recv_fds(other, 0)[..] else {
         panic!("expected one descriptor");
     };
@@ -968,7 +979,7 @@ fn a_reconnected_datagram_socket_does_not_take_the_peers_queue() {
     let [received] = recv_fds(right, 0)[..] else {
         panic!("expected one descriptor");
     };
-    println!("{}", blocking_eventfd_status(received, "peer"));
+    emit_line(blocking_eventfd_status(received, "peer"));
     let [_] = recv_fds(other, 0)[..] else {
         panic!("expected one descriptor");
     };
@@ -998,11 +1009,11 @@ fn eventfd_after_a_released_one_does_not_join_it() {
         status < 0 || status & libc::O_NONBLOCK == 0,
         "the received eventfd took the released eventfd's nonblocking open file"
     );
-    println!(
+    emit_line(format!(
         "received eventfd: F_GETFL={} errno={}",
         status.max(-1),
         if status < 0 { errno } else { 0 }
-    );
+    ));
 }
 
 /// `recvmmsg` with `MSG_PEEK` peeks the first datagram for every entry, as
@@ -1053,7 +1064,7 @@ fn recvmmsg_peek_names_the_first_message_for_every_entry() {
         write_all(fd, b"r");
         assert_eq!(read_exact(*read_end, 1), b"r");
     }
-    println!("{peeked} peeked entries named the first message");
+    emit_line(format!("{peeked} peeked entries named the first message"));
 }
 
 /// A stream message long enough for Linux to queue in several buffers
@@ -1092,7 +1103,10 @@ fn descriptors_of_a_long_stream_message_come_with_its_first_byte() {
     };
     eventfd_write(received_counter, 3);
     assert_eq!(u64::from_ne_bytes(read_exact_once(counter)), 3);
-    println!("the long message's descriptor came with its first byte; the next eventfd joined");
+    emit_line(
+        "the long message's descriptor came with its first byte; the next eventfd joined"
+            .to_string(),
+    );
 }
 
 /// The open files a socket's messages carry are matched in order: a
@@ -1144,7 +1158,9 @@ fn queued_rights_follow_peek_truncation_and_discards() {
         panic!("expected one descriptor");
     };
     reaches(last, 3);
-    println!("peeked {peeked}, taken {taken}, truncated {first}, after a discard {last}");
+    emit_line(format!(
+        "peeked {peeked}, taken {taken}, truncated {first}, after a discard {last}"
+    ));
 }
 
 /// `recv` with `MSG_PEEK` takes nothing, and a `read` of no bytes returns
@@ -1170,7 +1186,9 @@ fn a_peek_or_a_read_of_no_bytes_leaves_the_message() {
         assert!(blocking(taken), "pipe {index}'s write end is blocking");
         write_all(taken, b"w");
         assert_eq!(read_exact(pipes[index].0, 1), b"w");
-        println!("socket type {ty}: the peeked message named pipe {index}");
+        emit_line(format!(
+            "socket type {ty}: the peeked message named pipe {index}"
+        ));
     }
 }
 
@@ -1189,7 +1207,9 @@ fn a_data_only_read_leaves_the_next_message() {
     assert!(blocking(taken), "the write end is blocking");
     write_all(taken, b"w");
     assert_eq!(read_exact(read_end, 1), b"w");
-    println!("after a data-only read, descriptor {taken} named the write end");
+    emit_line(format!(
+        "after a data-only read, descriptor {taken} named the write end"
+    ));
 }
 
 /// Both ends of a pipe have one file identity. Sent read end first and
@@ -1228,7 +1248,7 @@ fn the_ends_of_a_pipe_arrive_in_order_around_a_peek() {
     );
     write_all(second, b"x");
     assert_eq!(read_exact(first, 1), b"x");
-    println!("read end {first}, then write end {second}");
+    emit_line(format!("read end {first}, then write end {second}"));
 }
 
 /// A `recvmmsg` whose first entry has room for one of its message's two
@@ -1282,7 +1302,9 @@ fn a_batch_that_truncates_and_discards_leaves_the_later_message() {
         write_all(fd, b"w");
         assert_eq!(read_exact(pipes[index].0, 1), b"w");
     }
-    println!("truncated {first}, after a discard in the same batch {last}");
+    emit_line(format!(
+        "truncated {first}, after a discard in the same batch {last}"
+    ));
 }
 
 /// A datagram receive that fails with `EFAULT` copying its byte has taken
@@ -1327,7 +1349,7 @@ fn an_efault_receive_does_not_leave_its_eventfd_to_the_next() {
         "the received eventfd is the kept one, blocking"
     );
     assert_eq!(u64::from_ne_bytes(read_exact_once(received)), 5);
-    println!("after an EFAULT receive: F_GETFL={status}");
+    emit_line(format!("after an EFAULT receive: F_GETFL={status}"));
 }
 
 /// `preadv2` at the current offset (-1) reads a socket as `readv` does: on a
@@ -1363,7 +1385,9 @@ fn a_preadv2_at_the_current_offset_takes_its_message() {
         "the received eventfd is the kept one, blocking"
     );
     assert_eq!(u64::from_ne_bytes(read_exact_once(received)), 5);
-    println!("after a preadv2 at the current offset: F_GETFL={status}");
+    emit_line(format!(
+        "after a preadv2 at the current offset: F_GETFL={status}"
+    ));
 }
 
 /// A loopback address of this test process's own for the port tests: the
@@ -1474,7 +1498,7 @@ fn a_socket_in_flight_keeps_its_port() {
         libc::close(received);
         libc::close(other);
     }
-    println!("the socket in flight kept its port; another bind took the next");
+    emit_line("the socket in flight kept its port; another bind took the next".to_string());
 }
 
 /// A socket only a queued message holds is released, port and all, when
@@ -1510,7 +1534,7 @@ fn a_freed_message_frees_its_sockets_port() {
         libc::close(left);
         libc::close(receiver);
     }
-    println!("each freed message freed port {port}");
+    emit_line(format!("each freed message freed port {port}"));
 }
 
 /// The `fcntl(F_GETFL)` of `fd`, or `-1 - errno` where it fails.
@@ -1575,7 +1599,9 @@ fn a_plain_read_frees_the_port_of_the_socket_it_discards() {
                 libc::close(right);
             }
         }
-        println!("socket type {ty}: the discarding read freed the port, the data read did not");
+        emit_line(format!(
+            "socket type {ty}: the discarding read freed the port, the data read did not"
+        ));
     }
     let (sent, port) = bound_udp_socket();
     let port = port.expect("bind the first socket");
@@ -1594,7 +1620,7 @@ fn a_plain_read_frees_the_port_of_the_socket_it_discards() {
         libc::close(left);
         libc::close(right);
     }
-    println!("one stream read of data and the message freed the port");
+    emit_line("one stream read of data and the message freed the port".to_string());
 }
 
 /// A message sent to the receiving socket's name reaches it unqueued (an
@@ -1643,10 +1669,10 @@ fn a_receipt_that_names_a_later_message_keeps_the_queue() {
             "a queued pipe end joins its sender's, blocking"
         );
     }
-    println!(
+    emit_line(format!(
         "first nonblock={}, second and third blocking",
         u8::from(!blocking(first))
-    );
+    ));
 }
 
 /// A receive that took its message and then failed copying an output out
@@ -1729,10 +1755,10 @@ fn a_receive_that_fails_copying_out_took_its_message() {
                 libc::close(left);
                 libc::close(right);
             }
-            println!(
+            emit_line(format!(
                 "socket type {ty}, {}: F_GETFL={status}",
                 if via_recvmsg { "recvmsg" } else { "recvfrom" }
-            );
+            ));
         }
     }
 }
@@ -1800,14 +1826,14 @@ fn a_receive_that_fails_before_the_socket_takes_nothing() {
             libc::close(left);
             libc::close(right);
         }
-        println!(
+        emit_line(format!(
             "{how}: the next receipt is the {}",
             if access == libc::O_RDONLY {
                 "read end"
             } else {
                 "write end"
             }
-        );
+        ));
     }
 }
 
@@ -1842,7 +1868,7 @@ fn a_write_to_a_gone_peer_frees_the_queued_sockets_port() {
         unsafe {
             libc::close(receiver);
         }
-        println!("{how}: the purge freed port {port}");
+        emit_line(format!("{how}: the purge freed port {port}"));
     }
 }
 
@@ -1880,7 +1906,9 @@ fn a_sendfile_through_a_socket_takes_nothing() {
         libc::close(into_read);
         libc::close(into_write);
     }
-    println!("after a refused sendfile, descriptor {received} named x's read end");
+    emit_line(format!(
+        "after a refused sendfile, descriptor {received} named x's read end"
+    ));
 }
 
 /// With `SO_PEEK_OFF`, each peek reaches the message after the one before
@@ -1939,7 +1967,9 @@ fn a_peek_past_the_first_message_names_it() {
         fcntl(taken_second, libc::F_GETFL) & libc::O_ACCMODE,
         libc::O_WRONLY
     );
-    println!("peeked {first} then {second}; took {taken_first} then {taken_second}");
+    emit_line(format!(
+        "peeked {first} then {second}; took {taken_first} then {taken_second}"
+    ));
 }
 
 /// A bound socket rides a message queued to a socket whose only holder, a
@@ -1988,7 +2018,7 @@ fn the_queue_of_an_exited_childs_socket_goes_with_it() {
             libc::close(left);
             libc::close(go_write);
         }
-        println!("shared={shared}: port {port} free again");
+        emit_line(format!("shared={shared}: port {port} free again"));
     }
 }
 /// With a three-port ephemeral range, fill it, see exhaustion answer
@@ -2025,7 +2055,7 @@ fn a_tiny_range_reuses_the_released_port_after_wraparound() {
         libc::close(third_socket);
         libc::close(reused_socket);
     }
-    println!("tiny range: filled, exhausted, released, and reused after wraparound");
+    emit_line("tiny range: filled, exhausted, released, and reused after wraparound".to_string());
 }
 
 /// A message of data alone, then one carrying an eventfd holding 5, whose
@@ -2055,7 +2085,9 @@ fn data_read_with_preadv2_leaves_the_next_eventfd_on(ty: c_int) {
         panic!("expected one descriptor");
     };
     assert_eq!(u64::from_ne_bytes(read_exact_once(received)), 5);
-    println!("socket type {ty}: data=1; the received eventfd read 5");
+    emit_line(format!(
+        "socket type {ty}: data=1; the received eventfd read 5"
+    ));
 }
 
 #[test]
@@ -2268,7 +2300,7 @@ fn a_tiny_range_close_range_releases_the_port() {
         libc::close(second_socket);
         libc::close(reused_socket);
     }
-    println!("tiny range: close_range released the last port");
+    emit_line("tiny range: close_range released the last port".to_string());
 }
 
 #[test]
@@ -2325,7 +2357,7 @@ fn a_tiny_range_exited_childs_queue_releases_the_port() {
         libc::close(left);
         libc::close(go_write);
     }
-    println!("tiny range: the exited child's queue released the last port");
+    emit_line("tiny range: the exited child's queue released the last port".to_string());
 }
 
 #[test]
@@ -2361,7 +2393,7 @@ fn a_tiny_range_purge_releases_the_port() {
         libc::close(reused_socket);
         libc::close(receiver);
     }
-    println!("tiny range: the purge released the last port");
+    emit_line("tiny range: the purge released the last port".to_string());
 }
 
 #[test]

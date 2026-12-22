@@ -43,6 +43,7 @@ use crate::app::audit::record::ExecutionHermit;
 use crate::app::audit::record::ListingRef;
 use crate::app::audit::record::SCHEDULE_FILE;
 use crate::app::audit::record::StepHermit;
+use crate::app::audit::record::StepImage;
 use crate::app::audit::record::StepRecord;
 use crate::app::audit::record::StepResult;
 use crate::app::audit::record::TRACE_FILE;
@@ -133,11 +134,15 @@ impl RunOpts {
                 "Drop the option.",
             );
         }
-        if self.verify || self.verify_run.is_some() {
+        // `--verify` runs the verify pair on the audited configuration and
+        // writes no record (`note_audit_verify_writes_no_record`); a saved
+        // verification run has no audited form.
+        if self.verify_run.is_some() {
             return refuse(
-                "--verify and --verify-run in this version",
-                "Record the run with --audit, and check the same command at L2 in a separate \
-                 `hermit run --strict --verify --verify-strict --verify-json FILE` run.",
+                "--verify-run in this version",
+                "Record the run with --audit, or check the audited configuration at L2 with \
+                 `hermit run --audit=DIR --verify --verify-strict --verify-json FILE`, which \
+                 writes no record.",
             );
         }
         if !self.bind.is_empty() {
@@ -309,7 +314,24 @@ impl RunOpts {
                 "Drop the option.",
             );
         }
+        if self.verify {
+            // No record is written, so DIR is left as it is, whatever it holds.
+            return Ok(());
+        }
         refuse_unusable_record_dir(dir)
+    }
+
+    /// Says, before the verify pair starts, that `--audit` with `--verify`
+    /// checks the audited configuration (the audited image tree with its
+    /// `/outbox`) and writes no record.
+    pub(super) fn note_audit_verify_writes_no_record(&self) {
+        if let Some(dir) = &self.audit {
+            crate::app::tracing::diagnostic_eprintln!(
+                "hermit: --audit with --verify runs the verify pair on the audited image tree \
+                 with its /outbox and writes no record to {}",
+                dir.display()
+            );
+        }
     }
 
     /// Refuses the global options an audited run cannot record:
@@ -428,6 +450,10 @@ impl RunOpts {
     }
 }
 
+/// `--audit-expect-image` as a run config and a step record's `inputs` name
+/// it.
+const AUDIT_EXPECT_IMAGE_KEY: &str = "audit-expect-image";
+
 /// What the container child of an audited run sends back: the guest's
 /// status and output as a capturing run returns them, and the capture, its
 /// [`Walked`] as JSON text. The container result travels in a format that is
@@ -454,16 +480,38 @@ impl RunOpts {
         roots
     }
 
+    /// The epoch as an audited run records and prints it, in one spelling:
+    /// RFC 3339 in UTC with a `Z` (`2026-01-01T00:00:00Z`), fractional
+    /// seconds only when there are some.
+    pub(super) fn audit_epoch_text(&self) -> String {
+        self.det_opts
+            .det_config
+            .epoch
+            .format("%Y-%m-%dT%H:%M:%S%.fZ")
+            .to_string()
+    }
+
+    /// Notes that this audited run's epoch is `--audit`'s documented
+    /// default, not given (`crate::app::args_from_matches_with_schema`).
+    pub(crate) fn note_audit_default_epoch(&mut self) {
+        self.audit_epoch_defaulted = true;
+    }
+
     /// The step record's `inputs`: the options this run was given, as a run
     /// manifest records them (outputs left out, `--audit` among them), with
     /// what `--audit` implied written out (`strict`, and the epoch, given or
-    /// defaulted), and a local image's path made absolute, so that the record
-    /// reruns from any directory.
-    fn audit_inputs(&self) -> Result<crate::app::manifest::Inputs, Error> {
+    /// defaulted). The `image` option names where the image was, which a
+    /// shared record never holds: it is taken out and returned as the image
+    /// locator for `execution.json`, a local image's path made absolute so
+    /// that a reproduction finds it from any directory.
+    fn audit_inputs(&self) -> Result<(crate::app::manifest::Inputs, String), Error> {
         use crate::app::run_config::EPOCH_KEY;
         let config = self.saved_run_config()?;
         let (mut global, mut run) = crate::app::run_config::to_manifest_parts(&config)?;
         crate::app::manifest::drop_outputs(&mut global, &mut run);
+        // The rerun seam names what this run must find, not what it was
+        // given: a reproduction records the same inputs as the step.
+        run.remove(AUDIT_EXPECT_IMAGE_KEY);
         // Recording is a semantic input, not an output: a run
         // that records (given, or implied by a trace or schedule
         // destination) states it in the step inputs, so traced
@@ -474,20 +522,29 @@ impl RunOpts {
             run.insert("record-preemptions".to_owned(), true.into());
         }
         run.insert("strict".to_owned(), true.into());
-        run.insert(EPOCH_KEY.to_owned(), self.epoch_rfc3339().into());
-        if let Some(serde_json::Value::String(image)) = run.get("image").cloned()
-            && let Some((prefix, path)) = image.split_once(':')
-            && matches!(prefix, "oci-dir" | "docker-archive")
-            && !Path::new(path).is_absolute()
-        {
-            let absolute = std::path::absolute(path).map_err(|error| {
-                anyhow::anyhow!("cannot make the --image path {path} absolute: {error}")
-            })?;
-            let absolute = absolute.to_str().ok_or_else(|| {
-                anyhow::anyhow!("the --image path {} is not UTF-8", absolute.display())
-            })?;
-            run.insert("image".to_owned(), format!("{prefix}:{absolute}").into());
-        }
+        run.insert(EPOCH_KEY.to_owned(), self.audit_epoch_text().into());
+        let locator = match run.remove("image") {
+            Some(serde_json::Value::String(image)) => image,
+            _ => self
+                .image
+                .clone()
+                .ok_or_else(|| refused("--audit needs --image".to_owned()))?,
+        };
+        let locator = match locator.split_once(':') {
+            Some((prefix, path))
+                if matches!(prefix, "oci-dir" | "docker-archive")
+                    && !Path::new(path).is_absolute() =>
+            {
+                let absolute = std::path::absolute(path).map_err(|error| {
+                    anyhow::anyhow!("cannot make the --image path {path} absolute: {error}")
+                })?;
+                let absolute = absolute.to_str().ok_or_else(|| {
+                    anyhow::anyhow!("the --image path {} is not UTF-8", absolute.display())
+                })?;
+                format!("{prefix}:{absolute}")
+            }
+            _ => locator,
+        };
         let host_drawn = self.host_drawn_inputs();
         if !host_drawn.is_empty() {
             // `refuse_audit_with_host_drawn_inputs` refused this run before
@@ -496,37 +553,110 @@ impl RunOpts {
                 "--audit cannot record this run: it drew {host_drawn:?} from the host"
             )));
         }
-        Ok(crate::app::manifest::Inputs {
-            global,
-            run,
-            host_drawn,
-        })
+        Ok((
+            crate::app::manifest::Inputs {
+                global,
+                run,
+                host_drawn,
+            },
+            locator,
+        ))
     }
 
-    /// The image's resolved identity for the record, with the reference as
-    /// it was given (as `begin_manifest` records it), bound to this run so
-    /// that the container refuses a tree of any other content.
-    fn audit_image(
+    /// The refusal of content other than the content a `hermit reproduce`
+    /// rerun expects (`--audit-expect-image`), naming both: the image
+    /// changed after `hermit reproduce` checked it.
+    fn refuse_unexpected_image(&self, image_ref: &str, found: &StepImage) -> Result<(), Error> {
+        match &self.audit_expect_image {
+            Some(expected) if found != expected => Err(refused(format!(
+                "the image at {image_ref} is {}, and this rerun expects {}, the content \
+                 `hermit reproduce` checked: the image changed after that check, so the rerun \
+                 does not start",
+                found.describe(),
+                expected.describe()
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Binds an audited run's image once, at the run's first read of it
+    /// (`resolve_image_default_program`). Its content identity is resolved
+    /// and, in a `hermit reproduce` rerun, compared with the content the
+    /// rerun expects before any of the image's config is read; the config is
+    /// then read from that same content ([`crate::app::image::bind_image`]).
+    /// The run keeps both: the guest's command, environment and working
+    /// directory come from this config, every tree materialized afterwards
+    /// is held to this identity, and [`Self::audit_image`] refuses the run if
+    /// the image's content changed in the meantime. Returns the config.
+    pub(super) fn bind_audit_image(
         &mut self,
-        inputs: &crate::app::manifest::Inputs,
-    ) -> Result<crate::app::manifest::Image, Error> {
+    ) -> Result<crate::app::podman_store::ImageRunConfig, Error> {
         let image_ref = self
             .image
             .clone()
             .ok_or_else(|| refused("--audit needs --image".to_owned()))?;
-        let mut image =
-            crate::app::image::resolved_image_identity(&image_ref).map_err(|error| {
+        let (image, config) = crate::app::image::bind_image(&image_ref, |found| {
+            self.refuse_unexpected_image(&image_ref, &StepImage::of(found))
+        })
+        .map_err(|error| {
+            if error.downcast_ref::<PolicyRefusal>().is_some() {
+                error
+            } else {
                 refused(format!(
                     "--audit cannot bind the image's content identity for the record: {error:#}"
                 ))
-            })?;
-        if image.reference.is_some()
-            && let Some(serde_json::Value::String(supplied)) = inputs.run.get("image")
-        {
-            image.reference = Some(supplied.clone());
+            }
+        })?;
+        self.manifest_image = Some(image);
+        self.audit_image_config = Some(config.clone());
+        Ok(config)
+    }
+
+    /// The command the record holds: the program and arguments as this run
+    /// was given them, exactly as `--save-config` writes them and a run
+    /// manifest records them. The image's Entrypoint and Cmd, from the
+    /// content the run bound, apply to that command once, when a run starts:
+    /// in this run, and again in a `hermit reproduce` rerun, which runs the
+    /// command it reads from the record. A record holding the command after
+    /// Entrypoint was applied would have the rerun apply it twice.
+    fn audit_command(&self) -> Result<crate::app::manifest::Command, Error> {
+        let given = self.saved_run_config()?;
+        Ok(crate::app::manifest::Command {
+            program: given.program,
+            args: given.args,
+            cwd: None,
+        })
+    }
+
+    /// The image's content identity for the record: the content this run
+    /// bound at its first read of the image ([`Self::bind_audit_image`]),
+    /// which every tree it materializes is held to. The reference is resolved
+    /// again here and must still name that content: an image that changed
+    /// since the bind is refused, naming both, and leaves no record.
+    fn audit_image(&mut self) -> Result<StepImage, Error> {
+        let image_ref = self
+            .image
+            .clone()
+            .ok_or_else(|| refused("--audit needs --image".to_owned()))?;
+        if self.manifest_image.is_none() {
+            self.bind_audit_image()?;
         }
-        self.manifest_image = Some(image.clone());
-        Ok(image)
+        let bound = StepImage::of(self.manifest_image.as_ref().expect("bound above"));
+        let image = crate::app::image::resolved_image_identity(&image_ref).map_err(|error| {
+            refused(format!(
+                "--audit cannot bind the image's content identity for the record: {error:#}"
+            ))
+        })?;
+        let found = StepImage::of(&image);
+        if found != bound {
+            return Err(refused(format!(
+                "the image at {image_ref} is now {}, and this run bound {} when it first read \
+                 the image: the image changed during the run, so it records nothing",
+                found.describe(),
+                bound.describe()
+            )));
+        }
+        Ok(bound)
     }
 
     /// `hermit run --audit=DIR`: runs the guest once, capturing its output and
@@ -568,8 +698,8 @@ impl RunOpts {
         // run here, with nothing written.
         let step_hermit = StepHermit::running()?;
         let binary_sha256 = step_hermit.binary_sha256.clone();
-        let inputs = self.audit_inputs()?;
-        let image = self.audit_image(&inputs)?;
+        let (inputs, image_locator) = self.audit_inputs()?;
+        let image = self.audit_image()?;
         let guest_env = self
             .guest_command()?
             .get_captured_envs()
@@ -591,6 +721,11 @@ impl RunOpts {
             options.annotated_priority_replay_admission()?;
         options.take_property_snapshot()?;
         let child_global = global.clone();
+        // No setup-detached retry, unlike `RunOpts::run`
+        // (https://github.com/rrnewton/hermit/issues/4799): that retry covers
+        // a host file replaced under a frozen bind during setup, and an image
+        // run has no frozen host binds (its root is the cached tree, and
+        // `--bind` and bind mounts are refused under `--audit`).
         let (outcome, _) = self.launch_in_container(
             std::sync::Arc::clone(&objects),
             "the audit record's object directory",
@@ -677,21 +812,12 @@ impl RunOpts {
         };
         let exit = crate::app::manifest::Exit::from_status(status);
         let output_digest = whole_output_digest(&exit, &stdout, &stderr, &listing.sha256)?;
-        let program = self.program_path();
+        let command = self.audit_command()?;
         let step = StepRecord {
             schema: crate::app::manifest::SCHEMA_V5.to_owned(),
             kind: record::KIND_AUDITED.to_owned(),
             hermit: step_hermit,
-            command: crate::app::manifest::Command {
-                program: Some(program.to_str().map(str::to_owned).ok_or_else(|| {
-                    refused(format!(
-                        "--audit records the guest program as UTF-8, and {} is not",
-                        program.display()
-                    ))
-                })?),
-                args: self.args.clone(),
-                cwd: None,
-            },
+            command,
             inputs,
             image,
             guest_env,
@@ -731,6 +857,7 @@ impl RunOpts {
                     .unwrap_or_default(),
             },
             host,
+            image_locator: Some(image_locator),
             reproduction: None,
         };
         record::write_file(
@@ -755,10 +882,17 @@ impl RunOpts {
         }
         let _ = writeln!(
             err,
-            "hermit: step {step_id}  exit {}  kept {} file(s) from {OUTBOX}  listed {} path(s)",
+            "hermit: step {step_id}  exit {}  kept {} file(s) from {OUTBOX}  listed {} path(s)  \
+             epoch {} ({})",
             record::exit_text(&step.result.exit),
             step.result.kept.len(),
             step.result.listing.entries,
+            self.audit_epoch_text(),
+            if self.audit_epoch_defaulted {
+                "the --audit default"
+            } else {
+                "given"
+            },
         );
         let _ = writeln!(
             err,
@@ -835,8 +969,18 @@ fn print_guest_streams(stdout: &[u8], stderr: &[u8]) -> Vec<String> {
     if let Err(error) = out.write_all(stdout).and_then(|()| out.flush()) {
         failed.push(format!("the guest's stdout ({error})"));
     }
+    // Hermit's summary starts on a line of its own.
+    let newline: &[u8] = if stderr.is_empty() || stderr.ends_with(b"\n") {
+        b""
+    } else {
+        b"\n"
+    };
     let mut err = std::io::stderr().lock();
-    if let Err(error) = err.write_all(stderr).and_then(|()| err.flush()) {
+    if let Err(error) = err
+        .write_all(stderr)
+        .and_then(|()| err.write_all(newline))
+        .and_then(|()| err.flush())
+    {
         failed.push(format!("the guest's stderr ({error})"));
     }
     failed
@@ -879,7 +1023,7 @@ fn refuse_unusable_record_dir(dir: &Path) -> Result<(), Error> {
 /// of an audited run reads an empty stdin, so any other stdin would be
 /// dropped without a trace; it is refused instead, naming what it is.
 pub(super) fn admit_audit_stdin(stdin: Option<File>) -> Result<(), Error> {
-    use std::os::fd::AsRawFd;
+    use std::io::IsTerminal;
     use std::os::unix::fs::FileTypeExt;
     use std::os::unix::fs::MetadataExt;
 
@@ -891,8 +1035,7 @@ pub(super) fn admit_audit_stdin(stdin: Option<File>) -> Result<(), Error> {
     if meta.file_type().is_char_device() && meta.rdev() == null.rdev() {
         return Ok(());
     }
-    // SAFETY: `isatty` only inspects the open descriptor.
-    let what = if unsafe { libc::isatty(stdin.as_raw_fd()) } == 1 {
+    let what = if stdin.is_terminal() {
         "a terminal"
     } else if meta.file_type().is_fifo() {
         "a pipe"
@@ -982,6 +1125,14 @@ mod tests {
                     entry("/outbox", None, None),
                     entry("/outbox/a", Some("aa"), Some(1)),
                     entry("/outbox/b", Some("aa"), Some(1)),
+                    // A symlink's target and extended attributes: the other
+                    // optional fields that serde leaves out when absent.
+                    Entry {
+                        kind: EntryKind::Symlink,
+                        target: Some("b".to_owned()),
+                        xattrs: vec![("system.posix_acl_access".to_owned(), "cc".to_owned())],
+                        ..entry("/outbox/s", None, None)
+                    },
                 ],
             },
             kept: vec![Kept {
@@ -1019,6 +1170,267 @@ mod tests {
         );
     }
 
+    /// `hermit run --audit=<new dir> --image=oci-dir:IMAGE [extra] -- given`,
+    /// parsed.
+    fn audited_image_run(image: &Path, extra: &[String]) -> RunOpts {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "hermit-audit-bind-unit-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let image = format!("--image=oci-dir:{}", image.display());
+        let audit = format!("--audit={}", dir.display());
+        let mut argv = vec!["hermit", "run", image.as_str(), audit.as_str()];
+        argv.extend(extra.iter().map(String::as_str));
+        argv.extend(["--", "given"]);
+        super::super::run_opts_for(&argv)
+    }
+
+    /// The content identity of the oci-dir image at `image`, as a step
+    /// record writes it.
+    fn identity_of(image: &Path) -> StepImage {
+        StepImage::of(
+            &crate::app::image::resolved_image_identity(&format!("oci-dir:{}", image.display()))
+                .unwrap(),
+        )
+    }
+
+    /// A rerun expecting other content refuses the image at its first read,
+    /// naming both identities, before the image's config shapes its command:
+    /// the program and arguments are left as given. Another image's
+    /// Entrypoint must not reach a run that then binds the expected image.
+    #[test]
+    fn a_rerun_refuses_other_content_before_its_command_is_composed() {
+        use crate::app::image_source::test_support::one_file_layer;
+        use crate::app::image_source::test_support::write_oci_dir;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let layer = one_file_layer("bin/guest", b"guest");
+        let expected_image = tmp.path().join("expected");
+        write_oci_dir(
+            &expected_image,
+            &layer,
+            serde_json::json!({"Entrypoint": ["/bin/guest", "expected"]}),
+        );
+        let other = tmp.path().join("other");
+        write_oci_dir(
+            &other,
+            &layer,
+            serde_json::json!({"Entrypoint": ["/bin/guest", "other"]}),
+        );
+        let expected = identity_of(&expected_image);
+        let expect = format!(
+            "--audit-expect-image={}",
+            serde_json::to_string(&expected).unwrap()
+        );
+        let mut opts = audited_image_run(&other, &[expect]);
+        let error = opts
+            .resolve_image_default_program()
+            .expect_err("other content must be refused");
+        assert!(
+            error.downcast_ref::<PolicyRefusal>().is_some(),
+            "not a policy refusal: {error:#}"
+        );
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(&format!(
+                "is {}, and this rerun expects {}",
+                identity_of(&other).describe(),
+                expected.describe()
+            )),
+            "{message}"
+        );
+        assert_eq!(opts.program.as_deref(), Some(Path::new("given")));
+        assert!(opts.args.is_empty(), "{:?}", opts.args);
+        assert!(opts.manifest_image.is_none());
+    }
+
+    /// The comparison comes before any of the image's config is parsed: a
+    /// rerun facing other content whose config does not parse is refused
+    /// for the content, naming both identities, not for the config.
+    #[test]
+    fn a_rerun_refuses_other_content_even_when_its_config_does_not_parse() {
+        use crate::app::image_source::test_support::one_file_layer;
+        use crate::app::image_source::test_support::write_oci_dir;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let layer = one_file_layer("bin/guest", b"guest");
+        let expected_image = tmp.path().join("expected");
+        write_oci_dir(&expected_image, &layer, serde_json::json!({}));
+        let other = tmp.path().join("other");
+        write_oci_dir(&other, &layer, serde_json::json!({"Entrypoint": 5}));
+        let expected = identity_of(&expected_image);
+        let expect = format!(
+            "--audit-expect-image={}",
+            serde_json::to_string(&expected).unwrap()
+        );
+        let error = audited_image_run(&other, &[expect])
+            .resolve_image_default_program()
+            .expect_err("other content must be refused");
+        let message = format!("{error:#}");
+        assert!(
+            error.downcast_ref::<PolicyRefusal>().is_some()
+                && message.contains(&format!("and this rerun expects {}", expected.describe())),
+            "not the refusal for the content: {message}"
+        );
+        assert!(!message.contains("Entrypoint"), "{message}");
+    }
+
+    /// An audited run takes its command, environment and working directory
+    /// from the content it bound at its first read of the image, even after
+    /// the image at the same path changes: none of them is read from the
+    /// image again.
+    #[test]
+    fn an_audited_run_takes_its_config_from_the_content_it_bound() {
+        use crate::app::image_source::test_support::one_file_layer;
+        use crate::app::image_source::test_support::write_oci_dir;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let layer = one_file_layer("bin/guest", b"guest");
+        let image = tmp.path().join("image");
+        write_oci_dir(
+            &image,
+            &layer,
+            serde_json::json!({
+                "Entrypoint": ["/bin/guest", "bound"],
+                "Env": ["MARK=bound", "PATH=/bin"],
+                "WorkingDir": "/bound",
+            }),
+        );
+        let bound = identity_of(&image);
+        let mut opts = audited_image_run(&image, &[]);
+        opts.resolve_image_default_program().unwrap();
+        assert_eq!(opts.program.as_deref(), Some(Path::new("/bin/guest")));
+        assert_eq!(opts.args, ["bound", "given"]);
+        assert_eq!(opts.manifest_image.as_ref().map(StepImage::of), Some(bound));
+
+        // The image at the same path changes after the bind.
+        std::fs::remove_dir_all(&image).unwrap();
+        write_oci_dir(
+            &image,
+            &layer,
+            serde_json::json!({
+                "Entrypoint": ["/bin/guest", "changed"],
+                "Env": ["MARK=changed", "PATH=/bin"],
+                "WorkingDir": "/changed",
+            }),
+        );
+        let command = opts.guest_command().unwrap();
+        assert_eq!(command.get_current_dir(), Some(Path::new("/bound")));
+        assert_eq!(
+            command
+                .get_captured_envs()
+                .get(std::ffi::OsStr::new("MARK"))
+                .map(|value| value.to_string_lossy().into_owned()),
+            Some("bound".to_owned())
+        );
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args, ["bound", "given"]);
+    }
+
+    /// At the default `--cpu-profile auto`, choosing the profile materializes
+    /// the image and reads its config, so an audited run binds its image
+    /// first: when the choice returns, the run holds the image's identity and
+    /// a command composed from the config of the content it bound. The tree
+    /// is materialized under the test's own cache root, never the user's.
+    #[test]
+    fn an_audited_run_binds_its_image_before_its_cpu_profile_is_chosen() {
+        use crate::app::image_source::test_seam;
+        use crate::app::image_source::test_support::one_file_layer;
+        use crate::app::image_source::test_support::write_oci_dir;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cache = tmp.path().join("cache");
+        let _root = test_seam::cache_root_at(&cache);
+        let image = tmp.path().join("image");
+        write_oci_dir(
+            &image,
+            &one_file_layer("bin/guest", b"guest"),
+            serde_json::json!({"Entrypoint": ["/bin/guest", "bound"]}),
+        );
+        let mut opts = audited_image_run(&image, &[]);
+        assert_eq!(
+            opts.det_opts.det_config.cpu_profile,
+            detcore_model::cpu_profile::CpuProfile::Auto
+        );
+        // Whatever admission then decides on this host, the bind came first.
+        let _ = opts.admit_cpu_profile();
+        assert_eq!(
+            opts.manifest_image.as_ref().map(StepImage::of),
+            Some(identity_of(&image))
+        );
+        assert_eq!(opts.program.as_deref(), Some(Path::new("/bin/guest")));
+        assert_eq!(opts.args, ["bound", "given"]);
+        // The choice materialized the image, under the test's own root.
+        assert!(
+            std::fs::read_dir(&cache).is_ok_and(|mut entries| entries.next().is_some()),
+            "nothing was materialized under the test's cache root {}",
+            cache.display()
+        );
+    }
+
+    /// A rerun at the default `--cpu-profile auto` whose image changed since
+    /// the record is refused for the content, naming both identities, before
+    /// the profile's choice materializes the image or reads its config.
+    #[test]
+    fn at_the_default_profile_a_rerun_refuses_other_content_before_its_profile_is_chosen() {
+        use crate::app::image_source::test_seam;
+        use crate::app::image_source::test_support::one_file_layer;
+        use crate::app::image_source::test_support::write_oci_dir;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cache = tmp.path().join("cache");
+        let _root = test_seam::cache_root_at(&cache);
+        let layer = one_file_layer("bin/guest", b"guest");
+        let recorded = tmp.path().join("recorded");
+        write_oci_dir(
+            &recorded,
+            &layer,
+            serde_json::json!({"Entrypoint": ["/bin/guest", "recorded"]}),
+        );
+        let changed = tmp.path().join("changed");
+        write_oci_dir(
+            &changed,
+            &layer,
+            serde_json::json!({"Entrypoint": ["/bin/guest", "changed"]}),
+        );
+        let expected = identity_of(&recorded);
+        let expect = format!(
+            "--audit-expect-image={}",
+            serde_json::to_string(&expected).unwrap()
+        );
+        let mut opts = audited_image_run(&changed, &[expect]);
+        assert_eq!(
+            opts.det_opts.det_config.cpu_profile,
+            detcore_model::cpu_profile::CpuProfile::Auto
+        );
+        let error = opts
+            .admit_cpu_profile()
+            .expect_err("other content must be refused before the profile is chosen");
+        assert!(
+            error.downcast_ref::<PolicyRefusal>().is_some(),
+            "not a policy refusal: {error:#}"
+        );
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(&format!(
+                "is {}, and this rerun expects {}",
+                identity_of(&changed).describe(),
+                expected.describe()
+            )),
+            "{message}"
+        );
+        assert_eq!(opts.program.as_deref(), Some(Path::new("given")));
+        assert!(opts.manifest_image.is_none());
+        // Refused before the choice: nothing was materialized.
+        assert!(
+            !cache.exists(),
+            "a tree was materialized under {}",
+            cache.display()
+        );
+    }
+
     #[test]
     fn audit_implies_strict_and_selects_the_audited_tree() {
         let opts = audited(&[]);
@@ -1046,7 +1458,6 @@ mod tests {
             (&["--record-networking=/tmp/t"][..], "--record-networking"),
             (&["--replay-networking=/tmp/t"][..], "--replay-networking"),
             (&["--happens-before=/tmp/hb.json"][..], "--happens-before"),
-            (&["--verify"][..], "--verify"),
             (&["--verify-run=/tmp/v"][..], "--verify-run"),
             (
                 &["--no-sequentialize-threads"][..],
@@ -1316,6 +1727,48 @@ mod tests {
         assert!(
             format!("{error:#}").contains("--image=REFERENCE"),
             "{error:#}"
+        );
+    }
+
+    /// `--audit` with `--verify` checks the audited configuration and writes
+    /// no record, so it is admitted whatever the record directory holds;
+    /// `--verify-run` stays refused.
+    #[test]
+    fn audit_with_verify_is_admitted_and_ignores_the_record_directory() {
+        audited(&["--verify"]).refuse_unauditable_options().unwrap();
+        audited(&["--verify", "--verify-strict"])
+            .refuse_unauditable_options()
+            .unwrap();
+        let held = tempfile::TempDir::new().unwrap();
+        std::fs::write(held.path().join("step.json"), b"{}").unwrap();
+        let audit = format!("--audit={}", held.path().display());
+        let mut opts = super::super::run_opts_for(&[
+            "hermit",
+            "run",
+            "--image=oci-dir:/nonexistent/image",
+            audit.as_str(),
+            "--verify",
+            "--",
+            "/bin/true",
+        ]);
+        opts.apply_audit_implications();
+        opts.refuse_unauditable_options().unwrap();
+        // Without --verify the same directory is refused.
+        let mut opts = super::super::run_opts_for(&[
+            "hermit",
+            "run",
+            "--image=oci-dir:/nonexistent/image",
+            audit.as_str(),
+            "--",
+            "/bin/true",
+        ]);
+        opts.apply_audit_implications();
+        assert!(opts.refuse_unauditable_options().is_err());
+        assert!(
+            refusal(&["--verify-run=/tmp/v"])
+                .unwrap()
+                .contains("--verify-run"),
+            "--verify-run stays refused"
         );
     }
 

@@ -58,6 +58,33 @@ pub fn require_chosen_input_stream(
     Ok(())
 }
 
+/// A replay launch whose configuration is not a replay configuration: the
+/// replay tool serves every forwarded call from a recording, which only
+/// `recordreplay_modes && replaying` names, and Detcore's own record/replay
+/// paths read those flags. Refused before any tracee starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayConfigurationRefusal;
+
+impl std::fmt::Display for ReplayConfigurationRefusal {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str(
+            "HERMIT_REPLAY_CONFIGURATION: the replay tool needs a replay configuration \
+             (recordreplay_modes and replaying both set); the guest has not started",
+        )
+    }
+}
+
+impl std::error::Error for ReplayConfigurationRefusal {}
+
+/// Whether `config` is a replay configuration, as the replay tool requires.
+pub fn require_replay_configuration(config: &Config) -> Result<(), ReplayConfigurationRefusal> {
+    if config.recordreplay_modes && config.replaying {
+        Ok(())
+    } else {
+        Err(ReplayConfigurationRefusal)
+    }
+}
+
 /// Operational pre-start admission for raw embedding entrypoints. These have
 /// no CLI error classifier, so retain the existing policy-refusal exit 122.
 /// Pure Tool queries must use neither this function nor another exit path.

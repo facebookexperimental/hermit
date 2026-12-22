@@ -6,6 +6,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use reverie::Errno;
 use reverie::syscalls::Sysno;
 
 #[cfg(target_arch = "x86_64")]
@@ -1198,6 +1199,114 @@ pub(crate) const fn unshare_answer(flags: u64) -> UnshareAnswer {
 }
 
 // AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(D133765134): Review the prctl capability validation.
+/// Whether a prctl capability argument is valid at full width
+/// (`cap_valid`: at most `CAP_LAST_CAP`, the rendered
+/// `kernel/cap_last_cap` in `KernelLimits`, so the two cannot drift).
+pub(crate) fn capability_arg_valid(capability: u64) -> bool {
+    capability <= u64::from(crate::machine::KernelLimits::default().cap_last_cap)
+}
+
+/// `CAP_SETPCAP`'s bit in a capability set
+/// (include/uapi/linux/capability.h).
+pub(crate) const CAP_SETPCAP: u32 = 8;
+
+/// The refusal Linux answers a `PR_CAPBSET_DROP` with, in the order
+/// `cap_prctl_drop` decides it (security/commoncap.c:1264-1267 at
+/// v6.17): `ns_capable(current_user_ns(), CAP_SETPCAP)` is checked
+/// before `cap_valid`, so a caller whose effective set lacks
+/// `CAP_SETPCAP` is refused `EPERM` whatever capability it named,
+/// and a privileged caller is refused `EINVAL` for a capability above
+/// `CAP_LAST_CAP`, at full width. `None` where Linux proceeds with the
+/// drop (privileged caller, valid capability), which Detcore leaves
+/// to the provider. `effective` is the caller's effective set read
+/// back through an injected `capget`, which reports the caller's
+/// current namespace, the set `ns_capable` on the caller's own user
+/// namespace checks (`cap_capable` on `cred->cap_effective`).
+pub(crate) fn capbset_drop_refusal(effective: u64, capability: u64) -> Option<Errno> {
+    if effective & (1 << CAP_SETPCAP) == 0 {
+        Some(Errno::EPERM)
+    } else if !capability_arg_valid(capability) {
+        Some(Errno::EINVAL)
+    } else {
+        None
+    }
+}
+
+/// Whether PR_CAP_AMBIENT arguments are `EINVAL` before any set answer,
+/// covering the whole `cap_task_prctl` ambient validation
+/// (security/commoncap.c v6.17): CLEAR_ALL with any nonzero trailing
+/// argument (1390-1392), then, for every other sub-operation, an invalid
+/// capability at full width or a nonzero arg4/arg5 (1401-1402), and an
+/// unknown sub-operation (1404-1408).
+pub(crate) fn ambient_prctl_einval(arg2: u64, capability: u64, arg4: u64, arg5: u64) -> bool {
+    if arg2 == libc::PR_CAP_AMBIENT_CLEAR_ALL as u64 {
+        return capability != 0 || arg4 != 0 || arg5 != 0;
+    }
+    if !capability_arg_valid(capability) || arg4 != 0 || arg5 != 0 {
+        return true;
+    }
+    arg2 != libc::PR_CAP_AMBIENT_IS_SET as u64
+        && arg2 != libc::PR_CAP_AMBIENT_RAISE as u64
+        && arg2 != libc::PR_CAP_AMBIENT_LOWER as u64
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(D133765135): Review the capability-bit constants.
+/// `CAP_SYS_CHROOT`'s bit in a capability set (include/uapi/linux/capability.h).
+pub(crate) const CAP_SYS_CHROOT: u32 = 18;
+
+/// `CAP_SYS_ADMIN`'s bit in a capability set.
+pub(crate) const CAP_SYS_ADMIN: u32 = 21;
+
+/// Whether `clone`/`clone3` flags ask for a namespace that needs
+/// `CAP_SYS_ADMIN` in the namespace the child will live in
+/// (`copy_namespaces`, kernel/nsproxy.c:150,161-162, v6.17): every
+/// `CLONE_NEW*` except `CLONE_NEWUSER`, whose creation needs no such
+/// capability in the parent namespace (`create_user_ns`,
+/// kernel/user_namespace.c). Plain fork/thread flags are not gated.
+/// Callers strip the legacy `clone` exit-signal byte first: Linux
+/// removes `CSIGNAL` from legacy flags (kernel/fork.c:2739), so bit
+/// 0x80 there is an exit signal, not `CLONE_NEWTIME`.
+pub(crate) const fn clone_requires_sys_admin(flags: u64) -> bool {
+    // CLONE_NEWNS|CLONE_NEWUTS|CLONE_NEWIPC|CLONE_NEWNET|CLONE_NEWPID|
+    // CLONE_NEWCGROUP|CLONE_NEWTIME (include/uapi/linux/sched.h).
+    flags & 0x6e02_0080 != 0
+}
+
+/// `CLONE_NEWUSER`'s bit (include/uapi/linux/sched.h).
+pub(crate) const CLONE_NEWUSER_FLAG: u64 = 0x1000_0000;
+
+/// Whether Detcore refuses a namespace `clone`/`clone3` with `EPERM`:
+/// only when the gated flags are present, the clone does not also
+/// create a user namespace, and the caller's effective set (read back
+/// through an injected `capget`, which reports the caller's current
+/// namespace) lacks `CAP_SYS_ADMIN`. With `CLONE_NEWUSER`, `copy_creds`
+/// (kernel/cred.c, `copy_creds`) runs before `copy_namespaces` and
+/// the child owns the new namespace with a full set
+/// (kernel/nsproxy.c:150,161; kernel/user_namespace.c creator rule),
+/// so Linux succeeds for an unprivileged caller and Detcore does not
+/// gate it. A caller in a guest-created user namespace likewise has
+/// the full set there by the same creator rule, which the injected
+/// `capget` observes directly; no separate tracking is consulted.
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(D133765135): virtual-capability clone/chroot gate.
+pub(crate) const fn clone_namespace_refused(flags: u64, virtual_effective: u64) -> bool {
+    clone_requires_sys_admin(flags)
+        && flags & CLONE_NEWUSER_FLAG == 0
+        && virtual_effective & (1 << CAP_SYS_ADMIN) == 0
+}
+
+/// Whether Detcore refuses `chroot` with `EPERM`: only when the
+/// caller's effective set (read back through an injected `capget`, as
+/// above) lacks `CAP_SYS_CHROOT` (`fs/open.c` `ns_capable` rule).
+/// A caller with the bit proceeds to the existing backend path with
+/// its root-change bookkeeping.
+pub(crate) const fn chroot_refused(virtual_effective: u64) -> bool {
+    virtual_effective & (1 << CAP_SYS_CHROOT) == 0
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(#787): Deterministic no-op success set.
 /// Credential-setting syscalls (`setuid`/`setgid` and their `re-`, `res-`, and
 /// `fs-` variants, and `setgroups`). Detcore presents a fixed virtual-root
@@ -2223,6 +2332,669 @@ mod tests {
         assert_eq!(reviewed, EXPECTED_SYSNO_COUNT);
     }
 
+    /// fdlink census (design v4 §6, v4.1 §7a, v4.2 §3 K6c): every
+    /// pinned syscall that takes a pathname has a §7 disposition row.
+    /// This is a Detcore seam-table census: the staged set is
+    /// Detcore's own `relative_operands`/`absolute_operands` tables
+    /// over `all_pinned_syscalls()` (the Detcore seam-table set),
+    /// asserted against the reviewed list below. The candidate
+    /// (path-taking) set is the checked-in golden
+    /// [`CHECKED_IN_PATH_CANDIDATES`], mechanically generated from
+    /// Reverie's typed tables by [`parse_path_candidates`] (the
+    /// `syscall_list!` name map plus every `typed_syscall!` struct
+    /// with an `Option<PathPtr>` field, comment lines stripped,
+    /// unioned with the untyped kernel-prototype rows and minus
+    /// `mq_open`/`mq_unlink`/`memfd_create`, whose `PathPtr` is a
+    /// queue/memfd name, not a filesystem path). J2 (was H3):
+    /// the layout branch is by build layout, never by read
+    /// failure: a `#[cfg(fbcode_build)]` split (the cfg is
+    /// supplied by the internal Buck build, as in
+    /// `detcore/tests/misc`) selects the Buck golden-only mode;
+    /// every other build is the Cargo layout
+    /// and FAILS BY NAME when `../reverie` is unreadable (the
+    /// f339da6a fail-by-name behaviour, restored). Buck mode
+    /// regeneration trigger: a Reverie pin
+    /// bump or a `parse_path_candidates` candidate change in the
+    /// fbcode export — regenerate `CHECKED_IN_PATH_CANDIDATES`
+    /// there and re-run the Cargo drift check. In both layouts
+    /// the golden is asserted against the seam tables, so a
+    /// candidate with no row fails by name in either. The test
+    /// is never `#[ignore]`d and never silently shrinks. The
+    /// census is x86_64-only: the test and its golden compile
+    /// only under `#[cfg(target_arch = "x86_64")]`, and other
+    /// architectures get the explicit named skip guard
+    /// `fdlink_census_x86_64_only_named_skip` instead of a
+    /// golden that does not describe them.
+    /// The test fails BY NAME on any candidate with zero or more
+    /// than one disposition row, on any hand-list name that resolves
+    /// to no pinned sysno, and asserts the covered set equals the
+    /// candidate set. Recount: `cargo test -p hermit-detcore
+    /// fdlink_census_covers_every_pinned_path_syscall -- --exact
+    /// --nocapture`.
+    /// Mechanically parse the path-taking candidate set from
+    /// Reverie `syscalls.rs` source text (K6c extraction).
+    /// Only the Cargo-layout drift source calls this; under
+    /// `fbcode_build` it would be dead code. x86_64-only like
+    /// the census it feeds.
+    #[cfg(target_arch = "x86_64")]
+    #[cfg_attr(fbcode_build, allow(dead_code))]
+    fn parse_path_candidates(text: &str) -> std::collections::BTreeSet<String> {
+        use std::collections::BTreeSet;
+        // `syscall_list!`: snake name => struct name.
+        let enum_start = text.find("pub enum Syscall {").expect("syscall_list enum");
+        let enum_text = &text[enum_start..];
+        let enum_end = enum_text.find("\n}").expect("syscall_list enum end");
+        let mut by_struct: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        for line in enum_text[..enum_end].lines() {
+            let line = line.trim();
+            if let Some((name, rest)) = line.split_once(" => ")
+                && let Some(struct_name) = rest.strip_suffix(',')
+            {
+                by_struct.insert(struct_name.trim().to_string(), name.trim().to_string());
+            }
+        }
+        let mut candidates = BTreeSet::new();
+        for chunk in text.split("typed_syscall!") {
+            let Some(start) = chunk.find("pub struct ") else {
+                continue;
+            };
+            let after = &chunk[start + "pub struct ".len()..];
+            let struct_name: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            let Some(sysno_name) = by_struct.get(&struct_name) else {
+                continue;
+            };
+            let fields_end = after.find("\n}\n").unwrap_or(after.len().min(3000));
+            let fields: String = after[..fields_end]
+                .lines()
+                .filter(|line| !line.trim().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if fields.contains("Option<PathPtr>") {
+                candidates.insert(sysno_name.clone());
+            }
+        }
+        // Untyped/raw calls whose kernel prototype takes a path in
+        // a form Reverie does not type as `PathPtr`.
+        const UNTYPED: &[&str] = &[
+            "faccessat2",
+            "getxattrat",
+            "setxattrat",
+            "listxattrat",
+            "removexattrat",
+            "file_getattr",
+            "file_setattr",
+            "bind",
+            "connect",
+            "sendto",
+            "sendmsg",
+            "sendmmsg",
+            "bpf",
+            "io_uring_setup",
+            "io_uring_enter",
+            "io_uring_register",
+            "fsopen",
+            "fsconfig",
+            "fsmount",
+            "fspick",
+            "move_mount",
+            "open_tree",
+            "open_tree_attr",
+            "mount_setattr",
+            "quotactl",
+        ];
+        for name in UNTYPED {
+            candidates.insert((*name).to_string());
+        }
+        // `PathPtr` fields that are not filesystem paths.
+        for name in ["mq_open", "mq_unlink", "memfd_create"] {
+            candidates.remove(name);
+        }
+        let pinned: BTreeSet<String> = all_pinned_syscalls()
+            .map(|sysno| sysno.to_string())
+            .collect();
+        candidates.intersection(&pinned).cloned().collect()
+    }
+
+    /// Checked-in golden candidate set (J2/J4): the output of
+    /// [`parse_path_candidates`] on Reverie at pin `3271496c`,
+    /// intersected with the pinned syscalls. This list is the
+    /// x86_64 set (85 names) by construction: it compiles only
+    /// under `#[cfg(target_arch = "x86_64")]` together with the
+    /// census test, so no architecture ever sees a golden that
+    /// does not describe it (`uselib`, for example, has no
+    /// aarch64 sysno and 18 further names here are x86-only).
+    /// Other architectures run the named skip guard
+    /// `fdlink_census_x86_64_only_named_skip`. Regenerate by
+    /// running that parse on a fresh
+    /// `reverie-syscalls/src/syscalls.rs` and replacing this
+    /// list; the census drift-checks it in the Cargo layout
+    /// and asserts it golden-only in Buck.
+    #[cfg(target_arch = "x86_64")]
+    const CHECKED_IN_PATH_CANDIDATES: &[&str] = &[
+        "access",
+        "acct",
+        "bind",
+        "bpf",
+        "chdir",
+        "chmod",
+        "chown",
+        "chroot",
+        "connect",
+        "creat",
+        "execve",
+        "execveat",
+        "faccessat",
+        "faccessat2",
+        "fanotify_mark",
+        "fchmodat",
+        "fchmodat2",
+        "fchownat",
+        "file_getattr",
+        "file_setattr",
+        "fsconfig",
+        "fsmount",
+        "fsopen",
+        "fspick",
+        "futimesat",
+        "getxattr",
+        "getxattrat",
+        "inotify_add_watch",
+        "io_uring_enter",
+        "io_uring_register",
+        "io_uring_setup",
+        "lchown",
+        "lgetxattr",
+        "link",
+        "linkat",
+        "listxattr",
+        "listxattrat",
+        "llistxattr",
+        "lremovexattr",
+        "lsetxattr",
+        "lstat",
+        "mkdir",
+        "mkdirat",
+        "mknod",
+        "mknodat",
+        "mount",
+        "mount_setattr",
+        "move_mount",
+        "name_to_handle_at",
+        "newfstatat",
+        "open",
+        "open_tree",
+        "open_tree_attr",
+        "openat",
+        "openat2",
+        "pivot_root",
+        "quotactl",
+        "readlink",
+        "readlinkat",
+        "removexattr",
+        "removexattrat",
+        "rename",
+        "renameat",
+        "renameat2",
+        "rmdir",
+        "sendmmsg",
+        "sendmsg",
+        "sendto",
+        "setxattr",
+        "setxattrat",
+        "stat",
+        "statfs",
+        "statx",
+        "swapoff",
+        "swapon",
+        "symlink",
+        "symlinkat",
+        "truncate",
+        "umount2",
+        "unlink",
+        "unlinkat",
+        "uselib",
+        "utime",
+        "utimensat",
+        "utimes",
+    ];
+
+    // J4: x86_64-only like the golden it copies; the census
+    // never runs on another architecture (see the named skip
+    // guard), so no per-arch filtering exists to get wrong.
+    #[cfg(target_arch = "x86_64")]
+    fn checked_in_candidates() -> std::collections::BTreeSet<String> {
+        CHECKED_IN_PATH_CANDIDATES
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect()
+    }
+
+    /// Fresh mechanical parse in the Cargo layout. An unreadable
+    /// source here fails BY NAME (f339da6a, restored by J2): a
+    /// Cargo checkout whose `../reverie` cannot be read is a
+    /// broken layout, not a golden-only run.
+    ///
+    /// Compile-time gated with `#[cfg(not(fbcode_build))]` so
+    /// `env!("CARGO_MANIFEST_DIR")` never expands under the Buck
+    /// build, which does not set that variable. This is the stricter
+    /// form of the house pattern in `ci/manifest-plan`, which reads
+    /// the same variable through `option_env!` plus `cfg` branches
+    /// and fails closed under Buck; here the cfg split keeps the
+    /// Cargo fail-by-name behaviour byte-identical. x86_64-only
+    /// like the census it feeds; there is no Buck-layout twin —
+    /// the Buck branch of the census reads no source at all.
+    #[cfg(all(not(fbcode_build), target_arch = "x86_64"))]
+    fn reverie_source_candidates() -> std::collections::BTreeSet<String> {
+        let source_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../reverie/reverie-syscalls/src/syscalls.rs");
+        let text = std::fs::read_to_string(&source_path).unwrap_or_else(|error| {
+            panic!(
+                "fdlink census: Cargo layout requires readable Reverie source at {}: {error}",
+                source_path.display()
+            )
+        });
+        parse_path_candidates(&text)
+    }
+
+    /// Names on which two name sets disagree, in both
+    /// directions, each named. This one by-name set difference
+    /// serves every census comparison in both layouts: the
+    /// Cargo drift check (golden vs fresh parse), the shared
+    /// covered-vs-candidates check that catches a dropped
+    /// golden name under Buck, and the toy-name plant tests
+    /// that run under either runner.
+    fn named_set_differences(
+        left: &std::collections::BTreeSet<String>,
+        right: &std::collections::BTreeSet<String>,
+        left_label: &str,
+        right_label: &str,
+    ) -> Vec<String> {
+        let mut failures: Vec<String> = left
+            .difference(right)
+            .map(|name| format!("{name}: in {left_label}, not in {right_label}"))
+            .chain(
+                right
+                    .difference(left)
+                    .map(|name| format!("{name}: in {right_label}, not in {left_label}")),
+            )
+            .collect();
+        failures.sort();
+        failures
+    }
+
+    fn disposition_rows(
+        name: &str,
+        staged: &std::collections::BTreeSet<String>,
+        family_a: &std::collections::BTreeSet<&str>,
+        afunix: &std::collections::BTreeSet<&str>,
+        refused: &std::collections::BTreeSet<&str>,
+        excluded: &std::collections::BTreeSet<&str>,
+    ) -> usize {
+        usize::from(staged.contains(name) && name != "openat2")
+            + usize::from(family_a.contains(name))
+            + usize::from(afunix.contains(name))
+            + usize::from(refused.contains(name))
+            + usize::from(excluded.contains(name))
+    }
+
+    /// Candidates with zero or multiple disposition rows, each
+    /// named (J2 bucket-drop negative-plant helper).
+    fn candidate_row_failures(
+        candidates: &std::collections::BTreeSet<String>,
+        staged: &std::collections::BTreeSet<String>,
+        family_a: &std::collections::BTreeSet<&str>,
+        afunix: &std::collections::BTreeSet<&str>,
+        refused: &std::collections::BTreeSet<&str>,
+        excluded: &std::collections::BTreeSet<&str>,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut unrowed = Vec::new();
+        let mut doubled = Vec::new();
+        for name in candidates {
+            let rows = disposition_rows(name, staged, family_a, afunix, refused, excluded);
+            if rows == 0 {
+                unrowed.push(name.clone());
+            }
+            if rows > 1 {
+                doubled.push(name.clone());
+            }
+        }
+        (unrowed, doubled)
+    }
+
+    // J4 gate: the census and its x86_64 golden compile only
+    // on x86_64. Other architectures get the explicit named
+    // skip guard below, never this test with a golden that
+    // does not describe them.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn fdlink_census_covers_every_pinned_path_syscall() {
+        use std::collections::BTreeSet;
+        // Detcore seam-table staged set (`relative_operands` /
+        // `absolute_operands` over `all_pinned_syscalls()`),
+        // reviewed x86_64 membership.
+        const EXPECTED_STAGED: &[&str] = &[
+            "access",
+            "chdir",
+            "chmod",
+            "chown",
+            "chroot",
+            "creat",
+            "faccessat",
+            "faccessat2",
+            "fchmodat",
+            "fchmodat2",
+            "fchownat",
+            "futimesat",
+            "getxattr",
+            "inotify_add_watch",
+            "lchown",
+            "lgetxattr",
+            "link",
+            "linkat",
+            "listxattr",
+            "llistxattr",
+            "lremovexattr",
+            "lsetxattr",
+            "lstat",
+            "mkdir",
+            "mkdirat",
+            "mknod",
+            "mknodat",
+            "name_to_handle_at",
+            "newfstatat",
+            "open",
+            "openat",
+            "openat2",
+            "readlink",
+            "readlinkat",
+            "removexattr",
+            "rename",
+            "renameat",
+            "renameat2",
+            "rmdir",
+            "setxattr",
+            "stat",
+            "statfs",
+            "statx",
+            "symlink",
+            "symlinkat",
+            "truncate",
+            "unlink",
+            "unlinkat",
+            "utime",
+            "utimensat",
+            "utimes",
+        ];
+        // Pinned Unsupported today, staged by the family-A (dirfd,path)
+        // seam in Diff2 (v4 §7); forwarded in normal mode until then.
+        const FAMILY_A: &[&str] = &[
+            "file_getattr",
+            "file_setattr",
+            "getxattrat",
+            "listxattrat",
+            "removexattrat",
+            "setxattrat",
+        ];
+        // sockaddr sun_path family (untyped operand; v4 §7 AF_UNIX row).
+        const AFUNIX: &[&str] = &["bind", "connect", "sendmmsg", "sendmsg", "sendto"];
+        // Refused by classification or by named fdlink refusal; no seam.
+        const REFUSED: &[&str] = &[
+            "acct",
+            "bpf",
+            "fanotify_mark",
+            "fsconfig",
+            "fsmount",
+            "fsopen",
+            "fspick",
+            "io_uring_enter",
+            "io_uring_register",
+            "io_uring_setup",
+            "mount",
+            "mount_setattr",
+            "move_mount",
+            "open_tree",
+            "open_tree_attr",
+            "pivot_root",
+            "quotactl",
+            "swapoff",
+            "swapon",
+            "umount2",
+            "uselib",
+        ];
+        // Named exclusions with their own guards/refusals (v4 §7).
+        const EXCLUDED: &[&str] = &["execve", "execveat", "openat2"];
+
+        let staged: Vec<String> = crate::syscalls::fdlink_staged_sysnos()
+            .iter()
+            .map(|sysno| sysno.to_string())
+            .collect();
+        let staged_set: BTreeSet<&str> = staged.iter().map(String::as_str).collect();
+        let expected_set: BTreeSet<&str> = EXPECTED_STAGED.iter().copied().collect();
+        assert_eq!(
+            staged_set, expected_set,
+            "fdlink staged set differs from the reviewed Detcore seam-table membership"
+        );
+
+        let family_a: BTreeSet<&str> = FAMILY_A.iter().copied().collect();
+        let afunix: BTreeSet<&str> = AFUNIX.iter().copied().collect();
+        let refused: BTreeSet<&str> = REFUSED.iter().copied().collect();
+        let excluded: BTreeSet<&str> = EXCLUDED.iter().copied().collect();
+        // openat2 is in the operand tables but is a named exclusion:
+        // its guard unit decides, the seam never stages it.
+        let mut unrowed = Vec::new();
+        let mut double_rowed = Vec::new();
+        let mut covered: BTreeSet<String> = BTreeSet::new();
+        for sysno in all_pinned_syscalls() {
+            let name = sysno.to_string();
+            let rows = usize::from(staged_set.contains(name.as_str()) && name != "openat2")
+                + usize::from(family_a.contains(name.as_str()))
+                + usize::from(afunix.contains(name.as_str()))
+                + usize::from(refused.contains(name.as_str()))
+                + usize::from(excluded.contains(name.as_str()));
+            if rows > 1 {
+                double_rowed.push(name.clone());
+            }
+            if rows >= 1 {
+                covered.insert(name);
+            }
+        }
+        // Checked-in golden candidates (J2): exactly one row
+        // each in either layout. The branch is by build layout
+        // (`#[cfg(fbcode_build)]`, compile-time), never by read
+        // failure: Cargo drift-checks the golden against a fresh
+        // mechanical `PathPtr` parse and fails by name when
+        // `../reverie` is unreadable; Buck asserts the golden only.
+        let candidates = checked_in_candidates();
+        assert!(
+            !candidates.is_empty(),
+            "fdlink census checked-in candidate set is empty"
+        );
+        // Compile-time layout branch: under `fbcode_build` the
+        // Cargo drift source `reverie_source_candidates` (and
+        // its `env!("CARGO_MANIFEST_DIR")`) is not compiled at
+        // all, and the Buck block reads no filesystem source.
+        // The `#[cfg]` split alone carries the layout; there is
+        // no runtime layout helper and no Buck drift source.
+        #[cfg(fbcode_build)]
+        {
+            // Buck golden-only mode.
+            // Regeneration trigger: a Reverie pin bump or a
+            // `parse_path_candidates` candidate change in the
+            // fbcode export — regenerate the golden there and
+            // re-run the Cargo drift check before landing it.
+            // The seam-table assertions below still fail by
+            // name on any unrowed or doubly-rowed candidate,
+            // and the shared covered-vs-candidates check below
+            // names any dropped golden name.
+            eprintln!(
+                "fdlink census: {} checked-in candidates (Buck layout: golden-only, regenerate on Reverie pin bump; seam-table assertions only)",
+                candidates.len()
+            );
+        }
+        #[cfg(not(fbcode_build))]
+        {
+            let parsed = reverie_source_candidates();
+            let drift = named_set_differences(&candidates, &parsed, "golden", "fresh parse");
+            assert!(
+                drift.is_empty(),
+                "fdlink census checked-in candidates drifted from the mechanically parsed PathPtr candidate set: {drift:?}"
+            );
+            eprintln!(
+                "fdlink census: {} checked-in candidates drift-checked against Reverie source (Cargo layout)",
+                candidates.len()
+            );
+        }
+        let staged_names: BTreeSet<String> = staged.iter().cloned().collect();
+        let (candidate_unrowed, candidate_double) = candidate_row_failures(
+            &candidates,
+            &staged_names,
+            &family_a,
+            &afunix,
+            &refused,
+            &excluded,
+        );
+        assert!(
+            candidate_unrowed.is_empty(),
+            "fdlink census candidates with no disposition row: {candidate_unrowed:?}"
+        );
+        assert!(
+            candidate_double.is_empty(),
+            "fdlink census candidates with multiple rows: {candidate_double:?}"
+        );
+        // By-name in both layouts (never a raw set dump): under
+        // Buck this is the check that catches a name dropped
+        // from the golden, and the toy plant for
+        // `named_set_differences` below covers it for either
+        // runner.
+        let covered_differences =
+            named_set_differences(&covered, &candidates, "covered", "checked-in candidates");
+        assert!(
+            covered_differences.is_empty(),
+            "fdlink census covered set differs from the checked-in candidate set (Detcore seam-table set with mechanical PathPtr candidate generation): {covered_differences:?}"
+        );
+        // Every hand-list name must resolve to a pinned sysno.
+        let pinned_names: BTreeSet<String> = all_pinned_syscalls().map(|s| s.to_string()).collect();
+        let mut hand_unknown: Vec<&str> = Vec::new();
+        for name in FAMILY_A
+            .iter()
+            .chain(AFUNIX)
+            .chain(REFUSED)
+            .chain(EXCLUDED)
+            .chain(EXPECTED_STAGED)
+        {
+            if !pinned_names.contains(*name) {
+                hand_unknown.push(name);
+            }
+        }
+        assert!(
+            hand_unknown.is_empty(),
+            "fdlink census hand-list names with no pinned sysno: {hand_unknown:?}"
+        );
+        // Every required row from v4 §6 must be covered by name.
+        for required in [
+            "acct",
+            "swapon",
+            "swapoff",
+            "quotactl",
+            "uselib",
+            "fspick",
+            "open_tree_attr",
+            "file_getattr",
+            "file_setattr",
+            "sendmmsg",
+            "bpf",
+            "io_uring_setup",
+            "io_uring_enter",
+            "io_uring_register",
+            "getxattrat",
+            "setxattrat",
+            "listxattrat",
+            "removexattrat",
+        ] {
+            if !covered.contains(required) {
+                unrowed.push(required.to_string());
+            }
+        }
+        assert!(
+            double_rowed.is_empty(),
+            "fdlink census doubly-rowed: {double_rowed:?}"
+        );
+        assert!(unrowed.is_empty(), "fdlink census unrowed: {unrowed:?}");
+        eprintln!(
+            "fdlink census (Detcore seam-table buckets; openat2 is guard-excluded, chroot is a scoped refusal in Diff2): seam_staged={} family_a={} afunix={} refused={} excluded={} covered={}",
+            staged.len(),
+            FAMILY_A.len(),
+            AFUNIX.len(),
+            REFUSED.len(),
+            EXCLUDED.len(),
+            covered.len()
+        );
+        eprintln!("fdlink staged set: {staged:?}");
+    }
+
+    /// J2 negative plant (bucket-drop): a candidate dropped
+    /// from every disposition bucket is named as unrowed.
+    #[test]
+    fn fdlink_census_bucket_drop_is_named() {
+        use std::collections::BTreeSet;
+        let candidates: BTreeSet<String> =
+            ["alpha", "beta"].iter().map(ToString::to_string).collect();
+        let staged: BTreeSet<String> = ["alpha"].iter().map(ToString::to_string).collect();
+        let empty: BTreeSet<&str> = BTreeSet::new();
+        let (unrowed, doubled) =
+            candidate_row_failures(&candidates, &staged, &empty, &empty, &empty, &empty);
+        assert_eq!(unrowed, vec!["beta".to_string()]);
+        assert!(doubled.is_empty());
+    }
+
+    /// J2 negative plant (golden-drop): a name dropped from
+    /// the golden (or added to it) is named in both directions.
+    /// This toy plant runs under either runner, and the second
+    /// half plants the Buck-side covered-vs-candidates check
+    /// with the same helper and labels the census uses there:
+    /// a name dropped from the golden is named, never dumped
+    /// as two whole sets.
+    #[test]
+    fn fdlink_census_golden_drop_is_named() {
+        use std::collections::BTreeSet;
+        let golden: BTreeSet<String> = ["alpha", "beta"].iter().map(ToString::to_string).collect();
+        let parsed: BTreeSet<String> = ["alpha", "gamma"].iter().map(ToString::to_string).collect();
+        assert_eq!(
+            named_set_differences(&golden, &parsed, "golden", "fresh parse"),
+            vec![
+                "beta: in golden, not in fresh parse".to_string(),
+                "gamma: in fresh parse, not in golden".to_string(),
+            ]
+        );
+        let covered: BTreeSet<String> = ["alpha"].iter().map(ToString::to_string).collect();
+        assert_eq!(
+            named_set_differences(&covered, &golden, "covered", "checked-in candidates"),
+            vec!["beta: in checked-in candidates, not in covered".to_string()]
+        );
+    }
+
+    /// J4 skip guard: the fdlink census is x86_64-only (its
+    /// golden is the x86_64 candidate set by construction).
+    /// On any other architecture this named guard is the
+    /// census's counted skip (#[ignore] with reason), so the
+    /// skip is explicit in the test list and counts — never a silently absent test
+    /// and never a golden applied to the wrong architecture.
+    /// Ends when detcore builds for
+    /// this architecture; a real per-arch golden then
+    /// replaces this guard.
+    #[test]
+    #[cfg(not(target_arch = "x86_64"))]
+    #[ignore = "fdlink census golden is x86_64-only; ends when detcore builds for this arch"]
+    fn fdlink_census_x86_64_only_named_skip() {
+        panic!(
+            "fdlink census: SKIPPED by name on this architecture (census and its golden are x86_64-only)"
+        );
+    }
+
     #[test]
     fn census_refuses_a_moved_syscall() {
         // Plant one reclassification: futex Determinized -> PassThrough.
@@ -2620,6 +3392,25 @@ mod tests {
         ] {
             assert_eq!(classify_syscall(sysno), SyscallClassification::Determinized);
         }
+    }
+
+    /// Trap necessity for capget/capset is unproven under the shipped
+    /// design: Detcore holds no credential model to synthesize sets from,
+    /// so a trap could only forward the provider's answer and mask it
+    /// with the default empty withheld set (the identity). That is the
+    /// passthrough answer again, so both calls stay passthrough, and
+    /// capget stays eligible for `--untrap-passthrough-syscalls`.
+    #[test]
+    fn capget_and_capset_are_passthrough_without_a_synthesis_model() {
+        assert_eq!(
+            classify_syscall(Sysno::capget),
+            SyscallClassification::PassThrough
+        );
+        assert_eq!(
+            classify_syscall(Sysno::capset),
+            SyscallClassification::PassThrough
+        );
+        assert!(UNTRAPPED_PASSTHROUGH.contains(&Sysno::capget));
     }
 
     #[test]
@@ -3256,6 +4047,100 @@ mod tests {
         assert_eq!(every_valid_flag, 0x7e17_0f80);
         assert_eq!(unshare_answer(every_valid_flag), UnshareAnswer::Refused);
         assert_eq!(unshare_answer(u64::MAX), UnshareAnswer::Invalid);
+    }
+
+    /// Prctl capability arguments are validated at full width, with
+    /// trailing ambient arguments, before any set answer. The handler
+    /// itself is covered through `handle_prctl` in tool_global's tests.
+    #[test]
+    fn cap_einval_decisions_precede_set_answers() {
+        assert!(capability_arg_valid(40));
+        assert!(!capability_arg_valid(41));
+        assert!(!capability_arg_valid((1 << 32) | 21));
+        let is_set = libc::PR_CAP_AMBIENT_IS_SET as u64;
+        let raise = libc::PR_CAP_AMBIENT_RAISE as u64;
+        let lower = libc::PR_CAP_AMBIENT_LOWER as u64;
+        let clear_all = libc::PR_CAP_AMBIENT_CLEAR_ALL as u64;
+        assert!(ambient_prctl_einval(is_set, 21, 1, 0));
+        assert!(ambient_prctl_einval(raise, 21, 0, 1));
+        assert!(ambient_prctl_einval(is_set, (1 << 32) | 21, 0, 0));
+        assert!(ambient_prctl_einval(raise, 41, 0, 0));
+        assert!(ambient_prctl_einval(lower, 41, 0, 0));
+        assert!(ambient_prctl_einval(lower, 21, 1, 0));
+        assert!(ambient_prctl_einval(clear_all, 1, 0, 0));
+        assert!(ambient_prctl_einval(clear_all, 0, 1, 0));
+        assert!(ambient_prctl_einval(clear_all, 0, 0, 1));
+        assert!(ambient_prctl_einval(99, 21, 0, 0));
+        assert!(!ambient_prctl_einval(is_set, 21, 0, 0));
+        assert!(!ambient_prctl_einval(lower, 21, 0, 0));
+        assert!(!ambient_prctl_einval(clear_all, 0, 0, 0));
+        // `cap_prctl_drop` order (security/commoncap.c:1264-1267): the
+        // CAP_SETPCAP `EPERM` precedes the range `EINVAL`, for a valid
+        // capability exactly as for an invalid one, at full width.
+        let setpcap = 1_u64 << CAP_SETPCAP;
+        assert_eq!(capbset_drop_refusal(0, 41), Some(Errno::EPERM));
+        assert_eq!(
+            capbset_drop_refusal(!setpcap, (1_u64 << 32) | 21),
+            Some(Errno::EPERM)
+        );
+        assert_eq!(capbset_drop_refusal(0, 21), Some(Errno::EPERM));
+        assert_eq!(
+            capbset_drop_refusal(setpcap, 41),
+            Some(Errno::EINVAL),
+            "a privileged caller passing a cap above CAP_LAST_CAP should be refused with EINVAL"
+        );
+        assert_eq!(
+            capbset_drop_refusal(u64::MAX, (1_u64 << 32) | 21),
+            Some(Errno::EINVAL)
+        );
+        assert_eq!(capbset_drop_refusal(setpcap, 40), None);
+        assert_eq!(capbset_drop_refusal(u64::MAX, 21), None);
+    }
+
+    /// Clone namespace flags that need CAP_SYS_ADMIN in the child's user
+    /// namespace are gated; CLONE_NEWUSER (no such requirement) and plain
+    /// fork/thread flags are not.
+    #[test]
+    fn clone_namespace_gate_names_the_sys_admin_namespaces() {
+        for flag in [
+            0x0002_0000u64, // CLONE_NEWNS
+            0x4000_0000,    // CLONE_NEWNET
+            0x0800_0000,    // CLONE_NEWIPC
+            0x0400_0000,    // CLONE_NEWUTS
+            0x0200_0000,    // CLONE_NEWCGROUP
+            0x0000_0080,    // CLONE_NEWTIME
+            0x2000_0000,    // CLONE_NEWPID
+        ] {
+            assert!(clone_requires_sys_admin(flag), "{flag:#x}");
+            assert!(clone_requires_sys_admin(flag | 0x0100), "{flag:#x}");
+        }
+        assert!(!clone_requires_sys_admin(0x1000_0000)); // CLONE_NEWUSER
+        assert!(!clone_requires_sys_admin(0));
+        assert!(!clone_requires_sys_admin(0x0001_0000)); // CLONE_THREAD
+    }
+
+    /// The rescope decision: EPERM only when the caller's effective set
+    /// lacks CAP_SYS_ADMIN, and never for NEWUSER-including clones (the
+    /// injected capget reports a guest-created user namespace's full
+    /// set, so no separate state is consulted). Legacy CSIGNAL bytes
+    /// are stripped by the caller before this decision, so 0x80 alone
+    /// is not gated there.
+    #[test]
+    fn clone_namespace_refusal_is_virtual_capability_only() {
+        let full = (1u64 << 41) - 1;
+        let no_admin = full & !(1 << 21);
+        let newns = 0x0002_0000u64;
+        let newuser = 0x1000_0000u64;
+        let newpid = 0x2000_0000u64;
+        assert!(clone_namespace_refused(newns, no_admin));
+        assert!(clone_namespace_refused(newpid, no_admin));
+        assert!(!clone_namespace_refused(newns, full));
+        assert!(!clone_namespace_refused(newns | newuser, no_admin));
+        assert!(!clone_namespace_refused(newpid | newuser, 0));
+        assert!(!clone_namespace_refused(0, no_admin));
+        // chroot mirrors the rule on bit 18.
+        assert!(chroot_refused(full & !(1 << 18)));
+        assert!(!chroot_refused(full));
     }
 
     #[test]

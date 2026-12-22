@@ -159,6 +159,20 @@ fn run_case(program: &Path, mode: &str, hermit: bool) {
     let status = child.0.wait().expect("reap descriptor guest");
     let stdout = stdout.join().unwrap();
     let stderr = stderr.join().unwrap();
+    if hermit {
+        // Before the run is judged. `timeout` exits with Hermit's own status,
+        // and the hook reads the Hermit launch after the wrapper.
+        let output = std::process::Output {
+            status,
+            stdout: stdout.clone(),
+            stderr: stderr.clone(),
+        };
+        hermit_binary::abort_on_host_fact_v3_refusal(
+            &format!("{mode}, hermit={hermit}"),
+            &command,
+            &output,
+        );
+    }
     assert!(
         status.success(),
         "{mode}, hermit={hermit}: {}; host action={action:?}\nstdout: {}\nstderr: {}",

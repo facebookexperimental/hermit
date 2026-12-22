@@ -19,6 +19,10 @@
  * queueing. A waiter that gets the lock keeps it until main has printed the
  * word, so every line is the same in every run. The last case execs this
  * program again to reap a child.
+ *
+ * With the argument "timed" it runs only a timed FUTEX_LOCK_PI and a timed
+ * FUTEX_LOCK_PI2 of a word a sleeping holder keeps, each followed by whether
+ * the clock its deadline is on had reached it, for the record test.
  */
 
 #define _GNU_SOURCE
@@ -334,6 +338,73 @@ static void* note_tid(void* arg) {
   return NULL;
 }
 
+/* The "timed" mode's holder: it takes a word and sleeps in FUTEX_WAIT until
+ * released, so nothing runs while main's timed locks wait. */
+static void* hold_asleep(void* arg) {
+  struct holder* holder = arg;
+  holder->tid = self();
+  if (futex(holder->word, FUTEX_TRYLOCK_PI_PRIVATE, NULL) != 0) {
+    perror("holder trylock");
+    exit(1);
+  }
+  set_flag(&holder->holding);
+  while (!__atomic_load_n(&holder->release, __ATOMIC_SEQ_CST)) {
+    syscall(SYS_futex, &holder->release, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
+  }
+  holder->unlock_ret = futex(holder->word, FUTEX_UNLOCK_PI_PRIVATE, NULL);
+  holder->unlock_errno = errno;
+  return NULL;
+}
+
+/* A timed lock of `word`, which another thread keeps, with an absolute
+ * deadline 200 ms on `clock`: its result and word, and whether `clock` had
+ * reached the deadline when the call returned (read at once, and printed as
+ * yes or NO, never as a time). */
+static void timed_lock(const char* what, uint32_t* word, int op, clockid_t clock) {
+  struct timespec deadline = after_ms(clock, 200);
+  long ret = futex(word, op, &deadline);
+  int error = errno;
+  struct timespec now;
+  clock_gettime(clock, &now);
+  int reached = now.tv_sec > deadline.tv_sec ||
+      (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec);
+  char text[64];
+  describe(__atomic_load_n(word, __ATOMIC_SEQ_CST), text, sizeof(text));
+  printf(
+      "%s: %ld%s%s, word %s; its clock reached the deadline: %s\n",
+      what,
+      ret,
+      ret < 0 ? " " : "",
+      ret < 0 ? strerrorname_np(error) : "",
+      text,
+      reached ? "yes" : "NO");
+}
+
+/* "timed": FUTEX_LOCK_PI with an absolute CLOCK_REALTIME deadline, then
+ * FUTEX_LOCK_PI2 with an absolute CLOCK_MONOTONIC one, on a word a sleeping
+ * holder keeps. Each must time out, and only once its clock has reached
+ * its deadline. No line names a time, so the output is the same natively
+ * and under record and its replay. */
+static int timed_locks(void) {
+  static uint32_t kept;
+  struct holder holder = {.word = &kept};
+  pthread_t holder_thread;
+  pthread_create(&holder_thread, NULL, hold_asleep, &holder);
+  wait_for_flag(&holder.holding);
+  name_thread("holder", holder.tid);
+  timed_lock(
+      "lock_pi, CLOCK_REALTIME deadline 200 ms on", &kept, FUTEX_LOCK_PI_PRIVATE,
+      CLOCK_REALTIME);
+  timed_lock(
+      "lock_pi2, CLOCK_MONOTONIC deadline 200 ms on", &kept,
+      FUTEX_LOCK_PI2 | FUTEX_PRIVATE_FLAG, CLOCK_MONOTONIC);
+  __atomic_store_n(&holder.release, 1, __ATOMIC_SEQ_CST);
+  syscall(SYS_futex, &holder.release, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+  pthread_join(holder_thread, NULL);
+  report("the holder's unlock_pi with no waiter left", holder.unlock_ret, holder.unlock_errno, &kept);
+  return 0;
+}
+
 int main(int argc, char** argv) {
   if (argc == 3 && strcmp(argv[1], "reap") == 0) {
     int status;
@@ -342,6 +413,9 @@ int main(int argc, char** argv) {
   }
   static uint32_t word;
   name_thread("main", self());
+  if (argc == 2 && strcmp(argv[1], "timed") == 0) {
+    return timed_locks();
+  }
 
   CALL("trylock_pi, unowned word", futex(&word, FUTEX_TRYLOCK_PI_PRIVATE, NULL), &word);
   CALL("lock_pi, word the caller owns", futex(&word, FUTEX_LOCK_PI_PRIVATE, NULL), &word);

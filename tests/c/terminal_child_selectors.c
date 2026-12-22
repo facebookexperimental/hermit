@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -115,6 +116,91 @@ static pid_t raw_clone(unsigned long flags) {
   return (pid_t)syscall(SYS_clone, flags, NULL, NULL, NULL, 0);
 }
 
+// A successful wait consumes before either user copy. WNOWAIT preserves
+// the same child even if the final output faults.
+static void waitid_copy_order(int poll) {
+  struct blocked_child child = spawn_blocked(37);
+  release_child(child);
+  siginfo_t info = {0};
+  if (waitid(P_PID, child.pid, &info, WEXITED | WNOWAIT) != 0 ||
+      info.si_pid != child.pid || info.si_status != 37)
+    fail("waitid copy preview");
+
+  int options = WEXITED | poll;
+  void* bad = (void*)(uintptr_t)1;
+  struct rusage usage;
+  struct rusage untouched;
+  memset(&untouched, 0xa5, sizeof(untouched));
+  memcpy(&usage, &untouched, sizeof(usage));
+  if (syscall(SYS_waitid, P_PID, child.pid, bad, options, &usage) != -1 ||
+      errno != EFAULT)
+    fail("waitid bad infop");
+  if (waitpid(child.pid, NULL, WNOHANG) != -1 || errno != ECHILD)
+    fail("waitid bad infop left child waitable");
+  if (memcmp(&usage, &untouched, sizeof(usage)) == 0)
+    fail("waitid usage must precede infop fault");
+
+  child = spawn_blocked(38);
+  release_child(child);
+  if (waitid(P_PID, child.pid, &info, WEXITED | WNOWAIT) != 0 ||
+      info.si_pid != child.pid || info.si_status != 38)
+    fail("waitid second copy preview");
+  if (syscall(SYS_waitid, P_PID, child.pid, bad, options | WNOWAIT, NULL) !=
+          -1 ||
+      errno != EFAULT)
+    fail("waitid bad infop WNOWAIT");
+
+  siginfo_t saved;
+  memset(&saved, 0xa5, sizeof(saved));
+  memcpy(&info, &saved, sizeof(info));
+  if (syscall(SYS_waitid, P_PID, child.pid, &info, options | WNOWAIT, bad) !=
+          -1 ||
+      errno != EFAULT || memcmp(&info, &saved, sizeof(info)) != 0)
+    fail("waitid usage fault must leave infop untouched");
+  if (waitid(P_PID, child.pid, &info, options | WNOWAIT) != 0 ||
+      info.si_pid != child.pid || info.si_code != CLD_EXITED ||
+      info.si_signo != SIGCHLD || info.si_status != 38 || info.si_errno != 0)
+    fail("waitid copy fault lost preview");
+  // Linux writes only six scalar fields. The rest belongs to the caller.
+  saved.si_signo = info.si_signo;
+  saved.si_errno = info.si_errno;
+  saved.si_code = info.si_code;
+  saved.si_pid = info.si_pid;
+  saved.si_uid = info.si_uid;
+  saved.si_status = info.si_status;
+  if (memcmp(&info, &saved, sizeof(info)) != 0)
+    fail("waitid overwrote non-fields");
+  if (syscall(SYS_waitid, P_PID, child.pid, &info, options, bad) != -1 ||
+      errno != EFAULT || memcmp(&info, &saved, sizeof(info)) != 0)
+    fail("waitid bad usage on consume");
+  if (waitpid(child.pid, NULL, WNOHANG) != -1 || errno != ECHILD)
+    fail("waitid bad usage left child waitable");
+}
+
+// Linux still waits when the five-argument syscall omits siginfo.
+// Keep exactly one child so even the broad selectors have a unique answer.
+static void waitid_without_info(idtype_t which) {
+  struct blocked_child child = spawn_blocked(17);
+  id_t id = which == P_PID ? (id_t)child.pid : 0;
+  if (syscall(SYS_waitid, which, id, NULL, WEXITED | WNOHANG, NULL) != 0)
+    fail("waitid null live");
+  if (waitpid(child.pid, NULL, WNOHANG) != 0)
+    fail("waitid null lost a live child");
+
+  release_child(child);
+  if (syscall(SYS_waitid, which, id, NULL, WEXITED | WNOWAIT, NULL) != 0)
+    fail("waitid null peek");
+  siginfo_t info = {0};
+  if (waitid(P_PID, child.pid, &info, WEXITED | WNOWAIT | WNOHANG) != 0 ||
+      info.si_pid != child.pid || info.si_code != CLD_EXITED ||
+      info.si_status != 17)
+    fail("waitid null peek did not preserve the event");
+  if (syscall(SYS_waitid, which, id, NULL, WEXITED | WNOHANG, NULL) != 0)
+    fail("waitid null consume");
+  if (waitpid(child.pid, NULL, WNOHANG) != -1 || errno != ECHILD)
+    fail("waitid null did not reap exactly once");
+}
+
 int main(int argc, char** argv) {
   int same_group_only = argc == 2 && strcmp(argv[1], "--same-group-only") == 0;
   int groups_only = argc == 2 && strcmp(argv[1], "--groups-only") == 0;
@@ -159,6 +245,12 @@ int main(int argc, char** argv) {
   }
 
   if (full || same_group_only || groups_only) {
+    waitid_without_info(P_PID);
+    waitid_without_info(P_ALL);
+    waitid_without_info(P_PGID);
+    waitid_copy_order(0);
+    waitid_copy_order(WNOHANG);
+
     struct blocked_child waitid_zero_group = spawn_blocked(13);
     release_child(waitid_zero_group);
     memset(&info, 0, sizeof(info));

@@ -22,6 +22,7 @@ use chrono::Utc;
 use detcore::Detcore;
 use detcore::types::NANOS_PER_RCB;
 use detcore::types::NANOS_PER_SYSCALL;
+use detcore_testutils::emit_line;
 use reverie::Rdtsc;
 use reverie::RdtscResult;
 
@@ -187,15 +188,39 @@ fn proc_stat_btime_is_fixed_for_a_fractional_epoch() {
 /// that never show `btime`, such as `/proc/uptime` and `/proc/meminfo`, must
 /// not depend on it at all. Only a boot instant below `i64::MIN` seconds is
 /// unrepresentable, and that refuses `/proc/stat` alone.
+///
+/// A task's start time (field 22 of its `stat`) counts the same clock ticks
+/// from the same virtual boot, as the `unsigned long long` Linux prints,
+/// which does not wrap: it is shown while it fits `u64` and refused with
+/// `EOVERFLOW` past that, for that `stat` alone (the exact boundary, a start
+/// of `u64::MAX`, is `syscalls::sysinfo`'s unit test). A child the guest
+/// forks, a task Detcore created, shows its start, its fork's ticks since
+/// the virtual boot: unwrapped at `u64::MAX / 100 - 10` seconds, whose epoch
+/// is `u64::MAX - 1015` ticks, ten seconds within the range; refused at
+/// `u64::MAX / 100 + 1` seconds, whose epoch is past it, and at 2^63, the
+/// offset where it wrapped to the fork's elapsed ticks alone before field 22
+/// had a range of its own, while `/proc/uptime` showed the offset's seconds.
 #[test]
 fn procfs_reads_accept_every_uptime_offset() {
     const EPOCH_SECONDS: u64 = 1_767_225_600;
+    const LAST_EPOCH_START: u64 = u64::MAX / 100;
     for (offset, expected_btime) in [
         (120, Some(1_767_225_480)),
+        (
+            LAST_EPOCH_START - 10,
+            Some(EPOCH_SECONDS as i64 - (LAST_EPOCH_START - 10) as i64),
+        ),
+        (
+            LAST_EPOCH_START + 1,
+            Some(EPOCH_SECONDS as i64 - (LAST_EPOCH_START + 1) as i64),
+        ),
         (1 << 63, Some(-9_223_372_035_087_550_208)),
         (EPOCH_SECONDS + (1 << 63), Some(i64::MIN)),
         (EPOCH_SECONDS + (1 << 63) + 1, None),
     ] {
+        // The epoch's ticks since the virtual boot, where field 22 holds
+        // them: a task created at the epoch starts there.
+        let epoch_start_ticks = offset.checked_mul(100);
         let config = detcore::Config {
             virtualize_time: true,
             epoch: "2026-01-01T00:00:00Z".parse().unwrap(),
@@ -205,9 +230,43 @@ fn procfs_reads_accept_every_uptime_offset() {
         check_fn_with_config::<Detcore, _>(
             move || {
                 // Logical time starts at the epoch, and the guest has used far
-                // less than a second of it by this first read.
+                // less than a second of it by this first read: the uptime is
+                // the offset's seconds and, to the centisecond, the virtual
+                // time elapsed since the epoch at the read, which lies
+                // between the guest's own CLOCK_REALTIME reads just before
+                // and just after it (the same virtual clock).
+                let realtime_ticks_since_epoch = || -> u64 {
+                    let mut now = libc::timespec {
+                        tv_sec: 0,
+                        tv_nsec: 0,
+                    };
+                    // SAFETY: a valid clock id and a writable timespec.
+                    let rc = unsafe {
+                        libc::syscall(
+                            libc::SYS_clock_gettime,
+                            libc::CLOCK_REALTIME,
+                            &mut now as *mut libc::timespec,
+                        )
+                    };
+                    assert_eq!(rc, 0);
+                    let nanos = now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64;
+                    (nanos - EPOCH_SECONDS * 1_000_000_000) / 10_000_000
+                };
+                let before = realtime_ticks_since_epoch();
                 let uptime = std::fs::read_to_string("/proc/uptime").unwrap();
-                assert_eq!(uptime, format!("{offset}.00 0.00\n"));
+                let after = realtime_ticks_since_epoch();
+                assert!(after < 100, "the guest used a second before {uptime:?}");
+                let (seconds, centiseconds) = uptime
+                    .strip_suffix(" 0.00\n")
+                    .and_then(|field| field.split_once('.'))
+                    .unwrap_or_else(|| panic!("{uptime:?}"));
+                assert_eq!(seconds, offset.to_string(), "{uptime:?}");
+                assert_eq!(centiseconds.len(), 2, "{uptime:?}");
+                let centiseconds: u64 = centiseconds.parse().unwrap();
+                assert!(
+                    (before..=after).contains(&centiseconds),
+                    "{uptime:?}: not within the guest's clock reads, {before}..={after} ticks"
+                );
                 let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap();
                 assert!(meminfo.starts_with("MemTotal:"), "{meminfo:?}");
                 let stat = std::fs::read_to_string("/proc/stat");
@@ -221,6 +280,55 @@ fn procfs_reads_accept_every_uptime_offset() {
                         assert_eq!(line["btime ".len()..].parse::<i64>().unwrap(), expected);
                     }
                     None => assert_eq!(stat.unwrap_err().raw_os_error(), Some(libc::EOVERFLOW)),
+                }
+                // A task Detcore created, which has a start: a child forked
+                // now, which waits on a pipe while its parent reads its
+                // `stat`, then exits.
+                let mut pipe = [0; 2];
+                // SAFETY: a writable array of two descriptors.
+                assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+                // SAFETY: the child calls only `read` and `_exit`, which are
+                // async-signal-safe.
+                let child = unsafe { libc::fork() };
+                if child == 0 {
+                    let mut byte = 0u8;
+                    // SAFETY: the pipe's read end and a one-byte buffer.
+                    unsafe {
+                        libc::read(pipe[0], (&mut byte as *mut u8).cast(), 1);
+                        libc::_exit(0);
+                    }
+                }
+                assert!(child > 0, "fork failed");
+                let child_stat = std::fs::read_to_string(format!("/proc/{child}/stat"));
+                let read_by = realtime_ticks_since_epoch();
+                let mut status = 0;
+                // SAFETY: the pipe's write end, a one-byte buffer, and the
+                // child's pid with a writable status.
+                unsafe {
+                    assert_eq!(libc::write(pipe[1], b"x".as_ptr().cast(), 1), 1);
+                    assert_eq!(libc::waitpid(child, &mut status, 0), child);
+                }
+                match epoch_start_ticks {
+                    Some(epoch_ticks) => {
+                        let child_stat = child_stat.unwrap();
+                        // Field 22: the 20th field after the command's
+                        // closing parenthesis, which field 3 follows.
+                        let start: u64 = child_stat
+                            .rsplit_once(") ")
+                            .and_then(|(_, fields)| fields.split(' ').nth(22 - 3))
+                            .and_then(|start| start.parse().ok())
+                            .unwrap_or_else(|| panic!("{child_stat:?}"));
+                        let latest = epoch_ticks.saturating_add(read_by);
+                        assert!(
+                            (epoch_ticks..=latest).contains(&start),
+                            "{child_stat:?}: start {start} not within {epoch_ticks}..={latest} ticks"
+                        );
+                    }
+                    None => assert_eq!(
+                        child_stat.unwrap_err().raw_os_error(),
+                        Some(libc::EOVERFLOW),
+                        "a start past field 22's range is refused, never wrapped"
+                    ),
                 }
             },
             config,
@@ -1095,21 +1203,46 @@ fn raw_getimeofday_delta() {
     };
 
     let delta_ns = diff_nanos(dt1, dt2);
-    println!(
-        "Delta between two consecutive gettimeofday calls: {}",
-        delta_ns,
-    );
+    emit_line(format!(
+        "Delta between two consecutive gettimeofday calls: {delta_ns}"
+    ));
     // Rough expectations for the virtual time used by one gettimeofday syscall:
     assert!(delta_ns > 1000);
     assert!(delta_ns < 1_000_000_000);
 }
 
 mod tod_gettimeofday_delta {
-    detcore_testutils::basic_det_test!(
-        super::raw_getimeofday_delta,
-        |cfg: &detcore::Config| cfg.virtualize_time,
-        "all"
-    );
+    // The delta line is the stdout the repetition harness compares
+    // across runs. Without an oracle that requires it, a runner that
+    // swallows the guest's printing still passes, because empty
+    // stdout compares equal to itself whatever delta the guest read.
+    fn detcore(cfg: &detcore::Config) {
+        detcore_testutils::det_test_fn_with_config(
+            cfg.virtualize_time,
+            super::raw_getimeofday_delta,
+            cfg.clone(),
+            |output, state| {
+                detcore_testutils::expect_success(output, state);
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let delta = stdout.lines().find_map(|line| {
+                    line.strip_prefix("Delta between two consecutive gettimeofday calls: ")
+                });
+                if !delta.is_some_and(|delta| delta.parse::<i64>().is_ok()) {
+                    // The forked driver reports a child panic without its
+                    // message, so write the reason to stderr directly.
+                    use std::io::Write;
+                    let why = format!(
+                        "the guest delta line didn't reach the harness, so its \
+                         output can't be compared: {stdout:?}"
+                    );
+                    let _ = writeln!(std::io::stderr().lock(), "{why}");
+                    panic!("{why}");
+                }
+            },
+        );
+    }
+
+    detcore_testutils::make_det_test_variants!(detcore, "all");
 }
 
 #[test]
@@ -1189,8 +1322,7 @@ fn syscall_loop_elapsed() {
         assert!(now > last, "the clock did not advance: {last} then {now}");
         last = now;
     }
-    let line = format!("elapsed_ns={}\n", last - start);
-    unsafe { libc::write(1, line.as_ptr().cast(), line.len()) };
+    emit_line(format!("elapsed_ns={}", last - start));
 }
 
 /// The virtual nanoseconds [`syscall_loop_elapsed`] reports under a
@@ -1500,8 +1632,7 @@ fn clock_reads_across_yields() {
     let mine = reads("a")();
     let theirs = other.join().unwrap();
     for (name, values) in [mine, theirs] {
-        let line = format!("{name}: {values:?}\n");
-        unsafe { libc::write(1, line.as_ptr().cast(), line.len()) };
+        emit_line(format!("{name}: {values:?}"));
     }
 }
 
@@ -1625,12 +1756,10 @@ fn futex_wake_snapshot(wait: bool) {
     if let Some(waiter) = waiter {
         waiter.join().unwrap();
     }
-    // libtest captures `println!` in the forked guest, so write to fd 1.
-    let line = format!(
-        "wake={woken} seen={} sibling={}\n",
+    emit_line(format!(
+        "wake={woken} seen={} sibling={}",
         seen as u8, sibling_ran as u8
-    );
-    unsafe { libc::write(1, line.as_ptr().cast(), line.len()) };
+    ));
 }
 
 /// Runs `guest` under `config` and returns its standard output.

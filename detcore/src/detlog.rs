@@ -1016,10 +1016,148 @@ pub fn record_replay_refusal(reason: &str) {
     }
 }
 
+/// The test-hook notes of the live recordings, each under its recording's
+/// identity, and the identity each live recording's data directory names. A
+/// [`Recording`] adds its entries as it begins and removes them when it is
+/// dropped, so the tables hold one entry each per live recording.
+static TEST_HOOK_NOTES: Mutex<TestHookNotes> = Mutex::new(TestHookNotes {
+    last: 0,
+    directories: std::collections::BTreeMap::new(),
+    notes: std::collections::BTreeMap::new(),
+});
+
+/// [`TEST_HOOK_NOTES`]'s tables.
+struct TestHookNotes {
+    /// The identity the last [`Recording`] took; the next takes one more.
+    last: u64,
+    /// The identity of the live recording whose data directory each is; one
+    /// live recording at most per directory ([`Recording::begin`]).
+    directories: std::collections::BTreeMap<std::path::PathBuf, u64>,
+    /// Each live recording's note, `None` until a test hook notes one.
+    notes: std::collections::BTreeMap<u64, Option<String>>,
+}
+
+/// [`TEST_HOOK_NOTES`], even if a thread panicked holding it.
+fn test_hook_notes() -> std::sync::MutexGuard<'static, TestHookNotes> {
+    TEST_HOOK_NOTES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// One recording's claim on its test-hook note, from [`Recording::begin`]
+/// until it is dropped: a fresh identity from a process counter, under which
+/// the recorder files the recording's note ([`note_test_hook`]), and from
+/// which only this recording's finalization reads it
+/// ([`Recording::replay_refusal`]). Recordings that overlap in one process
+/// keep their notes apart, and one that begins, fails or finishes clears
+/// nothing of another's. A second live recording into the same directory is
+/// refused ([`RecordingInProgress`]).
+#[derive(Debug)]
+pub struct Recording {
+    id: u64,
+    directory: std::path::PathBuf,
+}
+
+/// The refusal [`Recording::begin`] gives for a data directory that a live
+/// recording in this process already records into. The live recording keeps
+/// its directory and identity; the refused one owns nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordingInProgress {
+    directory: std::path::PathBuf,
+}
+
+impl fmt::Display for RecordingInProgress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "a recording into {} is already in progress in this process; a second recording \
+             into the same directory is refused",
+            self.directory.display()
+        )
+    }
+}
+
+impl std::error::Error for RecordingInProgress {}
+
+impl Recording {
+    /// Begins the recording whose data directory is `directory`: it takes the
+    /// next identity and names it for that directory, where the recorder looks
+    /// it up as the recording's root thread starts ([`recording_in`]). A
+    /// directory a live recording already records into is refused by name, and
+    /// nothing is taken or changed; the check and the naming are one step,
+    /// under one lock.
+    pub fn begin(directory: &std::path::Path) -> Result<Self, RecordingInProgress> {
+        let mut tables = test_hook_notes();
+        if tables.directories.contains_key(directory) {
+            return Err(RecordingInProgress {
+                directory: directory.to_owned(),
+            });
+        }
+        tables.last += 1;
+        let id = tables.last;
+        tables.directories.insert(directory.to_owned(), id);
+        tables.notes.insert(id, None);
+        Ok(Self {
+            id,
+            directory: directory.to_owned(),
+        })
+    }
+
+    /// The first replay refusal [`record_replay_refusal`] recorded in this
+    /// process, with this recording's [`note_test_hook`] note appended; the
+    /// note alone when nothing was refused, so a recording a test hook changed
+    /// is always refused by name; `None` when there is neither.
+    pub fn replay_refusal(&self) -> Option<String> {
+        let note = test_hook_notes().notes.get(&self.id).cloned().flatten();
+        refusal_with_note(replay_refusal(), note)
+    }
+}
+
+impl Drop for Recording {
+    /// Removes this recording's note and the directory's name for it. The name
+    /// is removed only while it is still this recording's; `begin` already
+    /// keeps another recording from taking it.
+    fn drop(&mut self) {
+        let mut tables = test_hook_notes();
+        tables.notes.remove(&self.id);
+        if tables.directories.get(&self.directory) == Some(&self.id) {
+            tables.directories.remove(&self.directory);
+        }
+    }
+}
+
+/// The identity of the live recording whose data directory is `directory`,
+/// which the recorder looks up once, as the recording's root thread starts,
+/// and every later thread inherits; `None` when no [`Recording`] began there.
+pub fn recording_in(directory: &std::path::Path) -> Option<u64> {
+    test_hook_notes().directories.get(directory).copied()
+}
+
+/// Records that a test-only fault hook changed what the recording
+/// `recording` recorded, with a `note` naming the hook, its value and what
+/// Linux answered, and writes `hermit: <note>` to stderr at every log level.
+/// The first note of each live recording is kept, and only that recording's
+/// [`Recording::replay_refusal`] carries it; a recorder outside any
+/// [`Recording`] (`None`), or one whose recording has ended, keeps nothing.
+pub fn note_test_hook(recording: Option<u64>, note: &str) {
+    crate::syscalls::helpers::report_refusal_reason(true, note);
+    let mut tables = test_hook_notes();
+    if let Some(kept) = recording.and_then(|id| tables.notes.get_mut(&id)) {
+        kept.get_or_insert_with(|| note.to_owned());
+    }
+}
+
 /// The first replay refusal [`record_replay_refusal`] recorded in this
 /// process, if any.
 pub fn replay_refusal() -> Option<String> {
     REPLAY_REFUSAL.lock().unwrap().clone()
+}
+
+fn refusal_with_note(refusal: Option<String>, note: Option<String>) -> Option<String> {
+    match (refusal, note) {
+        (Some(refusal), Some(note)) => Some(format!("{refusal}; {note}")),
+        (refusal, note) => refusal.or(note),
+    }
 }
 
 /// The first determinism loss [`record_determinism_loss`] recorded in this
@@ -2348,6 +2486,88 @@ mod tests {
     use super::ForwardPolicy;
     use super::RECORD_SEPARATOR;
     use super::record_suffix;
+    use super::refusal_with_note;
+
+    /// A test hook's note follows the first refusal, and is the refusal when
+    /// nothing else refused, so a recording it changed always names it.
+    #[test]
+    fn a_test_hook_note_is_appended_to_the_replay_refusal_or_stands_alone() {
+        let some = |text: &str| Some(text.to_owned());
+        assert_eq!(refusal_with_note(None, None), None);
+        assert_eq!(refusal_with_note(some("first"), None), some("first"));
+        assert_eq!(refusal_with_note(None, some("hook")), some("hook"));
+        assert_eq!(
+            refusal_with_note(some("first"), some("hook")),
+            some("first; hook")
+        );
+    }
+
+    /// Test-hook notes are filed by recording and end with it. Two overlapping
+    /// recordings keep their notes apart, each keeps its first, and a note for
+    /// a recording that has ended is not kept. A later begin in a live
+    /// recording's directory is refused and leaves its name as it was.
+    /// Dropping a recording removes its entries, so the tables hold only live
+    /// recordings.
+    #[test]
+    fn test_hook_notes_are_filed_by_recording_and_end_with_it() {
+        let first_directory = std::path::Path::new("/detlog-test-hook-notes/first");
+        let second_directory = std::path::Path::new("/detlog-test-hook-notes/second");
+        let first = super::Recording::begin(first_directory).unwrap();
+        let second = super::Recording::begin(second_directory).unwrap();
+        let first_id = super::recording_in(first_directory);
+        let second_id = super::recording_in(second_directory);
+        assert!(first_id.is_some() && second_id.is_some());
+        assert_ne!(first_id, second_id);
+        super::note_test_hook(second_id, "second's note");
+        super::note_test_hook(first_id, "first's note");
+        super::note_test_hook(first_id, "first's later note");
+        let refused = |recording: &super::Recording, note: &str| {
+            recording
+                .replay_refusal()
+                .is_some_and(|refusal| refusal.ends_with(note))
+        };
+        assert!(refused(&first, "first's note"));
+        assert!(refused(&second, "second's note"));
+        drop(second);
+        assert_eq!(super::recording_in(second_directory), None);
+        super::note_test_hook(second_id, "a note after the end");
+        let second_ended = second_id.unwrap();
+        assert!(!super::test_hook_notes().notes.contains_key(&second_ended));
+        let later = super::Recording::begin(first_directory);
+        assert!(later.is_err(), "a live recording's directory is refused");
+        assert_eq!(super::recording_in(first_directory), first_id);
+        drop(first);
+        let first_ended = first_id.unwrap();
+        assert!(!super::test_hook_notes().notes.contains_key(&first_ended));
+        assert_eq!(super::recording_in(first_directory), None);
+    }
+
+    /// A data directory is its live recording's own: a second begin there is
+    /// refused by name, with the directory in the refusal, and leaves the first
+    /// recording's identity bound. Once the first recording drops, the
+    /// directory is free again, and a new begin there takes a new identity.
+    #[test]
+    fn a_begin_in_a_live_recordings_directory_is_refused_by_name() {
+        let directory = std::path::Path::new("/detlog-test-hook-notes/refused");
+        let first = super::Recording::begin(directory).unwrap();
+        let first_id = super::recording_in(directory);
+        assert!(first_id.is_some());
+        let refused = super::Recording::begin(directory).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "a recording into /detlog-test-hook-notes/refused is already in progress in this \
+             process; a second recording into the same directory is refused"
+        );
+        assert_eq!(super::recording_in(directory), first_id);
+        drop(first);
+        assert_eq!(super::recording_in(directory), None);
+        let again = super::Recording::begin(directory).unwrap();
+        let again_id = super::recording_in(directory);
+        assert!(again_id.is_some());
+        assert_ne!(again_id, first_id);
+        drop(again);
+        assert_eq!(super::recording_in(directory), None);
+    }
 
     #[test]
     fn explicit_plain_emitter_preserves_default_tracing_and_shared_socket_counts() {

@@ -19,6 +19,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::PermissionsExt;
 use std::panic;
 use std::path::Path;
@@ -41,6 +42,7 @@ use hermit::Context;
 use hermit::Error;
 use hermit::FailureKind;
 use hermit::HERMIT_DEADLINE_EXIT;
+use hermit::HERMIT_INTERNAL_FAILURE_EXIT;
 use hermit::HERMIT_LOG_CAP_EXIT;
 use hermit::SerializableError;
 use hermit::SkidOvershootError;
@@ -230,12 +232,40 @@ fn is_this_namespaces_proc(row: &detcore_model::container_mounts::ContainerMount
 }
 
 /// Where the contents at a guest path come from, for [`InstallTimeTree`]:
-/// a host directory or file, or a filesystem the plan mounted fresh (tmpfs,
-/// procfs, an overlay), which holds no symbolic link a target could cross.
+/// a host directory or file; a tmpfs the plan mounted fresh, which starts
+/// empty and so holds no symbolic link a target could cross; or another
+/// filesystem the plan mounted fresh (a procfs, a sysfs, an overlay), whose
+/// contents the model cannot see. A procfs holds links such as `self/root`
+/// that name the task's root, so no lookup below one can be modelled.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Backing {
     Host(PathBuf),
     Fresh,
+    Opaque,
+}
+
+/// The first lookup an [`InstallTimeTree`] walk could not model, for
+/// [`InstallTimeTree::resolve_checked`].
+#[derive(Debug)]
+enum Unresolved {
+    /// A component whose type it could not learn (other than by its absence),
+    /// a symbolic link it could not read, or more than
+    /// [`InstallTimeTree::MAX_LINKS`] links (`ELOOP`).
+    Lookup(io::Error),
+    /// A component strictly below a fresh filesystem the model cannot see
+    /// into ([`Backing::Opaque`]), mounted at this mountpoint.
+    BelowOpaque(PathBuf),
+    /// A component whose deepest layer, mounted at this mountpoint, a later
+    /// mount at or above it covers: the kernel resolves it through the later
+    /// mount, which the model's deepest-layer rule would not.
+    /// ([`InstallTimeTree::checking`] only.)
+    Covered(PathBuf),
+    /// A component at or below `copy`, where a recursive bind copied the
+    /// earlier layer mounted at `original`, while the model's deepest layer
+    /// for it lies above `copy`: the kernel resolves it through the copy,
+    /// which the model holds no layer for. ([`InstallTimeTree::checking`]
+    /// only.)
+    Copied { copy: PathBuf, original: PathBuf },
 }
 
 /// The guest's directory tree as each mount of the plan finds it when the
@@ -254,6 +284,19 @@ struct InstallTimeTree {
     /// resolves, never every mount installed before it: a plan holds one
     /// mount per entry of the staged `/etc`, hundreds on a typical host.
     layers: std::collections::HashMap<PathBuf, Backing>,
+    /// Whether this tree marks where its layers depart from the kernel's mount
+    /// tree, for the root check ([`Self::checking`]). The container's own
+    /// bookkeeping (`installations_of`, `later_mount_covers`) uses a tree that
+    /// does not, so nothing it resolves or records moves.
+    checking: bool,
+    /// The mountpoints of layers that a later mount at or above them covers
+    /// (marked only while [`Self::checking`]). The deepest-layer rule would
+    /// still answer for them; the kernel resolves through the later mount.
+    covered: std::collections::HashSet<PathBuf>,
+    /// Where a recursive bind copied an earlier layer, as (the copy's path,
+    /// the copied layer's mountpoint), marked only while [`Self::checking`].
+    /// The model holds no layer at a copy.
+    copies: Vec<(PathBuf, PathBuf)>,
     /// How many mountpoints [`Self::backing_of`] has compared against the
     /// paths it looked up: the work a test bounds.
     #[cfg(test)]
@@ -264,26 +307,84 @@ impl InstallTimeTree {
     /// The most symbolic links one resolution follows, as Linux's `MAXSYMLINKS`.
     const MAX_LINKS: usize = 40;
 
-    /// Where the contents at the resolved guest path `path` come from: the
-    /// latest of the plan's mounts at the deepest of its mountpoints at or
-    /// above `path`, or the host. A mountpoint is at or above `path` exactly
-    /// when it is one of `path`'s ancestors (`path` itself included), so the
-    /// lookup visits those, deepest first, and nothing else.
-    fn backing_of(&self, path: &Path) -> Backing {
-        let layer = path.ancestors().find_map(|mountpoint| {
+    /// A tree for the root check: as the default one, and it also marks the
+    /// two places its layers depart from the kernel's mount tree, so that
+    /// [`Self::resolve_checked`] refuses a lookup through either rather than
+    /// answer it wrongly: a layer a later mount covers ([`Unresolved::Covered`]),
+    /// and a recursive bind's copy of an earlier layer
+    /// ([`Unresolved::Copied`]). The marks never change a resolved path.
+    fn checking() -> Self {
+        Self {
+            checking: true,
+            ..Self::default()
+        }
+    }
+
+    /// The mountpoint of the covered layer ([`Self::covered`]) that is the
+    /// deepest layer at or above the resolved guest path `path`, if it is one.
+    fn covered_at(&self, path: &Path) -> Option<PathBuf> {
+        if self.covered.is_empty() {
+            return None;
+        }
+        let (mountpoint, _) = self.layer_of(path)?;
+        self.covered
+            .contains(mountpoint)
+            .then(|| mountpoint.to_path_buf())
+    }
+
+    /// The copy ([`Self::copies`]) at or above the resolved guest path `path`
+    /// whose place the model answers from a layer above it (or the host), and
+    /// the layer it copies.
+    fn copy_at(&self, path: &Path) -> Option<(PathBuf, PathBuf)> {
+        if self.copies.is_empty() {
+            return None;
+        }
+        let deepest = self.layer_of(path).map(|(mountpoint, _)| mountpoint);
+        self.copies
+            .iter()
+            .find(|(copy, _)| {
+                path.starts_with(copy) && !deepest.is_some_and(|layer| layer.starts_with(copy))
+            })
+            .cloned()
+    }
+
+    /// The latest of the plan's mounts at the deepest of its mountpoints at
+    /// or above the resolved guest path `path`: that mountpoint and what the
+    /// mount shows. A mountpoint is at or above `path` exactly when it is one
+    /// of `path`'s ancestors (`path` itself included), so the lookup visits
+    /// those, deepest first, and nothing else.
+    fn layer_of<'p>(&self, path: &'p Path) -> Option<(&'p Path, &Backing)> {
+        path.ancestors().find_map(|mountpoint| {
             #[cfg(test)]
             self.probes.set(self.probes.get() + 1);
-            let backing = self.layers.get(mountpoint)?;
-            Some((path.strip_prefix(mountpoint).ok()?, backing))
-        });
-        match layer {
+            Some((mountpoint, self.layers.get(mountpoint)?))
+        })
+    }
+
+    /// Where the contents at the resolved guest path `path` come from: the
+    /// mount [`Self::layer_of`] finds, or the host.
+    fn backing_of(&self, path: &Path) -> Backing {
+        match self.layer_of(path) {
             None => Backing::Host(path.to_path_buf()),
-            Some((rest, Backing::Host(source))) => Backing::Host(if rest.as_os_str().is_empty() {
-                source.clone()
-            } else {
-                source.join(rest)
-            }),
+            Some((mountpoint, Backing::Host(source))) => match path.strip_prefix(mountpoint) {
+                Ok(rest) if !rest.as_os_str().is_empty() => Backing::Host(source.join(rest)),
+                _ => Backing::Host(source.clone()),
+            },
             Some((_, Backing::Fresh)) => Backing::Fresh,
+            Some((_, Backing::Opaque)) => Backing::Opaque,
+        }
+    }
+
+    /// The mountpoint of the fresh filesystem the model cannot see into
+    /// ([`Backing::Opaque`]) that the resolved guest path `path` lies
+    /// strictly below: the mount [`Self::layer_of`] finds is one, and `path`
+    /// is not its mountpoint.
+    fn opaque_above(&self, path: &Path) -> Option<PathBuf> {
+        match self.layer_of(path) {
+            Some((mountpoint, Backing::Opaque)) if mountpoint != path => {
+                Some(mountpoint.to_path_buf())
+            }
+            _ => None,
         }
     }
 
@@ -291,6 +392,66 @@ impl InstallTimeTree {
     /// symbolic link it crosses followed (a final one too), and its missing
     /// components kept as named (Reverie creates a missing target).
     fn resolve(&self, path: &Path) -> PathBuf {
+        self.walk(path, &mut |_| {})
+    }
+
+    /// [`Self::resolve`], without guessing: the first lookup it could not
+    /// model is returned instead of a path ([`Unresolved`]). That is a
+    /// component whose type it could not learn (other than by its absence), a
+    /// symbolic link it could not read, more than [`Self::MAX_LINKS`] links
+    /// (`ELOOP`), or any component strictly below a fresh filesystem it
+    /// cannot see into, at the first such lookup, whatever `..` does after it.
+    fn resolve_checked(&self, path: &Path) -> Result<PathBuf, Unresolved> {
+        let mut failed = None;
+        let resolved = self.walk(path, &mut |unresolved| {
+            failed.get_or_insert(unresolved);
+        });
+        match failed {
+            Some(unresolved) => Err(unresolved),
+            None => Ok(resolved),
+        }
+    }
+
+    /// The symbolic link at the resolved guest path `path`, when there is
+    /// one and the walk may still follow it: only a host path holds one (a
+    /// fresh filesystem holds none the model can see). A lookup it cannot
+    /// complete is reported to `failed`, and the path taken as no link.
+    fn link_at(
+        &self,
+        path: &Path,
+        links: usize,
+        failed: &mut dyn FnMut(Unresolved),
+    ) -> Option<PathBuf> {
+        let Backing::Host(host) = self.backing_of(path) else {
+            return None;
+        };
+        match fs::symlink_metadata(&host) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {}
+            Ok(_) => return None,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+            Err(error) => {
+                failed(Unresolved::Lookup(error));
+                return None;
+            }
+        }
+        if links >= Self::MAX_LINKS {
+            failed(Unresolved::Lookup(io::Error::from_raw_os_error(
+                libc::ELOOP,
+            )));
+            return None;
+        }
+        fs::read_link(&host)
+            .map_err(|error| failed(Unresolved::Lookup(error)))
+            .ok()
+    }
+
+    /// The walk behind [`Self::resolve`] and [`Self::resolve_checked`]. Each
+    /// component it looks up below a fresh filesystem the model cannot see
+    /// into is reported to `failed` before anything else is done with it: a
+    /// procfs's `self/root` is the task's root, so a `..` after it could end
+    /// anywhere, and a later lexical `..` back to or above that filesystem's
+    /// mountpoint does not undo the report.
+    fn walk(&self, path: &Path, failed: &mut dyn FnMut(Unresolved)) -> PathBuf {
         let mut resolved = PathBuf::from("/");
         let mut pending: std::collections::VecDeque<std::ffi::OsString> = path
             .components()
@@ -307,11 +468,16 @@ impl InstallTimeTree {
                 continue;
             }
             let candidate = resolved.join(&name);
-            if let Backing::Host(host) = self.backing_of(&candidate)
-                && links < Self::MAX_LINKS
-                && fs::symlink_metadata(&host).is_ok_and(|meta| meta.file_type().is_symlink())
-                && let Ok(target) = fs::read_link(&host)
-            {
+            if let Some(opaque) = self.opaque_above(&candidate) {
+                failed(Unresolved::BelowOpaque(opaque));
+            }
+            if let Some(covered) = self.covered_at(&candidate) {
+                failed(Unresolved::Covered(covered));
+            }
+            if let Some((copy, original)) = self.copy_at(&candidate) {
+                failed(Unresolved::Copied { copy, original });
+            }
+            if let Some(target) = self.link_at(&candidate, links, failed) {
                 links += 1;
                 if target.is_absolute() {
                     resolved = PathBuf::from("/");
@@ -335,22 +501,102 @@ impl InstallTimeTree {
 
     /// Install `mount` in the tree, and return what the kernel will list for
     /// it: its mountpoint (none for a remount, which creates no mount) and,
-    /// for a recursive bind, the resolved source whose mounts it copies.
+    /// for a recursive bind, the resolved source whose mounts it copies. A
+    /// bind shows what its source shows (so a bind of a path below a
+    /// filesystem the model cannot see into is opaque too); any other mount
+    /// is a fresh filesystem, empty if it is a tmpfs, else opaque.
     fn install(&mut self, mount: &Mount) -> (Option<PathBuf>, Option<PathBuf>) {
-        if mount.clone().flags(MountFlags::MS_REMOUNT) == *mount {
+        let kind = mount_kind(mount);
+        if kind == MountKind::Remount {
             return (None, None);
         }
         let mountpoint = self.resolve(mount.get_target());
-        let (backing, source) = match mount.get_source().filter(|_| is_bind_mount(mount)) {
-            Some(source) => {
+        let (backing, source) = match (kind, mount.get_source()) {
+            (MountKind::Bind { recursive }, Some(source)) => {
                 let source = self.resolve(source);
-                let recursive = mount.clone().flags(MountFlags::MS_REC) == *mount;
                 (self.backing_of(&source), recursive.then_some(source))
             }
-            None => (Backing::Fresh, None),
+            _ if mount.clone().fstype("tmpfs") == *mount => (Backing::Fresh, None),
+            _ => (Backing::Opaque, None),
         };
+        if self.checking {
+            self.mark_departures(&mountpoint, source.as_deref());
+        }
         self.layers.insert(mountpoint.clone(), backing);
         (Some(mountpoint), source)
+    }
+
+    /// The marks of [`Self::checking`] for a mount about to be installed at
+    /// `mountpoint` (and, for a recursive bind, from `source`), as Linux
+    /// installs it:
+    /// - A recursive bind copies its source's tree as it stands before the
+    ///   bind attaches (`copy_tree`): every earlier layer strictly below
+    ///   `source` that is not covered (a covered layer is not in the source's
+    ///   tree, or lies under the copy of the mount that covers it), and every
+    ///   earlier copy strictly below `source`, each at the same place below
+    ///   `mountpoint`. A copy of a copy names the layer first copied.
+    /// - A mount covers every earlier layer strictly below `mountpoint`, and
+    ///   every earlier copy at or below it; a mount at a covered mountpoint is
+    ///   itself visible. One mount covers nothing: a recursive bind whose
+    ///   source is its own mountpoint re-creates every mount it shows below
+    ///   it, layers and copies alike, at its own place, so it covers nothing
+    ///   and keeps every copy.
+    ///
+    /// No mount at `/` reaches here: [`refuse_mounts_landing_on_root`] refuses
+    /// every one.
+    ///
+    /// The plan is marked once, in mount order, as the setup installs it, and
+    /// that records copies of copies to any depth with no fixpoint: a later
+    /// recursive bind re-roots the copies an earlier one made, as `copy_tree`
+    /// copies them. One pass is exact because no mount of the plan propagates
+    /// to another: no mount in the namespace is shared (see
+    /// [`refuse_mounts_landing_on_root`], which also refuses every caller step
+    /// that makes no mount: a propagation change, a move or a remount).
+    fn mark_departures(&mut self, mountpoint: &Path, source: Option<&Path>) {
+        fn strictly_below(path: &Path, base: &Path) -> bool {
+            path != base && path.starts_with(base)
+        }
+        // What a recursive bind copies, read before its own mount covers
+        // anything: its source's tree as it stands now.
+        let made: Vec<(PathBuf, PathBuf)> = match source.filter(|source| *source != mountpoint) {
+            Some(source) => {
+                let layers = self
+                    .layers
+                    .keys()
+                    .filter(|layer| strictly_below(layer, source) && !self.covered.contains(*layer))
+                    .map(|layer| (layer.clone(), layer.clone()));
+                let copies = self
+                    .copies
+                    .iter()
+                    .filter(|(copy, _)| strictly_below(copy, source))
+                    .cloned();
+                layers
+                    .chain(copies)
+                    .filter_map(|(at, original)| {
+                        let rest = at.strip_prefix(source).ok()?;
+                        Some((mountpoint.join(rest), original))
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        if source != Some(mountpoint) {
+            let covered: Vec<PathBuf> = self
+                .layers
+                .keys()
+                .filter(|layer| strictly_below(layer, mountpoint))
+                .cloned()
+                .collect();
+            self.covered.extend(covered);
+            self.copies
+                .retain(|(copy, _)| !copy.starts_with(mountpoint));
+        }
+        self.covered.remove(mountpoint);
+        self.copies.extend(made);
+        // The layers come from a hash map: sorted, a refusal names the same
+        // copy on every run.
+        self.copies.sort();
+        self.copies.dedup();
     }
 }
 
@@ -402,6 +648,492 @@ fn installations_of(plan: &[PlannedMount]) -> Vec<Installation> {
         .collect()
 }
 
+/// One step of a command's mount plan, for [`refuse_mounts_landing_on_root`]
+/// and [`refuse_binds_on_autofs`], in the order the container's setup
+/// installs them.
+#[derive(Clone)]
+pub(super) enum PlanStep<'a> {
+    /// A caller's `--mount` or `--bind`, or a mount or bind a backend adapter
+    /// added (`spelling` names which, for a refusal), with the target given
+    /// (`given`) and the mount as the setup installs it, at the target the
+    /// command chose (`hermit run` stages one under `/tmp`).
+    Caller {
+        spelling: &'static str,
+        given: &'a Path,
+        mount: Mount,
+        /// Whether the command moved the mount to a target it chose (`hermit
+        /// run` stages a target under `/tmp` into its private `/tmp`
+        /// directory). It is told by the plan, not by the targets: with that
+        /// directory at host `/tmp` itself, a staged target reads as given.
+        staged: bool,
+    },
+    /// A fresh, empty filesystem Hermit installs there: the private
+    /// shared-memory filesystem (`GUEST_DEV_SHM`). The private `/tmp` staging
+    /// directory of `hermit run` has no step: it is a host directory on which
+    /// no mount is made, so the check walks it as the kernel will.
+    Fresh(PathBuf),
+}
+
+impl<'a> PlanStep<'a> {
+    /// The caller's `mount`, named by `spelling` and given at `given`, as the
+    /// setup installs it: at `target` when the command moves it there (a
+    /// staged step), else at its own target.
+    pub(super) fn caller(
+        spelling: &'static str,
+        given: &'a Path,
+        mount: &Mount,
+        target: Option<PathBuf>,
+    ) -> Self {
+        let staged = target.is_some();
+        let mount = match target {
+            Some(target) => mount.clone().target(target),
+            None => mount.clone(),
+        };
+        PlanStep::Caller {
+            spelling,
+            given,
+            mount,
+            staged,
+        }
+    }
+}
+
+/// Refuse, by name and before launch, the first caller mount of `plan` that
+/// the container's setup would make AT the root.
+///
+/// The setup makes each mount at its target and enters a new root only for
+/// `--image`, native exec's declared root and replay's root. So a mount made
+/// over `/` is stacked on the root without becoming it: the guest keeps the
+/// current root, and its lookups start beneath the mount. They do not all
+/// stay there: a `..` that reaches the root steps onto the topmost mount
+/// stacked on it (`follow_dotdot`, then `step_into`, in fs/namei.c at v7.1.3,
+/// lines 2195-2196, 2217-2220 and 2240), so a path that climbs through `/`,
+/// in a target, a source or a link, sees that mount instead of the guest's
+/// tree. A caller's mount whose mountpoint, as the kernel resolves the target
+/// when the setup installs it ([`InstallTimeTree`], over the plan's earlier
+/// steps), is `/` is therefore refused, whatever it is, a bind of `/` itself
+/// included.
+///
+/// The decision is made in that one model, so it never guesses where a mount
+/// lands. A target, or the source of any bind whatever its target, is refused
+/// too when its resolution ([`InstallTimeTree::resolve_checked`], on a
+/// [`InstallTimeTree::checking`] tree):
+/// - fails (other than by a missing component, which the setup creates) or
+///   loops;
+/// - at any step of its walk looks up a component below a fresh filesystem
+///   other than a tmpfs (a procfs, say, whose links the model cannot see);
+/// - looks up a component whose deepest layer a later mount covers, or that
+///   lies where a recursive bind copied an earlier layer, at any depth of
+///   copies, the two places the model's layers depart from the kernel's mount
+///   tree. Every mount covers the earlier layers below it but one: a
+///   recursive bind of a path onto itself, which re-creates the mounts below
+///   it in place ([`InstallTimeTree::mark_departures`]);
+/// - or ends strictly below such a fresh filesystem (the second revision's
+///   rule, kept).
+///
+/// Before any of that, a caller's step that makes no mount is refused: Linux
+/// takes a remount, a propagation change (a propagation flag on a mount that
+/// is not a bind) or a move as an operation on a mount that already exists
+/// ([`MountKind`], in `path_mount`'s order), which the model does not follow,
+/// and a shared or slave mount would let later mounts propagate. The model
+/// marks the plan once, in mount order, which is exact only while no mount of
+/// the plan propagates to another, that is, while none is shared:
+/// - the container makes its namespace recursively private before the plan,
+///   then its autofs mounts unbindable (`namespace_container`), so each of
+///   its mounts is private or unbindable;
+/// - `--namespace-only` makes none private, but its namespace, copied into a
+///   new user namespace, holds the host's shared mounts as slaves (fs/namespace.c
+///   at v7.1.3, lines 4258-4259 and 1277-1279) and the host's private and
+///   unbindable ones as they are, so each of its mounts is private, a slave
+///   or unbindable; a slave has no peer or slave there for a mount event to
+///   reach, and a bind of one is another slave of the same master, not a
+///   slave of its source (lines 1280-1282);
+/// - Linux applies no propagation flag that rides on a bind
+///   ([`MountKind::Bind`]);
+/// - and this refusal covers the caller's own steps,
+///
+/// so the check refuses rather than iterate.
+///
+/// None of these changes where a mount resolves; each only refuses.
+///
+/// This is interim: when the container enters a caller-supplied root instead
+/// of mounting over the current one, this check can be lifted.
+pub(super) fn refuse_mounts_landing_on_root(plan: Vec<PlanStep<'_>>) -> Result<(), Error> {
+    let mut tree = InstallTimeTree::checking();
+    // The mountpoints of the plan's fresh filesystems that are not a tmpfs,
+    // whose contents the model cannot see: a resolved target or source
+    // strictly below one is refused, whatever the walk reported (the second
+    // revision's rule, kept so that nothing it refused is accepted now).
+    let mut opaque: Vec<PathBuf> = Vec::new();
+    for step in plan {
+        let (spelling, given, mount) = match step {
+            PlanStep::Fresh(path) => {
+                tree.install(&Mount::tmpfs(path));
+                continue;
+            }
+            PlanStep::Caller {
+                spelling,
+                given,
+                mount,
+                ..
+            } => (spelling, given, mount),
+        };
+        // A step that makes no mount is, in Linux, an operation on a mount
+        // that already exists, which the model's one pass in mount order does
+        // not follow (and a shared or slave one would let later mounts
+        // propagate).
+        let operation = match mount_kind(&mount) {
+            MountKind::Remount => Some(
+                "carries MS_REMOUNT, with which Linux changes the options of the mount already at \
+                 the target",
+            ),
+            MountKind::ChangeType => Some(
+                "is not a bind but carries a propagation flag, which Linux applies to the mount \
+                 already at the target",
+            ),
+            MountKind::Move => Some(
+                "carries MS_MOVE, with which Linux moves the mount at its source to the target",
+            ),
+            MountKind::Bind { .. } | MountKind::New => None,
+        };
+        if let Some(operation) = operation {
+            anyhow::bail!(
+                "{spelling} target {}: Hermit cannot tell where this mount would land, because it \
+                 {operation} instead of making a mount there, so it refuses the mount rather than \
+                 risk one at / that the guest would not enter. Give a bind or a new filesystem, \
+                 and a propagation flag only to a bind",
+                given.display()
+            );
+        }
+        let cannot_tell = |what: &str, path: &Path, why: String| {
+            anyhow::anyhow!(
+                "{spelling} target {}: Hermit cannot tell where this mount would land, because \
+                 its {what} {} {why}, so it refuses the mount rather than risk one at / that the \
+                 guest would not enter. Use a {what} whose path resolves",
+                given.display(),
+                path.display()
+            )
+        };
+        let below_opaque = |fresh: &Path, what: &str, path: &Path| {
+            cannot_tell(
+                what,
+                path,
+                format!(
+                    "runs below {}, a fresh filesystem it cannot see into",
+                    fresh.display()
+                ),
+            )
+        };
+        let resolve = |path: &Path, what: &str| -> Result<PathBuf, Error> {
+            let resolved = tree
+                .resolve_checked(path)
+                .map_err(|unresolved| match unresolved {
+                    Unresolved::Lookup(error) => {
+                        cannot_tell(what, path, format!("does not resolve ({error})"))
+                    }
+                    Unresolved::BelowOpaque(fresh) => below_opaque(&fresh, what, path),
+                    Unresolved::Covered(covered) => cannot_tell(
+                        what,
+                        path,
+                        format!(
+                            "runs through {}, an earlier mount that a later one covers",
+                            covered.display()
+                        ),
+                    ),
+                    Unresolved::Copied { copy, original } => cannot_tell(
+                        what,
+                        path,
+                        format!(
+                            "runs through {}, where a recursive bind copied the earlier mount at {}",
+                            copy.display(),
+                            original.display()
+                        ),
+                    ),
+                })?;
+            match opaque
+                .iter()
+                .find(|fresh| resolved.starts_with(fresh) && resolved != **fresh)
+            {
+                Some(fresh) => Err(below_opaque(fresh, what, path)),
+                None => Ok(resolved),
+            }
+        };
+        let mountpoint = resolve(mount.get_target(), "target")?;
+        // Every bind's source is resolved through the same check, whatever
+        // its target: the mount shows what the source shows, so a source the
+        // model cannot follow is a mount it cannot place.
+        let source = mount.get_source().filter(|_| is_bind_mount(&mount));
+        if let Some(source) = source {
+            resolve(source, "source")?;
+        }
+        if mountpoint == Path::new("/") {
+            let what = match source {
+                Some(source) => format!("source {}", source.display()),
+                None if is_bind_mount(&mount) => "bind without a source".to_owned(),
+                None => "of a new filesystem".to_owned(),
+            };
+            let at = if given == Path::new("/") {
+                "/".to_owned()
+            } else {
+                format!("{} (which resolves to /)", given.display())
+            };
+            anyhow::bail!(
+                "{spelling} {what} at target {at} would not become the guest's root: Hermit \
+                 refuses every mount at /, because it does not enter a mount made there, so the \
+                 guest would keep the current root. Mount it below / instead (for example at \
+                 /mnt/root)"
+            );
+        }
+        if !is_bind_mount(&mount) && mount.clone().fstype("tmpfs") != mount {
+            opaque.push(mountpoint);
+        }
+        tree.install(&mount);
+    }
+    Ok(())
+}
+
+/// The autofs mount that stops the container's setup from binding a host
+/// path, for [`refuse_binds_on_autofs`]. The container makes every host
+/// autofs mount unbindable (`namespace_container`), and its namespace, copied
+/// into a new user namespace, locks every mount it inherits.
+#[derive(Debug, PartialEq, Eq)]
+enum AutofsInTheWay {
+    /// The path lies on this autofs mount: at its mountpoint, or below it
+    /// with no other mount between (a key that is not mounted). Linux refuses
+    /// to bind an unbindable mount (`__do_loopback`, fs/namespace.c at
+    /// v7.1.3, lines 2978-2979), with `EINVAL`.
+    On(PathBuf),
+    /// This autofs mount lies strictly below the path, in the tree a bind of
+    /// the path copies: Linux refuses to copy a mount that is both unbindable
+    /// and locked (`copy_tree`, lines 2181-2186), with `EPERM`, and a bind
+    /// without `MS_REC` of a path that holds a locked mount (`__do_loopback`,
+    /// lines 2984-2985), with `EINVAL`.
+    Below(PathBuf),
+}
+
+/// The autofs mount in the way of a bind of the host path `source` (absolute,
+/// its links followed), by the host mount table `rows`, as the kernel finds
+/// the mounts: `source` lies on the mount reached from the table's root by
+/// taking, at each ancestor of `source` in turn, the mount there whose parent
+/// is the mount reached so far, and then the mounts stacked on it, by mount
+/// and parent id; a bind of `source` copies the mounts that descend from that
+/// one and whose mountpoints lie strictly below `source`. The deepest
+/// mountpoint alone would answer wrongly where a later mount covers an
+/// earlier one. A table with no autofs row has nothing in the way: the
+/// container then makes nothing unbindable. Otherwise it fails when the table
+/// names no root (a row at `/` whose parent is not in it, or is itself) or
+/// holds a malformed mountpoint.
+fn autofs_in_the_way(
+    rows: &[detcore_model::container_mounts::ContainerMount],
+    source: &Path,
+) -> Result<Option<AutofsInTheWay>, Error> {
+    use std::os::unix::ffi::OsStringExt as _;
+    if !rows.iter().any(|row| row.fstype == b"autofs") {
+        return Ok(None);
+    }
+    let points = rows
+        .iter()
+        .map(|row| {
+            detcore_model::container_mounts::unescape_mountinfo_path(&row.mountpoint)
+                .map(|bytes| PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+                .ok_or_else(|| anyhow!("the host mount table has a malformed mountpoint"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let index_of = |id: u64| rows.iter().position(|row| row.raw_mount_id == id);
+    let root = (0..rows.len())
+        .find(|&i| {
+            points[i] == Path::new("/")
+                && index_of(rows[i].raw_parent_id).is_none_or(|parent| parent == i)
+        })
+        .ok_or_else(|| anyhow!("the host mount table names no root mount"))?;
+    // The mount at `path` whose parent is `parent`, then each mount stacked
+    // on it there; the latest row wins, as the latest mount is on top. Each
+    // step moves to a row whose parent is the row before, so at most one
+    // step per row.
+    let top_at = |parent: usize, path: &Path| {
+        let mut at = parent;
+        for _ in 0..rows.len() {
+            match (0..rows.len()).rev().find(|&i| {
+                i != at && rows[i].raw_parent_id == rows[at].raw_mount_id && points[i] == path
+            }) {
+                Some(next) => at = next,
+                None => break,
+            }
+        }
+        at
+    };
+    let mut ancestors: Vec<&Path> = source.ancestors().collect();
+    ancestors.reverse();
+    let on = ancestors.into_iter().fold(root, top_at);
+    if rows[on].fstype == b"autofs" {
+        return Ok(Some(AutofsInTheWay::On(points[on].clone())));
+    }
+    // Whether row `i` descends from `on`, by its parents.
+    let descends = |mut i: usize| {
+        for _ in 0..rows.len() {
+            if rows[i].raw_parent_id == rows[on].raw_mount_id {
+                return true;
+            }
+            match index_of(rows[i].raw_parent_id) {
+                Some(parent) if parent != i => i = parent,
+                _ => return false,
+            }
+        }
+        false
+    };
+    Ok((0..rows.len())
+        .filter(|&i| {
+            i != on
+                && rows[i].fstype == b"autofs"
+                && points[i] != source
+                && points[i].starts_with(source)
+                && descends(i)
+        })
+        .map(|i| points[i].clone())
+        .min_by(|a, b| {
+            a.components()
+                .count()
+                .cmp(&b.components().count())
+                .then_with(|| a.as_os_str().cmp(b.as_os_str()))
+        })
+        .map(AutofsInTheWay::Below))
+}
+
+/// Refuse, by name and before launch, the first bind of `plan` (the caller's,
+/// or a backend's, each named by its step's spelling) that
+/// the container's setup could not make because of a host autofs mount, by
+/// the host mount table `host` (`host_mount_rows`): one whose source, as a
+/// host path, lies on an autofs mount or holds one in the tree a bind of it
+/// copies ([`AutofsInTheWay`]). The container makes every host autofs mount
+/// unbindable, so that a lookup below one reaches the automount daemon
+/// (`namespace_container`), and Linux will not bind such a tree in the
+/// container's namespace; unrefused, the bind failed at setup with only
+/// `EPERM` or `EINVAL` from a mount.
+///
+/// For the container's launches only: `--namespace-only` marks no autofs
+/// mount, and binds these trees.
+///
+/// Each source is resolved as the setup resolves it ([`InstallTimeTree`],
+/// over the plan's earlier steps), then mapped to the host path behind it; a
+/// source on a fresh filesystem of the plan has none, and no autofs mount. An
+/// earlier bind cannot have copied an autofs mount for a later source to
+/// reach: that bind is refused first. The root check
+/// ([`refuse_mounts_landing_on_root`]) runs first and refuses a source the
+/// model cannot follow.
+///
+/// The host mount table is read when the check runs, as the container reads
+/// it before its clone; a host mount made between the two is outside it.
+///
+/// The caller reads `host` only after every bind source of `plan` has been
+/// looked up on the host: a lookup through a key of an indirect autofs map
+/// mounts that key, so a table read before the lookups could show unmounted a
+/// key the setup then finds mounted. Both callers read it after the root check
+/// ([`refuse_mounts_landing_on_root`]), which looks up every bind source:
+/// `RunOpts::judge_mount_plan` and `record start`. The launch's
+/// `pretrigger_autofs_holds` holds the guest's home, working directory and
+/// program, and no bind source.
+pub(super) fn refuse_binds_on_autofs(
+    plan: Vec<PlanStep<'_>>,
+    host: &[detcore_model::container_mounts::ContainerMount],
+) -> Result<(), Error> {
+    let mut tree = InstallTimeTree::default();
+    for step in plan {
+        let (spelling, given, mount) = match step {
+            PlanStep::Fresh(path) => {
+                tree.install(&Mount::tmpfs(path));
+                continue;
+            }
+            PlanStep::Caller {
+                spelling,
+                given,
+                mount,
+                ..
+            } => (spelling, given, mount),
+        };
+        if let Some(source) = mount.get_source().filter(|_| is_bind_mount(&mount))
+            && let Backing::Host(host_source) = tree.backing_of(&tree.resolve(source))
+        {
+            let named = format!(
+                "{spelling} source {} (target {})",
+                source.display(),
+                given.display()
+            );
+            match autofs_in_the_way(host, &host_source)? {
+                Some(AutofsInTheWay::On(autofs)) => anyhow::bail!(
+                    "{named} lies on the autofs mount at {}, which Hermit's container makes \
+                     unbindable so that lookups below it reach the automount daemon, and Linux \
+                     refuses to bind an unbindable mount, so the container's setup would fail. \
+                     Bind a directory that is not on an autofs mount (one inside a key that is \
+                     already mounted, say)",
+                    autofs.display()
+                ),
+                Some(AutofsInTheWay::Below(autofs)) => anyhow::bail!(
+                    "{named} holds the autofs mount at {}, which Hermit's container makes \
+                     unbindable so that lookups below it reach the automount daemon, and Linux \
+                     will not bind a tree that holds an unbindable mount the container has \
+                     locked, so the container's setup would fail. Bind a directory that holds \
+                     no autofs mount instead",
+                    autofs.display()
+                ),
+                None => {}
+            }
+        }
+        tree.install(&mount);
+    }
+    Ok(())
+}
+
+/// Whether the root check's `plan` describes the mounts `installed` (a
+/// command's real install list) in the same order: each step, in turn, is a
+/// later mount of `installed`, a caller's with the same target and source,
+/// recursive exactly when the installed one is (a recursive bind copies the
+/// mounts below its source, which the check models), a fresh step a new tmpfs
+/// at its target ([`MountKind::New`]: not a bind, a remount, a propagation
+/// change or a move). The root check installs a fresh step as a new tmpfs, so
+/// a mount of another type or kind there is a different mount from the one it
+/// modelled. For the tests that keep each command's `caller_mount_plan` and
+/// its installing code from drifting apart.
+#[cfg(test)]
+pub(super) fn plan_agrees_with(plan: &[PlanStep<'_>], installed: &[Mount]) -> Result<(), String> {
+    let recursive = |mount: &Mount| mount.clone().flags(MountFlags::MS_REC) == *mount;
+    let mut next = 0;
+    for step in plan {
+        let found = match step {
+            PlanStep::Caller { mount, .. } => installed[next..].iter().position(|planned| {
+                planned.get_target() == mount.get_target()
+                    && planned.get_source() == mount.get_source()
+                    && recursive(planned) == recursive(mount)
+            }),
+            PlanStep::Fresh(path) => installed[next..].iter().position(|planned| {
+                planned.get_target() == path
+                    && matches!(mount_kind(planned), MountKind::New)
+                    && planned.clone().fstype("tmpfs") == *planned
+            }),
+        };
+        match found {
+            Some(offset) => next += offset + 1,
+            None => {
+                let (what, target) = match step {
+                    PlanStep::Caller { mount, .. } => (
+                        format!("caller's mount from {:?}", mount.get_source()),
+                        mount.get_target(),
+                    ),
+                    PlanStep::Fresh(path) => ("fresh tmpfs".to_owned(), path.as_path()),
+                };
+                return Err(format!(
+                    "no {what} at {} after position {next} of {:?}",
+                    target.display(),
+                    installed
+                        .iter()
+                        .map(|planned| (planned.get_target(), planned.get_source()))
+                        .collect::<Vec<_>>()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether `field` is one Detcore's mountinfo sanitizer accepts: an absolute
 /// path with no ASCII control byte or space (the kernel escapes space, tab,
 /// newline and backslash; other control bytes it leaves, and the sanitizer
@@ -420,9 +1152,11 @@ fn mountinfo_field_is_canonical(field: &[u8]) -> bool {
 ///
 /// Its rows are those, in the completed guest namespace, at a mountpoint the
 /// kernel may show for the bind that are not the guest's copies of the host's
-/// own mounts ([`IdentityGuard::host_rows`]) and do not show a filesystem's
-/// own root, `/`, which names no host path (a mount of another type there,
-/// such as a tmpfs, keeps it). The mountpoints are the target as named, as
+/// own mounts ([`IdentityGuard::host_rows`]). A row whose root is `/` is
+/// included only when the bind source was exactly a filesystem root and the
+/// row's device is that source filesystem's device; another mount there,
+/// such as a fresh tmpfs with its own device, keeps its root. The
+/// mountpoints are the target as named, as
 /// the host resolves it before setup (earlier mounts may change that
 /// resolution), and as the guest resolves it after, and, for a bind under
 /// `/tmp`, its staging path in Hermit's private `/tmp`. A row at a bind's
@@ -441,13 +1175,19 @@ struct UserBind {
     /// Further mountpoints, escaped, the kernel may show for the bind, as the
     /// host resolves the named ones before setup.
     resolved: Vec<Vec<u8>>,
+    /// The device (`major:minor`) recorded only when the bind source was
+    /// exactly a host filesystem root, captured before setup. A bind of
+    /// that root carries kernel root `/` like a fresh mount of that
+    /// filesystem type would; the device is what tells the bind's row
+    /// from a fresh mount's.
+    source_device: Option<Vec<u8>>,
 }
 
 impl UserBind {
     /// The bind at guest path `target`, staged at `staging` for a bind under
     /// `/tmp`. `None` for a target this cannot show as a root: a relative
     /// one, one with a `..`, or one the mountinfo grammar cannot carry.
-    fn new(target: &Path, staging: Option<&Path>) -> Option<Self> {
+    fn new(target: &Path, staging: Option<&Path>, source_device: Option<Vec<u8>>) -> Option<Self> {
         let named = |path: &Path| {
             path.is_absolute()
                 && !path
@@ -478,12 +1218,14 @@ impl UserBind {
             target,
             named,
             resolved,
+            source_device,
         })
     }
 
     /// The rows of the completed guest namespace `rows` at this bind's
     /// mountpoints as named (`named`) or as resolved, which are neither the
-    /// host's own (`host_rows`) nor a filesystem's root.
+    /// host's own (`host_rows`) nor a filesystem's root -- unless the row is
+    /// this bind of a filesystem root, known by its source device.
     fn rows<'rows>(
         &self,
         rows: &'rows [MountRow],
@@ -501,9 +1243,13 @@ impl UserBind {
             resolved
         };
         let host_rows = host_rows.to_vec();
+        let source_device = self.source_device.clone();
         rows.iter().filter(move |row| {
             mountpoints.contains(&row.mountpoint)
-                && row.root != b"/"
+                && (row.root != b"/"
+                    || source_device
+                        .as_ref()
+                        .is_some_and(|device| *device == row.device))
                 && !host_rows.iter().any(|(mountpoint, root, device)| {
                     *mountpoint == row.mountpoint && *root == row.root && *device == row.device
                 })
@@ -650,43 +1396,508 @@ impl MountInfoRootSource {
 /// container setup, like the bind sources it replaces.
 #[derive(Debug)]
 struct EtcStage {
+    // Automatic path-based cleanup is disabled at creation. Only the
+    // locked descriptor may be used to traverse the stage, even on error.
     _dir: tempfile::TempDir,
     stage: PathBuf,
     /// The staged frozen files (mirror bind targets share their names, so
     /// existence alone cannot tell a frozen file from a mirrored one).
     _frozen: Vec<PathBuf>,
+    /// The stage's directory (`_dir`), open and locked with an exclusive
+    /// `flock` from the moment this run takes it ([`locked_etc_stage_dir`]).
+    /// The lock belongs to the open file description, so every process with
+    /// a descriptor for it holds the lock: the hermit process, and the
+    /// container init that Reverie forks from it without an exec. Nothing
+    /// else does: the descriptor closes on exec, so no guest process holds
+    /// it. Where those two are all that can use the stage
+    /// ([`StageUsers::HermitAndInit`]), a stage whose lock another run can
+    /// take is abandoned, and the next stage made beside it removes it
+    /// ([`remove_abandoned_etc_stages`]). Fields drop only after
+    /// `Drop::drop` has run, so this run lets the lock go only once it has
+    /// removed the stage.
+    _lock: File,
+}
+
+/// Who can use a staged guest `/etc` while it is mounted, and so whether a
+/// free lock ([`EtcStage::_lock`]) shows that nothing uses it any more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StageUsers {
+    /// The hermit process and the container init it forks without an exec,
+    /// both holding the lock. When the lock is free both are gone, and so is
+    /// the guest: an init's exit ends its PID namespace. Every launch but
+    /// `--namespace-only` stages this way.
+    HermitAndInit,
+    /// The hermit process and a guest that hermit execs as PID 1 of its own
+    /// namespace (`--namespace-only`). The lock does not survive that exec,
+    /// and the guest is tied to hermit only by `PR_SET_PDEATHSIG`, which the
+    /// guest may clear and Linux clears on a credential change
+    /// (`commit_creds`). So the guest can outlive hermit and still use the
+    /// stage, and a free lock proves nothing. Such a stage takes a name no
+    /// other run removes ([`ETC_STAGE_UNSWEPT_PREFIX`]): a run killed by
+    /// SIGKILL leaves it in the temp directory, as every killed run's stage
+    /// was left before abandoned stages were removed.
+    HermitAndExecdGuest,
+}
+
+/// The start of every staged guest `/etc` directory's name that another run
+/// removes once nothing holds it ([`StageUsers::HermitAndInit`],
+/// [`remove_abandoned_etc_stages`]).
+const ETC_STAGE_PREFIX: &str = ".hermit-etc-stage-";
+
+/// The start of a staged guest `/etc` directory's name that no other run
+/// removes ([`StageUsers::HermitAndExecdGuest`]). It does not begin with
+/// [`ETC_STAGE_PREFIX`].
+const ETC_STAGE_UNSWEPT_PREFIX: &str = ".hermit-etc-unswept-";
+
+/// Bound losses between creation and locking. A sweeper now ignores an
+/// unpublished directory, but another process may still move or lock it.
+const ETC_STAGE_ATTEMPTS: usize = 8;
+
+/// `flock(2)` on `file` with `operation` (`LOCK_EX`, `LOCK_NB`, ...).
+fn flock(file: &File, operation: libc::c_int) -> io::Result<()> {
+    // SAFETY: `flock` only reads the descriptor and the operation.
+    if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Whether `path` still names the directory `dir` has open: not removed,
+/// and not removed and made again, since `dir` was opened. (While `dir` is
+/// open its inode stays allocated, so a directory made again at `path` has
+/// another inode.)
+fn names_open_directory(path: &Path, dir: &File) -> bool {
+    match (fs::symlink_metadata(path), dir.metadata()) {
+        (Ok(named), Ok(open)) => (named.dev(), named.ino()) == (open.dev(), open.ino()),
+        _ => false,
+    }
+}
+
+/// Reach the locked directory even if its public name changes. Only use
+/// this path while holding `dir`. The mount plan still needs ordinary
+/// paths that remain usable by the child during container setup.
+fn stage_by_fd(dir: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/thread-self/fd/{}", dir.as_raw_fd()))
+}
+
+/// The empty file beside `etc` binds this version of the stage layout to
+/// the original name (including the sweep policy) and both directory
+/// identities. A copy on a different inode will not match.
+/// Only `etc` is bound into the guest. This is provenance between cooperating
+/// runs, not authentication against a process with the same credentials.
+fn stage_marker(root: &Path, dir: &File) -> io::Result<PathBuf> {
+    let name = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| io::Error::other("invalid staged guest /etc name"))?;
+    let wrapper = dir.metadata()?;
+    let pinned = stage_by_fd(dir);
+    let etc = fs::symlink_metadata(pinned.join("etc"))?;
+    if !etc.is_dir() || etc.dev() != wrapper.dev() || etc.uid() != wrapper.uid() {
+        return Err(io::Error::other("invalid staged guest /etc directory"));
+    }
+    Ok(pinned.join(format!(
+        ".hermit-v1-{name}-{}-{}-{}",
+        wrapper.dev(),
+        wrapper.ino(),
+        etc.ino(),
+    )))
+}
+
+/// Allocate the wrapper, its empty `etc` and the lock ([`EtcStage::_lock`]).
+fn locked_etc_stage_dir(temp: &Path, prefix: &str) -> Result<(tempfile::TempDir, File), Error> {
+    locked_etc_stage_dir_planted(temp, prefix, &mut |_, _| {}).map(|(dir, lock, _)| (dir, lock))
+}
+
+/// Where [`locked_etc_stage_dir_planted`] calls its hook on a new directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttemptStep {
+    /// Made, not yet opened.
+    Made,
+    /// Opened, not yet locked.
+    Opened,
+}
+
+/// [`locked_etc_stage_dir`], with `between` run on each new directory at
+/// each [`AttemptStep`] before its lock (a test plants another run's removal
+/// or lock there), and the count of attempts lost.
+///
+/// Publish the marker last, under the lock. Leave an unclaimed directory
+/// alone on every error, including a lost attempt or a failure to publish.
+/// An interruption before publication can strand an empty wrapper or its
+/// empty `etc`. A later run cannot distinguish either from unrelated data.
+fn locked_etc_stage_dir_planted(
+    temp: &Path,
+    prefix: &str,
+    between: &mut dyn FnMut(AttemptStep, &Path),
+) -> Result<(tempfile::TempDir, File, usize), Error> {
+    for lost in 0..ETC_STAGE_ATTEMPTS {
+        let dir = tempfile::Builder::new()
+            .prefix(prefix)
+            .permissions(fs::Permissions::from_mode(0o700))
+            .disable_cleanup(true)
+            .tempdir_in(temp)
+            .with_context(|| {
+                format!(
+                    "Failed to create the private staged guest /etc in {}",
+                    temp.display()
+                )
+            })?;
+        let made = match fs::symlink_metadata(dir.path()) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).context("Failed to identify the new staged guest /etc");
+            }
+        };
+        between(AttemptStep::Made, dir.path());
+        let lock = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(dir.path())
+        {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "Failed to open the private staged guest /etc at {} to lock it",
+                        dir.path().display()
+                    )
+                });
+            }
+        };
+        between(AttemptStep::Opened, dir.path());
+        match flock(&lock, libc::LOCK_EX | libc::LOCK_NB) {
+            Ok(()) => {}
+            Err(error) if error.raw_os_error() == Some(libc::EWOULDBLOCK) => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "Failed to lock the private staged guest /etc at {}",
+                        dir.path().display()
+                    )
+                });
+            }
+        }
+        let opened = lock.metadata()?;
+        let pinned = stage_by_fd(&lock);
+        // SAFETY: `geteuid` takes no arguments and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        if (made.dev(), made.ino()) != (opened.dev(), opened.ino())
+            || opened.uid() != uid
+            || opened.mode() & 0o077 != 0
+            || !names_open_directory(dir.path(), &lock)
+            || fs::read_dir(&pinned)?.next().transpose()?.is_some()
+        {
+            continue;
+        }
+        fs::create_dir(pinned.join("etc")).context("Failed to create the staged guest /etc")?;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(stage_marker(dir.path(), &lock)?)
+            .context("Failed to mark the private staged guest /etc")?;
+        return Ok((dir, lock, lost));
+    }
+    anyhow::bail!(
+        "Failed to create the private staged guest /etc in {}: another run removed or held \
+         each of the {ETC_STAGE_ATTEMPTS} directories made for it before this run could lock \
+         them",
+        temp.display()
+    )
+}
+
+/// The filesystems on which a stage's lock holds it against every run that
+/// can reach it: local ones, which one kernel serves, by `statfs(2)`'s
+/// `f_type` (include/uapi/linux/magic.h). On any other, a directory's
+/// `flock(2)` may stay on the host that took it. NFS has no `flock` method for
+/// a directory (`nfs_dir_operations`), so fs/locks.c takes a lock only the
+/// client's kernel sees, and a run on another host that shares the directory
+/// could lock a live stage and remove it. ext2 and ext3 share ext4's type. An
+/// overlay's writes, a stage included, land in its upper directory, which no
+/// other overlay mount may use and nothing may change while it is mounted
+/// (Documentation/filesystems/overlayfs.rst), so one kernel serves it too.
+/// What `statfs` cannot see is an export: a local filesystem exported over NFS
+/// is shared with each client's kernel, whose flock stays on the client, so a
+/// stage a run there holds looks unheld here. The guard does not cover such a
+/// directory.
+const LOCAL_STAGE_FILESYSTEMS: [libc::c_long; 6] = [
+    libc::EXT4_SUPER_MAGIC,
+    libc::XFS_SUPER_MAGIC,
+    libc::BTRFS_SUPER_MAGIC,
+    libc::TMPFS_MAGIC,
+    libc::F2FS_SUPER_MAGIC,
+    libc::OVERLAYFS_SUPER_MAGIC,
+];
+
+/// `statfs(2)`'s `f_type` for the filesystem `path` is on.
+fn filesystem_type(path: &Path) -> io::Result<libc::c_long> {
+    let path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let mut stats = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `path` is NUL-terminated, and `statfs` fills `stats` when it
+    // succeeds.
+    if unsafe { libc::statfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call succeeded, so `stats` is filled.
+    Ok(unsafe { stats.assume_init() }.f_type)
+}
+
+/// Why [`remove_abandoned_etc_stages`] leaves the stages in `temp` alone:
+/// its filesystem's type, `kind`, is not one of [`LOCAL_STAGE_FILESYSTEMS`],
+/// or could not be read. `None` where it is one of them.
+fn stage_sweep_skipped(temp: &Path, kind: &io::Result<libc::c_long>) -> Option<String> {
+    let filesystem = match kind {
+        Ok(kind) if LOCAL_STAGE_FILESYSTEMS.contains(kind) => return None,
+        Ok(kind) => {
+            format!("its filesystem (statfs type {kind:#x}) is not one Hermit knows is local")
+        }
+        Err(error) => format!("its filesystem's type could not be read ({error})"),
+    };
+    Some(format!(
+        "hermit: note: not removing staged guest /etc directories that killed runs left in {}: \
+         {filesystem}, so a run on another host that shares it might hold one. They stay, as \
+         every killed run's stage did before.",
+        temp.display()
+    ))
+}
+
+/// Whether `temp` holds a directory of this user's named like a stage
+/// ([`ETC_STAGE_PREFIX`]), so that the note of [`stage_sweep_skipped`] has
+/// something to say. A listing only: it opens and removes nothing.
+fn holds_a_stage_of_this_user(temp: &Path) -> bool {
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    fs::read_dir(temp).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry
+                .file_name()
+                .as_bytes()
+                .starts_with(ETC_STAGE_PREFIX.as_bytes())
+                && fs::symlink_metadata(entry.path())
+                    .is_ok_and(|metadata| metadata.is_dir() && metadata.uid() == uid)
+        })
+    })
+}
+
+/// Remove every staged guest `/etc` in `temp` that no run holds.
+///
+/// A run removes its own stage when its guard drops ([`EtcStage`]'s `Drop`),
+/// but a run killed by SIGKILL (a CPU-budget or deadline kill) runs no
+/// `Drop`. Only the marked layout is eligible. Leave legacy, incomplete
+/// and malformed directories alone. A stage a guest can outlive Hermit
+/// with has a different name and a different marker. A free lock on a
+/// sweepable stage proves that both Hermit and init are gone, and sweeps
+/// exclude one another by holding that same lock through removal.
+///
+/// Only this user's directories are considered, each opened without
+/// following a symbolic link, and its owner checked both before the open
+/// and on the directory opened; another user's entry, or anything but a
+/// directory, is left alone without a word. One of this user's stages that
+/// cannot be opened, locked or removed is reported by path, and the caller
+/// goes on: another run's leftovers never fail this one.
+///
+/// Only on a local filesystem ([`LOCAL_STAGE_FILESYSTEMS`]): anywhere else
+/// nothing is removed, and a note on stderr says why.
+fn remove_abandoned_etc_stages(temp: &Path) {
+    remove_abandoned_etc_stages_on(temp, &filesystem_type(temp));
+}
+
+/// [`remove_abandoned_etc_stages`] where `temp`'s filesystem type is `kind`,
+/// which the tests give for filesystems they cannot mount.
+fn remove_abandoned_etc_stages_on(temp: &Path, kind: &io::Result<libc::c_long>) {
+    sweep_etc_stages(temp, kind, |_| {});
+}
+
+/// Run the test hook at the last identity check before retiring an abandoned stage.
+fn sweep_etc_stages(
+    temp: &Path,
+    kind: &io::Result<libc::c_long>,
+    mut after_check: impl FnMut(&Path),
+) {
+    if let Some(note) = stage_sweep_skipped(temp, kind) {
+        // The outer process prepares the guest here, where a capped run's
+        // diagnostics must not wait on a stderr nobody drains.
+        if holds_a_stage_of_this_user(temp) {
+            crate::app::tracing::diagnostic_eprintln!("{note}");
+        }
+        return;
+    }
+    let entries = match fs::read_dir(temp) {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(
+                "Failed to list {} for staged guest /etc directories no run holds: {error}",
+                temp.display()
+            );
+            return;
+        }
+    };
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .as_bytes()
+            .starts_with(ETC_STAGE_PREFIX.as_bytes())
+        {
+            continue;
+        }
+        let path = entry.path();
+        if !fs::symlink_metadata(&path)
+            .is_ok_and(|metadata| metadata.is_dir() && metadata.uid() == uid)
+        {
+            continue;
+        }
+        let dir = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)
+        {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                tracing::warn!(
+                    "Failed to open the staged guest /etc at {} to see whether a run holds it: \
+                     {error}",
+                    path.display()
+                );
+                continue;
+            }
+        };
+        // The owner again, of the directory opened, which the lock, the path
+        // check and the removal act on: the entry the lstat saw may have been
+        // removed since, and another user's made in its place.
+        if !dir
+            .metadata()
+            .is_ok_and(|metadata| metadata.uid() == uid && metadata.mode() & 0o077 == 0)
+        {
+            continue;
+        }
+        // A mount here may differ from the temp directory's filesystem.
+        // Avoid taking the lock from a creator before it has even made
+        // `etc`. This is only a filter. Check provenance under the lock.
+        let pinned = stage_by_fd(&dir);
+        if !filesystem_type(&pinned).is_ok_and(|kind| LOCAL_STAGE_FILESYSTEMS.contains(&kind))
+            || !fs::symlink_metadata(pinned.join("etc")).is_ok_and(|metadata| metadata.is_dir())
+        {
+            continue;
+        }
+        match flock(&dir, libc::LOCK_EX | libc::LOCK_NB) {
+            Ok(()) => {}
+            Err(error) if error.raw_os_error() == Some(libc::EWOULDBLOCK) => continue,
+            Err(error) => {
+                tracing::warn!(
+                    "Failed to lock the staged guest /etc at {} to see whether a run holds it: \
+                     {error}",
+                    path.display()
+                );
+                continue;
+            }
+        }
+        let _ = remove_etc_stage(&path, &dir, IfGone::Quiet, &mut after_check);
+    }
+}
+
+/// Whether [`remove_etc_stage`] reports a stage that is already gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IfGone {
+    /// The run's own stage, which it held: gone means another process
+    /// removed a held stage, which is what the lock exists to prevent.
+    Report,
+    /// An abandoned stage another run may be removing at the same moment.
+    Quiet,
+}
+
+/// Retire only the payload proved to be ours under the lock. There are
+/// exactly two entries in the private wrapper. Never follow a link to a
+/// marker, descend through the public name or remove arbitrary siblings.
+fn retire_etc_stage(root: &Path, dir: &File, after_check: impl FnOnce(&Path)) -> io::Result<()> {
+    let gone = || io::Error::from(io::ErrorKind::NotFound);
+    if !names_open_directory(root, dir) {
+        return Err(gone());
+    }
+    let pinned = stage_by_fd(dir);
+    let marker = stage_marker(root, dir)?;
+    let metadata = fs::symlink_metadata(&marker)?;
+    if !metadata.is_file()
+        || metadata.nlink() != 1
+        || metadata.len() != 0
+        || metadata.uid() != dir.metadata()?.uid()
+    {
+        return Err(io::Error::other("invalid staged guest /etc marker"));
+    }
+    let payload = pinned.join("etc");
+    for entry in fs::read_dir(&pinned)? {
+        let path = entry?.path();
+        if path != marker && path != payload {
+            return Err(io::Error::other(
+                "unexpected entry beside the staged guest /etc",
+            ));
+        }
+    }
+
+    after_check(root);
+    // Mirroring preserves read-only host modes. Open these up before
+    // removal (https://github.com/facebookexperimental/hermit/issues/584).
+    // Only the private contents of the locked directory are traversed.
+    restore_owner_access(dir.as_raw_fd(), c"etc");
+    fs::remove_dir_all(payload)?;
+    fs::remove_file(marker)?;
+
+    // Linux has no conditional unlink by inode. A rename after this last
+    // check can at most remove an empty replacement. Never recurse here.
+    if !names_open_directory(root, dir) {
+        return Err(gone());
+    }
+    fs::remove_dir(root)
+}
+
+/// Report a failed removal, including a missing held stage. An unmarked
+/// candidate in a sweep (including an old stage) is left alone quietly.
+fn remove_etc_stage(
+    root: &Path,
+    dir: &File,
+    if_gone: IfGone,
+    after_check: impl FnOnce(&Path),
+) -> bool {
+    match retire_etc_stage(root, dir, after_check) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound || if_gone == IfGone::Report => {
+            tracing::warn!(
+                "Failed to remove the staged guest /etc at {}: {error}",
+                root.display()
+            );
+            true
+        }
+        _ => false,
+    }
 }
 
 impl EtcStage {
-    /// The staged file holding the frozen bytes for guest path
-    /// `guest_path` (named by its file name under `/etc`).
+    /// Open sources through the locked wrapper, even after its name check.
+    /// This path is local to the preparing thread. Never put it in a mount
+    /// or in a guest path mapping.
+    fn pinned_root(&self) -> PathBuf {
+        stage_by_fd(&self._lock).join("etc")
+    }
+
+    /// The public name of a frozen file for the child's mount plan.
     fn file(&self, guest_path: &Path) -> PathBuf {
         self.stage.join(guest_path.file_name().unwrap_or_default())
     }
 }
 
 impl Drop for EtcStage {
-    /// The stage keeps each mirrored directory's host mode, because the guest
-    /// stats them through its `/etc`, and a read-only one (a read-only host
-    /// `/etc`, or a read-only directory on a host-submount path) leaves its
-    /// owner unable to unlink the entries inside it. `TempDir`'s own removal
-    /// then fails, ignores the error and leaks the tree into the temp
-    /// directory (https://github.com/facebookexperimental/hermit/issues/584).
-    /// So give the owner its access back first, then remove the tree here and
-    /// report, by path, a removal that still fails. [`frozen_etc_stage`]
-    /// builds this guard before it stages anything, so a failed setup is
-    /// removed the same way.
+    /// Remove the stage ([`remove_etc_stage`]), still holding its lock, and
+    /// report it if it is already gone. [`frozen_etc_stage`] builds this
+    /// guard before it stages anything, so a failed setup is removed the
+    /// same way.
     fn drop(&mut self) {
-        let root = self._dir.path();
-        if let Ok(root) = CString::new(root.as_os_str().as_bytes()) {
-            restore_owner_access(libc::AT_FDCWD, &root);
-        }
-        if let Err(error) = fs::remove_dir_all(root) {
-            tracing::warn!(
-                "Failed to remove the staged guest /etc at {}: {error}",
-                root.display()
-            );
-        }
+        let _ = remove_etc_stage(self._dir.path(), &self._lock, IfGone::Report, |_| {});
     }
 }
 
@@ -701,18 +1912,15 @@ impl Drop for EtcStage {
 /// which reports them.
 fn restore_owner_access(parent: libc::c_int, name: &std::ffi::CStr) {
     // SAFETY: `openat` only reads its arguments, which hold what it needs:
-    // - `parent` is `AT_FDCWD`, the special value for the current directory
-    //   that the root call passes, or the caller's `dir`, an open descriptor
-    //   that caller keeps open across this recursion;
+    // - `parent` is the locked wrapper or an open subdirectory, kept open
+    //   across this recursion (the standalone test uses `AT_FDCWD`);
     // - `name` is a `CStr`, so the pointer names a NUL-terminated string
     //   that outlives the call;
     // - the flags open a path handle that needs no read permission
     //   (`O_PATH`), closed on exec (`O_CLOEXEC`). `O_NOFOLLOW` applies to the
     //   last component only, and with `O_PATH` alone it would open a
     //   symbolic link itself; `O_DIRECTORY` is what refuses one (`ENOTDIR`).
-    //   The root call's absolute path still follows symbolic links in its
-    //   earlier components, as any path to the stage root does; a child's
-    //   name has no earlier components.
+    //   The stage walk uses only single-component names.
     // A descriptor it returns is new and unowned, and the `File` below takes
     // it at once, before any early return.
     let fd = unsafe {
@@ -731,10 +1939,10 @@ fn restore_owner_access(parent: libc::c_int, name: &std::ffi::CStr) {
     let Ok(metadata) = dir.metadata() else {
         return;
     };
-    // `fchmod` refuses an `O_PATH` descriptor; its `/proc/self/fd` link names
+    // `fchmod` refuses an `O_PATH` descriptor; its `/proc/thread-self/fd` link names
     // exactly the directory opened above. A directory whose owner already
     // has read, write and search is left as it is.
-    let by_fd = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    let by_fd = stage_by_fd(&dir);
     let mode = metadata.mode() & 0o7777;
     if mode & 0o700 != 0o700 {
         let _ = fs::set_permissions(&by_fd, fs::Permissions::from_mode(mode | 0o700));
@@ -838,6 +2046,21 @@ enum MountPlan {
     /// An image root (`--image`): every mount the guest's root can see is one
     /// the container's setup installed into the image, so all are Hermit's.
     ImageRoot,
+}
+
+/// The device named by the visible (last) host row at exactly `source`
+/// (already canonical and mountinfo-escaped), only when that row's root
+/// is `/`. Pure over the captured rows so unit tests never canonicalize
+/// real host paths, whose spellings vary by host.
+fn source_device_from_rows(
+    source: &[u8],
+    host_rows: &[(Vec<u8>, Vec<u8>, Vec<u8>)],
+) -> Option<Vec<u8>> {
+    let (_, root, device) = host_rows
+        .iter()
+        .rev()
+        .find(|(mountpoint, _, _)| source == mountpoint.as_slice())?;
+    (root.as_slice() == b"/").then(|| device.clone())
 }
 
 impl IdentityGuard {
@@ -1174,7 +2397,23 @@ impl IdentityGuard {
         self.user_tmpfs_targets.push(target.to_path_buf());
     }
 
-    pub(super) fn add_user_bind(&mut self, target: &Path, staging: Option<&Path>) {
+    /// The device of the host filesystem whose root `source` is, from the
+    /// host rows captured before setup. The visible (last) host row at
+    /// exactly the canonical source mountpoint is the only candidate, and
+    /// it qualifies only when its root is `/`. `None` when there is no
+    /// source, no exact mountpoint row, or that row is not a filesystem
+    /// root.
+    fn source_device(&self, source: Option<&Path>) -> Option<Vec<u8>> {
+        let source = mountinfo_escape_path(&canonical_mount_target(source?));
+        source_device_from_rows(&source, &self.host_rows)
+    }
+
+    pub(super) fn add_user_bind(
+        &mut self,
+        target: &Path,
+        staging: Option<&Path>,
+        source: Option<&Path>,
+    ) {
         if self.user_binds.is_empty() {
             match mount_rows() {
                 Ok(rows) => {
@@ -1186,7 +2425,8 @@ impl IdentityGuard {
                 Err(_) => return warn_unrewritten_bind(target),
             }
         }
-        match UserBind::new(target, staging) {
+        let source_device = self.source_device(source);
+        match UserBind::new(target, staging, source_device) {
             Some(bind) => self.user_binds.push(bind),
             None => warn_unrewritten_bind(target),
         }
@@ -1366,11 +2606,59 @@ fn rewrites_of_snapshot(
         .collect()
 }
 
-/// Whether `mount` is a bind mount: `--mount` without a `type`, or of type
-/// `bind`, which sets `MS_BIND` (flags only accumulate, so adding it again
+/// What Linux does with a mount(2) call carrying a [`Mount`]'s flags: the
+/// branch `path_mount` takes, testing the flags in its order (fs/namespace.c
+/// at v7.1.3, lines 4146-4157). Only a bind and a new filesystem make a mount.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MountKind {
+    /// `MS_REMOUNT`, with or without `MS_BIND`: changes the options of the
+    /// mount already at the target.
+    Remount,
+    /// `MS_BIND` without `MS_REMOUNT`: a bind of the source, which copies the
+    /// mounts below it exactly when `MS_REC` is set too. A propagation flag
+    /// in the same call is not applied.
+    Bind { recursive: bool },
+    /// `MS_SHARED`, `MS_PRIVATE`, `MS_SLAVE` or `MS_UNBINDABLE` without the
+    /// flags above: changes the propagation of the mount already at the target.
+    ChangeType,
+    /// `MS_MOVE` without the flags above: moves the mount at the source to
+    /// the target.
+    Move,
+    /// None of these: a new filesystem at the target.
+    New,
+}
+
+/// The [`MountKind`] of `mount` (flags only accumulate, so adding one again
 /// changes nothing exactly when it is already there).
+pub(super) fn mount_kind(mount: &Mount) -> MountKind {
+    let has = |flag: MountFlags| mount.clone().flags(flag) == *mount;
+    if has(MountFlags::MS_REMOUNT) {
+        MountKind::Remount
+    } else if has(MountFlags::MS_BIND) {
+        MountKind::Bind {
+            recursive: has(MountFlags::MS_REC),
+        }
+    } else if [
+        MountFlags::MS_SHARED,
+        MountFlags::MS_PRIVATE,
+        MountFlags::MS_SLAVE,
+        MountFlags::MS_UNBINDABLE,
+    ]
+    .into_iter()
+    .any(has)
+    {
+        MountKind::ChangeType
+    } else if has(MountFlags::MS_MOVE) {
+        MountKind::Move
+    } else {
+        MountKind::New
+    }
+}
+
+/// Whether `mount` is a bind mount ([`MountKind::Bind`]): `--mount` without a
+/// `type`, or of type `bind`, which sets `MS_BIND`, and is not a remount.
 pub(super) fn is_bind_mount(mount: &Mount) -> bool {
-    mount.clone().flags(MountFlags::MS_BIND) == *mount
+    matches!(mount_kind(mount), MountKind::Bind { .. })
 }
 
 fn canonical_mount_target(path: &Path) -> PathBuf {
@@ -1378,7 +2666,9 @@ fn canonical_mount_target(path: &Path) -> PathBuf {
         if let Ok(mut canonical) = fs::canonicalize(ancestor)
             && let Ok(suffix) = path.strip_prefix(ancestor)
         {
-            canonical.push(suffix);
+            if !suffix.as_os_str().is_empty() {
+                canonical.push(suffix);
+            }
             return canonical;
         }
     }
@@ -1433,9 +2723,8 @@ fn frozen_group_from(mut contents: String) -> Vec<u8> {
 }
 
 /// Write one frozen file into the staged `/etc`, with the mode the frozen
-/// file binds used (0644: what the host files carry). Returns the staged
-/// file's path.
-fn write_frozen_etc_file(stage: &Path, guest_path: &Path, bytes: &[u8]) -> Result<PathBuf, Error> {
+/// file binds used (0644: what the host files carry).
+fn write_frozen_etc_file(stage: &Path, guest_path: &Path, bytes: &[u8]) -> Result<(), Error> {
     let path = stage.join(guest_path.file_name().unwrap_or_default());
     let mut file = File::create(&path).with_context(|| {
         format!(
@@ -1456,7 +2745,7 @@ fn write_frozen_etc_file(stage: &Path, guest_path: &Path, bytes: &[u8]) -> Resul
                 guest_path.display()
             )
         })?;
-    Ok(path)
+    Ok(())
 }
 
 /// Refuse, by name, a host on which the guest's `/etc` cannot be the staged
@@ -1489,6 +2778,7 @@ fn require_guest_etc_stage(etc: &Path) -> Result<(), Error> {
 fn mirror_etc_stage(
     etc: &Path,
     stage: &Path,
+    mount_stage: &Path,
     skip: &[&std::ffi::OsStr],
     mounts: &mut Vec<PlannedMount>,
 ) -> Result<(), Error> {
@@ -1508,7 +2798,7 @@ fn mirror_etc_stage(
                 })
         })
         .collect::<Result<_, _>>()?;
-    mirror_etc_dir(etc, stage, &mountpoints, skip, mounts)
+    mirror_etc_dir(etc, stage, mount_stage, &mountpoints, skip, mounts)
 }
 
 /// Whether any host mountpoint lies strictly below `path`.
@@ -1524,6 +2814,7 @@ fn etc_has_submount(path: &Path, mountpoints: &std::collections::BTreeSet<PathBu
 fn mirror_etc_dir(
     host: &Path,
     stage: &Path,
+    mount_stage: &Path,
     mountpoints: &std::collections::BTreeSet<PathBuf>,
     skip: &[&std::ffi::OsStr],
     mounts: &mut Vec<PlannedMount>,
@@ -1548,6 +2839,7 @@ fn mirror_etc_dir(
         }
         let source = entry.path();
         let target = stage.join(&name);
+        let mount_target = mount_stage.join(&name);
         // The link itself decides: a dangling symbolic link mirrors as one,
         // so metadata (which follows links) is read only for directories.
         let file_type = entry
@@ -1565,7 +2857,7 @@ fn mirror_etc_dir(
             if etc_has_submount(&source, mountpoints) {
                 // Fill before chmod: a read-only host mode (0555) must not
                 // refuse staging its own contents.
-                mirror_etc_dir(&source, &target, mountpoints, &[], mounts)?;
+                mirror_etc_dir(&source, &target, &mount_target, mountpoints, &[], mounts)?;
                 fs::set_permissions(
                     &target,
                     fs::Permissions::from_mode(metadata.mode() & 0o7777),
@@ -1577,7 +2869,7 @@ fn mirror_etc_dir(
                 // Optional: an entry that vanishes after this listing is
                 // simply absent from the setup snapshot.
                 mounts.push(PlannedMount::backend(
-                    Mount::bind(&source, &target).optional(),
+                    Mount::bind(&source, &mount_target).optional(),
                 ));
             }
         } else if file_type.is_file()
@@ -1588,7 +2880,7 @@ fn mirror_etc_dir(
         {
             File::create(&target).map_err(|_| refuse(&source, "its mirror file"))?;
             mounts.push(PlannedMount::backend(
-                Mount::bind(&source, &target).optional(),
+                Mount::bind(&source, &mount_target).optional(),
             ));
         } else {
             return Err(refuse(
@@ -1686,23 +2978,43 @@ fn frozen_etc_stage(
     etc: &Path,
     group: FrozenEntry<'_>,
     cache: FrozenEntry<'_>,
+    users: StageUsers,
 ) -> Result<Option<FrozenEtcStage>, Error> {
-    frozen_etc_stage_in(&tempfile::env::temp_dir(), etc, group, cache)
+    frozen_etc_stage_in(&tempfile::env::temp_dir(), etc, group, cache, users)
 }
 
-/// [`frozen_etc_stage`], creating its private temp directory in `temp`.
+/// [`frozen_etc_stage`], creating its private temp directory in `temp`,
+/// for a run whose stage `users` can use.
 fn frozen_etc_stage_in(
     temp: &Path,
     etc: &Path,
     group: FrozenEntry<'_>,
     cache: FrozenEntry<'_>,
+    users: StageUsers,
+) -> Result<Option<FrozenEtcStage>, Error> {
+    stage_with_identity_check(temp, etc, group, cache, users, |_| {})
+}
+
+/// The test can switch the public wrapper after its last name check,
+/// before the same provenance lookups used by a normal launch.
+fn stage_with_identity_check(
+    temp: &Path,
+    etc: &Path,
+    group: FrozenEntry<'_>,
+    cache: FrozenEntry<'_>,
+    users: StageUsers,
+    after_check: impl FnOnce(&Path),
 ) -> Result<Option<FrozenEtcStage>, Error> {
     if !group.staged() && !cache.staged() {
         return Ok(None);
     }
     require_guest_etc_stage(etc)?;
-    let dir = tempfile::TempDir::new_in(temp)
-        .context("Failed to create the private staged guest /etc")?;
+    remove_abandoned_etc_stages(temp);
+    let prefix = match users {
+        StageUsers::HermitAndInit => ETC_STAGE_PREFIX,
+        StageUsers::HermitAndExecdGuest => ETC_STAGE_UNSWEPT_PREFIX,
+    };
+    let (dir, lock) = locked_etc_stage_dir(temp, prefix)?;
     // The guard owns the stage from here on, so every return below -- an
     // error after a read-only mode is applied included -- removes the stage
     // through its Drop. The frozen files are recorded once they are staged.
@@ -1710,9 +3022,11 @@ fn frozen_etc_stage_in(
         stage: dir.path().join("etc"),
         _dir: dir,
         _frozen: Vec::new(),
+        _lock: lock,
     };
-    let stage = guard.stage.clone();
-    fs::create_dir(&stage).context("Failed to create the staged guest /etc")?;
+    // Build through the locked wrapper. Only the child's mount plan uses
+    // the ordinary path, checked again after staging.
+    let stage = guard.pinned_root();
     // The staged root keeps the host `/etc` mode, so the guest's `/etc`
     // directory stats as the host's does rather than as a temp directory.
     // Applied only once the stage is filled, below: a read-only host mode
@@ -1721,36 +3035,45 @@ fn frozen_etc_stage_in(
         .context("Failed to inspect the host /etc directory for the staged guest /etc")?
         .mode()
         & 0o7777;
-    let mut frozen: Vec<(PathBuf, PathBuf, &[u8])> = Vec::new();
+    let mut frozen = Vec::new();
     let mut skip: Vec<&std::ffi::OsStr> = Vec::new();
     for (name, entry) in [("group", group), ("ld.so.cache", cache)] {
         match entry {
             FrozenEntry::Mirrored => {}
             FrozenEntry::Bytes(bytes, root) => {
                 let guest = etc.join(name);
-                let file = write_frozen_etc_file(&stage, &guest, bytes)?;
-                frozen.push((file, guest, root));
+                write_frozen_etc_file(&stage, &guest, bytes)?;
+                frozen.push((name, guest, root));
                 skip.push(std::ffi::OsStr::new(name));
             }
             FrozenEntry::Absent => skip.push(std::ffi::OsStr::new(name)),
         }
     }
     let mut mounts = Vec::new();
-    mirror_etc_stage(etc, &stage, &skip, &mut mounts)?;
+    mirror_etc_stage(etc, &stage, &guard.stage, &skip, &mut mounts)?;
     fs::set_permissions(&stage, fs::Permissions::from_mode(etc_mode))
         .context("Failed to set permissions on the staged guest /etc")?;
-    mounts.push(PlannedMount::hermit(Mount::bind(&stage, etc).rprivate()));
+    if !names_open_directory(guard._dir.path(), &guard._lock) {
+        anyhow::bail!("The staged guest /etc changed during setup");
+    }
+    after_check(guard._dir.path());
+    mounts.push(PlannedMount::hermit(
+        Mount::bind(&guard.stage, etc).rprivate(),
+    ));
+    // Pin what we built. If the child binds a replacement at the public
+    // name, resolve must compare that target with the original object.
     let mut roots = Vec::with_capacity(frozen.len() + 1);
     roots.push(MountInfoRootSource::new(
         &stage,
         etc,
         DETERMINISTIC_ETC_ROOT,
     )?);
-    for (file, guest, root) in &frozen {
-        roots.push(MountInfoRootSource::new(file, guest, root)?);
-        mounts.push(PlannedMount::hermit(Mount::bind(file, guest).readonly()));
+    for (name, guest, root) in frozen {
+        roots.push(MountInfoRootSource::new(&stage.join(name), &guest, root)?);
+        let file = guard.file(&guest);
+        mounts.push(PlannedMount::hermit(Mount::bind(&file, &guest).readonly()));
+        guard._frozen.push(file);
     }
-    guard._frozen = frozen.iter().map(|(file, _, _)| file.clone()).collect();
     Ok(Some(FrozenEtcStage {
         mounts,
         stage: guard,
@@ -1917,7 +3240,12 @@ impl GroupSnapshot {
 pub(super) fn identity_hardening_mounts(
     ld_so_cache: Option<&LdSoCacheSnapshot>,
 ) -> Result<(Vec<PlannedMount>, IdentityGuard), Error> {
-    identity_hardening_mounts_on(HostLayout::of_host(), ld_so_cache, None)
+    identity_hardening_mounts_on(
+        HostLayout::of_host(),
+        ld_so_cache,
+        None,
+        StageUsers::HermitAndInit,
+    )
 }
 
 /// The parts of the usual Linux layout that Hermit mounts over, and whether
@@ -1942,7 +3270,26 @@ impl HostLayout {
     }
 }
 
-/// [`identity_hardening_mounts`] on a host with `layout`.
+/// Identify the physical frozen cache for a snapshot with a known origin.
+fn frozen_cache_origin(
+    stage: Option<&EtcStage>,
+    snapshot: &LdSoCacheSnapshot,
+) -> Result<Option<HostInputSnapshot>, Error> {
+    Ok(match (stage, snapshot.0.as_ref()) {
+        (Some(stage), Some(captured)) if captured.origin.is_some() => Some(HostInputSnapshot {
+            physical: HostFileIdentity::from_stat(&nix::sys::stat::fstat(
+                &File::open(stage.pinned_root().join("ld.so.cache"))
+                    .context("Failed to open the frozen guest dynamic-linker cache")?,
+            )?),
+            origin: captured.origin.unwrap(),
+            content: detcore::Digest::new(&captured.bytes).to_string(),
+        }),
+        _ => None,
+    })
+}
+
+/// [`identity_hardening_mounts`] on a host with `layout`, for a run whose
+/// staged `/etc` `users` can use.
 ///
 /// `group`: the group-database snapshot both runs of a verification share, or
 /// `None` to take the host's database now.
@@ -1950,6 +3297,7 @@ pub(super) fn identity_hardening_mounts_on(
     layout: HostLayout,
     ld_so_cache: Option<&LdSoCacheSnapshot>,
     group: Option<&GroupSnapshot>,
+    users: StageUsers,
 ) -> Result<(Vec<PlannedMount>, IdentityGuard), Error> {
     let mut mountinfo_roots = Vec::new();
     let mut mounts = Vec::new();
@@ -1977,6 +3325,7 @@ pub(super) fn identity_hardening_mounts_on(
             DETERMINISTIC_LD_SO_CACHE_ROOT,
             cache_held,
         ),
+        users,
     )? {
         Some(FrozenEtcStage {
             mounts: etc_mounts,
@@ -1989,17 +3338,7 @@ pub(super) fn identity_hardening_mounts_on(
         }
         None => None,
     };
-    let ld_so_cache_origin = match (&etc_stage, snapshot.0.as_ref()) {
-        (Some(stage), Some(captured)) if captured.origin.is_some() => Some(HostInputSnapshot {
-            physical: HostFileIdentity::from_stat(&nix::sys::stat::fstat(
-                &File::open(stage.file(Path::new(LD_SO_CACHE)))
-                    .context("Failed to open the frozen guest dynamic-linker cache")?,
-            )?),
-            origin: captured.origin.unwrap(),
-            content: detcore::Digest::new(&captured.bytes).to_string(),
-        }),
-        _ => None,
-    };
+    let ld_so_cache_origin = frozen_cache_origin(etc_stage.as_ref(), &snapshot)?;
 
     // Host nscd cache readiness is external state and can differ between runs.
     let nscd_dir = if Path::new(NSCD_DIR).is_dir() {
@@ -2084,16 +3423,24 @@ pub(super) fn apply_affinity(
 /// an empty list, so a host whose autofs mounts Hermit cannot identify
 /// refuses the launch instead of silently keeping their EPERM behavior.
 pub(super) fn host_autofs_mountpoints() -> Result<Vec<PathBuf>, Error> {
-    let contents = fs::read("/proc/thread-self/mountinfo")
-        .context("Failed to read the host mount table to find its autofs mounts")?;
-    let rows = detcore_model::container_mounts::parse_container_mounts(&contents)
-        .ok_or_else(|| anyhow!("the host mount table has a malformed row"))?;
+    let rows = host_mount_rows()?;
     detcore_model::container_mounts::autofs_mountpoints(&rows)
         .ok_or_else(|| anyhow!("an autofs mountpoint in the host mount table is malformed"))
 }
 
+/// This process's mount table, one read of `/proc/thread-self/mountinfo`,
+/// whose rows the container's namespace copies at its clone. Fails closed on
+/// an unreadable or malformed table.
+pub(super) fn host_mount_rows()
+-> Result<Vec<detcore_model::container_mounts::ContainerMount>, Error> {
+    let contents = fs::read("/proc/thread-self/mountinfo")
+        .context("Failed to read the host mount table to find its autofs mounts")?;
+    detcore_model::container_mounts::parse_container_mounts(&contents)
+        .ok_or_else(|| anyhow!("the host mount table has a malformed row"))
+}
+
 pub fn default_container(pin_threads: bool) -> Result<Container, Error> {
-    let mut container = namespace_container(pin_threads, None)?;
+    let mut container = namespace_container(pin_threads, None, false)?;
     container.mount(container_proc_mount());
     Ok(container)
 }
@@ -2101,14 +3448,22 @@ pub fn default_container(pin_threads: bool) -> Result<Container, Error> {
 /// [`default_container`] without its `/proc`: the namespaces and the private
 /// `/`, for a container given a mount plan, `/proc` first, which its setup
 /// installs and its init records (`IdentityGuard::set_plan`).
+/// `real_root_no_userns` is `--real-root-no-userns`: the caller has proved
+/// the starter is real root, so the container creates no user namespace
+/// (no `map_root()`, whose uid/gid maps are what imply one) and its
+/// `/proc` mount happens in the initial user namespace. The PID, IPC, UTS
+/// and mount namespaces are created either way.
 pub(super) fn namespace_container(
     pin_threads: bool,
     cpu_profile_source: Option<usize>,
+    real_root_no_userns: bool,
 ) -> Result<Container, Error> {
     let mut container = Container::new();
+    container.unshare(GUEST_NAMESPACES);
+    if !real_root_no_userns {
+        container.map_root();
+    }
     container
-        .unshare(GUEST_NAMESPACES)
-        .map_root()
         .hostname("hermetic-container.local")
         .domainname("local")
         // A mount namespace created inside a user namespace starts as a slave
@@ -2171,8 +3526,9 @@ pub(super) const GUEST_DEV_SHM: &str = "/dev/shm";
 /// `/dev/shm` ([`is_below_dev_shm`]), which go into it.
 ///
 /// `None` where one of the caller's mounts at `covering` covers `/dev/shm` (a
-/// mount at `/dev/shm`, `/dev` or `/`, which replaces it; `--bind /dev/shm`
-/// keeps the host's), or where the host has no `/dev/shm` to cover.
+/// mount at `/dev/shm` or `/dev`, which replaces it, or at `/`, which the root
+/// check refuses before launch; `--bind /dev/shm` keeps the host's), or where
+/// the host has no `/dev/shm` to cover.
 pub(super) fn private_dev_shm<'a>(covering: impl Iterator<Item = &'a Path>) -> Option<Mount> {
     let target = Path::new(GUEST_DEV_SHM);
     is_uncovered_directory(target, covering, Path::is_dir).then(|| {
@@ -6229,6 +7585,26 @@ impl std::fmt::Display for PolicyRefusal {
 
 impl std::error::Error for PolicyRefusal {}
 
+/// The container child exited [`HERMIT_INTERNAL_FAILURE_EXIT`] for a fault of
+/// Hermit's own in its run's choice protocol, and left the note that says so
+/// (`choice_internal_note`). Context on the [`ContainerChildExit`] it
+/// explains, which keeps the child's status; the class line adds
+/// `cause=choice-internal`.
+#[derive(Debug)]
+pub struct ChoiceInternalFault;
+
+impl std::fmt::Display for ChoiceInternalFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Hermit failed: a fault of its own in the run's choice protocol ended the run. \
+             The fault is reported above; report it as a Hermit bug."
+        )
+    }
+}
+
+impl std::error::Error for ChoiceInternalFault {}
+
 /// The container child was terminated by a signal, reported as `128 + signo`.
 ///
 /// Reattaches "a `--timeout` deadline fired" on the PARENT side of the
@@ -6420,6 +7796,13 @@ fn policy_refusal_exit(late_events: Option<u64>) -> Error {
     }
 }
 
+/// A container child that exited `status` for a fault of Hermit's own in its
+/// run's choice protocol, as its note says (`choice_internal_note`): the
+/// child's exit, with the cause as context.
+pub(super) fn choice_internal_exit(status: ExitStatus) -> Error {
+    Error::new(ContainerChildExit(status)).context(ChoiceInternalFault)
+}
+
 /// Preserve the primary class from a settled container result. The owned CLI
 /// adapter also calls this for its strict error-only failed-child channel.
 pub fn classify_container_result<T>(
@@ -6498,6 +7881,17 @@ pub fn classify_container_result<T>(
                 FailureKind::SetupDetached => {
                     Error::new(hermit::SetupDetached).context(format!("{error:#}"))
                 }
+                // A named replay divergence: the child printed its ERROR line
+                // and unwound the replay. It is reported exactly as it was
+                // when the divergence ended the child with exit status 125:
+                // that status, the same verification outcome, and the
+                // `container-child-exit` class line and "exited unexpectedly"
+                // message, which still read so although the child reported
+                // the divergence. The child's message repeats the ERROR line,
+                // so it is not chained.
+                FailureKind::NamedDivergence => Error::new(ContainerChildExit(ExitStatus::Exited(
+                    hermit::HERMIT_INTERNAL_FAILURE_EXIT,
+                ))),
                 FailureKind::Error => error,
             })
         }
@@ -6572,6 +7966,17 @@ pub fn classify_container_result<T>(
                 .expect("guard just matched");
             Err(Error::new(SignalDeath(signal)))
         }
+        // A fault of Hermit's own in the run's choice protocol: the child's
+        // choice session exits it 125 after leaving the note
+        // (`choice_internal_note`), and the note, not the status, names the
+        // cause. It stays the container child's exit with its status, and the
+        // cause is context on it.
+        Err(RunError::ExitStatus(status))
+            if status.code() == Some(HERMIT_INTERNAL_FAILURE_EXIT)
+                && super::choice_internal_note::take() =>
+        {
+            Err(choice_internal_exit(status))
+        }
         Err(RunError::ExitStatus(status)) => Err(Error::new(ContainerChildExit(status))),
         // A spawn failure is a genuine CLI-side failure and keeps its prose.
         Err(error @ RunError::Spawn(_)) => {
@@ -6589,6 +7994,793 @@ mod tests {
     use super::*;
     use crate::app::container_clone::CheckedClone;
 
+    /// The root check installs a fresh step as a tmpfs, so a fresh step
+    /// agrees only with a tmpfs at its target: a mount of another type there
+    /// (a procfs, say) is a different mount from the one the check modelled.
+    #[test]
+    fn a_fresh_plan_step_agrees_only_with_a_mount_of_its_type() {
+        let plan = [PlanStep::Fresh(PathBuf::from("/x"))];
+        assert!(
+            plan_agrees_with(&plan, &[Mount::new("/x").fstype("proc")]).is_err(),
+            "a procfs at a fresh step's target must not agree"
+        );
+        assert_eq!(plan_agrees_with(&plan, &[Mount::tmpfs("/x")]), Ok(()));
+    }
+
+    /// A target that walks into a fresh filesystem the model cannot see into
+    /// (a procfs) and climbs back above it by `..` is refused at its first
+    /// lookup below that filesystem: in the kernel, `p/self/root` is the
+    /// task's root, so the walk could end anywhere, `/` included.
+    #[test]
+    fn a_target_that_climbs_out_of_an_opaque_filesystem_is_refused() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        let procfs = root.join("a/p");
+        let target = procfs.join("self/root/../../..");
+        let plan = vec![
+            PlanStep::caller(
+                "--mount",
+                &procfs,
+                &Mount::new(&procfs).fstype("proc"),
+                None,
+            ),
+            PlanStep::caller("--mount", &target, &Mount::tmpfs(&target), None),
+        ];
+        let refused = refuse_mounts_landing_on_root(plan)
+            .expect_err("refused")
+            .to_string();
+        assert!(
+            refused.contains("its target")
+                && refused.contains("a fresh filesystem it cannot see into"),
+            "{refused}"
+        );
+    }
+
+    /// A bind's source goes through the same checked resolution as a target,
+    /// whatever the target: a source below a procfs is a view of the real
+    /// tree in the kernel (`p/self/root` is `/`), not an empty fresh layer,
+    /// so the bind is refused rather than modelled as one.
+    #[test]
+    fn a_bind_whose_source_lies_below_an_opaque_filesystem_is_refused() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        let procfs = root.join("x/p");
+        let source = procfs.join("self/root");
+        let landing = root.join("x/q");
+        let below = landing.join("proc/self/root");
+        let plan = vec![
+            PlanStep::caller(
+                "--mount",
+                &procfs,
+                &Mount::new(&procfs).fstype("proc"),
+                None,
+            ),
+            PlanStep::caller("--bind", &landing, &Mount::bind(&source, &landing), None),
+            PlanStep::caller("--mount", &below, &Mount::tmpfs(&below), None),
+        ];
+        let refused = refuse_mounts_landing_on_root(plan)
+            .expect_err("refused")
+            .to_string();
+        assert!(
+            refused.starts_with("--bind")
+                && refused.contains("its source")
+                && refused.contains("a fresh filesystem it cannot see into"),
+            "{refused}"
+        );
+    }
+
+    /// A synthetic host mount table, one row per `(id, parent id, mountpoint,
+    /// fstype)`, in the order given, as `/proc/self/mountinfo` lists rows.
+    fn host_rows(
+        rows: &[(u64, u64, &str, &str)],
+    ) -> Vec<detcore_model::container_mounts::ContainerMount> {
+        let text: String = rows
+            .iter()
+            .map(|(id, parent, mountpoint, fstype)| {
+                format!("{id} {parent} 0:{id} / {mountpoint} rw,relatime - {fstype} {fstype} rw\n")
+            })
+            .collect();
+        detcore_model::container_mounts::parse_container_mounts(text.as_bytes())
+            .expect("the synthetic rows parse")
+    }
+
+    /// The autofs mount in the way of a bind follows the kernel's mount tree,
+    /// by mount and parent id, not the deepest mountpoint: a source lies on
+    /// the mount its lookup reaches (a key mounted on an autofs mount takes
+    /// the source off it; a mount stacked on another at one path is the one
+    /// reached), and a bind copies only the mounts descending from that one
+    /// (an autofs mount a later mount covers is not in the tree).
+    #[test]
+    fn the_autofs_mount_in_the_way_of_a_bind_is_found_in_the_kernels_mount_tree() {
+        let rows = host_rows(&[
+            (1, 0, "/", "xfs"),
+            (3, 1, "/mnt/vol", "autofs"),
+            (4, 3, "/mnt/vol/k", "nfs"),
+            (5, 1, "/home", "autofs"),
+            (6, 5, "/home/user", "xfs"),
+            (7, 1, "/a/b", "autofs"),
+            (8, 1, "/a", "tmpfs"),
+            (9, 1, "/s", "autofs"),
+            (10, 9, "/s", "tmpfs"),
+            (11, 1, "/t", "tmpfs"),
+            (12, 11, "/t", "autofs"),
+        ]);
+        type Verdict = Result<Option<AutofsInTheWay>, String>;
+        let on = |path: &str| -> Verdict { Ok(Some(AutofsInTheWay::On(PathBuf::from(path)))) };
+        let below =
+            |path: &str| -> Verdict { Ok(Some(AutofsInTheWay::Below(PathBuf::from(path)))) };
+        for (source, want) in [
+            ("/mnt", below("/mnt/vol")),
+            ("/mnt/vol", on("/mnt/vol")),
+            ("/mnt/vol/x", on("/mnt/vol")),
+            ("/mnt/vol/k", Ok(None)),
+            ("/mnt/vol/k/sub", Ok(None)),
+            ("/etc", Ok(None)),
+            ("/home", on("/home")),
+            ("/home/user/work", Ok(None)),
+            ("/a", Ok(None)),
+            ("/a/b", Ok(None)),
+            ("/s", Ok(None)),
+            ("/t", on("/t")),
+            ("/", below("/home")),
+        ] {
+            let got =
+                autofs_in_the_way(&rows, Path::new(source)).map_err(|error| error.to_string());
+            assert_eq!(got, want, "source {source}");
+        }
+        let rootless = host_rows(&[(2, 1, "/mnt", "tmpfs"), (3, 2, "/mnt/a", "autofs")]);
+        assert!(
+            autofs_in_the_way(&rootless, Path::new("/mnt")).is_err(),
+            "a table with an autofs row and no root must fail closed"
+        );
+    }
+
+    /// With no autofs row in the table there is nothing in the way, whatever its root rows: the
+    /// container then makes nothing unbindable, so no bind meets an unbindable mount.
+    #[test]
+    fn the_autofs_check_finds_nothing_in_the_way_when_no_row_is_autofs() {
+        let rootless = host_rows(&[(2, 1, "/mnt", "tmpfs")]);
+        assert_eq!(
+            autofs_in_the_way(&rootless, Path::new("/mnt")).map_err(|error| error.to_string()),
+            Ok(None)
+        );
+    }
+
+    /// A row at `/` that is its own parent (as the kernel lists the root of a mount tree with no
+    /// mount above it) is the table's root, and the autofs mount in the way is found from it.
+    #[test]
+    fn the_autofs_check_takes_a_root_row_that_is_its_own_parent() {
+        let rows = host_rows(&[(1, 1, "/", "xfs"), (3, 1, "/mnt/vol", "autofs")]);
+        type Verdict = Result<Option<AutofsInTheWay>, String>;
+        let on = |path: &str| -> Verdict { Ok(Some(AutofsInTheWay::On(PathBuf::from(path)))) };
+        let below =
+            |path: &str| -> Verdict { Ok(Some(AutofsInTheWay::Below(PathBuf::from(path)))) };
+        for (source, want) in [
+            ("/mnt/vol/x", on("/mnt/vol")),
+            ("/mnt", below("/mnt/vol")),
+            ("/etc", Ok(None)),
+        ] {
+            let got =
+                autofs_in_the_way(&rows, Path::new(source)).map_err(|error| error.to_string());
+            assert_eq!(got, want, "source {source}");
+        }
+    }
+
+    /// The autofs check judges each bind's source as the setup resolves it
+    /// and as the host path behind it: through a link, through an earlier
+    /// bind (the host directory it shows, not the guest path), and not on a
+    /// fresh filesystem of the plan; a bind without `MS_REC` is held to the
+    /// same rule.
+    #[test]
+    fn a_bind_whose_host_source_lies_on_or_holds_an_autofs_mount_is_refused_by_name() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        for dir in ["tree/auto", "tree/plain", "hostdir/sub", "mnt2/sub", "t"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("tree/auto"), root.join("link")).unwrap();
+        let auto = root.join("tree/auto");
+        let guest_autofs = root.join("mnt2/sub");
+        let rows = host_rows(&[
+            (1, 0, "/", "xfs"),
+            (2, 1, auto.to_str().unwrap(), "autofs"),
+            (3, 1, guest_autofs.to_str().unwrap(), "autofs"),
+        ]);
+        let target = root.join("t/x");
+        let bind = |source: PathBuf| Mount::bind(source, &target).rprivate();
+        let judge = |plan: Vec<PlanStep<'_>>| {
+            refuse_binds_on_autofs(plan, &rows).map_err(|error| error.to_string())
+        };
+        let refused = |plan: Vec<PlanStep<'_>>, what: &str| {
+            let refused = judge(plan).expect_err("refused");
+            assert!(
+                refused.starts_with("--bind source") && refused.contains(what),
+                "{refused}"
+            );
+        };
+        let holds = format!("holds the autofs mount at {},", auto.display());
+        let lies_on = format!("lies on the autofs mount at {},", auto.display());
+        refused(
+            vec![PlanStep::caller(
+                "--bind",
+                &target,
+                &bind(root.join("tree")),
+                None,
+            )],
+            &holds,
+        );
+        refused(
+            vec![PlanStep::caller(
+                "--bind",
+                &target,
+                &bind(auto.clone()),
+                None,
+            )],
+            &lies_on,
+        );
+        refused(
+            vec![PlanStep::caller(
+                "--bind",
+                &target,
+                &bind(root.join("link")),
+                None,
+            )],
+            &lies_on,
+        );
+        refused(
+            vec![PlanStep::caller(
+                "--bind",
+                &target,
+                &Mount::bind(root.join("tree"), &target).flags(MountFlags::MS_PRIVATE),
+                None,
+            )],
+            &holds,
+        );
+        assert_eq!(
+            judge(vec![PlanStep::caller(
+                "--bind",
+                &target,
+                &bind(root.join("tree/plain")),
+                None
+            )]),
+            Ok(())
+        );
+        let fresh = root.join("t/f");
+        assert_eq!(
+            judge(vec![
+                PlanStep::caller("--mount", &fresh, &Mount::tmpfs(&fresh), None),
+                PlanStep::caller("--bind", &target, &bind(fresh.join("x")), None),
+            ]),
+            Ok(())
+        );
+        // The guest path `mnt2/sub` is an autofs mountpoint on the host, but
+        // after a bind of `hostdir` at `mnt2` the source shows `hostdir/sub`.
+        let landing = root.join("mnt2");
+        assert_eq!(
+            judge(vec![
+                PlanStep::caller(
+                    "--bind",
+                    &landing,
+                    &Mount::bind(root.join("hostdir"), &landing).rprivate(),
+                    None
+                ),
+                PlanStep::caller("--bind", &target, &bind(guest_autofs.clone()), None),
+            ]),
+            Ok(())
+        );
+    }
+
+    /// The refusal of `plan`, which must be refused with the "cannot tell"
+    /// message: the plan's mounts are caller steps, each given at its own
+    /// target.
+    fn cannot_tell_refusal(plan: &[(&'static str, Mount)]) -> String {
+        let steps = plan
+            .iter()
+            .map(|(spelling, mount)| PlanStep::caller(spelling, mount.get_target(), mount, None))
+            .collect();
+        let refused = refuse_mounts_landing_on_root(steps)
+            .expect_err("refused")
+            .to_string();
+        assert!(
+            refused.contains("cannot tell where this mount would land"),
+            "{refused}"
+        );
+        refused
+    }
+
+    /// A procfs mounted over an earlier, deeper tmpfs covers it, so the
+    /// earlier tmpfs must not answer for `p/self`: in the kernel `p/self` is
+    /// the procfs's own link and `p/self/root` the task's root.
+    #[test]
+    fn a_mount_a_later_procfs_covers_does_not_answer_for_its_path() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        let procfs = root.join("a/p");
+        let refused = cannot_tell_refusal(&[
+            ("--mount", Mount::tmpfs(procfs.join("self"))),
+            ("--mount", Mount::new(&procfs).fstype("proc")),
+            ("--mount", Mount::tmpfs(procfs.join("self/root"))),
+        ]);
+        let expected = format!(
+            "runs through {}, an earlier mount that a later one covers",
+            procfs.join("self").display()
+        );
+        assert!(refused.contains(&expected), "{refused}");
+    }
+
+    /// A bind over an earlier, deeper tmpfs covers it, so a later target
+    /// through the covered path resolves through the bind's source: here a
+    /// link in the source to `/`, where the last bind would land.
+    #[test]
+    fn a_mount_a_later_bind_covers_does_not_answer_for_its_path() {
+        let source = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/", source.path().join("t")).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        let landing = root.join("d/c");
+        let refused = cannot_tell_refusal(&[
+            ("--mount", Mount::tmpfs(landing.join("t"))),
+            ("--bind", Mount::bind(source.path(), &landing).recursive()),
+            (
+                "--bind",
+                Mount::bind(other.path(), landing.join("t")).recursive(),
+            ),
+        ]);
+        let expected = format!(
+            "runs through {}, an earlier mount that a later one covers",
+            landing.join("t").display()
+        );
+        assert!(refused.contains(&expected), "{refused}");
+    }
+
+    /// The covered path is refused even when the target climbs back out of
+    /// it by `..`, ending at the procfs's own mountpoint.
+    #[test]
+    fn a_target_that_climbs_out_through_a_covered_mount_is_refused() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        let procfs = root.join("p");
+        let refused = cannot_tell_refusal(&[
+            ("--mount", Mount::tmpfs(procfs.join("self"))),
+            ("--mount", Mount::new(&procfs).fstype("proc")),
+            ("--mount", Mount::tmpfs(procfs.join("self/root/../.."))),
+        ]);
+        let expected = format!(
+            "runs through {}, an earlier mount that a later one covers",
+            procfs.join("self").display()
+        );
+        assert!(refused.contains(&expected), "{refused}");
+    }
+
+    /// A recursive bind copies the mounts below its source: a procfs at
+    /// `a/p`, bound recursively from `a` to `b`, is also at `b/p` in the
+    /// kernel, so a target through `b/p` is refused like one through `a/p`.
+    #[test]
+    fn a_target_through_a_recursive_binds_copy_is_refused() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        let refused = cannot_tell_refusal(&[
+            ("--mount", Mount::new(root.join("a/p")).fstype("proc")),
+            (
+                "--bind",
+                Mount::bind(root.join("a"), root.join("b")).recursive(),
+            ),
+            ("--mount", Mount::tmpfs(root.join("b/p/self/root/../.."))),
+        ]);
+        let expected = format!(
+            "runs through {}, where a recursive bind copied the earlier mount at {}",
+            root.join("b/p").display(),
+            root.join("a/p").display()
+        );
+        assert!(refused.contains(&expected), "{refused}");
+    }
+
+    /// `plan`'s caller steps, each given at its own target, must be accepted.
+    fn accepted(plan: &[(&'static str, Mount)]) {
+        let steps = plan
+            .iter()
+            .map(|(spelling, mount)| PlanStep::caller(spelling, mount.get_target(), mount, None))
+            .collect();
+        refuse_mounts_landing_on_root(steps).unwrap_or_else(|error| panic!("{error:#}"));
+    }
+
+    /// Covering refuses only a lookup through the covered layer: a later
+    /// mount elsewhere under the covering mount is accepted.
+    #[test]
+    fn a_later_mount_beside_a_covered_layer_is_accepted() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        accepted(&[
+            ("--mount", Mount::tmpfs(root.join("x/a"))),
+            ("--mount", Mount::tmpfs(root.join("x"))),
+            ("--mount", Mount::tmpfs(root.join("x/b"))),
+        ]);
+    }
+
+    /// A recursive bind marks copies only of the layers below its source: a
+    /// source with none copies nothing, and a later mount beside a copy, not
+    /// through it, is accepted.
+    #[test]
+    fn a_recursive_bind_refuses_only_lookups_through_its_copies() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        accepted(&[
+            ("--mount", Mount::tmpfs(root.join("q"))),
+            (
+                "--bind",
+                Mount::bind(root.join("s"), root.join("m")).recursive(),
+            ),
+            ("--mount", Mount::tmpfs(root.join("m/z"))),
+            ("--mount", Mount::tmpfs(root.join("a/t"))),
+            (
+                "--bind",
+                Mount::bind(root.join("a"), root.join("b")).recursive(),
+            ),
+            ("--mount", Mount::tmpfs(root.join("b/u"))),
+        ]);
+    }
+
+    /// A bind without `MS_REC` (`--mount type=bind` with bind-propagation
+    /// shared, slave or private) copies no mount below its source, so a
+    /// later lookup below its mountpoint is not refused for a copy.
+    #[test]
+    fn a_non_recursive_bind_copies_nothing() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        accepted(&[
+            ("--mount", Mount::new(root.join("a/p")).fstype("proc")),
+            ("--mount", Mount::bind(root.join("a"), root.join("b"))),
+            ("--mount", Mount::tmpfs(root.join("b/p/x"))),
+        ]);
+    }
+
+    /// A recursive bind copies the copies below its source as well: a procfs
+    /// at `a/p`, bound recursively from `a` to `b` and then from `b` to `c`,
+    /// is at `c/p` too in the kernel (`copy_tree` of `b` copies its copy of
+    /// the procfs), so a target through `c/p` is refused for that copy, by
+    /// the name of the procfs it copies.
+    #[test]
+    fn a_target_through_a_copy_of_a_recursive_binds_copy_is_refused() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        let refused = cannot_tell_refusal(&[
+            ("--mount", Mount::new(root.join("a/p")).fstype("proc")),
+            (
+                "--bind",
+                Mount::bind(root.join("a"), root.join("b")).recursive(),
+            ),
+            (
+                "--bind",
+                Mount::bind(root.join("b"), root.join("c")).recursive(),
+            ),
+            ("--mount", Mount::tmpfs(root.join("c/p/self/root/../.."))),
+        ]);
+        let expected = format!(
+            "runs through {}, where a recursive bind copied the earlier mount at {}",
+            root.join("c/p").display(),
+            root.join("a/p").display()
+        );
+        assert!(refused.contains(&expected), "{refused}");
+    }
+
+    /// A recursive bind of a path onto itself re-creates every mount below it
+    /// at the same place (`copy_tree`), so it covers none of them: a later
+    /// bind below the earlier tmpfs is accepted.
+    #[test]
+    fn a_recursive_bind_of_a_path_onto_itself_covers_nothing() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        let source = tempfile::tempdir().unwrap();
+        accepted(&[
+            ("--mount", Mount::tmpfs(root.join("d/t"))),
+            (
+                "--bind",
+                Mount::bind(root.join("d"), root.join("d")).recursive(),
+            ),
+            (
+                "--bind",
+                Mount::bind(source.path(), root.join("d/t/u")).recursive(),
+            ),
+        ]);
+    }
+
+    /// A recursive bind of a path onto itself re-creates the copies below it
+    /// as well: a procfs at `a/p`, bound recursively from `a` to `b`, is still
+    /// at `b/p` after `b` is bound recursively onto itself, so a target
+    /// through `b/p` is still refused for that copy.
+    #[test]
+    fn a_recursive_bind_of_a_path_onto_itself_keeps_the_copies_below_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        let refused = cannot_tell_refusal(&[
+            ("--mount", Mount::new(root.join("a/p")).fstype("proc")),
+            (
+                "--bind",
+                Mount::bind(root.join("a"), root.join("b")).recursive(),
+            ),
+            (
+                "--bind",
+                Mount::bind(root.join("b"), root.join("b")).recursive(),
+            ),
+            ("--mount", Mount::tmpfs(root.join("b/p/self/root/../.."))),
+        ]);
+        let expected = format!(
+            "runs through {}, where a recursive bind copied the earlier mount at {}",
+            root.join("b/p").display(),
+            root.join("a/p").display()
+        );
+        assert!(refused.contains(&expected), "{refused}");
+    }
+
+    /// A recursive bind copies only the mounts its source shows: a tmpfs at
+    /// `a/x` that a later tmpfs at `a` covers is not below the source's mount,
+    /// so `b/x` lies in the later tmpfs (through its copy at `b`), and a later
+    /// mount below it is accepted.
+    #[test]
+    fn a_recursive_bind_copies_no_layer_its_source_covers() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        accepted(&[
+            ("--mount", Mount::tmpfs(root.join("a/x"))),
+            ("--mount", Mount::tmpfs(root.join("a"))),
+            (
+                "--bind",
+                Mount::bind(root.join("a"), root.join("b")).recursive(),
+            ),
+            ("--mount", Mount::tmpfs(root.join("b/x/y"))),
+        ]);
+    }
+
+    /// The same as a copy of a recursive bind's copy, through a link instead
+    /// of a procfs: a recursive bind at `a/x` of a directory whose `t` links
+    /// to `/`, then recursive binds from `a` to `b` and from `b` to `c`. In
+    /// the kernel `c/x` is the twice copied bind, so `c/x/t` is `/`: a target
+    /// through `c/x` is refused for that copy, by the name of the bind it
+    /// copies.
+    #[test]
+    fn a_target_through_a_copy_of_a_copied_bind_is_refused() {
+        let source = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/", source.path().join("t")).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        let refused = cannot_tell_refusal(&[
+            (
+                "--bind",
+                Mount::bind(source.path(), root.join("a/x")).recursive(),
+            ),
+            (
+                "--bind",
+                Mount::bind(root.join("a"), root.join("b")).recursive(),
+            ),
+            (
+                "--bind",
+                Mount::bind(root.join("b"), root.join("c")).recursive(),
+            ),
+            ("--mount", Mount::tmpfs(root.join("c/x/t"))),
+        ]);
+        let expected = format!(
+            "runs through {}, where a recursive bind copied the earlier mount at {}",
+            root.join("c/x").display(),
+            root.join("a/x").display()
+        );
+        assert!(refused.contains(&expected), "{refused}");
+    }
+
+    /// A bind of a path onto itself without `MS_REC` shows the source's
+    /// mount without the mounts below it, so it covers them: a later bind
+    /// below the earlier tmpfs is refused for the covered tmpfs.
+    #[test]
+    fn a_plain_bind_of_a_path_onto_itself_covers_the_mounts_below_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let refused = cannot_tell_refusal(&[
+            ("--mount", Mount::tmpfs(root.join("d/t"))),
+            ("--mount", Mount::bind(root.join("d"), root.join("d"))),
+            (
+                "--bind",
+                Mount::bind(source.path(), root.join("d/t/u")).recursive(),
+            ),
+        ]);
+        let expected = format!(
+            "runs through {}, an earlier mount that a later one covers",
+            root.join("d/t").display()
+        );
+        assert!(refused.contains(&expected), "{refused}");
+    }
+
+    /// A mount that is not a bind but carries the propagation flag `flag` is,
+    /// in Linux, a propagation change of the mount at its target (`path_mount`
+    /// takes the propagation flags before it makes a new mount): it makes no
+    /// mount, and a shared or slave one would let later mounts propagate,
+    /// which the check does not follow. So it must be refused.
+    fn assert_propagation_change_refused(flag: MountFlags) {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        let refused = cannot_tell_refusal(&[("--mount", Mount::tmpfs(root.join("x")).flags(flag))]);
+        assert!(
+            refused.contains("is not a bind but carries a propagation flag"),
+            "{flag:?}: {refused}"
+        );
+    }
+
+    #[test]
+    fn a_propagation_change_that_is_not_a_bind_is_refused() {
+        assert_propagation_change_refused(MountFlags::MS_SHARED);
+    }
+
+    #[test]
+    fn a_slave_propagation_change_that_is_not_a_bind_is_refused() {
+        assert_propagation_change_refused(MountFlags::MS_SLAVE);
+    }
+
+    #[test]
+    fn a_private_propagation_change_that_is_not_a_bind_is_refused() {
+        assert_propagation_change_refused(MountFlags::MS_PRIVATE);
+    }
+
+    #[test]
+    fn an_unbindable_propagation_change_that_is_not_a_bind_is_refused() {
+        assert_propagation_change_refused(MountFlags::MS_UNBINDABLE);
+    }
+
+    /// A mount that carries `MS_MOVE`, and no flag `path_mount` tests before
+    /// it, moves the mount at its source to its target in Linux: it makes no
+    /// new mount, and the model cannot follow the move. So it is refused.
+    #[test]
+    fn a_move_of_a_mount_is_refused() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        let refused =
+            cannot_tell_refusal(&[("--mount", Mount::rename(root.join("a"), root.join("b")))]);
+        assert!(refused.contains("carries MS_MOVE"), "{refused}");
+    }
+
+    /// A mount that carries `MS_REMOUNT`, with or without `MS_BIND`, changes
+    /// the options of the mount already at its target in Linux: it makes no
+    /// mount. So it is refused, like every step that makes none.
+    #[test]
+    fn a_remount_is_refused() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        for flags in [
+            MountFlags::MS_REMOUNT,
+            MountFlags::MS_REMOUNT | MountFlags::MS_BIND,
+        ] {
+            let refused =
+                cannot_tell_refusal(&[("--mount", Mount::new(root.join("x")).flags(flags))]);
+            assert!(
+                refused.contains("carries MS_REMOUNT"),
+                "{flags:?}: {refused}"
+            );
+        }
+    }
+
+    /// The text of the rule that refuses every mount at `/`.
+    const ROOT_RULE: &str = "would not become the guest's root: Hermit refuses every mount at /";
+
+    /// The refusal of `plan`, which must be refused by the rule for a mount
+    /// at `/` ([`ROOT_RULE`]): the plan's mounts are caller steps, each given
+    /// at its own target.
+    fn root_refusal(plan: &[(&'static str, Mount)]) -> String {
+        let steps = plan
+            .iter()
+            .map(|(spelling, mount)| PlanStep::caller(spelling, mount.get_target(), mount, None))
+            .collect();
+        let refused = refuse_mounts_landing_on_root(steps)
+            .expect_err("refused")
+            .to_string();
+        assert!(refused.contains(ROOT_RULE), "{refused}");
+        refused
+    }
+
+    /// A recursive bind of `/` at `/` is refused by name, and with it the
+    /// plan [that bind; a tmpfs at `r/d`; a tmpfs at `/..` + `r/d/l`], where
+    /// the host's `r/d/l` links to `/`. The bind stacks on the root a copy of
+    /// the tree as it stands before the tmpfs, and a `..` that reaches `/`
+    /// steps onto the topmost mount there (`follow_dotdot`, then
+    /// `step_into`, in fs/namei.c): `/..` + `r/d/l` is then the copy's `l`, a
+    /// link to `/`, so the last tmpfs would land on `/`.
+    #[test]
+    fn a_recursive_bind_of_the_root_over_itself_is_refused() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        fs::create_dir(root.join("d")).unwrap();
+        std::os::unix::fs::symlink("/", root.join("d/l")).unwrap();
+        let refused = root_refusal(&[
+            ("--bind", Mount::bind("/", "/").recursive()),
+            ("--mount", Mount::tmpfs(root.join("d"))),
+            (
+                "--mount",
+                Mount::tmpfs(format!("/..{}", root.join("d/l").display())),
+            ),
+        ]);
+        assert!(
+            refused.starts_with("--bind source / at target / "),
+            "{refused}"
+        );
+    }
+
+    /// A plain bind of `/` at `/` is refused by name too, and with it the
+    /// plan [a tmpfs at `r/d`; that bind; a tmpfs at `/..` + `r/d/x`]: a `..`
+    /// that reaches `/` steps onto the bind, which shows the root's own
+    /// mount without the tmpfs, so the last tmpfs would not land in the tmpfs
+    /// at `r/d`, where the guest's own lookups go.
+    #[test]
+    fn a_plain_bind_of_the_root_over_itself_is_refused() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        let refused = root_refusal(&[
+            ("--mount", Mount::tmpfs(root.join("d"))),
+            ("--mount", Mount::bind("/", "/")),
+            (
+                "--mount",
+                Mount::tmpfs(format!("/..{}", root.join("d/x").display())),
+            ),
+        ]);
+        assert!(
+            refused.starts_with("--mount source / at target / "),
+            "{refused}"
+        );
+    }
+
+    /// The agreement helper's caller branch: a caller step agrees only with a
+    /// later installed mount at the same target from the same source, so a
+    /// plan whose caller step names another source or another target, or
+    /// whose two caller steps come in the other order, does not agree.
+    #[test]
+    fn a_caller_plan_step_agrees_only_with_the_same_mount_in_order() {
+        let a = Mount::bind("/src/a", "/dst/a");
+        let b = Mount::bind("/src/b", "/dst/b");
+        let installed = [a.clone(), b.clone()];
+        let step = |mount: &Mount| PlanStep::caller("--bind", Path::new("/given"), mount, None);
+        assert_eq!(plan_agrees_with(&[step(&a), step(&b)], &installed), Ok(()));
+        assert!(
+            plan_agrees_with(&[step(&Mount::bind("/src/other", "/dst/a"))], &installed).is_err(),
+            "a caller step from another source must not agree"
+        );
+        assert!(
+            plan_agrees_with(&[step(&Mount::bind("/src/a", "/dst/other"))], &installed).is_err(),
+            "a caller step at another target must not agree"
+        );
+        assert!(
+            plan_agrees_with(&[step(&b), step(&a)], &installed).is_err(),
+            "caller steps in the other order must not agree"
+        );
+    }
+
+    /// One resolution follows at most 40 symbolic links, as Linux's
+    /// `MAXSYMLINKS`: a chain of 40 links resolves to its end, and a chain of
+    /// 41 is refused with `ELOOP`.
+    #[test]
+    fn a_resolution_follows_forty_links_and_refuses_the_forty_first() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        let end = root.join("end");
+        fs::create_dir(&end).unwrap();
+        // chain/link0 -> chain/link1 -> ... -> chain/link{length - 1} -> end
+        let chain = |name: &str, length: usize| -> PathBuf {
+            let dir = root.join(name);
+            fs::create_dir(&dir).unwrap();
+            for index in 0..length {
+                let target = if index + 1 == length {
+                    end.clone()
+                } else {
+                    dir.join(format!("link{}", index + 1))
+                };
+                std::os::unix::fs::symlink(&target, dir.join(format!("link{index}"))).unwrap();
+            }
+            dir.join("link0")
+        };
+        let tree = InstallTimeTree::default();
+        assert_eq!(tree.resolve_checked(&chain("forty", 40)).unwrap(), end);
+        match tree.resolve_checked(&chain("forty-one", 41)) {
+            Err(Unresolved::Lookup(error)) => assert_eq!(error.raw_os_error(), Some(libc::ELOOP)),
+            other => panic!("41 links must be refused with ELOOP: {other:?}"),
+        }
+    }
+
     /// The `uid=` and `gid=` options go; every other option stays, in order.
     #[test]
     fn superblock_options_leave_out_the_owner() {
@@ -6598,6 +8790,87 @@ mod tests {
         );
         assert_eq!(superblock_options_as_root(b"rw,mode=700"), b"rw,mode=700");
         assert_eq!(superblock_options_as_root(b"rw"), b"rw");
+    }
+
+    /// A bind of a filesystem root (kernel root `/`) is claimed by its
+    /// source device; a fresh filesystem at the same target, with its own
+    /// device, is not.
+    #[test]
+    fn fs_root_user_bind_is_claimed_by_source_device() {
+        let bind = UserBind::new(Path::new("/guest/target"), None, Some(b"0:99".to_vec()))
+            .expect("a plain absolute target is showable");
+        let row = |id: u64, device: &[u8]| MountRow {
+            id,
+            device: device.to_vec(),
+            root: b"/".to_vec(),
+            mountpoint: b"/guest/target".to_vec(),
+        };
+        let rows = [row(1, b"0:99"), row(2, b"0:100")];
+        let host_rows = [(b"/tmp".to_vec(), b"/".to_vec(), b"0:99".to_vec())];
+        let claimed: Vec<u64> = bind
+            .rows(&rows, &host_rows, true)
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(claimed, [1]);
+        let unattributed = UserBind::new(Path::new("/guest/target"), None, None)
+            .expect("a plain absolute target is showable");
+        assert_eq!(unattributed.rows(&rows, &host_rows, true).count(), 0);
+    }
+
+    /// `source_device` records a device only for a source that is exactly
+    /// a visible host filesystem root: not a subdirectory, not a sibling
+    /// sharing a byte prefix, and not a stacked row whose visible root is
+    /// a subdirectory.
+    #[test]
+    fn source_device_requires_an_exact_filesystem_root() {
+        // The row rule is tested on synthetic bytes only, never by
+        // canonicalizing real host paths, whose /tmp spelling varies by
+        // host.
+        let mut host_rows = vec![
+            (b"/".to_vec(), b"/".to_vec(), b"0:1".to_vec()),
+            (b"/tmp".to_vec(), b"/".to_vec(), b"0:99".to_vec()),
+        ];
+        assert_eq!(
+            source_device_from_rows(b"/tmp", &host_rows),
+            Some(b"0:99".to_vec())
+        );
+        assert_eq!(
+            source_device_from_rows(b"/", &host_rows),
+            Some(b"0:1".to_vec())
+        );
+        assert_eq!(source_device_from_rows(b"/tmp/sub", &host_rows), None);
+        assert_eq!(source_device_from_rows(b"/tmpx", &host_rows), None);
+
+        host_rows.push((b"/tmp".to_vec(), b"/sub".to_vec(), b"0:100".to_vec()));
+        assert_eq!(source_device_from_rows(b"/tmp", &host_rows), None);
+
+        // The method itself, on a real existing non-root directory: its
+        // synthetic row is built from the same canonical spelling the
+        // method computes, so this is green on hosts that spell temp
+        // directories differently (and was red while an existing source
+        // gained a trailing separator).
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+        let mut method_guard = IdentityGuard::empty();
+        method_guard.host_rows = vec![(
+            mountinfo_escape_path(&canonical),
+            b"/".to_vec(),
+            b"0:101".to_vec(),
+        )];
+        assert_eq!(
+            method_guard.source_device(Some(dir.path())),
+            Some(b"0:101".to_vec())
+        );
+
+        // The method wrapper still resolves the one spelling that is
+        // canonical on every host.
+        let mut guard = IdentityGuard::empty();
+        guard.host_rows = host_rows[..2].to_vec();
+        assert_eq!(
+            guard.source_device(Some(Path::new("/"))),
+            Some(b"0:1".to_vec())
+        );
+        assert_eq!(guard.source_device(None), None);
     }
 
     /// A rewrite for a mount the snapshot lacks (a user bind's recursive copy
@@ -6687,6 +8960,7 @@ mod tests {
                     })
                 }
                 Some((_, _, _, Backing::Fresh)) => Backing::Fresh,
+                Some((_, _, _, Backing::Opaque)) => Backing::Opaque,
             }
         }
         fn orders(items: &[usize]) -> Vec<Vec<usize>> {
@@ -7469,6 +9743,68 @@ mod tests {
         assert!(classified.downcast_ref::<PolicyRefusal>().is_none());
     }
 
+    /// A container child that exits 125 after its choice session left the
+    /// note (`choice_internal_note`) is the child's exit with the
+    /// choice-internal cause as context, and a 125 that left no note is the
+    /// bare child exit. The child is a fork that ends a real session through
+    /// its internal-fault path, a second announcement before the first one's
+    /// draw, whose exit hook (installed by `arm`) writes the shared note
+    /// before the exit, as in a container child.
+    #[test]
+    fn a_child_exit_after_the_choice_fault_note_is_a_choice_internal_failure() {
+        // The note and the session's exit hook belong to the whole process.
+        if crate::app::test_isolation::rerun_alone() {
+            return;
+        }
+        crate::app::choice_internal_note::arm().unwrap();
+        let mut session = detcore::choice::ChoiceSession::new(
+            Box::new(detcore::choice::TapeSource::new(Vec::new())),
+            None,
+        );
+        let thread = detcore_model::pid::DetTid::from_raw(1);
+        // SAFETY: glibc's fork, from a copy that runs only this test; the child
+        // only drives the session to its exit.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "fork: {}", std::io::Error::last_os_error());
+        if child == 0 {
+            let _ = session.announce(thread, detcore::choice::ChoiceSite::Priority);
+            let _ = session.announce(thread, detcore::choice::ChoiceSite::Priority);
+            // SAFETY: not reached; the second announcement exits the process.
+            unsafe { libc::_exit(0) };
+        }
+        let mut raw = 0;
+        // SAFETY: waits for the child forked above.
+        assert_eq!(unsafe { libc::waitpid(child, &mut raw, 0) }, child);
+        let status = ExitStatus::from_raw(raw);
+        assert_eq!(status.code(), Some(HERMIT_INTERNAL_FAILURE_EXIT));
+
+        let classified = classify_container_result::<()>(Err(RunError::ExitStatus(status)))
+            .expect_err("a child's exit 125 is not a success");
+        assert!(
+            classified.downcast_ref::<ChoiceInternalFault>().is_some(),
+            "{classified:#}"
+        );
+        assert!(
+            matches!(
+                classified.downcast_ref::<ContainerChildExit>(),
+                Some(ContainerChildExit(exit)) if *exit == status
+            ),
+            "{classified:#}"
+        );
+
+        // Read once: a later 125 that left no note is the bare child exit.
+        let classified = classify_container_result::<()>(Err(RunError::ExitStatus(status)))
+            .expect_err("a child's exit 125 is not a success");
+        assert!(
+            classified.downcast_ref::<ChoiceInternalFault>().is_none(),
+            "{classified:#}"
+        );
+        assert!(
+            classified.downcast_ref::<ContainerChildExit>().is_some(),
+            "{classified:#}"
+        );
+    }
+
     #[tokio::test]
     async fn typed_terminal_refusal_and_io_keep_distinct_container_classes() {
         use detcore::preemptions::PreemptionRecord;
@@ -7566,6 +9902,36 @@ mod tests {
             classified
                 .downcast_ref::<hermit::DeterminismLossMarker>()
                 .is_some()
+        );
+    }
+
+    /// A named replay divergence crosses the container boundary as its own
+    /// kind, and the parent reports it exactly as it reported the divergence
+    /// when it ended the child with exit status 125: a container child that
+    /// exited 125, with the same exit status, class line and message.
+    #[test]
+    fn a_named_replay_divergence_is_reported_as_the_child_exit_it_was() {
+        let reported = SerializableError::from(Error::new(hermit_replay::NamedDivergence::new(
+            "thread=3 event=41 expected=replayed directory creation".to_owned(),
+        )));
+        assert_eq!(reported.kind(), FailureKind::NamedDivergence);
+
+        let classified = classify_container_result::<()>(Ok(Err(reported)))
+            .expect_err("a named divergence is not a success");
+        assert_eq!(
+            classified
+                .downcast_ref::<ContainerChildExit>()
+                .map(|exit| exit.0),
+            Some(ExitStatus::Exited(125))
+        );
+        assert_eq!(crate::app::failure_exit_code(&classified), 125);
+        assert_eq!(
+            crate::app::classify_failure(&classified),
+            "HERMIT_INTERNAL_FAILURE class=container-child-exit status=Exited(125)"
+        );
+        assert_eq!(
+            format!("{classified:#}"),
+            "Sandbox container exited unexpectedly: Exited(125)"
         );
     }
 
@@ -7920,6 +10286,7 @@ mod tests {
             HostLayout::of_host(),
             Some(&LdSoCacheSnapshot(None)),
             Some(&snapshot),
+            StageUsers::HermitAndInit,
         )
         .expect("identity hardening mounts should be constructible");
         let group = guard
@@ -7941,6 +10308,7 @@ mod tests {
             HostLayout::of_host(),
             Some(&LdSoCacheSnapshot(None)),
             Some(&GroupSnapshot(None)),
+            StageUsers::HermitAndInit,
         )
         .expect("identity hardening mounts should be constructible");
         assert!(guard.frozen_etc_path(Path::new(GROUP_FILE)).is_none());
@@ -7971,10 +10339,14 @@ mod tests {
                     || planned.mount.get_source() == Some(etc.join(name).as_path())
             })
         };
-        let FrozenEtcStage { mounts, stage, .. } =
-            frozen_etc_stage(&etc, FrozenEntry::Absent, FrozenEntry::Absent)
-                .unwrap()
-                .expect("held absences build a staged /etc");
+        let FrozenEtcStage { mounts, stage, .. } = frozen_etc_stage(
+            &etc,
+            FrozenEntry::Absent,
+            FrozenEntry::Absent,
+            StageUsers::HermitAndInit,
+        )
+        .unwrap()
+        .expect("held absences build a staged /etc");
         for name in ["group", "ld.so.cache"] {
             assert!(
                 !stage.stage.join(name).exists() && !reaches(&mounts, name),
@@ -7986,6 +10358,7 @@ mod tests {
             &etc,
             FrozenEntry::Bytes(b"FROZEN_GROUP".as_slice(), DETERMINISTIC_GROUP_ROOT),
             FrozenEntry::Absent,
+            StageUsers::HermitAndInit,
         )
         .unwrap()
         .expect("a frozen group builds a staged /etc");
@@ -8000,9 +10373,14 @@ mod tests {
         );
         // Nothing held and nothing frozen builds no stage, as before.
         assert!(
-            frozen_etc_stage(&etc, FrozenEntry::Mirrored, FrozenEntry::Mirrored)
-                .unwrap()
-                .is_none()
+            frozen_etc_stage(
+                &etc,
+                FrozenEntry::Mirrored,
+                FrozenEntry::Mirrored,
+                StageUsers::HermitAndInit,
+            )
+            .unwrap()
+            .is_none()
         );
     }
 
@@ -8016,6 +10394,7 @@ mod tests {
             HostLayout::of_host(),
             Some(&LdSoCacheSnapshot(None)),
             Some(&GroupSnapshot(None)),
+            StageUsers::HermitAndInit,
         )
         .expect("identity hardening mounts should be constructible");
         let stage = guard
@@ -8145,11 +10524,12 @@ mod tests {
                     &guest_etc,
                     FrozenEntry::Bytes(b"FROZEN_GROUP".as_slice(), DETERMINISTIC_GROUP_ROOT),
                     FrozenEntry::Bytes(&captured.bytes, DETERMINISTIC_LD_SO_CACHE_ROOT),
+                    StageUsers::HermitAndInit,
                 )
                 .map_err(|error| format!("{error:#}"))?
                 .expect("frozen inputs build a staged /etc");
-                let mut container =
-                    namespace_container(false, None).map_err(|error| format!("{error:#}"))?;
+                let mut container = namespace_container(false, None, false)
+                    .map_err(|error| format!("{error:#}"))?;
                 container.mounts(mounts.iter().map(|planned| planned.mount.clone()));
                 let read_etc = guest_etc.clone();
                 let sync = guest_sandbox.clone();
@@ -8266,6 +10646,7 @@ mod tests {
             &etc,
             FrozenEntry::Bytes(b"FROZEN_GROUP".as_slice(), DETERMINISTIC_GROUP_ROOT),
             FrozenEntry::Mirrored,
+            StageUsers::HermitAndInit,
         );
         fs::set_permissions(&etc, fs::Permissions::from_mode(0o755)).unwrap();
         let staged = built
@@ -8291,7 +10672,8 @@ mod tests {
         ) {
             return;
         }
-        let dir = tempfile::TempDir::new().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let (dir, lock) = locked_etc_stage_dir(temp.path(), ETC_STAGE_PREFIX).unwrap();
         let stage = dir.path().join("etc");
         let deep = stage.join("pki/ca-trust/extracted/pem/directory-hash");
         fs::create_dir_all(&deep).unwrap();
@@ -8302,6 +10684,7 @@ mod tests {
             _dir: dir,
             stage,
             _frozen: Vec::new(),
+            _lock: lock,
         });
         let leaked = etc_stage_leaked(root);
         assert!(
@@ -8334,6 +10717,7 @@ mod tests {
             &etc,
             FrozenEntry::Bytes(b"FROZEN_GROUP".as_slice(), DETERMINISTIC_GROUP_ROOT),
             FrozenEntry::Mirrored,
+            StageUsers::HermitAndInit,
         );
         fs::set_permissions(&etc, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(
@@ -8361,7 +10745,8 @@ mod tests {
         ) {
             return;
         }
-        let dir = tempfile::TempDir::new().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let (dir, lock) = locked_etc_stage_dir(temp.path(), ETC_STAGE_PREFIX).unwrap();
         let stage = dir.path().join("etc");
         let outer = stage.join("outer");
         let inner = outer.join("inner");
@@ -8374,6 +10759,7 @@ mod tests {
             _dir: dir,
             stage,
             _frozen: Vec::new(),
+            _lock: lock,
         });
         let leaked = etc_stage_leaked(root);
         assert!(
@@ -8390,15 +10776,16 @@ mod tests {
         let target = outside.path().join("target");
         fs::create_dir(&target).unwrap();
         fs::set_permissions(&target, fs::Permissions::from_mode(0o555)).unwrap();
-        let dir = tempfile::TempDir::new().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let (dir, lock) = locked_etc_stage_dir(temp.path(), ETC_STAGE_PREFIX).unwrap();
         let stage = dir.path().join("etc");
-        fs::create_dir(&stage).unwrap();
         std::os::unix::fs::symlink(&target, stage.join("link")).unwrap();
         let root = dir.path().to_path_buf();
         drop(EtcStage {
             _dir: dir,
             stage,
             _frozen: Vec::new(),
+            _lock: lock,
         });
         let target_mode = fs::metadata(&target).unwrap().mode() & 0o7777;
         fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
@@ -8411,6 +10798,678 @@ mod tests {
             target_mode, 0o555,
             "removing the stage changed a directory outside it through a link"
         );
+    }
+
+    /// A small host `/etc` in `sandbox` for a stage to mirror.
+    fn sandbox_etc(sandbox: &Path) -> PathBuf {
+        let etc = sandbox.join("etc");
+        fs::create_dir(&etc).unwrap();
+        fs::write(etc.join("hosts"), b"HOSTS").unwrap();
+        etc
+    }
+
+    // Use a private target alias for the objects a bind of the public
+    // sources would expose. This exercises resolve without mounting anything.
+    fn check_staged_provenance(swap: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let sandbox = tempfile::tempdir().unwrap();
+        let etc = sandbox_etc(sandbox.path());
+        let saved = temp.path().join("saved");
+        let cache = etc.join("ld.so.cache");
+        fs::write(&cache, b"original cache").unwrap();
+        let snapshot = LdSoCacheSnapshot::of_path(&cache).unwrap();
+        let captured = snapshot.0.as_ref().unwrap();
+        let FrozenEtcStage {
+            mounts,
+            stage,
+            roots,
+        } = stage_with_identity_check(
+            temp.path(),
+            &etc,
+            FrozenEntry::Bytes(b"original group", DETERMINISTIC_GROUP_ROOT),
+            FrozenEntry::Bytes(&captured.bytes, DETERMINISTIC_LD_SO_CACHE_ROOT),
+            StageUsers::HermitAndInit,
+            |wrapper| {
+                if swap {
+                    fs::rename(wrapper, &saved).unwrap();
+                    let replacement = wrapper.join("etc");
+                    fs::create_dir_all(&replacement).unwrap();
+                    fs::write(replacement.join("group"), b"other group").unwrap();
+                    fs::write(replacement.join("ld.so.cache"), b"other cache").unwrap();
+                }
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let public = stage._dir.path().join("etc");
+        let original = if swap {
+            saved.join("etc")
+        } else {
+            public.clone()
+        };
+        let identity = frozen_cache_origin(Some(&stage), &snapshot)
+            .unwrap()
+            .unwrap();
+        let file = File::open(original.join("ld.so.cache")).unwrap();
+        let physical = HostFileIdentity::from_stat(&nix::sys::stat::fstat(&file).unwrap());
+        assert_eq!(Some(identity.origin), captured.origin);
+        assert_eq!(
+            identity.content,
+            detcore::Digest::new(b"original cache").to_string()
+        );
+
+        fs::rename(&etc, sandbox.path().join("host")).unwrap();
+        std::os::unix::fs::symlink(&public, &etc).unwrap();
+        assert_eq!(roots.len(), 3);
+        assert_eq!(mounts.len(), 4);
+        let hosts = etc.join("hosts");
+        assert!(mounts.iter().any(|planned| {
+            planned.backend
+                && planned.mount.get_source() == Some(hosts.as_path())
+                && planned.mount.get_target() == public.join("hosts").as_path()
+        }));
+        let mut pinned = Vec::new();
+        let mut accepted = Vec::new();
+        for (root, (name, expected)) in roots.iter().zip([
+            ("", DETERMINISTIC_ETC_ROOT),
+            ("group", DETERMINISTIC_GROUP_ROOT),
+            ("ld.so.cache", DETERMINISTIC_LD_SO_CACHE_ROOT),
+        ]) {
+            assert_eq!(root.target, etc.join(name));
+            assert_eq!(root.deterministic_root.as_deref(), Some(expected));
+            assert!(root.raw_mountpoint_prefix.is_none());
+            assert!(root.deterministic_mountpoint_prefix.is_none());
+            let source = public.join(name);
+            assert!(mounts.iter().any(|planned| {
+                planned.mount.get_target() == root.target.as_path()
+                    && planned.mount.get_source() == Some(source.as_path())
+            }));
+            let held = root.source.as_ref().unwrap().metadata().unwrap();
+            let wanted = fs::metadata(original.join(name)).unwrap();
+            pinned.push((held.dev(), held.ino()) == (wanted.dev(), wanted.ino()));
+            match root.resolve() {
+                Ok(rewrite) => {
+                    assert_eq!(rewrite.deterministic_root, expected);
+                    assert!(rewrite.raw_root_prefix.is_none());
+                    assert!(rewrite.raw_mountpoint_prefix.is_none());
+                    accepted.push(true);
+                }
+                Err(error) => {
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("does not match the pinned Hermit-owned source"),
+                        "{error:#}"
+                    );
+                    accepted.push(false);
+                }
+            }
+        }
+        assert_eq!(
+            (pinned, accepted, identity.physical == physical),
+            (vec![true; 3], vec![!swap; 3], true),
+            "original pins, accepted public targets and original cache identity"
+        );
+    }
+
+    #[test]
+    fn intact_stage_provenance_matches_all_three_public_sources() {
+        check_staged_provenance(false);
+    }
+
+    #[test]
+    fn replacing_the_checked_wrapper_cannot_redirect_stage_provenance() {
+        check_staged_provenance(true);
+    }
+
+    /// A staged `/etc` built in `temp` from `etc`, with a frozen group, for a
+    /// run whose stage `users` can use.
+    fn stage_of(temp: &Path, etc: &Path, users: StageUsers) -> EtcStage {
+        frozen_etc_stage_in(
+            temp,
+            etc,
+            FrozenEntry::Bytes(b"FROZEN_GROUP".as_slice(), DETERMINISTIC_GROUP_ROOT),
+            FrozenEntry::Mirrored,
+            users,
+        )
+        .unwrap()
+        .expect("a frozen group builds a staged /etc")
+        .stage
+    }
+
+    /// [`stage_of`] for a run whose hermit process and container init are
+    /// its stage's only users.
+    fn stage_in(temp: &Path, etc: &Path) -> EtcStage {
+        stage_of(temp, etc, StageUsers::HermitAndInit)
+    }
+
+    // Use the real allocation and lock protocol, then release the last descriptor
+    // without running the guard, as when a process dies partway through setup.
+    fn abandoned_stage(temp: &Path) -> PathBuf {
+        let (dir, lock) = locked_etc_stage_dir(temp, ETC_STAGE_PREFIX).unwrap();
+        let root = dir.keep();
+        drop(lock);
+        root
+    }
+
+    fn plant_unrelated_directory(path: &Path) {
+        let child = path.join("etc");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(child.join("keep"), b"unrelated").unwrap();
+        fs::set_permissions(child, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+
+    fn assert_unrelated_directory_intact(path: &Path) {
+        let child = path.join("etc");
+        let bytes = fs::read(child.join("keep"));
+        let mode = fs::metadata(&child)
+            .expect("unrelated directory removed")
+            .mode()
+            & 0o777;
+        // Let the private sandbox remove its own sentinel even on an assertion failure.
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(mode, 0o555, "changed permissions on {}", child.display());
+        assert_eq!(bytes.unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn the_sweep_preserves_an_unmarked_stage_lookalike() {
+        let temp = tempfile::tempdir().unwrap();
+        let other = temp.path().join(format!("{ETC_STAGE_PREFIX}abc123"));
+        plant_unrelated_directory(&other);
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o700)).unwrap();
+        let orphan = abandoned_stage(temp.path());
+        remove_abandoned_etc_stages(temp.path());
+        assert!(!orphan.exists(), "the real abandoned stage survived");
+        assert_unrelated_directory_intact(&other);
+    }
+
+    #[test]
+    fn the_sweep_preserves_a_replacement_after_the_identity_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let orphan = abandoned_stage(temp.path());
+        let moved = temp.path().join("moved");
+        let mut replaced = false;
+        sweep_etc_stages(temp.path(), &filesystem_type(temp.path()), |path| {
+            if path == orphan.as_path() && !replaced {
+                fs::rename(path, &moved).unwrap();
+                plant_unrelated_directory(path);
+                replaced = true;
+            }
+        });
+        assert!(replaced, "the sweep never reached the checked stage");
+        assert_unrelated_directory_intact(&orphan);
+    }
+
+    #[test]
+    fn dropping_a_stage_preserves_a_replacement_at_its_old_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let sandbox = tempfile::tempdir().unwrap();
+        let stage = stage_in(temp.path(), &sandbox_etc(sandbox.path()));
+        let path = stage._dir.path().to_path_buf();
+        fs::rename(&path, temp.path().join("moved")).unwrap();
+        plant_unrelated_directory(&path);
+        drop(stage);
+        assert_unrelated_directory_intact(&path);
+    }
+
+    #[test]
+    fn the_sweep_rejects_a_copied_marker_and_a_replaced_payload() {
+        let temp = tempfile::tempdir().unwrap();
+        let (dir, lock) = locked_etc_stage_dir(temp.path(), ETC_STAGE_PREFIX).unwrap();
+        let marker = stage_marker(dir.path(), &lock).unwrap();
+        let other = temp.path().join(format!("{ETC_STAGE_PREFIX}copy"));
+        let legacy = temp.path().join(format!("{ETC_STAGE_PREFIX}legacy"));
+        for path in [&other, &legacy] {
+            plant_unrelated_directory(path);
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::copy(&marker, other.join(marker.file_name().unwrap())).unwrap();
+        // Keep the old inode allocated. The new payload has the same name.
+        fs::rename(dir.path().join("etc"), temp.path().join("saved")).unwrap();
+        plant_unrelated_directory(dir.path());
+        drop(lock);
+        remove_abandoned_etc_stages(temp.path());
+        assert_unrelated_directory_intact(&legacy);
+        assert_unrelated_directory_intact(&other);
+        assert_unrelated_directory_intact(dir.path());
+    }
+
+    #[test]
+    fn the_stage_marker_is_outside_the_payload_and_must_be_intact_on_drop() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let stage = stage_in(temp.path(), &sandbox_etc(sandbox.path()));
+        let root = stage._dir.path().to_path_buf();
+        let marker = stage_marker(&root, &stage._lock).unwrap();
+        assert!(!stage.stage.join(marker.file_name().unwrap()).exists());
+        fs::write(marker, b"invalid").unwrap();
+        drop(stage);
+        remove_abandoned_etc_stages(temp.path());
+        assert_eq!(fs::read(root.join("etc/group")).unwrap(), b"FROZEN_GROUP");
+    }
+
+    // (g) A stage whose run is gone -- killed by SIGKILL, so no `Drop` ran --
+    // is left unlocked, maybe half built, with read-only directories. The next
+    // stage made beside it removes it.
+    #[test]
+    fn an_abandoned_etc_stage_is_removed_by_the_next_stage_beside_it() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let etc = sandbox_etc(sandbox.path());
+        let temp = tempfile::tempdir().unwrap();
+        let abandoned = abandoned_stage(temp.path());
+        let deep = abandoned.join("etc/pki/tls");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("cert.pem"), b"CERT").unwrap();
+        fs::set_permissions(&deep, fs::Permissions::from_mode(0o555)).unwrap();
+        let next = stage_in(temp.path(), &etc);
+        let leaked = etc_stage_leaked(abandoned);
+        assert!(
+            leaked.is_none(),
+            "an abandoned staged /etc outlived the next stage beside it: {leaked:?}"
+        );
+        assert_eq!(
+            fs::read(next.file(Path::new("group"))).unwrap(),
+            b"FROZEN_GROUP"
+        );
+        let root = next._dir.path().to_path_buf();
+        drop(next);
+        assert_eq!(etc_stage_leaked(root), None);
+    }
+
+    // (g2) Where the temp directory's filesystem is not one Hermit knows is
+    // local, NFS above all, where a directory's lock stays on the host that
+    // took it, no stage is removed, and the note says why. The type is given
+    // ([`remove_abandoned_etc_stages_on`]): a test cannot mount NFS.
+    #[test]
+    fn abandoned_etc_stages_on_a_filesystem_not_known_local_are_left_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let abandoned = abandoned_stage(temp.path());
+        for (kind, named) in [
+            (Ok(libc::NFS_SUPER_MAGIC), "statfs type 0x6969"),
+            (Ok(libc::SMB_SUPER_MAGIC), "statfs type 0x517b"),
+            // A type Hermit does not know.
+            (Ok(0x0123_4567), "statfs type 0x1234567"),
+            (
+                Err(io::Error::from_raw_os_error(libc::EACCES)),
+                "could not be read",
+            ),
+        ] {
+            remove_abandoned_etc_stages_on(temp.path(), &kind);
+            assert!(
+                abandoned.join("etc").is_dir(),
+                "{kind:?}: a stage was removed where its lock may not reach every run"
+            );
+            let note = stage_sweep_skipped(temp.path(), &kind)
+                .unwrap_or_else(|| panic!("{kind:?}: no note says why the stages stay"));
+            assert!(
+                note.starts_with("hermit: note: not removing staged guest /etc directories")
+                    && note.contains(&temp.path().display().to_string())
+                    && note.contains(named),
+                "{kind:?}: {note}"
+            );
+        }
+    }
+
+    // (g3) On each local filesystem the same abandoned stage is removed (the
+    // type given, as in (g2)), and this host's temp directory, where the other
+    // stage tests run, is on one: elsewhere they could not pass, and this
+    // says why.
+    #[test]
+    fn abandoned_etc_stages_on_each_local_filesystem_are_removed() {
+        for kind in LOCAL_STAGE_FILESYSTEMS {
+            let temp = tempfile::tempdir().unwrap();
+            let abandoned = abandoned_stage(temp.path());
+            assert_eq!(
+                stage_sweep_skipped(temp.path(), &Ok(kind)),
+                None,
+                "{kind:#x}"
+            );
+            remove_abandoned_etc_stages_on(temp.path(), &Ok(kind));
+            assert!(
+                !abandoned.exists(),
+                "{kind:#x}: an abandoned stage stayed on a local filesystem"
+            );
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let kind = filesystem_type(temp.path());
+        assert_eq!(
+            stage_sweep_skipped(temp.path(), &kind),
+            None,
+            "this host's temp directory is not on a filesystem Hermit knows is local \
+             ({kind:?}), so the stage tests that make stages in it cannot pass here"
+        );
+    }
+
+    // (g4) Where the sweep does not run, its note waits for a stage of this
+    // user's to talk about: none for an empty directory, a link or a file
+    // named like a stage; one for a directory named like one.
+    #[test]
+    fn the_note_on_a_filesystem_not_known_local_waits_for_a_stage_of_this_user() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(
+            !holds_a_stage_of_this_user(temp.path()),
+            "an empty directory"
+        );
+        let target = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(
+            target.path(),
+            temp.path().join(format!("{ETC_STAGE_PREFIX}link")),
+        )
+        .unwrap();
+        fs::write(temp.path().join(format!("{ETC_STAGE_PREFIX}file")), b"").unwrap();
+        assert!(
+            !holds_a_stage_of_this_user(temp.path()),
+            "a link and a file named like stages"
+        );
+        fs::create_dir(temp.path().join(format!("{ETC_STAGE_PREFIX}left"))).unwrap();
+        assert!(
+            holds_a_stage_of_this_user(temp.path()),
+            "a stage of this user's"
+        );
+    }
+
+    // (h) A stage its run still holds stays, whole, when another stage is
+    // made beside it; each run's own guard removes its own.
+    #[test]
+    fn a_held_etc_stage_is_kept_by_the_next_stage_beside_it() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let etc = sandbox_etc(sandbox.path());
+        let temp = tempfile::tempdir().unwrap();
+        let first = stage_in(temp.path(), &etc);
+        let second = stage_in(temp.path(), &etc);
+        for stage in [&first, &second] {
+            let name = stage._dir.path().file_name().unwrap().to_owned();
+            assert!(
+                name.as_bytes().starts_with(ETC_STAGE_PREFIX.as_bytes()),
+                "a stage is named {name:?}, which the removal of abandoned stages misses"
+            );
+        }
+        assert_eq!(
+            fs::read(first.file(Path::new("group"))).unwrap(),
+            b"FROZEN_GROUP",
+            "a stage its run still holds was removed by the next stage beside it"
+        );
+        let roots = [
+            first._dir.path().to_path_buf(),
+            second._dir.path().to_path_buf(),
+        ];
+        drop(first);
+        drop(second);
+        for root in roots {
+            assert_eq!(etc_stage_leaked(root), None);
+        }
+    }
+
+    // (i) Only directories are removed: a symbolic link named like a stage is
+    // neither followed nor removed.
+    #[test]
+    fn a_link_named_like_an_etc_stage_is_left_alone() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let etc = sandbox_etc(sandbox.path());
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("kept"), b"KEPT").unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let link = temp.path().join(format!("{ETC_STAGE_PREFIX}link"));
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        let next = stage_in(temp.path(), &etc);
+        assert_eq!(fs::read(outside.path().join("kept")).unwrap(), b"KEPT");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        drop(next);
+    }
+
+    // (j) What decides whether a locked directory is still the one at its
+    // path: removed, or removed and made again, it is not. (While the old one
+    // is held open its inode stays allocated, so the new one has another.)
+    #[test]
+    fn a_removed_or_remade_directory_is_not_the_one_held_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("dir");
+        fs::create_dir(&path).unwrap();
+        let open = File::open(&path).unwrap();
+        assert!(names_open_directory(&path, &open));
+        fs::remove_dir(&path).unwrap();
+        assert!(!names_open_directory(&path, &open));
+        fs::create_dir(&path).unwrap();
+        assert!(!names_open_directory(&path, &open));
+    }
+
+    // (k) Runs starting side by side in one temp directory each remove the
+    // abandoned stages there as they make their own: every run gets a stage,
+    // no run loses the one it holds while the others sweep beside it (each
+    // thread checks its previous stage after making the next), and none is
+    // left behind.
+    #[test]
+    fn stages_made_side_by_side_keep_their_own_and_leave_none() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let etc = sandbox_etc(sandbox.path());
+        let temp = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| {
+                    let mut held: Option<EtcStage> = None;
+                    for _ in 0..20 {
+                        let next = stage_in(temp.path(), &etc);
+                        for stage in held.iter().chain([&next]) {
+                            assert_eq!(
+                                fs::read(stage.file(Path::new("group"))).unwrap(),
+                                b"FROZEN_GROUP",
+                                "a stage its run held was removed beside it"
+                            );
+                        }
+                        held = Some(next);
+                    }
+                });
+            }
+        });
+        let left: Vec<_> = fs::read_dir(temp.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        assert!(left.is_empty(), "stages were left behind: {left:?}");
+    }
+
+    // (l) How often a new stage's directory is lost to another run's removal
+    // in the moment before its lock, measured where it happens most: 32 runs
+    // at once in one temp directory, each removing the abandoned stages
+    // there and then taking a new directory, 200 times. No attempt may come
+    // near the bound ([`ETC_STAGE_ATTEMPTS`]); the count is printed for the
+    // bound's record.
+    #[test]
+    fn lost_stage_attempts_stay_far_below_the_bound() {
+        let temp = tempfile::tempdir().unwrap();
+        let worst = std::sync::atomic::AtomicUsize::new(0);
+        let total = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..32 {
+                scope.spawn(|| {
+                    for _ in 0..200 {
+                        remove_abandoned_etc_stages(temp.path());
+                        let (dir, lock, lost) = locked_etc_stage_dir_planted(
+                            temp.path(),
+                            ETC_STAGE_PREFIX,
+                            &mut |_, _| {},
+                        )
+                        .unwrap();
+                        worst.fetch_max(lost, Ordering::Relaxed);
+                        total.fetch_add(lost, Ordering::Relaxed);
+                        drop(EtcStage {
+                            stage: dir.path().join("etc"),
+                            _dir: dir,
+                            _frozen: Vec::new(),
+                            _lock: lock,
+                        });
+                    }
+                });
+            }
+        });
+        let (worst, total) = (worst.into_inner(), total.into_inner());
+        eprintln!("lost stage attempts: {total} in 6400 stages, at most {worst} for one stage");
+        assert!(
+            worst < ETC_STAGE_ATTEMPTS / 2,
+            "a stage lost {worst} attempts of its {ETC_STAGE_ATTEMPTS}"
+        );
+    }
+
+    /// What [`planted_attempts`] returns: the temp directory it used (kept
+    /// alive), each new stage directory in the order it was made, and the
+    /// outcome.
+    type Planted = (
+        tempfile::TempDir,
+        Vec<PathBuf>,
+        Result<(tempfile::TempDir, File, usize), Error>,
+    );
+
+    /// One locked_etc_stage_dir_planted call in a fresh temp directory, with
+    /// `plant` run at each step of each attempt, given the attempt's index.
+    fn planted_attempts(mut plant: impl FnMut(usize, AttemptStep, &Path)) -> Planted {
+        let temp = tempfile::tempdir().unwrap();
+        let mut seen: Vec<PathBuf> = Vec::new();
+        let outcome =
+            locked_etc_stage_dir_planted(temp.path(), ETC_STAGE_PREFIX, &mut |step, dir| {
+                if step == AttemptStep::Made {
+                    seen.push(dir.to_path_buf());
+                }
+                plant(seen.len() - 1, step, dir);
+            });
+        (temp, seen, outcome)
+    }
+
+    // (m) The attempts another run takes in the moment before their lock, each
+    // way it can take one, planted: the new run makes another and keeps it;
+    // a directory it lost is left to whoever took it.
+    #[test]
+    fn a_new_stage_removed_before_it_is_opened_is_made_again() {
+        let (_temp, seen, outcome) = planted_attempts(|attempt, step, dir| {
+            if attempt == 0 && step == AttemptStep::Made {
+                fs::remove_dir(dir).unwrap();
+            }
+        });
+        let (dir, lock, lost) = outcome.unwrap();
+        assert_eq!((lost, seen.len()), (1, 2));
+        assert!(!seen[0].exists());
+        assert_eq!(dir.path(), seen[1]);
+        assert!(names_open_directory(dir.path(), &lock));
+        let other = File::open(dir.path()).unwrap();
+        assert!(
+            flock(&other, libc::LOCK_EX | libc::LOCK_NB).is_err(),
+            "the stage this run kept is not locked"
+        );
+    }
+
+    #[test]
+    fn a_stage_replaced_before_open_is_never_adopted() {
+        let (_temp, seen, outcome) = planted_attempts(|attempt, step, dir| {
+            if attempt == 0 && step == AttemptStep::Made {
+                fs::rename(dir, dir.with_file_name("moved")).unwrap();
+                plant_unrelated_directory(dir);
+            }
+        });
+        let (dir, _lock, lost) = outcome.unwrap();
+        assert_eq!((lost, seen.len()), (1, 2));
+        assert_eq!(dir.path(), seen[1]);
+        assert_unrelated_directory_intact(&seen[0]);
+    }
+
+    #[test]
+    fn a_new_stage_another_run_holds_is_left_to_it() {
+        let mut holder = None;
+        let (_temp, seen, outcome) = planted_attempts(|attempt, step, dir| {
+            if attempt == 0 && step == AttemptStep::Opened {
+                let held = File::open(dir).unwrap();
+                flock(&held, libc::LOCK_EX).unwrap();
+                holder = Some(held);
+            }
+        });
+        let (dir, _lock, lost) = outcome.unwrap();
+        assert_eq!((lost, seen.len()), (1, 2));
+        assert!(
+            seen[0].is_dir(),
+            "the held directory was removed by its path"
+        );
+        assert_eq!(dir.path(), seen[1]);
+        drop(holder);
+        fs::remove_dir(&seen[0]).unwrap();
+    }
+
+    #[test]
+    fn a_new_stage_remade_before_its_lock_is_not_taken() {
+        let (_temp, seen, outcome) = planted_attempts(|attempt, step, dir| {
+            if attempt == 0 && step == AttemptStep::Opened {
+                fs::remove_dir(dir).unwrap();
+                fs::create_dir(dir).unwrap();
+            }
+        });
+        let (dir, _lock, lost) = outcome.unwrap();
+        assert_eq!((lost, seen.len()), (1, 2));
+        assert!(
+            seen[0].is_dir(),
+            "the directory made again by another run was removed by its path"
+        );
+        assert_eq!(dir.path(), seen[1]);
+        fs::remove_dir(&seen[0]).unwrap();
+    }
+
+    #[test]
+    fn a_stage_every_attempt_of_which_is_lost_is_refused_by_name() {
+        let (temp, seen, outcome) = planted_attempts(|_, step, dir| {
+            if step == AttemptStep::Made {
+                fs::remove_dir(dir).unwrap();
+            }
+        });
+        let error = format!("{:#}", outcome.expect_err("every attempt was lost"));
+        assert_eq!(seen.len(), ETC_STAGE_ATTEMPTS);
+        assert!(
+            error.contains(&format!(
+                "Failed to create the private staged guest /etc in {}",
+                temp.path().display()
+            )) && error.contains(&format!("each of the {ETC_STAGE_ATTEMPTS} directories")),
+            "{error}"
+        );
+    }
+
+    // (n) A stage a guest that hermit execs may outlive hermit with is never
+    // removed by another run, even with its lock free: it takes another name.
+    #[test]
+    fn a_stage_an_execd_guest_may_use_is_never_removed_by_another_run() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let etc = sandbox_etc(sandbox.path());
+        let temp = tempfile::tempdir().unwrap();
+        let unswept = stage_of(temp.path(), &etc, StageUsers::HermitAndExecdGuest);
+        let name = unswept._dir.path().file_name().unwrap().to_owned();
+        assert!(
+            name.as_bytes()
+                .starts_with(ETC_STAGE_UNSWEPT_PREFIX.as_bytes())
+        );
+        assert!(!name.as_bytes().starts_with(ETC_STAGE_PREFIX.as_bytes()));
+        // One whose hermit was killed: no lock, never removed.
+        let orphaned = temp
+            .path()
+            .join(format!("{ETC_STAGE_UNSWEPT_PREFIX}killed"));
+        fs::create_dir_all(orphaned.join("etc")).unwrap();
+        drop(stage_in(temp.path(), &etc));
+        assert!(orphaned.join("etc").is_dir());
+        fs::remove_dir_all(&orphaned).unwrap();
+        drop(unswept);
+    }
+
+    // (o) The guard's own stage gone is reported, since a held stage removed
+    // by another process is what the lock exists to prevent; an abandoned
+    // stage another run removed first is not.
+    #[test]
+    fn a_held_stage_found_gone_is_reported() {
+        let temp = tempfile::tempdir().unwrap();
+        let (dir, lock) = locked_etc_stage_dir(temp.path(), ETC_STAGE_PREFIX).unwrap();
+        let gone = dir.path();
+        fs::rename(gone, temp.path().join("moved")).unwrap();
+        assert!(remove_etc_stage(gone, &lock, IfGone::Report, |_| {}));
+        assert!(!remove_etc_stage(gone, &lock, IfGone::Quiet, |_| {}));
     }
 
     // (f) Only a directory whose owner lacks read, write or search is changed.

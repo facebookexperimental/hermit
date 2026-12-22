@@ -15,13 +15,13 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use procfs::process::Process;
-use rand::Rng;
 use reverie::BackendCapabilities;
 use reverie::Error;
 use reverie::GlobalRPC;
 use reverie::Guest;
 use reverie::Pid;
 use reverie::Stack;
+use reverie::Tool;
 use reverie::syscalls;
 use reverie::syscalls::Addr;
 use reverie::syscalls::AddrMut;
@@ -37,20 +37,24 @@ use tracing::debug;
 use tracing::error;
 use tracing::info;
 use tracing::trace;
+use zerocopy::FromBytes;
+use zerocopy::Immutable;
+use zerocopy::IntoBytes;
 
 use crate::SharedMemoryObjectId;
 use crate::config::BlockingMode;
 use crate::config::Config;
 use crate::config::SchedHeuristic;
 use crate::memory::MemoryMetadata;
-use crate::record_or_replay::RecordOrReplay;
 use crate::resources::ExternalOpId;
 use crate::resources::Permission;
 use crate::resources::ResourceID;
 use crate::resources::Resources;
+use crate::run_mode::RunMode;
 use crate::scheduler::FutexSignalWatch;
 use crate::scheduler::HostTimedSignalScope;
 use crate::scheduler::SchedValue;
+use crate::scheduler::expiry_log::ExpiryKind;
 use crate::scheduler::pid_namespaces::GuestPidAnswer;
 use crate::syscalls::guest_siginfo::GuestSiginfo;
 use crate::syscalls::helpers::NonblockableSyscall;
@@ -65,6 +69,8 @@ use crate::syscalls::pi_futex::PiFutexState;
 use crate::syscalls::pi_futex::PiHandOver;
 use crate::syscalls::pi_futex::UnlockPiStep;
 use crate::syscalls::robust_list;
+use crate::syscalls::time::HostClock;
+use crate::syscalls::time::HostClockReadings;
 use crate::tool_global::FutexAction;
 use crate::tool_global::GlobalState;
 use crate::tool_global::ResumeStatus;
@@ -101,6 +107,8 @@ use crate::types::ExactChildWaitState;
 use crate::types::FutexID;
 use crate::types::LogicalTime;
 use crate::types::SigWrapper;
+use crate::r#unsafe::ReportedUsage;
+use crate::r#unsafe::write_rusage;
 
 #[path = "affinity.rs"]
 mod affinity;
@@ -110,6 +118,21 @@ mod emulated_waitid;
 // Preserve the historical Detcore ABI while hiding the host's configured CPU
 // count. This represents one virtual CPU in a fixed 128-bit kernel mask.
 pub(crate) const VIRTUAL_CPUSET_BYTES: usize = 16;
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(D133765135): fixed guest page size for clone3 bounds.
+/// The guest's page size for the `clone3` size bound Linux applies in
+/// `copy_clone_args_from_user` (`usize > PAGE_SIZE` is `E2BIG`,
+/// kernel/fork.c:2768-2769 at v6.17): fixed at 4096 on x86_64, as
+/// Detcore's other guest-page sizing spells it (for example the
+/// `PAGE` constants in `detcore/src/lib.rs` and
+/// `syscalls/namespace.rs`), never the host's
+/// `sysconf(_SC_PAGESIZE)`, which no guest-visible clone3 decision
+/// may consult. Every clone3 size bound in this file uses it:
+/// `clone3_set_tid_refusal` here. The one read of a clone3's
+/// arguments (`chosen_ids::read_clone_args`) sizes its own bound
+/// from the runtime page, as the kernel that runs the call does.
+const GUEST_PAGE_SIZE: usize = 4096;
 
 const IOPRIO_WHO_PROCESS: libc::c_int = 1;
 const IOPRIO_WHO_PGRP: libc::c_int = 2;
@@ -443,6 +466,7 @@ struct WaitidSigchldFields {
 #[repr(C)]
 union WaitidSiginfoFields {
     _alignment: *mut libc::c_void,
+    #[allow(dead_code)]
     sigchld: WaitidSigchldFields,
 }
 
@@ -460,53 +484,89 @@ fn waitid_code_is_termination(code: libc::c_int) -> bool {
     matches!(code, libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED)
 }
 
-fn canonicalize_waitid_siginfo(info: &mut libc::siginfo_t) {
-    debug_assert!(
-        std::mem::size_of::<WaitidSiginfoHead>() <= std::mem::size_of::<libc::siginfo_t>()
-    );
-    // SAFETY: Linux siginfo_t starts with three c_int fields followed by a
-    // pointer-aligned union. Its SIGCHLD member is pid, uid, status, utime,
-    // and stime in that order. The local repr(C) mirror changes only the two
-    // host CPU-accounting fields and preserves the kernel-populated event.
-    let sigchld = unsafe {
-        &mut (*(info as *mut libc::siginfo_t).cast::<WaitidSiginfoHead>())
-            .fields
-            .sigchld
+// Stack::reserve panics on overflow. All the waitid allocations are whole
+// words. The blocking form also pushes two signal masks and an action.
+fn waitid_fits(stack: &impl Stack, blocking: bool) -> bool {
+    let masks = if blocking {
+        2 * size_of::<KernelSigset>() + size_of::<KernelSigaction>()
+    } else {
+        0
     };
-    sigchld.utime = 0;
-    sigchld.stime = 0;
+    stack.capacity().saturating_sub(stack.size()) >= masks + size_of::<GuestSiginfo>()
 }
 
-/// `child` is the task `info_value.si_pid` names (`Detcore::task_of_guest_pid`).
+const WAITID_SCRATCH: &str = "waitid needs writable scratch space to observe child events";
+const WAITID_UNORDERED_POLL: &str =
+    "waitid cannot confirm consumption for a null WNOHANG poll without sequential child tracking";
+
+/// Keep both guest outputs out of all probes. A consuming kernel wait
+/// takes effect before either output can fault, and WNOHANG needs si_pid
+/// even when the caller omitted infop.
+fn waitid_probe(call: syscalls::Waitid, info: AddrMut<GuestSiginfo>) -> syscalls::Waitid {
+    call.with_info(Some(info.cast())).with_rusage(None)
+}
+
+/// Linux kernel/exit.c, SYSCALL_DEFINE5(waitid): six put_user stores in
+/// order. Leave the union padding and all bytes after si_status alone.
+/// The ptrace tool's write_value checks a split scalar before storing.
+fn copy_waitid_info(
+    memory: &mut impl MemoryAccess,
+    call: syscalls::Waitid,
+    info: &GuestSiginfo,
+) -> Result<(), Errno> {
+    use std::mem::offset_of;
+
+    let Some(out) = call.info() else {
+        return Ok(());
+    };
+    const CHILD: usize = offset_of!(WaitidSiginfoHead, fields);
+    let (pid, uid, status) = (info.pid(), info.uid(), info.status());
+    for (offset, word) in [
+        (offset_of!(libc::siginfo_t, si_signo), info.signo()),
+        (offset_of!(libc::siginfo_t, si_errno), info.errno()),
+        (offset_of!(libc::siginfo_t, si_code), info.code()),
+        (CHILD + offset_of!(WaitidSigchldFields, pid), pid),
+        (CHILD + offset_of!(WaitidSigchldFields, uid), uid as i32),
+        (CHILD + offset_of!(WaitidSigchldFields, status), status),
+    ] {
+        let address = out
+            .as_raw()
+            .checked_add(offset)
+            .and_then(AddrMut::from_raw)
+            .ok_or(Errno::EFAULT)?;
+        memory.write_value(address, &word)?;
+    }
+    Ok(())
+}
+
+/// `child` is the task `info_value.pid()` names (`Detcore::task_of_guest_pid`).
 fn finish_waitid_result<T, G>(
     guest: &mut G,
     call: syscalls::Waitid,
     value: i64,
-    mut info_value: libc::siginfo_t,
+    mut info_value: GuestSiginfo,
     child: DetPid,
+    consumed: &mut Option<DetPid>,
 ) -> Result<i64, Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
-    // SAFETY: waitid writes either zeroed output or the SIGCHLD siginfo_t
-    // variant, for which libc exposes si_pid.
-    let child_pid = unsafe { info_value.si_pid() };
+    // waitid writes either zeroed output or the SIGCHLD siginfo_t variant.
+    let child_pid = info_value.pid();
     if child_pid != 0 {
-        canonicalize_waitid_siginfo(&mut info_value);
-        guest.memory().write_value(
-            call.info().expect("waitid infop checked before execution"),
-            &info_value,
-        )?;
-        if call.options() & libc::WNOWAIT == 0 && waitid_code_is_termination(info_value.si_code) {
+        if call.options() & libc::WNOWAIT == 0 && waitid_code_is_termination(info_value.code()) {
             guest.thread_state_mut().reap_child_process_cpu_time(child);
+            // Neither output fault undoes the physical reap.
+            *consumed = Some(child);
         }
         if let Some(rusage) = call.rusage() {
             // Host CPU and scheduling counters are not deterministic.
-            let usage: libc::rusage = unsafe { std::mem::zeroed() };
-            guest.memory().write_value(rusage, &usage)?;
+            write_rusage(&mut guest.memory(), rusage, &ReportedUsage::ZERO)?;
         }
     }
+    info_value.clear_cpu_accounting();
+    copy_waitid_info(&mut guest.memory(), call, &info_value)?;
     Ok(value)
 }
 
@@ -621,7 +681,7 @@ pub(super) async fn await_selected_child_cpu_publication<G, T>(
 ) -> Result<(), Error>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     if guest
         .thread_state()
@@ -646,7 +706,7 @@ pub(super) async fn retire_selected_child<G, T>(
 ) -> Result<(), Error>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     guest.thread_state_mut().reap_child_process_cpu_time(child);
     if consume_child_wait(guest, child).await {
@@ -665,7 +725,7 @@ pub(super) async fn complete_selected_emulated_wait4<G, T>(
 ) -> Result<i64, Error>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     await_selected_child_cpu_publication(guest, child, "wait4").await?;
     // Selection already applied `__WNOTHREAD` through the logical owner
@@ -706,7 +766,7 @@ fn signal_is_blocked(mask: &KernelSigset, signal: SigWrapper) -> bool {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable)]
 pub(super) struct KernelSigaction {
     pub(super) handler: u64,
     pub(super) flags: u64,
@@ -772,7 +832,7 @@ pub(crate) fn fatal_default_delivery<G, T>(
 ) -> Option<bool>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match fatal_delivery_observation(guest, signal, may_retire_others) {
         FatalDeliveryObservation::Fatal { may_retire_others } => Some(may_retire_others),
@@ -796,7 +856,7 @@ pub(crate) fn fatal_delivery_observation<G, T>(
 ) -> FatalDeliveryObservation
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let copied = super::signal_shadow::copied_dispositions_for(guest, signal)
         .map(|copied| default_action_ends_process(copied.ignored, copied.caught, signal));
@@ -829,7 +889,7 @@ pub(super) async fn wait_signal_disposition<G, T>(
 ) -> Result<Option<WaitSignalDisposition>, Error>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let ResumeStatus::Signaled(signals) = status else {
         return Ok(None);
@@ -909,7 +969,7 @@ pub(crate) async fn futex_wait_pending_signals<G, T>(
 ) -> KernelSigset
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let pending = without_discarded(guest, state, interrupting & !held, committed).await;
     let sigchld = kernel_sigset_bit(libc::SIGCHLD) & !host_timed;
@@ -949,7 +1009,7 @@ pub(crate) async fn without_discarded<G, T>(
 ) -> KernelSigset
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     use crate::scheduler::discarded_at_send::DiscardedSignalAnswer;
     use crate::scheduler::discarded_at_send::DiscardedSignalControl;
@@ -1446,6 +1506,38 @@ pub(crate) fn keep_status_files_open() {
     status_files::enable();
 }
 
+/// The raw bytes of a process's or thread's `/proc` status file, read
+/// through the kept-descriptor cache (`status_files`): only the handle
+/// is cached, bounded at that cache's capacity with the plain path read
+/// beyond it, and every call preads the current contents from offset 0,
+/// so no guest-visible state can go stale. A kept file stays bound to
+/// the task's `struct pid` (Linux `fs/proc/base.c` `proc_single_show`
+/// renders that task on every read): across an ordinary exec it reads
+/// the same task afresh, and across a de_thread takeover
+/// `exchange_tids` (`kernel/pid.c`, called from `fs/exec.c`'s
+/// de_thread) moves that struct pid to the exec'ing thread, so the
+/// held process file reads the new leader exactly as a fresh open
+/// would, while the file for the exec'ing thread's old tid follows
+/// that struct pid to the replaced leader and reads `ESRCH` once it
+/// is released, so it is dropped. `None` when the file cannot be
+/// read.
+/// Callers that must refuse where guest thread IDs do not name host
+/// tasks check [`host_signal_state_reads_refused`] themselves, as
+/// before.
+pub(crate) fn read_proc_status(pid: Pid, tid: Option<Pid>) -> Option<Vec<u8>> {
+    match tid {
+        Some(tid) => status_files::read(pid, tid).ok(),
+        None => status_files::read_process(pid).ok(),
+    }
+}
+
+/// Whether a status file for thread `tid` of process `pid` is kept open
+/// now, for a test to prove a read went through the cache.
+#[cfg(test)]
+pub(crate) fn status_file_kept_for_test(pid: Pid, tid: Pid) -> bool {
+    status_files::keeps(pid, tid)
+}
+
 /// `/proc/<pid>/task/<tid>/status`, kept open per traced thread, so that a
 /// signal-state read is one pread(2) at offset 0 rather than an open(2),
 /// read(2) and close(2). A gated wait reads its thread's state at every turn,
@@ -1456,12 +1548,19 @@ pub(crate) fn keep_status_files_open() {
 /// inherited-terminal poll tests of hermit-cli/tests/external_signal_interrupt.rs
 /// spend six times their ordinary system CPU.
 ///
-/// An open procfs task file stays bound to the task it was opened for: after
-/// that thread exits it reads ESRCH, never a later task given the same TID. So
-/// a failed read drops the entry and opens the path once more, which reads
+/// An open procfs task file stays bound to the task's `struct pid`: after
+/// that task is released it reads ESRCH, never a later task given the same
+/// number (a reused number gets a new `struct pid`; Linux `kernel/pid.c`).
+/// So a failed read drops the entry and opens the path once more, which reads
 /// exactly what reading the path did before this cache. At most `CAPACITY`
-/// files are kept, so a guest with many threads cannot exhaust Hermit's own
-/// descriptors; past that, reads open the path as before.
+/// map-owned files are kept; that is the whole resource guarantee. It rests
+/// on Hermit's own descriptor limit leaving that much headroom (the usual
+/// soft limit is far above 256): under a descriptor limit already nearly
+/// exhausted by other files, an open can still fail EMFILE, which these
+/// readers report exactly as the same open failing did before the cache
+/// (ESRCH here, then each caller's existing unreadable-state handling), and
+/// no entry is retained from a failed open. Past capacity, reads open the
+/// path as before.
 ///
 /// Files are kept only once `enable` has run in the process, which Hermit's
 /// own binary does at startup ([`keep_status_files_open`]). Where Detcore runs
@@ -1541,39 +1640,108 @@ mod status_files {
         Ok(bytes)
     }
 
-    /// Thread `tid`'s status file bytes. `ESRCH` when it cannot be read, as
-    /// when the path could not be read before this cache.
-    pub(super) fn read(pid: Pid, tid: Pid) -> Result<Vec<u8>, Errno> {
-        if !enabled() {
-            let path = format!("/proc/{}/task/{}/status", pid.as_raw(), tid.as_raw());
-            return std::fs::read(path).map_err(|_| Errno::ESRCH);
+    #[cfg(test)]
+    thread_local! {
+        /// A test-only capacity override, so a test can prove the
+        /// beyond-capacity fallback without keeping `CAPACITY` files.
+        static CAPACITY_FOR_TEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    fn capacity() -> usize {
+        #[cfg(test)]
+        if let Some(capacity) = CAPACITY_FOR_TEST.with(|capacity| capacity.get()) {
+            return capacity;
         }
-        let key = (pid.as_raw(), tid.as_raw());
+        CAPACITY
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_capacity_for_test(capacity: Option<usize>) {
+        CAPACITY_FOR_TEST.with(|cell| cell.set(capacity));
+    }
+
+    /// Which status file to read, constructed as a path only when the
+    /// caller actually opens it: a cache hit formats no path and so
+    /// allocates nothing beyond the status bytes themselves.
+    enum StatusFile {
+        Thread(Pid, Pid),
+        Process(Pid),
+    }
+
+    impl StatusFile {
+        /// The kept entry's key: thread files by `(pid, tid)`, the
+        /// process file by `(pid, 0)`, a sentinel tid no thread has.
+        fn key(&self) -> (i32, i32) {
+            match self {
+                StatusFile::Thread(pid, tid) => (pid.as_raw(), tid.as_raw()),
+                StatusFile::Process(pid) => (pid.as_raw(), 0),
+            }
+        }
+
+        fn path(&self) -> String {
+            match self {
+                StatusFile::Thread(pid, tid) => {
+                    format!("/proc/{}/task/{}/status", pid.as_raw(), tid.as_raw())
+                }
+                StatusFile::Process(pid) => format!("/proc/{}/status", pid.as_raw()),
+            }
+        }
+    }
+
+    /// The status file `file`, kept under its key when keeping is
+    /// enabled and the cache has room; a plain path read otherwise.
+    /// A kept file that no longer reads is dropped and the path is
+    /// opened once more, exactly as reading the path did before.
+    fn read_key(file: StatusFile) -> Result<Vec<u8>, Errno> {
+        if !enabled() {
+            return std::fs::read(file.path()).map_err(|_| Errno::ESRCH);
+        }
+        let key = file.key();
         let kept = open().get(&key).cloned();
-        if let Some(file) = kept {
-            if let Ok(bytes) = read_whole(&file)
+        if let Some(kept_file) = kept {
+            if let Ok(bytes) = read_whole(&kept_file)
                 && !bytes.is_empty()
             {
                 return Ok(bytes);
             }
             open().remove(&key);
         }
-        let path = format!("/proc/{}/task/{}/status", key.0, key.1);
-        let file = File::open(path).map_err(|_| Errno::ESRCH)?;
-        let bytes = read_whole(&file).map_err(|_| Errno::ESRCH)?;
+        let opened = File::open(file.path()).map_err(|_| Errno::ESRCH)?;
+        let bytes = read_whole(&opened).map_err(|_| Errno::ESRCH)?;
         let mut files = open();
-        if files.len() < CAPACITY {
-            files.insert(key, Arc::new(file));
+        if files.len() < capacity() {
+            files.insert(key, Arc::new(opened));
         }
         Ok(bytes)
     }
 
-    /// Drop every kept file of thread `tid`.
+    /// Thread `tid`'s status file bytes. `ESRCH` when it cannot be read, as
+    /// when the path could not be read before this cache.
+    pub(super) fn read(pid: Pid, tid: Pid) -> Result<Vec<u8>, Errno> {
+        read_key(StatusFile::Thread(pid, tid))
+    }
+
+    /// Process `pid`'s own status file bytes (`/proc/<pid>/status`, its
+    /// leader's), kept under the sentinel tid 0, which no thread has.
+    pub(super) fn read_process(pid: Pid) -> Result<Vec<u8>, Errno> {
+        read_key(StatusFile::Process(pid))
+    }
+
+    /// Drop every kept file of thread `tid`, and the process entry keyed
+    /// by it when `tid` is that process's leader. The process drop is
+    /// not what makes a de_thread takeover correct: `exchange_tids`
+    /// (Linux `kernel/pid.c`, from `fs/exec.c`'s de_thread) moves the
+    /// leader's `struct pid` to the exec'ing thread, so the held process
+    /// file already reads the new leader exactly as a fresh open would;
+    /// dropping on the old leader's exit hook simply retires the entry
+    /// with its thread entries.
     pub(super) fn forget(tid: Pid) {
         if !enabled() {
             return;
         }
-        open().retain(|&(_, kept_tid), _| kept_tid != tid.as_raw());
+        open().retain(|&(kept_pid, kept_tid), _| {
+            kept_tid != tid.as_raw() && !(kept_tid == 0 && kept_pid == tid.as_raw())
+        });
     }
 
     /// How many files are kept open now.
@@ -1787,6 +1955,30 @@ mod restarts_woken_calls_tests {
             );
         }
     }
+
+    /// The rows for which that predicate holds today, by name. The
+    /// Interruptible entry check's held-set reasoning
+    /// (`entry_pending_interrupts`) is audited only for these rows: a
+    /// future backend that makes the predicate hold fails here until its
+    /// signal-delivery ownership is audited the same way (seat N3).
+    #[test]
+    fn only_the_audited_rows_restart_only_through_erestartsys() {
+        use reverie::BackendCapabilities as Caps;
+        for (name, caps, expected) in [
+            ("PTRACE", Caps::PTRACE, false),
+            ("E9PATCH", Caps::E9PATCH, false),
+            ("LITEINST_IN_GUEST", Caps::LITEINST_IN_GUEST, false),
+            ("SABRE", Caps::SABRE, false),
+            ("DBT", Caps::DBT, false),
+            ("KVM", Caps::KVM, true),
+        ] {
+            assert_eq!(
+                super::restarts_woken_calls_only_through_erestartsys(&caps),
+                expected,
+                "{name}"
+            );
+        }
+    }
 }
 
 /// The errno for a backend's answer that names no signal sets: the errno it
@@ -1807,7 +1999,7 @@ pub(crate) fn signal_sets_errno(error: reverie::FactError) -> Errno {
 fn backend_signal_state_of_caller<G, T>(guest: &G) -> Option<Result<KernelSignalState, Errno>>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     backend_signal_state_of(guest, guest.tid())
 }
@@ -1820,7 +2012,7 @@ where
 fn backend_signal_state_of<G, T>(guest: &G, tid: Pid) -> Option<Result<KernelSignalState, Errno>>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     reads_signal_state_from_backend(&guest.config().backend).then(|| {
         guest
@@ -1843,7 +2035,7 @@ pub(crate) fn read_guest_task_signal_state<G, T>(
 ) -> Result<KernelSignalState, Errno>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     backend_signal_state_of(guest, tid).unwrap_or_else(|| read_thread_signal_state(pid, tid))
 }
@@ -1859,7 +2051,7 @@ pub(crate) fn read_guest_group_wait_signal_state<G, T>(
 ) -> Result<KernelSignalState, Error>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match backend_signal_state_of_caller(guest) {
         None => read_wait_signal_state(guest.pid(), guest.tid()),
@@ -1892,7 +2084,7 @@ fn backend_wait_answer(
 pub(crate) fn read_guest_signal_state<G, T>(guest: &G) -> Result<KernelSignalState, Errno>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     backend_signal_state_of_caller(guest)
         .unwrap_or_else(|| read_kernel_signal_state(guest.pid(), guest.tid()))
@@ -1905,7 +2097,7 @@ where
 pub(crate) fn read_guest_thread_signal_state<G, T>(guest: &G) -> Result<KernelSignalState, Errno>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     backend_signal_state_of_caller(guest)
         .unwrap_or_else(|| read_thread_signal_state(guest.pid(), guest.tid()))
@@ -1919,7 +2111,7 @@ where
 pub(crate) fn read_guest_wait_signal_state<G, T>(guest: &G) -> Result<KernelSignalState, Error>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match backend_signal_state_of_caller(guest) {
         None => read_thread_wait_signal_state(guest.pid(), guest.tid()),
@@ -2008,7 +2200,7 @@ pub(super) async fn block_signals_for_disposition<G, T>(
 ) -> Result<KernelSigset, Error>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let block_signals = syscalls::RtSigprocmask::new()
         .with_how(libc::SIG_SETMASK)
@@ -2034,7 +2226,7 @@ pub(super) async fn restore_signals_after_disposition<G, T>(
 ) -> Result<(), Error>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     if !reads_mask_in_place(guest.config()) {
         let old_mask: Addr<'_, KernelSigset> = old_mask_addr.into();
@@ -2070,7 +2262,7 @@ async fn interrupted_child_wait_result<G, T, S>(
 ) -> Result<i64, Error>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
     S: SyscallInfo,
 {
     if !guest
@@ -2108,6 +2300,92 @@ fn guest_fd_status_flags(pid: Pid, fd: libc::c_int) -> Result<libc::c_int, Errno
         .map(str::trim)
         .ok_or(Errno::EINVAL)?;
     libc::c_int::from_str_radix(flags, 8).map_err(|_| Errno::EINVAL)
+}
+
+/// What a `waitid(P_PIDFD)` descriptor names, retained at entry: the
+/// pidfd's process, held for the wait's whole duration so a later close or
+/// reuse of the guest's descriptor number cannot change what is waited
+/// for, as Linux's held struct pid reference preserves it (`kernel_waitid`,
+/// kernel/exit.c). Classifies as `emulated_waitid::pidfd_target` does for
+/// the emulated path, except that the process is held by its number and the
+/// incarnation that number had when the pidfd was created
+/// (`DetFd::pidfd_identity`), so a pidfd without that incarnation is unknown
+/// here.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RetainedPidfdWait {
+    /// The process the pidfd names, the incarnation its number had when the
+    /// pidfd was created, and whether its description is nonblocking.
+    Process {
+        target: DetPid,
+        incarnation: u32,
+        nonblocking: bool,
+    },
+    /// Linux answers EBADF.
+    NotPidfd,
+    /// Detcore cannot tell what the descriptor names; the reason says why.
+    Unknown(&'static str),
+}
+
+fn retained_pidfd_wait(
+    ty: crate::fd::FdType,
+    identity: Option<(DetPid, u32)>,
+    status_flags: libc::c_int,
+    blocking_mode_unknown: bool,
+) -> RetainedPidfdWait {
+    use crate::fd::FdType;
+    match ty {
+        FdType::Pidfd => match identity {
+            None => RetainedPidfdWait::Unknown(
+                "it is a pidfd whose process Detcore did not record with its incarnation",
+            ),
+            Some(_) if blocking_mode_unknown => {
+                RetainedPidfdWait::Unknown("Detcore does not know whether the pidfd is nonblocking")
+            }
+            Some((target, incarnation)) => RetainedPidfdWait::Process {
+                target,
+                incarnation,
+                nonblocking: status_flags & libc::O_NONBLOCK != 0,
+            },
+        },
+        FdType::Regular if status_flags & libc::O_PATH == 0 => RetainedPidfdWait::Unknown(
+            "Detcore did not open it as a pidfd and cannot tell whether it is one",
+        ),
+        _ => RetainedPidfdWait::NotPidfd,
+    }
+}
+
+/// ECHILD unless `retained`, the process a `waitid(P_PIDFD)` retained at
+/// entry and the incarnation its number had when the pidfd was created, is
+/// still that process: it exists, a zombie included, and no other task has
+/// been given its number since (`Scheduler::cpu_clock_process`,
+/// `InodePool::incarnation`). Linux's pidfd holds the process's struct pid,
+/// so once the process has been reaped a wait through it answers ECHILD,
+/// even where a new task holds the number (`__do_wait`, kernel/exit.c), and
+/// `sys_waitid` zeroes `info`'s fields on that error, as here. Asked in the
+/// caller's own turn: at entry, after every hand-off, and so before every
+/// scheduler question, pid lookup and injection that names the number.
+/// Nothing is asked where no pidfd is retained.
+async fn check_retained_pidfd<T, G>(
+    guest: &mut G,
+    retained: Option<(DetPid, u32)>,
+    call: syscalls::Waitid,
+) -> Result<(), Error>
+where
+    T: RunMode,
+    G: Guest<Detcore<T>>,
+{
+    let Some((target, incarnation)) = retained else {
+        return Ok(());
+    };
+    if crate::tool_global::cpu_clock_process(guest, target).await == Some((target, incarnation)) {
+        return Ok(());
+    }
+    // The guest's own output, never a probe's scratch siginfo: probes
+    // reserve scratch so a consuming wait can take effect before either
+    // guest output can fault, and that address must not stand in for
+    // this zeroing. A null infop copies nothing.
+    copy_waitid_info(&mut guest.memory(), call, &GuestSiginfo::zeroed())?;
+    Err(Errno::ECHILD.into())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2174,7 +2452,61 @@ fn futex_deadline_clock(futex_op: i32) -> syscalls::ClockId {
     }
 }
 
-fn rebase_absolute_timeout(
+/// The host clocks `Detcore::futex_host_deadline` reads for a futex
+/// `timeout` on the futex's clock `clock` (`futex_deadline_clock`), in the
+/// order it reads them: one `CLOCK_MONOTONIC` read for a relative timeout and
+/// for an absolute `CLOCK_MONOTONIC` one (whose deadline does not use it),
+/// and for an absolute `CLOCK_REALTIME` one a `CLOCK_REALTIME` read and then
+/// a `CLOCK_MONOTONIC` read. [`futex_host_deadline_from`] combines the
+/// readings. Which clock is read second decides which way the time between
+/// the two reads errs: read second, realtime would make the host deadline
+/// early by it, so realtime is read first and the deadline errs late, which
+/// Linux allows (`tests::absolute_realtime_futex_host_deadline_is_never_early`).
+fn futex_host_deadline_reads(
+    timeout: FutexTimeout,
+    clock: syscalls::ClockId,
+) -> &'static [HostClock] {
+    match timeout {
+        FutexTimeout::Relative(_) => &[HostClock::Monotonic],
+        FutexTimeout::Absolute(_) if clock == syscalls::ClockId::CLOCK_MONOTONIC => {
+            &[HostClock::Monotonic]
+        }
+        FutexTimeout::Absolute(_) => &[HostClock::Realtime, HostClock::Monotonic],
+    }
+}
+
+/// The host `CLOCK_MONOTONIC` deadline of a futex wait whose `timeout` is on
+/// the futex's clock `clock`, from the `readings` that
+/// [`futex_host_deadline_reads`] named: a relative timeout adds its duration
+/// to the monotonic reading; an absolute `CLOCK_MONOTONIC` one is its own
+/// deadline, the guest's clock being the host's; an absolute
+/// `CLOCK_REALTIME` one adds the time from the realtime reading to the
+/// deadline to the monotonic reading.
+fn futex_host_deadline_from(
+    timeout: FutexTimeout,
+    clock: syscalls::ClockId,
+    readings: HostClockReadings,
+) -> u64 {
+    let monotonic_now = || {
+        readings
+            .monotonic
+            .expect("futex_host_deadline_reads names CLOCK_MONOTONIC")
+    };
+    match timeout {
+        FutexTimeout::Relative(nanos) => monotonic_now().saturating_add(nanos),
+        FutexTimeout::Absolute(absolute) if clock == syscalls::ClockId::CLOCK_MONOTONIC => {
+            absolute.as_nanos()
+        }
+        FutexTimeout::Absolute(absolute) => {
+            let realtime_now = readings
+                .realtime
+                .expect("futex_host_deadline_reads names CLOCK_REALTIME for a realtime deadline");
+            monotonic_now().saturating_add(absolute.as_nanos().saturating_sub(realtime_now))
+        }
+    }
+}
+
+pub(crate) fn rebase_absolute_timeout(
     deadline: LogicalTime,
     clock_now: LogicalTime,
     logical_now: LogicalTime,
@@ -2197,8 +2529,9 @@ pub(crate) enum FutexDeadline {
     /// The call's own timeout.
     FromCall,
     /// The deadline an interrupted timed futex wait kept for the kernel's restart
-    /// (`RestartBlock`).
-    Restart(Option<LogicalTime>),
+    /// (`RestartBlock`), and its host deadline under `hermit record` with real
+    /// time (`RestartBlock::host_deadline`).
+    Restart(Option<LogicalTime>, Option<u64>),
 }
 
 /// How a sequentialized `sched_yield` yields to the scheduler
@@ -2267,7 +2600,87 @@ fn sched_yield_route(cfg: &Config) -> SchedYieldRoute {
     }
 }
 
-impl<T: RecordOrReplay> Detcore<T> {
+/// Whether a clone (a vfork, when `is_vfork`) draws its child's starting
+/// priority before the clone (`ThreadState::prepare_vfork_child_priority`):
+/// a vfork under chaos, replaying neither preemptions nor a schedule.
+fn draws_vfork_child_priority(cfg: &Config, is_vfork: bool) -> bool {
+    is_vfork
+        && cfg.chaos
+        && cfg.replay_preemptions_from.is_none()
+        && cfg.replay_schedule_from.is_none()
+}
+
+/// A clone's preparation in its parent, made by the run mode's choice
+/// boundary ([`crate::run_mode::ChoiceDraw`]) because it draws a vfork
+/// child's starting priority (`ThreadState::prepare_vfork_child_priority`)
+/// where the run draws one (`draws_vfork_child_priority`). The whole
+/// transaction runs under one borrow of the thread's state: the state
+/// checks, the clone flags and the blocking operation's syscall count, then,
+/// for a vfork, the draw and the pending vfork. (The draw only reads the
+/// thread's state, so the count it reads first is the one it would read
+/// after.) It yields the parent's thread ID and that syscall count, which
+/// names the clone's blocking operation.
+///
+/// It borrows the clone's inputs where they live, in the clone handler (its
+/// `self` among them), rather than copying them in ahead of the
+/// transaction: the transaction then reads each where it uses it, as the
+/// clone code did before the boundary existed, so a clone that is not a
+/// vfork reads none of the vfork's.
+pub(crate) struct ClonePreparation<'a, 'd, T: RunMode> {
+    detcore: &'a &'d Detcore<T>,
+    flags: &'a CloneFlags,
+    is_vfork: &'a bool,
+    child_tid_addr: &'a usize,
+    exit_signal: &'a libc::c_int,
+    user_namespace_owner_may_differ: &'a bool,
+}
+
+impl<T: RunMode, G: Guest<Detcore<T>>> crate::run_mode::ChoiceDraw<T, G>
+    for ClonePreparation<'_, '_, T>
+{
+    type Output = (DetTid, u64);
+
+    fn draws(&self, _guest: &G) -> bool {
+        draws_vfork_child_priority(&self.detcore.cfg, *self.is_vfork)
+    }
+
+    /// Inlined, so that a boundary that draws at once runs the transaction
+    /// as the clone code wrote it, with the thread's state borrowed once.
+    #[inline(always)]
+    fn draw(
+        self,
+        guest: &mut G,
+        _announcement: crate::run_mode::Announcement<T::Choices>,
+    ) -> (DetTid, u64) {
+        let ts = guest.thread_state_mut();
+        assert_eq!(ts.clone_flags, None);
+        assert!(ts.pending_vfork.is_none());
+        ts.clone_flags = Some(*self.flags);
+
+        let parent_dettid = ts.dettid;
+        let sequence = ts.stats.syscall_count;
+        if *self.is_vfork {
+            let child_priority = if draws_vfork_child_priority(&self.detcore.cfg, *self.is_vfork) {
+                Some(ts.prepare_vfork_child_priority())
+            } else {
+                None
+            };
+            ts.pending_vfork = Some(PendingVfork {
+                parent_dettid,
+                op: ExternalOpId::new(parent_dettid, sequence),
+                parent_detpid: ts.detpid.expect("detpid unset"),
+                child_tid_addr: *self.child_tid_addr,
+                flags: *self.flags,
+                exit_signal: *self.exit_signal,
+                child_priority,
+                user_namespace_owner_may_differ: *self.user_namespace_owner_may_differ,
+            });
+        }
+        (parent_dettid, sequence)
+    }
+}
+
+impl<T: RunMode> Detcore<T> {
     async fn futex_timeout_deadline<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -2341,8 +2754,58 @@ impl<T: RecordOrReplay> Detcore<T> {
                 self.futex_timeout_deadline(guest, call.futex_op(), call.timeout())
                     .await
             }
-            FutexDeadline::Restart(deadline) => Ok(deadline),
+            FutexDeadline::Restart(deadline, _) => Ok(deadline),
         }
+    }
+
+    /// Under `hermit record` with real time, and its replay, the host
+    /// deadline of a futex wait whose virtual deadline is `virtual_deadline`:
+    /// a restart keeps its original one; a relative timeout adds its duration
+    /// to one recorded `CLOCK_MONOTONIC` read; an absolute `CLOCK_MONOTONIC`
+    /// one is its own deadline, the guest's clock being the host's; an
+    /// absolute `CLOCK_REALTIME` one converts through a recorded realtime
+    /// read. `None` without a timeout, and outside that mode. The clocks are
+    /// read in [`futex_host_deadline_reads`]'s order and combined by
+    /// [`futex_host_deadline_from`]. A signal that stops a read ends the call
+    /// with the futex's own restart code for a signal
+    /// (`NonblockableSyscall::kernel_restart_errno`) as an interrupted arming
+    /// read maps it (`time::interrupted_arming_errno`): `ERESTARTNOHAND` for
+    /// a timed wait, whose `ERESTART_RESTARTBLOCK` would need the host
+    /// deadline for its restart block, and `ERESTARTNOINTR` for a timed
+    /// `FUTEX_LOCK_PI` or `FUTEX_LOCK_PI2`. `kind` (`Futex` or `Pilock`)
+    /// marks the call where a host deadline is decided
+    /// (`Detcore::mark_host_clock_wait`).
+    async fn futex_host_deadline<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::Futex,
+        deadline: FutexDeadline,
+        virtual_deadline: Option<LogicalTime>,
+        kind: ExpiryKind,
+    ) -> Result<Option<u64>, Error> {
+        if !self.timed_waits_on_host_clock() || virtual_deadline.is_none() {
+            return Ok(None);
+        }
+        if let FutexDeadline::Restart(_, host_deadline) = deadline {
+            if host_deadline.is_some() {
+                self.mark_host_clock_wait(guest, kind);
+            }
+            return Ok(host_deadline);
+        }
+        let Some(timeout) = call.timeout() else {
+            return Ok(None);
+        };
+        let timeout = parse_futex_timeout(call.futex_op(), guest.memory().read_value(timeout)?)?;
+        let clock = futex_deadline_clock(call.futex_op());
+        let readings = self
+            .recorded_host_clocks_arming(
+                guest,
+                futex_host_deadline_reads(timeout, clock),
+                kind,
+                call.kernel_restart_errno(),
+            )
+            .await?;
+        Ok(Some(futex_host_deadline_from(timeout, clock, readings)))
     }
 
     /// Promotes the open file descriptions whose model must stay one copy
@@ -2447,13 +2910,41 @@ impl<T: RecordOrReplay> Detcore<T> {
     }
 
     /// Clone, clone3, fork, vfork system calls
+    ///
+    /// A clone3's `struct clone_args`, and the `set_tid` array it names, are
+    /// read once, first. Linux reads them once too
+    /// (`copy_clone_args_from_user`, kernel/fork.c: the struct, then the
+    /// array) and acts on those copies alone, but the guest's own struct and
+    /// array can change while this call runs, whenever a sibling thread runs
+    /// meanwhile (without sequentialized threads). So every check, record and
+    /// plan below is made from those reads (`Clone3Read`, `SetTidRead`), and
+    /// the call is issued from copies of them, whatever its plan
+    /// (`inject_clone_family`): what Detcore records and checks for the child,
+    /// the flags its initialization consumes and the id the reused-id refusal
+    /// asks about among them, is what the backend runs.
     pub async fn handle_clone_family<G: Guest<Self>>(
         &self,
         guest: &mut G,
         clone_family: syscalls::family::CloneFamily,
     ) -> Result<i64, Error> {
-        if let syscalls::family::CloneFamily::Clone3(clone) = &clone_family
-            && let Some(refusal) = self.clone3_set_tid_refusal(guest, clone).await
+        let (clone3_read, set_tid_read) = match &clone_family {
+            syscalls::family::CloneFamily::Clone3(clone) => {
+                let memory = guest.memory();
+                let witness = super::chosen_ids::FaultWitness::for_backend(
+                    &guest.config().backend,
+                    guest.tid().as_raw(),
+                );
+                let read = super::chosen_ids::read_clone_args(&memory, witness, clone);
+                let set_tid = super::chosen_ids::read_clone3_set_tid(&memory, witness, &read);
+                (Some(read), set_tid)
+            }
+            _ => (None, None),
+        };
+        if let (syscalls::family::CloneFamily::Clone3(clone), Some(read)) =
+            (&clone_family, &clone3_read)
+            && let Some(refusal) = self
+                .clone3_set_tid_refusal(guest, clone, read, set_tid_read.as_ref())
+                .await
         {
             return refusal;
         }
@@ -2465,21 +2956,32 @@ impl<T: RecordOrReplay> Detcore<T> {
         let user_limit = matches!(clone_family, syscalls::family::CloneFamily::Clone3(_))
             .then(|| guest.user_address_limit().ok().map(|limit| limit.max_end))
             .flatten();
-        if linux_refuses_clone_flags(&guest.memory(), &clone_family, user_limit) {
+        if linux_refuses_clone_flags(&clone_family, clone3_read.as_ref(), user_limit) {
             return Err(Errno::EINVAL.into());
         }
-        // clone3's `struct clone_args` is read field by field
-        // (`clone3_field`): Reverie's whole-struct read fails for a valid
-        // 64-byte one at the end of a mapping, which lost its flags, exit
-        // signal and child tid address.
+        // A struct that every kernel fails before it creates anything gets
+        // Linux's answer here, from the one read (`Clone3Read::Refused`): the
+        // size alone (E2BIG over a page, EINVAL under the first version), or a
+        // read that is proved to fault (EFAULT), which are the first checks of
+        // `copy_clone_args_from_user` and `copy_struct_from_user`. The backend
+        // is not asked to read the guest's struct again.
+        if let Some(super::chosen_ids::Clone3Read::Refused(errno)) = &clone3_read {
+            return Err((*errno).into());
+        }
+        // A clone3's flags, exit signal and child tid address are fields of
+        // that read, which takes exactly the struct's `size` bytes, as
+        // `copy_from_user` does: Reverie's typed read of the whole 88-byte
+        // struct fails for a valid 64-byte one at the end of a mapping, which
+        // lost them. A struct that could not be read whole has none (but its
+        // flags, where they could be read alone): the kernel fails the call,
+        // or reads what Detcore could not.
         let (flags, exit_signal, child_tid) = match &clone_family {
-            syscalls::family::CloneFamily::Clone3(clone) => {
-                let memory = guest.memory();
+            syscalls::family::CloneFamily::Clone3(_) => {
+                let field = |offset| clone3_read.as_ref().and_then(|read| read.field(offset));
                 (
-                    clone3_field(&memory, clone, 0)
-                        .map_or_else(CloneFlags::empty, CloneFlags::from_bits_truncate),
-                    clone3_field(&memory, clone, 32).map_or(0, |signal| signal as libc::c_int),
-                    clone3_field(&memory, clone, 16).map_or(0, |address| address as usize),
+                    field(0).map_or_else(CloneFlags::empty, CloneFlags::from_bits_truncate),
+                    field(32).map_or(0, |signal| signal as libc::c_int),
+                    field(16).map_or(0, |address| address as usize),
                 )
             }
             syscalls::family::CloneFamily::Clone(clone) => (
@@ -2495,13 +2997,63 @@ impl<T: RecordOrReplay> Detcore<T> {
             ),
         };
         let ctid = child_tid_clear_address(flags, child_tid);
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(D133765135): virtual-capability clone gate.
+        // Detcore refuses a namespace clone with EPERM only when the
+        // caller's effective capability set lacks CAP_SYS_ADMIN for it
+        // (clone_namespace_refused). The legacy exit-signal byte is
+        // stripped first (CSIGNAL, kernel/fork.c:2739); a clone3 is
+        // gated only after Linux's earlier checks are established clean
+        // (copy_clone_args_from_user's size/copy/tail checks and
+        // clone3_args_valid, kernel/fork.c:2768-2849), so a partial
+        // struct keeps its EFAULT, a nonzero tail its E2BIG, a set_tid
+        // clone and a CLONE_PARENT clone keep the backend's ordered
+        // answers, and an argument EINVAL keeps precedence. The gate
+        // judges the call's one read of its arguments (`clone3_read`),
+        // never a second read of guest memory a sibling could have
+        // rewritten: a struct Detcore could not read whole is deferred,
+        // and one every kernel refuses already returned above. Every
+        // NEWUSER-including clone is exempt, and a caller in a
+        // guest-created user namespace reads back the full set there
+        // through the injected capget. A failed capability read returns
+        // its error as it is; Ok(None) defers to the backend. LiteInst
+        // clones executed natively outside handle_clone_family do not
+        // pass this gate; they are reported through
+        // register_external_child.
+        let gate_flags = match &clone_family {
+            syscalls::family::CloneFamily::Clone(_) => u64::from(flags.bits() as u32) & !0xff,
+            _ => u64::from(flags.bits() as u32),
+        };
+        let validation_deferred = match &clone_family {
+            syscalls::family::CloneFamily::Clone3(_) => {
+                flags.contains(CloneFlags::CLONE_PARENT)
+                    || !matches!(
+                        &clone3_read,
+                        Some(super::chosen_ids::Clone3Read::Bytes(bytes))
+                            if !clone3_earlier_error_deferred(bytes, user_limit)
+                    )
+            }
+            _ => flags.contains(CloneFlags::CLONE_PARENT),
+        };
+        if !validation_deferred
+            && crate::syscall_classification::clone_requires_sys_admin(gate_flags)
+            && gate_flags & crate::syscall_classification::CLONE_NEWUSER_FLAG == 0
+        {
+            let virtual_set = Self::inject_effective_capabilities(guest)
+                .await?
+                .unwrap_or(u64::MAX);
+            if crate::syscall_classification::clone_namespace_refused(gate_flags, virtual_set) {
+                crate::syscall_histogram::mark_refused::<T, _>(guest);
+                return Err(Errno::EPERM.into());
+            }
+        }
         // Without sequentialized threads a sibling can run while this call
-        // does, and rewrite the clone's arguments after they are read here or
-        // the pidfd word before it is read back, so no pidfd is tracked then.
+        // does, and rewrite the pidfd word before it is read back, so no
+        // pidfd is tracked then.
         let pidfd_address = guest
             .config()
             .sequentialize_threads
-            .then(|| clone_pidfd_address(&clone_family, &guest.memory(), flags))
+            .then(|| clone_pidfd_address(&clone_family, clone3_read.as_ref(), flags))
             .flatten();
         // Only a CLONE_VFORK parent waits for its child. Every backend runs a
         // forked process child concurrently with its parent and dispatches a
@@ -2534,38 +3086,31 @@ impl<T: RecordOrReplay> Detcore<T> {
         // The child's ID, when Detcore chooses the IDs: taken here, in this
         // turn, before the vfork parent below gives the turn up.
         let clone_plan = self
-            .plan_clone_id(guest, &Syscall::from(clone_family))
+            .plan_clone_id(
+                guest,
+                &Syscall::from(clone_family),
+                clone3_read.as_ref(),
+                set_tid_read.as_ref(),
+            )
             .await?;
 
-        let ts = guest.thread_state_mut();
-        assert_eq!(ts.clone_flags, None);
-        assert!(ts.pending_vfork.is_none());
-        ts.clone_flags = Some(flags);
-
-        let parent_dettid = ts.dettid;
-        let child_priority_entropy = if is_vfork
-            && self.cfg.chaos
-            && self.cfg.replay_preemptions_from.is_none()
-            && self.cfg.replay_schedule_from.is_none()
-        {
-            let mut parent_chaos_prng = ts.chaos_prng.clone();
-            Some(parent_chaos_prng.next_u64())
-        } else {
-            None
-        };
-        let blocking_child_op_id = ExternalOpId::new(parent_dettid, ts.stats.syscall_count);
-        if is_vfork {
-            ts.pending_vfork = Some(PendingVfork {
-                parent_dettid,
-                op: blocking_child_op_id,
-                parent_detpid: ts.detpid.expect("detpid unset"),
-                child_tid_addr: ctid,
-                flags,
-                exit_signal,
-                child_priority_entropy,
-                user_namespace_owner_may_differ,
-            });
-        }
+        // The clone's preparation draws a vfork child's starting priority,
+        // before the clone (`ClonePreparation`).
+        let (parent_dettid, sequence) = crate::run_mode::choose!(
+            T,
+            G,
+            guest,
+            crate::choice::ChoiceSite::VforkChildPriority,
+            ClonePreparation {
+                detcore: &self,
+                flags: &flags,
+                is_vfork: &is_vfork,
+                child_tid_addr: &ctid,
+                exit_signal: &exit_signal,
+                user_namespace_owner_may_differ: &user_namespace_owner_may_differ,
+            },
+        );
+        let blocking_child_op_id = ExternalOpId::new(parent_dettid, sequence);
 
         // A child's exit signal other than SIGCHLD reaches this process when
         // the child exits, at a moment set by host timing. Record it in this
@@ -2609,32 +3154,46 @@ impl<T: RecordOrReplay> Detcore<T> {
             );
             resources.fyi("clone_vfork");
             resource_request(guest, resources).await;
+            // Out of the run's sequence until the continuation's grant below;
+            // a controlled run refuses a scheduling choice asked meanwhile.
+            crate::choice::SchedulingChoices::leave_turn(
+                &mut guest.thread_state_mut().choices,
+                crate::choice::OffTurn::VforkWait,
+            );
         }
 
-        let call = Syscall::from(clone_family);
-        let sysno = call.number();
-        // A plan that leaves the kernel to number the child (or the guest
-        // to choose) issues the call as main does, with `CLONE_UNTRACED`
-        // cleared for a tracing backend; a chosen-ID plan issues it through
-        // `inject_clone_planned`, whose staged copy clears the flag itself.
-        let (maybe_res, untraced_refusal) = match clone_plan {
-            super::chosen_ids::ClonePlan::Kernel | super::chosen_ids::ClonePlan::GuestChosen => {
-                match inject_traced_clone(guest, clone_family, flags).await {
-                    CloneInjection::Ran(result) => (result, None),
-                    // No call ran. ENOMEM is what the guest gets with
-                    // --allow-unsupported-syscalls: a clone Linux could not complete.
-                    CloneInjection::Refused(reason) => (Err(Errno::ENOMEM), Some(reason)),
-                }
+        let sysno = Syscall::from(clone_family).number();
+        // Whatever the plan, a `clone3` is issued from copies of the struct and
+        // array just read (`inject_clone_family`).
+        let reads = CloneReads {
+            clone3: clone3_read.as_ref(),
+            set_tid: set_tid_read.as_ref(),
+        };
+        let (maybe_res, injected, refused_because) = match self
+            .inject_clone_family(guest, clone_family, flags, reads, clone_plan)
+            .await
+        {
+            CloneInjection::Ran(result) => (result, true, None),
+            // No call ran: Linux's own answer, from the one read.
+            CloneInjection::Answered(errno) => (Err(errno), false, None),
+            // No call ran, and the guest's own arguments were not issued in
+            // the copies' place. The errno is what the guest gets with
+            // --allow-unsupported-syscalls (ENOMEM: a clone Linux could not
+            // complete).
+            CloneInjection::Refused { errno, reason } => (Err(errno), false, Some(reason)),
+            // No call ran, and none could be issued from copies that no thread
+            // of the guest can write while it runs: the guest is answered as a
+            // kernel without `clone3` answers, and the reason is named in the
+            // log ([`note_clone3_unavailable`]). The run goes on: the C library
+            // calls `clone`, which has no struct to rewrite.
+            CloneInjection::Unavailable { errno, reason } => {
+                note_clone3_unavailable(parent_dettid, &reason);
+                (Err(errno), false, None)
             }
-            _ => (
-                self.inject_clone_planned(guest, call, clone_plan, is_vfork)
-                    .await,
-                None,
-            ),
         };
         // Ask before anything else is injected: the next injection replaces
         // the backend's record.
-        let refusal = if maybe_res.is_err() && untraced_refusal.is_none() {
+        let refusal = if maybe_res.is_err() && injected {
             guest.take_unsupported_refusal()
         } else {
             None
@@ -2661,6 +3220,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 resources.fyi("clone_vfork");
             }
             resource_request(guest, resources).await;
+            crate::choice::SchedulingChoices::rejoin_turn(&mut guest.thread_state_mut().choices);
         }
 
         let ts = guest.thread_state_mut();
@@ -2696,7 +3256,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         };
         let diagnostic = refusal
             .map(|refusal| refusal.diagnostic.to_string())
-            .or(untraced_refusal);
+            .or(refused_because);
         if let (Some(diagnostic), Err(errno)) = (diagnostic, &maybe_res) {
             let named = CloneFlags::from_bits_retain(flags.bits() & !0xff);
             crate::syscalls::helpers::report_refusal_reason(
@@ -3199,7 +3759,7 @@ impl<T: RecordOrReplay> Detcore<T> {
     pub(crate) async fn sigkill_robust_list_wakes<R: GlobalRPC<GlobalState>>(
         &self,
         global_state: &R,
-        thread_state: &ThreadState<T::ThreadState>,
+        thread_state: &ThreadState<T>,
         exit_signal: Option<i32>,
     ) {
         if exit_signal != Some(libc::SIGKILL)
@@ -4158,6 +4718,15 @@ impl<T: RecordOrReplay> Detcore<T> {
                     Err(Error::Errno(Errno::EAGAIN))
                 } else {
                     let maybe_timeout_lt = self.futex_deadline(guest, call, deadline).await?;
+                    let host_deadline = self
+                        .futex_host_deadline(
+                            guest,
+                            call,
+                            deadline,
+                            maybe_timeout_lt,
+                            ExpiryKind::Futex,
+                        )
+                        .await?;
                     // D50 reader 9 (A5 step 3c.1c): the capability, or the
                     // in-guest delivery gate, which decides by the design's
                     // deliverable set under the thread's published mask.
@@ -4262,7 +4831,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                         requested = true;
                         let ans = futex_action(
                             guest,
-                            FutexAction::WaitRequest(maybe_timeout_lt, signal_watch),
+                            FutexAction::WaitRequest(maybe_timeout_lt, signal_watch, host_deadline),
                             &futexid,
                             init_val,
                             bitset,
@@ -4309,8 +4878,14 @@ impl<T: RecordOrReplay> Detcore<T> {
                         futex_action(guest, FutexAction::WaitFinished, &futexid, init_val, bitset)
                             .await;
                     }
-                    keep_restart_block(guest, &res, RestartCall::Futex(call), maybe_timeout_lt)
-                        .await;
+                    crate::syscalls::helpers::keep_restart_block_with_host(
+                        guest,
+                        &res,
+                        RestartCall::Futex(call),
+                        maybe_timeout_lt,
+                        host_deadline,
+                    )
+                    .await;
                     res
                 }
             }
@@ -4502,8 +5077,10 @@ impl<T: RecordOrReplay> Detcore<T> {
             .backend
             .supports_blocked_wait_signal_interruption
             || gated;
-        // The deadline, computed once, at the first park.
+        // The deadline, computed once, at the first park, and under `hermit
+        // record` with real time its host deadline with it.
         let mut deadline: Option<Option<LogicalTime>> = None;
+        let mut host_deadline: Option<u64> = None;
         let mut committed_wake: KernelSigset = 0;
         // The signal check made after a wake for a signal, before the word is
         // read again.
@@ -4573,13 +5150,26 @@ impl<T: RecordOrReplay> Detcore<T> {
                             Err(error) => break Err(error),
                         }
                     };
+                    host_deadline = match self
+                        .futex_host_deadline(
+                            guest,
+                            call,
+                            FutexDeadline::FromCall,
+                            timeout,
+                            ExpiryKind::Pilock,
+                        )
+                        .await
+                    {
+                        Ok(host_deadline) => host_deadline,
+                        Err(error) => break Err(error),
+                    };
                     *deadline.insert(timeout)
                 }
             };
             requested = true;
             let answer = futex_action(
                 guest,
-                FutexAction::PiLockWait(timeout, signal_watch, owner),
+                FutexAction::PiLockWait(timeout, signal_watch, owner, host_deadline),
                 &futexid,
                 word as i32,
                 u32::MAX,
@@ -5345,6 +5935,26 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
         }
 
+        // Preserve a replay tool's survivor associations at this
+        // authoritative boundary, while this thread still holds
+        // its turn: after a successful exec, another holder of
+        // the old shared table may run before the survivor's
+        // post-exec continuation and mutate that table. The
+        // failed-exec restore below abandons the preparation.
+        // Ordinary runs take no survivor snapshot for this.
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(6805): descriptor-table lifecycle bridge.
+        if self.cfg.replaying {
+            let (surviving_fds, _, unaccounted_receipts) = guest.thread_state().descriptor_table();
+            self.record_or_replay.on_descriptor_table_exec_prepare(
+                reverie::DescriptorTableExecPrepare {
+                    former: guest.tid(),
+                    surviving_fds: &surviving_fds,
+                    unaccounted_receipts,
+                },
+            );
+        }
+
         // execve(2) doesn't return upon success.
         let errno = self.record_or_replay(guest, call).await.unwrap_err();
         // Ask before anything else is injected: the next injection replaces
@@ -5360,6 +5970,10 @@ impl<T: RecordOrReplay> Detcore<T> {
             thread_state.restore_robust_list_after_failed_exec(old_robust_list_head);
             // The old image runs on, and so do its robust-mutex owners.
             thread_state.take_robust_list_wakes_for_exec();
+        }
+        if self.cfg.replaying {
+            self.record_or_replay
+                .on_descriptor_table_exec_abandon(Pid::from_raw(dettid.as_raw()));
         }
         // A failed exec never reached its point of no return, so the walk it
         // would have owed is dropped unmade, as Linux makes none. One that is
@@ -5407,52 +6021,90 @@ impl<T: RecordOrReplay> Detcore<T> {
         Err(errno.into())
     }
 
+    /// The priority change request of a `sched_yield` that redraws its
+    /// thread's priority (`SchedYieldRoute::ChaosReprioritize`), at the
+    /// thread's logical time, with the drawn `priority`. The draw does not
+    /// move that time, so reading it after the draw reads what it was before.
+    ///
+    /// Not inlined: the request is built in this function's result, in the
+    /// handler's stack, and moved into the resource request's future by one
+    /// copy, as the yield's request was before its draw went through the
+    /// choice boundary.
+    #[inline(never)]
+    fn yield_priority_change_request<G: Guest<Self>>(
+        guest: &mut G,
+        priority: crate::scheduler::Priority,
+    ) -> Resources {
+        let change_time = guest.thread_state().thread_logical_time.as_nanos();
+        Self::priority_changepoint_request(guest, change_time, priority)
+    }
+
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(#258): Confirm one-turn exclusion semantics across scheduler modes.
     /// End the current logical timeslice for a sequentialized sched_yield.
-    pub async fn handle_sched_yield<G: Guest<Self>>(
+    ///
+    /// A function returning an async block rather than an `async fn`, so that
+    /// the block uses `guest` where its future already holds it. An
+    /// `async fn` moves each argument into a variable of its own, which its
+    /// future keeps in a second place when the variable is held across an
+    /// await. The route that redraws the priority holds `guest` across the
+    /// choice boundary's await (which a boundary that draws at once never
+    /// takes), so as an `async fn` every redrawing yield would store `guest`
+    /// in its future once more.
+    #[allow(clippy::manual_async_fn)] // an async fn would keep `guest` twice (above)
+    pub fn handle_sched_yield<G: Guest<Self>>(
         &self,
         guest: &mut G,
         call: syscalls::SchedYield,
-    ) -> Result<i64, Error> {
-        if self.cfg.sequentialize_threads {
-            match sched_yield_route(&self.cfg) {
-                SchedYieldRoute::ChaosReprioritize => {
-                    let change_time = guest.thread_state().thread_logical_time.as_nanos();
-                    let request = Self::random_priority_changepoint_request(guest, change_time);
-                    resource_request(guest, request).await;
-                }
-                SchedYieldRoute::ReplayStrongYield => {
-                    if self.cfg.max_timeslice.is_some() {
-                        guest
-                            .thread_state_mut()
-                            .reset_timeslice_for_explicit_yield();
+    ) -> impl Future<Output = Result<i64, Error>> {
+        async move {
+            if self.cfg.sequentialize_threads {
+                match sched_yield_route(&self.cfg) {
+                    SchedYieldRoute::ChaosReprioritize => {
+                        let priority = crate::run_mode::choose!(
+                            T,
+                            G,
+                            guest,
+                            crate::choice::ChoiceSite::Priority,
+                            crate::tool_local::PriorityDraw(crate::choice::ChoiceSite::Priority),
+                        );
+                        let request = Self::yield_priority_change_request(guest, priority);
+                        resource_request(guest, request).await;
                     }
-                    let request = Self::sched_yield_request(guest);
-                    resource_request(guest, request).await;
+                    SchedYieldRoute::ReplayStrongYield => {
+                        if self.cfg.max_timeslice.is_some() {
+                            guest
+                                .thread_state_mut()
+                                .reset_timeslice_for_explicit_yield();
+                        }
+                        let request = Self::sched_yield_request(guest);
+                        resource_request(guest, request).await;
+                    }
+                    SchedYieldRoute::ChaosYieldEpoch => {
+                        let request = Self::sched_yield_request(guest);
+                        resource_request(guest, request).await;
+                    }
+                    SchedYieldRoute::WeakYield
+                        if !self.cfg.chaos && guest.thread_state().slice_boundary.is_some() =>
+                    {
+                        // Typed replay must observe this actual syscall's boundary,
+                        // even if its expected marker is missing. The existing
+                        // replay close still posts the weak-yield resource.
+                        self.end_timeslice_for_sched_yield(guest).await;
+                    }
+                    SchedYieldRoute::WeakYield => {
+                        let request = Self::yield_request(guest);
+                        resource_request(guest, request).await;
+                    }
+                    SchedYieldRoute::EndTimeslice => {
+                        self.end_timeslice_for_sched_yield(guest).await
+                    }
                 }
-                SchedYieldRoute::ChaosYieldEpoch => {
-                    let request = Self::sched_yield_request(guest);
-                    resource_request(guest, request).await;
-                }
-                SchedYieldRoute::WeakYield
-                    if !self.cfg.chaos && guest.thread_state().slice_boundary.is_some() =>
-                {
-                    // Typed replay must observe this actual syscall's boundary,
-                    // even if its expected marker is missing. The existing
-                    // replay close still posts the weak-yield resource.
-                    self.end_timeslice_for_sched_yield(guest).await;
-                }
-                SchedYieldRoute::WeakYield => {
-                    let request = Self::yield_request(guest);
-                    resource_request(guest, request).await;
-                }
-                SchedYieldRoute::EndTimeslice => self.end_timeslice_for_sched_yield(guest).await,
+                trace!("sched_yield yielded to the scheduler; NOT performing actual syscall");
+                Ok(0)
+            } else {
+                Ok(self.record_or_replay(guest, call).await?)
             }
-            trace!("sched_yield yielded to the scheduler; NOT performing actual syscall");
-            Ok(0)
-        } else {
-            Ok(self.record_or_replay(guest, call).await?)
         }
     }
 
@@ -5562,9 +6214,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         {
             return skip(format!("tracking descriptor {fd} failed with {errno}"));
         }
-        if let Err(error) = guest.thread_state().with_detfd(fd, |detfd| {
-            detfd.set_pidfd_target(DetPid::from_raw(child.as_raw()))
-        }) {
+        // The clone registered the child before calling this
+        // (`create_child_thread`), so the scheduler knows it and its
+        // number's incarnation is counted.
+        if let Err(error) = self
+            .record_pidfd_target(guest, fd, DetPid::from_raw(child.as_raw()))
+            .await
+        {
             skip(format!("descriptor {fd} has no Detcore entry: {error}"));
         }
     }
@@ -5580,10 +6236,11 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// never go down", or recorded two tasks as one. `None` lets the call go
     /// ahead, and the kernel's own answer stands, whenever the call cannot
     /// reuse such an id or the kernel would fail it first: no `set_tid`; a
-    /// `clone_args` size, exit signal or `set_tid` array the kernel rejects
-    /// (E2BIG, EINVAL, EFAULT); a caller without the capability to choose a
-    /// pid (EPERM); an id never used; or the pid of a zombie child of the
-    /// caller's process (EEXIST).
+    /// `clone_args` size, nonzero tail, shape, flags, exit signal or `set_tid`
+    /// array the kernel rejects (E2BIG, EINVAL, EFAULT: before the id policy,
+    /// whatever ids the array names); a caller without the capability to
+    /// choose a pid (EPERM), for an array that Detcore read; an id never used;
+    /// or the pid of a zombie child of the caller's process (EEXIST).
     ///
     /// The entry that names Detcore's id is `set_tid[0]`, or `set_tid[1]`
     /// with `CLONE_NEWPID`, whose `set_tid[0]` is the pid inside the new
@@ -5591,15 +6248,33 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// Hermit's container. Where those would make Linux fail the call, with
     /// EINVAL for more levels than exist or EPERM for a level the caller has
     /// no capability over, the refusal is given instead: the conservative
-    /// side, since the id is not handed out either way. So is a nonzero tail
-    /// past the fields this code knows, which a kernel that does not know
-    /// them answers with E2BIG. From a nested PID namespace, whose pids
-    /// Detcore does not translate for this, any `set_tid` the checks above
-    /// let through is refused (issue 4155).
+    /// side, since the id is not handed out either way. A nonzero tail past
+    /// the fields this code knows (E2BIG), and the shapes, exit signals and
+    /// fields that Linux refuses before it copies the array, go to the kernel
+    /// first, whatever the array holds (`clone3_reads_the_guests_array`). So
+    /// do the flags, the stack and the exit signal that Linux refuses once it
+    /// has copied the array, whatever ids the array names, where the array was
+    /// read. An array that Detcore could not read and the kernel may, which
+    /// Linux reads before it tests the flags, is refused by name, whatever the
+    /// caller's privilege, namespace or flags: what the kernel would answer a
+    /// caller
+    /// without the capability (EPERM) depends on an array that Detcore never
+    /// saw. From a nested PID namespace, whose pids Detcore does not translate
+    /// for this, any `set_tid` the checks above let through is refused (issue
+    /// 4155).
+    ///
+    /// `read` is the call's one read of its `struct clone_args`, and
+    /// `set_tid_read` the one read of the `set_tid` array it names, made right
+    /// after it (`handle_clone_family`). Nothing of the guest's is read here:
+    /// the id checked is the id of the array the call runs
+    /// (`stage_clone3`), whatever a sibling thread stores in the guest's own
+    /// meanwhile.
     async fn clone3_set_tid_refusal<G: Guest<Self>>(
         &self,
         guest: &mut G,
         clone: &syscalls::Clone3,
+        read: &super::chosen_ids::Clone3Read,
+        set_tid_read: Option<&super::chosen_ids::SetTidRead>,
     ) -> Option<Result<i64, Error>> {
         // Refuse only a call the kernel would accept as far as `set_tid` goes:
         // any other shape goes to the kernel, whose own error stands. The
@@ -5615,27 +6290,29 @@ impl<T: RecordOrReplay> Detcore<T> {
         // The kernel's limit on PID namespace nesting (MAX_PID_NS_LEVEL).
         const MAX_SET_TID: u64 = 32;
         let size = clone.size();
-        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
-        if size <= SET_TID_SIZE_OFFSET || size > page {
+        // The size bound is the fixed guest page size (`GUEST_PAGE_SIZE`),
+        // Linux's `PAGE_SIZE` bound on `struct clone_args`, not a host
+        // `sysconf` query.
+        if size <= SET_TID_SIZE_OFFSET || size > GUEST_PAGE_SIZE {
             return None;
         }
         // The kernel copies all `size` bytes first: a fault there is its
         // EFAULT. A nonzero tail beyond the fields this code knows is not
         // read as a reason to let the call through, since a newer kernel may
         // accept it.
-        // Read as copy_from_user reads it, with the guest's own access
-        // (`chosen_ids::read_clone_args`). A struct every kernel refuses
-        // (proved to fault included) goes to the kernel. One Detcore cannot
-        // read although the kernel may (a page mapped writable, not readable,
-        // or a mapped page 0) cannot be checked, so it is refused below.
+        // `read` took them as copy_from_user does, with the guest's own
+        // access (`chosen_ids::read_clone_args`). A struct every kernel
+        // refuses (proved to fault included) goes to the kernel. One Detcore
+        // cannot read although the kernel may (a page mapped writable, not
+        // readable, or a mapped page 0) cannot be checked, so it is refused
+        // below.
         let witness = super::chosen_ids::FaultWitness::for_backend(
             &guest.config().backend,
             guest.tid().as_raw(),
         );
-        let memory = guest.memory();
-        let mut raw = match super::chosen_ids::read_clone_args(&memory, witness, clone) {
-            super::chosen_ids::Clone3Read::Bytes(bytes) => bytes,
-            super::chosen_ids::Clone3Read::Refused => return None,
+        let mut raw = match read {
+            super::chosen_ids::Clone3Read::Bytes(bytes) => bytes.clone(),
+            super::chosen_ids::Clone3Read::Refused(_) => return None,
             super::chosen_ids::Clone3Read::Unreadable { .. } => {
                 return Some(
                     self.refuse_unchecked_set_tid(
@@ -5652,10 +6329,15 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
         let field = |offset: usize| u64::from_ne_bytes(raw[offset..offset + 8].try_into().unwrap());
         let flags = field(0);
-        let exit_signal = field(32);
         let set_tid = field(64);
         let set_tid_size = field(72);
-        if !clone3_signal_fields_valid(flags, exit_signal) {
+        // A call that Linux fails before it copies the array, for a nonzero
+        // byte past the 88 bytes of its struct (E2BIG) or a shape, exit signal
+        // or cgroup field that `copy_clone_args_from_user` refuses (EINVAL),
+        // keeps that failure whatever its array holds and whether it can be
+        // read: the kernel's answer comes first, and the call goes on to it,
+        // from the copy of the one read (`clone3_reads_the_guests_array`).
+        if clone3_tail_e2big(&raw) || clone3_shape_einval(&raw) {
             return None;
         }
         if set_tid_size == 0 || set_tid_size > MAX_SET_TID {
@@ -5663,10 +6345,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
         // The kernel copies the whole array next (EFAULT) and takes no entry
         // below 1 (EINVAL).
-        let mut tids = vec![0 as libc::pid_t; set_tid_size as usize];
         if !super::chosen_ids::within_user_memory(
             set_tid as usize,
-            tids.len() * std::mem::size_of::<libc::pid_t>(),
+            set_tid_size as usize * std::mem::size_of::<libc::pid_t>(),
         ) {
             return None;
         }
@@ -5674,25 +6355,41 @@ impl<T: RecordOrReplay> Detcore<T> {
             // Linux: EINVAL, before reading anything.
             return None;
         }
-        // A fault the kernel must take too is its EFAULT. Otherwise an array
-        // Detcore cannot read (a page mapped writable, not readable) may
-        // still be read by the kernel: it is refused below, once the checks
-        // that need no entry have passed, since its ids cannot be checked.
-        let read =
-            super::chosen_ids::read_pid_array(&memory, set_tid as usize, &mut tids).is_some();
-        if !read
-            && super::chosen_ids::range_faults(
-                witness,
-                set_tid as usize,
-                tids.len() * std::mem::size_of::<libc::pid_t>(),
-            )
-        {
+        // The array is the one `set_tid_read` holds, read with the struct,
+        // with the guest's own access as copy_from_user reads it. A fault the
+        // kernel must take too is its EFAULT. Otherwise an array Detcore
+        // cannot read (a page mapped writable, not readable) may still be
+        // read by the kernel, which would take ids that Detcore never saw and
+        // cannot check: it is refused by name, whatever the caller's
+        // privilege or namespace, before any check that needs an entry. A read
+        // that was not made is one of a struct that was not read whole, which
+        // returned above.
+        let tids = match set_tid_read {
+            Some(Ok(tids)) => tids.as_slice(),
+            Some(Err(super::chosen_ids::SetTidUnread::Refused)) => return None,
+            Some(Err(super::chosen_ids::SetTidUnread::Unreadable)) | None => {
+                return Some(
+                    self.refuse_unchecked_set_tid(
+                        guest,
+                        "clone3 set_tid's array cannot be read with the guest's own access",
+                    )
+                    .await,
+                );
+            }
+        };
+        // A call that Linux fails only after it has copied the array, by its
+        // flags, its stack or the validity of its exit signal (EINVAL), keeps
+        // that failure whatever ids the array names: the ids are used later,
+        // by `copy_process` and `alloc_pid`, and the kernel's answer comes
+        // first. The array was read above, as Linux reads it before it tests
+        // them, so that an array that cannot be read is refused first.
+        if clone3_flags_einval(&raw, None) {
             return None;
         }
         // With CLONE_NEWPID the first entry is the pid in the new namespace,
         // which must be 1 since that namespace has no init yet (EINVAL).
         let newpid = flags & libc::CLONE_NEWPID as u64 != 0;
-        if read && (tids.iter().any(|tid| *tid < 1) || (newpid && tids[0] != 1)) {
+        if tids.iter().any(|tid| *tid < 1) || (newpid && tids[0] != 1) {
             return None;
         }
         // Choosing a pid takes CAP_SYS_ADMIN or CAP_CHECKPOINT_RESTORE over
@@ -5740,15 +6437,6 @@ impl<T: RecordOrReplay> Detcore<T> {
         // Hermit's container, which Detcore does not track.
         if set_tid_size <= u64::from(newpid) {
             return None;
-        }
-        if !read {
-            return Some(
-                self.refuse_unchecked_set_tid(
-                    guest,
-                    "clone3 set_tid's array cannot be read with the guest's own access",
-                )
-                .await,
-            );
         }
         let tid = tids[usize::from(newpid)];
         if !crate::tool_global::thread_id_refused(guest, DetTid::from_raw(tid)).await {
@@ -5803,6 +6491,26 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
         self.refuse_unserviceable_operation(guest, reverie::syscalls::Sysno::clone3, Errno::EFAULT)
             .await
+    }
+
+    /// A child that does not share the memory of the thread that made it (no
+    /// `CLONE_VM`) started from a private copy of it, taken while the copies of
+    /// the `clone3` that made it ([`stage_clone3`]) lay where the guest's own
+    /// bytes were. Its creator left those bytes in `staged_clone3_under`; they
+    /// are put back here, before the child runs a guest instruction, as its
+    /// creator puts its own back when the call returns. Where a write fails the
+    /// run ends by policy, by name ([`refuse_lost_restore`]).
+    pub(crate) async fn restore_under_staged_clone3<G: Guest<Self>>(&self, guest: &mut G) {
+        let Some(under) = guest.thread_state_mut().staged_clone3_under.take() else {
+            return;
+        };
+        let regions: Vec<(usize, &[u8])> = under
+            .iter()
+            .map(|(address, bytes)| (*address, bytes.as_slice()))
+            .collect();
+        if let Err(lost) = restore_staged_regions(guest, &regions) {
+            refuse_lost_restore(guest, &lost).await;
+        }
     }
 
     /// Refuse by name a call from a nested PID namespace whose pids Detcore
@@ -6106,10 +6814,30 @@ impl<T: RecordOrReplay> Detcore<T> {
             && let Some(rusage) = call.rusage()
         {
             // Host CPU and scheduling counters are not deterministic.
-            let usage: libc::rusage = unsafe { std::mem::zeroed() };
-            guest.memory().write_value(rusage, &usage)?;
+            write_rusage(&mut guest.memory(), rusage, &ReportedUsage::ZERO)?;
         }
         Ok(value)
+    }
+
+    async fn refuse_waitid<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        reason: &str,
+    ) -> Result<i64, Error> {
+        crate::syscalls::helpers::report_refusal_reason(
+            self.cfg.panic_on_unsupported_syscalls,
+            reason,
+        );
+        if !self.cfg.panic_on_unsupported_syscalls {
+            crate::tool_global::report_unsupported_syscall(guest, syscalls::Sysno::waitid).await;
+        }
+        self.refuse_unserviceable_operation_because(
+            guest,
+            syscalls::Sysno::waitid,
+            Errno::EOPNOTSUPP,
+            reason,
+        )
+        .await
     }
 
     // AUTONOMOUS-BOT-IMPLEMENTED
@@ -6123,9 +6851,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         mut call: syscalls::Waitid,
     ) -> Result<i64, Error> {
         // A backend that emulates child waits (today KVM) can delegate ordered
-        // user copyout to itself on the serial path. Enter before the legacy
-        // NULL rejection and whole-siginfo writes; ptrace, DBT and
-        // nonsequential execution retain their existing path.
+        // user copyout to itself on the serial path.
         if guest.config().backend.emulates_child_waits && guest.config().sequentialize_threads {
             // Its selector reads the guest's pid as a DetPid
             // (`emulated_waitid::handle`), so a nested caller is refused by name
@@ -6154,7 +6880,10 @@ impl<T: RecordOrReplay> Detcore<T> {
                 )
                 .await);
         }
-        let named_child = if nested && call.which() == libc::P_PID as i32 && call.pid() > 0 {
+        if call.which() == libc::P_PID as i32 && call.pid() <= 0 {
+            return Err(Errno::EINVAL.into());
+        }
+        let named_child = if nested && call.which() == libc::P_PID as i32 {
             match crate::tool_global::guest_pid(guest, call.pid()).await {
                 GuestPidAnswer::Task { task, .. } => task,
                 GuestPidAnswer::NoSuchPid => return Err(Errno::ECHILD.into()),
@@ -6183,14 +6912,6 @@ impl<T: RecordOrReplay> Detcore<T> {
             return Err(Errno::EINVAL.into());
         }
 
-        // POSIX requires non-null infop. Linux accepts null, but that form can
-        // expose host rusage and requires backend-neutral scratch memory for
-        // deterministic polling. Reject it uniformly instead of diverging or
-        // panicking on DBT's unsupported scratch stack.
-        if call.info().is_none() {
-            return Err(Errno::EFAULT.into());
-        }
-
         // Keep clone-class waits on the legacy path until ptrace and KVM both
         // register non-SIGCHLD clone children as processes rather than threads.
         let terminal_events_only = call.options() & libc::WEXITED != 0
@@ -6203,17 +6924,74 @@ impl<T: RecordOrReplay> Detcore<T> {
             call = call.with_pid(snapshot_process_group(guest.pid())?);
         }
 
+        // Resolve a pidfd descriptor to the process it names at entry and
+        // retain that identity for the wait (`retained_pidfd_wait`): Linux
+        // holds a struct pid reference taken at entry (`pidfd_get_pid`,
+        // kernel/pid.c), so closing or reusing the descriptor number during
+        // a blocking wait cannot change its target. A descriptor Detcore
+        // cannot classify, or one missing from its model, keeps the
+        // numeric-descriptor path below, fail-closed: missing is no proof
+        // that the number is closed, as Detcore leaves some real pidfds out
+        // of its model (`clone_pidfd_address`). On that path the kernel, or
+        // the host's fdinfo, answers EBADF for a closed number, and a
+        // blocking wait on a blocking descriptor is refused.
+        let mut retained_pidfd: Option<(DetPid, u32)> = None;
+        let mut pidfd_retained_nonblocking = false;
+        if call.which() == libc::P_PIDFD as i32 {
+            // Linux refuses a negative id before it looks up any descriptor
+            // (`kernel_waitid_prepare`, kernel/exit.c).
+            if call.pid() < 0 {
+                return Err(Errno::EINVAL.into());
+            }
+            match guest.thread_state().with_detfd(call.pid(), |detfd| {
+                retained_pidfd_wait(
+                    detfd.ty(),
+                    detfd.pidfd_identity(),
+                    detfd.status_flags(),
+                    detfd.blocking_mode_unknown(),
+                )
+            }) {
+                Ok(RetainedPidfdWait::Process {
+                    target,
+                    incarnation,
+                    nonblocking,
+                }) => {
+                    retained_pidfd = Some((target, incarnation));
+                    pidfd_retained_nonblocking = nonblocking;
+                }
+                Ok(RetainedPidfdWait::NotPidfd) => return Err(Errno::EBADF.into()),
+                Ok(RetainedPidfdWait::Unknown(_)) | Err(_) => {}
+            }
+        }
+        // A pidfd whose process has been reaped answers ECHILD at once,
+        // blocking or not, even where a new task holds the number: what a
+        // number names after a reap is no proof of what the pidfd holds.
+        // Checked here, before anything can yield, then after every
+        // hand-off below, so before every scheduler question, pid lookup and
+        // injection that names the number (`check_retained_pidfd`).
+        check_retained_pidfd(guest, retained_pidfd, call).await?;
+        let retained_pidfd_target = retained_pidfd.map(|(target, _)| target);
         // A blocking waitid on an O_NONBLOCK pidfd must return EAGAIN rather
         // than being converted to WNOHANG. Acquire the scheduler resource first,
-        // then snapshot fdinfo and issue the one-shot wait without another yield.
+        // then snapshot the flags and issue the one-shot wait without another
+        // yield. A retained pidfd's flags come from Detcore's descriptor
+        // model, read at entry above; only an unclassified descriptor still
+        // reads the host's fdinfo.
         let pidfd_nonblocking =
             if call.which() == libc::P_PIDFD as i32 && call.options() & libc::WNOHANG == 0 {
                 resource_request(guest, rsrc.clone()).await;
-                guest_fd_status_flags(guest.pid(), call.pid())? & libc::O_NONBLOCK != 0
+                // A hand-off: what follows asks the scheduler about the number.
+                check_retained_pidfd(guest, retained_pidfd, call).await?;
+                if retained_pidfd_target.is_some() {
+                    pidfd_retained_nonblocking
+                } else {
+                    guest_fd_status_flags(guest.pid(), call.pid())? & libc::O_NONBLOCK != 0
+                }
             } else {
                 false
             };
         if call.which() == libc::P_PIDFD as i32
+            && retained_pidfd_target.is_none()
             && call.options() & libc::WNOHANG == 0
             && !pidfd_nonblocking
         {
@@ -6222,23 +7000,21 @@ impl<T: RecordOrReplay> Detcore<T> {
             // Reject the blocking form until Detcore can retain that identity.
             return Err(Errno::EOPNOTSUPP.into());
         }
-        let info = call
-            .info()
-            .expect("waitid infop checked above")
-            .cast::<GuestSiginfo>();
+        let mut consumed = None;
 
         // Unlike wait4, waitid returns zero both when it reports a child event and
         // when WNOHANG finds nothing. Polling must inspect si_pid to distinguish
         // those cases.
-        // Known limitation: without backend-neutral scratch memory, an invalid
-        // non-null infop faults on the first physical poll rather than after a
-        // child becomes waitable.
-        // The lifecycle scheduler currently models terminal child events for
-        // exact and any-child selectors. Group membership and stop/continue
-        // state remain on the legacy kernel-polling path.
+        // Terminal children can be selected by exact pid, by group or
+        // across all children. Stops and continuations still use kernel polls.
         let terminal_spec = if terminal_events_only {
             let selector = match call.which() {
                 which if which == libc::P_PID as i32 => Some(ChildWaitSelector::Exact(named_child)),
+                // A retained pidfd names one exact child, as `P_PID` on its
+                // process does; the scheduler parks and wakes on it alike.
+                which if which == libc::P_PIDFD as i32 => {
+                    retained_pidfd_target.map(ChildWaitSelector::Exact)
+                }
                 which if which == libc::P_ALL as i32 => Some(ChildWaitSelector::Any),
                 which if which == libc::P_PGID as i32 => {
                     let group = if call.pid() == 0 {
@@ -6267,15 +7043,44 @@ impl<T: RecordOrReplay> Detcore<T> {
             if !pidfd_nonblocking {
                 resource_request(guest, rsrc).await;
             }
+            let mut stack = guest.stack().await;
+            if !waitid_fits(&stack, false) {
+                drop(stack);
+                return self.refuse_waitid(guest, WAITID_SCRATCH).await;
+            }
+            let info = stack.reserve::<GuestSiginfo>();
+            let Ok(_guard) = stack.commit() else {
+                return self.refuse_waitid(guest, WAITID_SCRATCH).await;
+            };
             info!(
                 "[dtid {}] Executing non-blocking waitid in one shot.",
                 dettid
             );
             'select_child: loop {
+                // After the hand-off above, or a stale child below: the
+                // scheduler is asked about the retained pidfd's process by
+                // number next.
+                check_retained_pidfd(guest, retained_pidfd, call).await?;
                 let selected = if let Some(spec) = terminal_spec {
                     let (ready, has_child) = ready_child_wait(guest, spec).await;
                     if ready.is_none() && has_child {
-                        guest.memory().write_value(info, &GuestSiginfo::zeroed())?;
+                        // A nonsequential physical wait can already have reported
+                        // a child in WNOWAIT while this snapshot still says live.
+                        // A null consuming poll would silently report success.
+                        if !guest.config().sequentialize_threads
+                            && !guest.config().backend.emulates_child_waits
+                            && call.info().is_none()
+                            && call.options() & (libc::WNOHANG | libc::WNOWAIT) == libc::WNOHANG
+                        {
+                            return self.refuse_waitid(guest, WAITID_UNORDERED_POLL).await;
+                        }
+                        copy_waitid_info(&mut guest.memory(), call, &GuestSiginfo::zeroed())?;
+                        if pidfd_nonblocking {
+                            // An O_NONBLOCK pidfd whose wait did not ask for
+                            // WNOHANG answers EAGAIN, not the WNOHANG zero
+                            // (kernel_waitid, kernel/exit.c).
+                            return Err(Errno::EAGAIN.into());
+                        }
                         return Ok(0);
                     }
                     if ready.is_none() && complete_lineage {
@@ -6287,16 +7092,47 @@ impl<T: RecordOrReplay> Detcore<T> {
                 };
                 if let Some(child) = selected {
                     let _ = await_exact_child_physical_exit(guest, child).await;
+                    // That wait can hand off; the child's pid lookup and its
+                    // wait name the number next.
+                    check_retained_pidfd(guest, retained_pidfd, call).await?;
                 }
-                let effective_call = match selected {
-                    Some(child) => call.with_which(libc::P_PID as i32).with_pid(
-                        self.guest_visible_pid(guest, reverie::syscalls::Sysno::waitid, child)
-                            .await?,
-                    ),
-                    None => call,
+                let effective_call = match (selected, retained_pidfd_target) {
+                    // A ready child's wait is `WNOHANG` too. The one-shot path
+                    // runs only with `WNOHANG` or for an `O_NONBLOCK` pidfd,
+                    // and the kernel takes a pidfd's `O_NONBLOCK` only through
+                    // the descriptor, not through this `P_PID` rewrite. Without
+                    // it the kernel could block in the call, inside the turn,
+                    // until the child's physical exit, which can lag its
+                    // logical exit (a SIGKILL retired at the kill turn on
+                    // ptrace). A child not yet waitable answers 0, which yields
+                    // and retries below.
+                    (Some(child), _) => call
+                        .with_which(libc::P_PID as i32)
+                        .with_pid(
+                            self.guest_visible_pid(guest, reverie::syscalls::Sysno::waitid, child)
+                                .await?,
+                        )
+                        .with_options(call.options() | libc::WNOHANG),
+                    // A retained pidfd's probe names its process by its pid,
+                    // never by the guest's descriptor number, which another
+                    // thread may have closed and reused during the resource
+                    // request above. It is `WNOHANG` even for an
+                    // `O_NONBLOCK` pidfd whose wait did not ask for it: the
+                    // kernel would block in it otherwise, as only a wait
+                    // through the descriptor takes its `O_NONBLOCK`. Its
+                    // no-event answer becomes EAGAIN below.
+                    (None, Some(target)) => call
+                        .with_which(libc::P_PID as i32)
+                        .with_pid(
+                            self.guest_visible_pid(guest, reverie::syscalls::Sysno::waitid, target)
+                                .await?,
+                        )
+                        .with_options(call.options() | libc::WNOHANG),
+                    (None, None) => call,
                 };
+                let effective_call = waitid_probe(effective_call, info);
                 loop {
-                    guest.memory().write_value(info, &GuestSiginfo::zeroed())?;
+                    GuestSiginfo::write_zeroed(&mut guest.memory(), info)?;
                     let value = match guest.inject_with_retry(effective_call).await {
                         Ok(value) => value,
                         Err(Errno::ECHILD) if selected.is_some() => {
@@ -6309,23 +7145,30 @@ impl<T: RecordOrReplay> Detcore<T> {
                         }
                         Err(errno) => return Err(errno.into()),
                     };
-                    let info_value: GuestSiginfo = guest.memory().read_value(info)?;
+                    let info_value = GuestSiginfo::read(&guest.memory(), info)?;
                     let child_pid = info_value.pid();
                     if child_pid == 0 && selected.is_some() {
                         yield_once().await;
+                        // A hand-off; the child's wait is injected again next.
+                        check_retained_pidfd(guest, retained_pidfd, call).await?;
                         continue;
                     }
-                    let consumed = child_pid != 0
-                        && call.options() & libc::WNOWAIT == 0
-                        && waitid_code_is_termination(info_value.code());
+                    if child_pid == 0 && pidfd_nonblocking {
+                        // An O_NONBLOCK pidfd whose wait did not ask for
+                        // WNOHANG answers EAGAIN, not the WNOHANG zero, with
+                        // the info zeroed (kernel_waitid, kernel/exit.c).
+                        copy_waitid_info(&mut guest.memory(), call, &GuestSiginfo::zeroed())?;
+                        return Err(Errno::EAGAIN.into());
+                    }
                     let child = self
                         .task_of_guest_pid(guest, reverie::syscalls::Sysno::waitid, child_pid)
                         .await?;
-                    let result = finish_waitid_result(guest, call, value, info_value.0, child)?;
-                    if consumed {
+                    let result =
+                        finish_waitid_result(guest, call, value, info_value, child, &mut consumed);
+                    if let Some(child) = consumed {
                         let _ = consume_child_wait(guest, child).await;
                     }
-                    return Ok(result);
+                    return result;
                 }
             }
         }
@@ -6340,10 +7183,17 @@ impl<T: RecordOrReplay> Detcore<T> {
             // The tracer's private preemption signal must remain unblocked.
             let blocked_mask = blocked_signal_mask();
             let mut stack = guest.stack().await;
+            if !waitid_fits(&stack, true) {
+                drop(stack);
+                return self.refuse_waitid(guest, WAITID_SCRATCH).await;
+            }
             let blocked_mask_addr = stack.push(blocked_mask);
             let old_mask_addr = stack.reserve::<KernelSigset>();
             let action_addr = stack.reserve::<KernelSigaction>();
-            let _mask_guard = stack.commit()?;
+            let info = stack.reserve::<GuestSiginfo>();
+            let Ok(_mask_guard) = stack.commit() else {
+                return self.refuse_waitid(guest, WAITID_SCRATCH).await;
+            };
             let guest_signal_mask =
                 block_signals_for_disposition(guest, blocked_mask_addr, old_mask_addr).await?;
             let inspect_signal_action = guest
@@ -6351,7 +7201,19 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .backend
                 .requires_thread_directed_process_signals;
 
-            let poll_call = call.with_options(call.options() | libc::WNOHANG);
+            // A retained pidfd's kernel probe names its process directly,
+            // never the guest's descriptor number, which another thread may
+            // close and reuse while this wait polls for a non-terminal
+            // (stopped/continued) state the scheduler does not yet model.
+            // Its pid is resolved only when the probe is first reached,
+            // below: where the scheduler tracks every child, a target that is
+            // not the caller's child leaves through the managed wait's ECHILD
+            // before that, and a target the caller's namespace cannot name
+            // breaks out of the loop, so the guest's signal mask is restored
+            // on every path.
+            let probe = waitid_probe(call, info);
+            let mut poll_call = probe.with_options(call.options() | libc::WNOHANG);
+            let mut unresolved_poll_target = retained_pidfd_target;
             let mut pending_signal = None;
             let result: Result<i64, Error> = loop {
                 // Match the polling protocol used by wait4: the first request with
@@ -6365,6 +7227,12 @@ impl<T: RecordOrReplay> Detcore<T> {
                 // status win over an interrupt, so the zero-timeout kernel probe below
                 // remains authoritative when readiness and a signal coincide.
                 let managed_spec = managed_terminal_spec;
+                // The park below is a hand-off, and the managed one waits on
+                // the retained pidfd's process by number: check that process
+                // before parking and again on waking.
+                if let Err(error) = check_retained_pidfd(guest, retained_pidfd, call).await {
+                    break Err(error);
+                }
                 // Both ways of parking inside waitid -- the scheduler-managed child
                 // wait and the legacy kernel-polling loop -- can now be resumed with
                 // the signals that woke the thread, so both consult the guest mask.
@@ -6373,6 +7241,9 @@ impl<T: RecordOrReplay> Detcore<T> {
                 } else {
                     resource_request(guest, rsrc.clone()).await
                 };
+                if let Err(error) = check_retained_pidfd(guest, retained_pidfd, call).await {
+                    break Err(error);
+                }
                 if pending_signal.is_none() {
                     pending_signal = wait_signal_disposition(
                         guest,
@@ -6390,7 +7261,13 @@ impl<T: RecordOrReplay> Detcore<T> {
                 };
                 if let Some(child) = ready {
                     let _ = await_exact_child_physical_exit(guest, child).await;
-                    if let Err(error) = guest.memory().write_value(info, &GuestSiginfo::zeroed()) {
+                    // Through a retained pidfd, the ready child is its
+                    // process, readied by number, and that wait can hand
+                    // off; the child's pid lookup and its wait come next.
+                    if let Err(error) = check_retained_pidfd(guest, retained_pidfd, call).await {
+                        break Err(error);
+                    }
+                    if let Err(error) = GuestSiginfo::write_zeroed(&mut guest.memory(), info) {
                         break Err(error.into());
                     }
                     let pid = match self
@@ -6400,10 +7277,10 @@ impl<T: RecordOrReplay> Detcore<T> {
                         Ok(pid) => pid,
                         Err(error) => break Err(error),
                     };
-                    let exact_call = call.with_which(libc::P_PID as i32).with_pid(pid);
+                    let exact_call = probe.with_which(libc::P_PID as i32).with_pid(pid);
                     match guest.inject_with_retry(exact_call).await {
                         Ok(value) => {
-                            let info_value = match guest.memory().read_value(info) {
+                            let info_value = match GuestSiginfo::read(&guest.memory(), info) {
                                 Ok(value) => value,
                                 Err(error) => break Err(error.into()),
                             };
@@ -6418,7 +7295,14 @@ impl<T: RecordOrReplay> Detcore<T> {
                                 Ok(task) => task,
                                 Err(error) => break Err(error),
                             };
-                            break finish_waitid_result(guest, call, value, info_value.0, reported);
+                            break finish_waitid_result(
+                                guest,
+                                call,
+                                value,
+                                info_value,
+                                reported,
+                                &mut consumed,
+                            );
                         }
                         Err(Errno::ECHILD) => {
                             let _ = consume_child_wait(guest, child).await;
@@ -6447,14 +7331,30 @@ impl<T: RecordOrReplay> Detcore<T> {
                 if managed_spec.is_some() && !has_child {
                     break Err(Errno::ECHILD.into());
                 }
+                // Through a retained pidfd, every poll names its process by
+                // number: the pid lookup below and the probe.
+                if let Err(error) = check_retained_pidfd(guest, retained_pidfd, call).await {
+                    break Err(error);
+                }
+                if let Some(target) = unresolved_poll_target.take() {
+                    match self
+                        .guest_visible_pid(guest, reverie::syscalls::Sysno::waitid, target)
+                        .await
+                    {
+                        Ok(pid) => {
+                            poll_call = poll_call.with_which(libc::P_PID as i32).with_pid(pid);
+                        }
+                        Err(error) => break Err(error),
+                    }
+                }
 
-                if let Err(error) = guest.memory().write_value(info, &GuestSiginfo::zeroed()) {
+                if let Err(error) = GuestSiginfo::write_zeroed(&mut guest.memory(), info) {
                     break Err(error.into());
                 }
                 let result = guest.inject(poll_call).await;
                 match result {
                     Ok(value) => {
-                        let info_value = match guest.memory().read_value(info) {
+                        let info_value = match GuestSiginfo::read(&guest.memory(), info) {
                             Ok(value) => value,
                             Err(error) => break Err(error.into()),
                         };
@@ -6482,8 +7382,9 @@ impl<T: RecordOrReplay> Detcore<T> {
                                     guest,
                                     call,
                                     value,
-                                    info_value.0,
+                                    info_value,
                                     reported,
+                                    &mut consumed,
                                 );
                             }
                             ExactWaitPollDecision::Interrupted => {
@@ -6519,15 +7420,8 @@ impl<T: RecordOrReplay> Detcore<T> {
             };
 
             restore_signals_after_disposition(guest, old_mask_addr).await?;
-            if result.is_ok() && call.options() & libc::WNOWAIT == 0 {
-                let info_value: GuestSiginfo = guest.memory().read_value(info)?;
-                let child_pid = info_value.pid();
-                if child_pid != 0 && waitid_code_is_termination(info_value.code()) {
-                    let child = self
-                        .task_of_guest_pid(guest, reverie::syscalls::Sysno::waitid, child_pid)
-                        .await?;
-                    let _ = consume_child_wait(guest, child).await;
-                }
+            if let Some(child) = consumed {
+                let _ = consume_child_wait(guest, child).await;
             }
             result
         }
@@ -6952,7 +7846,7 @@ impl<T: RecordOrReplay> Detcore<T> {
 fn robust_list_holds_an_entry<G, T>(guest: &G, head: usize) -> bool
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let read = |offset: usize| {
         head.checked_add(offset)
@@ -7013,7 +7907,7 @@ struct GuestRobustEffects<'a, G, T> {
 impl<G, T> robust_list::RobustDeathEffects for GuestRobustEffects<'_, G, T>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     fn read_u64(&mut self, address: usize) -> Option<u64> {
         let at = Addr::<u64>::from_raw(address)?;
@@ -7307,10 +8201,7 @@ fn pi_lock_command_name(command: i32) -> Option<&'static str> {
 /// which a process outside Hermit can update concurrently. Detcore changes a
 /// word with a separate read and write, which Linux's locked instruction does
 /// not, so the commands that change their word refuse such a one.
-fn futex_word_is_file_backed<T: RecordOrReplay, G: Guest<Detcore<T>>>(
-    guest: &G,
-    address: usize,
-) -> bool {
+fn futex_word_is_file_backed<T: RunMode, G: Guest<Detcore<T>>>(guest: &G, address: usize) -> bool {
     matches!(
         guest.thread_state().futex_id(address, false),
         FutexID::Shared {
@@ -7324,7 +8215,7 @@ fn futex_word_is_file_backed<T: RecordOrReplay, G: Guest<Detcore<T>>>(
 /// `futex_cmpxchg_value_locked` and `futex_atomic_op_inuser` do: exactly four
 /// bytes with the guest's own permissions, `-EFAULT` if the word cannot be
 /// written.
-fn write_futex_word<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+fn write_futex_word<T: RunMode, G: Guest<Detcore<T>>>(
     guest: &mut G,
     address: usize,
     value: u32,
@@ -7426,7 +8317,7 @@ pub(crate) fn user_ptr_max() -> usize {
 ///   page past the end of a truncated file, a read-only anonymous page) is not
 ///   visible in `/proc` metadata, so the kernel is asked with an effect-free
 ///   probe on the guest's own address (`probe_shared_futex_key`).
-async fn futex_key<G: Guest<Detcore<T>>, T: RecordOrReplay>(
+async fn futex_key<G: Guest<Detcore<T>>, T: RunMode>(
     guest: &mut G,
     address: usize,
     private: bool,
@@ -7457,7 +8348,7 @@ async fn futex_key<G: Guest<Detcore<T>>, T: RecordOrReplay>(
 ///   the unknown operation before it touches the word or wakes anyone.
 ///
 /// Linux's refusal (-EFAULT, or -EINVAL) is returned as is.
-async fn probe_shared_futex_key<G: Guest<Detcore<T>>, T: RecordOrReplay>(
+async fn probe_shared_futex_key<G: Guest<Detcore<T>>, T: RunMode>(
     guest: &mut G,
     address: usize,
     access: KeyAccess,
@@ -7541,7 +8432,7 @@ async fn run_shared_futex_key_probe<C>(
 /// the unsupported-operation policy, since `--allow-unsupported-syscalls` has
 /// no errno to offer here either. A signal must arrive at exactly that
 /// instruction, which is rare.
-async fn refuse_interrupted_shared_key_probe<G: Guest<Detcore<T>>, T: RecordOrReplay>(
+async fn refuse_interrupted_shared_key_probe<G: Guest<Detcore<T>>, T: RunMode>(
     guest: &mut G,
     address: usize,
     errno: Errno,
@@ -7572,7 +8463,7 @@ async fn refuse_interrupted_shared_key_probe<G: Guest<Detcore<T>>, T: RecordOrRe
 /// containing it is read instead. That cannot cross into the next page, unlike a
 /// debugger read at the word's own address. A debugger read alone would also
 /// ignore `PROT_NONE`.
-fn read_futex_word<G: Guest<Detcore<T>>, T: RecordOrReplay>(
+fn read_futex_word<G: Guest<Detcore<T>>, T: RunMode>(
     guest: &mut G,
     address: usize,
 ) -> Result<i32, Error> {
@@ -7609,10 +8500,9 @@ fn write_sched_getparam<M: MemoryAccess>(
     memory: &mut M,
     param: AddrMut<'_, syscalls::linux_abi::SchedParam>,
 ) -> Result<(), Errno> {
-    memory.write_value(
-        param,
-        &syscalls::linux_abi::SchedParam { sched_priority: 0 },
-    )
+    // Linux's `struct sched_param` is one `int`; write that word, never a
+    // libc type, whose size is target-specific.
+    memory.write_value(param.cast::<libc::c_int>(), &0)
 }
 
 /// Whether the guest mapping containing `address` is writable, from
@@ -7653,7 +8543,7 @@ fn mapping_permissions(pid: i32, address: usize) -> Option<[u8; 4]> {
 /// host `/proc/<pid>/maps` decides; elsewhere the backend's user-access read. The bytes are then read through the tracer, which is only
 /// safe because every page they span was checked first: the tracer's own read
 /// would force its way through a PROT_NONE page.
-fn read_user_timespec<G: Guest<Detcore<T>>, T: RecordOrReplay>(
+fn read_user_timespec<G: Guest<Detcore<T>>, T: RunMode>(
     guest: &mut G,
     address: usize,
 ) -> Result<Timespec, Error> {
@@ -7803,23 +8693,82 @@ impl FutexWakeOp {
 #[cfg(test)]
 mod tests {
 
+    #[test]
+    fn retained_pidfd_wait_classifies_descriptors() {
+        use super::RetainedPidfdWait;
+        use super::retained_pidfd_wait;
+        use crate::fd::FdType;
+        let target = DetPid::from_raw(42);
+        let identity = Some((target, 3));
+        assert_eq!(
+            retained_pidfd_wait(FdType::Pidfd, identity, 0, false),
+            RetainedPidfdWait::Process {
+                target,
+                incarnation: 3,
+                nonblocking: false
+            }
+        );
+        assert_eq!(
+            retained_pidfd_wait(FdType::Pidfd, identity, libc::O_NONBLOCK, false),
+            RetainedPidfdWait::Process {
+                target,
+                incarnation: 3,
+                nonblocking: true
+            }
+        );
+        assert!(matches!(
+            retained_pidfd_wait(FdType::Pidfd, None, 0, false),
+            RetainedPidfdWait::Unknown(_)
+        ));
+        assert!(matches!(
+            retained_pidfd_wait(FdType::Pidfd, identity, 0, true),
+            RetainedPidfdWait::Unknown(_)
+        ));
+        assert!(matches!(
+            retained_pidfd_wait(FdType::Regular, None, 0, false),
+            RetainedPidfdWait::Unknown(_)
+        ));
+        assert_eq!(
+            retained_pidfd_wait(FdType::Regular, None, libc::O_PATH, false),
+            RetainedPidfdWait::NotPidfd
+        );
+    }
+
     struct SchedParamMemory {
         bytes: [u8; 16],
         writable_end: usize,
         requested: Vec<usize>,
     }
     impl MemoryAccess for SchedParamMemory {
+        const NUMERIC_VECTORED: bool = true;
+
         fn read_vectored(
             &self,
-            _: &[std::io::IoSlice<'_>],
+            read_from: &[std::io::IoSlice<'_>],
+            write_to: &mut [std::io::IoSliceMut<'_>],
+        ) -> Result<usize, Errno> {
+            reverie::syscalls::read_vectored_by_number(self, read_from, write_to)
+        }
+
+        fn write_vectored(
+            &mut self,
+            read_from: &[std::io::IoSlice<'_>],
+            write_to: &mut [std::io::IoSliceMut<'_>],
+        ) -> Result<usize, Errno> {
+            reverie::syscalls::write_vectored_by_number(self, read_from, write_to)
+        }
+
+        fn read_remote_vectored(
+            &self,
+            _: &[RemoteIoVec],
             _: &mut [std::io::IoSliceMut<'_>],
         ) -> Result<usize, Errno> {
             panic!("sched_getparam must not read guest memory")
         }
-        fn write_vectored(
+        fn write_remote_vectored(
             &mut self,
             _: &[std::io::IoSlice<'_>],
-            _: &mut [std::io::IoSliceMut<'_>],
+            _: &[RemoteIoVec],
         ) -> Result<usize, Errno> {
             panic!("the offset-based mock must use write directly")
         }
@@ -7895,6 +8844,7 @@ mod tests {
     use reverie::GlobalTool;
     use reverie::Tid;
     use reverie::Tool;
+    use reverie::syscalls::RemoteIoVec;
 
     use super::*;
 
@@ -8350,6 +9300,333 @@ mod tests {
         }
         assert!(status_files::kept() <= status_files::CAPACITY);
     }
+
+    /// A process status file is kept under the sentinel tid 0, reads the
+    /// leader's current state, and the leader's exit hook
+    /// (`forget_thread_status` with the leader's own tid) drops it, so a
+    /// de_thread takeover reopens the new leader's file instead of
+    /// reading the dead leader's held one.
+    #[test]
+    fn a_kept_process_status_file_reads_the_leader_and_is_forgotten_with_it() {
+        std::thread::spawn(|| {
+            status_files::enable();
+            let pid = Pid::from_raw(unsafe { libc::getpid() });
+            let bytes = read_proc_status(pid, None).expect("own process status reads");
+            let state = KernelSignalState::parse_bytes(&bytes).expect("status parses");
+            let leader = read_kernel_signal_state(pid, pid).unwrap();
+            assert_eq!(state.blocked, leader.blocked);
+            assert!(
+                status_files::kept_file(pid, Pid::from_raw(0)).is_some(),
+                "the process read keeps its file under the sentinel tid"
+            );
+            forget_thread_status(pid);
+            assert!(
+                status_files::kept_file(pid, Pid::from_raw(0)).is_none(),
+                "the leader's forget drops the process entry"
+            );
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Pipe ends for the de_thread takeover child below: the worker
+    /// reports that it exists on `TAKEOVER_READY_W`, then waits for one
+    /// byte on `TAKEOVER_GO_R` before it execs.
+    static TAKEOVER_READY_W: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+    static TAKEOVER_GO_R: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+    extern "C" fn takeover_worker(_: *mut libc::c_void) -> *mut libc::c_void {
+        // SAFETY: the child stored both descriptors before
+        // pthread_create; this worker blocks SIGUSR1 (so its mask is
+        // distinguishable from the leader's), reports, waits, and execs.
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGUSR1);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+            let ready: u8 = b'R';
+            let _ = libc::write(
+                TAKEOVER_READY_W.load(std::sync::atomic::Ordering::SeqCst),
+                &ready as *const u8 as *const libc::c_void,
+                1,
+            );
+            let mut go: u8 = 0;
+            let _ = libc::read(
+                TAKEOVER_GO_R.load(std::sync::atomic::Ordering::SeqCst),
+                &mut go as *mut u8 as *mut libc::c_void,
+                1,
+            );
+            let arg0 = b"sleep\0";
+            let arg1 = b"30\0";
+            let argv: [*const libc::c_char; 3] = [
+                arg0.as_ptr() as *const libc::c_char,
+                arg1.as_ptr() as *const libc::c_char,
+                std::ptr::null(),
+            ];
+            let envp: [*const libc::c_char; 1] = [std::ptr::null()];
+            libc::execve(c"/usr/bin/sleep".as_ptr(), argv.as_ptr(), envp.as_ptr());
+            libc::execve(c"/bin/sleep".as_ptr(), argv.as_ptr(), envp.as_ptr());
+            libc::_exit(6);
+        }
+    }
+
+    fn status_name_and_blocked(bytes: &[u8]) -> Option<(Vec<u8>, u64)> {
+        let text = String::from_utf8_lossy(bytes);
+        let name = text
+            .lines()
+            .find_map(|line| line.strip_prefix("Name:"))
+            .unwrap_or("")
+            .trim()
+            .as_bytes()
+            .to_vec();
+        KernelSignalState::parse_bytes(bytes).map(|state| (name, state.blocked))
+    }
+
+    /// Across a real nonleader exec (de_thread), the original held
+    /// descriptors themselves and a fresh open agree: this test
+    /// retains the three pre-exec `Arc<File>` handles and reads
+    /// them directly through `read_kept`, bypassing the cache's
+    /// reopen fallback, before any post-exec cache-API read.
+    /// `exchange_tids` moves the leader's `struct pid` to the
+    /// exec'ing thread, so the held process and leader-thread
+    /// files read the new leader (here `sleep`, with the exec'ing
+    /// thread's SIGUSR1-blocked mask) exactly as the path does,
+    /// while the held file for the exec'ing thread's old tid
+    /// follows that struct pid to the released old leader and
+    /// reads as gone, like a fresh open.
+    #[test]
+    fn a_kept_process_status_file_follows_a_de_thread_takeover() {
+        std::thread::spawn(|| {
+            status_files::enable();
+            let mut ready = [0; 2];
+            let mut go = [0; 2];
+            assert_eq!(
+                unsafe { libc::pipe2(ready.as_mut_ptr(), libc::O_CLOEXEC) },
+                0
+            );
+            assert_eq!(unsafe { libc::pipe2(go.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+            // SAFETY: the child only creates one worker thread, which
+            // reports, waits for the go byte, and execs sleep; the
+            // parent kills and reaps it on every path below.
+            let child = unsafe { libc::fork() };
+            assert!(child >= 0);
+            if child == 0 {
+                unsafe {
+                    TAKEOVER_READY_W.store(ready[1], std::sync::atomic::Ordering::SeqCst);
+                    TAKEOVER_GO_R.store(go[0], std::sync::atomic::Ordering::SeqCst);
+                    let mut worker: libc::pthread_t = std::mem::zeroed();
+                    if libc::pthread_create(
+                        &mut worker,
+                        std::ptr::null(),
+                        takeover_worker,
+                        std::ptr::null_mut(),
+                    ) != 0
+                    {
+                        libc::_exit(5);
+                    }
+                    loop {
+                        libc::pause();
+                    }
+                }
+            }
+            let child_pid = Pid::from_raw(child);
+            let mut byte: u8 = 0;
+            let read = unsafe {
+                libc::close(ready[1]);
+                libc::close(go[0]);
+                libc::read(ready[0], &mut byte as *mut u8 as *mut libc::c_void, 1)
+            };
+            let outcome = (|| -> Result<(), String> {
+                if read != 1 || byte != b'R' {
+                    return Err("the takeover worker never reported ready".into());
+                }
+                let usr1 = 1u64 << (libc::SIGUSR1 - 1);
+                let before = read_proc_status(child_pid, None)
+                    .ok_or("held process status unreadable before exec")?;
+                let (before_name, before_blocked) = status_name_and_blocked(&before)
+                    .ok_or("held process status unparseable before exec")?;
+                if before_name == b"sleep" {
+                    return Err("the child exec'd before the held read".into());
+                }
+                if before_blocked & usr1 != 0 {
+                    return Err("the old leader already blocks SIGUSR1".into());
+                }
+                if !status_files::keeps(child_pid, Pid::from_raw(0)) {
+                    return Err("the process status file was not kept".into());
+                }
+                // The worker's tid is the child's other task entry.
+                let worker = crate::util::find_in_directory(
+                    std::path::Path::new(&format!("/proc/{child}/task")),
+                    |name| {
+                        name.to_str()
+                            .and_then(|name| name.parse::<i32>().ok())
+                            .filter(|tid| *tid != child)
+                            .map(Pid::from_raw)
+                    },
+                )
+                .map_err(|e| format!("task listing failed: {e}"))?
+                .ok_or("no worker tid beside the leader")?;
+                let worker_before = read_proc_status(child_pid, Some(worker))
+                    .ok_or("held worker status unreadable before exec")?;
+                let worker_before = status_name_and_blocked(&worker_before)
+                    .ok_or("held worker status unparseable before exec")?;
+                if worker_before.1 & usr1 == 0 {
+                    return Err("the worker did not block SIGUSR1".into());
+                }
+                let _ = read_proc_status(child_pid, Some(child_pid))
+                    .ok_or("held leader-thread status unreadable before exec")?;
+                // Retain the three original descriptors themselves, so
+                // the post-exec reads below cannot be satisfied by
+                // the cache discarding a dead entry and reopening.
+                let held_process_file =
+                    status_files::kept_file(child_pid, Pid::from_raw(0))
+                        .ok_or("the process status file was not kept")?;
+                let held_leader_file = status_files::kept_file(child_pid, child_pid)
+                    .ok_or("the leader-thread status file was not kept")?;
+                let held_worker_file = status_files::kept_file(child_pid, worker)
+                    .ok_or("the worker status file was not kept")?;
+                if unsafe { libc::write(go[1], b"G".as_ptr() as *const libc::c_void, 1) } != 1 {
+                    return Err("the go byte was not written".into());
+                }
+                let path = format!("/proc/{child}/status");
+                let mut fresh = Vec::new();
+                for _ in 0..500 {
+                    fresh = std::fs::read(&path).map_err(|e| format!("fresh read failed: {e}"))?;
+                    let parsed = status_name_and_blocked(&fresh)
+                        .ok_or("fresh process status unparseable during takeover polling")?;
+                    if parsed.0 == b"sleep" {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                let (fresh_name, fresh_blocked) = status_name_and_blocked(&fresh)
+                    .ok_or("fresh process status unparseable after takeover")?;
+                if fresh_name != b"sleep" {
+                    return Err("the takeover never became sleep".into());
+                }
+                if fresh_blocked & usr1 == 0 {
+                    return Err("the new leader lost the exec'ing mask".into());
+                }
+                // First, the original descriptors directly, with no
+                // cache fallback in between: read_kept on the very
+                // Arc<File> handles retained before the exec.
+                let direct_process = status_files::read_kept(&held_process_file)
+                    .map_err(|e| format!("direct process descriptor read failed: {e}"))?;
+                let direct_process = status_name_and_blocked(&direct_process)
+                    .ok_or("direct process descriptor read unparseable")?;
+                if direct_process != (fresh_name.clone(), fresh_blocked) {
+                    return Err(format!(
+                        "direct process descriptor {direct_process:?} != fresh {fresh_name:?}/{fresh_blocked:#x}"
+                    ));
+                }
+                let direct_leader = status_files::read_kept(&held_leader_file)
+                    .map_err(|e| format!("direct leader descriptor read failed: {e}"))?;
+                let direct_leader = status_name_and_blocked(&direct_leader)
+                    .ok_or("direct leader descriptor read unparseable")?;
+                if direct_leader != direct_process {
+                    return Err("direct leader descriptor disagrees after takeover".into());
+                }
+                match status_files::read_kept(&held_worker_file) {
+                    Ok(bytes) if bytes.is_empty() => {}
+                    Ok(bytes) => {
+                        return Err(format!(
+                            "direct old-worker descriptor reads {} bytes after takeover",
+                            bytes.len()
+                        ));
+                    }
+                    Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
+                    Err(error) => {
+                        return Err(format!(
+                            "direct old-worker descriptor failed otherwise: {error}"
+                        ));
+                    }
+                }
+                let fresh_worker_path =
+                    format!("/proc/{child}/task/{}/status", worker.as_raw());
+                if std::fs::File::open(&fresh_worker_path).is_ok() {
+                    return Err("fresh old-worker pathname still opens after takeover".into());
+                }
+                // The cache entries are still the retained handles:
+                // nothing was dropped and reopened to satisfy this.
+                for (tid, held_file) in [
+                    (Pid::from_raw(0), &held_process_file),
+                    (child_pid, &held_leader_file),
+                ] {
+                    match status_files::kept_file(child_pid, tid) {
+                        Some(now) if std::sync::Arc::ptr_eq(&now, held_file) => {}
+                        _ => return Err("a kept entry was replaced after takeover".into()),
+                    }
+                }
+                // Then the cache API agrees, as callers see it.
+                let held = read_proc_status(child_pid, None)
+                    .ok_or("held process status unreadable after takeover")?;
+                let (held_name, held_blocked) = status_name_and_blocked(&held)
+                    .ok_or("held process status unparseable after takeover")?;
+                if held_name != b"sleep" || held_blocked != fresh_blocked {
+                    return Err(format!(
+                        "held {held_name:?}/{held_blocked:#x} != fresh {fresh_name:?}/{fresh_blocked:#x}"
+                    ));
+                }
+                let held_leader_thread = read_proc_status(child_pid, Some(child_pid))
+                    .ok_or("held leader-thread status unreadable after takeover")?;
+                if status_name_and_blocked(&held_leader_thread)
+                    != Some((held_name, held_blocked))
+                {
+                    return Err("held leader-thread file disagrees after takeover".into());
+                }
+                if read_proc_status(child_pid, Some(worker)).is_some() {
+                    return Err("held old-worker-tid file still reads after takeover".into());
+                }
+                forget_thread_status(worker);
+                Ok(())
+            })();
+            // Forget while the child is still unreaped: its pid
+            // cannot be reused until the wait below, so this cannot
+            // drop a reused pid's entries from another test.
+            forget_thread_status(child_pid);
+            unsafe {
+                libc::kill(child, libc::SIGKILL);
+                libc::waitpid(child, std::ptr::null_mut(), 0);
+                libc::close(ready[0]);
+                libc::close(go[1]);
+            }
+            outcome.unwrap();
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Beyond the cache's capacity (here a test cap of zero), a read
+    /// falls back to the plain path read: it still reads the current
+    /// state correctly and retains no descriptor in the map. This
+    /// proves only non-retention at capacity, within the bounded
+    /// resource contract the cache module states (at most
+    /// `CAPACITY` map-owned files, resting on descriptor-limit
+    /// headroom); it is not protection against EMFILE from the
+    /// fallback open itself or from concurrent temporary opens.
+    #[test]
+    fn a_status_read_beyond_the_cap_falls_back_to_the_path() {
+        std::thread::spawn(|| {
+            status_files::enable();
+            status_files::set_capacity_for_test(Some(0));
+            let pid = Pid::from_raw(unsafe { libc::getpid() });
+            let tid = Pid::from_raw(unsafe { libc::syscall(libc::SYS_gettid) } as i32);
+            let state = read_kernel_signal_state(pid, tid).unwrap();
+            let own = read_proc_status(pid, Some(tid)).expect("fallback path read succeeds");
+            assert_eq!(
+                KernelSignalState::parse_bytes(&own).unwrap().blocked,
+                state.blocked
+            );
+            assert!(
+                !status_files::keeps(pid, tid),
+                "a beyond-capacity read keeps no file"
+            );
+            status_files::set_capacity_for_test(None);
+            forget_thread_status(tid);
+        })
+        .join()
+        .unwrap();
+    }
     use crate::config::Config;
     use crate::tool_global::GlobalRequest;
     use crate::tool_global::GlobalState;
@@ -8412,7 +9689,7 @@ mod tests {
     struct FailedExecGuest<'a> {
         config: &'a Config,
         global: &'a GlobalState,
-        thread: crate::ThreadState<()>,
+        thread: crate::ThreadState<crate::SeededMode>,
         sender: Tid,
         process: Tid,
         old_mm: MmId,
@@ -8456,10 +9733,10 @@ mod tests {
         fn memory(&self) -> Self::Memory {
             panic!("failed exec rollback must not read guest memory")
         }
-        fn thread_state(&self) -> &crate::ThreadState<()> {
+        fn thread_state(&self) -> &crate::ThreadState<crate::SeededMode> {
             &self.thread
         }
-        fn thread_state_mut(&mut self) -> &mut crate::ThreadState<()> {
+        fn thread_state_mut(&mut self) -> &mut crate::ThreadState<crate::SeededMode> {
             &mut self.thread
         }
         async fn regs(&mut self) -> libc::user_regs_struct {
@@ -8556,7 +9833,7 @@ mod tests {
             };
             let global = GlobalState::init_global_state(&config).await;
             let tool = Detcore::new(Tid::from_raw(process.as_raw()), &config);
-            let mut thread = crate::ThreadState::new(caller, &config, ());
+            let mut thread = crate::ThreadState::<crate::SeededMode>::new(caller, &config, ());
             thread.detpid = Some(process);
             thread.mm_id = MmId::initial(process);
             thread.record_robust_list_head(Some(0x12340));
@@ -8625,7 +9902,7 @@ mod tests {
     struct FailedCloneGuest<'a> {
         config: &'a Config,
         global: &'a GlobalState,
-        thread: crate::ThreadState<()>,
+        thread: crate::ThreadState<crate::SeededMode>,
         sender: Tid,
         errno: Errno,
         backend_refuses: bool,
@@ -8666,10 +9943,10 @@ mod tests {
         fn memory(&self) -> Self::Memory {
             reverie::syscalls::LocalMemory::new()
         }
-        fn thread_state(&self) -> &crate::ThreadState<()> {
+        fn thread_state(&self) -> &crate::ThreadState<crate::SeededMode> {
             &self.thread
         }
-        fn thread_state_mut(&mut self) -> &mut crate::ThreadState<()> {
+        fn thread_state_mut(&mut self) -> &mut crate::ThreadState<crate::SeededMode> {
             &mut self.thread
         }
         async fn regs(&mut self) -> libc::user_regs_struct {
@@ -8734,7 +10011,7 @@ mod tests {
             };
             let global = GlobalState::init_global_state(&config).await;
             let tool = Detcore::new(Tid::from_raw(process.as_raw()), &config);
-            let mut thread = crate::ThreadState::new(process, &config, ());
+            let mut thread = crate::ThreadState::<crate::SeededMode>::new(process, &config, ());
             thread.detpid = Some(process);
             let mut guest = FailedCloneGuest {
                 config: &config,
@@ -9213,31 +10490,21 @@ mod tests {
 
     #[test]
     fn waitid_siginfo_canonicalization_clears_only_cpu_accounting() {
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        info.si_signo = libc::SIGCHLD;
-        info.si_code = libc::CLD_EXITED;
-        // SAFETY: This uses the same Linux SIGCHLD layout mirror validated by
-        // canonicalize_waitid_siginfo.
-        let fields = unsafe {
-            &mut (*(std::ptr::addr_of_mut!(info)).cast::<WaitidSiginfoHead>())
-                .fields
-                .sigchld
-        };
-        fields.pid = 123;
-        fields.uid = 456;
-        fields.status = 7;
-        fields.utime = 8;
-        fields.stime = 9;
+        let mut info = GuestSiginfo::sigchld_for_test(libc::CLD_EXITED, 123, 456, 7, [8, 9]);
+        let before = *info.bytes();
 
-        canonicalize_waitid_siginfo(&mut info);
+        info.clear_cpu_accounting();
 
-        assert_eq!(info.si_signo, libc::SIGCHLD);
-        assert_eq!(info.si_code, libc::CLD_EXITED);
-        assert_eq!(unsafe { info.si_pid() }, 123);
-        assert_eq!(unsafe { info.si_uid() }, 456);
-        assert_eq!(unsafe { info.si_status() }, 7);
-        assert_eq!(unsafe { info.si_utime() }, 0);
-        assert_eq!(unsafe { info.si_stime() }, 0);
+        assert_eq!(info.signo(), libc::SIGCHLD);
+        assert_eq!(info.code(), libc::CLD_EXITED);
+        assert_eq!(info.pid(), 123);
+        let changed: Vec<u8> = (0..before.len())
+            .filter(|&byte| before[byte] != info.bytes()[byte])
+            .map(|byte| before[byte])
+            .collect();
+        // Only the two eight-byte CPU-time fields change: utime held 8 and
+        // stime 9, one nonzero byte each.
+        assert_eq!(changed, [8, 9], "the low bytes of utime and stime");
     }
 
     #[test]
@@ -9655,6 +10922,90 @@ mod tests {
         );
     }
 
+    /// Under `hermit record` with real time, the host deadline of an absolute
+    /// `CLOCK_REALTIME` futex timeout is never early: when `CLOCK_MONOTONIC`
+    /// reaches it, `CLOCK_REALTIME` has reached the guest's absolute
+    /// deadline. Linux never ends such a wait before its deadline on its own
+    /// clock. Fake host clocks, realtime a fixed offset ahead of monotonic,
+    /// share one tick of 1 ms that passes at every read, and the reads are
+    /// made in the order `futex_host_deadline_reads` gives, as
+    /// `Detcore::futex_host_deadline` makes them. Monotonic read first and
+    /// realtime second puts the deadline one tick early, so this fails on
+    /// that order; realtime read first puts it one tick late, which Linux
+    /// allows.
+    #[test]
+    fn absolute_realtime_futex_host_deadline_is_never_early() {
+        const TICK_NS: u64 = 1_000_000;
+        const REALTIME_AHEAD_NS: u64 = 1_700_000_000_000_000_000;
+        let clock = syscalls::ClockId::CLOCK_REALTIME;
+        let mut monotonic: u64 = 5_000_000_000;
+        // Ten seconds ahead on the realtime clock.
+        let absolute = REALTIME_AHEAD_NS + monotonic + 10_000_000_000;
+        let timeout = FutexTimeout::Absolute(LogicalTime::from_nanos(absolute));
+        let mut readings = HostClockReadings::default();
+        for &read in futex_host_deadline_reads(timeout, clock) {
+            monotonic += TICK_NS;
+            let value = match read {
+                HostClock::Monotonic => monotonic,
+                HostClock::Realtime => monotonic + REALTIME_AHEAD_NS,
+            };
+            readings.set(read, value);
+        }
+        assert!(
+            readings.monotonic.is_some() && readings.realtime.is_some(),
+            "an absolute realtime deadline reads both clocks: {readings:?}"
+        );
+        let host_deadline = futex_host_deadline_from(timeout, clock, readings);
+        let realtime_at_host_deadline = host_deadline + REALTIME_AHEAD_NS;
+        assert!(
+            realtime_at_host_deadline >= absolute,
+            "the host deadline is {} ns early: CLOCK_REALTIME reads {realtime_at_host_deadline} \
+             when CLOCK_MONOTONIC reaches it, before the absolute deadline {absolute}",
+            absolute - realtime_at_host_deadline
+        );
+    }
+
+    /// `futex_host_deadline_from` keeps the arithmetic each timeout kind had
+    /// before the reads were split from it, and the single-clock kinds keep
+    /// their one `CLOCK_MONOTONIC` read: a relative timeout adds its duration
+    /// to it; an absolute `CLOCK_MONOTONIC` one is its own deadline; an
+    /// absolute `CLOCK_REALTIME` one adds the time to its deadline from the
+    /// realtime reading, none for a deadline already past.
+    #[test]
+    fn futex_host_deadline_arithmetic_per_timeout_kind() {
+        let monotonic = syscalls::ClockId::CLOCK_MONOTONIC;
+        let realtime = syscalls::ClockId::CLOCK_REALTIME;
+        let readings = HostClockReadings {
+            monotonic: Some(7_000),
+            realtime: Some(1_000_000),
+        };
+        let relative = FutexTimeout::Relative(500);
+        let absolute = |ns| FutexTimeout::Absolute(LogicalTime::from_nanos(ns));
+        for clock in [monotonic, realtime] {
+            assert_eq!(
+                futex_host_deadline_reads(relative, clock),
+                &[HostClock::Monotonic][..]
+            );
+            assert_eq!(futex_host_deadline_from(relative, clock, readings), 7_500);
+        }
+        assert_eq!(
+            futex_host_deadline_reads(absolute(9_000), monotonic),
+            &[HostClock::Monotonic][..]
+        );
+        assert_eq!(
+            futex_host_deadline_from(absolute(9_000), monotonic, readings),
+            9_000
+        );
+        assert_eq!(
+            futex_host_deadline_from(absolute(1_002_000), realtime, readings),
+            9_000
+        );
+        assert_eq!(
+            futex_host_deadline_from(absolute(999_000), realtime, readings),
+            7_000
+        );
+    }
+
     // The expectations below are not guesses at the kernel's behaviour: each is
     // a row measured natively on this host (Linux 6.19, x86-64) with a raw
     // `sched_setattr` probe. Where a row differs from what the handler used to
@@ -9971,13 +11322,31 @@ mod tests {
     }
 
     impl reverie::syscalls::MemoryAccess for BoundedMemory {
+        const NUMERIC_VECTORED: bool = true;
+
         fn read_vectored(
             &self,
             read_from: &[std::io::IoSlice<'_>],
             write_to: &mut [std::io::IoSliceMut<'_>],
         ) -> Result<usize, Errno> {
-            let start = read_from[0].as_ptr() as usize;
-            let want = read_from.iter().map(|slice| slice.len()).sum::<usize>();
+            reverie::syscalls::read_vectored_by_number(self, read_from, write_to)
+        }
+
+        fn write_vectored(
+            &mut self,
+            read_from: &[std::io::IoSlice<'_>],
+            write_to: &mut [std::io::IoSliceMut<'_>],
+        ) -> Result<usize, Errno> {
+            reverie::syscalls::write_vectored_by_number(self, read_from, write_to)
+        }
+
+        fn read_remote_vectored(
+            &self,
+            read_from: &[RemoteIoVec],
+            write_to: &mut [std::io::IoSliceMut<'_>],
+        ) -> Result<usize, Errno> {
+            let start = read_from[0].address();
+            let want = read_from.iter().map(|range| range.length()).sum::<usize>();
             self.reads.borrow_mut().push(want);
             if start >= self.readable_len {
                 return Err(Errno::EFAULT);
@@ -9995,10 +11364,10 @@ mod tests {
             Ok(copied)
         }
 
-        fn write_vectored(
+        fn write_remote_vectored(
             &mut self,
             _read_from: &[std::io::IoSlice<'_>],
-            _write_to: &mut [std::io::IoSliceMut<'_>],
+            _write_to: &[RemoteIoVec],
         ) -> Result<usize, Errno> {
             unimplemented!("this fixture never writes")
         }
@@ -10156,112 +11525,493 @@ fn uid_from_status_bytes(status: &[u8]) -> Option<u32> {
     None
 }
 
-/// The sizes of the three versions of `struct clone_args`
-/// (`CLONE_ARGS_SIZE_VER0` to `_VER2`, include/uapi/linux/sched.h): the
-/// smallest `clone3` accepts, the one with `set_tid`, and the one v6.16 reads.
-const CLONE_ARGS_SIZE_VER0: usize = 64;
-const CLONE_ARGS_SIZE_VER1: usize = 80;
+/// The size of the last version of `struct clone_args` that Linux v6.16 reads
+/// (`CLONE_ARGS_SIZE_VER2`, include/uapi/linux/sched.h): the one with
+/// `set_tid` and `cgroup`.
 const CLONE_ARGS_SIZE_VER2: usize = 88;
 
-/// The most bytes of a `struct clone_args` [`inject_traced_clone3`] stages,
-/// within the guest stack scratch's capacity.
+/// The most bytes of a `struct clone_args` [`stage_clone3`] stages, within the
+/// guest stack scratch's capacity. The kernel's struct is 88 bytes
+/// (`CLONE_ARGS_SIZE_VER2`) and it fails a nonzero byte beyond them with E2BIG
+/// (`copy_struct_from_user`); a copy that reaches this far lets the kernel
+/// itself judge a tail up to here, so that a later kernel with a larger struct
+/// accepts what it knows. A nonzero byte past here is E2BIG on every kernel
+/// that exists, and [`stage_clone3`] answers so.
 const CLONE3_STAGED_MAX: usize = 512;
 
-/// What [`inject_traced_clone`] did with a clone-family call.
+/// The bytes of the `set_tid` array [`stage_clone3`] stages beside the struct,
+/// the most entries `clone3` takes (`MAX_PID_NS_LEVEL`). The smallest scratch
+/// of a backend (ptrace's, 896 bytes) holds both.
+const CLONE3_STAGED_SET_TID: usize =
+    super::chosen_ids::MAX_SET_TID * std::mem::size_of::<libc::pid_t>();
+
+/// An address no mapping covers: the first of the kernel's half of the address
+/// space on x86-64 and arm64, which no user access reaches on any kernel, so a
+/// read of it through `copy_from_user` fails (`access_ok`). A `set_tid` array
+/// that Detcore proved unreadable is staged as an array at this address.
+const CLONE3_UNREADABLE_ARRAY: u64 = 0xffff_8000_0000_0000;
+
+/// What [`Detcore::inject_clone_family`] did with a clone-family call.
+#[derive(Debug)]
 enum CloneInjection {
     /// The call ran, with this result.
     Ran(Result<i64, Errno>),
-    /// The call did not run: the reason it cannot be made traced.
-    Refused(String),
+    /// The call did not run: Linux's answer to it is this errno, which
+    /// Detcore decided from its one read of the call's arguments.
+    Answered(Errno),
+    /// The call did not run, and the guest's own arguments were not issued in
+    /// the place of the copies Detcore could not stage, or could not vouch
+    /// for: the backend would read them a second time. `errno` is what the
+    /// guest gets when the run allows unsupported operations, and `reason`
+    /// names why, for the run that does not.
+    Refused { errno: Errno, reason: String },
+    /// The call did not run, and none can be issued from copies that no thread
+    /// of the guest can write while it runs: where threads are not
+    /// sequentialized the copies would lie in guest memory, and nothing read
+    /// after the call can see a store that a sibling put back. The guest is
+    /// answered `errno` (ENOSYS, as a kernel without `clone3` answers, on which
+    /// a C library calls `clone`, whose arguments are in registers), and
+    /// `reason` names why in the log. The run goes on.
+    Unavailable { errno: Errno, reason: String },
 }
 
-/// Injects the guest's `clone_family` call with `CLONE_UNTRACED` cleared.
-///
-/// `CLONE_UNTRACED` keeps a tracer from attaching to the child
-/// (`kernel_clone`, kernel/fork.c). No guest task has a tracer of its own:
-/// Detcore answers every guest `ptrace` with `EPERM`
-/// (`is_privileged_observation_refused_syscall`), and natively an untraced
-/// program has none either, so for the guest the flag changes nothing. Under
-/// a tracing backend every guest task must be traced: Detcore admits the
-/// child to its scheduler as the clone returns and waits for it to take its
-/// first turn, which an untraced child never does, so the run waited forever.
-/// Cleared, the child is traced like every other and runs as it would
-/// natively. A backend that does not trace children ignores the flag, so the
-/// call is the same there. `flags` are the call's, as
-/// [`Detcore::handle_clone_family`] read them.
-async fn inject_traced_clone<T: RecordOrReplay, G: Guest<Detcore<T>>>(
-    guest: &mut G,
-    clone_family: syscalls::family::CloneFamily,
-    flags: CloneFlags,
-) -> CloneInjection {
-    use syscalls::family::CloneFamily;
-    if !flags.contains(CloneFlags::CLONE_UNTRACED) {
-        return CloneInjection::Ran(
-            crate::reserved_input::inject_original_clone(guest, Syscall::from(clone_family)).await,
-        );
-    }
-    match clone_family {
-        CloneFamily::Clone(clone) => {
-            let traced = clone.with_flags(clone.flags() - nix::sched::CloneFlags::CLONE_UNTRACED);
-            CloneInjection::Ran(
-                crate::reserved_input::inject_original_clone(guest, Syscall::Clone(traced)).await,
-            )
-        }
-        CloneFamily::Clone3(clone) => inject_traced_clone3(guest, clone).await,
+/// What [`Detcore::handle_clone_family`] read of a clone-family call's
+/// arguments, once for the whole call: every check, record and plan of the
+/// call, and the copies it is issued from, are made from these reads.
+#[derive(Clone, Copy)]
+struct CloneReads<'a> {
+    /// A `clone3`'s `struct clone_args`; `None` for any other call.
+    clone3: Option<&'a super::chosen_ids::Clone3Read>,
+    /// The `set_tid` array that struct names, where it was read whole.
+    set_tid: Option<&'a super::chosen_ids::SetTidRead>,
+}
+
+/// The guard of the stack scratch of the guest `G`, which keeps the space of
+/// the copies reserved until the guest's own bytes are put back.
+type StackGuardOf<T, G> = <<G as Guest<Detcore<T>>>::Stack as Stack>::StackGuard;
+
+impl<T: RunMode> Detcore<T> {
+    /// Issues the guest's `clone_family` call as `plan` says
+    /// ([`Detcore::plan_clone_id`]), with `CLONE_UNTRACED` cleared for a
+    /// tracing backend: that flag keeps a tracer from attaching to the child
+    /// (`kernel_clone`, kernel/fork.c). No guest task has a tracer of its own:
+    /// Detcore answers every guest `ptrace` with `EPERM`
+    /// (`is_privileged_observation_refused_syscall`), and natively an untraced
+    /// program has none either, so for the guest the flag changes nothing.
+    /// Under a tracing backend every guest task must be traced: Detcore
+    /// admits the child to its scheduler as the clone returns and waits for it
+    /// to take its first turn, which an untraced child never does, so the run
+    /// waited forever. Cleared, the child is traced like every other and runs
+    /// as it would natively. A backend that does not trace children ignores
+    /// the flag, so the call is the same there. `flags` are the call's, as
+    /// [`Detcore::handle_clone_family`] read them, and `reads` its one read of
+    /// the call's arguments.
+    ///
+    /// The calls that hold their arguments in registers (`clone`, `fork`,
+    /// `vfork`) are issued as the plan says: registers cannot change under the
+    /// call. A `clone3` is issued from copies of what `reads` holds
+    /// ([`Self::inject_clone3`]).
+    async fn inject_clone_family<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        clone_family: syscalls::family::CloneFamily,
+        flags: CloneFlags,
+        reads: CloneReads<'_>,
+        plan: super::chosen_ids::ClonePlan,
+    ) -> CloneInjection {
+        use syscalls::family::CloneFamily;
+
+        use super::chosen_ids::ClonePlan;
+        let vfork = flags.contains(CloneFlags::CLONE_VFORK);
+        // Nothing below clears a flag of fork or vfork, which take none: a
+        // flags word that says otherwise is a fault of Detcore's, whatever the
+        // build.
         #[cfg(not(target_arch = "aarch64"))]
-        CloneFamily::Fork(_) | CloneFamily::Vfork(_) => {
-            unreachable!("fork and vfork take no flags")
+        assert!(
+            !matches!(clone_family, CloneFamily::Fork(_) | CloneFamily::Vfork(_))
+                || !flags.contains(CloneFlags::CLONE_UNTRACED),
+            "fork and vfork take no flags"
+        );
+        match clone_family {
+            CloneFamily::Clone3(clone) => {
+                self.inject_clone3(guest, clone, reads, plan, vfork).await
+            }
+            CloneFamily::Clone(clone)
+                if matches!(plan, ClonePlan::Kernel | ClonePlan::GuestChosen)
+                    && flags.contains(CloneFlags::CLONE_UNTRACED) =>
+            {
+                let traced =
+                    clone.with_flags(clone.flags() - nix::sched::CloneFlags::CLONE_UNTRACED);
+                CloneInjection::Ran(
+                    crate::reserved_input::inject_original_clone(guest, Syscall::Clone(traced))
+                        .await,
+                )
+            }
+            // No flag to clear: fork and vfork take none, and every other
+            // plan issues the call itself, as `inject_clone_planned` says.
+            other => CloneInjection::Ran(
+                self.inject_clone_planned(guest, Syscall::from(other), plan, vfork)
+                    .await,
+            ),
+        }
+    }
+
+    /// [`Self::inject_clone_family`] of a `clone3` call, issued, whatever the
+    /// plan, from private copies of the `struct clone_args` that Detcore read
+    /// (`reads.clone3`) and of the `set_tid` array it names
+    /// (`reads.set_tid`), not from the guest's own.
+    ///
+    /// Linux reads that struct once, and the array right after it
+    /// (`copy_clone_args_from_user`, kernel/fork.c), and acts on the copies
+    /// alone. Everything Detcore records and checks for the child is taken from
+    /// one read of each too ([`Detcore::handle_clone_family`]): the flags its
+    /// initialization consumes (`CLONE_NEWPID` among them), its exit signal, its
+    /// tid addresses, and the id the reused-id refusal asks about. A backend
+    /// that read the guest's struct or array afresh would read whatever a
+    /// sibling thread wrote there since, whenever threads are not
+    /// sequentialized: run a call without `CLONE_NEWPID` for a child that
+    /// Detcore recorded as the first task of a new PID namespace, or give the
+    /// child an id that the refusal never saw. What the backend runs is the
+    /// bytes that were read, less `CLONE_UNTRACED` ([`stage_clone3`]).
+    ///
+    /// No `clone3` is issued from the guest's own struct: the backend would read
+    /// it a second time, which is the race the copies close. That holds for
+    /// every plan: the call a plan makes, the guest's own call that a chosen-ID
+    /// plan falls back to when it cannot be given its ID, and the sample of the
+    /// call that plan takes as evidence all name the copy, so they see the
+    /// image Detcore read and no other. Every call is issued from a copy, or
+    /// not issued, and then it is answered or refused from what Detcore read.
+    ///
+    /// Where the copies are staged depends on the run. A run that chooses the
+    /// guest's IDs, on a backend that has the reserved-input page, issues a
+    /// call planned for a chosen ID from an image in that page, and so the
+    /// guest's own call where its chosen ID cannot be used
+    /// ([`Detcore::issue_chosen_clone3_from_page`]): the page is memory the
+    /// guest can neither write nor unmap, and no byte of the guest's stack is
+    /// touched. Every other call is issued from copies staged on the guest's
+    /// stack, below its stack pointer ([`stage_clone3`]):
+    ///
+    /// - A struct that every kernel fails before it creates anything
+    ///   (`Clone3Read::Refused`) is answered with Linux's errno, decided from the
+    ///   size alone (E2BIG over a page, EINVAL below the first version) or from a
+    ///   read that is proved to fault (EFAULT).
+    /// - A struct Detcore could not read with the guest's own access, which the
+    ///   kernel may still read (`Clone3Read::Unreadable`), cannot be recorded or
+    ///   checked: it is refused by name, with EFAULT for a run that allows
+    ///   unsupported operations, in every mode.
+    /// - A struct that was read is issued from its copy, or is answered E2BIG,
+    ///   or refused by name, where the copies cannot be staged
+    ///   ([`stage_clone3`]).
+    ///
+    /// Where Detcore holds no array (`SetTidRead::Err`) the copy of the struct
+    /// names the guest's own, which the kernel reads in no call that creates a
+    /// task: it fails the call on the shape of the array, a nonzero tail or the
+    /// exit signal's bits before it reads one, or fails the read, or
+    /// `clone3_set_tid_refusal` or `stage_clone3` has refused by name a call
+    /// whose array the kernel may read and Detcore could not (one that could
+    /// create a task under an id that Detcore could not check, or that Linux
+    /// fails by its flags after it has read the array). An array that Detcore
+    /// proved unreadable is staged as one
+    /// that cannot be read, so that no store or mapping of a sibling thread can
+    /// make the kernel read an array that Detcore never saw ([`stage_clone3`]).
+    ///
+    /// The copies on the stack lie in memory the guest can write, so a call is
+    /// issued from them only where threads are sequentialized. There no
+    /// sibling thread runs between the commit of the copies and the kernel's
+    /// read of them: the caller holds its turn, and a `CLONE_VFORK` parent,
+    /// which gives its turn up before it issues the call, waits in the
+    /// scheduler's vfork barrier, which commits no turn until the child has
+    /// registered (`Scheduler::step2a_wait_for_vfork_barrier`), and the child
+    /// is created after the kernel's read. Where threads are not sequentialized
+    /// (`--no-sequentialize-threads`, which `--strace-only` lowers to) a
+    /// sibling's store can land between the commit and the kernel's read, and
+    /// a sibling can put the old bytes back before the call returns, which
+    /// nothing read after the call can see, so no call is issued from the
+    /// stack there: it is answered ENOSYS and named
+    /// ([`CloneInjection::Unavailable`]). A `CLONE_VFORK` call of a
+    /// sequentialized run is still read back after the call, as a check on the
+    /// barrier: one that changed is not vouched for, a call that failed is
+    /// refused by name, and a call that created a task ends the run by policy,
+    /// since what Detcore recorded for that task is not known to be what the
+    /// backend ran ([`finish_clone3`]).
+    ///
+    /// A child that runs on the copies writes them itself: it shares the
+    /// caller's own stack (`CLONE_VM` with no stack of its own) and the copies
+    /// are staged on it, as ptrace stages them. Once the call has created it, a
+    /// change of the copies cannot be told from a sibling's, so none is looked
+    /// for. A vfork that failed created no child, and is read back. The one
+    /// case is a vfork of a sequentialized run, as ordinary Linux makes it,
+    /// which runs on its parent's stack. What it writes to the copies after the
+    /// kernel has read them cannot be told from a sibling's store, so a call
+    /// that created it is not read back; and no sibling's store can precede
+    /// that read, since only one task runs at a time and the kernel reads the
+    /// copies before the child runs. On a backend that lends an arena of its
+    /// own the child does not reach the copies, and they are read back whatever
+    /// the child shares.
+    ///
+    /// Limits of the stack remain, named, besides that one. A child that does
+    /// not share the caller's memory starts from a private copy of it with the
+    /// copies in it, and puts the guest's bytes back before it runs a guest
+    /// instruction ([`Detcore::restore_under_staged_clone3`]). Both go where
+    /// the copies lie in storage that is the tool's own, in every mode; the
+    /// reserved-input page is such storage, and a run that chooses the guest's
+    /// IDs on a backend that has it already issues the calls of its chosen-ID
+    /// plan from it, with or without sequentialized threads. The calls that run
+    /// issues as made from the start (a call that names its own IDs, one whose
+    /// task takes a host ID), a `CLONE_VFORK` call that falls back to its own,
+    /// and a call the page cannot hold, keep the stack, as does every call of a
+    /// run that has no page; where threads are not sequentialized they are
+    /// answered ENOSYS.
+    async fn inject_clone3<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        clone: syscalls::Clone3,
+        reads: CloneReads<'_>,
+        plan: super::chosen_ids::ClonePlan,
+        vfork: bool,
+    ) -> CloneInjection {
+        use super::chosen_ids::Clone3Read;
+        let bytes = match reads.clone3 {
+            Some(Clone3Read::Bytes(bytes)) => bytes,
+            Some(Clone3Read::Refused(errno)) => return CloneInjection::Answered(*errno),
+            Some(Clone3Read::Unreadable { .. }) => {
+                return CloneInjection::Refused {
+                    errno: Errno::EFAULT,
+                    reason: "clone3: its struct clone_args cannot be read with the guest's own \
+                             access, so hermit cannot take the call's flags, exit signal and tid \
+                             addresses from one read of it; it does not issue the guest's own \
+                             struct instead, which the backend would read a second time"
+                        .to_owned(),
+                };
+            }
+            None => {
+                return CloneInjection::Refused {
+                    errno: Errno::ENOMEM,
+                    reason: "clone3: reached injection without a read of its arguments".to_owned(),
+                };
+            }
+        };
+        // A call planned for a chosen ID, in a run that has the reserved-input
+        // page, is issued from the page, as is the guest's own call where its
+        // chosen ID cannot be used: no byte of the guest's stack is written
+        // for it. Only a call that cannot be issued from the page goes on,
+        // as made, from the copies staged below.
+        let plan = match plan {
+            super::chosen_ids::ClonePlan::Chosen(chosen)
+                if crate::reserved_input::capability(guest).is_some() =>
+            {
+                match self
+                    .issue_chosen_clone3_from_page(guest, clone, chosen, vfork)
+                    .await
+                {
+                    super::chosen_ids::ChosenFromPage::Issued(result) => {
+                        return CloneInjection::Ran(result);
+                    }
+                    super::chosen_ids::ChosenFromPage::AsMadeOnStack { reason } => {
+                        super::chosen_ids::ClonePlan::AsMade { reason }
+                    }
+                }
+            }
+            plan => plan,
+        };
+        // The copies would lie in memory a thread of the guest can write: its
+        // own stack (ptrace), or the scratch a backend lends, which is guest
+        // memory too (KVM's reserved page). With sequentialized threads no
+        // thread of the guest runs from the commit of the copies to the
+        // kernel's read of them, so the copies are protected through the call
+        // by the scheduler. Without, a sibling can store into a copy before
+        // the kernel reads it and put the old bytes back before the call
+        // returns, which nothing read after the call can see: no call is issued
+        // from there. The call is not refused by the policy that ends a run (a
+        // run of that kind would end at the first thread its guest makes, since
+        // a C library makes every thread with `clone3`); it is answered as a
+        // kernel without `clone3` answers, and named.
+        if !self.cfg.sequentialize_threads {
+            return clone3_not_sequentialized();
+        }
+        let staged = match stage_clone3(guest, clone, bytes, reads.set_tid).await {
+            Ok(staged) => staged,
+            Err(injection) => return injection,
+        };
+        // A child that does not share this thread's memory gets a private copy
+        // of it with the staged copies where the guest's own bytes were: they
+        // are left for it in the thread state, for the child to put back before
+        // it runs ([`Detcore::restore_under_staged_clone3`]), as they are put
+        // back here once the call returns.
+        guest.thread_state_mut().staged_clone3_under = staged.private_child.then(|| staged.under());
+        let result = self
+            .inject_clone_planned(guest, Syscall::Clone3(staged.call), plan, vfork)
+            .await;
+        guest.thread_state_mut().staged_clone3_under = None;
+        // No sibling runs from the commit of the copies to the kernel's read of
+        // them (a call is issued from the stack only where threads are
+        // sequentialized, above), a vfork parent's turn given up included (the
+        // scheduler's vfork barrier commits no turn until the child has
+        // registered), so only a vfork is read back, as a check on that.
+        let watch = vfork;
+        let created = result.is_ok();
+        let finish = finish_clone3(guest, staged, watch, created);
+        if let Some(lost) = &finish.lost {
+            refuse_lost_restore(guest, lost).await;
+        }
+        match (finish.changed, result) {
+            (None, result) => CloneInjection::Ran(result),
+            (Some(changed), Ok(child)) => refuse_changed_clone3(guest, child, &changed).await,
+            (Some(changed), Err(errno)) => CloneInjection::Refused {
+                errno: Errno::ENOMEM,
+                reason: format!(
+                    "clone3: hermit issues it from copies of its arguments, which it stages in \
+                     the guest stack scratch, and {changed} while the call ran (a task of the \
+                     guest wrote or unmapped it), so the call is not known to have run what \
+                     hermit read, and its failure ({errno}) is not given to the guest as its own"
+                ),
+            },
         }
     }
 }
 
-/// [`inject_traced_clone`] of a `clone3` call, whose flags are in the guest's
-/// `struct clone_args`. That struct is left as it is: a copy without
-/// `CLONE_UNTRACED` is staged in the guest stack scratch, with the bytes under
-/// it saved and put back after the call, as Detcore stages a pre-call lookup
-/// buffer there. On ptrace that is below the red zone; a child that does not
-/// share the caller's memory keeps the copy there, below its stack pointer,
-/// where the ABI lets a signal frame write. Other backends lend an arena of
+/// The copies of a `clone3`'s arguments that [`stage_clone3`] wrote to the
+/// guest's stack scratch, and what [`finish_clone3`] needs to put the guest's
+/// own bytes back under them.
+struct StagedClone3<S> {
+    /// The call, naming the copy of the struct and its length.
+    call: syscalls::Clone3,
+    /// The copy of the struct as written, all `CLONE3_STAGED_MAX` bytes of it,
+    /// and where it is staged. The call is given the first `len` of them; the
+    /// rest is read back too, since a kernel output that a mapping installed
+    /// after the check redirected into it would be undone by the restore
+    /// unseen.
+    copy: Vec<u8>,
+    scratch: usize,
+    /// The guest's bytes under it.
+    saved: [u8; CLONE3_STAGED_MAX],
+    /// The copy of the `set_tid` array, where one is staged.
+    array: Option<StagedArray>,
+    /// The child runs on the copies: it shares the caller's own stack
+    /// (`CLONE_VM` with no stack of its own), the copies are staged on that
+    /// stack, and it writes below its stack pointer, where they are, as it
+    /// runs. Once the call has created it, a change to the copies cannot be
+    /// told from a sibling's.
+    child_on_copies: bool,
+    /// The child does not share the caller's memory (no `CLONE_VM`) and the
+    /// copies are staged on the guest's own stack: it starts from a private
+    /// copy of that memory with the copies in it, and puts the guest's bytes
+    /// back before it runs ([`Detcore::restore_under_staged_clone3`]).
+    private_child: bool,
+    /// Keeps the space of the copies reserved from the scratch.
+    guard: S,
+}
+
+impl<S> StagedClone3<S> {
+    /// The guest's bytes under the copies, with the addresses they lie at.
+    fn under(&self) -> Vec<(usize, Vec<u8>)> {
+        let mut regions = vec![(self.scratch, self.saved.to_vec())];
+        if let Some(array) = &self.array {
+            regions.push((array.address, array.saved.to_vec()));
+        }
+        regions
+    }
+}
+
+/// The copy of a `clone3`'s `set_tid` array: where it is staged, the bytes as
+/// written (padded with zeros to the most entries `clone3` takes), and the
+/// guest's bytes under it.
+struct StagedArray {
+    address: usize,
+    copy: [u8; CLONE3_STAGED_SET_TID],
+    saved: [u8; CLONE3_STAGED_SET_TID],
+}
+
+/// A place a `clone3` reads or writes through a pointer of its struct: the
+/// field that holds the pointer, the address, and how many bytes the kernel
+/// takes there.
+type Pointee = (&'static str, usize, usize);
+
+/// Stages the copies a `clone3` is issued from: a copy of the struct `bytes`,
+/// as Detcore read it, with `CLONE_UNTRACED` cleared, and, where Detcore read
+/// the `set_tid` array the struct names (`set_tid`), a copy of that array
+/// too, which the copy of the struct names. The guest's own struct and array
+/// are left as they are: the copies are staged in the backend's stack
+/// scratch, with the bytes under them saved to be put back after the call
+/// ([`finish_clone3`]), as Detcore stages a pre-call lookup buffer there. On
+/// ptrace that is below the red zone of the guest's own stack; a child that
+/// does not share the caller's memory starts from a private copy of it with
+/// the copies there, and puts the guest's bytes back before it runs
+/// ([`Detcore::restore_under_staged_clone3`]). Other backends lend an arena of
 /// their own.
 ///
-/// The copy holds every byte up to the guest's last nonzero one, and at
-/// least those the kernel reads, so the kernel judges it as it would the
-/// guest's struct (`copy_clone_args_from_user`, kernel/fork.c). A call the
-/// kernel fails before reading the struct (no struct, one it cannot read, a
-/// size it refuses) is injected as the guest made it and fails as natively.
-/// Two calls are refused by name rather than run untraced: one whose nonzero
-/// bytes do not fit the scratch, and one whose pointers lead into it.
-async fn inject_traced_clone3<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+/// The copy holds every byte up to the last nonzero one, and at least those
+/// the kernel reads, so the kernel judges it as it would the guest's struct
+/// (`copy_clone_args_from_user`, kernel/fork.c).
+///
+/// An array that Detcore proved unreadable (`SetTidUnread::Refused` for a
+/// pointer and a count that pass the kernel's shape checks) is staged as one
+/// that cannot be read: the copy of the struct names an address in the kernel's
+/// half of the address space, which no mapping covers, so the kernel's own
+/// read of it fails with EFAULT, at its place among the kernel's checks, as
+/// its read of the guest's own array would have. A mapping that a task sharing
+/// the caller's memory installs at the guest's array meanwhile cannot make the
+/// kernel read an array that Detcore never saw. Where the kernel fails the call
+/// before it reads any array (`copy_clone_args_from_user` refuses a nonzero
+/// tail, the shape of the array, the exit signal's bits or the cgroup field
+/// first) the copy names the guest's own, which the kernel does not read. Flags,
+/// a stack or an exit
+/// signal that only `clone3_args_valid`, `copy_process` or `kernel_clone`
+/// refuse come after the copy of the array, so the array is staged, or refused,
+/// for those calls too ([`clone3_reads_the_guests_array`]).
+///
+/// Where no copy can be staged nothing is injected, and the guest's own
+/// arguments are not issued in their place (the backend would read them a
+/// second time). A nonzero byte past [`CLONE3_STAGED_MAX`] is answered E2BIG,
+/// as Linux does: `copy_struct_from_user` fails a nonzero byte past the 88
+/// bytes of the kernel's struct with E2BIG, as the first check after the two
+/// on the size, and no kernel's struct reaches the bytes that are staged. A
+/// call that only Detcore's staging stops is refused by name: the stack
+/// pointer is too low (where the scratch is the guest's own stack), the stack
+/// below it cannot be read or written, the backend's scratch states a
+/// capacity below what the copies take, or one of the struct's pointers that
+/// its flags make the kernel use leads to the copies (`CLONE_PIDFD` for
+/// pidfd, `CLONE_CHILD_SETTID` or `CLONE_CHILD_CLEARTID` for child_tid,
+/// `CLONE_PARENT_SETTID` for parent_tid: [`clone3_pointees`]; the guest's own
+/// array is none, a copy of it is staged), or the stack of a child that
+/// shares the caller's memory reaches them. A pointer
+/// leads there directly, by
+/// an address within them, or through a second mapping of the same shared
+/// memory (a memfd mapped twice, say): the kernel would write through it, and
+/// the restore of the guest's bytes under the copies would undo that write, or
+/// the copies would have replaced bytes the kernel reads; a child that runs on
+/// memory that holds the copies would have the restore undo what it writes.
+/// The copies lie where
+/// the backend's scratch puts them, which the addresses it returns say: no
+/// place is presumed from the stack pointer. Where the backend's scratch is
+/// the guest's own stack, which the host's mappings of its thread describe
+/// (`FaultWitness::HostMaps`), the mappings are read to rule out a second
+/// mapping, and the call is refused by name if they cannot be read; another
+/// backend's scratch is an arena of its own, which no mapping of the guest
+/// names.
+async fn stage_clone3<T: RunMode, G: Guest<Detcore<T>>>(
     guest: &mut G,
     clone: syscalls::Clone3,
-) -> CloneInjection {
-    let size = clone.size();
-    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
-    let mut bytes = vec![0_u8; size];
-    let readable = clone.args().is_some_and(|args| {
-        (CLONE_ARGS_SIZE_VER0..=page).contains(&size)
-            && crate::syscalls::read_guest_exact(&guest.memory(), args.cast(), &mut bytes).is_ok()
-    });
-    if !readable {
-        return CloneInjection::Ran(
-            crate::reserved_input::inject_original_clone(guest, Syscall::Clone3(clone)).await,
-        );
-    }
-    let refused = |why: &str| {
-        CloneInjection::Refused(format!(
-            "clone3 with CLONE_UNTRACED: hermit must trace the child, so it clears the flag in a \
-             copy of clone_args staged below the stack pointer, but {why}"
-        ))
+    bytes: &[u8],
+    set_tid: Option<&super::chosen_ids::SetTidRead>,
+) -> Result<StagedClone3<StackGuardOf<T, G>>, CloneInjection> {
+    use super::chosen_ids::FaultWitness;
+    use super::chosen_ids::MAX_SET_TID;
+    use super::chosen_ids::SET_TID_OFFSET;
+    use super::chosen_ids::SET_TID_SIZE_OFFSET;
+    use super::chosen_ids::SetTidUnread;
+    let entries = match set_tid {
+        Some(Ok(entries)) => Some(entries.as_slice()),
+        _ => None,
     };
+    let size = bytes.len();
     let nonzero = bytes
         .iter()
         .rposition(|byte| *byte != 0)
         .map_or(0, |last| last + 1);
     let len = nonzero.max(size.min(CLONE_ARGS_SIZE_VER2));
     if len > CLONE3_STAGED_MAX {
-        return refused(&format!(
-            "its nonzero bytes run past the {CLONE3_STAGED_MAX} that can be staged"
-        ));
+        return Err(CloneInjection::Answered(Errno::E2BIG));
     }
     let mut copy = [0_u8; CLONE3_STAGED_MAX];
     copy[..len].copy_from_slice(&bytes[..len]);
@@ -10270,99 +12020,589 @@ async fn inject_traced_clone3<T: RecordOrReplay, G: Guest<Detcore<T>>>(
     };
     let traced = field(&copy, 0) & !CloneFlags::CLONE_UNTRACED.bits();
     copy[..8].copy_from_slice(&traced.to_ne_bytes());
-
-    // `GuestStack` starts its allocations 128 bytes below the stack pointer.
-    let rsp = crate::arch::stack_pointer(&guest.regs().await) as usize;
-    let Some(start) = rsp.checked_sub(128 + CLONE3_STAGED_MAX) else {
-        return refused("the stack pointer is too low to stage it");
+    // The host task whose stack the backend's scratch is, where it is the
+    // guest's own, below its stack pointer, which the host's mappings of its
+    // thread describe (`FaultWitness::HostMaps`: ptrace's `GuestStack`). Any
+    // other backend lends an arena of its own.
+    let own_stack = match FaultWitness::for_backend(&guest.config().backend, guest.tid().as_raw()) {
+        FaultWitness::HostMaps(tid) => Some(tid),
+        FaultWitness::Unproven => None,
     };
-    let staged = start..start + CLONE3_STAGED_MAX;
-    // What the kernel writes through the struct's pointers (pidfd, child_tid,
-    // parent_tid) or reads through set_tid, which the restore below would
-    // erase or the copy has already overwritten.
-    let set_tid_bytes = if len >= CLONE_ARGS_SIZE_VER1 {
-        field(&copy, 72).saturating_mul(4)
+    // The child runs on the copies: it shares the caller's own stack
+    // (`CLONE_VM` with no stack of its own), and they are staged on it.
+    let child_on_copies =
+        own_stack.is_some() && traced & libc::CLONE_VM as u64 != 0 && field(&copy, 40) == 0;
+    // The child does not share the caller's memory: it starts from a private
+    // copy of the guest's own stack with the copies in it.
+    let private_child = own_stack.is_some() && traced & libc::CLONE_VM as u64 == 0;
+    // An array that Detcore could not read with the guest's own access, with
+    // no fault proved (a page mapped writable, not readable), may still be
+    // read by the kernel, which would take ids from memory that Detcore never
+    // saw and that a sibling thread can change. Unless Linux fails the call
+    // before it reads the array, the call is refused by name, whatever the
+    // caller's privilege or namespace, and not issued.
+    if matches!(set_tid, Some(Err(SetTidUnread::Unreadable)))
+        && clone3_reads_the_guests_array(&copy[..len])
+    {
+        return Err(CloneInjection::Refused {
+            errno: Errno::EFAULT,
+            reason: "clone3: its set_tid array cannot be read with the guest's own access, which \
+                     the kernel may still read (a page mapped writable, not readable), so hermit \
+                     cannot take the ids it names from one read of it; it does not issue a call \
+                     that names it, which the backend would read afresh"
+                .to_owned(),
+        });
+    }
+    // An array proved unreadable, named by a pointer and a count that pass the
+    // kernel's shape checks, is staged as one that cannot be read.
+    if matches!(set_tid, Some(Err(SetTidUnread::Refused)))
+        && field(&copy, SET_TID_OFFSET) != 0
+        && (1..=MAX_SET_TID as u64).contains(&field(&copy, SET_TID_SIZE_OFFSET))
+    {
+        copy[SET_TID_OFFSET..SET_TID_OFFSET + 8]
+            .copy_from_slice(&CLONE3_UNREADABLE_ARRAY.to_ne_bytes());
+    }
+
+    // The array is staged first, below the red zone, and the struct's copy
+    // below it, so that the copy names the array.
+    let array_len = if entries.is_some() {
+        CLONE3_STAGED_SET_TID
     } else {
         0
     };
-    let pointed = [
-        (field(&copy, 8), 4),
-        (field(&copy, 16), 4),
-        (field(&copy, 24), 4),
-        (field(&copy, 64), set_tid_bytes),
-    ];
-    if pointed.iter().any(|&(address, bytes)| {
-        let address = address as usize;
-        bytes > 0 && address < staged.end && address.saturating_add(bytes as usize) > staged.start
-    }) {
-        return refused("one of its pointers leads into the staged copy");
+    let staged_len = array_len + CLONE3_STAGED_MAX;
+    // The ptrace backend's scratch is the guest's own stack: it checks out
+    // [`PTRACE_STACK_WINDOW`] bytes below the stack pointer (`GuestStack`),
+    // whatever the copies take, and aborts the task where the stack pointer is
+    // below that, since `Guest::stack` cannot fail. A stack pointer that low is
+    // refused here, by name. A backend that lends an arena stages the copies
+    // there, wherever the stack pointer is. Where the copies lie is not
+    // presumed from it: the backend says, by the addresses it gives them
+    // below.
+    if own_stack.is_some() {
+        let rsp = crate::arch::stack_pointer(&guest.regs().await) as usize;
+        if stack_pointer_below_window(rsp) {
+            return Err(clone3_not_staged(
+                "the stack pointer is too low to stage them".to_owned(),
+            ));
+        }
     }
+    // What the kernel writes through the struct's pointers that its flags use
+    // (pidfd, child_tid, parent_tid), which the restore below would erase or
+    // the copies have already overwritten. A pointer that its flags do not use
+    // is never read or written, and where Linux fails the call before it uses
+    // the pointers none is. The guest's own `set_tid` array is none: a copy of
+    // it is staged, or the call names an address that no mapping covers, or it
+    // was refused above.
+    let pointees = clone3_pointees(&copy[..len]);
 
     let mut stack = guest.stack().await;
+    // A backend's scratch has the size it states, and a push past it ends the
+    // run: no call can be issued from copies that do not fit it.
+    let capacity = stack.capacity();
+    if capacity.saturating_sub(stack.size()) < staged_len {
+        return Err(clone3_not_staged(format!(
+            "the backend's stack scratch states a capacity of {capacity} bytes, below the \
+             {staged_len} that the copies take"
+        )));
+    }
+    let array_copy = entries.map(|entries| {
+        let mut padded = [0 as libc::pid_t; MAX_SET_TID];
+        for (slot, entry) in padded.iter_mut().zip(entries) {
+            *slot = *entry;
+        }
+        let mut written = [0_u8; CLONE3_STAGED_SET_TID];
+        for (chunk, entry) in written.as_chunks_mut::<4>().0.iter_mut().zip(padded) {
+            *chunk = entry.to_ne_bytes();
+        }
+        (padded, written)
+    });
+    let array: Option<Addr<[libc::pid_t; MAX_SET_TID]>> =
+        array_copy.as_ref().map(|(padded, _)| stack.push(*padded));
+    if let Some(array) = array {
+        copy[SET_TID_OFFSET..SET_TID_OFFSET + 8]
+            .copy_from_slice(&(array.as_raw() as u64).to_ne_bytes());
+    }
     let scratch: Addr<[u8; CLONE3_STAGED_MAX]> = stack.push(copy);
+    // Where the backend put the copies: a pointer of the call that leads into
+    // them is refused, whatever the backend, since the kernel would write
+    // through it and the restore below would undo that write.
+    let staged_at = [
+        Some(scratch.as_raw()..scratch.as_raw() + CLONE3_STAGED_MAX),
+        array.map(|array| array.as_raw()..array.as_raw() + CLONE3_STAGED_SET_TID),
+    ];
+    if pointees.iter().any(|&(_, address, bytes)| {
+        bytes > 0
+            && staged_at
+                .iter()
+                .flatten()
+                .any(|at| address < at.end && address.saturating_add(bytes) > at.start)
+    }) {
+        return Err(clone3_not_staged(
+            "one of its pointers leads into the staged copies".to_owned(),
+        ));
+    }
+    // A second mapping of the memory the copies lie in, through which a
+    // pointer of the call leads to them, which the addresses alone do not show.
+    if let Some(tid) = own_stack {
+        let lowest = array.map_or(scratch.as_raw(), |array| {
+            array.as_raw().min(scratch.as_raw())
+        });
+        let highest = array.map_or(scratch.as_raw() + CLONE3_STAGED_MAX, |array| {
+            (array.as_raw() + CLONE3_STAGED_SET_TID).max(scratch.as_raw() + CLONE3_STAGED_MAX)
+        });
+        if let Some(why) = alias_of_copies(tid, &(lowest..highest), &pointees) {
+            return Err(clone3_not_staged(why));
+        }
+    }
+    // The guest bytes under the copies, which are put back after the call.
     let mut saved = [0_u8; CLONE3_STAGED_MAX];
-    if let Err(errno) = crate::syscalls::read_guest_exact(
-        &guest.memory(),
-        AddrMut::from_raw(scratch.as_raw()).expect("a nonzero address"),
-        &mut saved,
-    ) {
-        return refused(&format!("the stack below it cannot be read ({errno})"));
+    let mut saved_array = [0_u8; CLONE3_STAGED_SET_TID];
+    let not_readable =
+        |errno| clone3_not_staged(format!("the stack below it cannot be read ({errno})"));
+    if let Err(errno) = read_staged_bytes(guest, scratch.as_raw(), &mut saved) {
+        return Err(not_readable(errno));
+    }
+    if let Some(array) = array
+        && let Err(errno) = read_staged_bytes(guest, array.as_raw(), &mut saved_array)
+    {
+        return Err(not_readable(errno));
     }
     let guard = match stack.commit() {
         Ok(guard) => guard,
         Err(errno) => {
-            restore_staged_clone_args(guest, scratch, &saved);
-            return refused(&format!("the stack below it cannot be written ({errno})"));
+            // The commit may have written some of the copies: the guest's bytes
+            // are put back, or the run ends where they cannot be.
+            let mut regions = vec![(scratch.as_raw(), saved.as_slice())];
+            if let Some(array) = array {
+                regions.push((array.as_raw(), saved_array.as_slice()));
+            }
+            if let Err(lost) = restore_staged_regions(guest, &regions) {
+                refuse_lost_restore(guest, &lost).await;
+            }
+            return Err(clone3_not_staged(format!(
+                "the stack below it cannot be written ({errno})"
+            )));
         }
     };
-    let result = crate::reserved_input::inject_original_clone(
-        guest,
-        Syscall::Clone3(
-            clone
-                .with_args(AddrMut::from_raw(scratch.as_raw()))
-                .with_size(len),
-        ),
-    )
-    .await;
-    restore_staged_clone_args(guest, scratch, &saved);
-    drop(guard);
-    CloneInjection::Ran(result)
+    Ok(StagedClone3 {
+        call: clone
+            .with_args(AddrMut::from_raw(scratch.as_raw()))
+            .with_size(len),
+        copy: copy.to_vec(),
+        scratch: scratch.as_raw(),
+        saved,
+        array: array
+            .zip(array_copy)
+            .map(|(array, (_, written))| StagedArray {
+                address: array.as_raw(),
+                copy: written,
+                saved: saved_array,
+            }),
+        child_on_copies,
+        private_child,
+        guard,
+    })
 }
 
-/// Puts back the guest bytes that [`inject_traced_clone3`] staged its copy
-/// over.
-fn restore_staged_clone_args<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+/// What [`finish_clone3`] found: what changed in the copies, if anything, and
+/// whether the guest's bytes under them could not be put back.
+struct Clone3Finish {
+    changed: Option<String>,
+    lost: Option<String>,
+}
+
+/// What a `clone3` that ran from `staged` leaves to do: puts back the guest
+/// bytes the copies were staged over and releases their space, and, for a
+/// `CLONE_VFORK` call (`watch`), whose parent gave its turn up before it issued
+/// the call, reports what changed in the copies, if anything
+/// ([`changed_copy`]), as a check that no sibling ran. The copies are read
+/// before the guest's bytes are put back over them, and where any changed
+/// nothing is put back: what a sibling stored there, or the page it mapped in
+/// their place, is left as it is, since the call is refused or the run ends
+/// for the change anyway. A write that fails is reported as `lost`, which ends
+/// the run ([`refuse_lost_restore`]). `created` is whether the call created a
+/// task.
+fn finish_clone3<T: RunMode, G: Guest<Detcore<T>>, S>(
     guest: &mut G,
-    scratch: Addr<[u8; CLONE3_STAGED_MAX]>,
-    saved: &[u8; CLONE3_STAGED_MAX],
-) {
-    let restored = AddrMut::<u8>::from_raw(scratch.as_raw())
-        .is_some_and(|scratch| guest.memory().write_exact(scratch, saved).is_ok());
-    if !restored {
-        info!("Could not restore the guest bytes under a staged clone_args.");
+    staged: StagedClone3<S>,
+    watch: bool,
+    created: bool,
+) -> Clone3Finish {
+    let changed = if watch {
+        changed_copy(guest, &staged, created)
+    } else {
+        None
+    };
+    let lost = if changed.is_none() {
+        let mut regions = vec![(staged.scratch, staged.saved.as_slice())];
+        if let Some(array) = &staged.array {
+            regions.push((array.address, array.saved.as_slice()));
+        }
+        restore_staged_regions(guest, &regions).err()
+    } else {
+        None
+    };
+    drop(staged.guard);
+    Clone3Finish { changed, lost }
+}
+
+/// What is not as it was staged in the copies of `staged`, if anything: a
+/// copy that is not the bytes written, or cannot be read back (a task unmapped
+/// the page). A child that runs on the copies (it shares the caller's own
+/// stack) writes below its stack pointer, where they are, as it runs: once the
+/// call has created it (`created`) a change there may be its own, and none is
+/// looked for. A call that failed created no child, and a change is another
+/// task's: a sibling that ran where the scheduler's vfork barrier says none
+/// does.
+fn changed_copy<T: RunMode, G: Guest<Detcore<T>>, S>(
+    guest: &G,
+    staged: &StagedClone3<S>,
+    created: bool,
+) -> Option<String> {
+    if staged.child_on_copies && created {
+        return None;
+    }
+    let mut now = vec![0_u8; staged.copy.len()];
+    match read_staged_bytes(guest, staged.scratch, &mut now) {
+        Ok(()) if now == staged.copy => {}
+        Ok(()) => return Some("its copy of the struct changed".to_owned()),
+        Err(errno) => {
+            return Some(format!(
+                "its copy of the struct cannot be read back ({errno})"
+            ));
+        }
+    }
+    let array = staged.array.as_ref()?;
+    let mut now = [0_u8; CLONE3_STAGED_SET_TID];
+    match read_staged_bytes(guest, array.address, &mut now) {
+        Ok(()) if now == array.copy => None,
+        Ok(()) => Some("its copy of the set_tid array changed".to_owned()),
+        Err(errno) => Some(format!(
+            "its copy of the set_tid array cannot be read back ({errno})"
+        )),
     }
 }
 
-/// The 8-byte field at `offset` of a clone3 call's `struct clone_args`,
-/// which may be any size the kernel accepts from 64 bytes (its first
-/// version) up: read alone, so that a shorter struct at the end of a mapping
-/// is read as the kernel reads it. `None` for a size below 64, a field past
-/// the size, or an unreadable field.
-fn clone3_field<M: MemoryAccess>(
-    memory: &M,
-    clone: &syscalls::Clone3,
-    offset: usize,
-) -> Option<u64> {
-    if clone.size() < CLONE_ARGS_SIZE_VER0 || offset + 8 > clone.size() {
+/// Ends the run: the `clone3` that created task `child` ran from copies of its
+/// arguments, and `changed` while it did (a task of the guest wrote them), so
+/// the task is not known to be what Detcore recorded for it (its flags, exit
+/// signal and tid addresses are those of the one read). The run ends with
+/// Hermit's policy-refusal status.
+async fn refuse_changed_clone3<T: RunMode, G: Guest<Detcore<T>>>(
+    guest: &mut G,
+    child: i64,
+    changed: &str,
+) -> ! {
+    let reason = format!(
+        "a clone3 created task {child} from copies of its arguments that hermit staged in the \
+         guest stack scratch, and {changed} while the call ran (a task of the guest wrote or \
+         unmapped it): the task is not known to be what hermit recorded for it from its one read \
+         of the arguments, so the run ends rather than go on with it"
+    );
+    error!("[detcore, dtid {}] {reason}", guest.thread_state().dettid);
+    crate::tool_global::report_policy_refusal(guest, reason).await;
+    crate::tool_global::unrecoverable_shutdown(guest, detcore_model::HERMIT_POLICY_REFUSAL_EXIT)
+        .await
+}
+
+/// Ends the run: the guest's bytes under the copies that a `clone3` staged
+/// could not be put back (`lost` names the write that failed), so the guest's
+/// stack is not as it was. The run ends with Hermit's policy-refusal status.
+async fn refuse_lost_restore<T: RunMode, G: Guest<Detcore<T>>>(guest: &mut G, lost: &str) -> ! {
+    let reason = format!(
+        "a clone3 staged copies of its arguments in the guest stack scratch, and hermit could \
+         not put back the guest's own bytes under them ({lost}): the guest's stack is not as it \
+         was, so the run ends rather than go on with it"
+    );
+    error!("[detcore, dtid {}] {reason}", guest.thread_state().dettid);
+    crate::tool_global::report_policy_refusal(guest, reason).await;
+    crate::tool_global::unrecoverable_shutdown(guest, detcore_model::HERMIT_POLICY_REFUSAL_EXIT)
+        .await
+}
+
+/// A `clone3` that Detcore cannot issue from copies of its arguments, for the
+/// reason `why`, is refused by name; the guest's own arguments are not issued
+/// in their place, since the backend would read them a second time. With
+/// `--allow-unsupported-syscalls` the guest gets ENOMEM, what a clone Linux
+/// could not complete gets.
+fn clone3_not_staged(why: String) -> CloneInjection {
+    CloneInjection::Refused {
+        errno: Errno::ENOMEM,
+        reason: format!(
+            "clone3: hermit issues it from copies of its arguments, which it stages in the \
+             backend's stack scratch (on ptrace, below the guest's stack pointer), but {why}; \
+             it does not issue the guest's own arguments instead, which the backend would \
+             read a second time"
+        ),
+    }
+}
+
+/// A `clone3` that is not issued, because the copies of its arguments would lie
+/// in memory that a thread of the guest can write while the call runs (threads
+/// are not sequentialized), and nothing read after the call can see a store
+/// that was put back. The guest is answered ENOSYS, as a kernel without
+/// `clone3` answers, on which a C library calls `clone`; the reason names the
+/// cause. A call planned for a chosen ID is issued from the reserved-input
+/// page, which the guest cannot write, whatever the threads do.
+fn clone3_not_sequentialized() -> CloneInjection {
+    CloneInjection::Unavailable {
+        errno: Errno::ENOSYS,
+        reason: "clone3 is answered ENOSYS: threads are not sequentialized \
+                 (--no-sequentialize-threads, or --strace-only, which turns \
+                 sequentialization off), so a thread of the guest could store into the \
+                 copies of the call's arguments that hermit would stage in guest memory \
+                 for the kernel's one read of them, and put the old bytes back before \
+                 the call returns, which nothing read after the call can see; no clone3 \
+                 is issued from guest memory there, and a C library that gets ENOSYS \
+                 calls clone, whose arguments are in registers (a call planned for a \
+                 chosen ID is issued from the reserved-input page, which the guest \
+                 cannot write, in any mode)"
+            .to_owned(),
+    }
+}
+
+/// Names a `clone3` that was answered as [`CloneInjection::Unavailable`] says:
+/// at warn level for the first such call of the process, and at debug level
+/// after, since a guest that makes many threads makes one such call for each.
+fn note_clone3_unavailable(dettid: DetTid, reason: &str) {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    static NAMED: AtomicBool = AtomicBool::new(false);
+    if NAMED.swap(true, Ordering::Relaxed) {
+        debug!("[detcore, dtid {dettid}] {reason}");
+    } else {
+        tracing::warn!("[detcore, dtid {dettid}] {reason}");
+    }
+}
+
+/// The bytes below the guest's stack pointer that the ptrace backend's stack
+/// scratch checks out before it hands one out: the 128 bytes of the red zone it
+/// skips and the 896 bytes of its capacity (`StackToken::acquire`,
+/// reverie-ptrace/src/stack_frames.rs). `Guest::stack` cannot fail, so the task
+/// ends where the stack pointer is below their sum, whatever the copies of a
+/// call take.
+const PTRACE_STACK_WINDOW: usize = 128 + 896;
+
+/// Whether the stack pointer `rsp` is too low for the ptrace backend's stack
+/// scratch to be checked out below it ([`PTRACE_STACK_WINDOW`]).
+fn stack_pointer_below_window(rsp: usize) -> bool {
+    rsp < PTRACE_STACK_WINDOW
+}
+
+/// The places Linux reads or writes through the pointers of a `clone3`'s
+/// `struct clone_args` `args` (zero-extended, as the kernel extends a shorter
+/// struct), which the restore of the guest's bytes under the copies would undo
+/// or the copies would have replaced. Only a pointer that the flags make the
+/// kernel use is one (`copy_process` and `kernel_clone`, kernel/fork.c):
+/// `pidfd` is written for `CLONE_PIDFD`, `child_tid` is kept for
+/// `CLONE_CHILD_SETTID` and `CLONE_CHILD_CLEARTID` (the child stores or clears
+/// it), `parent_tid` is written for `CLONE_PARENT_SETTID`, and the stack of a
+/// child that shares the caller's memory (`CLONE_VM`) is the child's from the
+/// moment it exists. The guest's own `set_tid` array is none: a copy of it is
+/// staged, or the staged struct names an address that no mapping covers, or the
+/// call was refused for an array that the kernel may read and Detcore could
+/// not ([`clone3_reads_the_guests_array`]). Where Linux fails the call before
+/// it uses any pointer, none is one ([`clone3_fails_before_its_pointers`]).
+fn clone3_pointees(args: &[u8]) -> Vec<Pointee> {
+    if clone3_fails_before_its_pointers(args) {
+        return Vec::new();
+    }
+    let field = |offset: usize| clone3_field(args, offset);
+    let flags = CloneFlags::from_bits_retain(field(0));
+    let mut pointees = Vec::new();
+    if flags.contains(CloneFlags::CLONE_PIDFD) {
+        pointees.push(("pidfd", field(8) as usize, 4));
+    }
+    if flags.intersects(CloneFlags::CLONE_CHILD_SETTID | CloneFlags::CLONE_CHILD_CLEARTID) {
+        pointees.push(("child_tid", field(16) as usize, 4));
+    }
+    if flags.contains(CloneFlags::CLONE_PARENT_SETTID) {
+        pointees.push(("parent_tid", field(24) as usize, 4));
+    }
+    if flags.contains(CloneFlags::CLONE_VM) && field(48) != 0 {
+        pointees.push(("child stack", field(40) as usize, field(48) as usize));
+    }
+    pointees
+}
+
+/// Whether the kernel may read the guest's own `set_tid` array for the struct
+/// `args`: it names one (a count that is not zero), and
+/// `copy_clone_args_from_user` does not fail the struct before it copies the
+/// array, for a nonzero byte past the 88 ([`clone3_tail_e2big`]) or a shape or
+/// an exit signal that it refuses ([`clone3_shape_einval`]): such an array is
+/// never read. The flags, the stack and the validity of the exit signal are
+/// tested after the copy (kernel/fork.c at v7.1.3: the array at 2926, then
+/// `clone3_args_valid` at 3022, `copy_process` at 1996 for `CLONE_THREAD`
+/// without `CLONE_SIGHAND`, `kernel_clone` at 2702; v6.17 has the array at 2811
+/// and `clone3_args_valid` at 2906), so a call that Linux fails by those has had
+/// its array read, and an array that cannot be read gives it EFAULT, not
+/// EINVAL. That the call fails anyway ([`clone3_flags_einval`]) is no reason
+/// not to look at the array, though it is one not to use the ids it names.
+fn clone3_reads_the_guests_array(args: &[u8]) -> bool {
+    clone3_field(args, 72) != 0 && !clone3_tail_e2big(args) && !clone3_shape_einval(args)
+}
+
+/// Whether one of the `pointees` of a `clone3` leads to the `window` of staged
+/// copies through a second mapping of the same shared memory, by the mappings
+/// of the host task `tid` that stands for the guest's thread
+/// ([`mapping_alias`]). The answer is the clause a refusal gives: mappings that
+/// cannot be read leave the question open, and are refused too.
+fn alias_of_copies(
+    tid: i32,
+    window: &std::ops::Range<usize>,
+    pointees: &[Pointee],
+) -> Option<String> {
+    match std::fs::read_to_string(format!("/proc/{tid}/maps")) {
+        Ok(maps) => mapping_alias(&maps, window, pointees),
+        Err(error) => Some(format!(
+            "its mappings cannot be read ({error}), so a pointer of the call that leads to the \
+             staged copies through a second mapping of the same memory cannot be ruled out"
+        )),
+    }
+}
+
+/// Whether, by `maps` (a `/proc/<tid>/maps` text), one of the `pointees` the
+/// kernel reads or writes lies in a second mapping of the shared memory the
+/// `window` of staged copies lies in, though its addresses and the window's do
+/// not meet. Two mappings show the same memory when both are shared (`s`: a
+/// write through one is seen through the other) and name the same file (device
+/// and inode) over file offsets that meet. A shared mapping with inode 0 names
+/// no file, so it has no identity to compare, and is not shown to be the same
+/// memory as another. A private mapping (`p`) shows pages of its own once
+/// written, which no other mapping sees, so it cannot alias.
+/// The answer is the clause a refusal gives. A line that does not parse is
+/// refused too: what it maps is not known.
+fn mapping_alias(
+    maps: &str,
+    window: &std::ops::Range<usize>,
+    pointees: &[Pointee],
+) -> Option<String> {
+    struct Mapping<'a> {
+        addresses: std::ops::Range<usize>,
+        shared: bool,
+        offset: u64,
+        device: &'a str,
+        inode: u64,
+    }
+    fn parse(line: &str) -> Option<Mapping<'_>> {
+        let mut fields = line.split_whitespace();
+        let (start, end) = fields.next()?.split_once('-')?;
+        let permissions = fields.next()?;
+        let offset = u64::from_str_radix(fields.next()?, 16).ok()?;
+        let device = fields.next()?;
+        let inode = fields.next()?.parse().ok()?;
+        Some(Mapping {
+            addresses: usize::from_str_radix(start, 16).ok()?
+                ..usize::from_str_radix(end, 16).ok()?,
+            shared: permissions.ends_with('s'),
+            offset,
+            device,
+            inode,
+        })
+    }
+    /// The shared files, and the offsets in them, that `range` lies over.
+    fn backing<'a>(
+        mappings: &[Mapping<'a>],
+        range: &std::ops::Range<usize>,
+    ) -> Vec<(&'a str, u64, std::ops::Range<u64>)> {
+        mappings
+            .iter()
+            .filter(|mapping| {
+                mapping.shared
+                    && mapping.inode != 0
+                    && mapping.addresses.start < range.end
+                    && range.start < mapping.addresses.end
+            })
+            .map(|mapping| {
+                let from = range.start.max(mapping.addresses.start);
+                let to = range.end.min(mapping.addresses.end);
+                let first = mapping
+                    .offset
+                    .saturating_add((from - mapping.addresses.start) as u64);
+                (
+                    mapping.device,
+                    mapping.inode,
+                    first..first.saturating_add((to - from) as u64),
+                )
+            })
+            .collect()
+    }
+    let mut mappings = Vec::new();
+    for line in maps.lines() {
+        match parse(line) {
+            Some(mapping) => mappings.push(mapping),
+            None => {
+                return Some(format!(
+                    "a line of its mappings cannot be parsed ({line:?}), so a pointer of the call \
+                     that leads to the staged copies through a second mapping of the same memory \
+                     cannot be ruled out"
+                ));
+            }
+        }
+    }
+    let ours = backing(&mappings, window);
+    if ours.is_empty() {
         return None;
     }
-    let field = clone.args()?.as_raw().checked_add(offset)?;
-    // Past user memory there is nothing to read, and a read's address
-    // arithmetic near the top of the address space would overflow.
-    if !super::chosen_ids::within_user_memory(field, std::mem::size_of::<u64>()) {
-        return None;
+    for &(name, address, bytes) in pointees {
+        if bytes == 0 {
+            continue;
+        }
+        let target = address..address.saturating_add(bytes);
+        for (device, inode, offsets) in backing(&mappings, &target) {
+            if ours.iter().any(|(other, same, mine)| {
+                *other == device
+                    && *same == inode
+                    && mine.start < offsets.end
+                    && offsets.start < mine.end
+            }) {
+                return Some(format!(
+                    "its {name} pointer, {address:#x}, leads to them through a second mapping of \
+                     the same shared memory (device {device}, inode {inode})"
+                ));
+            }
+        }
     }
-    memory.read_value(Addr::<u64>::from_raw(field)?).ok()
+    None
+}
+
+/// Reads the guest bytes at `address` into `bytes`: those a copy is about to
+/// be staged over, and a copy as it stands after the call.
+fn read_staged_bytes<T: RunMode, G: Guest<Detcore<T>>>(
+    guest: &G,
+    address: usize,
+    bytes: &mut [u8],
+) -> Result<(), Errno> {
+    crate::syscalls::read_guest_exact(
+        &guest.memory(),
+        AddrMut::from_raw(address).expect("a nonzero address"),
+        bytes,
+    )
+}
+
+/// Puts back, region by region, the guest bytes that [`stage_clone3`] staged
+/// copies over: each `(address, saved)` is written. Every region is tried; the
+/// first write that fails is named in the error.
+fn restore_staged_regions<T: RunMode, G: Guest<Detcore<T>>>(
+    guest: &mut G,
+    regions: &[(usize, &[u8])],
+) -> Result<(), String> {
+    let mut lost = None;
+    for &(address, saved) in regions {
+        let restored = AddrMut::<u8>::from_raw(address)
+            .ok_or(Errno::EFAULT)
+            .and_then(|at| guest.memory().write_exact(at, saved));
+        if let Err(errno) = restored
+            && lost.is_none()
+        {
+            lost = Some(format!(
+                "the {} guest bytes at {address:#x} could not be put back: {errno}",
+                saved.len()
+            ));
+        }
+    }
+    lost.map_or(Ok(()), Err)
 }
 
 /// Whether a `clone3`'s exit signal and the low byte of its flags pass the
@@ -10392,20 +12632,225 @@ mod clone3_signal_fields_tests {
     }
 }
 
+#[cfg(test)]
+mod clone3_snapshot_tests;
+
+#[cfg(test)]
+mod clone3_pointees_tests {
+    use super::Pointee;
+    use super::clone3_pointees;
+    use super::clone3_reads_the_guests_array;
+
+    const VM: u64 = libc::CLONE_VM as u64;
+    const THREAD: u64 = libc::CLONE_THREAD as u64;
+    const PIDFD: u64 = libc::CLONE_PIDFD as u64;
+    const CHILD_SETTID: u64 = libc::CLONE_CHILD_SETTID as u64;
+    const CHILD_CLEARTID: u64 = libc::CLONE_CHILD_CLEARTID as u64;
+    const PARENT_SETTID: u64 = libc::CLONE_PARENT_SETTID as u64;
+    const INTO_CGROUP: u64 = 1 << 33;
+    const SIGCHLD: u64 = libc::SIGCHLD as u64;
+
+    /// A `struct clone_args` of `len` bytes with these words, the rest zero.
+    fn args(len: usize, words: &[(usize, u64)]) -> Vec<u8> {
+        let mut bytes = vec![0_u8; len];
+        for (offset, value) in words {
+            bytes[*offset..*offset + 8].copy_from_slice(&value.to_ne_bytes());
+        }
+        bytes
+    }
+
+    fn names(pointees: &[Pointee]) -> Vec<&'static str> {
+        pointees.iter().map(|&(name, _, _)| name).collect()
+    }
+
+    /// The three output pointers, at distinct addresses.
+    const POINTERS: [(usize, u64); 3] = [(8, 0x1000), (16, 0x2000), (24, 0x3000)];
+
+    /// Linux uses `pidfd` for `CLONE_PIDFD`, `child_tid` for either of
+    /// `CLONE_CHILD_SETTID` and `CLONE_CHILD_CLEARTID`, and `parent_tid` for
+    /// `CLONE_PARENT_SETTID`, and no pointer for a flag that is not set: flag by
+    /// flag, whatever the pointers hold.
+    #[test]
+    fn a_pointer_is_used_only_where_its_flags_say_so() {
+        for (flags, used) in [
+            (0, vec![]),
+            (PIDFD, vec!["pidfd"]),
+            (CHILD_SETTID, vec!["child_tid"]),
+            (CHILD_CLEARTID, vec!["child_tid"]),
+            (CHILD_SETTID | CHILD_CLEARTID, vec!["child_tid"]),
+            (PARENT_SETTID, vec!["parent_tid"]),
+            (PIDFD | PARENT_SETTID, vec!["pidfd", "parent_tid"]),
+            (
+                PIDFD | CHILD_SETTID | PARENT_SETTID,
+                vec!["pidfd", "child_tid", "parent_tid"],
+            ),
+            (VM, vec![]),
+        ] {
+            let mut words = vec![(0, flags), (32, SIGCHLD)];
+            words.extend(POINTERS);
+            let bytes = args(88, &words);
+            let pointees = clone3_pointees(&bytes);
+            assert_eq!(names(&pointees), used, "{flags:#x}");
+            for (name, address, size) in pointees {
+                let offset = match name {
+                    "pidfd" => 8,
+                    "child_tid" => 16,
+                    _ => 24,
+                };
+                assert_eq!(
+                    (address as u64, size),
+                    (POINTERS.iter().find(|word| word.0 == offset).unwrap().1, 4),
+                    "{flags:#x} {name}"
+                );
+            }
+        }
+    }
+
+    /// The stack of a child is its own to use only where it shares the memory
+    /// that holds the copies.
+    #[test]
+    fn the_stack_of_a_child_is_used_only_by_a_child_that_shares_memory() {
+        let with = |flags| args(88, &[(0, flags), (32, SIGCHLD), (40, 0x7000), (48, 0x1000)]);
+        assert_eq!(
+            clone3_pointees(&with(VM)),
+            [("child stack", 0x7000, 0x1000)]
+        );
+        assert!(clone3_pointees(&with(0)).is_empty());
+    }
+
+    /// The kernel may read the guest's own array only for a struct that names
+    /// one (a count that is not zero) and that `copy_clone_args_from_user` does
+    /// not fail before it copies the array: a nonzero byte past the struct, an
+    /// array whose shape Linux refuses, or an exit signal it refuses there is
+    /// never read. The flags, the stack and the validity of the signal are
+    /// tested after the array is copied (kernel/fork.c at v7.1.3: the copy at
+    /// 2926, then `clone3_args_valid` at 3022, `copy_process` at 1996 for
+    /// `CLONE_THREAD` without `CLONE_SIGHAND`, `kernel_clone` at 2702), so a call
+    /// that fails only by those has had its array read, and an array that cannot
+    /// be read gives it EFAULT, not EINVAL. The array is no pointee either way:
+    /// a staged copy replaces it, or the call is refused.
+    #[test]
+    fn the_guests_array_is_read_only_where_the_kernel_may_read_it() {
+        let array = args(88, &[(32, SIGCHLD), (64, 0x4000), (72, 3)]);
+        assert!(clone3_reads_the_guests_array(&array));
+        assert!(clone3_pointees(&array).is_empty());
+        for (what, words) in [
+            (
+                "more entries than namespaces nest",
+                [(64, 0x4000), (72, 33)],
+            ),
+            ("an address and a count of zero", [(64, 0x4000), (72, 0)]),
+            ("a count and no address", [(64, 0), (72, 3)]),
+            ("no array", [(64, 0), (72, 0)]),
+        ] {
+            let mut all = vec![(32, SIGCHLD)];
+            all.extend(words);
+            assert!(!clone3_reads_the_guests_array(&args(88, &all)), "{what}");
+        }
+        // Linux fails these before it uses a pointer.
+        let tail = vec![(32, SIGCHLD), (64, 0x4000), (72, 3), (152, 1)];
+        assert!(
+            !clone3_reads_the_guests_array(&args(200, &tail)),
+            "a nonzero byte past the struct"
+        );
+        let signal = vec![(32, 65), (64, 0x4000), (72, 3)];
+        assert!(
+            !clone3_reads_the_guests_array(&args(88, &signal)),
+            "an exit signal past the last signal"
+        );
+        // Linux refuses these only after it has copied the array: it is read.
+        const NEWNS: u64 = libc::CLONE_NEWNS as u64;
+        const FS: u64 = libc::CLONE_FS as u64;
+        const DETACHED: u64 = libc::CLONE_DETACHED as u64;
+        const SIGHAND: u64 = libc::CLONE_SIGHAND as u64;
+        const CLEAR_SIGHAND: u64 = 1 << 32;
+        for (what, words) in [
+            ("CLONE_THREAD without CLONE_SIGHAND", vec![(0, THREAD)]),
+            ("CLONE_NEWNS with CLONE_FS", vec![(0, NEWNS | FS)]),
+            ("CLONE_DETACHED", vec![(0, DETACHED)]),
+            (
+                "CLONE_SIGHAND with CLONE_CLEAR_SIGHAND",
+                vec![(0, SIGHAND | CLEAR_SIGHAND)],
+            ),
+            ("a flag that no kernel knows", vec![(0, 1 << 40)]),
+            ("a stack address and no size", vec![(40, 0x7000)]),
+            ("a stack size and no address", vec![(48, 0x1000)]),
+        ] {
+            let mut all = vec![(32, SIGCHLD), (64, 0x4000), (72, 3)];
+            all.extend(words);
+            let bytes = args(88, &all);
+            assert!(clone3_reads_the_guests_array(&bytes), "{what}");
+            assert!(clone3_pointees(&bytes).is_empty(), "{what}");
+        }
+    }
+
+    /// The window that the ptrace backend's stack scratch needs below the stack
+    /// pointer, to the byte: a stack pointer of 1023 is below it, one of 1024
+    /// is not.
+    #[test]
+    fn the_scratch_window_is_one_thousand_and_twenty_four_bytes() {
+        assert_eq!(super::PTRACE_STACK_WINDOW, 1024);
+        assert!(super::stack_pointer_below_window(0));
+        assert!(super::stack_pointer_below_window(1023));
+        assert!(!super::stack_pointer_below_window(1024));
+    }
+
+    /// Where Linux fails the call before it uses any pointer, none is one: a
+    /// nonzero byte past the struct (E2BIG), an exit signal or a flag word that
+    /// it refuses, a `CLONE_INTO_CGROUP` with no room for its field (EINVAL).
+    #[test]
+    fn no_pointer_is_used_by_a_call_that_linux_fails_first() {
+        let flagged = |flags: u64, exit_signal: u64| {
+            vec![
+                (0, flags),
+                (8, 0x1000),
+                (16, 0x2000),
+                (24, 0x3000),
+                (32, exit_signal),
+            ]
+        };
+        let every = PIDFD | CHILD_SETTID | PARENT_SETTID;
+        // The control: the same pointers are used where nothing fails.
+        assert_eq!(
+            names(&clone3_pointees(&args(88, &flagged(every, SIGCHLD)))),
+            ["pidfd", "child_tid", "parent_tid"]
+        );
+        let mut tail = flagged(every, SIGCHLD);
+        tail.push((152, 1));
+        for (what, bytes) in [
+            ("a nonzero byte past the struct", args(200, &tail)),
+            (
+                "a thread that shares no signal handlers",
+                args(88, &flagged(THREAD | CHILD_SETTID, 0)),
+            ),
+            (
+                "an exit signal past the last signal",
+                args(88, &flagged(every, 65)),
+            ),
+            (
+                "a field for CLONE_INTO_CGROUP in a struct without room",
+                args(80, &flagged(every | INTO_CGROUP, SIGCHLD)),
+            ),
+        ] {
+            assert!(clone3_pointees(&bytes).is_empty(), "{what}");
+        }
+    }
+}
+
 /// Whether Linux refuses `clone_family` with EINVAL, from its flags and its
 /// `struct clone_args` alone, before it reads anything else or creates
 /// anything. A `clone3` is decided only where no check the kernel makes first
-/// could fail another way: its struct, of a size the kernel takes, is read
-/// whole with the guest's own access, as `copy_from_user` reads it, has no
-/// nonzero tail past the fields known here (E2BIG), and names no `set_tid`
-/// array, whose copy could fault (EFAULT). Linux's EINVALs that depend on the
-/// caller's state, `CLONE_PARENT` from a namespace's init and a thread after
-/// `unshare(CLONE_NEWPID)`, are left to the backend. `user_limit` is the
-/// guest's user address limit, as its backend reports it
-/// (`Guest::user_address_limit`), if it does.
-fn linux_refuses_clone_flags<M: MemoryAccess>(
-    memory: &M,
+/// could fail another way: its struct (`clone3_read`, the call's one read of
+/// it), of a size the kernel takes, was read whole with the guest's own
+/// access, as `copy_from_user` reads it, has no nonzero tail past the fields
+/// known here (E2BIG), and names no `set_tid` array, whose copy could fault
+/// (EFAULT). Linux's EINVALs that depend on the caller's state, `CLONE_PARENT`
+/// from a namespace's init and a thread after `unshare(CLONE_NEWPID)`, are
+/// left to the backend. `user_limit` is the guest's user address limit, as its
+/// backend reports it (`Guest::user_address_limit`), if it does.
+fn linux_refuses_clone_flags(
     clone_family: &syscalls::family::CloneFamily,
+    clone3_read: Option<&super::chosen_ids::Clone3Read>,
     user_limit: Option<u64>,
 ) -> bool {
     match clone_family {
@@ -10414,20 +12859,11 @@ fn linux_refuses_clone_flags<M: MemoryAccess>(
         syscalls::family::CloneFamily::Clone(clone) => {
             clone_flags_einval(u64::from(clone.flags().bits() as u32) & !0xff, true)
         }
-        syscalls::family::CloneFamily::Clone3(clone) => {
-            let size = clone.size();
-            let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(0);
-            let mut bytes = vec![0u8; size.min(page)];
-            (CLONE_ARGS_SIZE_VER0..=page).contains(&size)
-                && clone
-                    .args()
-                    .and_then(|args| Addr::<u8>::from_raw(args.as_raw()))
-                    .filter(|args| super::chosen_ids::within_user_memory(args.as_raw(), size))
-                    .is_some_and(|args| {
-                        memory.read_exact_with_user_access(args, &mut bytes).is_ok()
-                    })
-                && clone3_args_einval(&bytes, user_limit)
-        }
+        syscalls::family::CloneFamily::Clone3(_) => matches!(
+            clone3_read,
+            Some(super::chosen_ids::Clone3Read::Bytes(bytes))
+                if clone3_args_einval(bytes, user_limit)
+        ),
         #[cfg(not(target_arch = "aarch64"))]
         _ => false,
     }
@@ -10468,35 +12904,73 @@ fn clone_flags_einval(flags: u64, pidfd_is_parent_tid: bool) -> bool {
 /// backend reports it, and left to the backend without one:
 /// https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/kernel/fork.c?h=v6.17#n2829
 fn clone3_args_einval(bytes: &[u8], user_limit: Option<u64>) -> bool {
-    const CLONE_CLEAR_SIGHAND: u64 = 1 << 32;
-    const CLONE_INTO_CGROUP: u64 = 1 << 33;
-    if bytes
+    if clone3_tail_e2big(bytes) {
+        return false;
+    }
+    if clone3_shape_einval(bytes) {
+        return true;
+    }
+    clone3_field(bytes, 64) == 0 && clone3_flags_einval(bytes, user_limit)
+}
+
+/// The two flags of `clone3` that lie above the 32 bits of `clone`'s.
+const CLONE_CLEAR_SIGHAND: u64 = 1 << 32;
+const CLONE_INTO_CGROUP: u64 = 1 << 33;
+
+/// A field of the `struct clone_args` `bytes`, zero-extended as the kernel
+/// extends a struct shorter than its last version (`copy_struct_from_user`).
+fn clone3_field(bytes: &[u8], offset: usize) -> u64 {
+    let mut word = [0u8; 8];
+    for (i, byte) in word.iter_mut().enumerate() {
+        *byte = bytes.get(offset + i).copied().unwrap_or(0);
+    }
+    u64::from_ne_bytes(word)
+}
+
+/// Whether the struct `bytes` has a nonzero byte past the 88 of the last
+/// version that Linux reads: `copy_struct_from_user` fails it with E2BIG, as the
+/// first check after the two on the size.
+fn clone3_tail_e2big(bytes: &[u8]) -> bool {
+    bytes
         .iter()
         .skip(CLONE_ARGS_SIZE_VER2)
         .any(|byte| *byte != 0)
-    {
-        return false;
-    }
-    let field = |offset: usize| {
-        let mut word = [0u8; 8];
-        for (i, byte) in word.iter_mut().enumerate() {
-            *byte = bytes.get(offset + i).copied().unwrap_or(0);
-        }
-        u64::from_ne_bytes(word)
-    };
-    let (flags, exit_signal, stack, stack_size) = (field(0), field(32), field(40), field(48));
+}
+
+/// Whether `copy_clone_args_from_user` fails the struct `bytes` with EINVAL on
+/// the shape of its `set_tid` array (more entries than PID namespaces nest, or
+/// an address and a count that disagree), on its exit signal, or on the field of
+/// `CLONE_INTO_CGROUP`, all before it reads the array.
+fn clone3_shape_einval(bytes: &[u8]) -> bool {
+    let field = |offset: usize| clone3_field(bytes, offset);
+    let (flags, exit_signal) = (field(0), field(32));
     let (set_tid, set_tid_size) = (field(64), field(72));
     let into_cgroup = flags & CLONE_INTO_CGROUP != 0;
-    if set_tid_size > 32
+    set_tid_size > 32
         || (set_tid == 0) != (set_tid_size == 0)
         || exit_signal > 64
         || (into_cgroup && (field(80) > i32::MAX as u64 || bytes.len() < CLONE_ARGS_SIZE_VER2))
-    {
-        return true;
-    }
-    if set_tid != 0 {
-        return false;
-    }
+}
+
+/// Whether Linux fails a `clone3` before it uses any pointer of its struct, by
+/// what the struct `bytes` alone show: a nonzero byte past its 88
+/// ([`clone3_tail_e2big`]), a shape Linux refuses ([`clone3_shape_einval`]), or
+/// flags, an exit signal or a stack it refuses ([`clone3_flags_einval`]),
+/// whether or not the `set_tid` array is copied first: where that copy faults,
+/// the call fails with EFAULT, and no pointer is used either. The guest's user
+/// address limit is not asked, so a stack past it is taken as valid, the side
+/// where the pointers are checked.
+fn clone3_fails_before_its_pointers(bytes: &[u8]) -> bool {
+    clone3_tail_e2big(bytes) || clone3_shape_einval(bytes) || clone3_flags_einval(bytes, None)
+}
+
+/// Whether `clone3_args_valid` and `copy_process` fail the struct `bytes` with
+/// EINVAL on its flags, its exit signal or its stack, which
+/// [`clone3_args_einval`] decides only where no `set_tid` array is copied
+/// first.
+fn clone3_flags_einval(bytes: &[u8], user_limit: Option<u64>) -> bool {
+    let field = |offset: usize| clone3_field(bytes, offset);
+    let (flags, exit_signal, stack, stack_size) = (field(0), field(32), field(40), field(48));
     let sighand = libc::CLONE_SIGHAND as u64 | CLONE_CLEAR_SIGHAND;
     flags & !(0xffff_ffff | CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP) != 0
         || !clone3_signal_fields_valid(flags, exit_signal)
@@ -10509,10 +12983,40 @@ fn clone3_args_einval(bytes: &[u8], user_limit: Option<u64>) -> bool {
         || clone_flags_einval(flags, field(8) == field(24))
 }
 
+/// Whether the clone gate must leave a fully read `clone3` struct to
+/// the backend because a Linux check that precedes the namespace
+/// capability check could still refuse it: a nonzero tail past the
+/// known fields is E2BIG and a `set_tid` array's copy can fault
+/// (EFAULT), both in `copy_clone_args_from_user`
+/// (kernel/fork.c:2768-2775, v6.17), and an argument EINVAL
+/// ([`clone3_args_einval`]) precedes `copy_namespaces`' capability
+/// check. False only where the struct is established clean, so the
+/// gate's own EPERM cannot mask an earlier errno.
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(D133765135): virtual-capability clone/chroot gate.
+fn clone3_earlier_error_deferred(bytes: &[u8], user_limit: Option<u64>) -> bool {
+    if bytes
+        .iter()
+        .skip(CLONE_ARGS_SIZE_VER2)
+        .any(|byte| *byte != 0)
+    {
+        return true;
+    }
+    let set_tid = {
+        let mut word = [0u8; 8];
+        for (i, byte) in word.iter_mut().enumerate() {
+            *byte = bytes.get(64 + i).copied().unwrap_or(0);
+        }
+        u64::from_ne_bytes(word)
+    };
+    set_tid != 0 || clone3_args_einval(bytes, user_limit)
+}
+
 #[cfg(test)]
 mod linux_clone_einval_tests {
     use super::clone_flags_einval;
     use super::clone3_args_einval;
+    use super::clone3_earlier_error_deferred;
 
     const VM: u64 = libc::CLONE_VM as u64;
     const FS: u64 = libc::CLONE_FS as u64;
@@ -10649,6 +13153,76 @@ mod linux_clone_einval_tests {
             );
         }
     }
+
+    /// Where two kernels order the same two failures differently: an exit
+    /// signal that is not a signal, and a `set_tid` array that cannot be read.
+    /// Bits of `exit_signal` above the eight of `CSIGNAL` fail with EINVAL
+    /// before the array is copied, in v6.17 and in v7.1.3
+    /// (`copy_clone_args_from_user`). A value that fits them but is above 64
+    /// (65 to 255) fails before the array in v6.17, which tests `valid_signal`
+    /// there, and after it in v7.1.3, where `kernel_clone` does, so an array
+    /// that cannot be read gives EINVAL on v6.17 and EFAULT on v7.1.3 (a
+    /// readable one gives EINVAL on both). Detcore decides what v6.17 does, as
+    /// the check did before this change: this test pins that, row by row, and
+    /// that the two kernels differ in these rows and in no others. What this
+    /// host's kernel, v7.1.3, answers natively is the parity guest's case
+    /// `settid_badsignal_first`.
+    #[test]
+    fn an_invalid_exit_signal_is_decided_before_the_array_as_v6_17_orders_it() {
+        let sigchld = libc::SIGCHLD as u64;
+        // The exit signal, and the answer for an array that cannot be read on
+        // v6.17 and on v7.1.3.
+        for (exit_signal, v6_17, v7_1_3) in [
+            (1_u64 << 32, "EINVAL", "EINVAL"),
+            (256, "EINVAL", "EINVAL"),
+            (255, "EINVAL", "EFAULT"),
+            (65, "EINVAL", "EFAULT"),
+            (64, "EFAULT", "EFAULT"),
+            (sigchld, "EFAULT", "EFAULT"),
+            (0, "EFAULT", "EFAULT"),
+        ] {
+            let bytes = args(88, &[(32, exit_signal), (64, 0x1000), (72, 1)]);
+            assert_eq!(
+                clone3_args_einval(&bytes, None),
+                v6_17 == "EINVAL",
+                "an exit signal of {exit_signal:#x}: decided before the array where v6.17 does"
+            );
+            assert_eq!(
+                v6_17 != v7_1_3,
+                (65..=255).contains(&exit_signal),
+                "an exit signal of {exit_signal:#x}: the kernels differ for 65 to 255 only"
+            );
+        }
+    }
+    /// The clone gate defers exactly where an earlier Linux error could
+    /// precede its EPERM: a nonzero tail past VER2 (E2BIG), any set_tid
+    /// array (its copy can fault, and its flag rules are EINVAL), and an
+    /// argument EINVAL. A clean namespace struct is gated, not deferred.
+    #[test]
+    fn clone_gate_defers_to_earlier_linux_errors() {
+        let sigchld = libc::SIGCHLD as u64;
+        let newns = libc::CLONE_NEWNS as u64;
+        // Clean CLONE_NEWNS, exit signal only: the gate decides.
+        assert!(!clone3_earlier_error_deferred(
+            &args(88, &[(0, newns), (32, sigchld)]),
+            None
+        ));
+        // Nonzero extension tail at 96 bytes: E2BIG precedes EPERM.
+        assert!(clone3_earlier_error_deferred(
+            &args(96, &[(0, newns), (32, sigchld), (88, 1)]),
+            None
+        ));
+        // A set_tid array: its copy/validation precedes the gate.
+        assert!(clone3_earlier_error_deferred(
+            &args(88, &[(0, newns), (32, sigchld), (64, 0x1000), (72, 1)]),
+            None
+        ));
+        // CLONE_NEWNS|CLONE_FS is EINVAL before any capability check.
+        assert!(clone3_earlier_error_deferred(
+            &args(88, &[(0, newns | FS), (32, sigchld)]),
+            None
+        ));
+    }
 }
 
 /// Where a `CLONE_PIDFD` clone writes the new process's pidfd (`clone`'s
@@ -10660,20 +13234,21 @@ mod linux_clone_einval_tests {
 /// tracks it, only after its child is done, while a sibling may already
 /// use the pidfd; Detcore leaves those pidfds untracked, as before
 /// https://github.com/rrnewton/hermit/issues/4430
-/// (https://github.com/rrnewton/hermit/issues/4443).
-fn clone_pidfd_address<M: MemoryAccess>(
+/// (https://github.com/rrnewton/hermit/issues/4443). A `clone3`'s pidfd
+/// address is the `pidfd` field of `clone3_read`, the call's one read of its
+/// struct.
+fn clone_pidfd_address(
     clone_family: &syscalls::family::CloneFamily,
-    memory: &M,
+    clone3_read: Option<&super::chosen_ids::Clone3Read>,
     flags: CloneFlags,
 ) -> Option<usize> {
     let (flags, address) = match clone_family {
         syscalls::family::CloneFamily::Clone(clone) => {
             (flags, clone.ptid().map(|ptid| ptid.as_raw()))
         }
-        syscalls::family::CloneFamily::Clone3(clone) => (
-            flags,
-            Some(usize::try_from(clone3_field(memory, clone, 8)?).ok()?),
-        ),
+        syscalls::family::CloneFamily::Clone3(_) => {
+            (flags, Some(usize::try_from(clone3_read?.field(8)?).ok()?))
+        }
         #[cfg(not(target_arch = "aarch64"))]
         _ => return None,
     };
@@ -10741,7 +13316,7 @@ mod disposition_mask_tests {
     /// `(how, set given)` of each.
     struct MaskGuest {
         config: Config,
-        thread: crate::ThreadState<()>,
+        thread: crate::ThreadState<crate::SeededMode>,
         mask: KernelSigset,
         calls: Mutex<Vec<(i32, bool)>>,
     }
@@ -10775,10 +13350,10 @@ mod disposition_mask_tests {
         fn memory(&self) -> LocalMemory {
             LocalMemory::new()
         }
-        fn thread_state(&self) -> &crate::ThreadState<()> {
+        fn thread_state(&self) -> &crate::ThreadState<crate::SeededMode> {
             &self.thread
         }
-        fn thread_state_mut(&mut self) -> &mut crate::ThreadState<()> {
+        fn thread_state_mut(&mut self) -> &mut crate::ThreadState<crate::SeededMode> {
             &mut self.thread
         }
         async fn regs(&mut self) -> libc::user_regs_struct {
@@ -10832,7 +13407,7 @@ mod disposition_mask_tests {
         };
         config.backend = reverie::BackendCapabilities::LITEINST_IN_GUEST;
         let detpid = DetPid::from_raw(41);
-        let mut thread = crate::ThreadState::new(detpid, &config, ());
+        let mut thread = crate::ThreadState::<crate::SeededMode>::new(detpid, &config, ());
         thread.detpid = Some(detpid);
         MaskGuest {
             config,

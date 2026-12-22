@@ -13,6 +13,7 @@ use std::ptr;
 
 use detcore::Config;
 use detcore::Detcore;
+use detcore_testutils::emit_line;
 use reverie::ExitStatus;
 
 const RUNS: usize = 5;
@@ -42,6 +43,13 @@ fn run_five_times(guest: fn()) {
             output.stderr.is_empty(),
             "guest run {run} wrote stderr: {}",
             String::from_utf8_lossy(&output.stderr)
+        );
+        // Without this, a guest whose lines the runner swallowed still
+        // passes: empty stdout compares equal in every run, whatever the
+        // guest read, so the five-run comparison below checks nothing.
+        assert!(
+            !output.stdout.is_empty(),
+            "guest run {run} printed nothing, so its output can't be compared"
         );
 
         if let Some(expected) = &expected {
@@ -104,7 +112,7 @@ fn read_timer(fd: libc::c_int) -> u64 {
 
 fn timerfd_guest() {
     let fd = arm_timer();
-    println!("expirations={}", read_timer(fd));
+    emit_line(format!("expirations={}", read_timer(fd)));
     close(fd);
 }
 
@@ -142,7 +150,7 @@ fn signalfd_guest() {
         size_of::<libc::signalfd_siginfo>() as isize
     );
     let info = unsafe { info.assume_init() };
-    println!("signal={}", info.ssi_signo);
+    emit_line(format!("signal={}", info.ssi_signo));
     close(fd);
 }
 
@@ -229,7 +237,7 @@ fn inotify_guest() {
     let events = read_inotify(fd);
     assert_eq!(events.len(), 6);
     for (mask, name) in events {
-        println!("{mask:08x}:{name}");
+        emit_line(format!("{mask:08x}:{name}"));
     }
 
     assert_eq!(unsafe { libc::inotify_rm_watch(fd, watch) }, 0);
@@ -291,7 +299,7 @@ fn mixed_epoll_guest() {
             }
         })
         .expect("all epoll sources should become ready");
-    println!("epoll={tags:?}");
+    emit_line(format!("epoll={tags:?}"));
 
     close(epfd);
     close(eventfd);

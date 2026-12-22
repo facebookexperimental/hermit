@@ -126,9 +126,22 @@ const PINNED_EXEC_STOP_LAUNCHER_COMPILE_DESCRIPTION: &str = "The Cargo half of t
 const PINNED_EXEC_STOP_LAUNCHER_PREPARE_DESC: &str =
     "List the exec-stop-launcher cohort's prepared executables and publish and assert its record";
 const PINNED_EXEC_STOP_LAUNCHER_PREPARE_DESCRIPTION: &str = "The preparation half of the exec-stop-launcher cohort producer. Once build.hermit_exec_stop_launcher_compile_in_pinned_root has built the cohort selection and build.rust_scripts_in_pinned_root has published the tools, nextest-binaries.rs prepare full --build-mode cargo --cohort exec-stop-launcher lists the test harnesses from that build in the cohort target directory, hashes them, and publishes the one selection at target/ci/nextest-binaries/cohorts/exec-stop-launcher.json under its own lock; the immediately following assert full --cohort exec-stop-launcher verifies the published record, so its consumer (test.hermit_exec_stop_launcher) has the cohort check in its ancestry by construction. The cohort is pinned to cargo build mode by name (it has no Buck harvest twins), so a --build-mode buck run is mixed-mode and the run record names it. Budgets are the native-exec prepare's, not yet measured for this selection.";
+/// The skid-refusal cohort's pinned producer pair, the same shape as the
+/// native-exec pair. Its consumer is full-only, because its audited runs
+/// need the exact branch counter, so the producers carry only that label.
+pub const PINNED_SKID_REFUSAL_COMPILE_TAG: &str =
+    "build.hermit_skid_refusal_compile_in_pinned_root";
+pub const PINNED_SKID_REFUSAL_PREPARE_TAG: &str = "build.hermit_skid_refusal_in_pinned_root";
+const PINNED_SKID_REFUSAL_COMPILE_JOB: &str = "hermit_skid_refusal_compile_in_pinned_root";
+const PINNED_SKID_REFUSAL_PREPARE_JOB: &str = "hermit_skid_refusal_in_pinned_root";
+const PINNED_SKID_REFUSAL_COMPILE_DESC: &str = "Build the skid-refusal cohort's test binary and CPU wrapper in the validate profile, beside the workspace compile";
+const PINNED_SKID_REFUSAL_COMPILE_DESCRIPTION: &str = "The Cargo half of the skid-refusal cohort producer: builds exactly the cohort selection, -p hermit-run --features rcb-overshoot-test-hook --test skid_refusal_ranking, in the [profile.validate] profile into the cohort target directory (target/cohort-skid-refusal, from the cohort declaration in nextest_binaries), then the dev-profile nextest-cpu-wrapper the prepare half records. That selection also builds the hermit executable the binary runs through CARGO_BIN_EXE_hermit, which is the one binary carrying Detcore's test-only skid-overshoot hook; the cohort exists so the hook never enters the default workspace union or a shipped binary, and no other node compiles it. Nothing in it runs a rust-script, so it starts beside build.rust_scripts_in_pinned_root like the workspace compile. Budgets copy build.hermit_exec_stop_launcher_compile_in_pinned_root, whose selection is the same package and profile with more features and targets plus a runtime build this node doesn't need: they aren't measured for this selection, so recalibrate from its first retained runs. Its only completion consumer is build.hermit_skid_refusal_in_pinned_root.";
+const PINNED_SKID_REFUSAL_PREPARE_DESC: &str =
+    "List the skid-refusal cohort's prepared executables and publish and assert its record";
+const PINNED_SKID_REFUSAL_PREPARE_DESCRIPTION: &str = "The preparation half of the skid-refusal cohort producer. Once build.hermit_skid_refusal_compile_in_pinned_root has built the cohort selection and build.rust_scripts_in_pinned_root has published the tools, nextest-binaries.rs prepare full --build-mode cargo --cohort skid-refusal lists the test harness from that build in the cohort target directory, hashes it, and publishes the one selection at target/ci/nextest-binaries/cohorts/skid-refusal.json under its own lock; the immediately following assert full --cohort skid-refusal verifies the published record, so its consumer (test.skid_refusal_ranking) has the cohort check in its ancestry by construction. The cohort is pinned to cargo build mode by name (it has no Buck harvest twins), so a --build-mode buck run is mixed-mode and the run record names it. Budgets are the other cohort prepares', not yet measured for this selection.";
 pub const PINNED_E2E_ARTIFACT_TAG: &str = "build.e2e_artifact_in_pinned_root";
 pub const HERMIT_BIN_ARTIFACT: &str = "hermit-bin";
-const HERMIT_BIN_SIGNAL_SUFFIX: &str = " --message-format json-render-diagnostics > >(python3 ./ci/cargo-artifact-ready.py hermit-bin)";
+pub(crate) const HERMIT_BIN_SIGNAL_SUFFIX: &str = " --message-format json-render-diagnostics > >(python3 ./ci/cargo-artifact-ready.py hermit-bin)";
 pub const EARLY_ARTIFACT_GATE_SUFFIX: &str = " && ./ci/verify-early-hermit-e2e-artifact.sh";
 const PINNED_WORKSPACE_COMPILE_JOB: &str = "workspace_compile_in_pinned_root";
 const PINNED_RUST_SCRIPTS_TAG: &str = "build.rust_scripts_in_pinned_root";
@@ -688,6 +701,7 @@ const PINNED_ROOT_EXECUTION_STEPS: &[&str] = &[
     "test.isolated_dbt_workdir",
     "test.inherited_terminal_read",
     "test.pty_blocking_read",
+    "test.skid_refusal_ranking",
     "test.isolation_matrix_ptrace_runtime",
     "test.isolation_matrix_dbt_in_guest",
     "test.isolated_detcore_workdir",
@@ -1057,6 +1071,62 @@ pub fn repo_root() -> Result<PathBuf, String> {
     Ok(PathBuf::from(
         String::from_utf8_lossy(&output.stdout).trim(),
     ))
+}
+
+/// What makes a directory a Hermit product root, each with whether it is a
+/// directory: the root manifest, this generator's own crate, and the
+/// graph's directory.
+const PRODUCT_ROOT_MARKERS: [(&str, bool); 3] = [
+    ("Cargo.toml", false),
+    ("ci/manifest-plan/Cargo.toml", false),
+    ("ci/dag", true),
+];
+
+const PRODUCT_ROOT_REMEDY: &str = "pass --root DIR naming the directory that holds Hermit's root \
+     Cargo.toml and ci/manifest-plan";
+
+/// The Hermit product root the generator reads: `explicit` when given (a
+/// tree that is not its own Git checkout, such as Meta's internal
+/// monorepo copy, whose Git or Sapling top level, if any, is
+/// not Hermit's), else the Git checkout's top level. Either is
+/// canonicalized and refused, naming each missing marker, unless it holds
+/// every one of PRODUCT_ROOT_MARKERS.
+pub fn product_root(explicit: Option<&Path>) -> Result<PathBuf, String> {
+    let (candidate, origin) = match explicit {
+        Some(path) => (path.to_path_buf(), "--root"),
+        None => (
+            repo_root().map_err(|error| {
+                format!("cannot find the Hermit root: {error}; {PRODUCT_ROOT_REMEDY}")
+            })?,
+            "the Git top level",
+        ),
+    };
+    let root = fs::canonicalize(&candidate).map_err(|error| {
+        format!(
+            "cannot resolve {origin} {}: {error}; {PRODUCT_ROOT_REMEDY}",
+            candidate.display()
+        )
+    })?;
+    let missing: Vec<String> = PRODUCT_ROOT_MARKERS
+        .iter()
+        .filter(|(marker, is_dir)| {
+            let path = root.join(marker);
+            if *is_dir {
+                !path.is_dir()
+            } else {
+                !path.is_file()
+            }
+        })
+        .map(|(marker, is_dir)| format!("{marker}{}", if *is_dir { "/" } else { "" }))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "{origin} {} is not a Hermit product root: it has no {}; {PRODUCT_ROOT_REMEDY}",
+            root.display(),
+            missing.join(", ")
+        ));
+    }
+    Ok(root)
 }
 
 fn generated_plan(root: &Path, scratch: &Path) -> Result<DagConfig, String> {
@@ -1544,7 +1614,9 @@ fn needs_proc_locks_runtime(tag: &str) -> bool {
     )
 }
 
-fn pinned_root_command(step: &Step) -> String {
+/// The pinned-root wrapper of `step`'s command. Also the one construction
+/// recorded_compiles::runs_exactly compares a wrapped authored compile with.
+pub(crate) fn pinned_root_command(step: &Step) -> String {
     let mut env_names = PINNED_ROOT_FORWARDED_ENV
         .iter()
         .copied()
@@ -1765,6 +1837,7 @@ struct CohortPinnedStep {
     est_duration_s: f64,
     timeout: i64,
     cpu_timeout: i64,
+    labels: &'static [&'static str],
 }
 
 fn cohort_pinned_step(spec: CohortPinnedStep) -> Result<Step, String> {
@@ -1778,13 +1851,14 @@ fn cohort_pinned_step(spec: CohortPinnedStep) -> Result<Step, String> {
         est_duration_s,
         timeout,
         cpu_timeout,
+        labels,
     } = spec;
     let name = cohort.name();
     // Dependencies are assigned after the parse, like the fetch node's:
     // dag_from_json refuses a dependency no step in its own document
     // declares, and these producers depend on nodes of the full graph.
     let text = format!(
-        r#"{{"description":"{name} pinned producer","steps":[{{"group":"build","job":{job},"desc":{desc},"description":{description},"cmd":{cmd},"deps":[],"env":{{"HERMIT_E2E_EMPTY_WORKDIR":"/test",{cohort_env}:{slug},"CARGO_TARGET_DIR":{target_dir}}},"labels":["full","portable"],"result_manifests":[],"timeout":{timeout},"cpu_timeout":{cpu_timeout},"jobs_flag":"","jobs_env":"CARGO_BUILD_JOBS","hint":{{"est_duration_s":{est_duration_s},"rss_baseline_bytes":15032385536,"hard_mem_max_bytes":19327352832,"classification":"cpu-bound","preferred_inner_jobs":32}},"fail_fast_family":{family}}}]}}"#,
+        r#"{{"description":"{name} pinned producer","steps":[{{"group":"build","job":{job},"desc":{desc},"description":{description},"cmd":{cmd},"deps":[],"env":{{"HERMIT_E2E_EMPTY_WORKDIR":"/test",{cohort_env}:{slug},"CARGO_TARGET_DIR":{target_dir}}},"labels":{labels},"result_manifests":[],"timeout":{timeout},"cpu_timeout":{cpu_timeout},"jobs_flag":"","jobs_env":"CARGO_BUILD_JOBS","hint":{{"est_duration_s":{est_duration_s},"rss_baseline_bytes":15032385536,"hard_mem_max_bytes":19327352832,"classification":"cpu-bound","preferred_inner_jobs":32}},"fail_fast_family":{family}}}]}}"#,
         job = serde_json::to_string(job).expect("constant is serializable"),
         desc = serde_json::to_string(desc).expect("constant is serializable"),
         description = serde_json::to_string(description).expect("constant is serializable"),
@@ -1803,6 +1877,7 @@ fn cohort_pinned_step(spec: CohortPinnedStep) -> Result<Step, String> {
                 .ok_or("a cohort producer needs a cohort target directory")?
         )
         .expect("constant is serializable"),
+        labels = serde_json::to_string(labels).expect("constant is serializable"),
         family = serde_json::to_string(&format!("build.{job}")).expect("constant is serializable"),
     );
     let mut step = dag_from_json(&text)
@@ -1838,10 +1913,13 @@ struct CohortProducers {
     /// beside the cohort's test executables (ci/stage-detcore-liteinst.sh),
     /// as the default workspace build does for the default cohort.
     stages_liteinst_runtime: bool,
+    /// The labels both halves carry: the consumer's, since a producer no
+    /// selected node consumes is work the profile didn't ask for.
+    labels: &'static [&'static str],
 }
 
 /// Each non-default cohort's producer pair.
-const COHORT_PRODUCERS: [CohortProducers; 2] = [
+const COHORT_PRODUCERS: [CohortProducers; 3] = [
     CohortProducers {
         cohort: crate::nextest_binaries::NATIVE_EXEC_COHORT,
         consumer: "test.hermit_native_exec",
@@ -1855,6 +1933,7 @@ const COHORT_PRODUCERS: [CohortProducers; 2] = [
         compile_timeout: 1500,
         compile_cpu_timeout: 4800,
         stages_liteinst_runtime: false,
+        labels: &["full", "portable"],
     },
     CohortProducers {
         cohort: crate::nextest_binaries::EXEC_STOP_LAUNCHER_COHORT,
@@ -1869,58 +1948,123 @@ const COHORT_PRODUCERS: [CohortProducers; 2] = [
         compile_timeout: 960,
         compile_cpu_timeout: 4200,
         stages_liteinst_runtime: true,
+        labels: &["full", "portable"],
+    },
+    CohortProducers {
+        cohort: crate::nextest_binaries::SKID_REFUSAL_COHORT,
+        consumer: "test.skid_refusal_ranking",
+        compile_tag: PINNED_SKID_REFUSAL_COMPILE_TAG,
+        compile_job: PINNED_SKID_REFUSAL_COMPILE_JOB,
+        compile_desc: PINNED_SKID_REFUSAL_COMPILE_DESC,
+        compile_description: PINNED_SKID_REFUSAL_COMPILE_DESCRIPTION,
+        prepare_job: PINNED_SKID_REFUSAL_PREPARE_JOB,
+        prepare_desc: PINNED_SKID_REFUSAL_PREPARE_DESC,
+        prepare_description: PINNED_SKID_REFUSAL_PREPARE_DESCRIPTION,
+        compile_timeout: 960,
+        compile_cpu_timeout: 4200,
+        stages_liteinst_runtime: false,
+        labels: &["full"],
     },
 ];
+
+/// Each cohort's compile node, with the consumer whose declared selection it
+/// builds and the cohort itself.
+pub(crate) fn cohort_compile_nodes() -> Vec<(
+    &'static str,
+    &'static str,
+    crate::nextest_binaries::PreparedCohort,
+)> {
+    COHORT_PRODUCERS
+        .iter()
+        .map(|producers| (producers.compile_tag, producers.consumer, producers.cohort))
+        .collect()
+}
 
 /// The compile-half step that builds the in-guest Detcore runtime
 /// (libdetcore_liteinst.so) into the cohort's validate-profile deps
 /// directory, beside its test executables, where Hermit's resolver finds it
 /// when no installation is selected.
-const EXEC_STOP_LAUNCHER_RUNTIME_STAGING: &str = "./ci/run-with-core-build.sh ./ci/stage-detcore-liteinst.sh --source . --target-dir \"${CARGO_TARGET_DIR:?}\" --profile validate --offline && ";
+pub(crate) const EXEC_STOP_LAUNCHER_RUNTIME_STAGING: &str = "./ci/run-with-core-build.sh ./ci/stage-detcore-liteinst.sh --source . --target-dir \"${CARGO_TARGET_DIR:?}\" --profile validate --offline && ";
 
 /// Every non-default cohort's compile and prepare producers, constructed in
 /// their pinned form (no host node consumes them). Called after
 /// `materialize_pinned_root`, whose retention would otherwise drop
 /// authored `_in_pinned_root` jobs; admission is through
 /// `POST_SPLIT_CORE_NODES` like every post-split node.
+/// A cohort compile node's typed value (`recorded_compiles::CohortCompile`):
+/// the cohort consumer's declared selection, and whether the cohort stages
+/// the LiteInst runtime. The node's command and its build record both come
+/// from it, and `recorded_compiles::assert_cohort_compiles` compares the final
+/// graph's node with its command.
+fn cohort_compile(
+    producers: &CohortProducers,
+) -> Result<crate::recorded_compiles::CohortCompile, String> {
+    let selection = crate::nextest_build_selections::for_step(producers.consumer)
+        .ok_or_else(|| {
+            format!(
+                "{} has no declared Cargo build selection",
+                producers.consumer
+            )
+        })?
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect();
+    Ok(crate::recorded_compiles::CohortCompile {
+        selection,
+        stages_liteinst_runtime: producers.stages_liteinst_runtime,
+    })
+}
+
+/// Each cohort compile node's tag and typed value ([`cohort_compile`]).
+pub(crate) fn cohort_compiles()
+-> Result<Vec<(&'static str, crate::recorded_compiles::CohortCompile)>, String> {
+    COHORT_PRODUCERS
+        .iter()
+        .map(|producers| Ok((producers.compile_tag, cohort_compile(producers)?)))
+        .collect()
+}
+
+/// Each cohort prepare node's tag and typed value
+/// (`recorded_compiles::CohortPrepare`), from the same producer declarations
+/// the nodes are built from.
+pub(crate) fn cohort_prepares()
+-> Result<Vec<(String, crate::recorded_compiles::CohortPrepare)>, String> {
+    Ok(COHORT_PRODUCERS
+        .iter()
+        .map(|producers| {
+            (
+                format!("build.{}", producers.prepare_job),
+                crate::recorded_compiles::CohortPrepare {
+                    cohort: producers.cohort,
+                },
+            )
+        })
+        .collect())
+}
+
 fn materialize_cohort_producers(cfg: &mut DagConfig) -> Result<(), String> {
-    let environment = crate::validation_dag_static::RUST_SCRIPT_ENVIRONMENT;
     for producers in &COHORT_PRODUCERS {
-        let selection = crate::nextest_build_selections::for_step(producers.consumer)
-            .ok_or_else(|| {
-                format!(
-                    "{} has no declared Cargo build selection",
-                    producers.consumer
-                )
-            })?
-            .join(" ");
-        let staging = if producers.stages_liteinst_runtime {
-            EXEC_STOP_LAUNCHER_RUNTIME_STAGING
-        } else {
-            ""
-        };
         let compile = cohort_pinned_step(CohortPinnedStep {
             cohort: producers.cohort,
             job: producers.compile_job,
             desc: producers.compile_desc,
             description: producers.compile_description,
-            payload: format!(
-                "{environment}./ci/run-with-core-build.sh cargo build --locked --profile validate {selection} && {staging}./ci/run-with-core-build.sh cargo build --locked -p hermit-manifest-plan --bin nextest-cpu-wrapper"
-            ),
+            payload: cohort_compile(producers)?.command(),
             deps: vec!["pre.reverie_pin", PINNED_ROOT_FETCH_TAG],
             est_duration_s: 350.0,
             timeout: producers.compile_timeout,
             cpu_timeout: producers.compile_cpu_timeout,
+            labels: producers.labels,
         })?;
         let prepare = cohort_pinned_step(CohortPinnedStep {
             cohort: producers.cohort,
             job: producers.prepare_job,
             desc: producers.prepare_desc,
             description: producers.prepare_description,
-            payload: format!(
-                "{environment}{}",
-                crate::nextest_binaries::cohort_prepare_command("full", producers.cohort)?
-            ),
+            payload: crate::recorded_compiles::CohortPrepare {
+                cohort: producers.cohort,
+            }
+            .command()?,
             deps: vec![
                 producers.compile_tag,
                 PINNED_RUST_SCRIPTS_TAG,
@@ -1930,6 +2074,7 @@ fn materialize_cohort_producers(cfg: &mut DagConfig) -> Result<(), String> {
             est_duration_s: 260.0,
             timeout: 600,
             cpu_timeout: 1800,
+            labels: producers.labels,
         })?;
         cfg.steps.push(compile);
         cfg.steps.push(prepare);
@@ -4531,9 +4676,13 @@ fn assert_structured_result_producers(cfg: &DagConfig) -> Result<(), String> {
     // privileged node for the two host-limited autofs cases (dh-b1go3k).
     // 158 with test.pty_blocking_read, the dedicated pty slave
     // completion node (dh-s0wj1y).
-    if expected.len() != 158 {
+    // 159 with test.skid_refusal_ranking, the skid-refusal cohort's counted
+    // consumer, registering a binary that no node ran.
+    // 160 with super.release_barrier_held_past_thirty_seconds, the slow
+    // release-barrier cli case.
+    if expected.len() != 160 {
         return Err(format!(
-            "structured result producer registry has {} entries, expected 158",
+            "structured result producer registry has {} entries, expected 160",
             expected.len()
         ));
     }
@@ -6211,7 +6360,7 @@ fn assert_invariants(cfg: &DagConfig, cells: &Populations) -> Result<(), String>
         "compatprep.hermit_release_in_pinned_root",
     )?;
     if crate::nextest_build_selections::execution_command(focused_image)?
-        != "cargo build --locked --release -p hermit-run --features liteinst"
+        != r#"scripts/release-path-remap.sh run cargo build --locked --release -p hermit-run --features liteinst && scripts/release-path-remap.sh check "${CARGO_TARGET_DIR:-target}/release/hermit""#
         || focused_image.labels != ["portable-strict-compat-only"]
         || focused_image.deps
             != [
@@ -6832,6 +6981,9 @@ pub fn generate(root: &Path) -> Result<DagConfig, String> {
     }
     let cells = expected_cells(root)?;
     let mut refreshed = refresh_generated_partitions(static_source, generated)?;
+    // The authored steps whose typed commands read the graph (the unified
+    // workspace build) get them now, before any pass reads or derives from them.
+    crate::recorded_compiles::render_authored_steps(&mut refreshed)?;
     crate::dag_source_ownership::transfer_diagnostic_dependencies(&mut refreshed)?;
     materialize_hosted_portable_selection(&mut refreshed);
     materialize_hosted_test_variants(&mut refreshed)?;
@@ -6849,6 +7001,11 @@ pub fn generate(root: &Path) -> Result<DagConfig, String> {
     apply_step_priorities(&mut refreshed);
     attach_result_ownership(&mut refreshed, &cells);
     assert_invariants(&refreshed, &cells)?;
+    // Last, once every command is formatted: record each compiling step's
+    // Cargo compilations for typed consumers (the internal pinned compile
+    // gate), and prove every one is recorded.
+    crate::nextest_build_selections::record_producer_builds(&mut refreshed)?;
+    crate::nextest_build_selections::assert_producer_build_records(&refreshed)?;
     for step in &refreshed.steps {
         for cell in step.effective_result_manifests().iter() {
             if matches!(cell.backend.as_deref(), Some("dbt" | "sabre")) {
@@ -6878,7 +7035,8 @@ pub fn require_fresh(committed: &str, generated: &str) -> Result<(), String> {
         .unwrap_or_else(|| committed.lines().count().min(generated.lines().count()) + 1);
     Err(format!(
         "{OUTPUT} is stale (first differing line {first}); regenerate with: \
-         cargo run -p hermit-manifest-plan --bin generate-validation-dag -- --write"
+         cargo run -p hermit-manifest-plan --bin generate-validation-dag -- --write \
+         (adding --root DIR where Hermit is not its own Git checkout)"
     ))
 }
 
@@ -6989,12 +7147,20 @@ mod tests {
     /// The pinned-root step the dedicated pty slave completion node adds.
     const PINNED_PTY_BLOCKING_READ_TAGS: [&str; 1] = ["test.pty_blocking_read"];
 
+    /// The three pinned-root steps the skid-refusal cohort adds.
+    const PINNED_SKID_REFUSAL_TAGS: [&str; 3] = [
+        PINNED_SKID_REFUSAL_COMPILE_TAG,
+        PINNED_SKID_REFUSAL_PREPARE_TAG,
+        "test.skid_refusal_ranking",
+    ];
+
     fn expected_pinned_len(pinned: &[&Step]) -> usize {
         for tag in PINNED_NATIVE_EXEC_TAGS
             .iter()
             .chain(&PINNED_EXEC_STOP_LAUNCHER_TAGS)
             .chain(&PINNED_AUTOFS_TAGS)
             .chain(&PINNED_PTY_BLOCKING_READ_TAGS)
+            .chain(&PINNED_SKID_REFUSAL_TAGS)
         {
             assert!(
                 pinned.iter().any(|step| step.tag() == *tag),
@@ -7007,6 +7173,7 @@ mod tests {
             + PINNED_EXEC_STOP_LAUNCHER_TAGS.len()
             + PINNED_AUTOFS_TAGS.len()
             + PINNED_PTY_BLOCKING_READ_TAGS.len()
+            + PINNED_SKID_REFUSAL_TAGS.len()
     }
 
     /// The `pre` nodes that no manifest gate waits for, directly or through
@@ -8534,6 +8701,65 @@ the host syscall-table test will fail by name\n"
         step
     }
 
+    /// An explicit root is canonicalized, so a relative one names the same
+    /// tree from whatever working directory the test runs in, and a directory
+    /// that is not a Hermit product root is refused naming each missing marker
+    /// and the --root remedy. The root is built in a scratch directory, so the
+    /// test depends on neither the test runner's working directory nor a
+    /// compile-time CARGO_MANIFEST_DIR (Cargo and Buck differ in both).
+    #[test]
+    fn product_root_resolves_an_explicit_root_and_refuses_a_non_root_by_name() {
+        let scratch = std::env::temp_dir().join(format!(
+            "hermit-product-root-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&scratch).unwrap();
+        let refusal = product_root(Some(&scratch)).unwrap_err();
+        assert!(
+            refusal.contains("is not a Hermit product root")
+                && refusal.contains("it has no Cargo.toml, ci/manifest-plan/Cargo.toml, ci/dag/;")
+                && refusal.contains("pass --root DIR"),
+            "{refusal}"
+        );
+        // ci/dag as a file is still missing; the two files are present.
+        fs::write(scratch.join("Cargo.toml"), "").unwrap();
+        fs::create_dir_all(scratch.join("ci/manifest-plan")).unwrap();
+        fs::write(scratch.join("ci/manifest-plan/Cargo.toml"), "").unwrap();
+        fs::write(scratch.join("ci/dag"), "").unwrap();
+        let refusal = product_root(Some(&scratch)).unwrap_err();
+        assert!(
+            refusal.contains("it has no ci/dag/;") && refusal.contains("pass --root DIR"),
+            "{refusal}"
+        );
+        // With ci/dag a directory every marker is present: the scratch tree is a
+        // product root by its absolute path, and by a relative path built from
+        // this test's own working directory.
+        fs::remove_file(scratch.join("ci/dag")).unwrap();
+        fs::create_dir(scratch.join("ci/dag")).unwrap();
+        let root = fs::canonicalize(&scratch).unwrap();
+        assert_eq!(product_root(Some(&scratch)).unwrap(), root);
+        let cwd = fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let mut relative = std::path::PathBuf::new();
+        for _ in cwd.components().skip(1) {
+            relative.push("..");
+        }
+        relative.push(root.strip_prefix("/").unwrap());
+        assert!(relative.is_relative(), "{}", relative.display());
+        assert_eq!(product_root(Some(&relative)).unwrap(), root);
+        let absent = scratch.join("absent");
+        let refusal = product_root(Some(&absent)).unwrap_err();
+        assert!(
+            refusal.starts_with(&format!("cannot resolve --root {}", absent.display()))
+                && refusal.contains("pass --root DIR"),
+            "{refusal}"
+        );
+        fs::remove_dir_all(&scratch).unwrap();
+    }
+
     #[test]
     fn freshness_is_exact_and_detects_every_contract_axis() {
         let baseline = r#"{
@@ -9024,6 +9250,81 @@ the host syscall-table test will fail by name\n"
             );
             assert!(pmu.description.contains(case), "{origin}: PMU description");
         }
+    }
+
+    /// Authored filtersets are command text, so nothing parses them until a
+    /// node runs: an extra closing paren shipped in the PMU integration
+    /// filter, and a renamed v3 case kept its old name in the node that
+    /// requires the host to qualify. Both are cheap to refuse here.
+    #[test]
+    fn authored_filtersets_balance_and_the_v3_case_keeps_its_current_name() {
+        let dag = crate::validation_dag_static::config();
+        let mut filters = 0;
+        for step in &dag.steps {
+            for tail in step.cmd.split(" -E '").skip(1) {
+                let filter = tail.split('\'').next().unwrap();
+                filters += 1;
+                let mut depth = 0i32;
+                for byte in filter.bytes() {
+                    match byte {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    assert!(depth >= 0, "{}: {filter}", step.tag());
+                }
+                assert_eq!(depth, 0, "{}: {filter}", step.tag());
+            }
+        }
+        assert!(filters > 0);
+        // The PMU node and the ordinary node's exclusion stay complements,
+        // apart from the one DBT case the ordinary description names.
+        let cases = |tag: &str| {
+            let step = dag.steps.iter().find(|s| s.tag() == tag).unwrap();
+            step.cmd
+                .split("test(=")
+                .skip(1)
+                .filter_map(|tail| tail.split(')').next())
+                .map(str::to_string)
+                .collect::<BTreeSet<_>>()
+        };
+        let pmu = cases("test.pmu_integration_cases");
+        let excluded = cases("test.hermit_integration");
+        assert!(
+            pmu.is_subset(&excluded),
+            "{:?}",
+            pmu.difference(&excluded).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            excluded.difference(&pmu).collect::<Vec<_>>(),
+            ["ppoll_waits_use_nonblocking_probes_and_verify"]
+        );
+        // The renamed cache case runs where v3 is required, under its
+        // current name, and stays in the portable CLI selection behind its
+        // runtime named skip, as the v3 node's description decides.
+        let case = "cpu_profile_v3_caches_a_decided_verdict_per_boot";
+        let v3 = dag
+            .steps
+            .iter()
+            .find(|s| s.tag() == "privileged-cpuid.cpu_profile_v3")
+            .unwrap();
+        assert!(v3.cmd.contains(&format!("test(={case})")), "{}", v3.cmd);
+        assert_eq!(
+            v3.env
+                .get("HERMIT_TEST_REQUIRE_CPU_PROFILE_V3")
+                .map(String::as_str),
+            Some("1")
+        );
+        for tag in ["test.cli", "test.cli_on_host"] {
+            let step = dag.steps.iter().find(|s| s.tag() == tag).unwrap();
+            assert!(!step.cmd.contains(&format!("--skip {case}")), "{tag}");
+        }
+        assert!(
+            dag.steps.iter().all(|s| !s
+                .cmd
+                .contains("cpu_profile_v3_qualifies_the_host_once_and_reuses_the_verdict")),
+            "the stale v3 name must not select anything"
+        );
     }
 
     #[test]
@@ -11959,9 +12260,14 @@ the host syscall-table test will fail by name\n"
 
         // The two payloads concatenate to exactly the unsplit producer's
         // payload, under one wrapper argv (env names, --out, --cargo-home and
-        // the pinned-root guard).
-        let canonical = crate::validation_dag_static::config();
-        let producer = find(&canonical, "build.workspace");
+        // the pinned-root guard). That payload is build.workspace's canonical
+        // typed command, rendered with the committed graph (its unified build
+        // reads the graph's selections; the static config keeps the authored
+        // marker until generation renders it).
+        let mut producer = find(&crate::validation_dag_static::config(), "build.workspace");
+        assert_eq!(producer.cmd, crate::recorded_compiles::AUTHORED_COMMAND);
+        producer.cmd =
+            crate::recorded_compiles::authored_command("build.workspace", &committed).unwrap();
         let joined = pinned_workspace_producer_payload(&committed).unwrap();
         assert_eq!(joined, producer.cmd);
         let compile_payload = crate::nextest_build_selections::execution_command(&compile).unwrap();

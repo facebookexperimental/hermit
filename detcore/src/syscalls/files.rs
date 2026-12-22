@@ -28,8 +28,6 @@ use reverie::Stack;
 use reverie::syscalls;
 use reverie::syscalls::Addr;
 use reverie::syscalls::AddrMut;
-use reverie::syscalls::AddrSlice;
-use reverie::syscalls::AddrSliceMut;
 use reverie::syscalls::Errno;
 use reverie::syscalls::FcntlCmd::*;
 use reverie::syscalls::MapFlags;
@@ -37,6 +35,7 @@ use reverie::syscalls::MemoryAccess;
 use reverie::syscalls::PathPtr;
 use reverie::syscalls::ProtFlags;
 use reverie::syscalls::ReadAddr;
+use reverie::syscalls::RemoteIoVec;
 use reverie::syscalls::SockFlag;
 use reverie::syscalls::StatPtr;
 use reverie::syscalls::StatxMask;
@@ -68,11 +67,12 @@ use crate::procfs_inode;
 use crate::procfs_inode::DirectoryInodes;
 use crate::procfs_inode::ProcfsDirectory;
 use crate::procfs_inode::ProcfsName;
-use crate::record_or_replay::RecordOrReplay;
 use crate::resources::Device;
 use crate::resources::Permission;
 use crate::resources::ResourceID;
 use crate::resources::Resources;
+use crate::resources::SignalWakeContract;
+use crate::run_mode::RunMode;
 use crate::scheduler::HostTimedSignalScope;
 use crate::scheduler::runqueue::LAST_PRIORITY;
 use crate::scheduler::terminal_signals;
@@ -85,6 +85,7 @@ use crate::tool_local::CapturedDetFdInstallError;
 use crate::tool_local::Detcore;
 use crate::tool_local::finish_partial_record_or_replay_write;
 use crate::types::*;
+use crate::r#unsafe::GuestCopies;
 
 pub(crate) mod descriptor_directory;
 #[cfg(test)]
@@ -94,6 +95,8 @@ pub(crate) mod flock_model;
 pub(crate) mod other_process_procfs;
 #[cfg(test)]
 mod prefilter_tests;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod probe_walk;
 pub(crate) mod procfs_levels;
 pub(crate) mod procfs_numbers;
 mod rendered_fdinfo;
@@ -250,7 +253,7 @@ fn read_iovecs<M: MemoryAccess>(
         };
         count
     ];
-    memory.read_values(address, &mut iovecs)?;
+    memory.read_plain_values(address, &mut iovecs)?;
     let total = iovecs.iter().try_fold(0_usize, |total, iovec| {
         total.checked_add(iovec.iov_len).ok_or(Errno::EINVAL)
     })?;
@@ -332,6 +335,12 @@ pub(crate) fn can_read(status: i32) -> bool {
     status & libc::O_PATH == 0 && matches!(status & libc::O_ACCMODE, libc::O_RDONLY | libc::O_RDWR)
 }
 
+/// Whether a descriptor with status flags `status` can write: not `O_PATH`,
+/// and opened for writing (`O_WRONLY` or `O_RDWR`).
+fn can_write(status: i32) -> bool {
+    status & libc::O_PATH == 0 && matches!(status & libc::O_ACCMODE, libc::O_WRONLY | libc::O_RDWR)
+}
+
 /// Copy the bytes of a read of a procfs file as its read handler does: a
 /// `seq_file` copies up to the first byte it cannot write, and a sysctl
 /// (`faults_on_a_short_copy`) copies all of them or fails with `EFAULT`, so
@@ -401,7 +410,27 @@ fn validate_procfs_destination(
     destination: Option<AddrMut<'_, u8>>,
     len: usize,
 ) -> Result<(), Error> {
-    // No count past isize::MAX fits below a user address limit, so `read`'s
+    validate_user_range(
+        limit,
+        destination.map_or(0, |address| address.as_raw()),
+        len,
+    )
+}
+
+/// Check a scalar `read` or `write` buffer `[base, base + len)` as
+/// `vfs_read`'s or `vfs_write`'s `access_ok` does, with the count as the
+/// caller gave it (both check before their `MAX_RW_COUNT` cap): `EFAULT` for
+/// a range that wraps or passes the guest's user address limit.
+///
+/// `limit` is asked for the guest's user address limit only when the answer
+/// can matter, so a count that no limit admits is `EFAULT` before any query
+/// can fail.
+fn validate_user_range(
+    limit: impl FnOnce() -> Result<crate::iovecs::UserAddressLimit, Error>,
+    base: usize,
+    len: usize,
+) -> Result<(), Error> {
+    // No count past isize::MAX fits below a user address limit, so
     // `access_ok` refuses it, whatever the limit.
     if isize::try_from(len).is_err() {
         return Err(Errno::EFAULT.into());
@@ -409,10 +438,7 @@ fn validate_procfs_destination(
     // Two descriptors keep the range uncapped, as `access_ok` sees it; a
     // single one may be capped at MAX_RW_COUNT first (`import_ubuf`).
     limit()?.validate(&[
-        crate::iovecs::ImportedIovec {
-            base: destination.map_or(0, |address| address.as_raw()),
-            len,
-        },
+        crate::iovecs::ImportedIovec { base, len },
         crate::iovecs::ImportedIovec { base: 0, len: 0 },
     ])
 }
@@ -431,7 +457,7 @@ fn save_procfs_scratch<M: MemoryAccess>(
             .is_ok_and(|written| written == original.len())
 }
 
-/// Read exactly `buf.len()` bytes at `addr`, in one `read_vectored` of that
+/// Read exactly `buf.len()` bytes at `addr`, in one `read_remote_vectored` of that
 /// length, or fail `EFAULT` if not all of them can be read. `read` and
 /// `read_exact` may widen a short read (ptrace turns up to eight bytes into one
 /// eight-byte `PTRACE_PEEKDATA`), which fails when a valid extent ends less
@@ -442,10 +468,9 @@ pub(crate) fn read_guest_exact<M: MemoryAccess>(
     buf: &mut [u8],
 ) -> Result<(), Errno> {
     let len = buf.len();
-    let remote = unsafe { AddrSlice::from_raw_parts(addr.into(), len) };
-    let remote = [unsafe { remote.as_ioslice() }];
+    let remote = [RemoteIoVec::new(addr, len)?];
     let mut local = [std::io::IoSliceMut::new(buf)];
-    match memory.read_vectored(&remote, &mut local) {
+    match memory.read_remote_vectored(&remote, &mut local) {
         Ok(copied) if copied == len => Ok(()),
         Ok(_) => Err(Errno::EFAULT),
         Err(errno) => Err(errno),
@@ -719,6 +744,29 @@ fn generation_request(command: u32) -> Option<GenerationRequest> {
 /// never reach a file system.
 fn kernel_ioctl_command(arg1: usize) -> u32 {
     arg1 as u32
+}
+
+/// `call` as the kernel reads it. Linux's `ioctl` takes `unsigned int cmd`
+/// (`SYSCALL_DEFINE3(ioctl, unsigned int, fd, unsigned int, cmd, unsigned
+/// long, arg)`, fs/ioctl.c), so a request register's high 32 bits reach no
+/// driver: a request spelled with them is the request its low 32 bits name.
+/// Detcore takes this view once, where it receives the call
+/// (`Detcore::handle_syscall_event`), so every decision it makes on an
+/// `ioctl` (the typed request, the signals it holds, a `TIOCGPTPEER` peer's
+/// registration or refusal, network tracing, the recorder's decode) sees the
+/// request the kernel acts on. The injected call carries the masked register,
+/// which the kernel reads identically. Every other call is returned as it is.
+pub(crate) fn kernel_view_of_call(call: Syscall) -> Syscall {
+    let Syscall::Ioctl(_) = call else {
+        return call;
+    };
+    let (number, mut args) = call.into_parts();
+    let command = kernel_ioctl_command(args.arg1) as usize;
+    if command == args.arg1 {
+        return call;
+    }
+    args.arg1 = command;
+    Syscall::from_raw(number, args)
 }
 
 /// What Detcore knows of how a file system answers a generation read, for a
@@ -1217,23 +1265,41 @@ mod inode_generation_tests {
     }
 
     impl MemoryAccess for FakePages {
+        const NUMERIC_VECTORED: bool = true;
+
         fn read_vectored(
             &self,
             read_from: &[std::io::IoSlice],
             write_to: &mut [std::io::IoSliceMut],
         ) -> Result<usize, Errno> {
+            reverie::syscalls::read_vectored_by_number(self, read_from, write_to)
+        }
+
+        fn write_vectored(
+            &mut self,
+            read_from: &[std::io::IoSlice],
+            write_to: &mut [std::io::IoSliceMut],
+        ) -> Result<usize, Errno> {
+            reverie::syscalls::write_vectored_by_number(self, read_from, write_to)
+        }
+
+        fn read_remote_vectored(
+            &self,
+            read_from: &[reverie::syscalls::RemoteIoVec],
+            write_to: &mut [std::io::IoSliceMut],
+        ) -> Result<usize, Errno> {
             let (remote, local) = (&read_from[0], &mut write_to[0]);
-            let address = remote.as_ptr() as usize;
-            let copied = self.copy(address, remote.len().min(local.len()), self.readable)?;
+            let address = remote.address();
+            let copied = self.copy(address, remote.length().min(local.len()), self.readable)?;
             let offset = self.untagged(address) - BASE;
             local[..copied].copy_from_slice(&self.bytes[offset..offset + copied]);
             Ok(copied)
         }
 
-        fn write_vectored(
+        fn write_remote_vectored(
             &mut self,
             _read_from: &[std::io::IoSlice],
-            _write_to: &mut [std::io::IoSliceMut],
+            _write_to: &[reverie::syscalls::RemoteIoVec],
         ) -> Result<usize, Errno> {
             panic!("publication must store with the guest's access rights")
         }
@@ -1532,6 +1598,12 @@ fn ioctl_host_timed_signals(request: syscalls::ioctl::Request<'_>) -> u64 {
     }
 }
 
+/// Why record and replay stop on `TIOCGPTPEER` (`Detcore::handle_ioctl`): the
+/// reason in the typed refusal's chain and in a recording's `replay_refused`.
+pub(crate) const TIOCGPTPEER_RECORD_REPLAY_REFUSAL: &str = "TIOCGPTPEER is unsupported under \
+    record and replay: the descriptor it installs is not modelled \
+    (https://github.com/facebookexperimental/hermit/issues/555)";
+
 /// Whether an `open` with these flags can make the terminal it opens the
 /// caller's controlling terminal. Linux's `tty_open` does that for a session
 /// leader that has none, unless `O_NOCTTY` is given; an `O_PATH` open never
@@ -1785,19 +1857,39 @@ fn write_to_guest_stderr(line: &str) {
 
 /// Why Detcore refuses a read or a seek of descriptor `fd`, a per-process
 /// file (`path`, where Detcore knows it) whose record sequence it cannot know
-/// here (`Detcore::refuse_unknown_record_sequence`).
+/// here (`Detcore::refuse_unknown_record_sequence`). For a process's
+/// `uid_map` or `gid_map`, a write too: the position a write meets is the
+/// open file's as well (`Detcore::refuses_unknown_id_map_write`).
 fn unknown_record_sequence_reason(fd: RawFd, path: Option<&Path>) -> String {
     let file = path.map_or_else(
         || "a per-process /proc file".to_owned(),
         |path| format!("the per-process file {}", path.display()),
     );
+    let (kept, refused) = if path.is_some_and(names_id_map) {
+        (
+            "where the file's record sequence is, the record it buffered and the position a \
+             write meets",
+            "neither reads, seeks nor writes it",
+        )
+    } else {
+        (
+            "where the file's record sequence is, and the record it buffered",
+            "neither reads nor seeks it",
+        )
+    };
     format!(
         "descriptor {fd}, {file}, reached this process (over SCM_RIGHTS, or found in its \
          descriptor table) without joining an open file of it this process's Detcore models; \
-         Linux keeps where the file's record sequence is, and the record it buffered, in the \
-         one open file every process holding it shares, and Detcore cannot follow that \
-         sequence here, so it neither reads nor seeks it rather than answer otherwise than Linux"
+         Linux keeps {kept}, in the one open file every process holding it shares, and Detcore \
+         cannot follow that sequence here, so it {refused} rather than answer otherwise than \
+         Linux"
     )
+}
+
+/// Whether `path` names a process's `uid_map` or `gid_map`
+/// (`ProcfsFile::is_id_map`).
+fn names_id_map(path: &Path) -> bool {
+    crate::procfs::ProcfsFile::from_path(path).is_some_and(|file| file.is_id_map())
 }
 
 fn rendered_procfs_seek(
@@ -1930,7 +2022,9 @@ fn host_network_abstract_bind_notice(name: &[u8], in_use: bool) -> String {
 }
 
 /// Print [`host_network_abstract_bind_notice`] for a bind of `name` that
-/// returned `result`, on Hermit's own standard error, the first time this
+/// returned `result`, to the host log file when the run has one
+/// ([`crate::host_notice`]) and otherwise on Hermit's own standard error,
+/// the first time this
 /// process sees one that succeeded or failed with `EADDRINUSE`. Any other
 /// failure is the guest's own mistake and prints nothing. Only set where
 /// Detcore runs in Hermit's process, so the guest never sees the line;
@@ -1945,11 +2039,10 @@ fn notice_host_network_abstract_bind(name: &[u8], result: &Result<i64, Errno>) {
     };
     if !NOTICED.swap(true, Ordering::Relaxed) {
         use std::io::Write as _;
-        let _ = writeln!(
-            crate::util::RetryingStderr,
-            "{}",
-            host_network_abstract_bind_notice(name, in_use)
-        );
+        let line = host_network_abstract_bind_notice(name, in_use);
+        if !crate::host_notice::to_sink(&line) {
+            let _ = writeln!(crate::util::RetryingStderr, "{line}");
+        }
     }
 }
 
@@ -1972,19 +2065,45 @@ fn autofs_eloop_notice(path: &Path, root: &Path) -> String {
     )
 }
 
-/// Print [`autofs_eloop_notice`], on Hermit's own standard error, the first
-/// time this process is asked. Only called where Detcore runs in Hermit's
+/// Print [`autofs_eloop_notice`], to the host log file when the run has one
+/// ([`crate::host_notice`]) and otherwise on Hermit's own standard error, the
+/// first time this process is asked. Only called where Detcore runs in Hermit's
 /// process, so the guest never sees the line (as
 /// [`notice_host_network_abstract_bind`]).
 fn notice_autofs_eloop(path: &Path, root: &Path) {
     static NOTICED: AtomicBool = AtomicBool::new(false);
     if !NOTICED.swap(true, Ordering::Relaxed) {
         use std::io::Write as _;
-        let _ = writeln!(
-            crate::util::RetryingStderr,
-            "{}",
-            autofs_eloop_notice(path, root)
-        );
+        let line = autofs_eloop_notice(path, root);
+        if !crate::host_notice::to_sink(&line) {
+            let _ = writeln!(crate::util::RetryingStderr, "{line}");
+        }
+    }
+}
+
+/// The one-time warning for a guest open of the property-area file `path` to
+/// write, create or truncate it: the open runs on the live file, as natively,
+/// while the guest's own reads keep coming from the snapshot.
+fn property_write_warning(path: &Path) -> String {
+    format!(
+        "WARNING: HERMIT_PROPERTY_SET_NOT_VISIBLE: the guest opens {} to write, create or \
+         truncate it; that changes the live property area, and its later pure-read opens keep \
+         reading the frozen copy",
+        path.display()
+    )
+}
+
+/// Print [`property_write_warning`], to the host log file when the run has
+/// one ([`crate::host_notice`]) and otherwise on Hermit's own standard error,
+/// the first time this process is asked.
+fn notice_property_write(path: &Path) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        use std::io::Write as _;
+        let line = property_write_warning(path);
+        if !crate::host_notice::to_sink(&line) {
+            let _ = writeln!(crate::util::RetryingStderr, "{line}");
+        }
     }
 }
 
@@ -2387,7 +2506,7 @@ fn pidfd_self_target<T, G: Guest<Detcore<T>>>(
     pidfd: RawFd,
 ) -> Option<(DetPid, PidfdSignalScope)>
 where
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let state = guest.thread_state();
     match pidfd {
@@ -2591,6 +2710,64 @@ fn timer_slack_witness_open(path: &Path, call: syscalls::Openat) -> Option<sysca
     let flags = call.flags();
     (flags.bits() & libc::O_ACCMODE != libc::O_RDONLY)
         .then(|| call.with_flags(flags & !OFlag::from_bits_truncate(libc::O_ACCMODE)))
+}
+
+/// Re-spell a refused write-open of the opener's own procfs `mem` file as
+/// the read-only open of the same file, whose writes Detcore then serves
+/// ([`FdType::ProcMem`]).
+///
+/// On a read-only `/proc` mount (Reverie's fallback when a fresh writable
+/// `proc` mount is refused: a new `proc` mount retried with `MS_RDONLY`, so
+/// its superblock is read-only), Linux refuses an `O_RDWR` or `O_WRONLY`
+/// open with EROFS before the file's own open runs. In Linux v7.1.3,
+/// `do_open` calls `may_open` (fs/namei.c:4697) before `vfs_open` (4699),
+/// and `may_open`'s `inode_permission` (4276) finds the superblock read-only
+/// in `sb_permission` (599-606). `do_dentry_open`'s write access
+/// (`file_get_write_access`, fs/open.c:861-883) would refuse it too, before
+/// `f_op->open` (fs/open.c:944-947), on a mount that is read-only over a
+/// writable superblock. On a writable `/proc` the same open succeeds, and
+/// `mem_open` asks `PTRACE_MODE_ATTACH` for every access mode
+/// (fs/proc/base.c:870-875, Linux v7.1.3), so
+/// the read-only open makes the kernel check exactly the access the
+/// writable one would. Only the opener's own process
+/// (`procfs::is_own_process_mem_path`), and only without `O_PATH`, `O_TRUNC`
+/// or `O_CREAT`, which would change what the open does.
+fn proc_mem_read_only_open(
+    path: &Path,
+    call: syscalls::Openat,
+    own: Option<(i32, i32)>,
+) -> Option<syscalls::Openat> {
+    let flags = call.flags();
+    (flags.bits() & libc::O_ACCMODE != libc::O_RDONLY
+        && !flags.intersects(OFlag::O_PATH | OFlag::O_TRUNC | OFlag::O_CREAT)
+        && crate::procfs::is_own_process_mem_path(path, own))
+    .then(|| call.with_flags(flags & !OFlag::from_bits_truncate(libc::O_ACCMODE)))
+}
+
+/// Whether Detcore serves a write-open of the opener's own procfs `mem` file
+/// that a read-only `/proc` refused ([`proc_mem_read_only_open`]).
+enum ProcMemWriteService {
+    /// Served: the open is made read-only and its writes are Detcore's.
+    Served,
+    /// Not served, for the reason given: the open keeps its EROFS.
+    NotServed(String),
+    /// Refused by name: a replay whose recording served the open, on a
+    /// backend that cannot.
+    Refused(String),
+}
+
+/// A procfs `mem` descriptor's position from an `lseek` on it with
+/// `SEEK_SET` or `SEEK_CUR`. `mem_lseek` never fails for those and returns
+/// any position (fs/proc/base.c), a mem file's offsets being unsigned
+/// (`FOP_UNSIGNED_OFFSET`, which `mem_open` requires, fs/proc/base.c:872 in
+/// Linux v7.1.3), so a
+/// result in the errno range is a position in the top page of the address
+/// space, not an error.
+fn proc_mem_position(result: Result<i64, Errno>) -> i64 {
+    match result {
+        Ok(position) => position,
+        Err(errno) => -i64::from(errno.into_raw()),
+    }
 }
 
 /// [`resolved_at_fdcwd_path`] where the kernel cannot render the working
@@ -3266,18 +3443,26 @@ fn ledger_takes_fact_where(tool_can_name_guest_descriptors: bool, renders_procfs
 /// `physical` ones: `O_NONBLOCK` as the guest set it (`logical_nonblocking`),
 /// which Detcore may have set physically for its own polling, and, for a
 /// rendered procfs file's placeholder, which was reopened without the guest's
-/// `O_NOFOLLOW` (`rendered_nofollow`), that flag, which Linux keeps. One rule
-/// for `F_GETFL` and a rendered fdinfo's `flags:` line, so they cannot
-/// disagree.
+/// `O_NOFOLLOW` (`rendered_nofollow`), that flag, which Linux keeps; and for
+/// a write-served procfs `mem` file ([`FdType::ProcMem`]), whose kernel
+/// descriptor is the read-only open, the access mode the guest asked for
+/// (`logical_access_mode`). One rule for `F_GETFL` and a rendered fdinfo's
+/// `flags:` line, so they cannot disagree.
 pub(crate) fn guest_status_flags(
     physical: i64,
     logical_nonblocking: bool,
     rendered_nofollow: bool,
+    logical_access_mode: Option<i64>,
 ) -> i64 {
     let physical = if rendered_nofollow {
         physical | i64::from(libc::O_NOFOLLOW)
     } else {
         physical
+    };
+    let accmode = i64::from(libc::O_ACCMODE);
+    let physical = match logical_access_mode {
+        Some(mode) => (physical & !accmode) | (mode & accmode),
+        None => physical,
     };
     let nonblocking = i64::from(OFlag::O_NONBLOCK.bits());
     if logical_nonblocking {
@@ -3620,6 +3805,7 @@ pub(crate) fn held_locks_of_status(
 }
 
 /// Why [`Detcore::read_staged_fdinfo`] did not read an fdinfo.
+#[derive(Debug)]
 enum FdinfoFailure {
     /// A step (`open`, `fstatfs`, `fstat`, `read`) failed with an errno.
     Failed(&'static str, Errno),
@@ -3703,7 +3889,7 @@ pub(crate) async fn status_published_sigblk<G, T>(
 ) -> Result<StatusMaskFacts, Error>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     use crate::scheduler::guest_mask_publication::PublishedGuestMask;
     let Some(thread) = mask_thread else {
@@ -3742,7 +3928,17 @@ where
 
 #[cfg(test)]
 mod fdinfo_refusal_tests {
+    use std::sync::Mutex;
+
+    use reverie::GlobalRPC;
+    use reverie::GlobalTool;
+    use reverie::syscalls::LocalMemory;
+    use serde::Deserialize;
+    use serde::Serialize;
+
     use super::*;
+    use crate::Config;
+    use crate::ThreadState;
 
     /// A guest at its descriptor limit gets EMFILE from Detcore's fdinfo
     /// open after a lock call that needed no new descriptor; a later
@@ -4095,11 +4291,37 @@ mod fdinfo_refusal_tests {
     fn the_guests_status_flags_follow_its_own_nonblocking_and_nofollow() {
         let nonblock = i64::from(libc::O_NONBLOCK);
         let rdwr = i64::from(libc::O_RDWR);
-        assert_eq!(guest_status_flags(rdwr | nonblock, false, false), rdwr);
-        assert_eq!(guest_status_flags(rdwr, true, false), rdwr | nonblock);
         assert_eq!(
-            guest_status_flags(0, false, true),
+            guest_status_flags(rdwr | nonblock, false, false, None),
+            rdwr
+        );
+        assert_eq!(guest_status_flags(rdwr, true, false, None), rdwr | nonblock);
+        assert_eq!(
+            guest_status_flags(0, false, true, None),
             i64::from(libc::O_NOFOLLOW)
+        );
+    }
+
+    /// A write-served procfs `mem` file's kernel descriptor is the read-only
+    /// open; the guest's `F_GETFL` and fdinfo report the access mode it asked
+    /// for, and keep every other status flag the kernel reports.
+    #[test]
+    fn a_write_served_mem_file_reports_the_guests_access_mode() {
+        let rdonly = i64::from(libc::O_RDONLY);
+        let wronly = i64::from(libc::O_WRONLY);
+        let rdwr = i64::from(libc::O_RDWR);
+        let largefile = i64::from(libc::O_LARGEFILE);
+        assert_eq!(
+            guest_status_flags(rdonly | largefile, false, false, Some(rdwr)),
+            rdwr | largefile
+        );
+        assert_eq!(
+            guest_status_flags(rdonly | largefile, false, false, Some(wronly)),
+            wronly | largefile
+        );
+        assert_eq!(
+            guest_status_flags(rdonly, true, false, Some(rdwr | largefile)),
+            rdwr | i64::from(libc::O_NONBLOCK)
         );
     }
 
@@ -4110,6 +4332,385 @@ mod fdinfo_refusal_tests {
         assert_eq!(fdinfo_inode(fdinfo).as_deref(), Some("1234"));
         assert_eq!(fdinfo_inode(b"pos:\t0\n"), None);
         assert_eq!(fdinfo_inode(b"ino:\tx\n"), None);
+    }
+
+    /// One scripted record/replay reply for [`StagedTool`].
+    #[derive(Clone, Copy)]
+    enum StagedReply {
+        Fd(i64),
+        Errno(Errno),
+        Tool,
+    }
+
+    /// What the staged sequence's sub-tool was asked, in order.
+    static STAGED_SEEN: Mutex<Vec<Sysno>> = Mutex::new(Vec::new());
+    static STAGED_SCRIPT: Mutex<std::collections::VecDeque<StagedReply>> =
+        Mutex::new(std::collections::VecDeque::new());
+    /// The mmap'd scratch page a scripted reply sabotages: 1 makes it
+    /// read-only when answering `fstat`, 2 makes it PROT_NONE when
+    /// answering `openat2`, so the next scratch access faults with EFAULT.
+    static STAGED_PAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static STAGED_FAULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+    /// A record/replay sub-tool that answers from the script, as the
+    /// replayer does with a typed slot refusal (#566).
+    #[derive(Debug, Default, Serialize, Deserialize)]
+    struct StagedTool;
+
+    #[reverie::tool]
+    impl reverie::Tool for StagedTool {
+        type GlobalState = crate::GlobalState;
+        type ThreadState = ();
+
+        fn subscriptions(_cfg: &Config) -> reverie::Subscription {
+            reverie::Subscription::none()
+        }
+
+        async fn handle_syscall_event<G: Guest<Self>>(
+            &self,
+            _guest: &mut G,
+            call: Syscall,
+        ) -> Result<i64, Error> {
+            STAGED_SEEN.lock().unwrap().push(call.number());
+            let fault = STAGED_FAULT.load(std::sync::atomic::Ordering::SeqCst);
+            let page = STAGED_PAGE.load(std::sync::atomic::Ordering::SeqCst);
+            if page != 0 && fault == 1 && call.number() == Sysno::fstat {
+                // SAFETY: page is this test's own FDINFO_PAGE mmap.
+                unsafe {
+                    libc::mprotect(page as *mut libc::c_void, FDINFO_PAGE, libc::PROT_READ);
+                }
+            }
+            if page != 0 && fault == 2 && call.number() == Sysno::openat2 {
+                // SAFETY: page is this test's own FDINFO_PAGE mmap.
+                unsafe {
+                    libc::mprotect(page as *mut libc::c_void, FDINFO_PAGE, libc::PROT_NONE);
+                }
+            }
+            match STAGED_SCRIPT.lock().unwrap().pop_front() {
+                Some(StagedReply::Fd(fd)) => Ok(fd),
+                Some(StagedReply::Errno(errno)) => Err(Error::Errno(errno)),
+                Some(StagedReply::Tool) => Err(Error::Tool(anyhow::anyhow!("typed refusal"))),
+                None => panic!("staged script exhausted at {:?}", call.number()),
+            }
+        }
+    }
+
+    struct StagedGuest {
+        config: Config,
+        thread: ThreadState<crate::SeededMode<StagedTool>>,
+        page: usize,
+    }
+
+    #[reverie::tool]
+    impl GlobalRPC<crate::GlobalState> for StagedGuest {
+        async fn send_rpc(
+            &self,
+            _message: <crate::GlobalState as GlobalTool>::Request,
+        ) -> <crate::GlobalState as GlobalTool>::Response {
+            panic!("the staged sequence sends no RPC")
+        }
+
+        fn config(&self) -> &Config {
+            &self.config
+        }
+    }
+
+    #[reverie::tool]
+    impl Guest<Detcore<crate::SeededMode<StagedTool>>> for StagedGuest {
+        type Memory = LocalMemory;
+        type Stack = crate::syscall_hot_path_tests::UnusedStack;
+        fn pid(&self) -> reverie::Pid {
+            reverie::Pid::from_raw(4343)
+        }
+        fn tid(&self) -> reverie::Pid {
+            reverie::Pid::from_raw(4343)
+        }
+        fn ppid(&self) -> Option<reverie::Pid> {
+            None
+        }
+        fn memory(&self) -> LocalMemory {
+            LocalMemory::new()
+        }
+        fn thread_state(&self) -> &ThreadState<crate::SeededMode<StagedTool>> {
+            &self.thread
+        }
+        fn thread_state_mut(&mut self) -> &mut ThreadState<crate::SeededMode<StagedTool>> {
+            &mut self.thread
+        }
+        async fn regs(&mut self) -> libc::user_regs_struct {
+            panic!("the staged sequence needs no registers")
+        }
+        async fn stack(&mut self) -> crate::syscall_hot_path_tests::UnusedStack {
+            panic!("the staged sequence needs no scratch stack")
+        }
+        async fn daemonize(&mut self) {
+            panic!("the staged sequence must not daemonize")
+        }
+        async fn inject<S: SyscallInfo>(&mut self, call: S) -> Result<i64, Errno> {
+            match call.number() {
+                Sysno::mmap => Ok(self.page as i64),
+                Sysno::munmap => Ok(0),
+                other => panic!("the staged sequence injected unexpected {other:?}"),
+            }
+        }
+        async fn tail_inject<S: SyscallInfo>(&mut self, _: S) -> reverie::Never {
+            panic!("the staged sequence is not tail-injected")
+        }
+        fn set_timer(&mut self, _: reverie::TimerSchedule) -> Result<(), Error> {
+            panic!("no timer is configured")
+        }
+        fn set_timer_precise(&mut self, _: reverie::TimerSchedule) -> Result<(), Error> {
+            panic!("no timer is configured")
+        }
+        fn read_clock(&mut self) -> Result<u64, Error> {
+            panic!("no PMU clock is configured")
+        }
+    }
+
+    fn staged_setup(
+        script: impl IntoIterator<Item = StagedReply>,
+    ) -> (Detcore<crate::SeededMode<StagedTool>>, StagedGuest, usize) {
+        STAGED_SEEN.lock().unwrap().clear();
+        STAGED_SCRIPT.lock().unwrap().clear();
+        STAGED_SCRIPT.lock().unwrap().extend(script);
+        STAGED_FAULT.store(0, std::sync::atomic::Ordering::SeqCst);
+        let mut buffer = vec![0u8; FDINFO_PAGE];
+        buffer[FDINFO_STAT..FDINFO_STAT + 8]
+            .copy_from_slice(&(libc::PROC_SUPER_MAGIC as u64).to_ne_bytes());
+        let page = buffer.as_ptr() as usize;
+        STAGED_PAGE.store(page, std::sync::atomic::Ordering::SeqCst);
+        std::mem::forget(buffer);
+        let config = Config::default();
+        let tool = <Detcore<crate::SeededMode<StagedTool>> as reverie::Tool>::new(
+            reverie::Pid::from_raw(4343),
+            &config,
+        );
+        let mut thread = ThreadState::new(crate::types::DetPid::from_raw(4343), &config, ());
+        thread.detpid = Some(crate::types::DetPid::from_raw(4343));
+        let guest = StagedGuest {
+            config,
+            thread,
+            page,
+        };
+        (tool, guest, page)
+    }
+
+    /// Like [`staged_setup`], on a real mmap page the scripted reply can
+    /// sabotage (fault 1: read-only at `fstat`; 2: PROT_NONE at `openat2`).
+    fn staged_setup_fault(
+        script: impl IntoIterator<Item = StagedReply>,
+        fault: u8,
+    ) -> (Detcore<crate::SeededMode<StagedTool>>, StagedGuest, usize) {
+        STAGED_SEEN.lock().unwrap().clear();
+        STAGED_SCRIPT.lock().unwrap().clear();
+        STAGED_SCRIPT.lock().unwrap().extend(script);
+        STAGED_FAULT.store(fault, std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: one anonymous page, owned by this test case.
+        let page = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                FDINFO_PAGE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(page, libc::MAP_FAILED, "mmap scratch page");
+        let page = page as usize;
+        // SAFETY: the page is mapped writable for FDINFO_PAGE bytes.
+        let stat_word = unsafe { &mut *((page + FDINFO_STAT) as *mut u64) };
+        *stat_word = libc::PROC_SUPER_MAGIC as u64;
+        STAGED_PAGE.store(page, std::sync::atomic::Ordering::SeqCst);
+        let config = Config::default();
+        let tool = <Detcore<crate::SeededMode<StagedTool>> as reverie::Tool>::new(
+            reverie::Pid::from_raw(4343),
+            &config,
+        );
+        let mut thread = ThreadState::new(crate::types::DetPid::from_raw(4343), &config, ());
+        thread.detpid = Some(crate::types::DetPid::from_raw(4343));
+        let guest = StagedGuest {
+            config,
+            thread,
+            page,
+        };
+        (tool, guest, page)
+    }
+
+    fn staged_seen() -> Vec<Sysno> {
+        STAGED_SEEN.lock().unwrap().clone()
+    }
+
+    /// #566 staged route: a typed refusal at the anchor open or at the
+    /// raw openat2 escapes as a fatal tool error with no further
+    /// recorded event; ordinary errnos stay optional mountinfo
+    /// information and keep their recorded closes.
+    #[tokio::test]
+    async fn staged_procfs_preserves_tool_refusals() {
+        // Anchor open refused by the sub-tool: fatal, nothing else asked.
+        let (tool, mut guest, page) = staged_setup([StagedReply::Tool]);
+        let failure = tool
+            .read_staged_procfs_text(&mut guest, page, "thread-self/mountinfo")
+            .await
+            .expect_err("anchor tool refusal must be fatal");
+        assert!(matches!(failure, Error::Tool(_)), "{failure:?}");
+        assert_eq!(staged_seen(), [Sysno::openat]);
+
+        // Raw openat2 refused: fatal, and no recorded Close follows it.
+        let (tool, mut guest, page) = staged_setup([
+            StagedReply::Fd(7),
+            StagedReply::Fd(0),
+            StagedReply::Fd(0),
+            StagedReply::Tool,
+        ]);
+        let failure = tool
+            .read_staged_procfs_text(&mut guest, page, "thread-self/mountinfo")
+            .await
+            .expect_err("openat2 tool refusal must be fatal");
+        assert!(matches!(failure, Error::Tool(_)), "{failure:?}");
+        assert_eq!(
+            staged_seen(),
+            [Sysno::openat, Sysno::fstatfs, Sysno::fstat, Sysno::openat2]
+        );
+
+        // Ordinary errno at the anchor: optional information, so the
+        // staged read reports its inner failure and mountinfo is None.
+        let (tool, mut guest, page) = staged_setup([StagedReply::Errno(Errno::ENOENT)]);
+        let inner = tool
+            .read_staged_procfs_text(&mut guest, page, "thread-self/mountinfo")
+            .await
+            .expect("ordinary errno is not fatal");
+        assert!(matches!(
+            inner,
+            Err(FdinfoFailure::Failed("open", Errno::ENOENT))
+        ));
+        let (tool, mut guest, _page) = staged_setup([StagedReply::Errno(Errno::ENOENT)]);
+        let mountinfo = tool
+            .recorded_mountinfo(&mut guest)
+            .await
+            .expect("ordinary errno stays optional in mountinfo");
+        assert_eq!(mountinfo, None);
+
+        // Ordinary errno at fstatfs after the anchor opened: the
+        // recorded anchor Close is still consumed.
+        let (tool, mut guest, page) = staged_setup([
+            StagedReply::Fd(7),
+            StagedReply::Errno(Errno::EIO),
+            StagedReply::Fd(0),
+        ]);
+        let inner = tool
+            .read_staged_procfs_text(&mut guest, page, "thread-self/mountinfo")
+            .await
+            .expect("ordinary fstatfs errno is not fatal");
+        assert!(matches!(
+            inner,
+            Err(FdinfoFailure::Failed("fstatfs", Errno::EIO))
+        ));
+        assert_eq!(staged_seen(), [Sysno::openat, Sysno::fstatfs, Sysno::close]);
+
+        // Scratch-page policy: a null page is an ordinary guest errno
+        // (EFAULT), not a fatal tool failure.
+        let (tool, mut guest, _page) = staged_setup([]);
+        let failure = tool
+            .read_staged_procfs_text(&mut guest, 0, "thread-self/mountinfo")
+            .await
+            .expect_err("a null scratch page faults");
+        assert!(
+            matches!(failure, Error::Errno(Errno::EFAULT)),
+            "{failure:?}"
+        );
+
+        // A fatal tool refusal through recorded_mountinfo itself must
+        // propagate, not collapse to optional None.
+        let (tool, mut guest, _page) = staged_setup([StagedReply::Tool]);
+        let failure = tool
+            .recorded_mountinfo(&mut guest)
+            .await
+            .expect_err("mountinfo tool refusal must be fatal");
+        assert!(matches!(failure, Error::Tool(_)), "{failure:?}");
+
+        // Outer EFAULT after the anchor opened (the scratch page turns
+        // read-only at fstat, so writing the relative path faults): the
+        // recorded anchor Close is still consumed.
+        let (tool, mut guest, page) = staged_setup_fault(
+            [
+                StagedReply::Fd(7),
+                StagedReply::Fd(0),
+                StagedReply::Fd(0),
+                StagedReply::Fd(0),
+            ],
+            1,
+        );
+        let failure = tool
+            .read_staged_procfs_text(&mut guest, page, "thread-self/mountinfo")
+            .await
+            .expect_err("a read-only scratch page faults");
+        assert!(
+            matches!(failure, Error::Errno(Errno::EFAULT)),
+            "{failure:?}"
+        );
+        assert_eq!(
+            staged_seen(),
+            [Sysno::openat, Sysno::fstatfs, Sysno::fstat, Sysno::close]
+        );
+
+        // The same post-acquisition outer EFAULT through
+        // recorded_mountinfo itself: optional information (None), with
+        // the recorded anchor Close still consumed.
+        let (tool, mut guest, _page) = staged_setup_fault(
+            [
+                StagedReply::Fd(7),
+                StagedReply::Fd(0),
+                StagedReply::Fd(0),
+                StagedReply::Fd(0),
+            ],
+            1,
+        );
+        let mountinfo = tool
+            .recorded_mountinfo(&mut guest)
+            .await
+            .expect("outer EFAULT stays optional in mountinfo");
+        assert_eq!(mountinfo, None);
+        assert_eq!(
+            staged_seen(),
+            [Sysno::openat, Sysno::fstatfs, Sysno::fstat, Sysno::close]
+        );
+
+        // Outer EFAULT after the entry opened (the scratch page turns
+        // PROT_NONE at openat2, so proving the entry faults): both
+        // recorded closes are still consumed.
+        let (tool, mut guest, page) = staged_setup_fault(
+            [
+                StagedReply::Fd(7),
+                StagedReply::Fd(0),
+                StagedReply::Fd(0),
+                StagedReply::Fd(8),
+                StagedReply::Fd(0),
+                StagedReply::Fd(0),
+                StagedReply::Fd(0),
+            ],
+            2,
+        );
+        let failure = tool
+            .read_staged_procfs_text(&mut guest, page, "thread-self/mountinfo")
+            .await
+            .expect_err("an inaccessible scratch page faults");
+        assert!(
+            matches!(failure, Error::Errno(Errno::EFAULT)),
+            "{failure:?}"
+        );
+        assert_eq!(
+            staged_seen(),
+            [
+                Sysno::openat,
+                Sysno::fstatfs,
+                Sysno::fstat,
+                Sysno::openat2,
+                Sysno::fstatfs,
+                Sysno::close,
+                Sysno::close
+            ]
+        );
     }
 }
 
@@ -4186,6 +4787,42 @@ fn utimensat_input_overlaps<M: MemoryAccess>(
     path || times
 }
 
+/// The virtual time a successful utimensat sets one field of its target
+/// to, given the field's request (`None` for `UTIME_OMIT`) and the time the
+/// kernel stored for it after the call (`st_atime` and `st_atime_nsec`, or
+/// the mtime pair). `UTIME_NOW` takes the virtual now, resolved on the
+/// global side. An explicit request is witnessed against the stored time:
+/// Linux truncates it down to the filesystem's granularity, at most a
+/// second on the filesystems builds use, so the stored time must lie in
+/// that window below the request. The virtual time then takes the stored
+/// time as the kernel keeps it, signed seconds and nanoseconds, so a time
+/// before 1970 or past the logical clock's range reads back as on Linux.
+/// `None` leaves the field's virtual time unchanged.
+///
+/// A declared deviation: Linux also clamps the seconds to the range the
+/// filesystem can store (for example 2^31 - 1 on ext4 with 128-byte inodes
+/// or XFS without bigtime). A request clamped that way is stored outside the
+/// window, so it is no witness and the virtual time keeps its old value,
+/// where Linux would report the clamped one.
+fn utimensat_witnessed_time(
+    field: Option<Timespec>,
+    stored_sec: i64,
+    stored_nsec: i64,
+) -> Option<FileTimeUpdate> {
+    const NANOS_PER_SEC: i128 = 1_000_000_000;
+    let field = field?;
+    if field.tv_nsec == libc::UTIME_NOW {
+        return Some(FileTimeUpdate::Now);
+    }
+    let requested = i128::from(field.tv_sec) * NANOS_PER_SEC + i128::from(field.tv_nsec);
+    let stored = i128::from(stored_sec) * NANOS_PER_SEC + i128::from(stored_nsec);
+    if !(0..NANOS_PER_SEC).contains(&(requested - stored)) {
+        return None;
+    }
+    let kept = FileTime::from_stored(stored_sec, stored_nsec)?;
+    Some(FileTimeUpdate::Explicit(kept))
+}
+
 /// Whether a `*at` stat call names no path: it passes `AT_EMPTY_PATH` with an
 /// empty or NULL path (Linux 6.11 accepts NULL), and so describes `dirfd`
 /// itself, or the working directory for `AT_FDCWD`. A path that cannot be
@@ -4206,10 +4843,7 @@ fn names_no_path<M: MemoryAccess>(memory: &M, path: Option<PathPtr>, flags: AtFl
 /// inherited stdin, stdout or stderr, as fdinfo and `/proc/self/fd/N` report
 /// it. Every stat call that describes the descriptor itself must use it, or
 /// the guest's libc decides which number `fstat()` sees.
-fn stdio_inode_override<T: RecordOrReplay, G: Guest<Detcore<T>>>(
-    guest: &G,
-    fd: i32,
-) -> Option<DetInode> {
+fn stdio_inode_override<T: RunMode, G: Guest<Detcore<T>>>(guest: &G, fd: i32) -> Option<DetInode> {
     guest
         .thread_state()
         .with_detfd(fd, |detfd| {
@@ -4800,7 +5434,7 @@ impl ProcfsEntry {
     }
 }
 
-impl<T: RecordOrReplay> Detcore<T> {
+impl<T: RunMode> Detcore<T> {
     async fn observe_timer_slack_identity<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -5043,6 +5677,20 @@ impl<T: RecordOrReplay> Detcore<T> {
             .thread_state()
             .with_detfd(fd, |detfd| detfd.procfs_has_read_iter())?;
         validate_procfs_vector_flags(flags, read_iter)?;
+        // A process's id map: one `seq_read` per vector (`Self::read_id_map`).
+        if guest
+            .thread_state()
+            .with_detfd(fd, |detfd| detfd.procfs_is_id_map())?
+        {
+            let vectors = iovecs
+                .iter()
+                .map(|iovec| (iovec.base, iovec.len))
+                .collect::<Vec<_>>();
+            let start = usize::try_from(position).map_err(|_| Errno::EINVAL)?;
+            return self
+                .read_id_map(guest, fd, &vectors, offset.map(|_| start))
+                .await;
+        }
         // A rendered `cmdline` has a plain `read`, which Linux calls once per
         // vector, in order, at the advancing position, stopping at the first
         // short or failed one (`do_loop_readv_writev`, fs/read_write.c), each
@@ -5095,10 +5743,10 @@ impl<T: RecordOrReplay> Detcore<T> {
             None
         };
         // A task's `schedstat` shows the runtime anew at a positioned read at
-        // 0 (`ProcfsFile::drop_schedstat_snapshot_for_read_at`).
+        // 0 (`ProcfsFile::drop_snapshot_for_read_at`).
         if offset.is_some() {
             guest.thread_state().with_detfd(fd, |detfd| {
-                detfd.procfs_drop_schedstat_snapshot_for_read_at(position as u64)
+                detfd.procfs_drop_snapshot_for_read_at(position as u64)
             })?;
         }
         // A refusal recorded by an earlier read of this description
@@ -5553,6 +6201,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
         // As a polled pipe read: a signal another task sends ends the wait.
         resources.set_signal_interrupt_errno(Errno::ERESTARTSYS);
+        resources.set_signal_wake_contract(SignalWakeContract::Restartable);
         resources.signal_state_task = crate::syscalls::helpers::guest_signal_state_task(guest);
         // The peer is checked again after every answer, the last one included:
         // a guest may have opened (and closed) the other end in the turns
@@ -6580,8 +7229,9 @@ impl<T: RecordOrReplay> Detcore<T> {
             return Ok(false);
         }
         let peer: libc::ucred = self
-            .probe_socket_option(guest, fd, libc::SO_PEERCRED)
-            .await?;
+            .probe_socket_option::<_, crate::guest_abi::GuestUcred>(guest, fd, libc::SO_PEERCRED)
+            .await?
+            .into();
         if peer.pid <= 0 {
             return Ok(false);
         }
@@ -6611,7 +7261,10 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// Reads the `SOL_SOCKET` option `optname` of `fd` through the recording
     /// into a buffer borrowed from the guest stack scratch, whose bytes are put
     /// back afterwards, as `inject_stat_on_stack` borrows its buffer.
-    async fn probe_socket_option<G: Guest<Self>, V: Copy>(
+    async fn probe_socket_option<
+        G: Guest<Self>,
+        V: Copy + zerocopy::FromBytes + zerocopy::IntoBytes,
+    >(
         &self,
         guest: &mut G,
         fd: RawFd,
@@ -7484,9 +8137,11 @@ impl<T: RecordOrReplay> Detcore<T> {
         let address = stack.push(buffer).cast::<libc::c_char>();
         let stack_guard = stack.commit()?;
         let call = call.with_path(PathPtr::from_ptr(address.as_raw() as *const libc::c_char));
-        let result = self.record_or_replay(guest, Syscall::Openat(call)).await;
+        let result = self
+            .record_or_replay_preserving_tool_errors(guest, Syscall::Openat(call))
+            .await;
         drop(stack_guard);
-        Ok(result?)
+        result
     }
 
     /// What the open `call`, of `path`, does under `Config::property_snapshot`.
@@ -7858,18 +8513,7 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// create or truncate it: the open runs on the live file, as natively,
     /// while the guest's own reads keep coming from the snapshot.
     fn note_property_write(&self, path: &Path) {
-        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            let _ = std::io::Write::write_fmt(
-                &mut crate::util::RetryingStderr,
-                format_args!(
-                    "WARNING: HERMIT_PROPERTY_SET_NOT_VISIBLE: the guest opens {} to write, \
-                     create or truncate it; that changes the live property area, and its later \
-                     pure-read opens keep reading the frozen copy\n",
-                    path.display()
-                ),
-            );
-        }
+        notice_property_write(path);
     }
 
     /// Whether the descriptor `fd` an open returned is a live property file
@@ -8009,9 +8653,11 @@ impl<T: RecordOrReplay> Detcore<T> {
         let call = call
             .with_dirfd(libc::AT_FDCWD)
             .with_path(PathPtr::from_ptr(address.as_raw() as *const libc::c_char));
-        let result = self.record_or_replay(guest, Syscall::Openat(call)).await;
+        let result = self
+            .record_or_replay_preserving_tool_errors(guest, Syscall::Openat(call))
+            .await;
         drop(stack_guard);
-        (result.map_err(Error::from), Some(copy))
+        (result, Some(copy))
     }
 
     /// Open the live property file `call` names, where the snapshot should
@@ -8024,7 +8670,8 @@ impl<T: RecordOrReplay> Detcore<T> {
         reason: &str,
     ) -> Result<i64, Error> {
         self.live_property_area_allowed(guest, reason).await?;
-        Ok(self.record_or_replay(guest, Syscall::Openat(call)).await?)
+        self.record_or_replay_preserving_tool_errors(guest, Syscall::Openat(call))
+            .await
     }
 
     /// Whether the guest may read the live property area where the snapshot
@@ -8095,6 +8742,53 @@ impl<T: RecordOrReplay> Detcore<T> {
         result == 0
             && std::fs::metadata(launcher)
                 .is_ok_and(|meta| (meta.dev(), meta.ino()) == (opened.st_dev, opened.st_ino))
+    }
+
+    /// The task a `/proc/self` or `/proc/thread-self` spelling of the open the
+    /// caller is completing named (`procfs::OpenerTask`): below a selector
+    /// directory, where the lookup stays within it (`below`), the task that
+    /// directory's open named, as Linux resolved the selector then; otherwise
+    /// the caller itself, by Detcore's identity and by the numbers its own
+    /// `getpid`, `gettid` and `getppid` answer now (three injected calls,
+    /// which a nested PID namespace numbers its own way).
+    async fn selector_opener<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        below: Option<crate::procfs::SelectorTask>,
+    ) -> Result<crate::procfs::OpenerTask, Error> {
+        if let Some(directory) = below {
+            return Ok(directory.opener);
+        }
+        let pid = guest.inject(syscalls::Getpid::new()).await? as i32;
+        let tid = guest.inject(syscalls::Gettid::new()).await? as i32;
+        let ppid = guest.inject(syscalls::Getppid::new()).await? as i32;
+        Ok(crate::procfs::OpenerTask {
+            process: self.own_detpid(guest),
+            thread: guest.thread_state().dettid,
+            pid,
+            tid,
+            ppid,
+        })
+    }
+
+    /// `parent`, the current parent of `task` (a process, or a thread, whose
+    /// parent is its process's) by Detcore's numbering, as `task` numbers it,
+    /// as its own `getppid` would answer: by its PID namespace
+    /// (`tool_global::local_pid_for`), the number itself outside a nested
+    /// one, 0 for a parent outside the namespace and for none. `Err` where
+    /// Detcore could not record `task`'s pids in its namespace.
+    async fn kernel_stat_parent<G: Guest<Self>>(
+        guest: &mut G,
+        task: crate::types::DetTid,
+        parent: i32,
+    ) -> Result<i32, String> {
+        if parent <= 0 {
+            return Ok(0);
+        }
+        let local =
+            crate::tool_global::local_pid_for(guest, task, crate::types::DetTid::from_raw(parent))
+                .await?;
+        Ok(local.unwrap_or(0))
     }
 
     /// Openat system call.
@@ -8300,6 +8994,25 @@ impl<T: RecordOrReplay> Detcore<T> {
                 })
                 .ok()
         });
+        // The task a `/proc/self` or `/proc/thread-self` directory this lookup
+        // starts from named at that directory's open, where the lookup stays
+        // within that task's directory (`procfs::SelectorTask::below`), as
+        // the open finds the directory now, in its own turn: Linux looks the
+        // name up below the directory the descriptor holds, which the
+        // selector resolved for its opener, not for this caller, so a `stat`
+        // opened there is that task's (a fork's child opening `stat` relative
+        // to its parent's `/proc/self`, a thread relative to another's
+        // `/proc/thread-self`).
+        let dirfd_selector_task = (!path.is_absolute() && call.dirfd() != libc::AT_FDCWD)
+            .then(|| {
+                guest
+                    .thread_state()
+                    .with_detfd(call.dirfd(), |detfd| detfd.procfs_selector_task())
+                    .ok()
+                    .flatten()
+            })
+            .flatten()
+            .and_then(|task| task.below(&path));
         // A blocking open, for reading or for writing, of a FIFO a guest made
         // waits in polling turns for a guest at the other end
         // (https://github.com/rrnewton/hermit/issues/2203).
@@ -8352,6 +9065,11 @@ impl<T: RecordOrReplay> Detcore<T> {
         let mut property_copy: Option<PathBuf> = None;
         // A name in the property area the snapshot does not hold.
         let mut property_unknown: Option<String> = None;
+        // The process image whose memory this open's descriptor names, the
+        // opener's, where a write-open of the opener's own procfs `mem` file
+        // was refused by a read-only `/proc` and made read-only
+        // (`proc_mem_read_only_open`).
+        let mut proc_mem_served: Option<crate::fd::ProcessImageId> = None;
         // Whether the open creates its file, decided in its own turn, after
         // its grant and just before it runs, so that its directory's mtime and
         // the new file's follow it (`entry_mtime`). Not boxed here: the model
@@ -8379,16 +9097,104 @@ impl<T: RecordOrReplay> Detcore<T> {
                     if let Some(PropertyOpen::Unknown(name)) = unknown {
                         property_unknown = Some(name);
                     }
-                    let first = self.record_or_replay(guest, Syscall::Openat(call)).await;
+                    let first = self
+                        .record_or_replay_preserving_tool_errors(guest, Syscall::Openat(call))
+                        .await;
                     match first {
-                        Err(Errno::EROFS) => match timer_slack_witness_open(&observed_path, call) {
-                            Some(witness) => self
-                                .record_or_replay(guest, Syscall::Openat(witness))
-                                .await
-                                .map_err(Error::from),
-                            None => Err(Error::from(Errno::EROFS)),
-                        },
-                        other => other.map_err(Error::from),
+                        Err(Error::Errno(Errno::EROFS)) => {
+                            match timer_slack_witness_open(&observed_path, call) {
+                                Some(witness) => {
+                                    self.record_or_replay_preserving_tool_errors(
+                                        guest,
+                                        Syscall::Openat(witness),
+                                    )
+                                    .await
+                                }
+                                None => {
+                                    match proc_mem_read_only_open(&observed_path, call, own_ids) {
+                                        Some(read_only) => {
+                                            match Self::proc_mem_write_service(guest) {
+                                                ProcMemWriteService::Served => {
+                                                    // The opener's image, which every
+                                                    // alias of the file names wherever it
+                                                    // is held, looked up before the
+                                                    // reopen: an image the scheduler does
+                                                    // not know is not served.
+                                                    let image = match guest.thread_state().detpid {
+                                                        Some(process) => {
+                                                            crate::tool_global::process_image_id(
+                                                                guest, process,
+                                                            )
+                                                            .await
+                                                        }
+                                                        None => None,
+                                                    };
+                                                    match crate::fd::proc_mem_open_stamp(image) {
+                                                        Ok(stamp) => {
+                                                            let opened = self
+                                                    .record_or_replay_preserving_tool_errors(
+                                                        guest,
+                                                        Syscall::Openat(read_only),
+                                                    )
+                                                    .await;
+                                                            if opened.is_ok() {
+                                                                proc_mem_served = Some(stamp);
+                                                            }
+                                                            opened
+                                                        }
+                                                        Err(reason) => {
+                                                            tracing::warn!(
+                                                                "Detcore leaves the write-open of {} refused with \
+                                                     EROFS (the read-only /proc fallback) and serves no \
+                                                     write through it: {reason}",
+                                                                observed_path.display()
+                                                            );
+                                                            Err(Error::from(Errno::EROFS))
+                                                        }
+                                                    }
+                                                }
+                                                ProcMemWriteService::NotServed(reason) => {
+                                                    tracing::warn!(
+                                                        "Detcore leaves the write-open of {} refused with EROFS \
+                                             (the read-only /proc fallback) and serves no write \
+                                             through it: {reason}",
+                                                        observed_path.display()
+                                                    );
+                                                    Err(Error::from(Errno::EROFS))
+                                                }
+                                                ProcMemWriteService::Refused(reason) => {
+                                                    self.refuse_unserviceable_operation_because(
+                                                        guest,
+                                                        Sysno::openat,
+                                                        Errno::EROFS,
+                                                        &reason,
+                                                    )
+                                                    .await
+                                                }
+                                            }
+                                        }
+                                        None => {
+                                            // Only a process's writes to its own memory
+                                            // are served; another task's `mem` stays
+                                            // refused, by name.
+                                            if crate::procfs::is_process_mem_path(&observed_path) {
+                                                tracing::warn!(
+                                                    "Detcore leaves the write-open of {} refused with EROFS \
+                                             (the read-only /proc fallback): it serves writes only to \
+                                             the opener's own memory, by the spellings self, \
+                                             thread-self, the opener's pid or tid, and \
+                                             self|pid/task/<tid>, and with no O_PATH, O_TRUNC or \
+                                             O_CREAT",
+                                                    observed_path.display()
+                                                );
+                                            }
+                                            Err(Error::from(Errno::EROFS))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        other => other,
                     }
                 }
             },
@@ -8528,67 +9334,29 @@ impl<T: RecordOrReplay> Detcore<T> {
                 // `fstat` fails, the open fails with its error: a descriptor
                 // Detcore could not classify must not read the host.
                 // A pseudoterminal end is named by its device number the
-                // same way (dh-s0wj1y): left `Regular`, its blocking read
-                // would take the deterministic fill-the-buffer loop and
-                // wait in the kernel holding the scheduler turn. Typed
-                // `Pty` it takes the streaming route a pipe takes.
-                let fd_type = if fd_type == FdType::Regular && !call.flags().contains(OFlag::O_PATH)
+                // same way (dh-s0wj1y). Both kinds, and a pty end's physical
+                // O_NONBLOCK, are decided by `Self::classify_opened_device`,
+                // which `TIOCGPTPEER`'s peer also goes through.
+                let fd_type = match self
+                    .classify_opened_device(guest, fd, call.flags(), fd_type, host_stat.as_ref())
+                    .await?
                 {
-                    match self.opened_device_kind(guest, fd, host_stat.as_ref()).await {
-                        Ok(FdType::Rng) => {
-                            guest.thread_state().classify_random_device(fd)?;
-                            FdType::Rng
-                        }
-                        Ok(FdType::Pty) => {
-                            guest
-                                .thread_state()
-                                .with_detfd(fd, |detfd| detfd.set_type(FdType::Pty))?;
-                            // Made physically nonblocking under the same
-                            // gate as a pipe's ends. No guest-held mark:
-                            // an opened master's fstat reports 5:2, so
-                            // no device-number pairing with its slave
-                            // exists to key one on soundly (a real index
-                            // pairing needs TIOCGPTN plus a devpts-
-                            // instance key); a pty pair therefore polls
-                            // as an external-but-physically-nonblocking
-                            // stream, which still yields the turn.
-                            if self.cfg.use_nonblocking_sockets()
-                                && !self.cfg.recordreplay_modes
-                                && !call.flags().contains(OFlag::O_NONBLOCK)
-                            {
-                                match self.inject_physical_nonblocking(guest, fd).await {
-                                    Ok(()) => self.maybe_set_nonblocking_fd(guest, fd),
-                                    Err(errno) => tracing::warn!(
-                                        "[detcore] pty fd {fd}: making it physically \
-                                         nonblocking failed ({errno}); its blocking \
-                                         transfers run outside the turn instead"
-                                    ),
-                                }
-                            }
-                            FdType::Pty
-                        }
-                        Ok(_) => fd_type,
-                        // Under record and replay, a buffer the guest's
-                        // address space could not provide was never
-                        // recorded; continuing would consume a different
-                        // event than the other run did, so the run stops.
-                        Err(StatFailure::Scratch(errno)) if self.cfg.recordreplay_modes => {
-                            resource_release_all(guest).await;
-                            return Err(Error::Tool(anyhow::anyhow!(
-                                "cannot classify fd {fd} under record and replay: no buffer \
-                                 for its fstat ({errno})"
-                            )));
-                        }
-                        Err(failure) => {
-                            let cleanup = self.close_unclassified(guest, fd).await;
-                            resource_release_all(guest).await;
-                            cleanup?;
-                            return Err(failure.errno().into());
-                        }
+                    Ok(fd_type) => fd_type,
+                    Err(failure) => {
+                        let error = self.unclassified_open_failure(guest, fd, failure).await;
+                        resource_release_all(guest).await;
+                        return Err(error);
                     }
-                } else {
-                    fd_type
                 };
+                // The opener's own procfs `mem` file, opened read-only where
+                // the read-only `/proc` refused its write-open: Detcore
+                // serves its writes, and it reports the access mode the
+                // guest asked for.
+                if let Some(target) = proc_mem_served {
+                    guest.thread_state().with_detfd(fd, |detfd| {
+                        detfd.set_proc_mem_write_served(target, call.flags().bits())
+                    })?;
+                }
                 // A placeholder reached through any other spelling (a symbolic
                 // link to a descriptor link, `/dev/stdin`): the kernel opened
                 // the placeholder, which is the rendered file again, also for
@@ -8896,8 +9664,10 @@ impl<T: RecordOrReplay> Detcore<T> {
                 let cpus = self.cfg.virtual_cpu_count();
                 let mut procfs = ProcfsFile::of_kernel_open(&observed_path, cpus);
                 // Whether the guest's own spelling classified the open, not the
-                // descriptor's link, whose numbers are the kernel's.
-                let classified_by_spelling = procfs.is_some();
+                // descriptor's link, whose numbers are the kernel's. A task's
+                // own file or an id map whose link does not confirm its
+                // spelling is the link's (below).
+                let mut classified_by_spelling = procfs.is_some();
                 // Under record and replay the link is read for every open,
                 // also one whose spelling classifies: a spelling through `..`
                 // (`/proc/self/../self/io`) classifies as the file it reaches,
@@ -9011,7 +9781,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                                 self.recorded_descriptor_has_root_link(guest, fd).await
                                     == Some(true);
                             if !recordreplay_task_directory
-                                && let Some(mountinfo) = self.recorded_mountinfo(guest).await
+                                && let Some(mountinfo) = self.recorded_mountinfo(guest).await?
                             {
                                 recordreplay_task_directory = resolved
                                     .as_deref()
@@ -9035,6 +9805,200 @@ impl<T: RecordOrReplay> Detcore<T> {
                         procfs = resolved
                             .filter(|resolved| resolved != &observed_path)
                             .and_then(|resolved| ProcfsFile::of_kernel_open(&resolved, cpus));
+                    }
+                }
+                // The task this open's `self` or `thread-self` named, asked
+                // for once by whichever step below needs it first
+                // (`Self::selector_opener`).
+                let mut selector_task_opener: Option<crate::procfs::OpenerTask> = None;
+                // A process's `uid_map` or `gid_map` stays unclassified under
+                // record and replay, as it was before Detcore served it, so
+                // the kernel serves every read and a recording reads it as
+                // it always did (`procfs::sanitize_id_map` is run mode's).
+                if self.cfg.recordreplay_modes && procfs.as_ref().is_some_and(ProcfsFile::is_id_map)
+                {
+                    procfs = None;
+                }
+                // ⚠️ THE SPELLING WAS READ BEFORE THIS CALL'S SCHEDULER TURN
+                // (`resource_request` above), which is a scheduling point even
+                // with sequentialized threads (a chaos pick, or an expired
+                // `--target-timeslice`). Another thread can run there and
+                // change where the lookup starts (`dup2` of an ordinary
+                // directory, or of another task's `/proc/<pid>`, over the
+                // directory descriptor, or a `chdir`): the spelling then names
+                // a process's `uid_map` or `gid_map` while the kernel opened an
+                // ordinary file of that name, whose bytes the container map's
+                // view would rewrite and whose reads and seeks the map's
+                // iterator would serve, or another task's map. So a map
+                // classified by its spelling stays one only if the descriptor
+                // the kernel returned names the same map of the same task by
+                // its own link (`procfs::id_map_link_confirms_spelling`; one
+                // more injected `readlinkat`, which is no scheduling point, so
+                // nothing runs between the kernel's open and this check), with
+                // the kernel's numbers taken back to the guest's where the two
+                // differ (DBT, `Self::procfs_link_in_guest_numbers`).
+                // The task a `self` or `thread-self` spelling names is the one
+                // `Self::selector_opener` finds, as for every binding below:
+                // below a selector directory, the task that directory's open
+                // named (`dirfd_selector_task`, read in this call's turn),
+                // else the caller, in a nested PID namespace too. It is
+                // identified by Detcore's numbers alone, never by the injected
+                // `getpid` and `gettid` answers. A numbered spelling in a
+                // nested PID namespace names numbers Detcore does not know to
+                // be the link's (`Detcore::procfs_caller_ids`) and stays
+                // unconfirmed.
+                // Unconfirmed, the open is classified by its link alone, as
+                // one whose spelling classifies nothing is above: an ordinary
+                // file is no procfs file, its bytes and its position the
+                // kernel's, and another task's map is a map only its link
+                // classified, which keeps the kernel's bytes (the view below).
+                // A link that could not be read (`Self::descriptor_link`: the
+                // guest stack scratch, the injected call, or a link of 256
+                // bytes or more, which no map's is) confirms nothing either,
+                // so the kernel's bytes are read, never another file's
+                // rewritten. There is no fact to judge by, and the spelling's
+                // classification stands, as before this check, where the link's
+                // numbers are not Detcore's (`Self::link_numbers_are_detcores`,
+                // the rule a kernel-opened `stat`'s numbers follow: KVM, whose
+                // guest threads are not host tasks, and DBT in a nested PID
+                // namespace or after a `chroot`, where Detcore does not
+                // translate them), and where the backend names no link for the
+                // descriptor (`Self::descriptor_link`). Never under record and
+                // replay, which left every id map unclassified just above.
+                if classified_by_spelling
+                    && procfs.as_ref().is_some_and(ProcfsFile::is_id_map)
+                    && self.link_numbers_are_detcores(guest)
+                    && let Some(opened) = Self::descriptor_link(guest, fd).await
+                {
+                    let in_guest_numbers = match &opened {
+                        Some(link) => Self::procfs_link_in_guest_numbers(guest, link).await,
+                        None => None,
+                    };
+                    let selector = match &in_guest_numbers {
+                        Some(_) if crate::procfs::id_map_names_caller(&procfs_spelling) => {
+                            let opener = self.selector_opener(guest, dirfd_selector_task).await?;
+                            selector_task_opener = Some(opener);
+                            Some(opener)
+                        }
+                        _ => None,
+                    };
+                    if !crate::procfs::id_map_link_confirms_spelling(
+                        &procfs_spelling,
+                        in_guest_numbers.as_deref(),
+                        selector,
+                        self.procfs_caller_ids(guest).is_some(),
+                    ) {
+                        procfs = opened.and_then(|link| ProcfsFile::of_kernel_open(&link, cpus));
+                        classified_by_spelling = false;
+                    }
+                }
+                // ⚠️ THE SPELLING WAS READ BEFORE THIS CALL'S SCHEDULER TURN
+                // (`resource_request` above), which is a scheduling point even
+                // with sequentialized threads (a chaos pick, or an expired
+                // `--target-timeslice`); without them another thread runs at
+                // any time. Another thread can change where the lookup starts
+                // in between (a `dup2` of an ordinary directory, or of another
+                // task's `/proc/<pid>`, over the `/proc/self` directory
+                // descriptor the spelling was read below, or a `chdir`): the
+                // spelling then names the selector's task's `stat` (or its
+                // `status` or `timerslack_ns`) while the kernel opened an
+                // ordinary file of that name, which the stat sanitizer would
+                // refuse rather than read as its bytes, or another task's
+                // file, which the bindings below would show with the
+                // selector's task's start, pid and parent. So a task's own
+                // file classified by its spelling, which binds the task the
+                // selector named (`ProcfsFile::binds_selector_task`), stays
+                // one only if the descriptor the kernel returned names that
+                // file of that task by its own link
+                // (`ProcfsFile::selector_link_confirms`), with the kernel's
+                // numbers taken back to the guest's where the two differ (DBT,
+                // `Self::procfs_link_in_guest_numbers`), as an id map's open
+                // is checked. The task is the one the bindings below bind
+                // (`Self::selector_opener`): below a selector directory, the
+                // task that directory's open named (`dirfd_selector_task`,
+                // read in this call's turn), else the caller; by Detcore's
+                // numbers alone, never by the injected `getpid` and `gettid`
+                // answers, which a nested PID namespace numbers its own way.
+                // The link is, under record and replay, the one the recording
+                // read above (`recorded_open_link`), so that both runs decide
+                // alike from the recording; otherwise one injected
+                // `readlinkat` (`Self::descriptor_kernel_link`), which is no
+                // scheduling point, so that with sequentialized threads
+                // nothing runs between the kernel's open and this check.
+                // Unconfirmed, the open is classified by its link alone, as
+                // one whose spelling classifies nothing is above: an ordinary
+                // file is no procfs file, whose bytes and position are the
+                // kernel's, and another task's `stat` is that task's
+                // `/proc/<pid>/stat`, whose start the kernel's field 1 names
+                // (`ProcfsFile::kernel_stat_task`). A link that spells a
+                // selector names no procfs file, whose kernel name is always
+                // numbered (an ordinary `proc/self/stat` after a `chroot`), so
+                // it classifies nothing.
+                // Where no link was read, the open is refused by name: the
+                // descriptor is closed and the open fails as an unserviceable
+                // operation (`Self::scratch_failure`: EOPNOTSUPP, or the run
+                // ends where unsupported operations do). There is then no
+                // fact that the kernel opened the selector's task's file, so
+                // binding that task could show the wrong object's stat, and
+                // leaving the file unclassified would show the host's bytes.
+                // No link is read where the guest stack scratch cannot hold
+                // the call's buffers, where the call fails (the guest's root
+                // has no procfs at /proc: after a `chroot` or `pivot_root`
+                // into a root without one, a file opened relative to a
+                // descriptor kept from before), or where the link fills the
+                // 256 bytes read, which no procfs file's does; under record
+                // and replay, where the recording's read did not give one.
+                // The check does not run where the link's numbers are not
+                // Detcore's (`Self::link_numbers_are_detcores`: KVM, whose
+                // guest threads are not host tasks, and DBT in a nested PID
+                // namespace or after a `chroot`, where Detcore does not
+                // translate them): there the spelling's classification
+                // stands, as before this check.
+                if classified_by_spelling
+                    && procfs.as_ref().is_some_and(ProcfsFile::binds_selector_task)
+                    && self.link_numbers_are_detcores(guest)
+                {
+                    let opened = if self.cfg.recordreplay_modes {
+                        recorded_open_link.clone()
+                    } else {
+                        Self::descriptor_kernel_link(guest, fd).await
+                    };
+                    let Some(link) = opened else {
+                        guest.thread_state().remove_fd(fd);
+                        if self.cfg.recordreplay_modes {
+                            let _ = self
+                                .record_or_replay(guest, syscalls::Close::new().with_fd(fd))
+                                .await;
+                        } else {
+                            let _ = guest.inject(syscalls::Close::new().with_fd(fd)).await;
+                        }
+                        resource_release_all(guest).await;
+                        let reason = format!(
+                            "Detcore cannot confirm that the open of {} returned the file \
+                             its `self` or `thread-self` names: the descriptor's link could \
+                             not be read, so the task the selector named is not bound to it",
+                            procfs_spelling.display()
+                        );
+                        return Err(Self::scratch_failure(
+                            guest,
+                            reverie::syscalls::Sysno::openat,
+                            reason,
+                        )
+                        .await);
+                    };
+                    let opener = self.selector_opener(guest, dirfd_selector_task).await?;
+                    selector_task_opener = Some(opener);
+                    let in_guest_numbers = Self::procfs_link_in_guest_numbers(guest, &link).await;
+                    let confirmed = procfs.as_ref().is_some_and(|file| {
+                        file.selector_link_confirms(in_guest_numbers.as_deref(), opener)
+                    });
+                    if !confirmed {
+                        procfs = if crate::procfs::SelectorTask::governing(&link).is_some() {
+                            None
+                        } else {
+                            ProcfsFile::of_kernel_open(&link, cpus)
+                        };
+                        classified_by_spelling = false;
                     }
                 }
                 // A device's NUMA attribute that the kernel without NUMA
@@ -9127,13 +10091,43 @@ impl<T: RecordOrReplay> Detcore<T> {
                     // TODO-HUMAN-REVIEW(PR-964): Bind thread-self at open time,
                     // matching procfs inode resolution even if another thread or
                     // a forked process later reads the shared descriptor.
-                    let tgid = guest.inject(syscalls::Getpid::new()).await? as i32;
-                    let tid = guest.inject(syscalls::Gettid::new()).await? as i32;
-                    let ppid = guest.inject(syscalls::Getppid::new()).await? as i32;
+                    // The thread `thread-self` named: the opener's, by its
+                    // injected numbers and by Detcore's own identity, which
+                    // those numbers are not in a nested PID namespace; or,
+                    // below a `/proc/thread-self` directory another thread
+                    // opened, that thread (`dirfd_selector_task`). The check
+                    // of the descriptor's link above may have asked already.
+                    let opener = match selector_task_opener {
+                        Some(opener) => opener,
+                        None => self.selector_opener(guest, dirfd_selector_task).await?,
+                    };
+                    selector_task_opener = Some(opener);
                     procfs
                         .as_mut()
                         .expect("thread identity request lost its procfs file")
-                        .bind_thread_identity(tgid, tid, ppid);
+                        .bind_thread_identity(opener.pid, opener.tid, opener.ppid, opener.thread);
+                }
+                // A process's `stat` by `/proc/self` describes the process
+                // that `self` named, as Linux resolves `self` at the open, even
+                // when a forked child is the first to read the inherited
+                // descriptor: its start time (field 22), pid (field 1) and
+                // parent (field 4) are the opener's. Below a `/proc/self`
+                // directory, `self` was resolved at that directory's open, for
+                // its opener, whichever task opens `stat` there now
+                // (`dirfd_selector_task`).
+                if procfs
+                    .as_ref()
+                    .is_some_and(ProcfsFile::needs_bound_opener_process)
+                {
+                    let opener = match selector_task_opener {
+                        Some(opener) => opener,
+                        None => self.selector_opener(guest, dirfd_selector_task).await?,
+                    };
+                    selector_task_opener = Some(opener);
+                    procfs
+                        .as_mut()
+                        .expect("an opener process binding lost its procfs file")
+                        .bind_opener_process(opener);
                 }
                 // A task's `schedstat` describes the task its path named at
                 // the open, `self` and `thread-self` resolved then, as Linux
@@ -9260,6 +10254,61 @@ impl<T: RecordOrReplay> Detcore<T> {
                             .expect("a classified procfs file disappeared")
                             .confirm_fdinfo_table(opened.as_deref());
                     }
+                }
+                // A process's `uid_map` or `gid_map` shows the map for the
+                // process that OPENED it, whoever reads it: Linux's
+                // `uid_m_show` prints for the file's `f_cred`. So decide here,
+                // at the open, whether this is the container namespace's own
+                // map opened from inside that namespace, the one map whose
+                // outside ids are the host's (`procfs::IdMapView`,
+                // `procfs::sanitize_id_map`). It is where all three hold
+                // (`procfs::id_map_view_at_open`):
+                // - Hermit made the run's namespaces (not `--no-namespace`,
+                //   where the guest lives in its caller's own and nothing names
+                //   a container);
+                // - the opener lives in the container's user namespace, as
+                //   Detcore's record of namespaces has it (one existing
+                //   request), not in one a guest made below it;
+                // - the file's task lives in the opener's namespace
+                //   (`procfs::id_map_task`): through `self` or `thread-self`,
+                //   the task the check of its link above took the spelling to
+                //   name (`selector_task_opener`), the opener's own process by
+                //   construction and another process (below a selector
+                //   directory it opened) by one more request; and a numbered
+                //   task, found by the numbers its spelling names as a
+                //   `schedstat`'s task is, by one more request.
+                // Anything else keeps the kernel's bytes: a map of a namespace
+                // a guest made, whose ids are the guest's own choice, the
+                // container's map opened from below, an open that only the
+                // descriptor's link classified (a symbolic link into /proc, a
+                // reopen through `/dev/fd/N` or `/proc/<pid>/fd/N`, a name
+                // below a directory descriptor with no recorded /proc
+                // spelling, a spelling its link did not confirm above), and a
+                // numbered spelling in a nested PID namespace, whose numbers
+                // are its own.
+                if procfs.as_ref().is_some_and(ProcfsFile::is_id_map) {
+                    let candidate = classified_by_spelling
+                        && self.cfg.has_uts_namespace
+                        && crate::tool_global::caller_in_containers_user_namespace(guest).await;
+                    let task = crate::procfs::id_map_task(
+                        &procfs_spelling,
+                        selector_task_opener,
+                        self.own_detpid(guest),
+                        self.procfs_caller_ids(guest),
+                    );
+                    let relation = match task {
+                        crate::procfs::IdMapTask::Other(other) if candidate => Some(
+                            crate::tool_global::user_namespace_relation(guest, other)
+                                .await
+                                .0,
+                        ),
+                        _ => None,
+                    };
+                    let view = crate::procfs::id_map_view_at_open(candidate, task, relation);
+                    procfs
+                        .as_mut()
+                        .expect("a classified procfs file disappeared")
+                        .bind_id_map_view(view);
                 }
                 // The path the descriptor's link names, for a per-process
                 // file the backend keeps itself and does not name (the KVM
@@ -9532,6 +10581,54 @@ impl<T: RecordOrReplay> Detcore<T> {
                 } else {
                     (reached, link_itself)
                 };
+                // The task a `/proc/self` or `/proc/thread-self` spelling of
+                // this open named (`procfs::SelectorTask`): below a selector
+                // directory, the task that directory's open named, while the
+                // lookup stays within it; otherwise the caller, for a selector
+                // this spelling resolves itself. Recorded in every mode, so a
+                // `stat` later opened below this descriptor by another task is
+                // still this task's where Detcore does not render it (a nested
+                // PID namespace, record and replay), which `reached` above
+                // cannot say there. Taken for every open under a selector
+                // except those that cannot be a directory: a procfs file
+                // Detcore classifies, a selector link itself (`O_PATH |
+                // O_NOFOLLOW`), a reopen through a descriptor link
+                // (`/proc/self/fd/N`), which is the file `N` is, and an open
+                // that writes, creates or truncates, which fails with EISDIR
+                // on a directory. So it is also taken for a file Detcore does
+                // not classify (`/proc/self/exe` read, say), where it is never
+                // used: the opened file's type is not known alike under record
+                // and replay (replay holds the descriptor on a placeholder),
+                // and a record taken in one run but not the other would bind
+                // a later `stat` differently. The caller's own record costs
+                // three injected calls (`Self::selector_opener`) where no
+                // binding above asked.
+                let selector_task = match dirfd_selector_task {
+                    Some(task) => Some(task),
+                    None => match crate::procfs::SelectorTask::governing(&observed_path) {
+                        Some((thread_self, depth))
+                            if procfs.is_none()
+                                && !opens_to_change(call.flags())
+                                && !opens_the_link_itself(&observed_path, call.flags())
+                                && crate::syscalls::namespace::own_descriptor_link(
+                                    &observed_path,
+                                    self.procfs_caller_ids(guest),
+                                )
+                                .is_none() =>
+                        {
+                            let opener = match selector_task_opener {
+                                Some(opener) => opener,
+                                None => self.selector_opener(guest, None).await?,
+                            };
+                            Some(crate::procfs::SelectorTask {
+                                opener,
+                                thread_self,
+                                depth,
+                            })
+                        }
+                        _ => None,
+                    },
+                };
                 guest.thread_state().with_detfd(fd, |detfd| {
                     detfd.set_path(&recorded_path);
                     if recordreplay_task_directory {
@@ -9542,6 +10639,9 @@ impl<T: RecordOrReplay> Detcore<T> {
                     }
                     if let Some(ids) = selector_opener {
                         detfd.set_procfs_selector_opener(ids);
+                    }
+                    if let Some(task) = selector_task {
+                        detfd.set_procfs_selector_task(task);
                     }
                     if link_itself {
                         detfd.set_procfs_link_itself();
@@ -9664,7 +10764,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             Some(range) => self.lock_tracked_descriptions(guest, range),
             None => Vec::new(),
         };
-        let result = self.record_or_replay(guest, call).await;
+        let result = self.record_or_replay_or_tool_failure(guest, call).await?;
         if result.is_ok() {
             let released = guest.thread_state_mut().remove_fd_range(first, last);
             for open_file_id in released {
@@ -9836,9 +10936,8 @@ impl<T: RecordOrReplay> Detcore<T> {
         // ENOLCK.
         if !valid_operation {
             return self
-                .record_or_replay(guest, call)
-                .await
-                .map_err(Error::from);
+                .record_or_replay_preserving_tool_errors(guest, call)
+                .await;
         }
 
         // The mode Detcore last saw the kernel grant this open file description.
@@ -9878,8 +10977,8 @@ impl<T: RecordOrReplay> Detcore<T> {
             operation | LOCK_NB
         };
         let result = self
-            .record_or_replay(guest, call.with_operation(probe_operation))
-            .await;
+            .record_or_replay_or_tool_failure(guest, call.with_operation(probe_operation))
+            .await?;
         // A backend that cannot apply flock faithfully refuses it with a typed
         // refusal and no lock effect (the KVM backend refuses every lock
         // operation: https://github.com/rrnewton/reverie/issues/1069). Ask
@@ -9942,7 +11041,10 @@ impl<T: RecordOrReplay> Detcore<T> {
                 // Undo the probe's collateral damage before refusing.
                 if let Some(previous) = held.filter(|previous| *previous != requested) {
                     let restore = call.with_operation(previous | LOCK_NB);
-                    match self.record_or_replay(guest, restore).await {
+                    match self
+                        .record_or_replay_or_tool_failure(guest, restore)
+                        .await?
+                    {
                         Ok(_) => {
                             warn!(
                                 "[dtid {dettid}] contended blocking flock(fd={fd}, \
@@ -10023,27 +11125,64 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// answer, lists nothing while incomplete, or lists a mapping the
     /// renderer does not know (`procfs::memory_map::render`).
     ///
-    /// TODO(package K slice K10): on KVM the open still reaches LinuxEmu's
-    /// synthetic `/proc/self/maps`, the last file of its synthetic path
-    /// table, which the guest's descriptor is read through. Its one invented
-    /// `[stack]` line is still the file wherever this rendering does not
-    /// apply, and an `mmap(2)` of the descriptor still maps it where Linux
-    /// refuses one (ENODEV); a `stat` of the descriptor reports Linux's size
-    /// (`Self::with_procfs_maps_size`), but one of its path, or of its
-    /// `/proc/self/fd` link, reports its length. K10 deletes the file, with
-    /// the path table.
+    /// Where Detcore renders `maps` on this backend
+    /// (`RenderedFiles::maps`, package K slice K10), this read never falls
+    /// through to the backend's own file (on KVM, the executor's synthetic
+    /// `/proc/self/maps`): every case Detcore cannot render is refused by
+    /// name, a write-only descriptor reads EBADF, and a reaped bound task
+    /// is ESRCH, as on the rendered path
+    /// ([`Self::render_address_space_file`]). The caller runs for every
+    /// procfs/sysfs snapshot file, most of which are not `maps` files at
+    /// all: those keep `Ok(None)` and the snapshot read, on every backend.
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(PR-id): K10 render-or-refuse for kernel-opened maps.
     async fn maps_from_memory_map<G: Guest<Self>>(
         &self,
         guest: &mut G,
         fd: RawFd,
     ) -> Result<Option<Vec<u8>>, Error> {
-        let (binding, flags) = guest.thread_state().with_detfd(fd, |detfd| {
-            (detfd.procfs_memory_map(), detfd.status_flags())
+        let (binding, flags, is_maps) = guest.thread_state().with_detfd(fd, |detfd| {
+            (
+                detfd.procfs_memory_map(),
+                detfd.status_flags(),
+                detfd.procfs_is_maps(),
+            )
         })?;
+        // The render-or-refuse policy governs `maps` descriptors only:
+        // gated on the descriptor really being one, so a snapshot file
+        // that merely has no binding (every non-maps file has none)
+        // falls through below as before.
+        let backend_maps = self.rendered_files(guest).maps && is_maps;
         let Some(binding) = binding else {
+            if backend_maps {
+                return Err(self
+                    .refuse_procfs_read(
+                        guest,
+                        "Detcore renders a process's maps from the backend's memory map, \
+                         and this descriptor's open bound no address space (it reached \
+                         this process over SCM_RIGHTS without its binding, or its open \
+                         named another process)"
+                            .to_string(),
+                    )
+                    .await);
+            }
             return Ok(None);
         };
+        if backend_maps && !can_read(flags) {
+            return Err(Errno::EBADF.into());
+        }
         if !self.renders_procfs(guest) || !can_read(flags) {
+            if backend_maps {
+                return Err(self
+                    .refuse_procfs_read(
+                        guest,
+                        "Detcore renders a process's maps from the backend's memory map, \
+                         and renders no procfs file in this run (record/replay or after \
+                         a chroot), where there is no kernel file to read"
+                            .to_string(),
+                    )
+                    .await);
+            }
             return Ok(None);
         }
         let answer = crate::tool_global::procfs_task(guest, binding.task()).await;
@@ -10052,6 +11191,18 @@ impl<T: RecordOrReplay> Detcore<T> {
             return Err(Errno::ESRCH.into());
         }
         if !binding.held_by(guest.thread_state().mm_id) {
+            if backend_maps {
+                return Err(self
+                    .refuse_procfs_read(
+                        guest,
+                        "Detcore renders a process's maps from the backend's memory map of \
+                         the reader's own address space, and this descriptor's open took \
+                         another one (the descriptor reached another process, or the \
+                         process ran exec)"
+                            .to_string(),
+                    )
+                    .await);
+            }
             return Ok(None);
         }
         let rendered = match guest.memory_map(guest.tid()) {
@@ -10064,9 +11215,31 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
             Err(error) => {
                 trace!("maps of fd {fd} read from the kernel's file: memory map {error:?}");
+                if backend_maps {
+                    return Err(self
+                        .refuse_procfs_read(
+                            guest,
+                            format!(
+                                "Detcore renders a process's maps from the backend's memory \
+                                 map, which gave no answer ({error:?})"
+                            ),
+                        )
+                        .await);
+                }
                 None
             }
         };
+        if backend_maps && rendered.is_none() {
+            return Err(self
+                .refuse_procfs_read(
+                    guest,
+                    "Detcore renders a process's maps from the backend's memory map, \
+                     which lists nothing while incomplete or lists a mapping the \
+                     renderer does not know"
+                        .to_string(),
+                )
+                .await);
+        }
         if let Some(rendered) = &rendered {
             trace!(
                 "maps of fd {fd} rendered from the memory map: {} bytes",
@@ -10095,7 +11268,7 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// none. Each case Detcore cannot answer, and each field the memory map
     /// cannot give, is refused by name through the unsupported-operation
     /// policy, never answered with a file Linux would not print
-    /// ([`Self::refuse_address_space_file`]).
+    /// ([`Self::refuse_procfs_read`]).
     async fn render_address_space_file<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -10116,7 +11289,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             let own = self.procfs_caller_ids(guest).map(|(pid, _)| pid);
             if task.is_none() || task.map(|task| task.process) != own {
                 return Err(self
-                    .refuse_address_space_file(
+                    .refuse_procfs_read(
                         guest,
                         format!(
                             "Detcore renders a process's {name} from the backend's memory map, \
@@ -10147,7 +11320,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
         if !binding.held_by(guest.thread_state().mm_id) {
             return Err(self
-                .refuse_address_space_file(
+                .refuse_procfs_read(
                     guest,
                     format!(
                         "Detcore renders a process's {name} from the backend's memory map of the \
@@ -10161,7 +11334,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             Ok(map) => map,
             Err(error) => {
                 return Err(self
-                    .refuse_address_space_file(
+                    .refuse_procfs_read(
                         guest,
                         format!(
                             "Detcore renders a process's {name} from the backend's memory map, \
@@ -10177,6 +11350,15 @@ impl<T: RecordOrReplay> Detcore<T> {
                 Err(refusal) => Err(refusal),
             },
             AddressSpaceFile::SmapsRollup => smaps::render_smaps_rollup(&map),
+            AddressSpaceFile::Maps => match crate::procfs::memory_map::render(&map) {
+                Some(rendered) => Ok(rendered),
+                None => Err(
+                    "Detcore renders a process's maps from the backend's memory map, \
+                     which lists nothing while incomplete or lists a mapping the \
+                     renderer does not know"
+                        .to_string(),
+                ),
+            },
         };
         match rendered {
             Ok(rendered) => {
@@ -10186,7 +11368,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 );
                 Ok(rendered)
             }
-            Err(refusal) => Err(self.refuse_address_space_file(guest, refusal).await),
+            Err(refusal) => Err(self.refuse_procfs_read(guest, refusal).await),
         }
     }
 
@@ -10317,19 +11499,17 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
     }
 
-    /// Refuse a read of a rendered `smaps` or `smaps_rollup` by
-    /// name (`reason`) through the unsupported-operation policy, as another
-    /// process's procfs files are refused (`other_process_procfs`): the reason
+    /// Refuse a read of a procfs file by name (`reason`) through the
+    /// unsupported-operation policy, as another process's procfs files are
+    /// refused (`other_process_procfs`): a rendered `smaps` or `smaps_rollup`
+    /// that Detcore cannot describe, or a `/proc/locks` that the host never
+    /// held still long enough to be read ([`Self::drain_procfs`]). The reason
     /// goes to the log and, where the run ends, to stderr, which `--log=off`
     /// does not hide; a fail-closed run stops with the policy's exit, and one
     /// that allows unsupported operations gives the read EOPNOTSUPP. Never an
     /// answer Linux would not give, such as a file without the mapping
-    /// Detcore cannot describe.
-    async fn refuse_address_space_file<G: Guest<Self>>(
-        &self,
-        guest: &mut G,
-        reason: String,
-    ) -> Error {
+    /// Detcore cannot describe or a list the kernel never printed.
+    async fn refuse_procfs_read<G: Guest<Self>>(&self, guest: &mut G, reason: String) -> Error {
         crate::syscalls::helpers::report_refusal_reason(
             self.cfg.panic_on_unsupported_syscalls,
             &format!(
@@ -10349,16 +11529,18 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
     }
 
-    async fn snapshot_procfs<G: Guest<Self>>(
-        &self,
-        guest: &mut G,
-        call: syscalls::Read,
-    ) -> Result<Vec<u8>, Error> {
-        // A backend-owned read may have advanced the kernel cursor without
-        // passing through Detcore's logical procfs cursor (KVM does this for
-        // worker-shared descriptors). Rewind before taking the initial snapshot
-        // so a later intercepted pread cannot snapshot from EOF.
-        //
+    /// Put the host cursor of the procfs descriptor `fd` back at offset 0, so
+    /// that a capture reads the file whole: `false` where the descriptor cannot
+    /// seek (and so has nothing to rewind to but its start).
+    ///
+    /// A backend-owned read may have advanced the kernel cursor without
+    /// passing through Detcore's logical procfs cursor (KVM does this for
+    /// worker-shared descriptors). Rewind before taking the initial snapshot
+    /// so a later intercepted pread cannot snapshot from EOF. This rewind is
+    /// Detcore's own and no recording holds it: a replay holds a descriptor of
+    /// its own, whose position the recording does not describe. The rewind
+    /// between two passes is another call ([`Self::rewind_between_passes`]).
+    async fn rewind_procfs<G: Guest<Self>>(guest: &mut G, fd: RawFd) -> Result<bool, Error> {
         // AUTONOMOUS-BOT-IMPLEMENTED
         // TODO-HUMAN-REVIEW(#1903): ESPIPE is not a failure here. Several procfs
         // files are legitimately non-seekable -- `/proc/net/*` single-release
@@ -10375,16 +11557,78 @@ impl<T: RecordOrReplay> Detcore<T> {
         match guest
             .inject_with_retry(Syscall::Lseek(
                 syscalls::Lseek::new()
-                    .with_fd(call.fd())
+                    .with_fd(fd)
                     .with_offset(0)
                     .with_whence(Whence::SEEK_SET),
             ))
             .await
         {
-            Ok(_) => {}
-            Err(Errno::ESPIPE) => {}
-            Err(err) => return Err(err.into()),
+            Ok(_) => Ok(true),
+            Err(Errno::ESPIPE) => Ok(false),
+            Err(err) => Err(err.into()),
         }
+    }
+
+    /// Put the host cursor of the procfs descriptor `fd` back at offset 0
+    /// between two passes of a capture ([`Self::drain_procfs`]): `false` where
+    /// the descriptor cannot seek, and the next pass would read from the end
+    /// of the file.
+    ///
+    /// The call goes through the record or replay tool, as every read of the
+    /// passes does, so that a recording holds the rewind with its result and a
+    /// replay takes the result from the recording: a capture that was refused
+    /// for want of a rewind is refused again at the same point, and one that
+    /// was rewound takes the passes the recording holds, whatever the
+    /// descriptor the replay holds would answer.
+    async fn rewind_between_passes<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        fd: RawFd,
+    ) -> Result<bool, Error> {
+        match self
+            .record_or_replay(
+                guest,
+                syscalls::Lseek::new()
+                    .with_fd(fd)
+                    .with_offset(0)
+                    .with_whence(Whence::SEEK_SET),
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(Errno::ESPIPE) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Remember on the open file description of `fd` that a capture of it was
+    /// refused for want of a rewind, so that every later read through the
+    /// description is refused again ([`Self::snapshot_procfs`]): the host
+    /// cursor of the descriptor is left at the end of the file, and a capture
+    /// that began there would find nothing and be taken for an empty file. A
+    /// descriptor that is not a procfs file of Detcore's has nothing to
+    /// remember it on.
+    fn remember_capture_refusal<G: Guest<Self>>(guest: &mut G, fd: RawFd, reason: &str) {
+        let _ = guest.thread_state().with_detfd(fd, |detfd| {
+            detfd.set_procfs_capture_refusal(reason.to_owned())
+        });
+    }
+
+    async fn snapshot_procfs<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::Read,
+    ) -> Result<Vec<u8>, Error> {
+        // A capture of this description was refused for want of a rewind: so
+        // is this one, without reading.
+        let refused = guest
+            .thread_state()
+            .with_detfd(call.fd(), |detfd| detfd.procfs_capture_refusal())?;
+        if let Some(reason) = refused {
+            return Err(self.refuse_procfs_read(guest, reason).await);
+        }
+        // A descriptor that cannot seek is already at its start: nothing to do.
+        Self::rewind_procfs(guest, call.fd()).await?;
 
         // Capture into scratch memory, never into the caller's buffer. The
         // caller receives only the sanitized bytes, so every host byte a
@@ -10503,24 +11747,16 @@ impl<T: RecordOrReplay> Detcore<T> {
         Err(Errno::EFAULT.into())
     }
 
-    /// Read the host file to EOF through `scratch`, `chunk` bytes at a time.
-    ///
-    /// For `/proc/locks` (`lists_locks`), each record that reads after the one
-    /// whose length shows it reached the end of the kernel's lock list return
-    /// is dropped, waiters and all, when its granted lock is one already read
-    /// (`procfs::locks::locks_capture_without_repeats`): such records are rows
-    /// the kernel prints again when the host adds a lock between two reads, at
-    /// moments the host decides. Any other record is kept. Those reads are still made,
-    /// through the recorder, until one returns 0, and the decision reads only
-    /// their recorded lengths and bytes, so a replay drops the same bytes.
-    async fn drain_procfs<G: Guest<Self>>(
+    /// One pass over the host file: read it from where its cursor is to EOF
+    /// through `scratch`, `chunk` bytes at a time, keeping the length of each
+    /// read that returned bytes.
+    async fn read_procfs_pass<G: Guest<Self>>(
         &self,
         guest: &mut G,
         call: syscalls::Read,
         scratch: AddrMut<'_, u8>,
         chunk: usize,
-        lists_locks: bool,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<crate::procfs::locks::ProcfsPass, Error> {
         const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 
         let capture = call.with_buf(Some(scratch)).with_len(chunk);
@@ -10539,22 +11775,170 @@ impl<T: RecordOrReplay> Detcore<T> {
             read_guest_exact(&guest.memory(), scratch, &mut contents[start..])?;
             reads.push(bytes_read);
         }
-        if lists_locks {
-            let kept =
-                crate::procfs::locks::locks_capture_without_repeats(&contents, &reads, chunk);
-            if kept.len() < contents.len() {
-                // Not INFO: whether the host moved a lock between the reads is
-                // host-timed, and INFO is compared between verified runs.
-                tracing::debug!(
-                    "[detcore] /proc/locks capture: dropped {} bytes of rows that reads after \
-                     the end of the kernel's list printed again (reads {:?})",
-                    contents.len() - kept.len(),
-                    reads
-                );
-                return Ok(kept);
+        Ok(crate::procfs::locks::ProcfsPass { contents, reads })
+    }
+
+    /// Read the host file to EOF through `scratch`, `chunk` bytes at a time.
+    ///
+    /// `/proc/locks` (`lists_locks`) is read in passes, each from offset 0,
+    /// until one stands ([`Self::locks_pass_verdict`]): the first pass of one
+    /// read stands; any other pass must show the guest none of its rows
+    /// twice, and, where it took several reads, what the pass before it
+    /// showed (a pass of one read stands without agreeing with it). The kernel
+    /// restarts its walk of the lock list at every read, so a lock the host
+    /// takes or releases between two reads makes a pass show a row twice or
+    /// skip one, at moments the host decides. After `LOCKS_CAPTURE_PASSES`
+    /// passes of which none stands the read is refused by name
+    /// ([`Self::refuse_procfs_read`]), as it is when a pass has to be taken
+    /// again and the descriptor cannot seek back to offset 0, or when the
+    /// rows of a pass cannot be decided. A descriptor refused for want of a
+    /// rewind is refused on every read after it
+    /// ([`Self::remember_capture_refusal`]). Every read of every pass, and
+    /// every rewind between two passes, is made through the recorder, until
+    /// a read returns 0, and each decision reads only the recorded lengths,
+    /// bytes and results and the lock ledger that the capture's caller decides
+    /// the guest's rows with, so a replay takes the same passes and ends the
+    /// capture where the recording did.
+    ///
+    /// In the pass that stands, each record that a read after the one whose
+    /// length shows it reached the end of the kernel's lock list returned is
+    /// dropped, waiters and all, when its granted lock is one already read
+    /// (`procfs::locks::locks_capture_without_repeats`). Any other record is
+    /// kept.
+    async fn drain_procfs<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::Read,
+        scratch: AddrMut<'_, u8>,
+        chunk: usize,
+        lists_locks: bool,
+    ) -> Result<Vec<u8>, Error> {
+        use crate::procfs::locks::LOCKS_CAPTURE_PASSES;
+        use crate::procfs::locks::PassVerdict;
+        use crate::procfs::locks::locks_capture_without_repeats;
+        use crate::procfs::locks::undecidable_locks_refusal;
+        use crate::procfs::locks::unrewindable_locks_refusal;
+        use crate::procfs::locks::unsettled_locks_refusal;
+
+        let mut pass = self.read_procfs_pass(guest, call, scratch, chunk).await?;
+        if !lists_locks {
+            return Ok(pass.contents);
+        }
+        let mut before = None;
+        let mut passes = 1;
+        loop {
+            match Self::locks_pass_verdict(guest, before.as_ref(), &pass).await {
+                PassVerdict::Stands => break,
+                PassVerdict::Undecidable(cause) => {
+                    let refusal = undecidable_locks_refusal(passes, &cause);
+                    return Err(self.refuse_procfs_read(guest, refusal).await);
+                }
+                PassVerdict::ReadAgain => {}
+            }
+            if passes == LOCKS_CAPTURE_PASSES {
+                let refusal = unsettled_locks_refusal(passes);
+                return Err(self.refuse_procfs_read(guest, refusal).await);
+            }
+            // Not INFO: whether the host moved a lock between the reads is
+            // host-timed, and INFO is compared between verified runs.
+            tracing::debug!(
+                "[detcore] /proc/locks capture: pass {passes} took {} reads and does not stand; \
+                 reading the file again",
+                pass.reads.len()
+            );
+            // Recorded, and a replay takes its result from the recording: a
+            // descriptor that could not seek ends the capture in a replay
+            // where it ended in the recording.
+            if !self.rewind_between_passes(guest, call.fd()).await? {
+                let refusal = unrewindable_locks_refusal(passes);
+                Self::remember_capture_refusal(guest, call.fd(), &refusal);
+                return Err(self.refuse_procfs_read(guest, refusal).await);
+            }
+            let next = self.read_procfs_pass(guest, call, scratch, chunk).await?;
+            before = Some(std::mem::replace(&mut pass, next));
+            passes += 1;
+        }
+        let kept = locks_capture_without_repeats(&pass.contents, &pass.reads, chunk);
+        if kept.len() < pass.contents.len() {
+            // Not INFO, for the reason above.
+            tracing::debug!(
+                "[detcore] /proc/locks capture: dropped {} bytes of rows that reads after \
+                 the end of the kernel's list printed again (reads {:?})",
+                pass.contents.len() - kept.len(),
+                pass.reads
+            );
+            return Ok(kept);
+        }
+        Ok(pass.contents)
+    }
+
+    /// What to do with `pass` over `/proc/locks`, given the pass `before` it
+    /// (`None` for the first): it stands, the file is read again, or the pass
+    /// cannot be decided (`procfs::locks::locks_pass_standing` says what its
+    /// bytes allow).
+    ///
+    /// The rows other processes own are not compared. An OFD lock prints its
+    /// row in every PID namespace, so on a busy host those rows change between
+    /// any two passes, and the capture's caller drops them from the file. Which
+    /// rows the guest owns is decided as the caller decides it, by the lock
+    /// ledger: for a pass that follows another always, to look for a row shown
+    /// twice, and for the pass before it only where the lines of the two
+    /// differ. Where the pass cannot be decided (rows that do not parse, a
+    /// ledger that cannot say whose a row is, an answer that does not fit the
+    /// rows) it is no list that can be checked, and the verdict says why, for
+    /// the read to be refused by name. Where only `before` cannot be decided,
+    /// the file is read again, for a pass that stands must have been
+    /// confirmed.
+    async fn locks_pass_verdict<G: Guest<Self>>(
+        guest: &mut G,
+        before: Option<&crate::procfs::locks::ProcfsPass>,
+        pass: &crate::procfs::locks::ProcfsPass,
+    ) -> crate::procfs::locks::PassVerdict {
+        use crate::procfs::locks::PassStanding;
+        use crate::procfs::locks::PassVerdict;
+        use crate::procfs::locks::locks_pass_standing;
+        use crate::procfs::locks::repeats_a_row;
+
+        match locks_pass_standing(before, pass) {
+            PassStanding::Stands => PassVerdict::Stands,
+            PassStanding::Unconfirmed => PassVerdict::ReadAgain,
+            PassStanding::Checked => match Self::guests_lock_lines(guest, pass).await {
+                Ok(lines) if repeats_a_row(&lines) => PassVerdict::ReadAgain,
+                Ok(_) => PassVerdict::Stands,
+                Err(cause) => PassVerdict::Undecidable(cause),
+            },
+            PassStanding::Compare { before, same_lines } => {
+                let later = match Self::guests_lock_lines(guest, pass).await {
+                    Ok(lines) => lines,
+                    Err(cause) => return PassVerdict::Undecidable(cause),
+                };
+                if repeats_a_row(&later) {
+                    return PassVerdict::ReadAgain;
+                }
+                if same_lines {
+                    return PassVerdict::Stands;
+                }
+                match Self::guests_lock_lines(guest, before).await {
+                    Ok(earlier) if earlier == later => PassVerdict::Stands,
+                    Ok(_) | Err(_) => PassVerdict::ReadAgain,
+                }
             }
         }
-        Ok(contents)
+    }
+
+    /// The lines of the rows of `pass` that the guest owns, without their
+    /// sequence numbers, as the capture's caller decides the rows to keep
+    /// (`crate::tool_global::guest_lock_rows`); the cause where the rows do
+    /// not parse or the ledger cannot decide.
+    async fn guests_lock_lines<G: Guest<Self>>(
+        guest: &mut G,
+        pass: &crate::procfs::locks::ProcfsPass,
+    ) -> Result<Vec<String>, String> {
+        let rows = crate::procfs::locks::lock_rows(&pass.contents)
+            .ok_or_else(|| "its rows do not parse as lock lines".to_owned())?;
+        let (kept, _model_rows) = crate::tool_global::guest_lock_rows(guest, rows).await?;
+        crate::procfs::locks::guest_lines(&pass.contents, &kept)
+            .ok_or_else(|| "the lock ledger's answer does not fit the rows of the pass".to_owned())
     }
 
     /// The procfs directory that the kernel beneath the backend names for
@@ -10582,23 +11966,36 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// hold the call's buffers, the call fails, the backend does not name the
     /// file, or the link does not fit in 256 bytes.
     async fn descriptor_kernel_link<G: Guest<Self>>(guest: &mut G, fd: RawFd) -> Option<PathBuf> {
+        Self::descriptor_link(guest, fd).await.flatten()
+    }
+
+    /// [`Self::descriptor_kernel_link`], telling its two kinds of `None`
+    /// apart: `None` where the backend reads the caller's links from its
+    /// `link_path` fact and names none for `fd` (an object the KVM executor
+    /// keeps itself), which says nothing about the descriptor; `Some(None)`
+    /// where the read itself fails (the guest stack scratch cannot hold the
+    /// call's buffers, the injected call fails, or the link does not fit in
+    /// 256 bytes); `Some(Some(link))`, the link.
+    async fn descriptor_link<G: Guest<Self>>(guest: &mut G, fd: RawFd) -> Option<Option<PathBuf>> {
         const LINK_CAPACITY: usize = 40;
         const TARGET_CAPACITY: usize = 256;
         if let Some(fact) = Self::own_descriptor_link_from_fact(guest, fd) {
-            return fact
-                .filter(|text| text.len() < TARGET_CAPACITY)
-                .map(|text| {
+            return fact.map(|text| {
+                (text.len() < TARGET_CAPACITY).then(|| {
                     PathBuf::from(
                         <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(text),
                     )
-                });
+                })
+            });
         }
         let mut stack = guest.stack().await;
         let link = stack.push(rendered_procfs::c_string::<LINK_CAPACITY>(
             format!("/proc/thread-self/fd/{fd}").as_bytes(),
         ));
         let target = stack.reserve::<[u8; TARGET_CAPACITY]>();
-        let stack_guard = stack.commit().ok()?;
+        let Ok(stack_guard) = stack.commit() else {
+            return Some(None);
+        };
         let length = guest
             .inject(
                 syscalls::Readlinkat::new()
@@ -10620,9 +12017,9 @@ impl<T: RecordOrReplay> Detcore<T> {
             _ => None,
         };
         drop(stack_guard);
-        Some(PathBuf::from(
-            <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(bytes?),
-        ))
+        Some(bytes.map(|bytes| {
+            PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(bytes))
+        }))
     }
 
     /// The device kind an open of `fd` reached, when it is a specific
@@ -10650,6 +12047,125 @@ impl<T: RecordOrReplay> Detcore<T> {
         } else {
             FdType::Regular
         })
+    }
+
+    /// The type of `fd`, a descriptor the kernel just opened for the guest
+    /// with `flags` and that `Self::add_opened_fd` registered as `fd_type`,
+    /// once the device it reached is known: an `open`, or `TIOCGPTPEER`,
+    /// which opens a pseudoterminal's slave as an `open` of `/dev/pts/N`
+    /// does (`ptm_open_peer`, drivers/tty/pty.c). One decision for both, so
+    /// the peer is the same `Pty` end the open would be.
+    ///
+    /// A `Regular` descriptor that can read ([`Self::opened_device_kind`];
+    /// an `O_PATH` one reads nothing and keeps its type) becomes:
+    /// - `Rng`, for one of Linux's random devices, whose reads Detcore
+    ///   answers from its own stream;
+    /// - `Pty`, for either end of a pseudoterminal pair. Left `Regular`, a
+    ///   blocking read would take the deterministic fill-the-buffer loop and
+    ///   wait in the kernel holding the scheduler turn; typed `Pty` it takes
+    ///   the streaming route a pipe takes. It is made physically nonblocking
+    ///   under the same gate as a pipe's ends. No guest-held mark: an opened
+    ///   master's fstat reports 5:2, so no device-number pairing with its
+    ///   slave exists to key one on soundly (a real index pairing needs
+    ///   TIOCGPTN plus a devpts-instance key); a pty pair therefore polls as
+    ///   an external-but-physically-nonblocking stream, which still yields
+    ///   the turn.
+    ///
+    /// The inner `Err` is the classifying `fstat`'s failure, which each
+    /// caller answers for its own call; the outer one is Detcore's record of
+    /// `fd`, which must hold it.
+    async fn classify_opened_device<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        fd: RawFd,
+        flags: OFlag,
+        fd_type: FdType,
+        stat: Option<&libc::stat>,
+    ) -> Result<Result<FdType, StatFailure>, Error> {
+        if fd_type != FdType::Regular || flags.contains(OFlag::O_PATH) {
+            return Ok(Ok(fd_type));
+        }
+        let kind = match self.opened_device_kind(guest, fd, stat).await {
+            Ok(kind) => kind,
+            Err(failure) => return Ok(Err(failure)),
+        };
+        Ok(Ok(match kind {
+            FdType::Rng => {
+                guest.thread_state().classify_random_device(fd)?;
+                FdType::Rng
+            }
+            FdType::Pty => {
+                guest
+                    .thread_state()
+                    .with_detfd(fd, |detfd| detfd.set_type(FdType::Pty))?;
+                if self.cfg.use_nonblocking_sockets()
+                    && !self.cfg.recordreplay_modes
+                    && !flags.contains(OFlag::O_NONBLOCK)
+                {
+                    match self.inject_physical_nonblocking(guest, fd).await {
+                        Ok(()) => self.maybe_set_nonblocking_fd(guest, fd),
+                        Err(errno) => tracing::warn!(
+                            "[detcore] pty fd {fd}: making it physically \
+                             nonblocking failed ({errno}); its blocking \
+                             transfers run outside the turn instead"
+                        ),
+                    }
+                }
+                FdType::Pty
+            }
+            _ => fd_type,
+        }))
+    }
+
+    /// Whether the task numbers in a link of a descriptor this guest thread
+    /// holds (`Self::descriptor_kernel_link`) are Detcore's, by the rule a `stat`
+    /// the kernel opened follows (`ProcfsFile::kernel_stat_task`): where the
+    /// guest's thread ids name host tasks, so the kernel numbers tasks as
+    /// Detcore does (`procfs_inode::guest_tids_name_host_tasks`: ptrace), or
+    /// where Detcore takes the kernel's numbers back to its own
+    /// (`Self::translates_procfs_numbers`: DBT outside a nested PID
+    /// namespace, a `chroot`, and record and replay). Not on KVM, whose guest
+    /// threads are not host tasks, nor on DBT in a nested PID namespace or
+    /// after a `chroot`: there they say nothing about Detcore's tasks.
+    fn link_numbers_are_detcores<G: Guest<Self>>(&self, guest: &G) -> bool {
+        let kernel_numbers_are_detcores = crate::procfs_inode::guest_tids_name_host_tasks(
+            &self.cfg.backend,
+            guest.thread_state().physical_tid,
+        );
+        kernel_numbers_are_detcores || Self::translates_procfs_numbers(guest)
+    }
+
+    /// `link`, the kernel's name for a descriptor this guest thread holds
+    /// (`Self::descriptor_kernel_link`), with the kernel's numbers of the
+    /// task it names taken back to the guest's where the two differ (DBT,
+    /// `Self::translates_procfs_numbers`), as
+    /// `Self::unrecorded_procfs_directory` takes back a directory's: its
+    /// `/proc/<pid>` and that one's `task/<tid>`
+    /// (`procfs_directory_task_positions`). `link` itself where the
+    /// numberings agree and for a name with no task number; `None` for a
+    /// number no task of the guest's holds.
+    async fn procfs_link_in_guest_numbers<G: Guest<Self>>(
+        guest: &mut G,
+        link: &Path,
+    ) -> Option<PathBuf> {
+        let positioned = Self::translates_procfs_numbers(guest)
+            .then(|| link.to_str().and_then(procfs_directory_task_positions))
+            .flatten()
+            .filter(|(_, positions)| !positions.is_empty());
+        let Some((mut names, positions)) = positioned else {
+            return Some(link.to_path_buf());
+        };
+        let kernel = positions
+            .iter()
+            .map(|position| names[*position].parse::<i32>().ok())
+            .collect::<Option<Vec<_>>>()?;
+        let translated = crate::tool_global::procfs_ids(guest, false, kernel).await;
+        for (position, number) in positions.iter().zip(translated) {
+            names[*position] = number?.to_string();
+        }
+        let mut path = PathBuf::from("/proc");
+        path.extend(names);
+        Some(path)
     }
 
     /// Whether the descriptor `fd` an open just returned is one of
@@ -10715,6 +12231,35 @@ impl<T: RecordOrReplay> Detcore<T> {
             )
         };
         Self::stat_with_fallback(guest, raw_fd, fstat, Some(self)).await
+    }
+
+    /// The error a call that opened `fd` reports when
+    /// [`Self::classify_opened_device`] could not take `fd`'s classifying
+    /// `fstat` (`failure`): one policy for every opener, `open` and
+    /// `TIOCGPTPEER` alike. Under record and replay, a buffer the guest's
+    /// address space could not provide was never recorded, and continuing
+    /// would consume a different event than the other run did, so the run
+    /// stops. Otherwise `fd` is closed ([`Self::close_unclassified`]), so the
+    /// guest never holds a descriptor Detcore could not classify, and the
+    /// call fails with the `fstat`'s errno, or with the close's refusal.
+    async fn unclassified_open_failure<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        fd: RawFd,
+        failure: StatFailure,
+    ) -> Error {
+        match failure {
+            StatFailure::Scratch(errno) if self.cfg.recordreplay_modes => {
+                Error::Tool(anyhow::anyhow!(
+                    "cannot classify fd {fd} under record and replay: no buffer \
+                     for its fstat ({errno})"
+                ))
+            }
+            failure => match self.close_unclassified(guest, fd).await {
+                Ok(()) => failure.errno().into(),
+                Err(error) => error,
+            },
+        }
     }
 
     /// Close descriptor `fd`, which an open just returned but Detcore could
@@ -10971,6 +12516,26 @@ impl<T: RecordOrReplay> Detcore<T> {
             self.sync_rendered_procfs_position(guest, fd).await?;
         }
         Ok(copied as i64)
+    }
+
+    /// Whether a write to `fd` at its file position is refused by name: a
+    /// process's `uid_map` or `gid_map` that reached this table without
+    /// joining an open file this process's Detcore models
+    /// (`DetFd::record_sequence_unknown`; `tool_local::kernel_record_file_link`
+    /// names id maps too), through a descriptor that can write. The position
+    /// a write meets is the open file's, which every holder shares and this
+    /// table cannot follow; a write the kernel took there would move it behind
+    /// the holder Detcore models, whose next read would then answer otherwise
+    /// than Linux.
+    fn refuses_unknown_id_map_write<G: Guest<Self>>(guest: &G, fd: RawFd) -> bool {
+        guest
+            .thread_state()
+            .with_detfd(fd, |detfd| {
+                detfd.record_sequence_unknown()
+                    && can_write(detfd.status_flags())
+                    && detfd.path().is_some_and(|path| names_id_map(&path))
+            })
+            .unwrap_or(false)
     }
 
     /// Whether an operation on `fd` must be refused because its open file's
@@ -11445,22 +13010,23 @@ impl<T: RecordOrReplay> Detcore<T> {
                 detfd.set_procfs_guest_numbers(numbers.clone())
             })?;
         }
-        let virtual_uptime_seconds = self.calculate_procfs_uptime(guest).await?;
+        let virtual_uptime = self.calculate_procfs_uptime(guest).await?;
         // A file Detcore renders at its first read: at the uptime an earlier
-        // read of the same open file took its snapshot at, which a process
-        // without Detcore's state of it (after `exec` or `fork` where the
-        // tool runs in each guest process) finds on the placeholder.
-        let virtual_uptime_seconds = match guest.thread_state().with_detfd(call.fd(), |detfd| {
+        // read of the same open file took its snapshot at, to the clock tick,
+        // which a process without Detcore's state of it (after `exec` or
+        // `fork` where the tool runs in each guest process) finds on the
+        // placeholder.
+        let virtual_uptime = match guest.thread_state().with_detfd(call.fd(), |detfd| {
             detfd
                 .procfs_rendered_at_first_read()
                 .then(|| detfd.procfs_rendered_path())
                 .flatten()
         })? {
             Some(path) => {
-                self.first_read_uptime(guest, call.fd(), path, virtual_uptime_seconds)
+                self.first_read_uptime(guest, call.fd(), path, virtual_uptime)
                     .await
             }
-            None => virtual_uptime_seconds,
+            None => virtual_uptime,
         };
         // Only `/proc/stat` renders btime. Computing it for every snapshot let
         // an unrepresentable boot instant refuse unrelated files such as
@@ -11476,6 +13042,73 @@ impl<T: RecordOrReplay> Detcore<T> {
         // TODO-HUMAN-REVIEW(PR-723): Review injected identity snapshot reads.
         let virtual_pid = guest.inject(syscalls::Getpid::new()).await? as i32;
         let virtual_ppid = guest.inject(syscalls::Getppid::new()).await? as i32;
+        // A `stat` the kernel opened (after `chroot`, under record and
+        // replay, in a nested PID namespace, through `..` or a symbolic link)
+        // shows the start Detcore records for the task its open bound, as
+        // Detcore's own rendering of that task's file does
+        // (`Self::rendered_task_stat`); 0 for a number no task of the table
+        // holds (Hermit's own init, which the model starts at the virtual
+        // boot instant). `self` and `thread-self` name the opener, bound at
+        // the open by Detcore's identity of it, never by the reader nor by
+        // the injected `virtual_pid`, which a nested PID namespace numbers its
+        // own way (`ProcfsFile::kernel_stat_task`). Where Detcore cannot name
+        // the task, the snapshot is the sanitizer's named refusal; a start
+        // beyond field 22's range fails this read with `EOVERFLOW`, as
+        // Detcore's own rendering does (`Self::stat_start_ticks`).
+        let kernel_numbers_are_detcores = crate::procfs_inode::guest_tids_name_host_tasks(
+            &self.cfg.backend,
+            guest.thread_state().physical_tid,
+        );
+        let kernel_stat_task = guest.thread_state().with_detfd(call.fd(), |detfd| {
+            detfd.procfs_kernel_stat_task(&contents, kernel_numbers_are_detcores)
+        })?;
+        let kernel_stat_facts = match kernel_stat_task {
+            Some(Ok(task)) if task > 0 => Some(
+                crate::tool_global::task_stat_facts(
+                    guest,
+                    crate::procfs::BoundTask {
+                        process: task,
+                        thread: None,
+                    },
+                )
+                .await,
+            ),
+            _ => None,
+        };
+        let kernel_stat_start_ticks = match (kernel_stat_task, &kernel_stat_facts) {
+            (Some(Ok(_)), Some(facts)) => Some(Ok(self.stat_start_ticks(facts.start)?)),
+            (Some(Ok(_)), None) => Some(Ok(0)),
+            (Some(Err(why)), _) => Some(Err(why.to_string())),
+            (None, _) => None,
+        };
+        // And its parent (field 4) where a process other than the bound
+        // task's reads it: the bound task's current parent, which the kernel
+        // took from its `real_parent` for this read, numbered as the bound
+        // task's own `getppid` answers (in its own PID namespace, 0 for a
+        // parent outside it). A reader of the bound task's own process (the
+        // process itself for `/proc/self/stat`, the thread's process, as
+        // Detcore's facts name it, for `/proc/thread-self/stat`) has that
+        // parent at this read in its own `virtual_ppid`.
+        let reader_process = self.own_detpid(guest);
+        let kernel_stat_parent = match guest.thread_state().with_detfd(call.fd(), |detfd| {
+            detfd.procfs_kernel_stat_parent(&contents, kernel_numbers_are_detcores)
+        })? {
+            Some((task, parent)) => {
+                let process = kernel_stat_facts
+                    .as_ref()
+                    .and_then(|facts| facts.process)
+                    .map_or(task, crate::types::DetTid::from_raw);
+                if process == reader_process {
+                    None
+                } else {
+                    Some(match parent {
+                        Ok(parent) => Self::kernel_stat_parent(guest, task, parent).await,
+                        Err(why) => Err(why.to_string()),
+                    })
+                }
+            }
+            None => None,
+        };
         let virtual_pty_count = guest.thread_state().count_open_files_at_paths(&[
             std::path::Path::new("/dev/ptmx"),
             std::path::Path::new("/dev/pts/ptmx"),
@@ -12039,7 +13672,9 @@ impl<T: RecordOrReplay> Detcore<T> {
                 ProcfsSnapshotContext {
                     mapping_identities: mapping_identities.clone(),
                     mountinfo: mountinfo.clone(),
-                    virtual_uptime_seconds,
+                    virtual_uptime,
+                    kernel_stat_start_ticks: kernel_stat_start_ticks.clone(),
+                    kernel_stat_parent: kernel_stat_parent.clone(),
                     virtual_boot_time_seconds,
                     virtual_realtime_seconds,
                     virtual_pid,
@@ -12092,19 +13727,31 @@ impl<T: RecordOrReplay> Detcore<T> {
             .thread_state()
             .with_detfd(fd, |detfd| detfd.procfs_sanitize_refusal())?
         {
-            if self.cfg.panic_on_unsupported_syscalls {
-                crate::syscalls::helpers::report_refusal_reason(true, &reason);
-                crate::tool_global::report_policy_refusal(guest, reason).await;
-                crate::tool_global::unrecoverable_shutdown(
-                    guest,
-                    detcore_model::HERMIT_POLICY_REFUSAL_EXIT,
-                )
-                .await;
-            }
-            crate::syscalls::helpers::report_refusal_reason(false, &reason);
-            return Err(Errno::EIO.into());
+            return Err(self.refuse_procfs_operation(guest, reason).await);
         }
         Ok(())
+    }
+
+    /// Refuse an operation on a procfs file by the name `reason`: strict mode
+    /// stops the run with the named policy refusal; where the run allows
+    /// unsupported operations, the operation fails with `EIO` after printing
+    /// the same named message. The error to return.
+    async fn refuse_procfs_operation<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        reason: String,
+    ) -> Error {
+        if self.cfg.panic_on_unsupported_syscalls {
+            crate::syscalls::helpers::report_refusal_reason(true, &reason);
+            crate::tool_global::report_policy_refusal(guest, reason).await;
+            crate::tool_global::unrecoverable_shutdown(
+                guest,
+                detcore_model::HERMIT_POLICY_REFUSAL_EXIT,
+            )
+            .await;
+        }
+        crate::syscalls::helpers::report_refusal_reason(false, &reason);
+        Errno::EIO.into()
     }
 
     /// The inode number a descriptor's fdinfo shows for descriptor
@@ -12318,7 +13965,10 @@ impl<T: RecordOrReplay> Detcore<T> {
         let unique = statx_requested_mask(call) & STATX_MNT_ID_UNIQUE != 0;
         self.fill_statx_mount_id(guest, &mut statx, raw_mount_id, unique)
             .await;
-        guest.memory().write_value(statptr.0, &statx)?;
+        guest.memory().write_value(
+            statptr.0.cast::<crate::guest_abi::GuestStatx>(),
+            &crate::guest_abi::GuestStatx::from(&statx),
+        )?;
         Ok(0)
     }
 
@@ -12401,6 +14051,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         call: syscalls::Read,
     ) -> Result<i64, Error> {
+        if Self::proc_mem_unreadable(guest, call.fd()) {
+            return Err(Errno::EBADF.into());
+        }
         if Self::refuses_unknown_record_sequence(guest, call.fd(), false) {
             return self
                 .refuse_unknown_record_sequence(guest, Sysno::read, call.fd())
@@ -12485,6 +14138,23 @@ impl<T: RecordOrReplay> Detcore<T> {
                 call.len(),
             )?;
         }
+        // A process's id map reads through its iterator, over the map as it
+        // is now (`Self::read_id_map`), after `vfs_read`'s checks: access and
+        // destination (above), and the range (`rw_verify_area`).
+        if serves_procfs_snapshot
+            && guest
+                .thread_state()
+                .with_detfd(call.fd(), |detfd| detfd.procfs_is_id_map())?
+        {
+            let cursor = guest.thread_state().with_detfd(call.fd(), |detfd| {
+                detfd.procfs_position().map_or(0, |(offset, _)| offset)
+            })?;
+            verify_procfs_read_range(cursor, call.len())?;
+            let address = call.buf().map_or(0, |buf| buf.as_raw());
+            return self
+                .read_id_map(guest, call.fd(), &[(address, call.len())], None)
+                .await;
+        }
         // A rendered per-process file runs its record's `show` where the read
         // does not continue the record's sequence: at the cursor 0, and
         // after a `pread` or a `preadv` moved the sequence, the shared cursor
@@ -12513,10 +14183,10 @@ impl<T: RecordOrReplay> Detcore<T> {
             None
         };
         // A task's `schedstat` shows the runtime anew at a read at 0
-        // (`ProcfsFile::drop_schedstat_snapshot_for_read_at`).
+        // (`ProcfsFile::drop_snapshot_for_read_at`).
         guest.thread_state().with_detfd(call.fd(), |detfd| {
             let cursor = detfd.procfs_position().map_or(0, |(offset, _)| offset);
-            detfd.procfs_drop_schedstat_snapshot_for_read_at(cursor as u64)
+            detfd.procfs_drop_snapshot_for_read_at(cursor as u64)
         })?;
         // A refusal recorded by an earlier read of this description
         // refuses this read too, before any bytes are taken.
@@ -12611,6 +14281,12 @@ impl<T: RecordOrReplay> Detcore<T> {
                 self.read_signalfd_per_record(guest, call).await
             }
             FdType::Signalfd => self.read_signalfd(guest, call, true).await,
+            // A write-served procfs `mem` file reads through the kernel's
+            // read-only descriptor of the same file: guest memory, which
+            // replay reproduces, so the read is recorded and replayed as any
+            // other (never the regular-file fill loop: a short read of `mem`
+            // stops at an unmapped page, as Linux's `mem_rw` does).
+            FdType::ProcMem => Ok(self.record_or_replay(guest, call).await?),
             FdType::Timerfd => {
                 trace!("Possibly blocking read call on timerfd {}", call.fd());
                 // Expirations up to this thread's virtual now make the host
@@ -12838,6 +14514,15 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         call: syscalls::Pread64,
     ) -> Result<i64, Error> {
+        if Self::proc_mem_unreadable(guest, call.fd()) {
+            // `ksys_pread64`: a negative offset first, then `vfs_read`.
+            return Err(if call.offset() < 0 {
+                Errno::EINVAL
+            } else {
+                Errno::EBADF
+            }
+            .into());
+        }
         if Self::refuses_unknown_record_sequence(guest, call.fd(), false) {
             return self
                 .refuse_unknown_record_sequence(guest, Sysno::pread64, call.fd())
@@ -12897,6 +14582,18 @@ impl<T: RecordOrReplay> Detcore<T> {
                 call.len(),
             )?;
         }
+        // A process's id map, as for `read`; the file position stays.
+        if serves_procfs_snapshot
+            && guest
+                .thread_state()
+                .with_detfd(call.fd(), |detfd| detfd.procfs_is_id_map())?
+        {
+            verify_procfs_read_range(offset, call.len())?;
+            let address = call.buf().map_or(0, |buf| buf.as_raw());
+            return self
+                .read_id_map(guest, call.fd(), &[(address, call.len())], Some(offset))
+                .await;
+        }
         // A rendered per-process file runs its record's `show` where the read
         // does not continue the record's sequence: a `pread` at 0, and one
         // elsewhere than where the sequence is, whatever the shared cursor
@@ -12913,9 +14610,9 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
         }
         // A task's `schedstat` shows the runtime anew at a read at 0
-        // (`ProcfsFile::drop_schedstat_snapshot_for_read_at`).
+        // (`ProcfsFile::drop_snapshot_for_read_at`).
         guest.thread_state().with_detfd(call.fd(), |detfd| {
-            detfd.procfs_drop_schedstat_snapshot_for_read_at(offset as u64)
+            detfd.procfs_drop_snapshot_for_read_at(offset as u64)
         })?;
         // A refusal recorded by an earlier read of this description
         // refuses this read too, before any bytes are taken.
@@ -13066,6 +14763,14 @@ impl<T: RecordOrReplay> Detcore<T> {
         if let Some(id) = Self::procfs_sequence_to_take(guest, call.fd()) {
             return self.lseek_with_shared_sequence(guest, call, id).await;
         }
+        // A process's id map seeks through its iterator (`Self::seek_id_map`).
+        if guest
+            .thread_state()
+            .with_detfd(call.fd(), |detfd| detfd.procfs_is_id_map())
+            .unwrap_or(false)
+        {
+            return self.seek_id_map(guest, call).await;
+        }
         let timer_slack_binding = self.timer_slack_binding(guest, call.fd())?;
         // A seek must not move the position under a `getdents` that is
         // reading or serving this open file's directory.
@@ -13123,7 +14828,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 })
             })??;
             self.move_directory_kernel_position(guest, call.fd() as RawFd, target)
-                .await;
+                .await?;
             return Ok(result);
         }
         let Some((current, snapshot_len)) = procfs_position else {
@@ -13175,7 +14880,9 @@ impl<T: RecordOrReplay> Detcore<T> {
             {
                 return Err(Errno::EINVAL.into());
             }
-            let position = self.record_or_replay(guest, call).await?;
+            let position = self
+                .record_or_replay_preserving_tool_errors(guest, call)
+                .await?;
             if host_order && position == 0 {
                 // Back at the start, the next `getdents` can read the whole
                 // directory again and serve it as a sorted stream.
@@ -13439,14 +15146,14 @@ impl<T: RecordOrReplay> Detcore<T> {
         result: i64,
     ) -> Result<i64, Error> {
         let sought = self
-            .record_or_replay(
+            .record_or_replay_or_tool_failure(
                 guest,
                 syscalls::Lseek::new()
                     .with_fd(fd)
                     .with_offset(result)
                     .with_whence(Whence::SEEK_SET),
             )
-            .await;
+            .await?;
         match sought {
             Ok(position) => {
                 let position_usize = usize::try_from(position).unwrap_or(new_offset);
@@ -13640,6 +15347,359 @@ impl<T: RecordOrReplay> Detcore<T> {
         result
     }
 
+    /// Before a write to a process's `uid_map` or `gid_map`
+    /// (`ProcfsFile::is_id_map`), move the kernel's file position to
+    /// Detcore's cursor, so that `map_write` meets the position the guest's
+    /// reads and seeks left, as Linux's would: a write anywhere but at 0 is
+    /// EINVAL, and a second write at 0 EPERM (kernel/user_namespace.c:946-948
+    /// and 978-981 at v7.3). Detcore serves the file's reads from captures
+    /// (`Self::read_id_map`), which leave the kernel's position wherever they
+    /// stopped. An injected `lseek` (`Self::move_id_map_kernel_position`),
+    /// made again where a signal stopped it before it ran; should it fail
+    /// otherwise, the write fails with it rather than meet a position the
+    /// guest never chose.
+    /// A description whose copies cannot follow one iterator is refused by
+    /// name first (`ProcfsFile::sanitize_refusal`). Whether `fd` is such a
+    /// file.
+    async fn sync_id_map_position<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        fd: RawFd,
+    ) -> Result<bool, Error> {
+        let is_id_map = guest
+            .thread_state()
+            .with_detfd(fd, |detfd| detfd.procfs_is_id_map())
+            .unwrap_or(false);
+        if !is_id_map {
+            return Ok(false);
+        }
+        self.procfs_sanitize_refusal_gate(guest, fd).await?;
+        self.move_id_map_kernel_position(guest, fd).await?;
+        Ok(true)
+    }
+
+    /// Move the kernel's file position of the process's `uid_map` or
+    /// `gid_map` that `fd` opens to Detcore's file position
+    /// (`DetFd::procfs_id_map_offset`), with an injected `lseek`, which
+    /// `seq_lseek` takes at any position that is not negative (it
+    /// `traverse`s past the end of a short map). Detcore's captures of the
+    /// file leave the kernel's position where they stopped. The kernel's
+    /// position is what a write meets, what `/proc/<pid>/fdinfo/<fd>` shows
+    /// (`pos:`), and where another process's copy of the descriptor that
+    /// Detcore does not model reads from (one received over `SCM_RIGHTS`
+    /// where the tool runs in each guest process, or kept across an `exec`
+    /// that rebuilds the table). So each read and seek puts it back
+    /// (`Self::read_id_map`, `Self::seek_id_map`), and each write moves it
+    /// first (`Self::sync_id_map_position`). An injection that a signal stops
+    /// before it runs is made again (`Guest::inject_with_retry`, as the
+    /// capture's own rewind is), so a stopped `lseek` is never taken for one
+    /// that ran. Nothing for any other file.
+    async fn move_id_map_kernel_position<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        fd: RawFd,
+    ) -> Result<(), Errno> {
+        let Some(offset) = guest
+            .thread_state()
+            .with_detfd(fd, |detfd| detfd.procfs_id_map_offset())
+            .ok()
+            .flatten()
+        else {
+            return Ok(());
+        };
+        guest
+            .inject_with_retry(Syscall::Lseek(
+                syscalls::Lseek::new()
+                    .with_fd(fd)
+                    .with_offset(offset as libc::off_t)
+                    .with_whence(syscalls::Whence::SEEK_SET),
+            ))
+            .await?;
+        Ok(())
+    }
+
+    /// [`Self::move_id_map_kernel_position`] after a read, a seek or a
+    /// capture: where the kernel's position cannot follow Detcore's even
+    /// when the injection is made again, a tool error that names the
+    /// descriptor. Detcore would otherwise go on with a kernel position
+    /// fdinfo and other holders of the descriptor see wrongly, which no guest
+    /// call can repair.
+    async fn keep_id_map_kernel_position<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        fd: RawFd,
+    ) -> Result<(), Error> {
+        self.move_id_map_kernel_position(guest, fd)
+            .await
+            .map_err(|errno| {
+                Error::Tool(anyhow::anyhow!(
+                    "the kernel's file position of uid_map or gid_map descriptor {fd} cannot \
+                     follow Detcore's: the injected lseek failed with {errno}"
+                ))
+            })
+    }
+
+    /// After a write to a process's `uid_map` or `gid_map` that met Detcore's
+    /// cursor (`Self::sync_id_map_position`): where the kernel took bytes, the
+    /// cursor moves as Linux's does (`ProcfsFile::note_id_map_written`). A
+    /// write of no bytes leaves it where it was: Linux answers a vector of no
+    /// bytes 0 before any `map_write` and leaves the position alone
+    /// (`vfs_writev`, fs/read_write.c:1048-1050 at v7.3).
+    fn note_id_map_write<G: Guest<Self>>(guest: &mut G, fd: RawFd, result: &Result<i64, Error>) {
+        if let Ok(written) = result
+            && let Some(written) = usize::try_from(*written)
+                .ok()
+                .and_then(std::num::NonZeroUsize::new)
+        {
+            // A descriptor closed under the write has no cursor to move.
+            let _ = guest
+                .thread_state()
+                .with_detfd(fd, |detfd| detfd.note_procfs_id_map_written(written));
+        }
+    }
+
+    /// The records of the process's `uid_map` or `gid_map` that `fd` reads,
+    /// as the map's `show` renders them now, in the view its open bound: a
+    /// new capture of the kernel's file by the one snapshot initializer
+    /// (`Self::initialize_procfs_snapshot`), taken for every read and for
+    /// every seek that traverses, as Linux's `start` and `next` read the
+    /// map's extent count each time (`procfs::seq_file`). Through a
+    /// descriptor that can read. The capture rewinds the kernel's position
+    /// and may leave it anywhere, at the end of the file or, where the
+    /// capture fails after its rewind, at 0. So the kernel's position goes
+    /// back to Detcore's file position whether the capture succeeded or not
+    /// (`Self::keep_id_map_kernel_position`). A restore that cannot run is a
+    /// tool error that names the descriptor, even after a failed capture;
+    /// otherwise a failed capture returns its own error, as a failed Linux
+    /// read leaves the position where it was.
+    async fn id_map_records<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        fd: RawFd,
+    ) -> Result<Vec<u8>, Error> {
+        let captured = self
+            .initialize_procfs_snapshot(guest, syscalls::Read::new().with_fd(fd))
+            .await;
+        let kept = self.keep_id_map_kernel_position(guest, fd).await;
+        // A restore that could not run is the tool's own failure, and names
+        // the descriptor whatever the capture did; then the capture's error.
+        kept?;
+        captured?;
+        Ok(guest
+            .thread_state()
+            .with_detfd(fd, |detfd| detfd.take_procfs_id_map_records())?
+            .unwrap_or_default())
+    }
+
+    /// A read of a process's `uid_map` or `gid_map` into `vectors`, each an
+    /// address and a length, at `position`, or at the file position, which
+    /// the read moves. Linux's file has a plain `read`, `seq_read`, which
+    /// `do_loop_readv_writev` calls once per vector, in order, at the
+    /// advancing position, stopping at the first that copies less than its
+    /// length (fs/read_write.c at v7.3); each runs `seq_read_iter` with the
+    /// description's iterator (`seq_file::SeqCursor::read`), over the map's
+    /// records as its `show` renders them now (`Self::id_map_records`). A
+    /// fault before any byte is copied is EFAULT, after the iterator moved as
+    /// Linux's does. The kernel's position ends where Detcore's file position
+    /// is, as fdinfo shows it (`Self::keep_id_map_kernel_position`). Called
+    /// after `vfs_read`'s or `vfs_readv`'s checks of the descriptor's access,
+    /// the destination, the range and the flags. A description whose copies
+    /// cannot follow one iterator is refused by name
+    /// (`ProcfsFile::sanitize_refusal`), and so is a read that would leave an
+    /// iterator a fork shares where the shared sequence cannot carry it
+    /// (`seq_file::SeqCursor::read_leaves_unshared`).
+    async fn read_id_map<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        fd: RawFd,
+        vectors: &[(usize, usize)],
+        position: Option<usize>,
+    ) -> Result<i64, Error> {
+        self.procfs_sanitize_refusal_gate(guest, fd).await?;
+        let rendered = self.id_map_records(guest, fd).await?;
+        let (mut cursor, offset, shared) = guest
+            .thread_state()
+            .with_detfd(fd, |detfd| detfd.procfs_id_map_read_state())?
+            .expect("an id map's read found no id map");
+        let start = position.unwrap_or(offset);
+        let wanted = vectors.iter().map(|(_, len)| *len).sum::<usize>();
+        if shared && cursor.read_leaves_unshared(&rendered, start, wanted) {
+            let reason = crate::procfs::id_map_unshared_refusal("a read would continue it");
+            return Err(self.refuse_procfs_operation(guest, reason).await);
+        }
+        let mut total = 0_usize;
+        let mut fault = None;
+        let mut tool_failure = None;
+        for &(base, len) in vectors {
+            let mut written = 0_usize;
+            let result = cursor.read(&rendered, start + total, len, |bytes| {
+                let destination = base.checked_add(written).and_then(AddrMut::<u8>::from_raw);
+                match copy_procfs_output(&mut guest.memory(), destination, bytes) {
+                    Ok(copied) => {
+                        written += copied;
+                        copied
+                    }
+                    Err(Error::Errno(Errno::EFAULT)) => 0,
+                    Err(error) => {
+                        tool_failure = Some(error);
+                        0
+                    }
+                }
+            });
+            if tool_failure.is_some() {
+                break;
+            }
+            match result {
+                Ok(copied) => {
+                    total += copied;
+                    if copied != len {
+                        break;
+                    }
+                }
+                Err(errno) => {
+                    if total == 0 {
+                        fault = Some(errno);
+                    }
+                    break;
+                }
+            }
+        }
+        // A backend's failure to write is the tool's, and commits nothing.
+        if let Some(error) = tool_failure {
+            return Err(error);
+        }
+        let end = position.is_none().then_some(start + total);
+        guest.thread_state().with_detfd(fd, |detfd| {
+            detfd.note_procfs_id_map_read(cursor.clone(), end)
+        })?;
+        // A read at the file position moved it: so does the kernel's, which
+        // fdinfo shows (`Self::keep_id_map_kernel_position`).
+        if end.is_some() {
+            self.keep_id_map_kernel_position(guest, fd).await?;
+        }
+        match fault {
+            Some(errno) => Err(errno.into()),
+            None => Ok(total as i64),
+        }
+    }
+
+    /// SYS_lseek of a process's `uid_map` or `gid_map`: Linux's `seq_lseek`
+    /// (fs/seq_file.c:309-342 at v7.3), from Detcore's file position, never
+    /// from the kernel file's, which Detcore's captures move. SEEK_SET, or
+    /// SEEK_CUR from the position; any other whence, and a negative result,
+    /// is EINVAL, and an `O_PATH` descriptor has no position (EBADF). A seek
+    /// anywhere but where the iterator is traverses there, at the seek, over
+    /// the map as it is then (`Self::id_map_records`), so a read after the
+    /// map is written continues what the seek found. Through a descriptor
+    /// that cannot read, no read ever sees the iterator, which traverses no
+    /// records. The kernel's position then follows Detcore's, as fdinfo
+    /// shows it (`Self::keep_id_map_kernel_position`). A description whose
+    /// copies cannot follow one iterator is refused by name
+    /// (`ProcfsFile::sanitize_refusal`).
+    async fn seek_id_map<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::Lseek,
+    ) -> Result<i64, Error> {
+        let fd = call.fd();
+        let (status_flags, current) = guest.thread_state().with_detfd(fd, |detfd| {
+            (
+                detfd.status_flags(),
+                detfd.procfs_position().map_or(0, |(offset, _)| offset),
+            )
+        })?;
+        if status_flags & libc::O_PATH != 0 {
+            return Err(Errno::EBADF.into());
+        }
+        self.procfs_sanitize_refusal_gate(guest, fd).await?;
+        let offset =
+            rendered_procfs_seek(RenderedSeek::SeqFile, call.whence(), call.offset(), current)?;
+        let result = i64::try_from(offset).map_err(|_| Errno::EINVAL)?;
+        let traverses = guest
+            .thread_state()
+            .with_detfd(fd, |detfd| detfd.procfs_id_map_seek_traverses(offset))?;
+        let rendered = if traverses && can_read(status_flags) {
+            self.id_map_records(guest, fd).await?
+        } else {
+            Vec::new()
+        };
+        guest
+            .thread_state()
+            .with_detfd(fd, |detfd| detfd.seek_procfs_id_map(&rendered, offset))?;
+        // The kernel's position follows, as fdinfo shows it
+        // (`Self::keep_id_map_kernel_position`).
+        self.keep_id_map_kernel_position(guest, fd).await?;
+        Ok(result)
+    }
+
+    /// [`Self::procfs_sequence_to_take`], for a process's `uid_map` or
+    /// `gid_map` alone: of the per-process files whose sequence a fork
+    /// shares, the one a write moves the position of (`map_write` sets
+    /// `*ppos`, kernel/user_namespace.c:1104 at v7.3), so its writes take and
+    /// store the shared sequence as its reads and seeks do.
+    fn id_map_sequence_to_take<G: Guest<Self>>(guest: &G, fd: RawFd) -> Option<OpenFileId> {
+        let id = Self::procfs_sequence_to_take(guest, fd)?;
+        guest
+            .thread_state()
+            .with_detfd(fd, |detfd| detfd.procfs_is_id_map())
+            .ok()?
+            .then_some(id)
+    }
+
+    /// SYS_write of a process's `uid_map` or `gid_map` whose sequence a fork
+    /// shares, description `id` (`Self::id_map_sequence_to_take`):
+    /// [`Self::handle_write`] with the sequence taken from Detcore's global
+    /// state and stored back (`Self::take_procfs_sequence`).
+    #[allow(clippy::type_complexity)]
+    fn write_with_shared_sequence<'a, G: Guest<Self>>(
+        &'a self,
+        guest: &'a mut G,
+        call: syscalls::Write,
+        id: OpenFileId,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<i64, Error>> + Send + 'a>> {
+        Box::pin(async move {
+            self.take_procfs_sequence(guest, call.fd(), id).await;
+            let result = self.handle_write(guest, call).await;
+            self.store_procfs_sequence(guest, call.fd(), id).await;
+            result
+        })
+    }
+
+    /// SYS_writev of a process's `uid_map` or `gid_map` whose sequence a fork
+    /// shares, as [`Self::write_with_shared_sequence`].
+    #[allow(clippy::type_complexity)]
+    fn writev_with_shared_sequence<'a, G: Guest<Self>>(
+        &'a self,
+        guest: &'a mut G,
+        call: syscalls::Writev,
+        id: OpenFileId,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<i64, Error>> + Send + 'a>> {
+        Box::pin(async move {
+            self.take_procfs_sequence(guest, call.fd(), id).await;
+            let result = self.handle_writev(guest, call).await;
+            self.store_procfs_sequence(guest, call.fd(), id).await;
+            result
+        })
+    }
+
+    /// SYS_pwritev2 at the file position (-1) of a process's `uid_map` or
+    /// `gid_map` whose sequence a fork shares, as
+    /// [`Self::write_with_shared_sequence`].
+    #[allow(clippy::type_complexity)]
+    fn pwritev2_with_shared_sequence<'a, G: Guest<Self>>(
+        &'a self,
+        guest: &'a mut G,
+        call: syscalls::Pwritev2,
+        id: OpenFileId,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<i64, Error>> + Send + 'a>> {
+        Box::pin(async move {
+            self.take_procfs_sequence(guest, call.fd(), id).await;
+            let result = self.handle_pwritev2(guest, call).await;
+            self.store_procfs_sequence(guest, call.fd(), id).await;
+            result
+        })
+    }
+
     /// SYS_write system call.
     pub async fn handle_write<G: Guest<Self>>(
         &self,
@@ -13656,9 +15716,43 @@ impl<T: RecordOrReplay> Detcore<T> {
         if let Some(refused) = super::helpers::kernel_run_entry_refusal(guest)? {
             return Err(refused);
         }
+        // A process's id map received without its open file: refused by name
+        // (`Self::refuses_unknown_id_map_write`).
+        if Self::refuses_unknown_id_map_write(guest, call.fd()) {
+            return self
+                .refuse_unknown_record_sequence(guest, Sysno::write, call.fd())
+                .await;
+        }
+        // A process's id map whose sequence a fork shares: the position the
+        // write must meet is the shared one (`Self::id_map_sequence_to_take`).
+        if let Some(id) = Self::id_map_sequence_to_take(guest, call.fd()) {
+            return self.write_with_shared_sequence(guest, call, id).await;
+        }
         if self.timer_slack_binding(guest, call.fd())?.is_some() {
             return self
                 .write_timer_slack(guest, call.fd(), call.buf(), call.len())
+                .await;
+        }
+        if let Some(target) = Self::proc_mem_write_target(guest, call.fd()) {
+            // `vfs_write` refuses a descriptor without write access before
+            // anything else, then checks the buffer (`access_ok`).
+            let target = target?;
+            let base = call.buf().map_or(0, |buf| buf.as_raw());
+            validate_user_range(
+                || crate::iovecs::UserAddressLimit::from_query(guest.user_address_limit()),
+                base,
+                call.len(),
+            )?;
+            return self
+                .serve_proc_mem_write(
+                    guest,
+                    Sysno::write,
+                    call.fd(),
+                    target,
+                    &[(base, call.len())],
+                    None,
+                    0,
+                )
                 .await;
         }
         if self.audit_send_outside_turn(guest, call.fd(), call) {
@@ -13726,6 +15820,16 @@ impl<T: RecordOrReplay> Detcore<T> {
         // the completion helper below. A physically blocking fd instead uses the original
         // synchronous path: treating an internal pipe as BlockingExternalIO would assume the
         // writer and reader were independent and could deadlock the scheduler.
+        // A process's id map takes a write at the position the guest's reads
+        // and seeks left (`Self::sync_id_map_position`), in this turn, under
+        // the resource just taken.
+        let id_map = match self.sync_id_map_position(guest, call.fd()).await {
+            Ok(id_map) => id_map,
+            Err(error) => {
+                resource_release_all(guest).await;
+                return Err(error);
+            }
+        };
         let res = if physically_nonblocking && fd_type == FdType::Pipe && !logically_nonblocking {
             self.execute_blocking_pipe_write(guest, call, open_file_id)
                 .await
@@ -13787,7 +15891,396 @@ impl<T: RecordOrReplay> Detcore<T> {
         };
 
         resource_release_all(guest).await;
+        if id_map {
+            Self::note_id_map_write(guest, call.fd(), &res);
+        }
         res
+    }
+
+    /// Whether Detcore serves a write-open of the opener's own procfs `mem`
+    /// file that a read-only `/proc` refused, and the writes through it:
+    /// where the host forces such a write (`Config::proc_mem_force`, which
+    /// Hermit's outer process probed before the run, or which a replay takes
+    /// from its recording) and the backend has a forced write to guest memory
+    /// (`MemoryAccess::write_forced`, asked with an empty write, which a
+    /// backend without one refuses with ENOSYS and one with it answers
+    /// without touching memory). Both are fixed before the run or by the
+    /// backend, so a recording and its replay decide alike; a replay whose
+    /// recording served, on a backend without a forced write, is refused by
+    /// name.
+    fn proc_mem_write_service<G: Guest<Self>>(guest: &mut G) -> ProcMemWriteService {
+        let force = guest.config().proc_mem_force.clone();
+        if !force.serves() {
+            return ProcMemWriteService::NotServed(force.describe());
+        }
+        // The forced write reads a partly covered word and writes it back
+        // with the guest's bytes, on a page without user write access only
+        // (`serve_proc_mem_write`). Only a sequentialized run keeps another
+        // guest thread from making that page writable and storing into the
+        // word between the two, a store Linux's byte copy would keep
+        // (the scheduler commits no other turn until the thread files its
+        // next request; detcore/src/resources.rs). Record and replay always
+        // sequentialize.
+        if !guest.config().sequentialize_threads {
+            return ProcMemWriteService::NotServed(
+                "the run does not sequentialize threads, so another guest thread could store \
+                 into a word between the forced write's read and write of it"
+                    .to_owned(),
+            );
+        }
+        // Any nonzero address: an empty write does not inspect it. A served
+        // write needs both the forced write and the permission-respecting
+        // one it tries first on each page (`serve_proc_mem_write`).
+        let capable = AddrMut::<u8>::from_raw(0x1000).is_some_and(|at| {
+            guest.memory().write_forced(at, &[]).is_ok()
+                && guest.memory().write_with_user_access(at, &[]).is_ok()
+        });
+        match (capable, guest.config().replaying) {
+            (true, _) => ProcMemWriteService::Served,
+            (false, true) => ProcMemWriteService::Refused(
+                "the recording served this write-open of /proc mem on a read-only /proc, and this \
+                 replay's backend lacks a forced or a permission-respecting write to guest memory \
+                 (MemoryAccess::write_forced, write_with_user_access)"
+                    .to_owned(),
+            ),
+            (false, false) => ProcMemWriteService::NotServed(
+                "the backend lacks a forced or a permission-respecting write to guest memory \
+                 (MemoryAccess::write_forced, write_with_user_access)"
+                    .to_owned(),
+            ),
+        }
+    }
+
+    /// Whether `fd` is a write-served procfs `mem` file
+    /// ([`FdType::ProcMem`]) the guest opened without read access: write-only,
+    /// or with access mode 3 (`O_RDWR | O_WRONLY`), to which Linux's
+    /// `OPEN_FMODE` gives neither read nor write access. Its kernel
+    /// descriptor is the read-only open, which would answer a read, where
+    /// Linux's `vfs_read` and `vfs_readv` refuse a descriptor without read
+    /// access with EBADF before anything else; a positional read's negative
+    /// offset is EINVAL earlier still, which its handler checks first.
+    fn proc_mem_unreadable<G: Guest<Self>>(guest: &G, fd: RawFd) -> bool {
+        guest
+            .thread_state()
+            .with_detfd(fd, |detfd| {
+                detfd.ty() == FdType::ProcMem
+                    && !matches!(
+                        detfd.status_flags() & libc::O_ACCMODE,
+                        libc::O_RDONLY | libc::O_RDWR
+                    )
+            })
+            .unwrap_or(false)
+    }
+
+    /// Where `fd` is a write-served procfs `mem` file ([`FdType::ProcMem`]):
+    /// the process image whose memory it names, if the guest opened it with
+    /// write access (`O_WRONLY` or `O_RDWR`), or else EBADF. Access mode 3
+    /// (`O_RDWR | O_WRONLY`) gets neither read nor write access from Linux's
+    /// `OPEN_FMODE`, so `vfs_write` and `vfs_writev` refuse it with EBADF
+    /// before anything else; only a positional call's negative offset is
+    /// EINVAL earlier, which its handler checks first. `None` for any other
+    /// descriptor, or one Detcore does not model.
+    fn proc_mem_write_target<G: Guest<Self>>(
+        guest: &G,
+        fd: RawFd,
+    ) -> Option<Result<crate::fd::ProcessImageId, Errno>> {
+        guest
+            .thread_state()
+            .with_detfd(fd, |detfd| {
+                let writable = matches!(
+                    detfd.status_flags() & libc::O_ACCMODE,
+                    libc::O_WRONLY | libc::O_RDWR
+                );
+                detfd.proc_mem_image().map(|target| {
+                    if writable {
+                        Ok(target)
+                    } else {
+                        Err(Errno::EBADF)
+                    }
+                })
+            })
+            .ok()
+            .flatten()
+    }
+
+    /// Serve a write through a write-served procfs `mem` descriptor
+    /// ([`FdType::ProcMem`]) stamped at its open with the process image
+    /// `target` (its opener's), as
+    /// Linux's `vfs_write` (one buffer) or `vfs_writev` (a vector) runs
+    /// `mem_write` on it (fs/read_write.c, fs/proc/base.c). `segments` are
+    /// the guest's buffers (address and length, in order), already checked
+    /// as `vfs_write`'s `access_ok` or `import_iovec` checks them; `offset`
+    /// is pwrite64's, pwritev's or pwritev2's, or `None` for a write at the
+    /// descriptor's position (write, writev, pwritev2 at -1); `flags` are
+    /// pwritev2's, zero for every other call.
+    ///
+    /// In Linux's order: a total of zero returns zero; a negative position
+    /// (a mem file's offsets are unsigned) with a count reaching it is
+    /// EOVERFLOW (`rw_verify_area`, given the count before `vfs_write`'s
+    /// `MAX_RW_COUNT` cap); any flag but `RWF_HIPRI` is EOPNOTSUPP
+    /// (`do_loop_readv_writev`). Only then the writer's image against
+    /// `target` (`crate::fd::proc_mem_writer`): a write from another process
+    /// (or a writer whose image Detcore does not know) or from a later image
+    /// is refused by name; only the opening image goes on. The total is
+    /// capped at `MAX_RW_COUNT`.
+    /// Then each segment is one `mem_write` call, stopping after the first
+    /// short or failed one, whose error is the result only if nothing was
+    /// written before it. Within a call (`mem_rw`): `PAGE_SIZE` chunks,
+    /// each copied whole from the guest's buffer first (a fault is EFAULT,
+    /// even after progress), then written into the target until its memory
+    /// ends (nothing written: EIO, else the count so far). The position
+    /// moves by every byte written (`*ppos = addr`), and a call at the
+    /// descriptor's position commits it only if the call returns zero or
+    /// more (`ksys_write`, `do_writev`).
+    ///
+    /// Served only where the host's policy forces a process's own `mem`
+    /// write (`proc_mem.force_override` is `always`, decided before the
+    /// run). Each chunk is written one target page at a time, as
+    /// `__access_remote_vm` walks it, so a page the backend refuses ends the
+    /// chunk at that page. A page the guest may write takes its bytes through
+    /// the permission-respecting write (`write_with_user_access`), byte for
+    /// byte. A page without user write access takes the backend's forced
+    /// write (`MemoryAccess::write_forced`: `PTRACE_POKEDATA`, whose
+    /// `FOLL_FORCE | FOLL_WRITE` reaches `__access_remote_vm`, the path
+    /// `mem_rw` takes with `FOLL_FORCE`). A `MAP_SHARED` page the guest may
+    /// not write is not written at all: the forced write fails there, and the
+    /// call stops at that page (EIO if nothing was written), as Linux's does.
+    /// A known limitation: the forced write reads a partly covered word and
+    /// writes it back. In a `MAP_PRIVATE` file page the guest has not written
+    /// yet, which still shows the file's page, a change made meanwhile to the
+    /// file's content in that word's other bytes is lost in the guest's copy,
+    /// where Linux's byte copy keeps it. Only a change made outside the turns
+    /// can land there: by a process outside Hermit (for example through
+    /// `write(2)`, `fallocate`, `copy_file_range` or a writable `MAP_SHARED`
+    /// mapping, or by a writer on another host of a network filesystem), or
+    /// by a guest thread in a blocking call the kernel runs outside the turns.
+    /// A forced write of its own, by a process outside Hermit with ptrace
+    /// access, can likewise be lost.
+    ///
+    /// Determinism: every input is guest state, the target's memory map and
+    /// the guest's buffers, which replay reproduces, and the call runs in
+    /// the guest's turn like any other. The descriptor's position is read
+    /// and set through `record_or_replay`. The guest's descriptor itself is
+    /// never written through, so a replay placeholder for it does not
+    /// matter. An exception is memory that a change made outside the turns
+    /// can reach: whether that change lands before the page is copied, and,
+    /// for the forced write, whether it lands between its read and its
+    /// write-back, depends on timing, so two runs, or a replay and its
+    /// recording, can differ there.
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_proc_mem_write<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        sysno: Sysno,
+        fd: RawFd,
+        target: crate::fd::ProcessImageId,
+        segments: &[(usize, usize)],
+        offset: Option<i64>,
+        flags: i32,
+    ) -> Result<i64, Error> {
+        // `mem_rw`'s chunk and `__access_remote_vm`'s step: the host's page.
+        let page_size =
+            usize::try_from(crate::page::page_size()).expect("the page size fits in usize");
+        let total = segments
+            .iter()
+            .fold(0_usize, |sum, &(_, len)| sum.saturating_add(len));
+        if total == 0 {
+            return Ok(0);
+        }
+        let start = match offset {
+            Some(offset) => offset,
+            None => proc_mem_position(
+                self.record_or_replay(
+                    guest,
+                    syscalls::Lseek::new()
+                        .with_fd(fd)
+                        .with_offset(0)
+                        .with_whence(Whence::SEEK_CUR),
+                )
+                .await,
+            ),
+        };
+        if start < 0 && total as u64 >= start.unsigned_abs() {
+            return Err(Errno::EOVERFLOW.into());
+        }
+        if flags & !libc::RWF_HIPRI != 0 {
+            return Err(Errno::EOPNOTSUPP.into());
+        }
+        // The writer's image against the file's, decided once by the one rule
+        // (`crate::fd::proc_mem_writer`): only the image that opened the file
+        // is served, wherever the file was held meanwhile. Asked after the
+        // last other await before the page writes below, so from this answer to
+        // those writes the writing thread files no scheduler request, and the
+        // scheduler commits no other turn until it does (the turn rule at
+        // `ResourceID::is_kernel_run_blocking`, detcore/src/resources.rs).
+        // Serving requires sequentialized threads (`proc_mem_write_service`),
+        // so no other thread of the writer's process can exec in between. The
+        // page writes name the writer's own stopped task by its thread id
+        // (`guest.memory()`), which such an exec would hand to the new image.
+        let writer_process = guest.thread_state().detpid;
+        let writer = match writer_process {
+            Some(process) => crate::tool_global::process_image_id(guest, process).await,
+            None => None,
+        };
+        let admission = crate::fd::proc_mem_writer(target, writer);
+        // Only a process's writes to its own memory are served: Linux pins the
+        // opener's memory to the file at its open, and a forked child or a
+        // receiver writing through the descriptor would write the opener's.
+        // Refused after the checks above, which Linux makes before it touches
+        // any memory (a zero total returns 0 to any writer).
+        if admission == crate::fd::ProcMemWriter::OtherProcess {
+            let writer_named = match (writer_process, writer) {
+                (Some(process), Some(_)) => format!("process {process} is writing"),
+                (Some(process), None) => {
+                    format!("the scheduler knows no image for the writing process {process}")
+                }
+                (None, _) => "the writing thread has no process id".to_string(),
+            };
+            let reason = format!(
+                "Detcore serves a write through /proc mem descriptor {fd} only from the process \
+                 whose memory it names: it names the memory of process {}, its opener, and \
+                 {writer_named}",
+                target.process,
+            );
+            return self
+                .refuse_unserviceable_operation_because(guest, sysno, Errno::EIO, &reason)
+                .await;
+        }
+        // The writer runs a later image than the one that opened the file (an
+        // exec since the open, or a process that reused the opener's pid),
+        // wherever the file was held meanwhile: the file names the memory of
+        // the earlier image, which `mem_rw` writes only while something still
+        // uses it (`mmget_not_zero`, fs/proc/base.c:916 in Linux v7.1.3). Each call then
+        // returns 0 and moves nothing, unless a process that shares that
+        // memory (`clone` with `CLONE_VM`) keeps it alive and takes the write.
+        // Detcore cannot tell which, so it refuses by name.
+        if admission == crate::fd::ProcMemWriter::ReplacedImage {
+            let reason = format!(
+                "Detcore cannot serve a write through /proc mem descriptor {fd}: it names the \
+                 memory of an earlier image of process {}, which Linux writes only if another \
+                 process still shares it",
+                target.process
+            );
+            return self
+                .refuse_unserviceable_operation_because(guest, sysno, Errno::EIO, &reason)
+                .await;
+        }
+        let mut cap = crate::page::max_rw_count();
+        let segments: Vec<(usize, usize)> = segments
+            .iter()
+            .map(|&(base, len)| {
+                let len = len.min(cap);
+                cap -= len;
+                (base, len)
+            })
+            .collect();
+        let mut position = start as u64;
+        let mut total: i64 = 0;
+        let mut outcome: Result<(), Errno> = Ok(());
+        for &(base, len) in &segments {
+            // One `mem_write` call.
+            let mut copied: i64 = 0;
+            let mut buffer = base;
+            let mut remaining = len;
+            let call: Result<i64, Errno> = loop {
+                if remaining == 0 {
+                    break Ok(copied);
+                }
+                let this_len = remaining.min(page_size);
+                let mut page = vec![0_u8; this_len];
+                let read = Addr::<u8>::from_raw(buffer)
+                    .ok_or(Errno::EFAULT)
+                    .and_then(|addr| {
+                        guest
+                            .memory()
+                            .read_exact(addr, &mut page)
+                            .map_err(|_| Errno::EFAULT)
+                    });
+                if read.is_err() {
+                    break Err(Errno::EFAULT);
+                }
+                // `access_remote_vm`: page by page into the target, until
+                // its memory ends.
+                let written =
+                    match write_proc_mem_pages(&mut guest.memory(), position, page_size, &page) {
+                        Ok(written) => written,
+                        Err(failure) => {
+                            return Err(Error::Tool(anyhow::anyhow!(
+                                "Detcore's {} for /proc mem descriptor {fd} failed in the backend \
+                                 at {:#x}: {}",
+                                failure.what,
+                                failure.at,
+                                failure.errno
+                            )));
+                        }
+                    };
+                if written == 0 {
+                    break if copied == 0 {
+                        Err(Errno::EIO)
+                    } else {
+                        Ok(copied)
+                    };
+                }
+                buffer += written;
+                position = position.wrapping_add(written as u64);
+                copied += written as i64;
+                remaining -= written;
+            };
+            match call {
+                Ok(written) => {
+                    total += written;
+                    if written as usize != len {
+                        break;
+                    }
+                }
+                Err(errno) => {
+                    if total == 0 {
+                        outcome = Err(errno);
+                    }
+                    break;
+                }
+            }
+        }
+        if offset.is_none() && outcome.is_ok() && position != start as u64 {
+            proc_mem_position(
+                self.record_or_replay(
+                    guest,
+                    syscalls::Lseek::new()
+                        .with_fd(fd)
+                        .with_offset(position as i64)
+                        .with_whence(Whence::SEEK_SET),
+                )
+                .await,
+            );
+        }
+        outcome.map(|()| total).map_err(Error::from)
+    }
+
+    /// Serve a vectored write (writev, pwritev, pwritev2) through a
+    /// write-served procfs `mem` descriptor: the vector imported as
+    /// `import_iovec` imports it (count, array, lengths, ranges, the
+    /// `MAX_RW_COUNT` cap), then [`Self::serve_proc_mem_write`].
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_proc_mem_writev<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        sysno: Sysno,
+        fd: RawFd,
+        target: crate::fd::ProcessImageId,
+        iov: usize,
+        count: usize,
+        offset: Option<i64>,
+        flags: i32,
+    ) -> Result<i64, Error> {
+        let segments: Vec<(usize, usize)> =
+            crate::iovecs::import_read_iovecs(&guest.memory(), iov, count, || {
+                crate::iovecs::UserAddressLimit::from_query(guest.user_address_limit())
+            })?
+            .into_iter()
+            .map(|imported| (imported.base, imported.len))
+            .collect();
+        self.serve_proc_mem_write(guest, sysno, fd, target, &segments, offset, flags)
+            .await
     }
 
     // AUTONOMOUS-BOT-IMPLEMENTED
@@ -13804,6 +16297,34 @@ impl<T: RecordOrReplay> Detcore<T> {
             } else {
                 Errno::ESPIPE.into()
             });
+        }
+        // A write-served procfs `mem` file: `ksys_pwrite64` refuses a
+        // negative offset before anything else (fs/read_write.c:787 in Linux v7.1.3), though
+        // the file's own offsets are unsigned; then `vfs_write`'s refusal of
+        // a descriptor without write access, then its `access_ok` on the
+        // buffer.
+        if let Some(target) = Self::proc_mem_write_target(guest, call.fd()) {
+            if call.offset() < 0 {
+                return Err(Errno::EINVAL.into());
+            }
+            let target = target?;
+            let base = call.buf().map_or(0, |buf| buf.as_raw());
+            validate_user_range(
+                || crate::iovecs::UserAddressLimit::from_query(guest.user_address_limit()),
+                base,
+                call.len(),
+            )?;
+            return self
+                .serve_proc_mem_write(
+                    guest,
+                    Sysno::pwrite64,
+                    call.fd(),
+                    target,
+                    &[(base, call.len())],
+                    Some(call.offset()),
+                    0,
+                )
+                .await;
         }
 
         let (resource, raw_ino) = guest.thread_state().with_detfd(call.fd(), |detfd| {
@@ -13905,10 +16426,38 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         call: syscalls::Writev,
     ) -> Result<i64, Error> {
+        // A process's id map received without its open file, and one whose
+        // sequence a fork shares, as for `write`.
+        if Self::refuses_unknown_id_map_write(guest, call.fd()) {
+            return self
+                .refuse_unknown_record_sequence(guest, Sysno::writev, call.fd())
+                .await;
+        }
+        if let Some(id) = Self::id_map_sequence_to_take(guest, call.fd()) {
+            return self.writev_with_shared_sequence(guest, call, id).await;
+        }
         if self.timer_slack_binding(guest, call.fd())?.is_some() {
             self.require_timer_slack_access(guest, call.fd(), true)?;
             let iovecs = read_iovecs(&guest.memory(), call.iov(), call.len())?;
             return self.writev_timer_slack(guest, call.fd(), iovecs, 0).await;
+        }
+        if let Some(target) = Self::proc_mem_write_target(guest, call.fd()) {
+            // `vfs_writev` refuses a descriptor without write access before
+            // it imports the vector.
+            let target = target?;
+            let iov = call.iov().map_or(0, |iov| iov.as_raw());
+            return self
+                .serve_proc_mem_writev(
+                    guest,
+                    Sysno::writev,
+                    call.fd(),
+                    target,
+                    iov,
+                    call.len(),
+                    None,
+                    0,
+                )
+                .await;
         }
         if self.audit_send_outside_turn(guest, call.fd(), call) {
             return Self::audit_send_refused(
@@ -13957,6 +16506,15 @@ impl<T: RecordOrReplay> Detcore<T> {
             resource_request(guest, request).await;
         }
 
+        // A process's id map takes a write at the position the guest's reads
+        // and seeks left, as for `write` (`Self::sync_id_map_position`).
+        let id_map = match self.sync_id_map_position(guest, call.fd()).await {
+            Ok(id_map) => id_map,
+            Err(error) => {
+                resource_release_all(guest).await;
+                return Err(error);
+            }
+        };
         let result = if physically_nonblocking && fd_type == FdType::Pipe && !logically_nonblocking
         {
             self.execute_blocking_pipe_writev(guest, call, open_file_id)
@@ -13983,6 +16541,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
 
         resource_release_all(guest).await;
+        if id_map {
+            Self::note_id_map_write(guest, call.fd(), &result);
+        }
         result
     }
 
@@ -14331,6 +16892,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         call: syscalls::Readv,
         rng_output: &mut Option<Vec<crate::io_buffers::BufferExtent>>,
     ) -> Result<i64, Error> {
+        if Self::proc_mem_unreadable(guest, call.fd()) {
+            return Err(Errno::EBADF.into());
+        }
         if Self::refuses_unknown_record_sequence(guest, call.fd(), false) {
             return self
                 .refuse_unknown_record_sequence(guest, Sysno::readv, call.fd())
@@ -14345,7 +16909,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
         let files = self.rendered_files(guest);
         if guest.thread_state().with_detfd(call.fd(), |detfd| {
-            detfd.procfs_renderable_path(files).is_some() || detfd.procfs_follows_record_sequence()
+            detfd.procfs_renderable_path(files).is_some()
+                || detfd.procfs_follows_record_sequence()
+                || detfd.procfs_is_id_map()
         })? {
             let address = call.iov().map_or(0, |address| address.as_raw());
             return self
@@ -14470,6 +17036,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         if offset < 0 {
             return Err(Errno::EINVAL.into());
         }
+        if Self::proc_mem_unreadable(guest, call.fd()) {
+            return Err(Errno::EBADF.into());
+        }
         if Self::refuses_unknown_record_sequence(guest, call.fd(), false) {
             return self
                 .refuse_unknown_record_sequence(guest, Sysno::preadv, call.fd())
@@ -14484,7 +17053,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
         let files = self.rendered_files(guest);
         if guest.thread_state().with_detfd(call.fd(), |detfd| {
-            detfd.procfs_renderable_path(files).is_some() || detfd.procfs_follows_record_sequence()
+            detfd.procfs_renderable_path(files).is_some()
+                || detfd.procfs_follows_record_sequence()
+                || detfd.procfs_is_id_map()
         })? {
             let address = call.iov().map_or(0, |address| address.as_raw());
             return self
@@ -14551,6 +17122,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         if offset < -1 {
             return Err(Errno::EINVAL.into());
         }
+        if Self::proc_mem_unreadable(guest, call.fd()) {
+            return Err(Errno::EBADF.into());
+        }
         if Self::refuses_unknown_record_sequence(guest, call.fd(), false) {
             return self
                 .refuse_unknown_record_sequence(guest, Sysno::preadv2, call.fd())
@@ -14570,7 +17144,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
         let files = self.rendered_files(guest);
         if guest.thread_state().with_detfd(call.fd(), |detfd| {
-            detfd.procfs_renderable_path(files).is_some() || detfd.procfs_follows_record_sequence()
+            detfd.procfs_renderable_path(files).is_some()
+                || detfd.procfs_follows_record_sequence()
+                || detfd.procfs_is_id_map()
         })? {
             let address = call.iov().map_or(0, |address| address.as_raw());
             let offset = (offset != -1).then_some(offset);
@@ -14726,6 +17302,29 @@ impl<T: RecordOrReplay> Detcore<T> {
                 Err(Errno::ESPIPE.into())
             };
         }
+        // A write-served procfs `mem` file: `do_pwritev` refuses a negative
+        // offset before anything else (fs/read_write.c:1148 in Linux v7.1.3).
+        if let Some(target) = Self::proc_mem_write_target(guest, call.fd()) {
+            let offset = vectored_offset(call.pos_l(), call.pos_h());
+            if offset < 0 {
+                return Err(Errno::EINVAL.into());
+            }
+            // Then `vfs_writev`'s refusal of a descriptor without write access.
+            let target = target?;
+            let iov = call.iov().map_or(0, |iov| iov.as_raw());
+            return self
+                .serve_proc_mem_writev(
+                    guest,
+                    Sysno::pwritev,
+                    call.fd(),
+                    target,
+                    iov,
+                    call.iov_len(),
+                    Some(offset),
+                    0,
+                )
+                .await;
+        }
 
         let (resource, raw_ino) = guest.thread_state().with_detfd(call.fd(), |detfd| {
             (detfd.resource(), detfd.stat().map(|stat| stat.raw_inode()))
@@ -14809,6 +17408,26 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         call: syscalls::Pwritev2,
     ) -> Result<i64, Error> {
+        // At the file position (-1), a write to a process's id map meets the
+        // position the guest's reads and seeks left, as `writev`'s does
+        // (`Self::sync_id_map_position`), the shared one where a fork shares
+        // it. At a position of its own the kernel answers ESPIPE, `seq_open`
+        // having cleared FMODE_PWRITE.
+        let id_map_at_position = vectored_offset(call.pos_l(), call.pos_h()) == -1
+            && guest
+                .thread_state()
+                .with_detfd(call.fd(), |detfd| detfd.procfs_is_id_map())
+                .unwrap_or(false);
+        if vectored_offset(call.pos_l(), call.pos_h()) == -1
+            && Self::refuses_unknown_id_map_write(guest, call.fd())
+        {
+            return self
+                .refuse_unknown_record_sequence(guest, Sysno::pwritev2, call.fd())
+                .await;
+        }
+        if id_map_at_position && let Some(id) = Self::id_map_sequence_to_take(guest, call.fd()) {
+            return self.pwritev2_with_shared_sequence(guest, call, id).await;
+        }
         if self.timer_slack_binding(guest, call.fd())?.is_some() {
             let offset = vectored_offset(call.pos_l(), call.pos_h());
             if offset < -1 {
@@ -14822,6 +17441,32 @@ impl<T: RecordOrReplay> Detcore<T> {
             let iovecs = read_iovecs(&guest.memory(), call.iov(), count)?;
             return self
                 .writev_timer_slack(guest, call.fd(), iovecs, call.flags())
+                .await;
+        }
+        // A write-served procfs `mem` file: at -1, `pwritev2` is `do_writev`
+        // with its flags, at the descriptor's position; any other negative
+        // offset is EINVAL before anything else (fs/read_write.c, pwritev2
+        // and `do_pwritev`).
+        if let Some(target) = Self::proc_mem_write_target(guest, call.fd()) {
+            let offset = match vectored_offset(call.pos_l(), call.pos_h()) {
+                -1 => None,
+                offset if offset < 0 => return Err(Errno::EINVAL.into()),
+                offset => Some(offset),
+            };
+            // Then `vfs_writev`'s refusal of a descriptor without write access.
+            let target = target?;
+            let iov = call.iov().map_or(0, |iov| iov.as_raw());
+            return self
+                .serve_proc_mem_writev(
+                    guest,
+                    Sysno::pwritev2,
+                    call.fd(),
+                    target,
+                    iov,
+                    call.iov_len() as usize,
+                    offset,
+                    call.flags(),
+                )
                 .await;
         }
 
@@ -14867,6 +17512,18 @@ impl<T: RecordOrReplay> Detcore<T> {
             resource_request(guest, request).await;
         }
 
+        // In this turn, under the resource just taken, as for `writev`.
+        let id_map = if id_map_at_position {
+            match self.sync_id_map_position(guest, call.fd()).await {
+                Ok(id_map) => id_map,
+                Err(error) => {
+                    resource_release_all(guest).await;
+                    return Err(error);
+                }
+            }
+        } else {
+            false
+        };
         // As preadv2: a flagged current-offset pty write runs its
         // original call through the nonblockable route, never a
         // direct in-turn kernel wait.
@@ -14883,6 +17540,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
 
         resource_release_all(guest).await;
+        if id_map {
+            Self::note_id_map_write(guest, call.fd(), &result);
+        }
         result
     }
 
@@ -14903,6 +17563,52 @@ impl<T: RecordOrReplay> Detcore<T> {
             Unresolved,
         }
 
+        // Linux's maps file has no `mmap` operation
+        // (`proc_maps_operations`, fs/proc/task_mmu.c), so mapping a maps
+        // descriptor is ENODEV — never a mapping of the placeholder or of
+        // the executor's synthetic file behind it (package K slice K10) —
+        // after `do_mmap`'s earlier refusal of the arguments, the address
+        // and the file, in its order. A rendered maps takes those answers
+        // on its own path (`answer_rendered_procfs_mapping`); a
+        // kernel-opened one reaches this guard without that gate (the
+        // rendered lookup answers only a rendered path or a placeholder),
+        // so it takes the same shared validation here
+        // (`answer_procfs_mapping_checks`, a per-process file: no
+        // `seq_file`), before any backing is worked out — its
+        // `MAP_SHARED` offset conversion below would otherwise answer a
+        // negative offset before the file checks take it unsigned. An
+        // `O_PATH` descriptor is not answered here either, as the rendered
+        // lookup does not answer one: the call goes on as written, so the
+        // kernel's descriptor lookup refuses it (`EBADF`, after the
+        // syscall entry's misaligned-offset `EINVAL`). Its descriptor
+        // beneath Detcore is itself `O_PATH` — a kernel-opened file, or a
+        // rendered placeholder reopened with the guest's flags
+        // (`rendered_open_flags` keeps `O_PATH`) — so no Detcore answer
+        // is needed to keep that placeholder or synthetic file unmapped.
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(PR-id): K10 maps mmap refusal.
+        let maps_status_flags = if call.fd() >= 0 && !call.flags().contains(MapFlags::MAP_ANONYMOUS)
+        {
+            guest
+                .thread_state()
+                .with_detfd(call.fd(), |detfd| {
+                    (detfd.status_flags() & libc::O_PATH == 0
+                        && (detfd.procfs_rendered_address_space_file()
+                            == Some(crate::procfs::AddressSpaceFile::Maps)
+                            || (self.rendered_files(guest).maps
+                                && detfd.procfs_memory_map().is_some())))
+                    .then(|| detfd.status_flags())
+                })
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        if let Some(status_flags) = maps_status_flags {
+            return self
+                .answer_procfs_mapping_checks(guest, &call, status_flags, false)
+                .await;
+        }
         let backing = if call.flags().contains(MapFlags::MAP_SHARED) {
             if call.fd() == -1 {
                 Some(SharedBacking::Anonymous)
@@ -15330,9 +18036,16 @@ impl<T: RecordOrReplay> Detcore<T> {
     //     to determine file changes. A file first seen with a canonical host
     //     mtime (`CANONICAL_FILE_MTIME_SECONDS`, e.g. the Nix store's 1) keeps
     //     it; any other first-seen file reports the epoch.
-    //   - atime, ctime and btime always report the epoch: the kernel sets ctime
-    //     and btime itself, so even for a Nix store file they are real
-    //     timestamps, and Hermit keeps no per-file atime.
+    //   - ctime and btime always report the epoch: the kernel sets them
+    //     itself, so even for a Nix store file they are real timestamps.
+    //     atime reports the per-file virtual atime a `utimensat`-family call
+    //     set, or the epoch while none has. Declared deviation: Linux, with
+    //     the default relatime mount option, also updates atime on reads
+    //     (when the old atime is no newer than mtime or ctime, or is more
+    //     than a day old); Hermit deliberately does not. Reads never move
+    //     the virtual atime, because a read-driven value would depend on
+    //     the host mount options, host clock and read timing rather than
+    //     on guest input or the virtual clock, and so would not reproduce.
     async fn determinize_stat<G, S>(
         &self,
         guest: &mut G,
@@ -15359,7 +18072,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         {
             return self.rendered_metadata(guest, path).await;
         }
-        let (d_ino, global_mtime) = match inode_override {
+        let (d_ino, global_mtime, global_atime) = match inode_override {
             // The container's stdio streams have fixed inodes and always
             // report the epoch: whatever backs them on the host (a pipe, a
             // terminal, a redirected file) is not part of the guest's view.
@@ -15368,7 +18081,8 @@ impl<T: RecordOrReplay> Detcore<T> {
                     .timestamp_nanos_opt()
                     .expect("epoch cannot be represented in nanoseconds")
                     as u64;
-                (inode, LogicalTime::from_nanos(nanos))
+                let epoch_time = FileTime::from_logical(LogicalTime::from_nanos(nanos));
+                (inode, epoch_time, epoch_time)
             }
             None => {
                 // statx fills stx_mtime only when it reports STATX_MTIME.
@@ -15413,9 +18127,11 @@ impl<T: RecordOrReplay> Detcore<T> {
                             .timestamp_nanos_opt()
                             .expect("epoch cannot be represented in nanoseconds")
                             as u64;
+                        let epoch_time = FileTime::from_logical(LogicalTime::from_nanos(nanos));
                         (
                             DetInode::mint(procfs_inode::rendered_inode(path)),
-                            LogicalTime::from_nanos(nanos),
+                            epoch_time,
+                            epoch_time,
                         )
                     }
                     None => {
@@ -15601,7 +18317,8 @@ impl<T: RecordOrReplay> Detcore<T> {
         };
 
         let mtime: Timespec = global_mtime.into();
-        stat.atime = epoch_tp;
+        let atime: Timespec = global_atime.into();
+        stat.atime = atime;
         stat.ctime = epoch_tp;
         stat.btime = epoch_tp;
 
@@ -15625,7 +18342,11 @@ impl<T: RecordOrReplay> Detcore<T> {
         let rendered = target.descriptor().is_some_and(|fd| {
             guest
                 .thread_state()
-                .with_detfd(fd, |detfd| detfd.procfs_memory_map().is_some())
+                .with_detfd(fd, |detfd| {
+                    detfd.procfs_memory_map().is_some()
+                        || detfd.procfs_rendered_address_space_file()
+                            == Some(crate::procfs::AddressSpaceFile::Maps)
+                })
                 .unwrap_or(false)
         });
         if rendered {
@@ -15657,7 +18378,10 @@ impl<T: RecordOrReplay> Detcore<T> {
                 }
             } else if let Some(stat) = self.rendered_procfs_stat(guest, target).await? {
                 let statptr = call.stat().ok_or(Errno::EFAULT)?;
-                guest.memory().write_value(statptr.0, &stat.into())?;
+                guest.memory().write_value(
+                    statptr.0.cast::<crate::guest_abi::GuestStat>(),
+                    &crate::guest_abi::GuestStat::from(&libc::stat::from(stat)),
+                )?;
                 return Ok(0);
             }
             let target = match call.stat() {
@@ -15678,7 +18402,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             let inode_override = target
                 .descriptor()
                 .and_then(|fd| stdio_inode_override(guest, fd));
-            let stat: libc::stat = guest.memory().read_value(statptr.0)?;
+            let stat: libc::stat = guest.memory().read_plain(statptr.0)?;
             // The placeholder directory, reached through a spelling the
             // `--proc` level table could not resolve: hidden, as `/proc/fs`
             // is (`descriptor_directory`). Until its identity is learnt, the
@@ -15694,7 +18418,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     if Box::pin(Self::hidden_placeholder_reached(guest, mode, dev, ino)).await {
                         return Self::hidden_placeholder_stat(guest, statptr.0.as_raw(), before);
                     }
-                    guest.memory().read_value(statptr.0)?
+                    guest.memory().read_plain(statptr.0)?
                 }
             };
             let mut memory = guest.memory();
@@ -15713,7 +18437,10 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .determinize_stat(guest, stat, inode_override, procfs)
                 .await?;
             let stat = Self::with_procfs_maps_size(guest, target, stat);
-            memory.write_value(statptr.0, &stat.into())?;
+            memory.write_value(
+                statptr.0.cast::<crate::guest_abi::GuestStat>(),
+                &crate::guest_abi::GuestStat::from(&libc::stat::from(stat)),
+            )?;
             Ok(0)
         } else {
             // A procfs file Detcore renders has no kernel object to ask.
@@ -15724,7 +18451,10 @@ impl<T: RecordOrReplay> Detcore<T> {
                 }
             } else if let Some(stat) = self.rendered_procfs_stat(guest, target).await? {
                 let statptr = call.stat().ok_or(Errno::EFAULT)?;
-                guest.memory().write_value(statptr.0, &stat.into())?;
+                guest.memory().write_value(
+                    statptr.0.cast::<crate::guest_abi::GuestStat>(),
+                    &crate::guest_abi::GuestStat::from(&libc::stat::from(stat)),
+                )?;
                 return Ok(0);
             }
             let before = Self::stat_buffer_before(
@@ -15739,7 +18469,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 && before.is_some()
                 && let Some(statptr) = call.stat()
             {
-                let stat: libc::stat = guest.memory().read_value(statptr.0)?;
+                let stat: libc::stat = guest.memory().read_plain(statptr.0)?;
                 let (mode, dev, ino) = (stat.st_mode, stat.st_dev, stat.st_ino);
                 if Self::reaches_hidden_placeholder(guest, mode, dev, ino).await {
                     return Self::hidden_placeholder_stat(guest, statptr.0.as_raw(), before);
@@ -15806,7 +18536,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             let inode_override = target
                 .descriptor()
                 .and_then(|fd| stdio_inode_override(guest, fd));
-            let stat: reverie::syscalls::linux_abi::Statx = guest.memory().read_value(statptr.0)?;
+            let stat: reverie::syscalls::linux_abi::Statx = guest.memory().read_plain(statptr.0)?;
             // The placeholder directory, reached through a spelling the
             // `--proc` level table could not resolve: hidden, as `/proc/fs`
             // is (`descriptor_directory`), asked as for the other stat calls
@@ -15824,7 +18554,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     if Box::pin(Self::hidden_placeholder_reached(guest, mode, dev, ino)).await {
                         return Self::hidden_placeholder_stat(guest, statptr.0.as_raw(), before);
                     }
-                    guest.memory().read_value(statptr.0)?
+                    guest.memory().read_plain(statptr.0)?
                 }
             };
             let mut memory = guest.memory();
@@ -15856,7 +18586,10 @@ impl<T: RecordOrReplay> Detcore<T> {
             let mut statx: reverie::syscalls::linux_abi::Statx = stat.into();
             self.fill_statx_mount_id(guest, &mut statx, raw_mount_id, unique)
                 .await;
-            memory.write_value(statptr.0, &statx)?;
+            memory.write_value(
+                statptr.0.cast::<crate::guest_abi::GuestStatx>(),
+                &crate::guest_abi::GuestStatx::from(&statx),
+            )?;
             Ok(0)
         } else {
             // A procfs file Detcore renders has no kernel object to ask.
@@ -15886,7 +18619,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 // (`handle_stat_family`), before the tail is canonicalized.
                 if before.is_some() {
                     let stat: reverie::syscalls::linux_abi::Statx =
-                        guest.memory().read_value(statptr.0)?;
+                        guest.memory().read_plain(statptr.0)?;
                     let identity = DetStat::from(stat);
                     let (mode, dev, ino) = (identity.mode, identity.dev, identity.inode);
                     if Self::reaches_hidden_placeholder(guest, mode, dev, ino).await {
@@ -16021,13 +18754,15 @@ impl<T: RecordOrReplay> Detcore<T> {
         match call.cmd() {
             F_GETFL => {
                 let physical_flags = self.record_or_replay(guest, call).await?;
-                let (logical_nonblocking, rendered_nofollow, mode_unknown) =
+                let (logical_nonblocking, rendered_nofollow, mode_unknown, served_access_mode) =
                     guest.thread_state().with_detfd(fd, |detfd| {
                         (
                             detfd.is_nonblocking(),
                             detfd.procfs_rendered_path().is_some()
                                 && detfd.status_flags() & libc::O_NOFOLLOW != 0,
                             detfd.blocking_mode_unknown(),
+                            (detfd.ty() == FdType::ProcMem)
+                                .then(|| i64::from(detfd.status_flags() & libc::O_ACCMODE)),
                         )
                     })?;
                 // An inotify instance received without the open file
@@ -16056,6 +18791,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     physical_flags,
                     logical_nonblocking,
                     rendered_nofollow,
+                    served_access_mode,
                 ))
             }
             F_SETFL(flags) => {
@@ -16129,7 +18865,9 @@ impl<T: RecordOrReplay> Detcore<T> {
                         Err(errno) => Err(errno.into()),
                     };
                 }
-                let newfd = self.record_or_replay(guest, call).await? as RawFd;
+                let newfd = self
+                    .record_or_replay_preserving_tool_errors(guest, call)
+                    .await? as RawFd;
                 let lock_tracked = self.lock_tracked_descriptions(guest, newfd..=newfd);
                 let replaced = guest.thread_state_mut().dup_fd(fd, newfd, o_cloexec)?;
                 if let Some(open_file_id) = replaced {
@@ -16139,7 +18877,9 @@ impl<T: RecordOrReplay> Detcore<T> {
                 Ok(newfd as i64)
             }
             F_SETFD(flags) => {
-                let result = self.record_or_replay(guest, call).await?;
+                let result = self
+                    .record_or_replay_preserving_tool_errors(guest, call)
+                    .await?;
                 let cloexec = flags & libc::FD_CLOEXEC != 0;
                 // A descriptor Detcore lists without modelling keeps its flag
                 // too (`FileMetadata::present_unmodelled`).
@@ -16225,14 +18965,14 @@ impl<T: RecordOrReplay> Detcore<T> {
                     F_SETLEASE(kind) => requested_lock_class(kind, "LEASE"),
                     F_SETLK(Some(lock)) | F_SETLKW(Some(lock)) => guest
                         .memory()
-                        .read_value(lock)
+                        .read_plain(lock)
                         .ok()
                         .and_then(|lock: libc::flock| {
                             requested_lock_class(i32::from(lock.l_type), "POSIX")
                         }),
                     F_SETLK64(Some(lock)) | F_SETLKW64(Some(lock)) => guest
                         .memory()
-                        .read_value(lock)
+                        .read_plain(lock)
                         .ok()
                         .and_then(|lock: libc::flock64| {
                             requested_lock_class(i32::from(lock.l_type), "POSIX")
@@ -16678,11 +19418,15 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// for `thread-self/mountinfo`), so record and replay name a
     /// bind-mounted object by the same table. `None` where the backend
     /// gives no procfs anchor, the page it stages through cannot be
-    /// mapped, or any step of the sequence fails: the caller then keeps
-    /// the answer it had without the table.
-    async fn recorded_mountinfo<G: Guest<Self>>(&self, guest: &mut G) -> Option<Vec<u8>> {
+    /// mapped, or an ordinary step of the sequence fails: the caller then
+    /// keeps the answer it had without the table. A record/replay tool
+    /// failure instead propagates, because replay may have desynchronized.
+    async fn recorded_mountinfo<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+    ) -> Result<Option<Vec<u8>>, Error> {
         if !procfs_inode::tool_can_name_guest_descriptors(&self.cfg.backend) {
-            return None;
+            return Ok(None);
         }
         let mapped = guest
             .inject_with_retry(Syscall::Mmap(
@@ -16695,10 +19439,13 @@ impl<T: RecordOrReplay> Detcore<T> {
                     .with_offset(0),
             ))
             .await;
-        let page = mapped
+        let Some(page) = mapped
             .ok()
             .and_then(|mapped| usize::try_from(mapped).ok())
-            .filter(|page| *page != 0)?;
+            .filter(|page| *page != 0)
+        else {
+            return Ok(None);
+        };
         let result = self
             .read_staged_procfs_text(guest, page, "thread-self/mountinfo")
             .await;
@@ -16715,7 +19462,16 @@ impl<T: RecordOrReplay> Detcore<T> {
                 errno
             );
         }
-        result.ok()?.ok()
+        // Ordinary staged-read failures remain optional information,
+        // including guest errnos the staging itself produced (scratch
+        // memory, the anchor open). Only a non-errno record/replay tool
+        // failure is fatal and must not be discarded: continuing could
+        // answer the guest open from desynchronized replay.
+        match result {
+            Ok(inner) => Ok(inner.ok()),
+            Err(Error::Errno(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Whether the lock ledger takes the backend's `descriptor_status` fact
@@ -16958,18 +19714,34 @@ impl<T: RecordOrReplay> Detcore<T> {
             .with_path(Some(path_ptr))
             .with_flags(OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC)
             .with_mode(None);
-        let anchor = match self.record_or_replay(guest, Syscall::Openat(anchor)).await {
+        let anchor = match self
+            .record_or_replay_preserving_tool_errors(guest, Syscall::Openat(anchor))
+            .await
+        {
             Ok(anchor) => anchor as RawFd,
-            Err(errno) => return Ok(Err(FdinfoFailure::Failed("open", errno))),
+            Err(Error::Errno(errno)) => return Ok(Err(FdinfoFailure::Failed("open", errno))),
+            Err(error) => return Err(error),
         };
         let result = self
             .read_beneath_anchor(guest, page, anchor, relative)
             .await;
-        if let Err(errno) = self
-            .record_or_replay(guest, syscalls::Close::new().with_fd(anchor))
+        // A non-errno record/replay tool failure has already ended
+        // replay; do not consume another recorded event trying to close
+        // the anchor. Ordinary errnos keep the recorded close.
+        if let Err(error) = &result
+            && !matches!(error, Error::Errno(_))
+        {
+            return result;
+        }
+        match self
+            .record_or_replay_preserving_tool_errors(guest, syscalls::Close::new().with_fd(anchor))
             .await
         {
-            trace!("[detcore] closing the fdinfo anchor failed: {errno}");
+            Ok(_) => {}
+            Err(Error::Errno(errno)) => {
+                trace!("[detcore] closing the fdinfo anchor failed: {errno}");
+            }
+            Err(error) => return Err(error),
         }
         result
     }
@@ -16995,7 +19767,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         let how_ptr = AddrMut::<u8>::from_raw(page + FDINFO_HOW).ok_or(Errno::EFAULT)?;
         guest.memory().write_exact(how_ptr, &open_how)?;
         let opened = match self
-            .record_or_replay(
+            .record_or_replay_preserving_tool_errors(
                 guest,
                 Syscall::from_raw(
                     Sysno::openat2,
@@ -17013,22 +19785,34 @@ impl<T: RecordOrReplay> Detcore<T> {
         {
             Ok(opened) => opened as RawFd,
             // The entry is outside the anchor or across a mount.
-            Err(Errno::EXDEV) => {
+            Err(Error::Errno(Errno::EXDEV)) => {
                 return Ok(Err(FdinfoFailure::NotProcfs(
                     "the entry is outside /proc or across a mount",
                 )));
             }
-            Err(errno) => return Ok(Err(FdinfoFailure::Failed("open", errno))),
+            Err(Error::Errno(errno)) => return Ok(Err(FdinfoFailure::Failed("open", errno))),
+            Err(error) => return Err(error),
         };
-        // Closed on every path, the error ones included.
+        // Closed after ordinary outcomes, guest errnos included. A
+        // non-errno record/replay tool failure has already ended replay,
+        // so do not consume another recorded event.
         let result = self
             .read_opened_entry(guest, page, opened, anchor_device)
             .await;
-        if let Err(errno) = self
-            .record_or_replay(guest, syscalls::Close::new().with_fd(opened))
+        if let Err(error) = &result
+            && !matches!(error, Error::Errno(_))
+        {
+            return result;
+        }
+        match self
+            .record_or_replay_preserving_tool_errors(guest, syscalls::Close::new().with_fd(opened))
             .await
         {
-            trace!("[detcore] closing fdinfo failed: {errno}");
+            Ok(_) => {}
+            Err(Error::Errno(errno)) => {
+                trace!("[detcore] closing fdinfo failed: {errno}");
+            }
+            Err(error) => return Err(error),
         }
         result
     }
@@ -17087,8 +19871,8 @@ impl<T: RecordOrReplay> Detcore<T> {
         fd: RawFd,
     ) -> Result<Result<u64, FdinfoFailure>, Error> {
         let stat = page + FDINFO_STAT;
-        if let Err(errno) = self
-            .record_or_replay(
+        match self
+            .record_or_replay_preserving_tool_errors(
                 guest,
                 Syscall::from_raw(
                     Sysno::fstatfs,
@@ -17097,14 +19881,18 @@ impl<T: RecordOrReplay> Detcore<T> {
             )
             .await
         {
-            return Ok(Err(FdinfoFailure::Failed("fstatfs", errno)));
+            Ok(_) => {}
+            Err(Error::Errno(errno)) => {
+                return Ok(Err(FdinfoFailure::Failed("fstatfs", errno)));
+            }
+            Err(error) => return Err(error),
         }
         // `f_type` is the first field of `struct statfs`.
         if self.read_fdinfo_word(guest, stat)? != libc::PROC_SUPER_MAGIC as u64 {
             return Ok(Err(FdinfoFailure::NotProcfs("not procfs")));
         }
-        if let Err(errno) = self
-            .record_or_replay(
+        match self
+            .record_or_replay_preserving_tool_errors(
                 guest,
                 Syscall::from_raw(
                     Sysno::fstat,
@@ -17113,7 +19901,11 @@ impl<T: RecordOrReplay> Detcore<T> {
             )
             .await
         {
-            return Ok(Err(FdinfoFailure::Failed("fstat", errno)));
+            Ok(_) => {}
+            Err(Error::Errno(errno)) => {
+                return Ok(Err(FdinfoFailure::Failed("fstat", errno)));
+            }
+            Err(error) => return Err(error),
         }
         // `st_dev` is the first field of `struct stat`.
         Ok(Ok(self.read_fdinfo_word(guest, stat)?))
@@ -17448,7 +20240,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         )
         .await?;
         let [kind, pid] = guest.memory().read_value(Addr::from(owner))?;
-        let stat: libc::stat = guest.memory().read_value(Addr::from(stat))?;
+        let stat: libc::stat = guest.memory().read_plain(Addr::from(stat))?;
         drop(guard);
         let file_type = stat.st_mode & libc::S_IFMT;
         Ok((
@@ -17831,7 +20623,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
         }
         let Some(Ok(stat)) =
-            Addr::<libc::stat>::from_raw(stat_at).map(|stat| guest.memory().read_value(stat))
+            Addr::<libc::stat>::from_raw(stat_at).map(|stat| guest.memory().read_plain(stat))
         else {
             return GenerationOutcome::Refuse("Detcore could not read what fstat wrote".to_owned());
         };
@@ -17872,7 +20664,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             ));
         }
         let Some(Ok(statfs)) =
-            Addr::<libc::statfs>::from_raw(statfs_at).map(|at| guest.memory().read_value(at))
+            Addr::<libc::statfs>::from_raw(statfs_at).map(|at| guest.memory().read_plain(at))
         else {
             return GenerationOutcome::Refuse(
                 "Detcore could not read what fstatfs wrote".to_owned(),
@@ -18031,6 +20823,25 @@ impl<T: RecordOrReplay> Detcore<T> {
         call: syscalls::Ioctl,
     ) -> Result<i64, Error> {
         let fd = call.fd();
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(https://github.com/facebookexperimental/hermit/issues/546):
+        // Review the record/replay stop on TIOCGPTPEER.
+        // First, so a stopped call has no other effect. The descriptor
+        // TIOCGPTPEER installs is not modelled
+        // (https://github.com/facebookexperimental/hermit/issues/555), so a
+        // recording of it could not be replayed faithfully: record and replay
+        // stop by name. Run mode does not take this branch, and forwards it.
+        // Decided on the command as Linux reads it, its low 32 bits
+        // (`linux_ioctl_request`), so no spelling of TIOCGPTPEER passes; only
+        // the variant is read, and nothing is forwarded.
+        if self.cfg.recordreplay_modes
+            && matches!(
+                crate::syscalls::helpers::linux_ioctl_request(call),
+                syscalls::ioctl::Request::TIOCGPTPEER(_)
+            )
+        {
+            return self.stop_tiocgptpeer_under_record_or_replay(guest).await;
+        }
         // Setting a virtual timerfd's host tick count would make the host
         // disagree with Detcore's count (`crate::syscalls::timerfd`).
         if Syscall::Ioctl(call).into_parts().1.arg1 as u64
@@ -18061,6 +20872,19 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
         // Before anything else, so a refused call has no other effect.
         let (call, _owner_copy) = self.screen_ioctl_owner(guest, call).await?;
+        // `TIOCGPTPEER` is the one request whose result is a new descriptor the
+        // kernel opened in the guest: the pseudoterminal's slave, opened with
+        // these flags (`ptm_open_peer`, drivers/tty/pty.c). The call is the
+        // kernel's view (`kernel_view_of_call`), so a request spelled with
+        // high bits decodes here as the typed request too, and the signals
+        // held below, the record/replay refusal and the peer's registration
+        // all follow this one decision.
+        let gptpeer_flags = match call.request() {
+            syscalls::ioctl::Request::TIOCGPTPEER(flags) => Some(flags),
+            _ => None,
+        };
+        // Record and replay never reach here for this request: the stop at
+        // the top of this handler refuses it by name first.
         // As in `handle_fcntl`: an asynchronous-I/O owner, and a session whose
         // controlling terminal hangs up, are signalled at a moment set by host
         // timing, so hold their signals in every process.
@@ -18137,6 +20961,12 @@ impl<T: RecordOrReplay> Detcore<T> {
         let result = self
             .run_binder_ioctl(guest, call, fd, request, argument, binder_read)
             .await?;
+        if let Some(flags) = gptpeer_flags
+            && result >= 0
+        {
+            self.register_pty_peer(guest, result as RawFd, OFlag::from_bits_truncate(flags))
+                .await?;
+        }
         // A descriptor Detcore lists without modelling keeps its
         // close-on-exec flag too (`FileMetadata::present_unmodelled`).
         let unmodelled =
@@ -18155,6 +20985,66 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
         }
         Ok(result)
+    }
+
+    /// Register `peer`, the pseudoterminal slave a guest's `TIOCGPTPEER`
+    /// just opened with `flags`, as `handle_openat` registers what an open of
+    /// `/dev/pts/N` returns: [`Self::add_opened_fd`], then
+    /// [`Self::classify_opened_device`], which makes it a `Pty` end. Left
+    /// unregistered, the guest's first use of it would answer Detcore's
+    /// `EBADF` where Linux succeeds
+    /// (<https://github.com/rrnewton/hermit/issues/555>). A descriptor whose
+    /// metadata cannot be taken, or that cannot be classified, is closed, and
+    /// the call reports that errno, so the guest never holds an untracked
+    /// descriptor ([`Self::unclassified_open_failure`], as for an open).
+    /// `handle_ioctl` refuses `TIOCGPTPEER` by name under record and replay,
+    /// so this never runs there.
+    async fn register_pty_peer<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        peer: RawFd,
+        flags: OFlag,
+    ) -> Result<(), Error> {
+        let (fd_type, host_stat) = self
+            .add_opened_fd(guest, peer, flags, FdType::Regular)
+            .await?;
+        match self
+            .classify_opened_device(guest, peer, flags, fd_type, host_stat.as_ref())
+            .await?
+        {
+            Ok(fd_type) => {
+                self.complete_opened_fd(guest, peer, fd_type);
+                Ok(())
+            }
+            Err(failure) => Err(self.unclassified_open_failure(guest, peer, failure).await),
+        }
+    }
+
+    /// `handle_ioctl`'s stop on `TIOCGPTPEER` under record and replay: an
+    /// ERROR line, the recording marked as one replay refuses (replay
+    /// writes only the loss notice, as it has no recording to mark), and the
+    /// typed unsupported-syscall refusal with the reason in its chain, which
+    /// record and replay, fail-closed with exit on, return as the run's error
+    /// (exit 122). The kernel is never asked, so no peer descriptor exists.
+    async fn stop_tiocgptpeer_under_record_or_replay<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+    ) -> Result<i64, Error> {
+        // Worded apart from the error chain's line: the chain never holds
+        // `= ?`.
+        error!("[detcore] refusing ioctl(TIOCGPTPEER) = ? under record/replay");
+        if self.cfg.replaying {
+            crate::detlog::write_loss_notice(TIOCGPTPEER_RECORD_REPLAY_REFUSAL);
+        } else {
+            crate::detlog::record_replay_refusal(TIOCGPTPEER_RECORD_REPLAY_REFUSAL);
+        }
+        self.refuse_unserviceable_operation_because(
+            guest,
+            reverie::syscalls::Sysno::ioctl,
+            Errno::EOPNOTSUPP,
+            TIOCGPTPEER_RECORD_REPLAY_REFUSAL,
+        )
+        .await
     }
 
     /// After a guest's `pipe2`, `F_SETFL` or `FIONBIO` on descriptor `fd`,
@@ -18515,19 +21405,32 @@ impl<T: RecordOrReplay> Detcore<T> {
         // main does: the ioctl recorder restores only the outer
         // `binder_write_read`, so binder is unsupported there, and neither the
         // poll below, which is not in the recording, nor the background path
-        // may add to what is recorded or replayed.
+        // may add to what is recorded or replayed. A failure of the record or
+        // replay tool itself, such as its typed refusal of an event it cannot
+        // reproduce, stays the run's error instead of becoming a guest errno.
         if self.cfg.recordreplay_modes {
             self.note_binder_transaction_of(guest, request);
-            return Ok((self.record_or_replay(guest, call).await?, BinderRun::InTurn));
+            return Ok((
+                self.record_or_replay_preserving_tool_errors(guest, call)
+                    .await?,
+                BinderRun::InTurn,
+            ));
         }
         // Read in the caller's turn. While it names nobody, the caller is the
         // run's one task, so no other task exists to change the answer before
         // the call runs.
+        // The record or replay tool's own failure stays the run's error here
+        // too: a tool other than `NoopTool` can run without
+        // `recordreplay_modes` (a raw embedding), and reaches these arms.
         let others = self.binder_other_tasks(guest);
         let waits = match route {
             binder::Route::InTurn => {
                 self.note_binder_transaction_of(guest, request);
-                return Ok((self.record_or_replay(guest, call).await?, BinderRun::InTurn));
+                return Ok((
+                    self.record_or_replay_preserving_tool_errors(guest, call)
+                        .await?,
+                    BinderRun::InTurn,
+                ));
             }
             binder::Route::PollFirst => {
                 // A read whose thread has work waiting does not wait at all,
@@ -18536,7 +21439,11 @@ impl<T: RecordOrReplay> Detcore<T> {
                 // task, so that no rival read can take that work first.
                 if others.is_none() && self.binder_has_work(guest, fd).await? {
                     self.note_binder_transaction_of(guest, request);
-                    return Ok((self.record_or_replay(guest, call).await?, BinderRun::InTurn));
+                    return Ok((
+                        self.record_or_replay_preserving_tool_errors(guest, call)
+                            .await?,
+                        BinderRun::InTurn,
+                    ));
                 }
                 binder::Blocking::Read
             }
@@ -19225,7 +22132,8 @@ impl<T: RecordOrReplay> Detcore<T> {
             ),
             _ => return Err(Error::Errno(Errno::ENOSYS)),
         };
-        self.record_or_replay(guest, consequence).await?;
+        self.record_or_replay_preserving_tool_errors(guest, consequence)
+            .await?;
         Ok(0)
     }
 
@@ -19248,6 +22156,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         const FREE_INODES_CAP: libc::fsfilcnt_t = 500_000;
 
         if let Some(buf) = buf {
+            // The derived mirror spells out libc's spare words, so the bytes
+            // written back below are exactly the bytes read here, modified.
+            let buf = buf.cast::<crate::guest_abi::GuestStatfs>();
             let mut sf = guest.memory().read_value(buf)?;
             let free_blocks = FREE_BLOCKS_CAP.min(sf.f_blocks);
             sf.f_bfree = free_blocks;
@@ -19260,9 +22171,8 @@ impl<T: RecordOrReplay> Detcore<T> {
             } else {
                 FREE_INODES_CAP.min(sf.f_files)
             };
-            // f_fsid is a device-dependent filesystem identifier; zero it. An
-            // all-zero bit pattern is a valid `fsid_t` (a POD id pair).
-            sf.f_fsid = unsafe { std::mem::zeroed() };
+            // f_fsid is a device-dependent filesystem identifier; zero it.
+            sf.f_fsid = [0; 2];
             guest.memory().write_value(buf, &sf)?;
         }
         Ok(())
@@ -19273,9 +22183,11 @@ impl<T: RecordOrReplay> Detcore<T> {
         &self,
         guest: &mut G,
         call: syscalls::Dup,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         let old_fd = call.oldfd();
-        let new_fd = self.record_or_replay(guest, call).await? as RawFd;
+        let new_fd = self
+            .record_or_replay_preserving_tool_errors(guest, call)
+            .await? as RawFd;
         let lock_tracked = self.lock_tracked_descriptions(guest, new_fd..=new_fd);
         let replaced = guest
             .thread_state_mut()
@@ -19329,8 +22241,8 @@ impl<T: RecordOrReplay> Detcore<T> {
             .then(|| self.pipe_channel_end(guest, new_fd))
             .flatten();
         let res = self
-            .record_or_replay(guest, call)
-            .await
+            .record_or_replay_or_tool_failure(guest, call)
+            .await?
             .inspect_err(|errno| Self::note_failed_dup(guest, old_fd, new_fd, *errno))?;
         // Reported as soon as the kernel replaced `new_fd`, before Detcore's
         // own table update, which can still fail for a descriptor it does not
@@ -19465,8 +22377,8 @@ impl<T: RecordOrReplay> Detcore<T> {
             .then(|| self.pipe_channel_end(guest, new_fd))
             .flatten();
         let res = self
-            .record_or_replay(guest, call)
-            .await
+            .record_or_replay_or_tool_failure(guest, call)
+            .await?
             .inspect_err(|errno| Self::note_failed_dup(guest, old_fd, new_fd, *errno))?;
         // Reported before Detcore's own table update, as for `dup2`.
         if let Ok(new_fd) = u32::try_from(new_fd) {
@@ -19692,14 +22604,14 @@ impl<T: RecordOrReplay> Detcore<T> {
         &self,
         guest: &mut G,
         call: syscalls::Utime,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         let times = match call.times() {
             None => {
                 let now: Timespec = thread_observe_time(guest).await.into();
                 [now, now]
             }
             Some(times) => {
-                let utimbuf = guest.memory().read_value(times)?;
+                let utimbuf = guest.memory().read_plain(times)?;
                 [
                     Timespec {
                         tv_sec: utimbuf.actime,
@@ -19726,7 +22638,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         &self,
         guest: &mut G,
         call: syscalls::Utimes,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         let utimensat = syscalls::Utimensat::new()
             .with_dirfd(libc::AT_FDCWD)
             .with_path(call.filename());
@@ -19740,7 +22652,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             Some(times) => {
                 // Convert the timeval array to a timespec array.
                 let mut memory = guest.memory();
-                let tvs = memory.read_value(times)?;
+                let tvs = memory.read_plain(times)?;
                 let tp: Addr<[Timespec; 2]> = times.cast();
 
                 // Safety: The address could point to read-only memory and the
@@ -19759,27 +22671,27 @@ impl<T: RecordOrReplay> Detcore<T> {
         &self,
         guest: &mut G,
         call: syscalls::Utimensat,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         self.set_file_times(guest, call, None).await
     }
 
-    /// Performs a utimensat call and copies the mtime it sets into the virtual
-    /// mtime. With `staged` the times are first pushed onto the guest's scratch
-    /// stack and replace the call's `times` pointer; utime and utimes(NULL)
-    /// build their times that way.
+    /// Performs a utimensat call and copies the atime and mtime it sets into
+    /// the virtual file times. With `staged` the times are first pushed onto
+    /// the guest's scratch stack and replace the call's `times` pointer;
+    /// utime and utimes(NULL) build their times that way.
     async fn set_file_times<G: Guest<Self>>(
         &self,
         guest: &mut G,
         call: syscalls::Utimensat,
         staged: Option<[Timespec; 2]>,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         if !guest.config().virtualize_metadata {
             return self.utimensat_without_lookup(guest, call, staged).await;
         }
         // Without thread sequentialization another guest thread can swap the
         // target away and back around the call, so that both lookups name a
         // file the kernel did not update. No lookup can tell the two apart,
-        // so the virtual mtime is left alone.
+        // so the virtual atime and mtime are left alone.
         if !guest.config().sequentialize_threads {
             return self.utimensat_without_lookup(guest, call, staged).await;
         }
@@ -19859,34 +22771,60 @@ impl<T: RecordOrReplay> Detcore<T> {
         let call = staged_call;
 
         // The kernel applies the new times to the real file, but the guest
-        // observes the virtual mtime, which otherwise only moves on writes. Copy
-        // the requested mtime into it so that `tar` extraction, `cp -p` and
-        // `touch -r` restore a file's mtime and `make` compares the times the
+        // observes the virtual times, which otherwise only move on writes. Copy
+        // the requested times into them so that `tar` extraction, `cp -p` and
+        // `touch -r` restore a file's times and `make` compares the times the
         // build asked for rather than the order in which files were unpacked.
+        //
+        // Linux semantics: `vfs_utimes` sets atime and mtime independently,
+        // with `UTIME_NOW` for the current time, `UTIME_OMIT` to leave a
+        // field alone and NULL times for both-now (fs/utimes.c at v6.17:20-78,
+        // reached from `do_utimes` at v6.17:135-141,
+        // <https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/utimes.c?h=v6.17#n20>),
+        // and `notify_change` supplies that current time and truncates an
+        // explicit value to the filesystem granularity (fs/attr.c at
+        // v6.17:426 and v6.17:464-474,
+        // <https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/attr.c?h=v6.17#n426>).
+        // Hermit substitutes its virtual now for the kernel's current time,
+        // and witnesses an explicit value against the stored host time in
+        // the same granularity window, below.
         //
         // Nothing below may change the syscall's result: an unreadable `times`
         // or a failed lookup only skips the virtual update, and the kernel
         // reports its own error for the call itself.
-        let mtime = match (staged, call.times()) {
-            (Some([_, mtime]), _) => Some(mtime),
-            (None, None) => Some(Timespec {
-                tv_sec: 0,
-                tv_nsec: libc::UTIME_NOW,
-            }),
-            (None, Some(times)) => guest
-                .memory()
-                .read_value(times)
-                .ok()
-                .map(|[_, mtime]| mtime),
-        }
-        .filter(|mtime| mtime.tv_nsec != libc::UTIME_OMIT);
-        let before = match mtime {
-            Some(_) => self.utimensat_target(guest, &call, statptr).await,
-            None => None,
+        // [atime, mtime] in Linux order; each field is decided
+        // independently (explicit / UTIME_NOW / UTIME_OMIT / NULL=both-NOW).
+        let requested: Option<[Timespec; 2]> = match (staged, call.times()) {
+            (Some(times), _) => Some(times),
+            (None, None) => Some([
+                Timespec {
+                    tv_sec: 0,
+                    tv_nsec: libc::UTIME_NOW,
+                },
+                Timespec {
+                    tv_sec: 0,
+                    tv_nsec: libc::UTIME_NOW,
+                },
+            ]),
+            (None, Some(times)) => guest.memory().read_value(times).ok(),
+        };
+        let wanted = requested.map(|[atime, mtime]| {
+            (
+                (atime.tv_nsec != libc::UTIME_OMIT).then_some(atime),
+                (mtime.tv_nsec != libc::UTIME_OMIT).then_some(mtime),
+            )
+        });
+        let before = match wanted {
+            Some((Some(_), _)) | Some((_, Some(_))) => {
+                self.utimensat_target(guest, &call, statptr).await
+            }
+            _ => None,
         };
         restore_lookup_buffer(&mut guest.memory(), statptr, &saved);
 
-        let res = self.record_or_replay(guest, call).await?;
+        let res = self
+            .record_or_replay_preserving_tool_errors(guest, call)
+            .await?;
 
         // Update only the inode the kernel modified. No other guest thread
         // runs during the call, but a process outside the container can still
@@ -19898,7 +22836,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         // when the file holds it, truncated to the filesystem's granularity,
         // and the virtual mtime takes the value the kernel stored, which is
         // what stat reports on Linux. `UTIME_NOW` has no such witness.
-        let (Some(mtime), Some(before)) = (mtime, before) else {
+        let (Some(wanted), Some(before)) = (wanted, before) else {
             return Ok(res);
         };
         let after = self.utimensat_target(guest, &call, statptr).await;
@@ -19909,24 +22847,20 @@ impl<T: RecordOrReplay> Detcore<T> {
         if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino) {
             return Ok(res);
         }
-        if mtime.tv_nsec == libc::UTIME_NOW {
-            touch_file(guest, RawInode::new(after.st_dev, after.st_ino)).await;
-            return Ok(res);
-        }
-        const NANOS_PER_SEC: i128 = 1_000_000_000;
-        let requested = i128::from(mtime.tv_sec) * NANOS_PER_SEC + i128::from(mtime.tv_nsec);
-        let stored = i128::from(after.st_mtime) * NANOS_PER_SEC + i128::from(after.st_mtime_nsec);
-        // Linux truncates the requested time down to the filesystem's
-        // granularity, at most a second on the filesystems builds use.
-        if (0..NANOS_PER_SEC).contains(&(requested - stored)) {
-            let nanos = u64::try_from(stored.max(0)).unwrap_or(u64::MAX);
-            set_file_mtime(
-                guest,
-                RawInode::new(after.st_dev, after.st_ino),
-                LogicalTime::from_nanos(nanos),
-            )
-            .await;
-        }
+        // Per field: NOW takes the virtual now (resolved on the global
+        // side); an explicit value is witnessed against that field's stored
+        // host time with the same granularity window mtime used, and the
+        // stored value is what the virtual time takes
+        // (`utimensat_witnessed_time`). Both fields go in one SetFileTimes
+        // RPC, so a mixed NOW/explicit pair cannot drop its explicit half.
+        let (wanted_atime, wanted_mtime) = wanted;
+        set_file_times(
+            guest,
+            RawInode::new(after.st_dev, after.st_ino),
+            utimensat_witnessed_time(wanted_atime, after.st_atime, after.st_atime_nsec),
+            utimensat_witnessed_time(wanted_mtime, after.st_mtime, after.st_mtime_nsec),
+        )
+        .await;
         Ok(res)
     }
 
@@ -19938,14 +22872,17 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         call: syscalls::Utimensat,
         staged: Option<[Timespec; 2]>,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         let Some(times) = staged else {
-            return self.record_or_replay(guest, call).await;
+            return self
+                .record_or_replay_preserving_tool_errors(guest, call)
+                .await;
         };
         let mut stack = guest.stack().await;
         let call = call.with_times(Some(stack.push(times)));
         let _guard = stack.commit()?;
-        self.record_or_replay(guest, call).await
+        self.record_or_replay_preserving_tool_errors(guest, call)
+            .await
     }
 
     /// The metadata of the file a utimensat call targets, with the same target
@@ -19989,7 +22926,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         // returned physically nonblocking.
         if !self.cfg.sequentialize_threads || self.cfg.recordreplay_modes {
             // Allow possibly blocking syscall in record mode
-            let fd = self.record_or_replay(guest, call).await? as RawFd;
+            let fd = self
+                .record_or_replay_preserving_tool_errors(guest, call)
+                .await? as RawFd;
             self.add_fd(
                 guest,
                 fd,
@@ -20019,7 +22958,10 @@ impl<T: RecordOrReplay> Detcore<T> {
             } else {
                 call
             };
-            let fd = self.record_or_replay(guest, call2).await? as RawFd; // Cannot hang.
+            // Cannot hang.
+            let fd = self
+                .record_or_replay_preserving_tool_errors(guest, call2)
+                .await? as RawFd;
             self.add_fd(
                 guest,
                 fd,
@@ -20226,7 +23168,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     .and_then(|value| {
                         guest
                             .memory()
-                            .read_value::<_, libc::timeval>(value.cast())
+                            .read_plain::<_, libc::timeval>(value.cast())
                             .ok()
                     })
                     .map_or(ReceiveTimeout::Unknown, ReceiveTimeout::set_by)
@@ -20240,7 +23182,9 @@ impl<T: RecordOrReplay> Detcore<T> {
             call.optname(),
             libc::SO_SNDTIMEO | SO_SNDTIMEO_NEW
         ));
-        let result = self.record_or_replay(guest, call).await?;
+        let result = self
+            .record_or_replay_preserving_tool_errors(guest, call)
+            .await?;
         if result == 0 {
             if let Some(timeout) = receive_timeout {
                 let _ = guest
@@ -20396,7 +23340,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         call: syscalls::Shutdown,
     ) -> Result<i64, Error> {
-        let result = self.record_or_replay(guest, call).await;
+        let result = self.record_or_replay_or_tool_failure(guest, call).await?;
         if matches!(call.how(), libc::SHUT_RD | libc::SHUT_RDWR)
             && matches!(result, Ok(_) | Err(Errno::ENOTCONN))
         {
@@ -20485,7 +23429,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             let _stack_guard = stack.commit()?;
             guest
                 .memory()
-                .write_value(autobind_addr, &autobind_address)?;
+                .write_plain(autobind_addr, &autobind_address)?;
             let deterministic_bind = call
                 .with_umyaddr(Some(autobind_addr.cast()))
                 .with_addrlen(unix_autobind_addrlen());
@@ -20504,9 +23448,11 @@ impl<T: RecordOrReplay> Detcore<T> {
         } else if sockaddr_family == libc::AF_NETLINK as u16
             && call.addrlen() >= std::mem::size_of::<libc::sockaddr_nl>() as i32
         {
-            let mut sockaddr_nl: libc::sockaddr_nl = guest
+            // The derived mirror spells out libc's `MaybeUninit` pad word, so
+            // the record written back below carries no uninitialized byte.
+            let mut sockaddr_nl = guest
                 .memory()
-                .read_value(addr.cast::<libc::sockaddr_nl>())?;
+                .read_value(addr.cast::<crate::guest_abi::GuestSockaddrNl>())?;
             if sockaddr_nl.nl_pid == 0 {
                 let resp =
                     send_and_update_time(guest, GlobalRequest::RequestPort(open_file_id)).await;
@@ -20514,7 +23460,8 @@ impl<T: RecordOrReplay> Detcore<T> {
                     GlobalResponse::RequestPort(port) => {
                         sockaddr_nl.nl_pid = DETERMINISTIC_NETLINK_PORT_ID_BASE | u32::from(port);
                         let mut stack = guest.stack().await;
-                        let deterministic_addr: AddrMut<libc::sockaddr_nl> = stack.reserve();
+                        let deterministic_addr: AddrMut<crate::guest_abi::GuestSockaddrNl> =
+                            stack.reserve();
                         let _stack_guard = stack.commit()?;
                         guest
                             .memory()
@@ -20532,7 +23479,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             // For IPv4
             let mut sockaddr_in: libc::sockaddr_in = guest
                 .memory()
-                .read_value(addr.cast::<libc::sockaddr_in>())?;
+                .read_plain(addr.cast::<libc::sockaddr_in>())?;
 
             let port = sockaddr_in.sin_port.to_be();
             let ipaddr = Ipv4Addr::from(sockaddr_in.sin_addr.s_addr);
@@ -20563,7 +23510,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                         sockaddr_in.sin_port = port_assigned.to_be();
                         guest
                             .memory()
-                            .write_value(addr.cast::<libc::sockaddr_in>(), &sockaddr_in)?;
+                            .write_plain(addr.cast::<libc::sockaddr_in>(), &sockaddr_in)?;
                     }
                     GlobalResponse::PortFull => {
                         return Err(reverie::Error::from(nix::errno::Errno::EADDRINUSE));
@@ -20575,7 +23522,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             // For IPv6
             let mut sockfaddr_in: libc::sockaddr_in6 = guest
                 .memory()
-                .read_value(addr.cast::<libc::sockaddr_in6>())?;
+                .read_plain(addr.cast::<libc::sockaddr_in6>())?;
             let port = sockfaddr_in.sin6_port.to_be();
             let ipaddr = Ipv6Addr::from(sockfaddr_in.sin6_addr.s6_addr);
             if port != 0 {
@@ -20603,7 +23550,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                         sockfaddr_in.sin6_port = port_assigned.to_be();
                         guest
                             .memory()
-                            .write_value(addr.cast::<libc::sockaddr_in6>(), &sockfaddr_in)?;
+                            .write_plain(addr.cast::<libc::sockaddr_in6>(), &sockfaddr_in)?;
                         trace!("Port assigned {}", port_assigned)
                     }
                     GlobalResponse::PortFull => {
@@ -20657,19 +23604,19 @@ impl<T: RecordOrReplay> Detcore<T> {
             if sockaddr_family == libc::AF_INET as u16 {
                 let mut sockaddr_in: libc::sockaddr_in = guest
                     .memory()
-                    .read_value(addr.cast::<libc::sockaddr_in>())?;
+                    .read_plain(addr.cast::<libc::sockaddr_in>())?;
                 sockaddr_in.sin_port = candidate.to_be();
                 guest
                     .memory()
-                    .write_value(addr.cast::<libc::sockaddr_in>(), &sockaddr_in)?;
+                    .write_plain(addr.cast::<libc::sockaddr_in>(), &sockaddr_in)?;
             } else {
                 let mut sockaddr_in6: libc::sockaddr_in6 = guest
                     .memory()
-                    .read_value(addr.cast::<libc::sockaddr_in6>())?;
+                    .read_plain(addr.cast::<libc::sockaddr_in6>())?;
                 sockaddr_in6.sin6_port = candidate.to_be();
                 guest
                     .memory()
-                    .write_value(addr.cast::<libc::sockaddr_in6>(), &sockaddr_in6)?;
+                    .write_plain(addr.cast::<libc::sockaddr_in6>(), &sockaddr_in6)?;
             }
             res = self.record_or_replay(guest, call).await;
         }
@@ -21040,13 +23987,13 @@ impl<T: RecordOrReplay> Detcore<T> {
                         .await;
                 }
             };
-            let fd = self.record_or_replay(guest, call).await? as RawFd;
+            let fd = self
+                .record_or_replay_preserving_tool_errors(guest, call)
+                .await? as RawFd;
             let flags = OFlag::O_CLOEXEC | OFlag::from_bits_truncate(call.flags() as libc::c_int);
             self.add_fd(guest, fd, flags, FdType::Pidfd).await?;
             if let Some(target) = target {
-                guest
-                    .thread_state()
-                    .with_detfd(fd, |detfd| detfd.set_pidfd_target(target))?;
+                self.record_pidfd_target(guest, fd, target).await?;
             }
             return Ok(fd as i64);
         }
@@ -21060,14 +24007,52 @@ impl<T: RecordOrReplay> Detcore<T> {
             return Err(Errno::EPERM.into());
         }
 
-        let fd = self.record_or_replay(guest, call).await? as RawFd;
+        let fd = self
+            .record_or_replay_preserving_tool_errors(guest, call)
+            .await? as RawFd;
         let flags = OFlag::O_CLOEXEC | OFlag::from_bits_truncate(call.flags() as libc::c_int);
         self.add_fd(guest, fd, flags, FdType::Pidfd).await?;
         let target = DetPid::from_raw(call.pid() as i32);
+        self.record_pidfd_target(guest, fd, target).await?;
+        Ok(fd as i64)
+    }
+
+    /// Record on the new pidfd `fd` the process it names, `target`, with the
+    /// incarnation of `target`'s number now (`DetFd::set_pidfd_identity`),
+    /// which a `waitid(P_PIDFD)` through it compares before it binds to that
+    /// number: Linux's pidfd holds the process's `struct pid`, not its
+    /// number, and a wait through a pidfd whose process has been reaped
+    /// answers ECHILD even when a new task holds the number (`__do_wait`,
+    /// kernel/exit.c). Where `target` is no process Detcore knows, or is a
+    /// thread that does not lead its process, the target alone is recorded,
+    /// and such a wait keeps the fail-closed path of a descriptor Detcore
+    /// cannot classify.
+    pub(crate) async fn record_pidfd_target<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        fd: RawFd,
+        target: DetPid,
+    ) -> Result<(), Errno> {
+        let incarnation = match crate::tool_global::cpu_clock_process(guest, target).await {
+            Some((process, incarnation)) if process == target => Some(incarnation),
+            _ => None,
+        };
+        if incarnation.is_none() {
+            tracing::debug!(
+                "[detcore, dtid {}] pidfd {} names {}, which the scheduler does not answer as \
+                 a process with an incarnation: a waitid through it takes the path of a \
+                 descriptor Detcore cannot classify",
+                guest.thread_state().dettid,
+                fd,
+                target,
+            );
+        }
         guest
             .thread_state()
-            .with_detfd(fd, |detfd| detfd.set_pidfd_target(target))?;
-        Ok(fd as i64)
+            .with_detfd(fd, |detfd| match incarnation {
+                Some(incarnation) => detfd.set_pidfd_identity(target, incarnation),
+                None => detfd.set_pidfd_target(target),
+            })
     }
 
     // AUTONOMOUS-BOT-IMPLEMENTED
@@ -21656,9 +24641,27 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// different descriptor table. Requiring `target == getpid() == gettid()`
     /// proves that `targetfd` is resolved in the caller's exact table. The
     /// returned descriptor is then modeled as a real alias of the source open
-    /// file description. Broader support needs a cross-task OFD channel that
-    /// Detcore does not have today, so every other target is refused with
-    /// `EOPNOTSUPP`. Failed calls leave descriptor state unchanged.
+    /// file description. A pidfd naming another process — including a
+    /// non-leader of the caller's own group, which Linux resolves in the
+    /// leader's table (`get_pid_task(PIDTYPE_PID)` then `fget_task`,
+    /// kernel/pid.c v6.17:838,872) — captures the source description from
+    /// that task's live table through the coordinator
+    /// (`GlobalRequest::CaptureForeignFd`) in this same turn, so capture and
+    /// kernel call agree on the description; where no table is held or
+    /// registered for a live target the call is refused by name (in
+    /// strict mode; the allow-unsupported fallback returns `EOPNOTSUPP`
+    /// without itself adding a named summary entry). Where the
+    /// incarnation the pidfd pins is gone (its exit was consumed by a
+    /// reap, an autoreap, or an init-orphan reap), it answers `ESRCH`
+    /// before any capability probe or table consult; where the exit is
+    /// recorded but not yet consumed, the task still exists, so the
+    /// access decision (`EPERM`) precedes the missing-files `ESRCH`,
+    /// which the coordinator signals with the internal
+    /// `PIDFD_TARGET_EXITING` sentinel that never reaches the guest.
+    /// Validation order is
+    /// Linux's for the cases the composed decision covers: pidfd
+    /// `EBADF`, gone-target `ESRCH`, ptrace-access `EPERM`, then target
+    /// `EBADF`. Failed calls leave descriptor state unchanged.
     pub async fn handle_pidfd_getfd<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -21668,7 +24671,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         flags: u32,
     ) -> Result<i64, Error> {
         if flags != 0 {
-            return match self.record_or_replay(guest, call).await {
+            return match self.record_or_replay_or_tool_failure(guest, call).await? {
                 Err(error) => Err(error.into()),
                 Ok(fd) => {
                     let fd = fd as RawFd;
@@ -21699,22 +24702,294 @@ impl<T: RecordOrReplay> Detcore<T> {
                 DetTid::from_raw(guest.inject(syscalls::Gettid::new()).await? as i32),
             ),
         };
-        let source = guest.thread_state().capture_pidfd_getfd_source(
-            pidfd,
-            targetfd,
+        // A pidfd naming another process takes the cross-task channel:
+        // the coordinator captures the description from the target's live
+        // table in this serialized turn (`GlobalRequest::CaptureForeignFd`),
+        // and the kernel call below duplicates that same description.
+        // Linux's order: the pidfd itself first (`EBADF`), then the
+        // gone-target `ESRCH`, then the ptrace-access check (`EPERM`),
+        // then the target descriptor (`EBADF`, answered by the
+        // capture). The access facts below are the caller's and
+        // target's real capability sets, read back with injected
+        // `capget`s; where a set cannot be read or the caller is in a
+        // nested namespace, the call refuses by name instead.
+        let target = guest.thread_state().pidfd_getfd_target(pidfd)?;
+        let target_incarnation = guest.thread_state().pidfd_getfd_incarnation(pidfd)?;
+        let foreign = !crate::tool_local::pidfd_getfd_targets_calling_task(
+            Some(target),
             current_tgid,
             current_tid,
-        )?;
-        let fd = match self.record_or_replay(guest, call).await {
+        );
+        // A pidfd naming the caller's own process still pins an
+        // incarnation: an older pinned incarnation is gone (`ESRCH`,
+        // kernel/pid.c v6.17:872-874) even on the self path.
+        if !foreign && target_incarnation < crate::tool_global::pidfd_incarnation_of(target) {
+            return Err(Errno::ESRCH.into());
+        }
+        let source = if foreign {
+            // AUTONOMOUS-BOT-IMPLEMENTED
+            // TODO-HUMAN-REVIEW(D133876930): incarnation-first pidfd_getfd order.
+            // Linux's order (`__pidfd_fget`, kernel/pid.c v6.17:828-884):
+            // the pidfd's task first (`ESRCH` for the incarnation the
+            // pidfd pins, decided from Detcore's exit record/incarnation
+            // ledger — never from a host `capget` probe, whose timing
+            // or scratch could name a recycled task), then the ptrace
+            // access decision (`EPERM`, kernel/ptrace.c v6.17:298-346
+            // and security/commoncap.c v6.17:164-185), then the target
+            // descriptor (`EBADF`). The capture below therefore runs
+            // before the access decision and its `EBADF` is only
+            // surfaced after access passes; a captured descriptor is
+            // abandoned when access denies.
+            // An older pinned incarnation is gone outright (the pid was
+            // reused): `ESRCH` before any access check, as Linux answers
+            // for a task `get_pid_task` cannot find. The current
+            // incarnation recorded exited may still exist as an unreaped
+            // zombie, where Linux checks access (`EPERM`) before the
+            // missing-files `ESRCH` (kernel/pid.c v6.17:837-860 versus
+            // 872-874): that `ESRCH` is deferred until after the access
+            // decision below, on the coordinator's exiting answer.
+            let mut target_exiting = false;
+            if crate::tool_global::pidfd_target_exited(target, target_incarnation) {
+                if target_incarnation < crate::tool_global::pidfd_incarnation_of(target) {
+                    return Err(Errno::ESRCH.into());
+                }
+                target_exiting = true;
+            }
+            let captured =
+                match crate::tool_global::capture_foreign_fd(guest, target, targetfd).await {
+                    Ok(captured) => Ok(captured),
+                    Err(errno) if errno.into_raw() == crate::tool_global::PIDFD_TARGET_EXITING => {
+                        target_exiting = true;
+                        Err(errno)
+                    }
+                    Err(errno) if errno == Errno::ESRCH => return Err(Errno::ESRCH.into()),
+                    Err(errno) if errno == Errno::EOPNOTSUPP => {
+                        // AUTONOMOUS-BOT-IMPLEMENTED
+                        // TODO-HUMAN-REVIEW(D133876930): named pidfd_getfd transport refusal.
+                        // No descriptor-table channel can serve this live
+                        // target on this backend (e.g. in-guest LiteInst):
+                        // a policy refusal by name, reaching the run's
+                        // unsupported-use summary, never a raw Linux errno.
+                        return self
+                            .refuse_unserviceable_operation_because(
+                                guest,
+                                Sysno::pidfd_getfd,
+                                Errno::EOPNOTSUPP,
+                                "pidfd_getfd: no descriptor-table channel can capture a \
+                             foreign descriptor on this backend",
+                            )
+                            .await;
+                    }
+                    Err(errno) => Err(errno),
+                };
+            // AUTONOMOUS-BOT-IMPLEMENTED
+            // TODO-HUMAN-REVIEW(D133876930): complete pidfd_getfd access decision.
+            let same_thread_group = target == current_tgid;
+            enum AccessDenial {
+                Eperm,
+                Refuse(&'static str),
+            }
+            let mut denial: Option<AccessDenial> = None;
+            if !same_thread_group {
+                let caller_facts = crate::tool_global::task_access_facts(current_tgid);
+                let target_facts = crate::tool_global::task_access_facts(target);
+                match (caller_facts, target_facts) {
+                    (Some(caller_facts), Some(target_facts)) => {
+                        if guest.thread_state().nested_pid_namespace {
+                            denial = Some(AccessDenial::Refuse(
+                                "pidfd_getfd: a caller in a nested PID namespace cannot \
+                                 evidence capability authority over the target",
+                            ));
+                        } else {
+                            let caller_sets = Self::inject_capget_sets_of(guest, 0).await?;
+                            let target_sets =
+                                Self::inject_capget_sets_of(guest, target.as_raw()).await?;
+                            match (caller_sets, target_sets) {
+                                (Some(Ok(caller_sets)), Some(Ok(target_sets))) => {
+                                    let same_user_namespace =
+                                        caller_facts.user_namespace == target_facts.user_namespace;
+                                    // A capability bit is authority in the
+                                    // target's user namespace where the
+                                    // caller's credentials live in that
+                                    // namespace or in an ancestor of it
+                                    // (`cap_capable` walks up,
+                                    // security/commoncap.c v6.17:68-103);
+                                    // bits held in a child namespace
+                                    // (`CLONE_NEWUSER`) are not.
+                                    // The owner shortcut needs no
+                                    // capability bit: a caller in the
+                                    // parent namespace of any namespace
+                                    // on the target's chain, holding the
+                                    // owner's effective uid (every guest
+                                    // does, under the virtual-root
+                                    // model), is authorized
+                                    // (security/commoncap.c v6.17:95).
+                                    // The decision is the shared
+                                    // predicate, with no creator-pid OR.
+                                    let caller_capable =
+                                        crate::tool_global::pidfd_namespace_authority(
+                                            caller_facts.user_namespace,
+                                            target_facts.user_namespace,
+                                            caller_sets.effective
+                                                & crate::tool_local::CAP_SYS_PTRACE_BIT
+                                                != 0,
+                                        );
+                                    let subset_allowed = if same_user_namespace {
+                                        crate::tool_local::pidfd_getfd_cap_subset_allowed(
+                                            caller_sets.permitted,
+                                            caller_sets.effective,
+                                            target_sets.permitted,
+                                        )
+                                    } else {
+                                        caller_capable
+                                    };
+                                    let access = crate::tool_local::PidfdGetfdAccess {
+                                        same_process: false,
+                                        // A zombie has no mm, so dumpability is
+                                        // not checked (kernel/ptrace.c v6.17:340-344).
+                                        target_dumpable: target_facts.dumpable || target_exiting,
+                                        // Real-id matching is evidenced only
+                                        // inside one user namespace under the
+                                        // virtual-root model.
+                                        caller_ids_match: same_user_namespace,
+                                        caller_capable_in_target_ns: caller_capable,
+                                        caller_capable_in_mm_ns: caller_capable,
+                                    };
+                                    if !crate::tool_local::pidfd_getfd_ptrace_allowed(
+                                        false,
+                                        access,
+                                        subset_allowed,
+                                    ) {
+                                        denial = Some(AccessDenial::Eperm);
+                                    }
+                                }
+                                _ => {
+                                    denial = Some(AccessDenial::Refuse(
+                                        "pidfd_getfd: capability sets could not be read \
+                                         back (unreadable guest stack scratch or a \
+                                         failed probe)",
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        denial = Some(AccessDenial::Refuse(
+                            "pidfd_getfd: no recorded dumpability/user-namespace \
+                             facts for the caller or target process",
+                        ));
+                    }
+                }
+            }
+            // The ordered final answer (`pidfd_getfd_answer_after_access`):
+            // denial first, then the exiting target's missing-files
+            // `ESRCH`, then the live capture. A captured descriptor is
+            // abandoned on every early return.
+            // AUTONOMOUS-BOT-IMPLEMENTED
+            // TODO-HUMAN-REVIEW(D133876930): ordered pidfd_getfd final answer wiring.
+            let (answer_denial, refuse_reason) = match denial {
+                Some(AccessDenial::Eperm) => (crate::tool_local::PidfdGetfdDenial::Eperm, None),
+                Some(AccessDenial::Refuse(reason)) => {
+                    (crate::tool_local::PidfdGetfdDenial::Refuse, Some(reason))
+                }
+                None => (crate::tool_local::PidfdGetfdDenial::Allowed, None),
+            };
+            match crate::tool_local::pidfd_getfd_answer_after_access(
+                target_exiting,
+                answer_denial,
+                match &captured {
+                    Ok(_) => Ok(()),
+                    Err(errno) => Err(errno.into_raw()),
+                },
+            ) {
+                crate::tool_local::PidfdGetfdAnswer::Eperm => {
+                    if let Ok(captured) = captured
+                        && let Some(open_file_id) =
+                            guest.thread_state().abandon_captured_fd(captured)
+                    {
+                        self.release_port_for_open_file(guest, open_file_id).await;
+                    }
+                    return Err(Errno::EPERM.into());
+                }
+                crate::tool_local::PidfdGetfdAnswer::Refuse => {
+                    if let Ok(captured) = captured
+                        && let Some(open_file_id) =
+                            guest.thread_state().abandon_captured_fd(captured)
+                    {
+                        self.release_port_for_open_file(guest, open_file_id).await;
+                    }
+                    return self
+                        .refuse_unserviceable_operation_because(
+                            guest,
+                            Sysno::pidfd_getfd,
+                            Errno::EPERM,
+                            refuse_reason.expect("a refusal answer carries its reason"),
+                        )
+                        .await;
+                }
+                crate::tool_local::PidfdGetfdAnswer::EsrchExiting => {
+                    if let Ok(captured) = captured
+                        && let Some(open_file_id) =
+                            guest.thread_state().abandon_captured_fd(captured)
+                    {
+                        self.release_port_for_open_file(guest, open_file_id).await;
+                    }
+                    return Err(Errno::ESRCH.into());
+                }
+                crate::tool_local::PidfdGetfdAnswer::CaptureOk => {
+                    captured.expect("a capture answer carries its capture")
+                }
+                crate::tool_local::PidfdGetfdAnswer::CaptureErr(_) => match captured {
+                    Ok(captured) => captured,
+                    Err(errno) => return Err(errno.into()),
+                },
+            }
+        } else {
+            guest.thread_state().capture_pidfd_getfd_source(
+                pidfd,
+                targetfd,
+                current_tgid,
+                current_tid,
+            )?
+        };
+        // The kernel allocates the result under the caller's
+        // `RLIMIT_NOFILE` (`receive_fd` -> `get_unused_fd_flags`,
+        // fs/file.c v6.17): at the virtual limit the call fails `EMFILE`
+        // here, after the target descriptor check, with no kernel call
+        // made. The host's own limit is the runner's, not the guest's,
+        // so forwarding first could install the result first.
+        if guest.thread_state().pidfd_getfd_exceeds_fd_limit() {
+            if let Some(open_file_id) = guest.thread_state().abandon_captured_fd(source) {
+                self.release_port_for_open_file(guest, open_file_id).await;
+            }
+            return Err(Errno::EMFILE.into());
+        }
+        // A failure of the record/replay tool itself abandons the capture too.
+        let fd = match self
+            .record_or_replay_preserving_tool_errors(guest, call)
+            .await
+        {
             Ok(fd) => fd as RawFd,
             Err(error) => {
                 if let Some(open_file_id) = guest.thread_state().abandon_captured_fd(source) {
                     self.release_port_for_open_file(guest, open_file_id).await;
                 }
-                return Err(error.into());
+                return Err(error);
             }
         };
         // pidfd_getfd always sets FD_CLOEXEC on the returned descriptor.
+        if foreign {
+            let replaced =
+                guest
+                    .thread_state_mut()
+                    .install_captured_fd_foreign(source, fd, OFlag::O_CLOEXEC);
+            if let Some(open_file_id) = replaced {
+                self.release_port_for_open_file(guest, open_file_id).await;
+            }
+            self.refresh_description_locks(guest, fd, LockCall::PidfdGetfd, None)
+                .await?;
+            return Ok(fd as i64);
+        }
         let replaced = match guest.thread_state_mut().install_captured_fd(
             source,
             fd,
@@ -22156,7 +25431,8 @@ impl<T: RecordOrReplay> Detcore<T> {
         if let Some((_, true)) = stream {
             // Without a snapshot, the kernel position of a stream is the
             // start; a descriptor Detcore does not track may have moved it.
-            self.move_directory_kernel_position(guest, call.fd, 0).await;
+            self.move_directory_kernel_position(guest, call.fd, 0)
+                .await?;
         }
         let kernel = self.record_or_replay(guest, call.empty).await;
         match kernel {
@@ -22192,7 +25468,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                             detfd.with_directory_stream(|stream| stream.kernel_target())
                         })??;
                         self.move_directory_kernel_position(guest, call.fd, target)
-                            .await;
+                            .await?;
                     }
                     Ok(None) => return Ok(kernel.map(|_| 0)?),
                     Err(error) => return Err(error),
@@ -22276,7 +25552,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         });
         if let Ok(Ok(target)) = target {
             self.move_directory_kernel_position(guest, call.fd, target)
-                .await;
+                .await?;
         }
         Ok(copied.map(|len| len as i64)?)
     }
@@ -22660,23 +25936,26 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// the directory, and such a descriptor would read nothing.
     ///
     /// The guest's own call has already been decided, so a failed seek is not
-    /// reported to it; the next move of the stream seeks again.
+    /// reported to it; the next move of the stream seeks again. A failure of
+    /// the record/replay tool itself (a replay's named divergence) is
+    /// returned.
     async fn move_directory_kernel_position<G: Guest<Self>>(
         &self,
         guest: &mut G,
         fd: RawFd,
         target: i64,
-    ) {
+    ) -> Result<(), Error> {
         // A placeholder's kernel position is its tag, which nothing moves:
         // Detcore answers its listing and its seeks from its model.
         if Self::placeholder_of(guest, fd).is_some() {
-            return;
+            return Ok(());
         }
         let seek = syscalls::Lseek::new()
             .with_fd(fd)
             .with_offset(target)
             .with_whence(Whence::SEEK_SET);
-        let _ = self.record_or_replay(guest, seek).await;
+        let _ = self.record_or_replay_or_tool_failure(guest, seek).await?;
+        Ok(())
     }
 
     /// Drop from `entries`, read from the directory open as `fd`, the CPUs and
@@ -23148,11 +26427,11 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .with_whence(whence)
         };
         if known_directory {
-            self.record_or_replay(guest, lseek(0, Whence::SEEK_SET))
+            self.record_or_replay_preserving_tool_errors(guest, lseek(0, Whence::SEEK_SET))
                 .await?;
         } else if self
-            .record_or_replay(guest, lseek(0, Whence::SEEK_CUR))
-            .await
+            .record_or_replay_or_tool_failure(guest, lseek(0, Whence::SEEK_CUR))
+            .await?
             != Ok(0)
         {
             return Ok(None);
@@ -23177,7 +26456,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
         // The earlier reads moved the position, which the guest's call must
         // find where the guest left it: at the start.
-        self.record_or_replay(guest, lseek(0, Whence::SEEK_SET))
+        self.record_or_replay_preserving_tool_errors(guest, lseek(0, Whence::SEEK_SET))
             .await?;
         Ok(None)
     }
@@ -23204,6 +26483,315 @@ fn guest_pages(addr: usize, len: usize) -> Vec<(usize, usize)> {
         at += piece;
     }
     pieces
+}
+
+/// A backend failure of [`write_proc_mem_pages`]: which write failed, at
+/// which target address, and with which error.
+#[derive(Debug, PartialEq)]
+struct ProcMemBackendFailure {
+    what: &'static str,
+    at: usize,
+    errno: Errno,
+}
+
+/// Write `bytes`, one `mem_rw` chunk already copied from the guest's buffer,
+/// into the target's memory from address `position`, one target page of
+/// `page_size` bytes at a time, as `__access_remote_vm` walks it. Returns how
+/// many bytes were written before the first page the target's memory does
+/// not reach (zero if it reaches none).
+///
+/// A page the target may write takes its bytes through the
+/// permission-respecting write
+/// ([`MemoryAccess::write_with_user_access`]), byte for byte, as the
+/// guest's own store would. Only a page without user write access takes the
+/// forced write ([`MemoryAccess::write_forced`]): a word-writing forced
+/// write reads a partly covered word and writes it back, which on a
+/// writable page could undo a store made into that word in between (a
+/// blocking read's, which the kernel completes outside the turn). On a page
+/// without user write access it can undo only a change made outside the
+/// turns (a known limitation, see `serve_proc_mem_write`): in a
+/// `MAP_PRIVATE` file page the target has not written yet, which still shows
+/// the file's page, a change to the file's content by a process outside
+/// Hermit or by a guest thread in a blocking call the kernel runs outside the
+/// turns; and in any such page, a forced write of its own by a process
+/// outside Hermit with ptrace access. A `MAP_SHARED` page the target cannot
+/// write is not written at all. Any error
+/// other than the contracts' answers for memory the write cannot reach is
+/// the backend's: EFAULT from the permission-respecting write; EIO, or
+/// EFAULT for a range the backend's Tool memory protects (Reverie's private
+/// page, which a process without Reverie does not have), from the forced
+/// write.
+fn write_proc_mem_pages<M: MemoryAccess + ?Sized>(
+    memory: &mut M,
+    position: u64,
+    page_size: usize,
+    bytes: &[u8],
+) -> Result<usize, ProcMemBackendFailure> {
+    let mut written = 0;
+    while written < bytes.len() {
+        let at = position.wrapping_add(written as u64) as usize;
+        let piece = (bytes.len() - written).min(page_size - at % page_size);
+        let chunk = &bytes[written..written + piece];
+        let Some(addr) = AddrMut::<u8>::from_raw(at) else {
+            break;
+        };
+        match memory.write_with_user_access(addr, chunk) {
+            Ok(n) if n > 0 => {
+                written += n;
+                continue;
+            }
+            Ok(_) | Err(Errno::EFAULT) => {}
+            Err(errno) => {
+                return Err(ProcMemBackendFailure {
+                    what: "write",
+                    at,
+                    errno,
+                });
+            }
+        }
+        match memory.write_forced(addr, chunk) {
+            Ok(n) => {
+                written += n;
+                if n < piece {
+                    break;
+                }
+            }
+            Err(Errno::EIO | Errno::EFAULT) => break,
+            Err(errno) => {
+                return Err(ProcMemBackendFailure {
+                    what: "forced write",
+                    at,
+                    errno,
+                });
+            }
+        }
+    }
+    Ok(written)
+}
+
+#[cfg(test)]
+mod proc_mem_page_writer_tests {
+    use super::*;
+
+    const PAGE: usize = 16;
+    const BASE: usize = 0x1000;
+    const WORD: usize = 8;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Page {
+        Writable,
+        ReadOnly,
+        Unmapped,
+    }
+
+    /// Pages of [`PAGE`] bytes at [`BASE`] with the two writes a served
+    /// `/proc` mem write uses, as their contracts and Linux define them. The
+    /// permission-respecting write copies in address order into pages the
+    /// target may write and stops at the first byte it may not store (EFAULT
+    /// if none). The forced write reaches writable and read-only pages a word
+    /// at a time, reading each word and writing it back with the new bytes,
+    /// and stops at an unmapped page (EIO if none). `racing_store` is a store
+    /// someone else makes into a writable page while the write runs, as a
+    /// blocking read's completion does outside the turn. A byte-exact write
+    /// keeps it wherever it lands; in a forced write it lands between the
+    /// read of its word and the write back, which undoes it. `fails` makes
+    /// the named write fail with that error, as a backend failure.
+    struct ModelPages {
+        bytes: Vec<u8>,
+        pages: Vec<Page>,
+        racing_store: Option<(usize, u8)>,
+        fails: Option<(&'static str, Errno)>,
+        user_calls: usize,
+        forced_calls: usize,
+    }
+
+    impl ModelPages {
+        fn new(pages: &[Page]) -> Self {
+            Self {
+                bytes: vec![0x33; pages.len() * PAGE],
+                pages: pages.to_vec(),
+                racing_store: None,
+                fails: None,
+                user_calls: 0,
+                forced_calls: 0,
+            }
+        }
+
+        fn page_of(&self, address: usize) -> Option<Page> {
+            let offset = address.checked_sub(BASE)?;
+            self.pages.get(offset / PAGE).copied()
+        }
+
+        fn byte(&self, address: usize) -> u8 {
+            self.bytes[address - BASE]
+        }
+    }
+
+    impl MemoryAccess for ModelPages {
+        fn read_remote_vectored(
+            &self,
+            _: &[reverie::syscalls::RemoteIoVec],
+            _: &mut [std::io::IoSliceMut],
+        ) -> Result<usize, Errno> {
+            panic!("a served write reads no target memory through the ordinary read")
+        }
+
+        fn write_remote_vectored(
+            &mut self,
+            _: &[std::io::IoSlice],
+            _: &[reverie::syscalls::RemoteIoVec],
+        ) -> Result<usize, Errno> {
+            panic!("a served write never uses the ordinary debugger write")
+        }
+
+        fn read_vectored(
+            &self,
+            _: &[std::io::IoSlice],
+            _: &mut [std::io::IoSliceMut],
+        ) -> Result<usize, Errno> {
+            panic!("a served write reads no target memory through the ordinary read")
+        }
+
+        fn write_vectored(
+            &mut self,
+            _: &[std::io::IoSlice],
+            _: &mut [std::io::IoSliceMut],
+        ) -> Result<usize, Errno> {
+            panic!("a served write never uses the ordinary debugger write")
+        }
+
+        fn write_with_user_access(
+            &mut self,
+            addr: AddrMut<u8>,
+            buf: &[u8],
+        ) -> Result<usize, Errno> {
+            self.user_calls += 1;
+            if let Some(("write", errno)) = self.fails {
+                return Err(errno);
+            }
+            if let Some((at, value)) = self.racing_store.take() {
+                self.bytes[at - BASE] = value;
+            }
+            let start = addr.as_raw();
+            let n = (start..start + buf.len())
+                .take_while(|&byte| self.page_of(byte) == Some(Page::Writable))
+                .count();
+            if n == 0 && !buf.is_empty() {
+                return Err(Errno::EFAULT);
+            }
+            self.bytes[start - BASE..start - BASE + n].copy_from_slice(&buf[..n]);
+            Ok(n)
+        }
+
+        fn write_forced(&mut self, addr: AddrMut<u8>, buf: &[u8]) -> Result<usize, Errno> {
+            self.forced_calls += 1;
+            if let Some(("forced write", errno)) = self.fails {
+                return Err(errno);
+            }
+            let start = addr.as_raw();
+            let mut written = 0;
+            while written < buf.len() {
+                let at = start + written;
+                let word = at & !(WORD - 1);
+                let offset = at - word;
+                let take = (WORD - offset).min(buf.len() - written);
+                let page = self.page_of(word);
+                if !matches!(page, Some(Page::Writable | Page::ReadOnly)) {
+                    break;
+                }
+                let mut value = self.bytes[word - BASE..word - BASE + WORD].to_vec();
+                if let Some((racing, store)) = self.racing_store
+                    && page == Some(Page::Writable)
+                    && (word..word + WORD).contains(&racing)
+                {
+                    self.bytes[racing - BASE] = store;
+                    self.racing_store = None;
+                }
+                value[offset..offset + take].copy_from_slice(&buf[written..written + take]);
+                self.bytes[word - BASE..word - BASE + WORD].copy_from_slice(&value);
+                written += take;
+            }
+            if written == 0 && !buf.is_empty() {
+                Err(Errno::EIO)
+            } else {
+                Ok(written)
+            }
+        }
+    }
+
+    /// One write across a writable page and a read-only one, each partly
+    /// covering a word: every byte lands, the words' other bytes keep their
+    /// value, the writable page takes the byte-exact write (so a store racing
+    /// into its word survives), and only the read-only page takes the forced
+    /// write.
+    #[test]
+    fn a_writable_page_takes_the_byte_exact_write_and_keeps_a_racing_store() {
+        let mut memory = ModelPages::new(&[Page::Writable, Page::ReadOnly]);
+        // Bytes 13..21: the last 3 of the writable page's second word, and
+        // the first 5 of the read-only page's first word.
+        let start = BASE + PAGE - 3;
+        // A store into byte 10, in the same word as bytes 13..16.
+        memory.racing_store = Some((BASE + 10, 0xee));
+        let bytes = [0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8];
+        assert_eq!(
+            write_proc_mem_pages(&mut memory, start as u64, PAGE, &bytes),
+            Ok(8)
+        );
+        let got: Vec<u8> = (start..start + 8).map(|at| memory.byte(at)).collect();
+        assert_eq!(got, bytes);
+        assert_eq!(memory.byte(start - 1), 0x33, "the byte before the write");
+        assert_eq!(memory.byte(start + 8), 0x33, "the byte after the write");
+        assert_eq!(
+            memory.byte(BASE + 10),
+            0xee,
+            "a store racing into the writable page's word must survive"
+        );
+        assert_eq!(memory.forced_calls, 1, "only the read-only page is forced");
+        assert_eq!(memory.user_calls, 2);
+    }
+
+    /// The count stops at the first page the target's memory does not reach,
+    /// and a write that starts there writes nothing.
+    #[test]
+    fn the_count_stops_where_the_targets_memory_ends() {
+        let mut memory = ModelPages::new(&[Page::ReadOnly, Page::Unmapped]);
+        let bytes = [0x5a; 8];
+        assert_eq!(
+            write_proc_mem_pages(&mut memory, (BASE + PAGE - 4) as u64, PAGE, &bytes),
+            Ok(4)
+        );
+        assert_eq!(memory.byte(BASE + PAGE - 1), 0x5a);
+        assert_eq!(
+            write_proc_mem_pages(&mut memory, (BASE + PAGE) as u64, PAGE, &bytes),
+            Ok(0)
+        );
+    }
+
+    /// Any other error is the backend's, named by the write that failed.
+    #[test]
+    fn a_backend_failure_names_the_write_that_failed() {
+        let mut memory = ModelPages::new(&[Page::Writable]);
+        memory.fails = Some(("write", Errno::ESRCH));
+        assert_eq!(
+            write_proc_mem_pages(&mut memory, BASE as u64, PAGE, &[1, 2]),
+            Err(ProcMemBackendFailure {
+                what: "write",
+                at: BASE,
+                errno: Errno::ESRCH,
+            })
+        );
+        let mut memory = ModelPages::new(&[Page::ReadOnly]);
+        memory.fails = Some(("forced write", Errno::ESRCH));
+        assert_eq!(
+            write_proc_mem_pages(&mut memory, (BASE + 2) as u64, PAGE, &[1, 2]),
+            Err(ProcMemBackendFailure {
+                what: "forced write",
+                at: BASE + 2,
+                errno: Errno::ESRCH,
+            })
+        );
+        assert_eq!(memory.user_calls, 1, "the byte-exact write is tried first");
+    }
 }
 
 /// Read and decode the `len` bytes of records a `getdents` returned in the
@@ -23242,19 +26830,18 @@ pub(crate) fn read_guest_prefix(
     for pages in guest_pages(buf.as_raw(), bytes.len()).chunks(PAGES_PER_COPY) {
         let from = pages[0].0;
         let len: usize = pages.iter().map(|&(_, len)| len).sum();
-        let remote: Vec<AddrSlice<u8>> = pages
+        // A range that wraps around the address space faults, as the
+        // kernel's copy of it would.
+        let remote: Result<Vec<RemoteIoVec>, Errno> = pages
             .iter()
-            .map(|&(at, len)| unsafe { AddrSlice::from_raw_parts(buf.add(at).into(), len) })
-            .collect();
-        let remote: Vec<std::io::IoSlice> = remote
-            .iter()
-            .map(|piece| unsafe { piece.as_ioslice() })
+            .map(|&(at, len)| RemoteIoVec::from_raw(buf.as_raw().wrapping_add(at), len))
             .collect();
         let mut local = [std::io::IoSliceMut::new(&mut bytes[from..from + len])];
-        let copied = match memory.read_vectored(&remote, &mut local) {
-            Err(Errno::EFAULT) => 0,
-            copied => copied?,
-        };
+        let copied =
+            match remote.and_then(|remote| memory.read_remote_vectored(&remote, &mut local)) {
+                Err(Errno::EFAULT) => 0,
+                copied => copied?,
+            };
         done += copied;
         if copied < len {
             break;
@@ -23276,19 +26863,16 @@ fn write_guest_pieces(
     let mut done = 0;
     for pieces in pieces.chunks(PAGES_PER_COPY) {
         let len: usize = pieces.iter().map(|(_, bytes)| bytes.len()).sum();
-        let mut remote: Vec<AddrSliceMut<u8>> = pieces
+        // As in `read_guest_prefix`, a wrapping range faults.
+        let remote: Result<Vec<RemoteIoVec>, Errno> = pieces
             .iter()
-            .map(|&(at, bytes)| unsafe { AddrSliceMut::from_raw_parts(buf.add(at), bytes.len()) })
-            .collect();
-        let mut remote: Vec<std::io::IoSliceMut> = remote
-            .iter_mut()
-            .map(|piece| unsafe { piece.as_ioslice_mut() })
+            .map(|&(at, bytes)| RemoteIoVec::from_raw(buf.as_raw().wrapping_add(at), bytes.len()))
             .collect();
         let local: Vec<std::io::IoSlice> = pieces
             .iter()
             .map(|&(_, bytes)| std::io::IoSlice::new(bytes))
             .collect();
-        let copied = match memory.write_vectored(&local, &mut remote) {
+        let copied = match remote.and_then(|remote| memory.write_remote_vectored(&local, &remote)) {
             Err(Errno::EFAULT) => 0,
             copied => copied?,
         };
@@ -24615,7 +28199,7 @@ mod test {
     #[test]
     fn inherited_input_status_flags_remain_kernel_owned() {
         for recordreplay_modes in [false, true] {
-            let tool = crate::Detcore {
+            let tool = crate::Detcore::<crate::SeededMode> {
                 detpid: crate::types::DetPid::from_raw(3),
                 cfg: crate::Config {
                     sequentialize_threads: true,
@@ -24662,7 +28246,7 @@ mod test {
     fn inotify_instances_stay_physically_nonblocking_where_detcore_waits() {
         for sequentialize_threads in [false, true] {
             for recordreplay_modes in [false, true] {
-                let tool = crate::Detcore {
+                let tool = crate::Detcore::<crate::SeededMode> {
                     detpid: crate::types::DetPid::from_raw(3),
                     cfg: crate::Config {
                         sequentialize_threads,
@@ -24775,6 +28359,71 @@ mod test {
         ] {
             assert_eq!(ioctl_host_timed_signals(request), expected, "{request:?}");
         }
+    }
+
+    /// Linux's `ioctl` reads its request as `unsigned int`, so a register
+    /// with high bits set names the request its low 32 bits do. Detcore takes
+    /// that view once, at its syscall entry (`kernel_view_of_call`), and every
+    /// decision follows it (review finding): a `TIOCGPTPEER`
+    /// spelled with high bits and without `O_NOCTTY` decodes as `TIOCGPTPEER`,
+    /// so its controlling-terminal signals are held, where the raw spelling
+    /// decoded as `Other` and held none. A request without high bits and every
+    /// other call are returned unchanged.
+    #[test]
+    fn an_ioctl_request_is_read_as_its_low_32_bits_for_every_decision() {
+        use reverie::syscalls;
+        use reverie::syscalls::Syscall;
+        use reverie::syscalls::SyscallInfo;
+        use reverie::syscalls::Sysno;
+        use reverie::syscalls::ioctl::Request;
+
+        use super::kernel_view_of_call;
+        let high = 0x1_0000_0000_u64;
+        let raw = |sysno, arg1: u64, arg2: u64| {
+            Syscall::from_raw(
+                sysno,
+                syscalls::SyscallArgs::new(3, arg1 as usize, arg2 as usize, 0, 0, 0),
+            )
+        };
+        let ioctl_of = |call: Syscall| match call {
+            Syscall::Ioctl(call) => call,
+            other => panic!("not an ioctl: {other:?}"),
+        };
+        let spelled = raw(Sysno::ioctl, high | libc::TIOCGPTPEER, libc::O_RDWR as u64);
+        assert!(
+            matches!(ioctl_of(spelled).request(), Request::Other(..)),
+            "the raw spelling decodes as Other"
+        );
+        assert_eq!(ioctl_host_timed_signals(ioctl_of(spelled).request()), 0);
+        let viewed = kernel_view_of_call(spelled);
+        assert!(matches!(
+            ioctl_of(viewed).request(),
+            Request::TIOCGPTPEER(flags) if flags == libc::O_RDWR
+        ));
+        assert_eq!(
+            ioctl_host_timed_signals(ioctl_of(viewed).request()),
+            ioctl_host_timed_signals(Request::TIOCGPTPEER(libc::O_RDWR)),
+            "the kernel's view holds the terminal's signals"
+        );
+        assert_ne!(ioctl_host_timed_signals(ioctl_of(viewed).request()), 0);
+        assert_eq!(
+            kernel_view_of_call(viewed).into_parts().1.arg1,
+            libc::TIOCGPTPEER as usize,
+            "the injected register carries the 32-bit request"
+        );
+        let fionread = raw(Sysno::ioctl, high | libc::FIONREAD, 0);
+        assert!(matches!(
+            ioctl_of(kernel_view_of_call(fionread)).request(),
+            Request::FIONREAD(_)
+        ));
+        let plain = raw(Sysno::ioctl, libc::TIOCGPTPEER, libc::O_RDWR as u64);
+        assert_eq!(kernel_view_of_call(plain).into_parts(), plain.into_parts());
+        let read = raw(Sysno::read, high | 7, 1);
+        assert_eq!(
+            kernel_view_of_call(read).into_parts(),
+            read.into_parts(),
+            "only an ioctl's request is narrowed"
+        );
     }
 
     /// An `open` can give its caller a controlling terminal only without
@@ -25066,12 +28715,17 @@ mod test {
     use super::TimerSlackBinding;
     use super::UNIX_AUTOBIND_NAME_LEN;
     use super::abstract_unix_name;
+    use super::autofs_eloop_notice;
     use super::canonicalize_tcp_info;
     use super::classify_timer_slack_binding;
     use super::host_network_abstract_bind_notice;
     use super::is_inherited_container_output;
+    use super::notice_autofs_eloop;
+    use super::notice_host_network_abstract_bind;
+    use super::notice_property_write;
     use super::parse_timer_slack_write;
     use super::pipe_capacity_failure;
+    use super::property_write_warning;
     use super::random_device_lseek_result;
     use super::unix_autobind_address;
     use super::unix_autobind_addrlen;
@@ -25388,6 +29042,47 @@ mod test {
         assert!(!is_inherited_container_output(None));
     }
 
+    // With a host log file, each of Detcore's one-time notices goes to the
+    // notice sink (`crate::host_notice`), once, instead of Hermit's stderr,
+    // which is also the guest's. Each notice is shown once per process, so
+    // each test drives only its own notice; nextest runs each in its own
+    // process.
+
+    #[test]
+    fn the_autofs_eloop_notice_goes_to_the_notice_sink_once() {
+        let (path, root) = (
+            std::path::Path::new("/net/host/key"),
+            std::path::Path::new("/net"),
+        );
+        let lines = crate::host_notice::capture_for_test(|| {
+            notice_autofs_eloop(path, root);
+            notice_autofs_eloop(path, root);
+        });
+        assert_eq!(lines, vec![autofs_eloop_notice(path, root)]);
+    }
+
+    #[test]
+    fn the_host_network_abstract_bind_notice_goes_to_the_notice_sink_once() {
+        let lines = crate::host_notice::capture_for_test(|| {
+            notice_host_network_abstract_bind(b"myapp:3", &Ok(0));
+            notice_host_network_abstract_bind(b"myapp:4", &Err(Errno::EADDRINUSE));
+        });
+        assert_eq!(
+            lines,
+            vec![host_network_abstract_bind_notice(b"myapp:3", false)]
+        );
+    }
+
+    #[test]
+    fn the_property_write_warning_goes_to_the_notice_sink_once() {
+        let path = std::path::Path::new("/property_area/u:object_r:default_prop:s0");
+        let lines = crate::host_notice::capture_for_test(|| {
+            notice_property_write(path);
+            notice_property_write(path);
+        });
+        assert_eq!(lines, vec![property_write_warning(path)]);
+    }
+
     #[test]
     fn host_network_notice_names_only_abstract_unix_addresses() {
         let path = std::mem::offset_of!(libc::sockaddr_un, sun_path);
@@ -25527,18 +29222,36 @@ mod test {
     struct FailingMemory(Errno);
 
     impl reverie::syscalls::MemoryAccess for FailingMemory {
+        const NUMERIC_VECTORED: bool = true;
+
         fn read_vectored(
             &self,
-            _: &[std::io::IoSlice],
+            read_from: &[std::io::IoSlice],
+            write_to: &mut [std::io::IoSliceMut],
+        ) -> Result<usize, Errno> {
+            reverie::syscalls::read_vectored_by_number(self, read_from, write_to)
+        }
+
+        fn write_vectored(
+            &mut self,
+            read_from: &[std::io::IoSlice],
+            write_to: &mut [std::io::IoSliceMut],
+        ) -> Result<usize, Errno> {
+            reverie::syscalls::write_vectored_by_number(self, read_from, write_to)
+        }
+
+        fn read_remote_vectored(
+            &self,
+            _: &[reverie::syscalls::RemoteIoVec],
             _: &mut [std::io::IoSliceMut],
         ) -> Result<usize, Errno> {
             Err(self.0)
         }
 
-        fn write_vectored(
+        fn write_remote_vectored(
             &mut self,
             _: &[std::io::IoSlice],
-            _: &mut [std::io::IoSliceMut],
+            _: &[reverie::syscalls::RemoteIoVec],
         ) -> Result<usize, Errno> {
             Err(self.0)
         }
@@ -26113,15 +29826,369 @@ mod inject_fstat_scratch {
         Reopen(RawFd),
     }
 
-    struct ScriptedGuest {
+    /// One lock of a scripted host's list, as `/proc/locks` prints it: the
+    /// granted lock's line, then a line for each waiter queued behind it, each
+    /// without its sequence number; or nothing, where the reader's PID
+    /// namespace cannot see the owner (`locks_show` returns 0 for it), though
+    /// the lock still takes its place in the walk.
+    #[derive(Clone)]
+    struct HostLock {
+        lines: Vec<String>,
+        visible: bool,
+    }
+
+    impl HostLock {
+        /// A lock the reader sees, on inode `inode`.
+        fn seen(inode: u64) -> Self {
+            Self {
+                lines: vec![format!("POSIX  ADVISORY  WRITE 1 00:2a:{inode} 0 EOF")],
+                visible: true,
+            }
+        }
+
+        /// A lock of another PID namespace: it prints nothing.
+        fn hidden(inode: u64) -> Self {
+            Self {
+                lines: vec![format!("POSIX  ADVISORY  WRITE 9 00:2a:{inode} 0 EOF")],
+                visible: false,
+            }
+        }
+
+        /// A lock of another process that the reader still sees: an OFD lock
+        /// has no owning task, so it prints in every PID namespace, with an
+        /// owner of -1. It is not the guest's.
+        fn foreign(inode: u64) -> Self {
+            Self {
+                lines: vec![format!("OFDLCK ADVISORY  WRITE -1 00:2a:{inode} 0 EOF")],
+                visible: true,
+            }
+        }
+    }
+
+    /// A change the host makes to its lock list between two of Detcore's reads.
+    #[derive(Clone)]
+    enum HostChange {
+        /// A lock taken ahead of position `.0` (a new lock goes to the head of
+        /// its CPU's list, ahead of the locks already there).
+        Insert(usize, HostLock),
+        /// The lock at position `.0` released.
+        Remove(usize),
+    }
+
+    impl HostChange {
+        fn apply(&self, locks: &mut Vec<HostLock>) {
+            match self {
+                Self::Insert(at, lock) => locks.insert(*at, lock.clone()),
+                Self::Remove(at) => {
+                    locks.remove(*at);
+                }
+            }
+        }
+    }
+
+    /// A host's `/proc/locks` as Linux serves it through `seq_file`
+    /// (`seq_read_iter`, with `locks_start`, `locks_next` and `locks_show` of
+    /// fs/locks.c):
+    /// - one `read` is one walk, from `start(index)` to `stop`, in which no
+    ///   lock can change (the walk holds `file_rwsem` for writing);
+    /// - the walk prints whole records, a granted lock and its waiters, while
+    ///   the next one fits in the kernel's buffer, which is one page and only
+    ///   grows for a first record that does not fit, however large the caller's
+    ///   buffer is;
+    /// - the next `read` restarts the walk at the position the last one
+    ///   stopped at, in whatever list the host has by then, so a lock taken
+    ///   ahead of that position makes the walk print the last record again and
+    ///   a lock released ahead of it makes the walk skip one;
+    /// - a record is numbered by its position in the whole list, locks that the
+    ///   reader cannot see included;
+    /// - `lseek(0)` starts the list over.
+    struct ScriptedLocksHost {
+        locks: Vec<HostLock>,
+        /// `m->index`: the position the next read restarts the walk at.
+        index: usize,
+        /// Every read made so far, across rewinds.
+        reads: usize,
+        /// Every rewind made so far.
+        rewinds: usize,
+        /// What the host does, just before the numbered read.
+        changes: std::collections::BTreeMap<usize, Vec<HostChange>>,
+        /// Whether `lseek` works on the descriptor; where it does not, it
+        /// fails with `ESPIPE` and the cursor stays where it was.
+        seekable: bool,
+        /// How many times Detcore asked the lock ledger which rows the guest
+        /// owns (`GlobalRequest::GuestLockRows`).
+        queries: std::sync::atomic::AtomicUsize,
+        /// Which of those queries the ledger cannot decide.
+        ledger_refusal: LedgerRefusal,
+        /// The calls that went through the record or replay tool, in order,
+        /// with their results: the recording of a capture. The descriptor's
+        /// own injections (the rewind before a capture) are not in it.
+        recorded: Vec<LocksEvent>,
+        /// Where set, this host is a replay: a call that goes through the tool
+        /// is served from this recording, in order, as the replayer serves it,
+        /// and a call of another kind than the next event is a desync.
+        replay: Option<std::collections::VecDeque<LocksEvent>>,
+        /// Whether the call being injected is the guest's own, not one that
+        /// went through the record or replay tool
+        /// (`ScriptedGuest::inject_with_retry`).
+        direct: bool,
+        /// What the guest reported to the global state as an unsupported
+        /// syscall, in order.
+        reported_unsupported: std::sync::Mutex<Vec<String>>,
+        /// The read numbered `.0` (from 0, counting every read of every pass)
+        /// fails with errno `.1` instead of returning a page.
+        failing_read: Option<(usize, Errno)>,
+    }
+
+    /// One call of a `/proc/locks` descriptor that went through the record or
+    /// replay tool, as a recording holds it.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum LocksEvent {
+        /// A `read`, with the bytes it returned.
+        Read(Vec<u8>),
+        /// A `lseek(fd, 0, SEEK_SET)`, with its result.
+        Rewind(Result<(), Errno>),
+        /// What the guest does next, after the capture. Nothing of the capture
+        /// may take it.
+        Next,
+    }
+
+    /// When the scripted lock ledger cannot decide which rows the guest owns,
+    /// and says why (`LockLedger::unknown`).
+    enum LedgerRefusal {
+        Never,
+        /// Every query.
+        Always(String),
+        /// Only the query numbered `.0`, counting from 0.
+        OnlyQuery(usize, String),
+    }
+
+    /// The kernel's `seq_file` buffer: `PAGE_SIZE`.
+    const SEQ_FILE_PAGE_BYTES: usize = 4096;
+
+    /// The pid of the scripted guest's own process: the rows with this owner
+    /// are the guest's, and the ledger says so.
+    const GUEST_LOCK_OWNER: i64 = 1;
+
+    impl ScriptedLocksHost {
+        fn new(locks: Vec<HostLock>) -> Self {
+            Self {
+                locks,
+                index: 0,
+                reads: 0,
+                rewinds: 0,
+                changes: Default::default(),
+                seekable: true,
+                queries: std::sync::atomic::AtomicUsize::new(0),
+                ledger_refusal: LedgerRefusal::Never,
+                recorded: Vec::new(),
+                replay: None,
+                direct: false,
+                reported_unsupported: Default::default(),
+                failing_read: None,
+            }
+        }
+
+        /// A descriptor whose read numbered `read` fails with `errno`.
+        fn failing_read(mut self, read: usize, errno: Errno) -> Self {
+            self.failing_read = Some((read, errno));
+            self
+        }
+
+        /// A descriptor on which `lseek` fails with `ESPIPE`.
+        fn without_seek(mut self) -> Self {
+            self.seekable = false;
+            self
+        }
+
+        /// A replay of `events`: what goes through the record or replay tool
+        /// is answered from them, whatever this descriptor would answer.
+        fn replaying(mut self, events: Vec<LocksEvent>) -> Self {
+            self.replay = Some(events.into());
+            self
+        }
+
+        /// The event of the recording that nothing has taken yet.
+        fn next_event(&self) -> Option<&LocksEvent> {
+            self.replay.as_ref().and_then(|events| events.front())
+        }
+
+        /// `lseek(fd, 0, SEEK_SET)`. Through the tool, a recording records its
+        /// result and a replay answers with the recorded one; the guest's own
+        /// injection finds out what this descriptor does.
+        fn lseek(&mut self, through_tool: bool) -> Result<i64, Errno> {
+            if through_tool && let Some(events) = self.replay.as_mut() {
+                return match events.pop_front() {
+                    Some(LocksEvent::Rewind(result)) => result.map(|()| 0),
+                    other => panic!(
+                        "replay desync: the capture rewound where the recording has {other:?}"
+                    ),
+                };
+            }
+            let result = if self.seekable {
+                self.rewind();
+                Ok(())
+            } else {
+                Err(Errno::ESPIPE)
+            };
+            if through_tool {
+                self.recorded.push(LocksEvent::Rewind(result));
+            }
+            result.map(|()| 0)
+        }
+
+        /// One `read` into a buffer of `len` bytes, through the tool or not,
+        /// as [`Self::lseek`] is.
+        fn read_call(&mut self, len: usize, through_tool: bool) -> Result<Vec<u8>, Errno> {
+            if through_tool && let Some(events) = self.replay.as_mut() {
+                return match events.pop_front() {
+                    Some(LocksEvent::Read(bytes)) => {
+                        assert!(
+                            bytes.len() <= len,
+                            "a recorded read is longer than the buffer"
+                        );
+                        Ok(bytes)
+                    }
+                    other => {
+                        panic!("replay desync: the capture read where the recording has {other:?}")
+                    }
+                };
+            }
+            if let Some((read, errno)) = self.failing_read
+                && read == self.reads
+            {
+                self.reads += 1;
+                return Err(errno);
+            }
+            let bytes = self.read(len);
+            if through_tool {
+                self.recorded.push(LocksEvent::Read(bytes.clone()));
+            }
+            Ok(bytes)
+        }
+
+        /// A lock ledger that cannot decide which rows the guest owns.
+        fn with_an_undecided_ledger(mut self, reason: &str) -> Self {
+            self.ledger_refusal = LedgerRefusal::Always(reason.to_owned());
+            self
+        }
+
+        /// A lock ledger that cannot decide the query numbered `query`
+        /// (from 0), and answers every other.
+        fn with_an_undecided_query(mut self, query: usize, reason: &str) -> Self {
+            self.ledger_refusal = LedgerRefusal::OnlyQuery(query, reason.to_owned());
+            self
+        }
+
+        /// What the ledger answers for `rows`: the guest owns the rows its
+        /// own process holds.
+        fn ledger_answer(
+            &self,
+            rows: &[crate::procfs::locks::LockRowFacts],
+        ) -> Result<(Vec<bool>, Vec<String>), String> {
+            let query = self
+                .queries
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match &self.ledger_refusal {
+                LedgerRefusal::Always(reason) => Err(reason.clone()),
+                LedgerRefusal::OnlyQuery(only, reason) if *only == query => Err(reason.clone()),
+                LedgerRefusal::Never | LedgerRefusal::OnlyQuery(..) => Ok((
+                    rows.iter()
+                        .map(|row| row.owner == GUEST_LOCK_OWNER)
+                        .collect(),
+                    Vec::new(),
+                )),
+            }
+        }
+
+        /// The host makes `change` just before the read numbered `read`
+        /// (from 0, counting every read of every pass).
+        fn change_before_read(mut self, read: usize, change: HostChange) -> Self {
+            self.changes.entry(read).or_default().push(change);
+            self
+        }
+
+        /// `lseek(fd, 0, SEEK_SET)`.
+        fn rewind(&mut self) {
+            self.index = 0;
+            self.rewinds += 1;
+        }
+
+        /// One `read` into a buffer of `len` bytes.
+        fn read(&mut self, len: usize) -> Vec<u8> {
+            assert!(
+                len >= SEQ_FILE_PAGE_BYTES,
+                "the model serves whole walks, not the tail of a record the caller's buffer cut"
+            );
+            for change in self.changes.remove(&self.reads).unwrap_or_default() {
+                change.apply(&mut self.locks);
+            }
+            self.reads += 1;
+            let mut out = Vec::new();
+            let mut position = self.index;
+            while let Some(lock) = self.locks.get(position) {
+                let record = if lock.visible {
+                    lock.lines
+                        .iter()
+                        .map(|line| format!("{}: {line}\n", position + 1))
+                        .collect::<String>()
+                } else {
+                    String::new()
+                };
+                if !out.is_empty() && out.len() + record.len() > SEQ_FILE_PAGE_BYTES {
+                    break;
+                }
+                out.extend_from_slice(record.as_bytes());
+                position += 1;
+            }
+            self.index = position;
+            out
+        }
+    }
+
+    /// The lines that `locks` print, sequence numbers left out: what a capture
+    /// says apart from where in the host's list each lock sits.
+    fn printed_lines(locks: &[HostLock]) -> Vec<String> {
+        locks
+            .iter()
+            .filter(|lock| lock.visible)
+            .flat_map(|lock| lock.lines.iter().cloned())
+            .collect()
+    }
+
+    /// The lines of a capture, sequence numbers left out.
+    fn captured_lines(capture: &[u8]) -> Vec<String> {
+        std::str::from_utf8(capture)
+            .expect("a capture is text")
+            .lines()
+            .map(|line| {
+                line.split_once(": ")
+                    .expect("every line starts with its sequence number")
+                    .1
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    /// `count` locks the reader sees, on consecutive inodes.
+    fn seen_locks(count: u64) -> Vec<HostLock> {
+        (0..count)
+            .map(|inode| HostLock::seen(1000 + inode))
+            .collect()
+    }
+
+    struct ScriptedGuest<T: crate::RunMode = crate::SeededMode> {
         config: Config,
-        thread: ThreadState<()>,
+        thread: ThreadState<T>,
         stack_writable: bool,
         zero_on_commit: bool,
         mmap_fails: bool,
         arena: Box<[u64; ARENA_WORDS]>,
         guard_live: Arc<AtomicBool>,
         injected: Vec<Sysno>,
+        /// The command word (the second argument) of each injected call, in
+        /// order, beside `injected`.
+        injected_arg1: Vec<usize>,
         /// Whether a stack guard was live when each fstat was injected.
         fstat_guard_live: Vec<bool>,
         /// Buffer address of each injected fstat.
@@ -26158,6 +30225,16 @@ mod inject_fstat_scratch {
         /// How many injected fstats run for real before the scripted errors
         /// apply, so that a later fstat can fail where an earlier succeeds.
         fstat_errors_after: usize,
+        /// Scripted outcomes of injected lseeks, in order: `None` runs the
+        /// real lseek (with `unscripted_real`), and `Some(errno)` fails it
+        /// with no effect, as an injection a signal stops before it runs
+        /// (ERESTARTSYS). An lseek with none left runs for real.
+        lseek_script: std::collections::VecDeque<Option<Errno>>,
+        /// Whether the guest answers a time observation
+        /// (`GlobalRequest::GlobalTimeLowerBound`) with the run's boot
+        /// instant, as a capture of a procfs file asks for one; otherwise it
+        /// is a test failure.
+        answers_time: bool,
         /// The open file description a `BeforeFstat::Reopen` handler
         /// registered in the descriptor's number.
         reopened_id: Option<crate::types::OpenFileId>,
@@ -26237,18 +30314,24 @@ mod inject_fstat_scratch {
         /// post-grant receipt is emitted before it opens.
         blocking_grant_gate:
             Option<futures::future::Shared<futures::channel::oneshot::Receiver<()>>>,
+        /// Where set, an injected `lseek` and `read` are a host's
+        /// `/proc/locks` (`ScriptedLocksHost`).
+        locks_host: Option<ScriptedLocksHost>,
     }
 
-    impl ScriptedGuest {
-        fn new(stack_writable: bool, mmap_fails: bool) -> (Detcore, Self) {
+    impl<T: crate::RunMode> ScriptedGuest<T>
+    where
+        crate::run_mode::RecordReplayState<T>: Default,
+    {
+        fn new(stack_writable: bool, mmap_fails: bool) -> (Detcore<T>, Self) {
             let config = Config {
                 virtualize_metadata: true,
                 ..Config::default()
             };
             let pid = DetPid::from_raw(1);
-            let mut thread = ThreadState::new(pid, &config, ());
+            let mut thread = ThreadState::<T>::new(pid, &config, Default::default());
             thread.detpid = Some(pid);
-            let tool = <Detcore as Tool>::new(Pid::from_raw(1), &config);
+            let tool = <Detcore<T> as Tool>::new(Pid::from_raw(1), &config);
             let guest = Self {
                 config,
                 thread,
@@ -26258,6 +30341,7 @@ mod inject_fstat_scratch {
                 arena: Box::new([u64::MAX; ARENA_WORDS]),
                 guard_live: Arc::new(AtomicBool::new(false)),
                 injected: Vec::new(),
+                injected_arg1: Vec::new(),
                 fstat_guard_live: Vec::new(),
                 fstat_buffers: Vec::new(),
                 mapped: Vec::new(),
@@ -26276,6 +30360,8 @@ mod inject_fstat_scratch {
                 close_attempts: Vec::new(),
                 fstat_errors: Default::default(),
                 fstat_errors_after: 0,
+                lseek_script: Default::default(),
+                answers_time: false,
                 reopened_id: None,
                 capget_effective: (1 << 41) - 1,
                 scratch_page: None,
@@ -26302,6 +30388,7 @@ mod inject_fstat_scratch {
                 resource_requests: Default::default(),
                 capture_resource_requests: false,
                 blocking_grant_gate: None,
+                locks_host: None,
             };
             (tool, guest)
         }
@@ -26309,7 +30396,7 @@ mod inject_fstat_scratch {
         /// A guest whose stack scratch is a page of its own, holding a
         /// pattern, and whose failure policy returns EOPNOTSUPP rather than
         /// stopping (as with --allow-unsupported-syscalls).
-        fn with_scratch_page(stack_writable: bool) -> (Detcore, Self) {
+        fn with_scratch_page(stack_writable: bool) -> (Detcore<T>, Self) {
             let (tool, mut guest) = Self::new(stack_writable, false);
             guest.config.panic_on_unsupported_syscalls = false;
             // SAFETY: a fresh private anonymous page, unmapped by the test.
@@ -26341,11 +30428,19 @@ mod inject_fstat_scratch {
     }
 
     #[reverie::tool]
-    impl GlobalRPC<GlobalState> for ScriptedGuest {
+    impl<T: crate::RunMode> GlobalRPC<GlobalState> for ScriptedGuest<T> {
         async fn send_rpc(
             &self,
             message: <GlobalState as GlobalTool>::Request,
         ) -> <GlobalState as GlobalTool>::Response {
+            if self.answers_time && matches!(&message.2, GlobalRequest::GlobalTimeLowerBound) {
+                return (
+                    None,
+                    GlobalResponse::GlobalTimeLowerBound(
+                        crate::types::DetTime::new(&self.config).as_nanos(),
+                    ),
+                );
+            }
             if let GlobalRequest::ProcfsIds(to_kernel, ids) = &message.2
                 && let Some(mapping) = self.procfs_ids
             {
@@ -26392,6 +30487,24 @@ mod inject_fstat_scratch {
                     );
                 }
             }
+            // Which rows of a `/proc/locks` capture the guest owns: asked of a
+            // scripted host's ledger.
+            if let GlobalRequest::GuestLockRows(rows) = &message.2
+                && let Some(host) = &self.locks_host
+            {
+                return (
+                    None,
+                    GlobalResponse::GuestLockRows(host.ledger_answer(rows)),
+                );
+            }
+            // The report of a refusal that lets the run go on, noted where the
+            // test reads it.
+            if let GlobalRequest::ReportUnsupportedSyscall(name) = &message.2
+                && let Some(host) = &self.locks_host
+            {
+                host.reported_unsupported.lock().unwrap().push(name.clone());
+                return (None, GlobalResponse::ReportUnsupportedSyscall(()));
+            }
             if let GlobalRequest::RecordDeterminismLoss(reason) = &message.2 {
                 self.determinism_losses.lock().unwrap().push(reason.clone());
                 return (None, GlobalResponse::RecordDeterminismLoss(()));
@@ -26416,7 +30529,7 @@ mod inject_fstat_scratch {
     }
 
     #[reverie::tool]
-    impl Guest<Detcore> for ScriptedGuest {
+    impl<T: crate::RunMode> Guest<Detcore<T>> for ScriptedGuest<T> {
         type Memory = LocalMemory;
         type Stack = ScriptedStack;
 
@@ -26457,10 +30570,10 @@ mod inject_fstat_scratch {
                 LocalMemory::new()
             }
         }
-        fn thread_state_mut(&mut self) -> &mut ThreadState<()> {
+        fn thread_state_mut(&mut self) -> &mut ThreadState<T> {
             &mut self.thread
         }
-        fn thread_state(&self) -> &ThreadState<()> {
+        fn thread_state(&self) -> &ThreadState<T> {
             &self.thread
         }
         async fn regs(&mut self) -> libc::user_regs_struct {
@@ -26495,9 +30608,33 @@ mod inject_fstat_scratch {
         async fn daemonize(&mut self) {
             panic!("fd registration must not daemonize")
         }
+        /// As the provided method does (an interrupted call is run again),
+        /// and marking the call as the guest's own: one that no record or
+        /// replay tool saw (`ScriptedLocksHost::direct`).
+        async fn inject_with_retry<S: SyscallInfo>(&mut self, syscall: S) -> Result<i64, Errno> {
+            loop {
+                if let Some(host) = self.locks_host.as_mut() {
+                    host.direct = true;
+                }
+                let result = self.inject(syscall).await;
+                if let Some(host) = self.locks_host.as_mut() {
+                    host.direct = false;
+                }
+                match result {
+                    Err(Errno::EINTR) | Err(Errno::ERESTARTSYS) => continue,
+                    other => return other,
+                }
+            }
+        }
         async fn inject<S: SyscallInfo>(&mut self, syscall: S) -> Result<i64, Errno> {
             let (number, args) = syscall.into_parts();
             self.injected.push(number);
+            self.injected_arg1.push(args.arg1);
+            if number == Sysno::lseek
+                && let Some(Some(errno)) = self.lseek_script.pop_front()
+            {
+                return Err(errno);
+            }
             if let Some(page) = self
                 .scratch_page
                 .filter(|_| self.protect_page_on == Some(number))
@@ -26638,6 +30775,20 @@ mod inject_fstat_scratch {
                     }
                     bytes.len() as i64
                 }
+                Syscall::Lseek(call) if self.locks_host.is_some() => {
+                    assert_eq!(call.offset(), 0);
+                    assert_eq!(call.whence(), Whence::SEEK_SET);
+                    let host = self.locks_host.as_mut().unwrap();
+                    let through_tool = !host.direct;
+                    return host.lseek(through_tool);
+                }
+                Syscall::Read(call) if self.locks_host.is_some() => {
+                    let host = self.locks_host.as_mut().unwrap();
+                    let through_tool = !host.direct;
+                    let bytes = host.read_call(call.len(), through_tool)?;
+                    self.memory().write_exact(call.buf().unwrap(), &bytes)?;
+                    bytes.len() as i64
+                }
                 Syscall::Mmap(call) => {
                     assert!(call.addr().is_none(), "the kernel must choose the address");
                     assert_eq!(call.prot(), ProtFlags::PROT_READ | ProtFlags::PROT_WRITE);
@@ -26776,7 +30927,7 @@ mod inject_fstat_scratch {
         let mut commands = 0x8040_7202u32.to_ne_bytes().to_vec(); // BR_TRANSACTION
         commands.extend_from_slice(&transaction);
         for replaying in [false, true] {
-            let (_, mut guest) = ScriptedGuest::new(true, false);
+            let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
             guest.config.recordreplay_modes = true;
             guest.config.replaying = replaying;
             guest.config.sequentialize_threads = true;
@@ -26804,6 +30955,289 @@ mod inject_fstat_scratch {
         }
     }
 
+    /// Record and replay stop on `TIOCGPTPEER` before anything else, with
+    /// the typed refusal and its reason, and never ask the kernel; a run,
+    /// one that records its schedule included, takes no new branch and
+    /// forwards it (https://github.com/facebookexperimental/hermit/issues/555).
+    /// In a process of its own: the stop records a replay refusal and a
+    /// determinism loss, which are process-global.
+    #[tokio::test]
+    async fn tiocgptpeer_stops_record_and_replay_and_is_forwarded_in_a_run() {
+        if !crate::scheduler::exec_teardown_tests::in_isolated_log_test(
+            module_path!(),
+            "tiocgptpeer_stops_record_and_replay_and_is_forwarded_in_a_run",
+        ) {
+            return;
+        }
+        tiocgptpeer_stops_record_and_replay_spelled(0x5441).await;
+    }
+
+    /// The same for TIOCGPTPEER with bit 32 of its command set, which Linux
+    /// reads as TIOCGPTPEER (`ioctl(2)` takes an `unsigned int` command): it
+    /// is stopped and marked alike, and forwarded in a run exactly as the
+    /// guest gave it. In a process of its own, so the mark is its own.
+    #[tokio::test]
+    async fn tiocgptpeer_with_bit_32_set_is_stopped_and_forwarded_alike() {
+        if !crate::scheduler::exec_teardown_tests::in_isolated_log_test(
+            module_path!(),
+            "tiocgptpeer_with_bit_32_set_is_stopped_and_forwarded_alike",
+        ) {
+            return;
+        }
+        tiocgptpeer_stops_record_and_replay_spelled(0x1_0000_5441).await;
+    }
+
+    /// The same for TIOCGPTPEER with all of its command's high 32 bits set.
+    #[tokio::test]
+    async fn tiocgptpeer_with_its_high_word_set_is_stopped_and_forwarded_alike() {
+        if !crate::scheduler::exec_teardown_tests::in_isolated_log_test(
+            module_path!(),
+            "tiocgptpeer_with_its_high_word_set_is_stopped_and_forwarded_alike",
+        ) {
+            return;
+        }
+        tiocgptpeer_stops_record_and_replay_spelled(0xffff_ffff_0000_5441).await;
+    }
+
+    /// The TIOCGPTPEER checks for one spelling of its command, in a fresh
+    /// process.
+    async fn tiocgptpeer_stops_record_and_replay_spelled(command: usize) {
+        // Descriptor -1: the forwarded run below reaches this process's own
+        // kernel, which answers EBADF.
+        let call = || {
+            syscalls::Ioctl::new()
+                .with_fd(-1)
+                .with_request(syscalls::ioctl::Request::from_raw(
+                    command,
+                    (libc::O_RDWR | libc::O_NOCTTY) as usize,
+                ))
+        };
+        // Nothing has marked this process yet, so the mark below is this
+        // spelling's.
+        assert_eq!(crate::detlog::replay_refusal(), None);
+        for replaying in [false, true] {
+            let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
+            guest.config.recordreplay_modes = true;
+            guest.config.replaying = replaying;
+            guest.config.panic_on_unsupported_syscalls = true;
+            guest.config.shutdown_on_unsupported_syscall = false;
+            guest.config.exit_on_unsupported_syscall = true;
+            let tool = <Detcore as Tool>::new(Pid::from_raw(1), &guest.config);
+            let error = tool.handle_ioctl(&mut guest, call()).await.unwrap_err();
+            let Error::Tool(inner) = &error else {
+                panic!("replaying={replaying}: not the typed refusal: {error:?}");
+            };
+            assert!(
+                inner
+                    .chain()
+                    .any(|cause| cause.is::<crate::UnsupportedSyscallError>()),
+                "replaying={replaying}: {inner:#}"
+            );
+            let rendered = format!("{inner:#}");
+            assert!(
+                rendered.contains(TIOCGPTPEER_RECORD_REPLAY_REFUSAL)
+                    && rendered.ends_with("unsupported syscall: ioctl"),
+                "replaying={replaying}: {rendered}"
+            );
+            assert!(guest.injected.is_empty(), "{:?}", guest.injected);
+        }
+        // Only a recording is marked; replay has no recording to mark.
+        assert_eq!(
+            crate::detlog::replay_refusal().as_deref(),
+            Some(TIOCGPTPEER_RECORD_REPLAY_REFUSAL)
+        );
+        for record_schedule in [false, true] {
+            let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
+            guest.unscripted_real = true;
+            guest.config.panic_on_unsupported_syscalls = true;
+            guest.config.record_preemptions = record_schedule;
+            let tool = <Detcore as Tool>::new(Pid::from_raw(1), &guest.config);
+            let forwarded = tool.handle_ioctl(&mut guest, call()).await;
+            assert!(
+                matches!(forwarded, Err(Error::Errno(Errno::EBADF))),
+                "record_schedule={record_schedule}: {forwarded:?}"
+            );
+            assert_eq!(
+                guest.injected,
+                vec![Sysno::ioctl],
+                "record_schedule={record_schedule}"
+            );
+            // The command forwarded is the guest's own spelling.
+            assert_eq!(
+                guest.injected_arg1,
+                vec![command],
+                "record_schedule={record_schedule}"
+            );
+        }
+    }
+
+    /// `linux_ioctl_request` reads the command as Linux does, an `unsigned
+    /// int`: a command with high bits set decodes as the request its low 32
+    /// bits name, with its argument kept; a canonical command and an unknown
+    /// one decode as `Request::from_raw` decodes them.
+    #[test]
+    fn the_linux_ioctl_request_reads_the_command_as_an_unsigned_int() {
+        let effective = |command: usize, argument: usize| {
+            crate::syscalls::helpers::linux_ioctl_request(
+                syscalls::Ioctl::new()
+                    .with_fd(3)
+                    .with_request(syscalls::ioctl::Request::from_raw(command, argument)),
+            )
+        };
+        let flags = (libc::O_RDWR | libc::O_NOCTTY) as usize;
+        for command in [0x5441, 0x1_0000_5441, 0xffff_ffff_0000_5441] {
+            assert!(
+                matches!(
+                    effective(command, flags),
+                    syscalls::ioctl::Request::TIOCGPTPEER(f) if f as usize == flags
+                ),
+                "{command:#x}"
+            );
+        }
+        for command in [0x541c, 0x1_0000_541c, 0xffff_ffff_0000_541c] {
+            assert!(
+                matches!(
+                    effective(command, 0x1000),
+                    syscalls::ioctl::Request::TIOCLINUX(Some(address)) if address.as_raw() == 0x1000
+                ),
+                "{command:#x}"
+            );
+        }
+        // FIOASYNC through its high-word spelling, as Linux runs it.
+        assert!(matches!(
+            effective(0xffff_ffff_0000_5452, 0x1000),
+            syscalls::ioctl::Request::FIOASYNC(Some(_))
+        ));
+        // An unknown command stays unknown, with the low 32 bits Linux reads.
+        assert!(matches!(
+            effective(0x1_0000_1234, 0x1000),
+            syscalls::ioctl::Request::Other(0x1234, 0x1000)
+        ));
+    }
+
+    /// A record or replay tool that answers `ioctl` itself: a binder read
+    /// with its typed refusal, and any other request by its argument: 0, its
+    /// typed refusal; 1, `ENOTTY`; anything else, 7.
+    #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+    struct RefusingTool;
+
+    #[reverie::tool]
+    impl Tool for RefusingTool {
+        type GlobalState = GlobalState;
+        type ThreadState = ();
+
+        fn subscriptions(_cfg: &Config) -> reverie::Subscription {
+            reverie::Subscription::none()
+        }
+
+        async fn handle_syscall_event<G: reverie::Guest<Self>>(
+            &self,
+            _guest: &mut G,
+            call: Syscall,
+        ) -> Result<i64, Error> {
+            let refusal = || {
+                Err(crate::unserviceable_operation_error(
+                    Sysno::ioctl,
+                    "the record tool refuses this event",
+                ))
+            };
+            let args = call.into_parts().1;
+            if args.arg1 as u64 == crate::syscalls::binder::BINDER_WRITE_READ {
+                return refusal();
+            }
+            match args.arg2 {
+                0 => refusal(),
+                1 => Err(Errno::ENOTTY.into()),
+                _ => Ok(7),
+            }
+        }
+    }
+
+    /// `RefusingTool`'s typed refusal, whole: the unsupported-syscall value
+    /// with its reason.
+    fn assert_refusing_tools_refusal(
+        routed: &Result<(i64, crate::syscalls::binder::BinderRun), Error>,
+    ) {
+        let Err(Error::Tool(inner)) = routed else {
+            panic!("not the tool's typed refusal: {routed:?}");
+        };
+        assert!(
+            inner
+                .chain()
+                .any(|cause| cause.is::<crate::UnsupportedSyscallError>())
+                && format!("{inner:#}").contains("the record tool refuses this event"),
+            "{inner:#}"
+        );
+    }
+
+    /// Every in-turn arm of the binder path, which every ioctl takes, hands
+    /// the record or replay tool's answer back whole: its typed refusal
+    /// stays the run's error, as an errno and a success stay the guest's
+    /// result. That holds under record and replay, and without
+    /// `recordreplay_modes`, where a raw embedding can run a recording or
+    /// replaying tool (the `InTurn` route). Before, the refusal panicked
+    /// converting it to an errno (`Detcore::record_or_replay`).
+    #[tokio::test]
+    async fn a_replay_tools_typed_ioctl_refusal_crosses_detcore() {
+        use crate::syscall_hot_path_tests::InjectGuest;
+        use crate::syscalls::binder::BinderRun;
+        for recordreplay_modes in [true, false] {
+            // Names the iteration in the output of a failure, a panic included.
+            eprintln!("recordreplay_modes={recordreplay_modes}");
+            let mut guest = InjectGuest::<crate::SeededMode<RefusingTool>>::new(Ok(0));
+            guest.config.recordreplay_modes = recordreplay_modes;
+            guest.config.replaying = recordreplay_modes;
+            let tool = <crate::Detcore<crate::SeededMode<RefusingTool>> as Tool>::new(
+                Pid::from_raw(1),
+                &guest.config,
+            );
+            let call = |selector: usize| {
+                syscalls::Ioctl::new()
+                    .with_fd(3)
+                    .with_request(syscalls::ioctl::Request::from_raw(0x541c, selector))
+            };
+            assert_refusing_tools_refusal(
+                &tool
+                    .run_binder_call(&mut guest, call(0), 3, 0x541c, 0)
+                    .await,
+            );
+            let errno = tool
+                .run_binder_call(&mut guest, call(1), 3, 0x541c, 1)
+                .await;
+            assert!(
+                matches!(errno, Err(Error::Errno(Errno::ENOTTY))),
+                "recordreplay_modes={recordreplay_modes}: {errno:?}"
+            );
+            let answered = tool
+                .run_binder_call(&mut guest, call(2), 3, 0x541c, 2)
+                .await
+                .unwrap();
+            assert_eq!(answered, (7, BinderRun::InTurn));
+            assert!(guest.injected().is_empty(), "{:?}", guest.injected());
+        }
+    }
+
+    /// A binder read whose thread has work keeps the caller's turn (the
+    /// `PollFirst` route, outside record and replay), and there too the
+    /// record or replay tool's typed refusal stays the run's error instead
+    /// of panicking: the poll ran, and the read went to the tool.
+    #[tokio::test]
+    async fn a_tools_typed_refusal_of_a_ready_binder_read_crosses_detcore() {
+        let (tool, mut guest) = ScriptedGuest::<crate::SeededMode<RefusingTool>>::new(true, false);
+        model_binder_descriptor(&guest);
+        guest.ppoll_ready = Some(1);
+        let mut buffer = [0u8; 256];
+        let mut words = [0, 0, 0, 256, 256, buffer.as_mut_ptr() as u64];
+        let call = binder_write_read_call(&mut words);
+        let request = crate::syscalls::binder::BINDER_WRITE_READ;
+        let argument = words.as_ptr() as usize;
+        let routed = tool
+            .run_binder_call(&mut guest, call, 99, request, argument)
+            .await;
+        assert_refusing_tools_refusal(&routed);
+        assert_eq!(guest.injected, vec![Sysno::ppoll]);
+    }
+
     /// The virtualized listing filter's record/replay branch drops exactly
     /// `numa_maps` from an authenticated task directory's entries, and
     /// nothing from an unauthenticated descriptor's (dh-6jx9q). No public
@@ -26811,7 +31245,7 @@ mod inject_fstat_scratch {
     /// `virtualize_metadata` off — so both flags are set by hand here.
     #[tokio::test]
     async fn virtualized_recordreplay_filter_drops_only_numa_maps() {
-        let (_, mut guest) = ScriptedGuest::new(true, false);
+        let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
         guest.config.recordreplay_modes = true;
         assert!(guest.config.virtualize_metadata);
         let tool = <Detcore as Tool>::new(Pid::from_raw(1), &guest.config);
@@ -26861,7 +31295,7 @@ mod inject_fstat_scratch {
 
     /// Model descriptor 99, the binder descriptor the tests call on, as an
     /// open file of this thread's table.
-    fn model_binder_descriptor(guest: &ScriptedGuest) {
+    fn model_binder_descriptor<T: crate::RunMode>(guest: &ScriptedGuest<T>) {
         guest
             .thread
             .add_fd(99, OFlag::O_RDWR, FdType::Regular, None)
@@ -26920,7 +31354,7 @@ mod inject_fstat_scratch {
     async fn an_exhausted_binder_read_waits_off_the_turn_when_no_work_is_queued() {
         use crate::syscalls::binder::BinderRun;
         for (ready, ran) in [(0, BinderRun::OffTurnAlone), (1, BinderRun::InTurn)] {
-            let (_, mut guest) = ScriptedGuest::new(true, false);
+            let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
             model_binder_descriptor(&guest);
             guest.binder_read_consumed = Some(256);
             guest.ppoll_ready = Some(ready);
@@ -26973,7 +31407,7 @@ mod inject_fstat_scratch {
             ),
         ];
         for (request, argument, named) in calls {
-            let (_, mut guest) = ScriptedGuest::new(true, false);
+            let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
             model_binder_descriptor(&guest);
             guest.config.panic_on_unsupported_syscalls = false;
             guest.binder_read_consumed = Some(0);
@@ -27006,7 +31440,7 @@ mod inject_fstat_scratch {
         let argument = freeze.as_mut_ptr() as usize;
         let request = crate::syscalls::binder::BINDER_FREEZE;
         for run in ["first", "second"] {
-            let (_, mut guest) = ScriptedGuest::new(true, false);
+            let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
             model_binder_descriptor(&guest);
             guest.config.panic_on_unsupported_syscalls = false;
             let tool = <Detcore as Tool>::new(Pid::from_raw(1), &guest.config);
@@ -27053,7 +31487,7 @@ mod inject_fstat_scratch {
                 write_read.as_mut_ptr() as usize,
             ),
         ] {
-            let (_, mut guest) = ScriptedGuest::new(true, false);
+            let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
             guest.config.panic_on_unsupported_syscalls = true;
             guest.config.exit_on_unsupported_syscall = true;
             guest.binder_read_consumed = Some(0);
@@ -27079,7 +31513,7 @@ mod inject_fstat_scratch {
         }
         // A read with nothing before it is not host-timed: it goes to the
         // background path where no work is queued, fail-closed or not.
-        let (_, mut guest) = ScriptedGuest::new(true, false);
+        let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
         model_binder_descriptor(&guest);
         guest.config.panic_on_unsupported_syscalls = true;
         guest.config.exit_on_unsupported_syscall = true;
@@ -27142,7 +31576,7 @@ mod inject_fstat_scratch {
         let unreadable = [0, 0, 0, 4, 8, noop.as_ptr() as u64];
         let argument = words.as_ptr() as usize;
         let take = |fail_closed: bool, ran: BinderRun, words: usize| async move {
-            let (_, mut guest) = ScriptedGuest::new(true, false);
+            let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
             guest.config.sequentialize_threads = true;
             guest.config.panic_on_unsupported_syscalls = fail_closed;
             guest.config.exit_on_unsupported_syscall = true;
@@ -27187,7 +31621,7 @@ mod inject_fstat_scratch {
             assert!(probes.is_empty(), "{probes:?}");
         }
         // Beside another task: unprobed, unrecorded, and lost once per thread.
-        let (_, mut guest) = ScriptedGuest::new(true, false);
+        let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
         guest.config.sequentialize_threads = true;
         guest.config.panic_on_unsupported_syscalls = false;
         guest.fcntl_ebadf = true;
@@ -27252,7 +31686,7 @@ mod inject_fstat_scratch {
             commands.as_ptr() as u64,
         ];
         for virtualized in [true, false] {
-            let (_, mut guest) = ScriptedGuest::new(true, false);
+            let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
             guest.unscripted_real = true;
             guest.config.sequentialize_threads = true;
             guest.config = guest
@@ -27298,7 +31732,7 @@ mod inject_fstat_scratch {
         // A read_consumed past read_size: what it delivered cannot be told.
         let unreadable = [0, 0, 0, 4, 8, noop.as_ptr() as u64];
         for fail_closed in [true, false] {
-            let (_, mut guest) = ScriptedGuest::new(true, false);
+            let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
             guest.config.sequentialize_threads = true;
             guest.config.panic_on_unsupported_syscalls = fail_closed;
             guest.config.exit_on_unsupported_syscall = true;
@@ -27347,7 +31781,7 @@ mod inject_fstat_scratch {
             (true, Errno::EAGAIN, false),
         ] {
             let mut words = [0, 0, 0, 256, 0, buffer.as_mut_ptr() as u64];
-            let (_, mut guest) = ScriptedGuest::new(true, false);
+            let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
             model_binder_descriptor(&guest);
             guest.config.sequentialize_threads = true;
             guest.config.panic_on_unsupported_syscalls = fail_closed;
@@ -27418,7 +31852,7 @@ mod inject_fstat_scratch {
         let mut buffer = [0u8; 256];
         let mut words = [0, 0, 0, 256, 0, buffer.as_mut_ptr() as u64];
         let argument = words.as_ptr() as usize;
-        let (_, mut guest) = ScriptedGuest::new(true, false);
+        let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
         model_binder_descriptor(&guest);
         guest.config.panic_on_unsupported_syscalls = fail_closed;
         guest.config.exit_on_unsupported_syscall = true;
@@ -27468,7 +31902,7 @@ mod inject_fstat_scratch {
             let mut buffer = [0u8; 256];
             let mut words = [0, 0, 0, 256, 0, buffer.as_mut_ptr() as u64];
             let argument = words.as_mut_ptr() as usize;
-            let (_, mut guest) = ScriptedGuest::new(true, false);
+            let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
             model_binder_descriptor(&guest);
             guest.capture_resource_requests = true;
             guest.config.sequentialize_threads = true;
@@ -27560,7 +31994,7 @@ mod inject_fstat_scratch {
 
         let (gate_open, gate_wait) = futures::channel::oneshot::channel::<()>();
         let (tool, mut guest) = {
-            let (_, mut guest) = ScriptedGuest::new(true, false);
+            let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
             model_binder_descriptor(&guest);
             guest.capture_resource_requests = true;
             guest.blocking_grant_gate = Some(gate_wait.shared());
@@ -27757,7 +32191,7 @@ mod inject_fstat_scratch {
                 let mut buffer = [0u8; 256];
                 let mut words = [0, 0, 0, 256, 0, buffer.as_mut_ptr() as u64];
                 let argument = words.as_ptr() as usize;
-                let (_, mut guest) = ScriptedGuest::new(true, false);
+                let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
                 model_binder_descriptor(&guest);
                 guest.config.panic_on_unsupported_syscalls = fail_closed;
                 guest.config.exit_on_unsupported_syscall = true;
@@ -27819,7 +32253,7 @@ mod inject_fstat_scratch {
         let mut buffer = [0u8; 256];
         let mut words = [0, 0, 0, 256, 0, buffer.as_mut_ptr() as u64];
         let argument = words.as_ptr() as usize;
-        let (_, mut guest) = ScriptedGuest::new(true, false);
+        let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
         model_binder_descriptor(&guest);
         guest.config.panic_on_unsupported_syscalls = true;
         guest.config.exit_on_unsupported_syscall = true;
@@ -27862,7 +32296,7 @@ mod inject_fstat_scratch {
     #[tokio::test]
     async fn a_binder_call_whose_retired_thread_s_exit_is_never_reported_is_refused_by_name() {
         for fail_closed in [true, false] {
-            let (_, mut guest) = ScriptedGuest::new(true, false);
+            let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
             guest.config.panic_on_unsupported_syscalls = fail_closed;
             guest.config.exit_on_unsupported_syscall = fail_closed;
             add_task(&guest, 2, 1);
@@ -27902,7 +32336,7 @@ mod inject_fstat_scratch {
                  for the backend to report task 2's exit complete"
             )
         );
-        let (_, mut guest) = ScriptedGuest::new(true, false);
+        let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
         let tool = <Detcore as Tool>::new(Pid::from_raw(1), &guest.config);
         assert!(
             tool.await_retired_exit_reports_within(&mut guest, 99, std::time::Duration::ZERO)
@@ -27928,7 +32362,7 @@ mod inject_fstat_scratch {
             let words: &'static mut [u64; 6] =
                 Box::leak(Box::new([1, 0, 0, 256, 0, buffer.as_mut_ptr() as u64]));
             let argument = words.as_ptr() as usize;
-            let (_, mut guest) = ScriptedGuest::new(true, false);
+            let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
             model_binder_descriptor(&guest);
             guest.config.panic_on_unsupported_syscalls = true;
             guest.config.exit_on_unsupported_syscall = true;
@@ -28020,7 +32454,7 @@ mod inject_fstat_scratch {
                 commands.as_ptr() as u64,
             ]));
             let argument = words.as_ptr() as usize;
-            let (_, mut guest) = ScriptedGuest::new(true, false);
+            let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
             model_binder_descriptor(&guest);
             guest.config.sequentialize_threads = true;
             guest.config.panic_on_unsupported_syscalls = true;
@@ -28096,7 +32530,7 @@ mod inject_fstat_scratch {
             (BINDER_WRITE_READ, words.as_ptr() as usize),
             (BINDER_FREEZE, freeze.as_ptr() as usize),
         ] {
-            let (_, mut guest) = ScriptedGuest::new(true, false);
+            let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
             guest.config.strict_binder = true;
             guest.counts_memory_reads = true;
             add_task(&guest, 2, 1);
@@ -28147,7 +32581,7 @@ mod inject_fstat_scratch {
         let words = [0u64, 0, 0, 256, 0, 0];
         let own = Pid::from_raw(std::process::id() as i32);
         for replay in [None, Some(record.clone())] {
-            let (_, mut guest) = ScriptedGuest::new(true, false);
+            let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
             guest.config.strict_binder = true;
             guest.config.replay_preemptions_from = replay.clone();
             guest.counts_memory_reads = true;
@@ -28197,7 +32631,7 @@ mod inject_fstat_scratch {
             (false, known, false),
             (false, -1, false),
         ] {
-            let (_, mut guest) = ScriptedGuest::new(true, false);
+            let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
             guest.config.strict_binder = strict;
             guest.backend_ids = Some((own, own));
             let tool = <Detcore as Tool>::new(Pid::from_raw(1), &guest.config);
@@ -28235,7 +32669,7 @@ mod inject_fstat_scratch {
         });
         let tid = Pid::from_raw(tid.recv().unwrap());
         let own = Pid::from_raw(std::process::id() as i32);
-        let (_, mut guest) = ScriptedGuest::new(true, false);
+        let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
         guest.config.strict_binder = true;
         let tool = <Detcore as Tool>::new(Pid::from_raw(1), &guest.config);
         guest.backend_ids = Some((own, own));
@@ -28400,7 +32834,7 @@ mod inject_fstat_scratch {
         let mut buffer = [0u8; 256];
         // (read size: a write and read waits; a write alone does not, admitted?)
         for (read_size, admitted) in [(256, false), (0, true)] {
-            let (_, mut guest) = ScriptedGuest::new(true, false);
+            let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
             guest.config.sequentialize_threads = true;
             guest.config.panic_on_unsupported_syscalls = true;
             guest.config.exit_on_unsupported_syscall = true;
@@ -28466,7 +32900,7 @@ mod inject_fstat_scratch {
         }
 
         fn local_guest() -> (Detcore, ScriptedGuest) {
-            let (_, mut guest) = ScriptedGuest::new(true, false);
+            let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
             let pid = std::process::id() as i32;
             // SAFETY: gettid has no arguments or memory operands.
             let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
@@ -29016,7 +33450,7 @@ mod inject_fstat_scratch {
                 ),
                 (vec![Ok(unmodified.clone())], Ok(unmodified.clone()), 1),
             ] {
-                let (_, mut guest) = ScriptedGuest::new(true, false);
+                let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
                 guest.config.virtualize_metadata = false;
                 guest.config.backend = reverie::BackendCapabilities::DBT;
                 guest.runtime_fd = Some(1024);
@@ -29099,7 +33533,7 @@ mod inject_fstat_scratch {
             (BTreeMap::from([(21, 3)]), None),
         ] {
             assert_eq!(
-                Detcore::<crate::record_or_replay::NoopTool>::maps_target_with_numbers(
+                Detcore::<crate::SeededMode>::maps_target_with_numbers(
                     actual,
                     Some(&numbers),
                     1,
@@ -29113,7 +33547,7 @@ mod inject_fstat_scratch {
     #[tokio::test]
     async fn private_maps_authenticates_the_opened_descriptor_in_its_task_view() {
         use std::os::fd::AsRawFd;
-        let (_, mut guest) = ScriptedGuest::new(true, false);
+        let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
         guest.config.backend = reverie::BackendCapabilities::DBT;
         guest.config.sequentialize_threads = true;
         guest.thread.physical_tid = Some(123456);
@@ -29159,7 +33593,7 @@ mod inject_fstat_scratch {
 
     #[tokio::test]
     async fn private_maps_retired_during_drain_never_publish_a_snapshot() {
-        let (_, mut guest) = ScriptedGuest::with_scratch_page(true);
+        let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(true);
         guest.config.sequentialize_threads = true;
         let tool = <Detcore as Tool>::new(Pid::from_raw(1), &guest.config);
         let target = crate::procfs::MapsTarget {
@@ -29239,7 +33673,7 @@ mod inject_fstat_scratch {
     /// in `hermit-cli/tests/procfs_positioned_determinism.rs`.
     #[tokio::test]
     async fn procfs_sanitize_refusal_is_sticky_across_read_pread_and_dup() {
-        let (_, mut guest) = ScriptedGuest::with_scratch_page(true);
+        let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(true);
         guest.config.sequentialize_threads = true;
         assert!(!guest.config.panic_on_unsupported_syscalls);
         let tool = <Detcore as Tool>::new(Pid::from_raw(1), &guest.config);
@@ -29296,6 +33730,542 @@ mod inject_fstat_scratch {
         expect_eio("dup read", tool.handle_read(&mut guest, call).await);
         assert_eq!(output, [0xa5; 512], "a refused read copied bytes");
         let _ = guest.take_scratch_page();
+    }
+
+    /// A guest whose descriptor is this process's own /proc/self/uid_map,
+    /// opened read-only by the test, modelled as a process's id map in the
+    /// kernel's view (`ProcfsFile::is_id_map`) with status flags `flags`.
+    /// Every syscall Detcore injects that nothing scripts runs for real on it:
+    /// the capture's rewind, mapping and reads, and the position's lseeks.
+    fn id_map_guest(flags: OFlag) -> (Detcore, ScriptedGuest, RawFd) {
+        let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
+        guest.config.sequentialize_threads = true;
+        guest.unscripted_real = true;
+        guest.answers_time = true;
+        let tool = <Detcore as Tool>::new(Pid::from_raw(1), &guest.config);
+        // SAFETY: a NUL-terminated path; the test owns the descriptor.
+        let fd = unsafe {
+            libc::open(
+                c"/proc/self/uid_map".as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        guest
+            .thread
+            .add_fd(fd, flags, FdType::Regular, None)
+            .unwrap();
+        let file = ProcfsFile::from_path(Path::new("/proc/self/uid_map")).unwrap();
+        assert!(file.is_id_map());
+        guest
+            .thread
+            .with_detfd(fd, |detfd| detfd.set_procfs(file.clone()))
+            .unwrap();
+        (tool, guest, fd)
+    }
+
+    /// The kernel's position of the test's own descriptor `fd`.
+    fn kernel_position(fd: RawFd) -> i64 {
+        // SAFETY: a descriptor the test owns; SEEK_CUR by 0 moves nothing.
+        unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) }
+    }
+
+    /// After a read of an id map at its file position, the kernel's position
+    /// follows Detcore's, which fdinfo shows, even when a signal stops the
+    /// restoring lseek before it runs (ERESTARTSYS, no effect): the
+    /// injection is made again. Before, the stopped lseek was dropped, and the
+    /// kernel's position stayed at 0 while the read had returned 5 bytes.
+    #[tokio::test]
+    async fn an_id_map_read_makes_a_stopped_restore_again() {
+        let (tool, mut guest, fd) = id_map_guest(OFlag::O_RDONLY);
+        // The capture's rewind, its restore to 0, then the read's restore to
+        // 5, which a signal stops once.
+        guest.lseek_script = [None, None, Some(Errno::ERESTARTSYS)].into();
+        let mut output = [0_u8; 64];
+        let call = syscalls::Read::new()
+            .with_fd(fd)
+            .with_buf(AddrMut::from_raw(output.as_mut_ptr() as usize))
+            .with_len(5);
+        assert_eq!(tool.handle_read(&mut guest, call).await.unwrap(), 5);
+        let lseeks = guest
+            .injected
+            .iter()
+            .filter(|&&number| number == Sysno::lseek)
+            .count();
+        assert_eq!(lseeks, 4, "{:?}", guest.injected);
+        assert_eq!(kernel_position(fd), 5);
+        // SAFETY: the test's own descriptor, opened above.
+        unsafe { libc::close(fd) };
+    }
+
+    /// A capture of an id map that fails after its rewind (the scratch
+    /// mapping refused, ENOMEM) puts the kernel's position back where
+    /// Detcore's is before the read returns the capture's error. Before, the
+    /// error returned first, leaving the kernel's position, which fdinfo
+    /// shows, at the rewind's 0.
+    #[tokio::test]
+    async fn a_failed_id_map_capture_puts_the_kernel_position_back() {
+        let (tool, mut guest, fd) = id_map_guest(OFlag::O_RDONLY);
+        // A description already at 5, in Detcore and in the kernel.
+        guest
+            .thread
+            .with_detfd(fd, |detfd| detfd.seek_procfs_id_map(&[], 5))
+            .unwrap();
+        // SAFETY: the test's own descriptor.
+        assert_eq!(unsafe { libc::lseek(fd, 5, libc::SEEK_SET) }, 5);
+        guest.mmap_fails = true;
+        let mut output = [0_u8; 64];
+        let call = syscalls::Read::new()
+            .with_fd(fd)
+            .with_buf(AddrMut::from_raw(output.as_mut_ptr() as usize))
+            .with_len(output.len());
+        let result = tool.handle_read(&mut guest, call).await;
+        assert!(
+            matches!(result, Err(Error::Errno(Errno::ENOMEM))),
+            "{result:?}"
+        );
+        assert_eq!(kernel_position(fd), 5);
+        assert_eq!(
+            guest
+                .injected
+                .iter()
+                .filter(|&&number| number == Sysno::lseek)
+                .count(),
+            2,
+            "the rewind and the restore: {:?}",
+            guest.injected
+        );
+        // SAFETY: the test's own descriptor, opened above.
+        unsafe { libc::close(fd) };
+    }
+
+    /// A seek of an id map leaves the kernel's position at Detcore's: an
+    /// lseek a signal stops before it runs is made again, and one that
+    /// cannot run otherwise is a tool error that names the descriptor, never
+    /// a seek that claims the kernel followed. Through a descriptor that
+    /// cannot read, the seek takes no capture, so its one lseek is the
+    /// restore.
+    #[tokio::test]
+    async fn an_id_map_seek_restores_the_kernel_position_or_fails_by_name() {
+        let (tool, mut guest, fd) = id_map_guest(OFlag::O_WRONLY);
+        guest.lseek_script = [Some(Errno::ERESTARTSYS)].into();
+        let seek = |offset| {
+            syscalls::Lseek::new()
+                .with_fd(fd)
+                .with_offset(offset)
+                .with_whence(Whence::SEEK_SET)
+        };
+        assert_eq!(tool.handle_lseek(&mut guest, seek(10)).await.unwrap(), 10);
+        assert_eq!(kernel_position(fd), 10);
+        guest.lseek_script = [Some(Errno::EBADF)].into();
+        let result = tool.handle_lseek(&mut guest, seek(20)).await;
+        assert!(
+            matches!(&result, Err(Error::Tool(error)) if error.to_string().contains(&format!("descriptor {fd}"))),
+            "{result:?}"
+        );
+        assert_eq!(kernel_position(fd), 10);
+        // SAFETY: the test's own descriptor, opened above.
+        unsafe { libc::close(fd) };
+    }
+
+    /// When a capture fails after its rewind and the restore cannot run
+    /// either, the tool error that names the descriptor wins over the
+    /// capture's own error: the kernel's position is wrong, and an ordinary
+    /// ENOMEM would hide that. Before, the read returned the capture's ENOMEM.
+    #[tokio::test]
+    async fn a_failed_capture_whose_restore_fails_is_a_named_tool_error() {
+        let (tool, mut guest, fd) = id_map_guest(OFlag::O_RDONLY);
+        guest
+            .thread
+            .with_detfd(fd, |detfd| detfd.seek_procfs_id_map(&[], 5))
+            .unwrap();
+        // SAFETY: the test's own descriptor.
+        assert_eq!(unsafe { libc::lseek(fd, 5, libc::SEEK_SET) }, 5);
+        guest.mmap_fails = true;
+        // The capture's rewind runs; the restore fails.
+        guest.lseek_script = [None, Some(Errno::EBADF)].into();
+        let mut output = [0_u8; 64];
+        let call = syscalls::Read::new()
+            .with_fd(fd)
+            .with_buf(AddrMut::from_raw(output.as_mut_ptr() as usize))
+            .with_len(output.len());
+        let result = tool.handle_read(&mut guest, call).await;
+        assert!(
+            matches!(&result, Err(Error::Tool(error)) if error.to_string().contains(&format!("descriptor {fd}"))),
+            "{result:?}"
+        );
+        // SAFETY: the test's own descriptor, opened above.
+        unsafe { libc::close(fd) };
+    }
+
+    /// A process's uid_map or gid_map that reached this table without
+    /// joining an open file this process's Detcore models
+    /// (`DetFd::record_sequence_unknown`, as a receipt over SCM_RIGHTS where
+    /// the tool runs in each guest process is marked) is refused by name at a
+    /// read and at a write at its file position, before anything reaches the
+    /// kernel, so it never moves the position that the holder Detcore models
+    /// keeps. Before, its reads and writes reached the kernel's file, so a
+    /// sender whose position a receiver's read had passed read the rest a
+    /// second time. The reason names writes.
+    #[tokio::test]
+    async fn an_id_map_received_without_its_open_file_is_refused_by_name() {
+        let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
+        guest.config.sequentialize_threads = true;
+        assert!(!guest.config.panic_on_unsupported_syscalls);
+        let tool = <Detcore as Tool>::new(Pid::from_raw(1), &guest.config);
+        let fd = 9;
+        guest
+            .thread
+            .add_fd(fd, OFlag::O_RDWR, FdType::Regular, None)
+            .unwrap();
+        guest
+            .thread
+            .with_detfd(fd, |detfd| {
+                detfd.set_path(PathBuf::from("/proc/12/uid_map"));
+                detfd.mark_record_sequence_unknown();
+            })
+            .unwrap();
+        let mut buffer = [0_u8; 8];
+        let read = syscalls::Read::new()
+            .with_fd(fd)
+            .with_buf(AddrMut::from_raw(buffer.as_mut_ptr() as usize))
+            .with_len(buffer.len());
+        let result = tool.handle_read(&mut guest, read).await;
+        assert!(
+            matches!(result, Err(Error::Errno(Errno::EOPNOTSUPP))),
+            "read: {result:?}"
+        );
+        let writev = syscalls::Writev::new().with_fd(fd).with_len(1);
+        let result = tool.handle_writev(&mut guest, writev).await;
+        assert!(
+            matches!(result, Err(Error::Errno(Errno::EOPNOTSUPP))),
+            "writev: {result:?}"
+        );
+        assert!(guest.injected.is_empty(), "{:?}", guest.injected);
+        assert!(
+            super::unknown_record_sequence_reason(fd, Some(Path::new("/proc/12/uid_map")))
+                .contains("neither reads, seeks nor writes it")
+        );
+    }
+
+    /// On a backend where Detcore renders `maps` from the memory map
+    /// (KVM), a procfs/sysfs snapshot file that is not a `maps` file at
+    /// all (`/sys/devices/system/cpu/online`, the K10 first-diff
+    /// reproducer in `ignored/k10-divergence/first-diff.md`) has no
+    /// memory-map binding, and that still means "read the file as
+    /// before": `maps_from_memory_map` returns `Ok(None)` and the read
+    /// falls through to `snapshot_procfs`. The render-or-refuse policy
+    /// applies only where the descriptor really is a `maps` file, whose
+    /// lost binding (over `SCM_RIGHTS`, or an open of another process)
+    /// keeps the refusal.
+    #[tokio::test]
+    async fn a_non_maps_snapshot_file_is_no_maps_rendering_on_a_maps_backend() {
+        let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(true);
+        guest.config.backend.provides_process_signal_control = true;
+        guest.config.panic_on_unsupported_syscalls = true;
+        guest.config.exit_on_unsupported_syscall = true;
+        let tool = <Detcore as Tool>::new(Pid::from_raw(1), &guest.config);
+        assert!(tool.rendered_files(&guest).maps);
+        let online = 9;
+        guest
+            .thread
+            .add_fd(online, OFlag::O_RDONLY, FdType::Regular, None)
+            .unwrap();
+        guest
+            .thread
+            .with_detfd(online, |detfd| {
+                detfd.set_procfs(
+                    ProcfsFile::from_path(Path::new("/sys/devices/system/cpu/online")).unwrap(),
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            tool.maps_from_memory_map(&mut guest, online).await.unwrap(),
+            None,
+            "a non-maps snapshot file must fall through to the snapshot read"
+        );
+        let maps = 10;
+        guest
+            .thread
+            .add_fd(maps, OFlag::O_RDONLY, FdType::Regular, None)
+            .unwrap();
+        guest
+            .thread
+            .with_detfd(maps, |detfd| {
+                detfd.set_procfs(ProcfsFile::from_path(Path::new("/proc/self/maps")).unwrap())
+            })
+            .unwrap();
+        assert!(
+            tool.maps_from_memory_map(&mut guest, maps).await.is_err(),
+            "a maps descriptor whose open bound no address space stays refused"
+        );
+        guest.take_scratch_page();
+    }
+
+    /// Mapping a kernel-opened `maps` descriptor (bound at its open, not a
+    /// rendered placeholder, so `answer_rendered_procfs_mapping` does not
+    /// answer it) follows `do_mmap`'s order at the `handle_mmap` guard, by
+    /// the validation the rendered origin already applies
+    /// (`answer_procfs_mapping_checks`): the arguments first (a zero
+    /// length, a misaligned offset and `MAP_HUGETLB` are EINVAL), then the
+    /// file (an offset past the largest file offset is EOVERFLOW, a
+    /// shared writable mapping of a read-only descriptor is EACCES), and
+    /// only then the missing `mmap` method's ENODEV at a valid length
+    /// (the zero-length and valid answers measured on Linux 7.1 against
+    /// `/proc/self/maps`; each other errno is the rendered checks' at the
+    /// same point of the order, as `mapping_follows_do_mmap_order` covers
+    /// them for a rendered file). None of these is the kernel's: nothing
+    /// is injected. An `O_PATH` descriptor is not answered here (the
+    /// forwarding cases below), nor is an anonymous mapping, even naming
+    /// the maps descriptor: both go to the kernel as written.
+    #[tokio::test]
+    async fn a_kernel_opened_maps_follows_do_mmap_order_at_the_mmap_guard() {
+        let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(true);
+        guest.config.backend.provides_process_signal_control = true;
+        let tool = <Detcore as Tool>::new(Pid::from_raw(1), &guest.config);
+        assert!(tool.rendered_files(&guest).maps);
+        let maps = 9;
+        guest
+            .thread
+            .add_fd(maps, OFlag::O_RDONLY, FdType::Regular, None)
+            .unwrap();
+        let mut file = ProcfsFile::from_path(Path::new("/proc/self/maps")).unwrap();
+        assert!(!file.is_rendered(), "a kernel-opened maps is not rendered");
+        let opener = detcore_model::futex::MmId::initial(DetTid::from_raw(1));
+        let binding = crate::procfs::memory_map::Binding::at_open(
+            crate::procfs::BoundTask {
+                process: 1,
+                thread: None,
+            },
+            &crate::procfs::listing::ProcfsTaskAnswer {
+                exists: true,
+                without_mm: false,
+                process_incarnation: 1,
+                thread_incarnation: None,
+                mm: Some(opener),
+                runtime_private_memory: None,
+            },
+            opener,
+        )
+        .unwrap();
+        file.bind_memory_map(binding);
+        guest
+            .thread
+            .with_detfd(maps, |detfd| detfd.set_procfs(file.clone()))
+            .unwrap();
+        guest
+            .thread
+            .with_detfd(maps, |detfd| {
+                // The guard's kernel-opened disjunct, not its rendered one.
+                assert_eq!(detfd.procfs_rendered_address_space_file(), None);
+                assert!(detfd.procfs_memory_map().is_some());
+            })
+            .unwrap();
+        let read = ProtFlags::PROT_READ;
+        let write = ProtFlags::PROT_READ | ProtFlags::PROT_WRITE;
+        let private = MapFlags::MAP_PRIVATE;
+        let shared = MapFlags::MAP_SHARED;
+        for (len, prot, flags, offset, expected) in [
+            (0_usize, read, private, 0, Errno::EINVAL),
+            (4096, read, private, 0, Errno::ENODEV),
+            (4096, read, private, 1, Errno::EINVAL),
+            (
+                4096,
+                read,
+                private | MapFlags::MAP_HUGETLB,
+                0,
+                Errno::EINVAL,
+            ),
+            (4096, write, shared, 0, Errno::EACCES),
+            (4096, read, private, 0x7fff_ffff_ffff_f000, Errno::EOVERFLOW),
+        ] {
+            let call = syscalls::Mmap::new()
+                .with_addr(None)
+                .with_len(len)
+                .with_prot(prot)
+                .with_flags(flags)
+                .with_fd(maps)
+                .with_offset(offset);
+            let result = tool.handle_mmap(&mut guest, call).await;
+            assert!(
+                matches!(result, Err(Error::Errno(errno)) if errno == expected),
+                "len {len} prot {prot:?} flags {flags:?} offset {offset:#x}: {result:?}"
+            );
+        }
+        assert!(
+            guest.injected.is_empty(),
+            "answered without the kernel: {:?}",
+            guest.injected
+        );
+        // The descriptor an anonymous mapping names is ignored (`ksys_mmap_pgoff`):
+        // even the maps descriptor's number takes the kernel's mapping.
+        let call = syscalls::Mmap::new()
+            .with_addr(None)
+            .with_len(4096)
+            .with_prot(write)
+            .with_flags(private | MapFlags::MAP_ANONYMOUS)
+            .with_fd(maps)
+            .with_offset(0);
+        let placed = tool
+            .handle_mmap(&mut guest, call)
+            .await
+            .expect("an anonymous mapping is the kernel's to make");
+        assert_eq!(guest.injected, [Sysno::mmap]);
+        assert_eq!(unsafe { libc::munmap(placed as *mut _, 4096) }, 0);
+        guest.take_scratch_page();
+    }
+
+    /// The guard answers none of the descriptors Linux's own lookup or
+    /// entry path answers first: one the guest does not hold (the
+    /// kernel's EBADF stays first, through forwarding, where a zero
+    /// length would be EINVAL were the descriptor looked up after the
+    /// arguments), a kernel-opened bound `maps` opened `O_PATH` (also
+    /// forwarded, so the scripted kernel answers supply Linux 7.1's
+    /// measurements: EBADF at zero and valid lengths, EINVAL when the
+    /// syscall entry's misaligned-offset check precedes the lookup), or
+    /// an anonymous mapping, whose descriptor Linux ignores.
+    #[tokio::test]
+    async fn a_maps_guard_answers_neither_an_unknown_opath_nor_an_anonymous_descriptor() {
+        use crate::record_or_replay::NoopTool;
+        use crate::syscall_hot_path_tests::InjectGuest;
+
+        let tool = crate::syscall_hot_path_tests::detcore::<crate::SeededMode<NoopTool>>();
+        let mut guest = InjectGuest::<crate::SeededMode<NoopTool>>::new(Err(Errno::EBADF));
+        let call = syscalls::Mmap::new()
+            .with_addr(None)
+            .with_len(0)
+            .with_prot(ProtFlags::PROT_READ)
+            .with_flags(MapFlags::MAP_PRIVATE)
+            .with_fd(99)
+            .with_offset(0);
+        let result = tool.handle_mmap(&mut guest, call).await;
+        assert!(
+            matches!(result, Err(Error::Errno(Errno::EBADF))),
+            "the kernel's answer to an unknown descriptor: {result:?}"
+        );
+        assert_eq!(
+            guest
+                .injected()
+                .iter()
+                .map(|(sysno, _)| *sysno)
+                .collect::<Vec<_>>(),
+            [Sysno::mmap],
+            "forwarded, not answered by the guard"
+        );
+
+        let mut guest = InjectGuest::<crate::SeededMode<NoopTool>>::new(Ok(0x1000));
+        let call = syscalls::Mmap::new()
+            .with_addr(None)
+            .with_len(4096)
+            .with_prot(ProtFlags::PROT_READ)
+            .with_flags(MapFlags::MAP_PRIVATE | MapFlags::MAP_ANONYMOUS)
+            .with_fd(-1)
+            .with_offset(0);
+        let result = tool.handle_mmap(&mut guest, call).await;
+        assert_eq!(result.unwrap(), 0x1000, "the kernel's anonymous mapping");
+        assert_eq!(
+            guest
+                .injected()
+                .iter()
+                .map(|(sysno, _)| *sysno)
+                .collect::<Vec<_>>(),
+            [Sysno::mmap],
+            "forwarded, not answered by the guard"
+        );
+
+        for (len, offset, prot, flags, kernel) in [
+            (
+                0_usize,
+                0,
+                ProtFlags::PROT_READ,
+                MapFlags::MAP_PRIVATE,
+                Errno::EBADF,
+            ),
+            (
+                4096,
+                0,
+                ProtFlags::PROT_READ,
+                MapFlags::MAP_PRIVATE,
+                Errno::EBADF,
+            ),
+            (
+                4096,
+                0,
+                ProtFlags::PROT_READ | ProtFlags::PROT_WRITE,
+                MapFlags::MAP_SHARED,
+                Errno::EBADF,
+            ),
+            (
+                4096,
+                1,
+                ProtFlags::PROT_READ,
+                MapFlags::MAP_PRIVATE,
+                Errno::EINVAL,
+            ),
+        ] {
+            let mut guest = InjectGuest::<crate::SeededMode<NoopTool>>::new(Err(kernel));
+            guest.config.backend.provides_process_signal_control = true;
+            let tool = <Detcore as Tool>::new(Pid::from_raw(4242), &guest.config);
+            assert!(tool.rendered_files(&guest).maps);
+            let maps = 9;
+            guest
+                .thread_state_mut()
+                .add_fd(maps, OFlag::O_PATH, FdType::Regular, None)
+                .unwrap();
+            let mut file = ProcfsFile::from_path(Path::new("/proc/self/maps")).unwrap();
+            assert!(!file.is_rendered(), "a kernel-opened maps is not rendered");
+            let opener = detcore_model::futex::MmId::initial(DetTid::from_raw(4242));
+            let binding = crate::procfs::memory_map::Binding::at_open(
+                crate::procfs::BoundTask {
+                    process: 4242,
+                    thread: None,
+                },
+                &crate::procfs::listing::ProcfsTaskAnswer {
+                    exists: true,
+                    without_mm: false,
+                    process_incarnation: 1,
+                    thread_incarnation: None,
+                    mm: Some(opener),
+                    runtime_private_memory: None,
+                },
+                opener,
+            )
+            .unwrap();
+            file.bind_memory_map(binding);
+            guest
+                .thread_state_mut()
+                .with_detfd(maps, |detfd| detfd.set_procfs(file.clone()))
+                .unwrap();
+            guest
+                .thread_state()
+                .with_detfd(maps, |detfd| {
+                    assert_eq!(detfd.procfs_rendered_address_space_file(), None);
+                    assert!(detfd.procfs_memory_map().is_some());
+                    assert_ne!(detfd.status_flags() & libc::O_PATH, 0);
+                })
+                .unwrap();
+            let call = syscalls::Mmap::new()
+                .with_addr(None)
+                .with_len(len)
+                .with_prot(prot)
+                .with_flags(flags)
+                .with_fd(maps)
+                .with_offset(offset);
+            let result = tool.handle_mmap(&mut guest, call).await;
+            assert!(
+                matches!(result, Err(Error::Errno(errno)) if errno == kernel),
+                "O_PATH len {len} offset {offset} prot {prot:?} flags {flags:?}: scripted kernel answer: {result:?}"
+            );
+            assert_eq!(
+                guest
+                    .injected()
+                    .iter()
+                    .map(|(sysno, _)| *sysno)
+                    .collect::<Vec<_>>(),
+                [Sysno::mmap],
+                "O_PATH len {len} offset {offset} prot {prot:?} flags {flags:?}: forwarded, not answered by the guard"
+            );
+        }
     }
 
     /// A real descriptor the test owns by number, and its inode. Ownership is
@@ -29387,7 +34357,7 @@ mod inject_fstat_scratch {
                 false,
             ),
         ] {
-            let (_tool, mut guest) = ScriptedGuest::with_scratch_page(true);
+            let (_tool, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(true);
             guest.open_errors.extend(errors.clone());
             guest.capget_effective = effective;
             let result = Detcore::ptrace_read_allowed(&mut guest, TARGET).await;
@@ -29419,21 +34389,21 @@ mod inject_fstat_scratch {
     #[tokio::test]
     async fn guest_stack_scratch_failures_go_to_the_failure_policy() {
         // A commit that fails, put back.
-        let (_tool, mut guest) = ScriptedGuest::with_scratch_page(false);
+        let (_tool, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(false);
         guest.commit_partial = true;
         let result = Detcore::ptrace_read_allowed(&mut guest, TARGET).await;
         assert_eq!(policy_errno(result.unwrap_err()), Errno::EOPNOTSUPP);
         assert!(guest.injected.is_empty());
         assert!(guest.take_scratch_page().iter().all(|byte| *byte == 0xa5));
         // A partial write that cannot be put back.
-        let (_tool, mut guest) = ScriptedGuest::with_scratch_page(false);
+        let (_tool, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(false);
         guest.commit_partial = true;
         guest.protect_page_on_commit_failure = true;
         let result = Detcore::ptrace_read_allowed(&mut guest, TARGET).await;
         assert_eq!(policy_errno(result.unwrap_err()), Errno::EOPNOTSUPP);
         assert!(guest.injected.is_empty());
         guest.take_scratch_page();
-        let (_tool, mut guest) = ScriptedGuest::with_scratch_page(false);
+        let (_tool, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(false);
         guest.commit_partial = true;
         guest.protect_page_on_commit_failure = true;
         let result =
@@ -29442,21 +34412,21 @@ mod inject_fstat_scratch {
         guest.take_scratch_page();
         // A probe whose scratch cannot be put back: its descriptor is still
         // closed.
-        let (_tool, mut guest) = ScriptedGuest::with_scratch_page(true);
+        let (_tool, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(true);
         guest.protect_page_on = Some(Sysno::openat);
         let result = Detcore::ptrace_read_allowed(&mut guest, TARGET).await;
         assert_eq!(policy_errno(result.unwrap_err()), Errno::EOPNOTSUPP);
         assert_eq!(guest.closed, guest.opened_fds);
         guest.take_scratch_page();
         // A capget whose scratch cannot be put back.
-        let (_tool, mut guest) = ScriptedGuest::with_scratch_page(true);
+        let (_tool, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(true);
         guest.protect_page_on = Some(Sysno::capget);
         let result =
             Detcore::inject_capget(&mut guest, rendered_procfs::CapabilitySet::Effective).await;
         assert_eq!(policy_errno(result.unwrap_err()), Errno::EOPNOTSUPP);
         guest.take_scratch_page();
         // A capget that succeeds.
-        let (_tool, mut guest) = ScriptedGuest::with_scratch_page(true);
+        let (_tool, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(true);
         let result =
             Detcore::inject_capget(&mut guest, rendered_procfs::CapabilitySet::Effective).await;
         assert_eq!(result.unwrap(), Some((1 << 41) - 1));
@@ -29469,7 +34439,7 @@ mod inject_fstat_scratch {
     /// policy's, never a silent leak.
     #[tokio::test]
     async fn the_auxv_access_probe_closes_its_descriptor_as_linux_close_allows() {
-        let (_tool, mut guest) = ScriptedGuest::with_scratch_page(true);
+        let (_tool, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(true);
         guest.close_errors.push_back(Errno::ERESTARTSYS);
         let result = Detcore::ptrace_read_allowed(&mut guest, TARGET).await;
         assert_eq!(result.unwrap(), Ok(()));
@@ -29482,7 +34452,7 @@ mod inject_fstat_scratch {
         assert_eq!(guest.closed, [fd]);
         guest.take_scratch_page();
         for (errno, failed) in [(Errno::EINTR, false), (Errno::EBADF, true)] {
-            let (_tool, mut guest) = ScriptedGuest::with_scratch_page(true);
+            let (_tool, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(true);
             guest.close_errors.push_back(errno);
             let result = Detcore::ptrace_read_allowed(&mut guest, TARGET).await;
             let [fd] = guest.opened_fds[..] else { panic!() };
@@ -29510,7 +34480,7 @@ mod inject_fstat_scratch {
     #[tokio::test]
     async fn injected_fstat_restores_nonzero_borrowed_bytes_on_success_and_error() {
         for success in [true, false] {
-            let (_, mut guest) = ScriptedGuest::new(true, false);
+            let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
             guest.zero_on_commit = true;
             for (index, word) in guest.arena.iter_mut().enumerate() {
                 *word = 0xa5a5_a5a5_a5a5_a5a5 ^ index as u64;
@@ -29545,7 +34515,7 @@ mod inject_fstat_scratch {
     #[tokio::test]
     async fn partial_fstat_commit_is_restored_before_the_real_page_fallback() {
         let (fd, inode) = open_file();
-        let (tool, mut guest) = ScriptedGuest::new(false, false);
+        let (tool, mut guest) = ScriptedGuest::<crate::SeededMode>::new(false, false);
         guest.commit_partial = true;
         let original = *guest.arena;
         let result = tool.inject_fstat(&mut guest, fd).await;
@@ -29571,7 +34541,7 @@ mod inject_fstat_scratch {
     #[tokio::test]
     async fn writable_stack_scratch_is_used_while_its_guard_is_live() {
         let (fd, inode) = open_file();
-        let (tool, mut guest) = ScriptedGuest::new(true, false);
+        let (tool, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
 
         let result = tool
             .add_fd(&mut guest, fd, OFlag::O_RDONLY, FdType::Regular)
@@ -29602,7 +34572,7 @@ mod inject_fstat_scratch {
     #[tokio::test]
     async fn faulting_stack_scratch_falls_back_to_a_transient_page() {
         let (fd, inode) = open_file();
-        let (tool, mut guest) = ScriptedGuest::new(false, false);
+        let (tool, mut guest) = ScriptedGuest::<crate::SeededMode>::new(false, false);
 
         let result = tool
             .add_fd(&mut guest, fd, OFlag::O_RDONLY, FdType::Regular)
@@ -29637,7 +34607,7 @@ mod inject_fstat_scratch {
     #[tokio::test]
     async fn descriptor_is_closed_when_no_scratch_can_be_found() {
         let (fd, _) = open_file();
-        let (tool, mut guest) = ScriptedGuest::new(false, true);
+        let (tool, mut guest) = ScriptedGuest::<crate::SeededMode>::new(false, true);
 
         let result = tool
             .add_fd(&mut guest, fd, OFlag::O_RDONLY, FdType::Regular)
@@ -29668,7 +34638,7 @@ mod inject_fstat_scratch {
     #[tokio::test]
     async fn classification_retries_an_interrupted_fstat() {
         let fd = random_device_fd();
-        let (tool, mut guest) = ScriptedGuest::new(true, false);
+        let (tool, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
         guest.config.virtualize_metadata = false;
         guest.fstat_errors = [Errno::ERESTARTSYS, Errno::EINTR].into();
         let classified = tool.opened_random_device(&mut guest, fd, None).await;
@@ -29684,7 +34654,7 @@ mod inject_fstat_scratch {
     #[tokio::test]
     async fn classification_fstat_errors_and_regular_files() {
         let fd = random_device_fd();
-        let (tool, mut guest) = ScriptedGuest::new(true, false);
+        let (tool, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
         guest.fstat_errors = [Errno::EIO].into();
         assert_eq!(
             tool.opened_random_device(&mut guest, fd, None).await,
@@ -29703,7 +34673,7 @@ mod inject_fstat_scratch {
     #[tokio::test]
     async fn classification_falls_back_to_a_transient_page() {
         let fd = random_device_fd();
-        let (tool, mut guest) = ScriptedGuest::new(false, false);
+        let (tool, mut guest) = ScriptedGuest::<crate::SeededMode>::new(false, false);
         let classified = tool.opened_random_device(&mut guest, fd, None).await;
         assert_eq!(unsafe { libc::close(fd) }, 0);
         assert_eq!(classified, Ok(true));
@@ -29715,7 +34685,7 @@ mod inject_fstat_scratch {
     #[tokio::test]
     async fn classification_without_any_buffer_is_a_scratch_failure() {
         let fd = random_device_fd();
-        let (tool, mut guest) = ScriptedGuest::new(false, true);
+        let (tool, mut guest) = ScriptedGuest::<crate::SeededMode>::new(false, true);
         let classified = tool.opened_random_device(&mut guest, fd, None).await;
         assert_eq!(unsafe { libc::close(fd) }, 0);
         assert_eq!(
@@ -29729,7 +34699,7 @@ mod inject_fstat_scratch {
     #[tokio::test]
     async fn unclassified_close_retries_only_a_close_that_never_ran() {
         let (fd, _) = open_file();
-        let (tool, mut guest) = ScriptedGuest::new(true, false);
+        let (tool, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
         guest
             .thread
             .add_fd(fd, OFlag::O_RDONLY, FdType::Regular, None)
@@ -29747,7 +34717,7 @@ mod inject_fstat_scratch {
     async fn unclassified_close_that_ran_is_not_repeated() {
         for errno in [Errno::EINTR, Errno::EIO] {
             let (fd, _) = open_file();
-            let (tool, mut guest) = ScriptedGuest::new(true, false);
+            let (tool, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
             guest
                 .thread
                 .add_fd(fd, OFlag::O_RDONLY, FdType::Regular, None)
@@ -29765,7 +34735,7 @@ mod inject_fstat_scratch {
     async fn unclassified_close_refused_ends_the_run() {
         for errors in [vec![Errno::EBADF], vec![Errno::ERESTARTSYS; 16]] {
             let (fd, _) = open_file();
-            let (tool, mut guest) = ScriptedGuest::new(true, false);
+            let (tool, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
             guest
                 .thread
                 .add_fd(fd, OFlag::O_RDONLY, FdType::Regular, None)
@@ -29791,7 +34761,7 @@ mod inject_fstat_scratch {
     /// this canonicalization, deleted in favour of this one.
     #[test]
     fn canonicalize_statfs_buf_caps_free_counts_and_zeroes_the_fsid() {
-        let (tool, mut guest) = ScriptedGuest::new(false, false);
+        let (tool, mut guest) = ScriptedGuest::<crate::SeededMode>::new(false, false);
         let mut canonical = |mut statfs: libc::statfs| {
             let buffer = AddrMut::from_raw(std::ptr::from_mut(&mut statfs) as usize);
             tool.canonicalize_statfs_buf(&mut guest, buffer).unwrap();
@@ -29854,7 +34824,7 @@ mod inject_fstat_scratch {
             host_pipe_floor(),
             "this host's pipe-max-size is below two pages, so no pipe is pinned"
         );
-        let (_, mut guest) = ScriptedGuest::new(true, false);
+        let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
         guest.config.sequentialize_threads = true;
         guest.unscripted_real = true;
         guest.pipe_pin_errors = errors.iter().copied().collect();
@@ -30120,7 +35090,7 @@ mod inject_fstat_scratch {
             host_pipe_floor(),
             "this host's pipe-max-size is below two pages, so no pipe is pinned"
         );
-        let (_, mut guest) = ScriptedGuest::new(true, false);
+        let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
         guest.config.sequentialize_threads = true;
         guest.config.virtualize_metadata = metadata;
         guest.thread.tool_shares_guest_descriptor_table = shared;
@@ -30186,6 +35156,261 @@ mod inject_fstat_scratch {
         for fd in [fds[0], fds[1], reopened, host_reopen] {
             // SAFETY: the test's own descriptors, each closed once.
             assert_eq!(unsafe { libc::close(fd) }, 0);
+        }
+    }
+
+    /// A pseudoterminal master for a `TIOCGPTPEER` test: `/dev/ptmx` opened
+    /// (without becoming a controlling terminal), granted and unlocked, so
+    /// `TIOCGPTPEER` on it opens the slave.
+    fn pty_master() -> RawFd {
+        // SAFETY: plain libc calls on a descriptor this test owns.
+        unsafe {
+            let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            assert!(
+                master >= 0,
+                "posix_openpt: {}",
+                std::io::Error::last_os_error()
+            );
+            assert_eq!(libc::grantpt(master), 0, "grantpt");
+            assert_eq!(libc::unlockpt(master), 0, "unlockpt");
+            master
+        }
+    }
+
+    /// The guest of a `TIOCGPTPEER` test: real syscalls, so the kernel opens
+    /// the peer and answers its `fstat` and `fcntl`s; metadata virtualized or
+    /// not, as `metadata` says; threads sequentialized, so a pty end is made
+    /// physically nonblocking as in a default run. Returns the tool, the guest,
+    /// and a registered master.
+    fn pty_peer_guest(metadata: bool) -> (Detcore, ScriptedGuest, RawFd) {
+        let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
+        guest.config.sequentialize_threads = true;
+        guest.config.virtualize_metadata = metadata;
+        guest.unscripted_real = true;
+        let tool = <Detcore as Tool>::new(Pid::from_raw(1), &guest.config);
+        let master = pty_master();
+        guest
+            .thread
+            .add_fd(master, OFlag::O_RDWR, FdType::Pty, None)
+            .unwrap();
+        (tool, guest, master)
+    }
+
+    /// The guest's `ioctl(master, TIOCGPTPEER, flags)` as Detcore's syscall
+    /// entry hands it on (`kernel_view_of_call`); `high_bits` spells the
+    /// request with bits the kernel never reads.
+    fn peer_call(master: RawFd, flags: i32, high_bits: bool) -> syscalls::Ioctl {
+        let request = libc::TIOCGPTPEER as usize | if high_bits { 0x1_0000_0000 } else { 0 };
+        let raw = Syscall::from_raw(
+            Sysno::ioctl,
+            syscalls::SyscallArgs::new(master as usize, request, flags as usize, 0, 0, 0),
+        );
+        match kernel_view_of_call(raw) {
+            Syscall::Ioctl(call) => call,
+            other => panic!("not an ioctl: {other:?}"),
+        }
+    }
+
+    /// `TIOCGPTPEER` returns a descriptor the kernel opened in the guest, the
+    /// pseudoterminal's slave (`ptm_open_peer`). `handle_ioctl` registers it
+    /// as the `Pty` end an open of `/dev/pts/N` gives
+    /// (`Detcore::classify_opened_device`): physically nonblocking, with the
+    /// guest's own flags unchanged, and its close-on-exec flag kept, with
+    /// metadata virtualized or not. Unregistered, its first use would answer
+    /// Detcore's EBADF where Linux succeeds
+    /// (https://github.com/rrnewton/hermit/issues/555).
+    /// - With `O_NONBLOCK` asked for, no `fcntl` is injected.
+    /// - The kernel reads only the request register's low 32 bits, so stray
+    ///   high bits still open the peer; through the kernel's view of the call
+    ///   it is the same request, and is registered the same way.
+    /// - An `O_PATH` peer reads nothing and is left unclassified, as an
+    ///   `O_PATH` open is: `Regular`, no `fcntl`.
+    /// - An error registers nothing and keeps the kernel's errno.
+    #[tokio::test]
+    async fn tiocgptpeer_registers_the_peer_as_the_pty_end_an_open_gives() {
+        for metadata in [true, false] {
+            for (flags, high_bits) in [
+                (libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC, false),
+                (libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK, false),
+                (libc::O_RDWR | libc::O_NOCTTY, true),
+            ] {
+                let case = format!("metadata {metadata}, flags {flags:#o}, high bits {high_bits}");
+                let (tool, mut guest, master) = pty_peer_guest(metadata);
+                let call = peer_call(master, flags, high_bits);
+                let peer = tool.handle_ioctl(&mut guest, call).await.unwrap();
+                assert!(peer >= 0, "{case}: TIOCGPTPEER returned {peer}");
+                let peer = peer as RawFd;
+                let asked_nonblocking = flags & libc::O_NONBLOCK != 0;
+                assert_eq!(
+                    guest.thread.with_detfd(peer, |detfd| (
+                        detfd.ty(),
+                        detfd.is_cloexec(),
+                        detfd.status_flags() & libc::O_NONBLOCK != 0,
+                    )),
+                    Ok((FdType::Pty, flags & libc::O_CLOEXEC != 0, asked_nonblocking)),
+                    "{case}: the peer is the registered Pty end, its guest-visible \
+                     flags as asked"
+                );
+                if !asked_nonblocking {
+                    assert_eq!(
+                        guest
+                            .thread
+                            .with_detfd(peer, |detfd| detfd.physically_nonblocking()),
+                        Ok(true),
+                        "{case}: Detcore knows it made the end physically nonblocking"
+                    );
+                }
+                let expected: &[Sysno] = if asked_nonblocking {
+                    &[Sysno::ioctl, Sysno::fstat]
+                } else {
+                    &[Sysno::ioctl, Sysno::fstat, Sysno::fcntl, Sysno::fcntl]
+                };
+                assert_eq!(guest.injected, expected, "{case}");
+                // SAFETY: `peer` is the slave the kernel opened in this process.
+                let kernel_flags = unsafe { libc::fcntl(peer, libc::F_GETFL) };
+                assert!(
+                    kernel_flags >= 0 && kernel_flags & libc::O_NONBLOCK != 0,
+                    "{case}: the kernel's end is nonblocking ({kernel_flags:#o})"
+                );
+                for fd in [peer, master] {
+                    // SAFETY: the test's own descriptors, each closed once.
+                    assert_eq!(unsafe { libc::close(fd) }, 0);
+                }
+            }
+
+            let flags = libc::O_PATH | libc::O_NOCTTY | libc::O_CLOEXEC;
+            let (tool, mut guest, master) = pty_peer_guest(metadata);
+            let peer = tool
+                .handle_ioctl(&mut guest, peer_call(master, flags, false))
+                .await
+                .unwrap() as RawFd;
+            assert_eq!(
+                guest
+                    .thread
+                    .with_detfd(peer, |detfd| (detfd.ty(), detfd.is_cloexec())),
+                Ok((FdType::Regular, true)),
+                "metadata {metadata}: an O_PATH peer is registered unclassified"
+            );
+            let expected: &[Sysno] = if metadata {
+                &[Sysno::ioctl, Sysno::fstat]
+            } else {
+                &[Sysno::ioctl]
+            };
+            assert_eq!(guest.injected, expected, "metadata {metadata}: no fcntl");
+            // SAFETY: `peer` is the descriptor the kernel opened in this process.
+            let kernel_flags = unsafe { libc::fcntl(peer, libc::F_GETFL) };
+            assert!(kernel_flags >= 0 && kernel_flags & libc::O_PATH != 0);
+            for fd in [peer, master] {
+                // SAFETY: the test's own descriptors, each closed once.
+                assert_eq!(unsafe { libc::close(fd) }, 0);
+            }
+        }
+
+        let (tool, mut guest, master) = pty_peer_guest(true);
+        let not_a_master = std::fs::File::open("/dev/null").unwrap().into_raw_fd();
+        guest
+            .thread
+            .add_fd(not_a_master, OFlag::O_RDONLY, FdType::Regular, None)
+            .unwrap();
+        let call = peer_call(not_a_master, libc::O_RDWR | libc::O_NOCTTY, false);
+        assert!(matches!(
+            tool.handle_ioctl(&mut guest, call).await,
+            Err(Error::Errno(Errno::ENOTTY))
+        ));
+        assert_eq!(guest.injected, [Sysno::ioctl], "an error registers nothing");
+        for fd in [not_a_master, master] {
+            // SAFETY: the test's own descriptors, each closed once.
+            assert_eq!(unsafe { libc::close(fd) }, 0);
+        }
+    }
+
+    /// A peer whose `fstat` fails is closed, and the call fails with that
+    /// errno, so the guest never holds a descriptor Detcore did not model
+    /// (review finding): with metadata virtualized the
+    /// registering `fstat` fails (`add_fd_with_stat` closes it); with it off,
+    /// the classifying one does (`unclassified_open_failure`, the same policy
+    /// as an open's).
+    #[tokio::test]
+    async fn a_tiocgptpeer_peer_whose_fstat_fails_is_closed() {
+        for metadata in [true, false] {
+            let (tool, mut guest, master) = pty_peer_guest(metadata);
+            guest.fstat_errors.push_back(Errno::EIO);
+            let call = peer_call(master, libc::O_RDWR | libc::O_NOCTTY, false);
+            assert!(
+                matches!(
+                    tool.handle_ioctl(&mut guest, call).await,
+                    Err(Error::Errno(Errno::EIO))
+                ),
+                "metadata {metadata}: the fstat's errno is the call's"
+            );
+            assert_eq!(
+                guest.injected,
+                [Sysno::ioctl, Sysno::fstat, Sysno::close],
+                "metadata {metadata}"
+            );
+            assert_eq!(
+                guest.closed.len(),
+                1,
+                "metadata {metadata}: the peer is closed"
+            );
+            let peer = guest.closed[0];
+            assert!(
+                guest.thread.with_detfd(peer, |_| ()).is_err(),
+                "metadata {metadata}: Detcore keeps no record of the peer"
+            );
+            // SAFETY: probing a descriptor number this test owns.
+            assert_eq!(unsafe { libc::fcntl(peer, libc::F_GETFD) }, -1);
+            // SAFETY: the test's own descriptor, closed once.
+            assert_eq!(unsafe { libc::close(master) }, 0);
+        }
+    }
+
+    /// Under record and replay a `TIOCGPTPEER` is refused by name before the
+    /// call, in either spelling (review finding): replay
+    /// would return the recorded number without opening any descriptor, so the
+    /// peer could be neither recorded nor registered. A fail-closed run ends
+    /// with a policy refusal that names it; otherwise the guest gets
+    /// `EOPNOTSUPP`, and nothing is injected.
+    #[tokio::test]
+    async fn tiocgptpeer_under_record_and_replay_is_refused_by_name() {
+        use futures::FutureExt;
+        for high_bits in [false, true] {
+            let (_, mut guest, master) = pty_peer_guest(true);
+            guest.config.recordreplay_modes = true;
+            guest.config.panic_on_unsupported_syscalls = false;
+            let tool = <Detcore as Tool>::new(Pid::from_raw(1), &guest.config);
+            let call = peer_call(master, libc::O_RDWR | libc::O_NOCTTY, high_bits);
+            assert!(
+                matches!(
+                    tool.handle_ioctl(&mut guest, call).await,
+                    Err(Error::Errno(Errno::EOPNOTSUPP))
+                ),
+                "high bits {high_bits}: a run that allows unsupported calls gets EOPNOTSUPP"
+            );
+            assert!(
+                guest.injected.is_empty(),
+                "high bits {high_bits}: nothing injected"
+            );
+
+            guest.config.panic_on_unsupported_syscalls = true;
+            guest.config.shutdown_on_unsupported_syscall = true;
+            let tool = <Detcore as Tool>::new(Pid::from_raw(1), &guest.config);
+            let call = peer_call(master, libc::O_RDWR | libc::O_NOCTTY, high_bits);
+            let outcome = std::panic::AssertUnwindSafe(tool.handle_ioctl(&mut guest, call))
+                .catch_unwind()
+                .await;
+            let panic = outcome.expect_err("a fail-closed run must refuse");
+            let message = panic.downcast_ref::<String>().map_or("", String::as_str);
+            assert!(
+                message.contains("PolicyRefusal") && message.contains("TIOCGPTPEER"),
+                "high bits {high_bits}: the refusal names TIOCGPTPEER: {message}"
+            );
+            assert!(
+                guest.injected.is_empty(),
+                "high bits {high_bits}: nothing injected"
+            );
+            // SAFETY: the test's own descriptor, closed once.
+            assert_eq!(unsafe { libc::close(master) }, 0);
         }
     }
 
@@ -30463,6 +35688,483 @@ mod inject_fstat_scratch {
     async fn a_pipe2_whose_write_end_fails_is_refused_on_a_shared_table() {
         refused_pipe2(true, true).await;
     }
+
+    /// `statfs` of a procfs file Detcore renders reports the kernel's mount
+    /// flags for `/proc` in `f_flags`, word 10 of the kernel's 15-word record
+    /// on 64-bit Linux (libc's `statfs` keeps that word private), and zero in
+    /// the four spare words after it.
+    #[test]
+    fn procfs_statfs_keeps_the_kernels_mount_flags() {
+        let mut kernel = [0_u64; 15];
+        // SAFETY: the path is NUL-terminated, and `kernel` is writable and as
+        // large as the kernel's record.
+        let result =
+            unsafe { libc::syscall(libc::SYS_statfs, c"/proc".as_ptr(), kernel.as_mut_ptr()) };
+        assert_eq!(result, 0, "statfs(/proc)");
+        // Linux sets ST_VALID (0x20) in every f_flags it reports, so the word
+        // under test is never zero.
+        assert_ne!(kernel[10] & 0x20, 0, "ST_VALID is set");
+
+        let (tool, mut guest) = ScriptedGuest::<crate::SeededMode>::new(false, false);
+        let mut written = [0_u64; 15];
+        let buffer = AddrMut::from_raw(written.as_mut_ptr() as usize);
+        tool.write_procfs_statfs(&mut guest, buffer).unwrap();
+        assert_eq!(written[10], kernel[10], "f_flags is the kernel's");
+        assert_eq!(written[11..], [0; 4], "the spare words are zero");
+    }
+    /// The buffer `capture_procfs_in_mapping` reads a procfs file through.
+    const LOCKS_CAPTURE_CHUNK: usize = 64 * 1024;
+
+    /// The real `drain_procfs` of a `/proc/locks` descriptor, driven as
+    /// `snapshot_procfs` drives it, over `host`; the host afterwards.
+    async fn capture_locks(host: ScriptedLocksHost) -> (Result<Vec<u8>, Error>, ScriptedLocksHost) {
+        let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
+        guest.locks_host = Some(host);
+        guest.config.panic_on_unsupported_syscalls = true;
+        guest.config.exit_on_unsupported_syscall = true;
+        let tool = <Detcore as Tool>::new(Pid::from_raw(1), &guest.config);
+        let mut scratch = vec![0_u8; LOCKS_CAPTURE_CHUNK];
+        let buffer = AddrMut::<u8>::from_raw(scratch.as_mut_ptr() as usize).unwrap();
+        let call = syscalls::Read::new()
+            .with_fd(3)
+            .with_buf(Some(buffer))
+            .with_len(LOCKS_CAPTURE_CHUNK);
+        let captured = tool
+            .drain_procfs(&mut guest, call, buffer, LOCKS_CAPTURE_CHUNK, true)
+            .await;
+        (captured, guest.locks_host.take().unwrap())
+    }
+
+    /// What a capture of a `/proc/locks` descriptor came to, with the refusals
+    /// it reported.
+    struct Outcome {
+        captured: Result<Vec<u8>, Error>,
+        host: ScriptedLocksHost,
+        /// The message of every refusal reported while it ran, in order: the
+        /// text that the log and stderr carry, read where it is reported
+        /// (`helpers::REFUSAL_MESSAGES`) and not back from the log through a
+        /// subscriber of this thread, which can miss an event if another test
+        /// is the first to log at the same callsite.
+        refusals: Vec<String>,
+    }
+
+    /// `capture_locks` for a guest whose policy is set as the test says: where
+    /// `fail_closed` a refusal ends the run (`Error::Tool`), where not the
+    /// read fails with `EOPNOTSUPP` and the refusal is reported to the global
+    /// state; `replaying` is as the guest was started with it.
+    async fn capture_locks_as(
+        host: ScriptedLocksHost,
+        replaying: bool,
+        fail_closed: bool,
+    ) -> Outcome {
+        crate::syscalls::helpers::REFUSAL_MESSAGES.with(|messages| messages.borrow_mut().clear());
+        let (_, mut guest) = ScriptedGuest::<crate::SeededMode>::new(true, false);
+        guest.locks_host = Some(host);
+        guest.config.panic_on_unsupported_syscalls = fail_closed;
+        guest.config.exit_on_unsupported_syscall = fail_closed;
+        guest.config.replaying = replaying;
+        let tool = <Detcore as Tool>::new(Pid::from_raw(1), &guest.config);
+        let mut scratch = vec![0_u8; LOCKS_CAPTURE_CHUNK];
+        let buffer = AddrMut::<u8>::from_raw(scratch.as_mut_ptr() as usize).unwrap();
+        let call = syscalls::Read::new()
+            .with_fd(3)
+            .with_buf(Some(buffer))
+            .with_len(LOCKS_CAPTURE_CHUNK);
+        let captured = tool
+            .drain_procfs(&mut guest, call, buffer, LOCKS_CAPTURE_CHUNK, true)
+            .await;
+        let refusals = crate::syscalls::helpers::REFUSAL_MESSAGES
+            .with(|messages| std::mem::take(&mut *messages.borrow_mut()));
+        Outcome {
+            captured,
+            host: guest.locks_host.take().unwrap(),
+            refusals,
+        }
+    }
+
+    /// Whether `captured` is a refusal that ends the run
+    /// (`UnsupportedSyscallError`).
+    fn ends_the_run(captured: &Result<Vec<u8>, Error>) -> bool {
+        matches!(captured, Err(Error::Tool(error))
+            if error.downcast_ref::<crate::UnsupportedSyscallError>().is_some())
+    }
+
+    /// Whether the capture reported one refusal of the read whose reason holds
+    /// every one of `words`.
+    fn refused_with(outcome: &Outcome, words: &[&str]) -> bool {
+        outcome.refusals.iter().any(|message| {
+            message.contains("read refused: /proc/locks")
+                && words.iter().all(|word| message.contains(word))
+        })
+    }
+
+    /// How `rows` differ from `list`, as multisets of lines: the lines `rows`
+    /// shows more often than `list` does (repeats) and those it shows less
+    /// often (skips).
+    fn how_it_differs(rows: &[String], list: &[String]) -> String {
+        let count = |lines: &[String]| {
+            let mut counts = std::collections::BTreeMap::<String, i64>::new();
+            for line in lines {
+                *counts.entry(line.clone()).or_default() += 1;
+            }
+            counts
+        };
+        let (shown, held) = (count(rows), count(list));
+        let (mut repeated, mut skipped) = (Vec::new(), Vec::new());
+        for line in shown.keys().chain(held.keys()) {
+            let (shown, held) = (shown.get(line), held.get(line));
+            match shown.copied().unwrap_or(0) - held.copied().unwrap_or(0) {
+                0 => {}
+                extra if extra > 0 => repeated.push(format!("{line} (x{extra} more)")),
+                lacking => skipped.push(format!("{line} (x{} fewer)", -lacking)),
+            }
+        }
+        repeated.dedup();
+        skipped.dedup();
+        format!(
+            "{} lines against {}; repeated: {repeated:?}; skipped: {skipped:?}",
+            rows.len(),
+            list.len()
+        )
+    }
+
+    /// A host that takes a lock ahead of the walk, or releases one, between
+    /// the reads of a capture that needs two walks: the second walk restarts
+    /// at the position the first stopped at, in the changed list, so it prints
+    /// the first walk's last record again, or skips one. The capture must be
+    /// the host's list as it was at one moment, here as it is after the change,
+    /// which every later walk sees whole.
+    async fn capture_across_a_host_change(change: HostChange) {
+        let before = seen_locks(130);
+        let mut after = before.clone();
+        change.apply(&mut after);
+        // Read 0 is the first walk, read 1 the second, read 2 the one that
+        // returns 0; the host changes its list before the second walk.
+        let host = ScriptedLocksHost::new(before).change_before_read(1, change);
+        let (captured, host) = capture_locks(host).await;
+        let rows = captured_lines(&captured.expect("the capture is served"));
+        let after = printed_lines(&after);
+        assert_eq!(
+            rows,
+            after,
+            "the capture is not the host's list at any one moment: {}",
+            how_it_differs(&rows, &after)
+        );
+        // The first pass is unstable, the second is the list, the third agrees.
+        assert_eq!(host.rewinds, 2, "passes taken: {}", host.rewinds + 1);
+    }
+
+    #[tokio::test]
+    async fn a_lock_the_host_takes_between_reads_does_not_repeat_a_row() {
+        capture_across_a_host_change(HostChange::Insert(0, HostLock::seen(9001))).await;
+    }
+
+    #[tokio::test]
+    async fn a_lock_the_host_releases_between_reads_does_not_skip_a_row() {
+        capture_across_a_host_change(HostChange::Remove(0)).await;
+    }
+
+    /// A capture one walk holds is one snapshot already: it is read once, and
+    /// the read that returns 0 after it is the only other.
+    #[tokio::test]
+    async fn a_capture_of_one_walk_is_read_once() {
+        let list = seen_locks(40);
+        let (captured, host) = capture_locks(ScriptedLocksHost::new(list.clone())).await;
+        let rows = captured_lines(&captured.expect("the capture is served"));
+        assert_eq!(rows, printed_lines(&list));
+        assert_eq!((host.reads, host.rewinds), (2, 0));
+    }
+
+    /// The closing read of a capture one walk holds restarts the walk at the
+    /// position that walk stopped at: a lock the host took ahead of it makes
+    /// the closing read print the last record again. Whichever walks the
+    /// capture takes, it shows no repeat, and shows the list as of one moment.
+    #[tokio::test]
+    async fn a_lock_the_host_takes_before_the_closing_read_shows_no_repeat() {
+        let before = seen_locks(3);
+        let taken = HostChange::Insert(0, HostLock::seen(9001));
+        let mut after = before.clone();
+        taken.apply(&mut after);
+        let host = ScriptedLocksHost::new(before.clone()).change_before_read(1, taken);
+        let (captured, _) = capture_locks(host).await;
+        let rows = captured_lines(&captured.expect("the capture is served"));
+        let (before, after) = (printed_lines(&before), printed_lines(&after));
+        assert!(
+            rows == before || rows == after,
+            "the capture is not the list at any one moment: {}",
+            how_it_differs(&rows, &after)
+        );
+    }
+
+    /// With no host changes, a capture that needs two walks is taken twice
+    /// and the passes agree: that is what settles it.
+    #[tokio::test]
+    async fn two_agreeing_passes_over_a_quiet_host_settle_a_capture() {
+        let list = seen_locks(130);
+        let (captured, host) = capture_locks(ScriptedLocksHost::new(list.clone())).await;
+        let rows = captured_lines(&captured.expect("the capture is served"));
+        assert_eq!(rows, printed_lines(&list));
+        // Two walks and the read that returns 0, twice.
+        assert_eq!((host.reads, host.rewinds), (6, 1));
+        // Passes that say the same lines need no decision on whose rows the
+        // pass before it showed; the pass that stands is asked about once, for
+        // a row shown twice.
+        assert_eq!(host.queries.load(Ordering::SeqCst), 1);
+    }
+
+    /// Linux numbers a record by its position among every lock the host
+    /// holds, those of other PID namespaces included, so a lock another
+    /// namespace takes between two passes renumbers the lines of locks that
+    /// did not change. The passes agree on what they say.
+    #[tokio::test]
+    async fn a_hidden_lock_that_renumbers_the_lines_does_not_unsettle_a_capture() {
+        let list = seen_locks(130);
+        // Pass 1 is reads 0 to 2; the lock appears before pass 2's first read.
+        let host = ScriptedLocksHost::new(list.clone())
+            .change_before_read(3, HostChange::Insert(0, HostLock::hidden(9002)));
+        let (captured, host) = capture_locks(host).await;
+        let rows = captured_lines(&captured.expect("the capture is served"));
+        assert_eq!(rows, printed_lines(&list));
+        assert_eq!((host.reads, host.rewinds), (6, 1));
+        assert_eq!(host.queries.load(Ordering::SeqCst), 1);
+    }
+
+    /// The kernel lists the locks of other processes too: an OFD lock has no
+    /// owning task, so it prints in every PID namespace, and Detcore drops
+    /// every row the guest does not own after the capture. A host that keeps
+    /// taking such locks makes every pass say more than the pass before it
+    /// while no row of the guest's moves. The capture must not be refused for
+    /// that: what decides is the guest's rows, which every pass shows the
+    /// same.
+    #[tokio::test]
+    async fn locks_of_other_processes_that_keep_changing_do_not_unsettle_a_capture() {
+        let guest = seen_locks(130);
+        let mut host = ScriptedLocksHost::new(guest.clone());
+        // Ten passes of changes, two more than the eight after which a
+        // capture that never settles is refused; a capture that is served
+        // after two passes does not depend on that number.
+        for pass in 0..10 {
+            // Each pass takes three reads. Before the second, the host takes
+            // one more lock at the end of its list, past every position that
+            // a walk restarts at, so no row of the guest's repeats or goes.
+            host = host.change_before_read(
+                3 * pass + 1,
+                HostChange::Insert(130 + pass, HostLock::foreign(9100 + pass as u64)),
+            );
+        }
+        let (captured, host) = capture_locks(host).await;
+        let capture = match captured {
+            Ok(capture) => capture,
+            Err(error) => panic!(
+                "the read was refused, though no row of the guest's list ever changed: {error:?}"
+            ),
+        };
+        let owned = captured_lines(&capture)
+            .into_iter()
+            .filter(|line| line.contains(" WRITE 1 "))
+            .collect::<Vec<_>>();
+        assert_eq!(owned, printed_lines(&guest));
+        // The second pass differs from the first in the rows of other
+        // processes alone, so two passes settle it, and each was asked about.
+        assert_eq!(host.rewinds, 1, "passes taken: {}", host.rewinds + 1);
+        assert_eq!(host.queries.load(Ordering::SeqCst), 2);
+    }
+
+    /// Where the lock ledger cannot decide which rows the guest owns, a pass
+    /// of several reads cannot be checked against the pass before it. The
+    /// capture is refused by name, with the ledger's reason, where it stands:
+    /// served for its caller to decide again, it would show the guest a pass
+    /// that nothing checked whenever the caller's question, asked later, was
+    /// answered where this one was not.
+    #[tokio::test]
+    async fn a_ledger_that_cannot_decide_gets_the_read_refused_with_its_reason() {
+        let host = ScriptedLocksHost::new(seen_locks(130))
+            .change_before_read(4, HostChange::Insert(130, HostLock::foreign(9100)))
+            .with_an_undecided_ledger("a description's locks are not known");
+        let outcome = capture_locks_as(host, false, true).await;
+        assert!(
+            ends_the_run(&outcome.captured),
+            "the capture was served: {:?}",
+            outcome
+                .captured
+                .as_ref()
+                .map(|capture| capture_line_count(capture))
+        );
+        assert!(
+            refused_with(&outcome, &["a description's locks are not known", "pass 2"]),
+            "{:?}",
+            outcome.refusals
+        );
+        // The second pass was the one that could not be checked, and the
+        // ledger was asked once.
+        assert_eq!(outcome.host.rewinds, 1);
+        assert_eq!(outcome.host.queries.load(Ordering::SeqCst), 1);
+    }
+
+    /// A pass that stands has been confirmed by the pass before it. Where the
+    /// ledger can decide the pass but not the pass before it, nothing confirms
+    /// the pass: the file is read again, and the pass after it is compared
+    /// with it.
+    #[tokio::test]
+    async fn a_pass_that_nothing_confirms_is_read_again() {
+        // Pass 2 differs from pass 1 in another process's row alone. The
+        // ledger answers the question about pass 2, the first, and cannot
+        // answer the one about pass 1, the second.
+        let host = ScriptedLocksHost::new(seen_locks(130))
+            .change_before_read(4, HostChange::Insert(130, HostLock::foreign(9100)))
+            .with_an_undecided_query(1, "a description's locks are not known");
+        let (captured, host) = capture_locks(host).await;
+        let capture = captured.expect("the capture is served");
+        assert_eq!(captured_lines(&capture).len(), 131);
+        // Pass 3 says what pass 2 said, so it stands after one question more,
+        // about a row it shows twice.
+        assert_eq!(host.rewinds, 2, "passes taken: {}", host.rewinds + 1);
+        assert_eq!(host.queries.load(Ordering::SeqCst), 3);
+    }
+
+    /// Two passes can agree on a list that never was. `locks_start` holds the
+    /// lock lists still for the length of one read, so a lock operation that
+    /// another process attempts while a read runs waits for it to end and
+    /// completes in the gap before the next read: the host's changes fall on
+    /// the boundaries between our own reads, and a host that does the same in
+    /// two passes in a row shows both passes the same repeat. (A hand run of a
+    /// guest holding 300 locks, 3000 reads, saw it once: two rows shown twice
+    /// and one missing, in two passes that agreed.) A row of the guest's that
+    /// a pass shows twice is what a lock taken ahead of the stop position
+    /// prints, so such a pass never stands, however many passes show it.
+    #[tokio::test]
+    async fn two_passes_that_show_the_same_repeat_do_not_settle_a_capture() {
+        let list = seen_locks(130);
+        let taken = HostChange::Insert(0, HostLock::seen(9001));
+        let mut after = list.clone();
+        taken.apply(&mut after);
+        // Pass 1 is reads 0 to 2, pass 2 reads 3 to 5. The host takes a lock
+        // ahead of the walk before the second read of pass 1, releases it
+        // before pass 2 begins, and takes it again before the second read of
+        // pass 2: both passes print the same record twice, and say the same
+        // lines. From then on the list is `after`, which every walk sees whole.
+        let host = ScriptedLocksHost::new(list)
+            .change_before_read(1, taken.clone())
+            .change_before_read(3, HostChange::Remove(0))
+            .change_before_read(4, taken);
+        let (captured, host) = capture_locks(host).await;
+        let rows = captured_lines(&captured.expect("the capture is served"));
+        let after = printed_lines(&after);
+        assert_eq!(
+            rows,
+            after,
+            "the capture is not the host's list at any one moment: {}",
+            how_it_differs(&rows, &after)
+        );
+        // Passes 1 and 2 agree on a repeat and do not stand; pass 3 is the
+        // list and differs from pass 2; pass 4 agrees with pass 3.
+        assert_eq!(host.rewinds, 3, "passes taken: {}", host.rewinds + 1);
+    }
+
+    /// A list that natively shows a row of the guest's twice looks, in a
+    /// capture of several reads, like a list with a repeat in it, and nothing
+    /// in its bytes tells them apart. No pass of it stands, and the read is
+    /// refused by name after `LOCKS_CAPTURE_PASSES` passes, where it would
+    /// otherwise be shown with a repeat that the host may have caused. The
+    /// refusal says that no pass could be confirmed, not that a pass is wrong:
+    /// the native repeat is in every pass, and each pass may be a true snapshot
+    /// of the list.
+    #[tokio::test]
+    async fn a_list_that_natively_shows_a_row_of_the_guest_twice_is_refused_by_name() {
+        let mut list = seen_locks(130);
+        list.insert(61, list[60].clone());
+        let (captured, host) = capture_locks(ScriptedLocksHost::new(list)).await;
+        match captured {
+            Err(Error::Tool(error)) => assert!(
+                error
+                    .downcast_ref::<crate::UnsupportedSyscallError>()
+                    .is_some(),
+                "{error:?}"
+            ),
+            other => panic!(
+                "the read was not refused; the capture served {} lines: {:?}",
+                other
+                    .as_ref()
+                    .map_or(0, |capture| capture_line_count(capture)),
+                other.as_ref().err()
+            ),
+        }
+        // Eight passes, so seven rewinds: the number is written out here, so
+        // that a change of the limit shows in this test.
+        assert_eq!(host.rewinds, 7, "passes taken: {}", host.rewinds + 1);
+    }
+
+    /// A host that changes its list during every pass never gives a capture
+    /// two passes that agree: the read is refused by name, after
+    /// `LOCKS_CAPTURE_PASSES` passes, rather than shown a repeat or a skip.
+    #[tokio::test]
+    async fn a_host_that_never_holds_still_gets_the_read_refused() {
+        let mut host = ScriptedLocksHost::new(seen_locks(130));
+        // Ten passes of changes: more than the eight that are taken.
+        for pass in 0..10 {
+            // Each pass takes three reads; the change falls before the second.
+            host = host.change_before_read(
+                3 * pass + 1,
+                HostChange::Insert(0, HostLock::seen(9100 + pass as u64)),
+            );
+        }
+        let (captured, host) = capture_locks(host).await;
+        match captured {
+            Err(Error::Tool(error)) => assert!(
+                error
+                    .downcast_ref::<crate::UnsupportedSyscallError>()
+                    .is_some(),
+                "{error:?}"
+            ),
+            other => panic!(
+                "the read was not refused; the capture served {} lines: {:?}",
+                other
+                    .as_ref()
+                    .map_or(0, |capture| capture_line_count(capture)),
+                other.as_ref().err()
+            ),
+        }
+        // Eight passes, so seven rewinds: the number is written out here, so
+        // that a change of the limit shows in this test.
+        assert_eq!(host.rewinds, 7, "passes taken: {}", host.rewinds + 1);
+    }
+
+    fn capture_line_count(capture: &[u8]) -> usize {
+        captured_lines(capture).len()
+    }
+
+    /// A capture of several walks is read again to show that no lock moved
+    /// between its reads. On a descriptor that cannot seek back to offset 0
+    /// the second pass would read from the end of the file and show nothing,
+    /// so the read is refused by name instead; a capture of one walk needs no
+    /// second pass, and is served.
+    #[tokio::test]
+    async fn a_capture_of_several_walks_on_a_descriptor_that_cannot_seek_is_refused() {
+        let (captured, host) =
+            capture_locks(ScriptedLocksHost::new(seen_locks(130)).without_seek()).await;
+        match captured {
+            Err(Error::Tool(error)) => assert!(
+                error
+                    .downcast_ref::<crate::UnsupportedSyscallError>()
+                    .is_some(),
+                "{error:?}"
+            ),
+            other => panic!(
+                "the read was not refused; the capture served {} lines",
+                other
+                    .as_ref()
+                    .map_or(0, |capture| capture_line_count(capture))
+            ),
+        }
+        assert_eq!(host.rewinds, 0);
+        let list = seen_locks(40);
+        let (captured, _) =
+            capture_locks(ScriptedLocksHost::new(list.clone()).without_seek()).await;
+        let rows = captured_lines(&captured.expect("the capture is served"));
+        assert_eq!(rows, printed_lines(&list));
+    }
+
+    mod locks_tests;
 }
 
 #[cfg(test)]
@@ -31006,8 +36708,8 @@ mod serving_kernel_protection_key_tests {
                 (Err(Errno::ENOSYS), None),
                 (Err(Errno::EINTR), None),
             ] {
-                let tool = crate::syscall_hot_path_tests::detcore::<NoopTool>();
-                let mut guest = InjectGuest::<NoopTool>::new(reply);
+                let tool = crate::syscall_hot_path_tests::detcore::<crate::SeededMode<NoopTool>>();
+                let mut guest = InjectGuest::<crate::SeededMode>::new(reply);
                 let asked = tool
                     .serving_kernel_enables_protection_keys(&mut guest)
                     .await;
@@ -31039,8 +36741,8 @@ mod nofile_tests {
     /// below every host limit, so only the virtual limit can refuse.
     const LIMIT: u64 = 16;
 
-    fn limited(reply: Result<i64, Errno>) -> InjectGuest<NoopTool> {
-        let mut guest = InjectGuest::<NoopTool>::new(reply);
+    fn limited(reply: Result<i64, Errno>) -> InjectGuest<crate::SeededMode> {
+        let mut guest = InjectGuest::<crate::SeededMode>::new(reply);
         guest
             .thread_state_mut()
             .resource_limits
@@ -31076,7 +36778,7 @@ mod nofile_tests {
     #[test]
     fn nofile_dup2_at_the_virtual_limit_is_ebadf_without_the_kernel() {
         futures::executor::block_on(async {
-            let tool = crate::syscall_hot_path_tests::detcore::<NoopTool>();
+            let tool = crate::syscall_hot_path_tests::detcore::<crate::SeededMode<NoopTool>>();
             let mut guest = limited(Err(Errno::EBADF));
             let call = reverie::syscalls::Dup2::new()
                 .with_oldfd(3)
@@ -31125,7 +36827,7 @@ mod nofile_tests {
     #[test]
     fn nofile_dup3_at_the_virtual_limit_keeps_linux_order() {
         futures::executor::block_on(async {
-            let tool = crate::syscall_hot_path_tests::detcore::<NoopTool>();
+            let tool = crate::syscall_hot_path_tests::detcore::<crate::SeededMode<NoopTool>>();
             for (name, oldfd, flags, expected) in [
                 ("at the limit", 3, nix::fcntl::OFlag::empty(), Errno::EBADF),
                 (
@@ -31201,7 +36903,7 @@ mod nofile_tests {
     #[test]
     fn nofile_fcntl_dupfd_at_the_virtual_limit_is_einval_after_ebadf() {
         futures::executor::block_on(async {
-            let tool = crate::syscall_hot_path_tests::detcore::<NoopTool>();
+            let tool = crate::syscall_hot_path_tests::detcore::<crate::SeededMode<NoopTool>>();
             // (name, cmd, fd, runtime-owned, kernel answer, expected, the
             // one forwarded command, if any)
             for (name, cmd, fd, runtime, reply, expected, forwarded) in [
@@ -31292,5 +36994,77 @@ mod nofile_tests {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod id_map_link_numbers_tests {
+    use std::sync::atomic::Ordering;
+
+    use reverie::BackendCapabilities;
+    use reverie::Guest;
+
+    use crate::record_or_replay::NoopTool;
+    use crate::syscall_hot_path_tests::InjectGuest;
+    use crate::syscall_hot_path_tests::detcore;
+
+    /// `Detcore::link_numbers_are_detcores` for `guest`, by a tool whose run
+    /// uses `backend`.
+    fn are_detcores(
+        backend: BackendCapabilities,
+        guest: &InjectGuest<crate::SeededMode<NoopTool>>,
+    ) -> bool {
+        let mut tool = detcore::<crate::SeededMode<NoopTool>>();
+        tool.cfg.backend = backend;
+        tool.link_numbers_are_detcores(guest)
+    }
+
+    /// The check of an id map's open against its descriptor's link
+    /// (`Detcore::handle_openat`) judges a link only where its task numbers
+    /// are Detcore's (`Detcore::link_numbers_are_detcores`): where the guest's
+    /// thread ids name host tasks (ptrace), whose procfs numbers tasks as
+    /// Detcore does, in a nested PID namespace too; and where a backend
+    /// registered the thread's kernel ids (DBT) only while Detcore translates
+    /// them (`Detcore::translates_procfs_numbers`). In a nested PID namespace
+    /// or after a `chroot` there, the link's numbers are the kernel's,
+    /// untranslated: no fact, so the check is skipped and the spelling's
+    /// classification stands.
+    #[test]
+    fn a_link_in_kernel_numbers_detcore_does_not_translate_is_no_fact() {
+        // ptrace: Detcore's, in a nested PID namespace too, whose procfs
+        // mount is the container's.
+        let mut guest = InjectGuest::<crate::SeededMode<NoopTool>>::new(Ok(0));
+        assert!(are_detcores(BackendCapabilities::PTRACE, &guest));
+        guest.thread_state_mut().nested_pid_namespace = true;
+        assert!(are_detcores(BackendCapabilities::PTRACE, &guest));
+        // DBT: Detcore's once translated, the kernel's in a nested PID
+        // namespace and after a `chroot`.
+        let mut guest = InjectGuest::<crate::SeededMode<NoopTool>>::new(Ok(0));
+        guest.thread_state_mut().physical_tid = Some(4343);
+        assert!(are_detcores(BackendCapabilities::DBT, &guest));
+        guest.thread_state_mut().nested_pid_namespace = true;
+        assert!(!are_detcores(BackendCapabilities::DBT, &guest));
+        guest.thread_state_mut().nested_pid_namespace = false;
+        guest
+            .thread_state()
+            .changed_root
+            .store(true, Ordering::SeqCst);
+        assert!(!are_detcores(BackendCapabilities::DBT, &guest));
+    }
+
+    /// A backend that owns process signal control because its guest threads
+    /// are not host tasks (KVM: `provides_process_signal_control`), which
+    /// registers no kernel ids for them and whose numbers Detcore does not
+    /// translate: its links' task numbers are not Detcore's, so a link of a
+    /// descriptor there is no trusted fact, the check is skipped, and the
+    /// spelling's classification stands, in a nested PID namespace or not.
+    #[test]
+    fn a_kvm_shaped_link_is_no_trusted_fact() {
+        const { assert!(BackendCapabilities::KVM.provides_process_signal_control) };
+        let mut guest = InjectGuest::<crate::SeededMode<NoopTool>>::new(Ok(0));
+        assert_eq!(guest.thread_state().physical_tid, None);
+        assert!(!are_detcores(BackendCapabilities::KVM, &guest));
+        guest.thread_state_mut().nested_pid_namespace = true;
+        assert!(!are_detcores(BackendCapabilities::KVM, &guest));
     }
 }

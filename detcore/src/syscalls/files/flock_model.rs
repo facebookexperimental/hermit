@@ -80,13 +80,14 @@ use crate::procfs::locks::FlockPoll;
 use crate::procfs::locks::FlockRequest;
 use crate::procfs::locks::WAITER_DESCRIPTOR_GONE_REFUSAL;
 use crate::procfs_inode;
-use crate::record_or_replay::RecordOrReplay;
 use crate::resources::Permission;
 use crate::resources::ResourceID;
 use crate::resources::Resources;
+use crate::run_mode::RunMode;
 use crate::syscalls::helpers::NonblockableSyscall;
 use crate::types::DetPid;
 use crate::types::OpenFileId;
+use crate::r#unsafe::GuestCopies;
 
 /// `LOCK_MAND`, which Linux ignores, answering 0 before it looks at anything
 /// else (`sys_flock`).
@@ -280,7 +281,7 @@ pub(crate) enum FlockRoute {
 /// is never made nonblocking.
 #[async_trait]
 impl NonblockableSyscall for syscalls::Flock {
-    async fn into_nonblocking<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    async fn into_nonblocking<T: RunMode, G: Guest<Detcore<T>>>(
         self,
         _guest: &mut G,
     ) -> (Self, Option<<G::Stack as Stack>::StackGuard>) {
@@ -292,7 +293,7 @@ impl NonblockableSyscall for syscalls::Flock {
     }
 }
 
-impl<T: RecordOrReplay> Detcore<T> {
+impl<T: RunMode> Detcore<T> {
     /// Whether this backend's guest descriptors are host descriptions with
     /// the guest's own lifetime, on which Detcore mirrors its decisions and
     /// the kernel can decide a file the model leaves: wherever guest threads
@@ -536,7 +537,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         let f_type = answer.and_then(|_| {
             guest
                 .memory()
-                .read_value(buf)
+                .read_plain(buf)
                 .map(|statfs: libc::statfs| statfs.f_type as i64)
         });
         let restored = guest.memory().write_exact(buf.cast(), &saved);
@@ -602,9 +603,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         let mirror = call.with_fd(fd).with_operation(operation);
         let result = if mode.is_some() && !lagging.is_empty() {
             self.flock_mirror_after_teardown(guest, mirror, lagging)
-                .await
+                .await?
         } else {
-            self.flock_mirror_attempt(guest, mirror).await
+            self.flock_mirror_attempt(guest, mirror).await?
         };
         let reason = match result {
             Ok(_) => {
@@ -712,20 +713,21 @@ impl<T: RecordOrReplay> Detcore<T> {
     }
 
     /// One mirror, through the recording, made again while a signal stops it
-    /// before it runs: every attempt is an event, so replay makes as many.
+    /// before it runs: every attempt is an event, so replay makes as many. A
+    /// failure of the record/replay tool itself is the outer error.
     async fn flock_mirror_attempt<G: Guest<Self>>(
         &self,
         guest: &mut G,
         mirror: syscalls::Flock,
-    ) -> Result<i64, Errno> {
+    ) -> Result<Result<i64, Errno>, Error> {
         let mut last = Errno::ERESTARTSYS;
         for _ in 0..64 {
-            match self.record_or_replay(guest, mirror).await {
+            match self.record_or_replay_or_tool_failure(guest, mirror).await? {
                 Err(errno @ (Errno::EINTR | Errno::ERESTARTSYS)) => last = errno,
-                answer => return answer,
+                answer => return Ok(answer),
             }
         }
-        Err(last)
+        Ok(Err(last))
     }
 
     /// A grant's mirror while processes whose exit released a lock on the
@@ -756,7 +758,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         mirror: syscalls::Flock,
         lagging: Vec<DetPid>,
-    ) -> Result<i64, Errno> {
+    ) -> Result<Result<i64, Errno>, Error> {
         // The backends that report each host teardown to the ledger
         // (`GlobalTool::on_backend_process_exited`, `LockLedger::flock_torn_down`).
         // SaBRe's ptrace supervisor reports physical exits to the scheduler
@@ -779,7 +781,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     wait.after_pending(pending, Instant::now())
                 }
                 TeardownStep::Attempt => {
-                    let answer = self.flock_mirror_attempt(guest, mirror).await;
+                    let answer = self.flock_mirror_attempt(guest, mirror).await?;
                     wait.after_attempt(answer, Instant::now())
                 }
                 TeardownStep::Pause => {
@@ -810,7 +812,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 "retried mirror"
             }
         );
-        answer
+        Ok(answer)
     }
 
     /// A blocking `call` the model queued: it waits in Detcore's schedule as

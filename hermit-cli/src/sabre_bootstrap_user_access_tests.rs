@@ -150,17 +150,35 @@ struct ErrorAfterEffects {
     calls: Vec<usize>,
 }
 impl MemoryAccess for &mut ErrorAfterEffects {
+    const NUMERIC_VECTORED: bool = true;
+
     fn read_vectored(
         &self,
-        _: &[IoSlice],
+        read_from: &[IoSlice],
+        write_to: &mut [IoSliceMut],
+    ) -> std::result::Result<usize, Errno> {
+        reverie::syscalls::read_vectored_by_number(self, read_from, write_to)
+    }
+
+    fn write_vectored(
+        &mut self,
+        read_from: &[IoSlice],
+        write_to: &mut [IoSliceMut],
+    ) -> std::result::Result<usize, Errno> {
+        reverie::syscalls::write_vectored_by_number(self, read_from, write_to)
+    }
+
+    fn read_remote_vectored(
+        &self,
+        _: &[RemoteIoVec],
         _: &mut [IoSliceMut],
     ) -> std::result::Result<usize, Errno> {
         panic!("random adapter must not read guest memory")
     }
-    fn write_vectored(
+    fn write_remote_vectored(
         &mut self,
         _: &[IoSlice],
-        _: &mut [IoSliceMut],
+        _: &[RemoteIoVec],
     ) -> std::result::Result<usize, Errno> {
         panic!("random adapter must use the explicit user-access copy")
     }

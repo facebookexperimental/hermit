@@ -143,13 +143,15 @@ const EXEMPT_FILES: [(&str, &str); 1] = [(
      see task do_not_flip_stress. Exempt at file level so the file is never edited.",
 )];
 
-/// Measured after classifying the five newer CLI sites and the LiteInst
-/// clone-boundary assertion: 12 undeclared sites remain.
-///
-/// ⚠️ This is a RATCHET, not a target. It may only go down. Lowering it is the
-/// migration: give each site an `EXIT-CLASS:` or a typed `ExpectedExit`, and for a
-/// hermit-chosen value use `HERMIT_INTERNAL_FAILURE_EXIT` rather than `125`.
-const BASELINE: usize = 12;
+// There is deliberately no baseline constant here. The migration this
+// checker ratcheted down is finished: the tree has no undeclared sites,
+// so zero debt is structural rather than a number someone could raise.
+// `gate_refusal` refuses every site the scan finds, by name, and the
+// only way past it is to declare the site with an `EXIT-CLASS:` or a
+// typed `ExpectedExit`, using `HERMIT_INTERNAL_FAILURE_EXIT` rather
+// than `125` for a hermit-chosen value. A numeric allowance at zero
+// would also be dead code: no count can fall below it, which clippy
+// rightly refuses.
 
 const REQUIRED_SCAN_ROOTS: [&str; 3] = ["hermit-cli/tests", "detcore/tests", "tests"];
 
@@ -259,7 +261,7 @@ fn scan(files: &[String]) -> Result<Vec<Site>, String> {
 
 /// The matcher itself, over (path, contents), so it can be exercised on fixtures.
 ///
-/// ⚠️ THE SEAM EXISTS SO THE TESTS CAN SEE NARROWING. This ratchet reports a
+/// ⚠️ THE SEAM EXISTS SO THE TESTS CAN SEE NARROWING. This gate reports a
 /// COUNT, and a count going down is ambiguous: sites were declared, or the
 /// matcher stopped seeing them. Those are opposite facts and the number cannot
 /// tell them apart. The tests below pin each recognised shape by name, so
@@ -310,6 +312,29 @@ fn scan_text(file: &str, body: &str) -> Vec<Site> {
     found
 }
 
+/// The gate verdict: `None` only when the scan found nothing, and a
+/// refusal naming every undeclared site otherwise. There is no
+/// allowance to spend, so one new bare integer refuses exactly as
+/// surely as twenty do.
+fn gate_refusal(sites: &[Site]) -> Option<String> {
+    if sites.is_empty() {
+        return None;
+    }
+    let named = sites
+        .iter()
+        .map(|site| format!("  {}:{} Some({})", site.file, site.line, site.value))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(format!(
+        "REFUSED: {} undeclared exit-status site(s), and none are allowed:\n{}\
+         \n  Say which channel produced each one: `// EXIT-CLASS: guest` for the \
+         guest's own status, or use HERMIT_INTERNAL_FAILURE_EXIT when hermit chose \
+         it. This check cannot tell them apart; that is why the site must.",
+        sites.len(),
+        named
+    ))
+}
+
 fn main() {
     rust_script_prelude::init();
     let gate = std::env::args().any(|a| a == "--gate");
@@ -339,37 +364,20 @@ fn main() {
         );
     }
     println!(
-        "check-exit-status-class: {} undeclared site(s), baseline {}",
-        sites.len(),
-        BASELINE
+        "check-exit-status-class: {} undeclared site(s), none allowed",
+        sites.len()
     );
 
     if !gate {
         return;
     }
-    if sites.len() > BASELINE {
-        eprintln!(
-            "REFUSED: {} undeclared exit-status site(s), baseline {}. A new bare exit \
-             integer was added.\n  Say which channel produced it: `// EXIT-CLASS: guest` \
-             for the guest's own status, or use HERMIT_INTERNAL_FAILURE_EXIT when hermit \
-             chose it. This check cannot tell them apart; that is why the site must.",
-            sites.len(),
-            BASELINE
-        );
+    if let Some(refusal) = gate_refusal(&sites) {
+        eprintln!("{refusal}");
         std::process::exit(1);
-    }
-    if sites.len() < BASELINE {
-        eprintln!(
-            "check-exit-status-class: {} < baseline {} -- lower BASELINE to {} to keep the \
-             ratchet tight.",
-            sites.len(),
-            BASELINE,
-            sites.len()
-        );
     }
 }
 
-/// ⚠️ THESE TESTS EXIST BECAUSE THE RATCHET REPORTS A COUNT, AND A FALLING COUNT
+/// ⚠️ THESE TESTS EXIST BECAUSE THE GATE REPORTS A COUNT, AND A FALLING COUNT
 /// IS AMBIGUOUS. 17 becoming 12 means either five sites were declared, or the
 /// matcher stopped recognising five shapes. Those are opposite facts -- one is
 /// progress, the other is the gate quietly measuring less -- and the number alone
@@ -742,6 +750,47 @@ mod tests {
     fn two_sites_on_one_line_are_both_counted() {
         let body = "assert!(status.code() == Some(1) || status.code() == Some(125));";
         assert_eq!(count(body), 2);
+    }
+
+    // ---- zero debt is structural ----------------------------------------
+
+    #[test]
+    fn an_empty_scan_is_the_only_pass() {
+        assert_eq!(gate_refusal(&[]), None);
+        let declared = scan_text(
+            F,
+            "// EXIT-CLASS: guest\nassert_eq!(output.status.code(), Some(1));",
+        );
+        assert_eq!(
+            gate_refusal(&declared),
+            None,
+            "a declared site leaves nothing to refuse"
+        );
+    }
+
+    #[test]
+    fn one_new_site_refuses_and_the_refusal_names_it() {
+        let sites = scan_text(F, "// pad\nassert_eq!(output.status.code(), Some(125));");
+        let refusal = gate_refusal(&sites).expect("one undeclared site must refuse");
+        assert!(refusal.contains("1 undeclared"), "{refusal}");
+        assert!(
+            refusal.contains(&format!("{F}:2 Some(125)")),
+            "the refusal must name the exact site: {refusal}"
+        );
+        assert!(refusal.contains("none are allowed"), "{refusal}");
+    }
+
+    #[test]
+    fn every_site_is_named_so_none_hides_behind_a_count() {
+        let mut sites = scan_text(F, "assert_eq!(output.status.code(), Some(1));");
+        sites.extend(scan_text(
+            "tests/other.rs",
+            "// pad\n// pad\nassert_eq!(output.status.code(), Some(127));",
+        ));
+        let refusal = gate_refusal(&sites).expect("undeclared sites must refuse");
+        assert!(refusal.contains("2 undeclared"), "{refusal}");
+        assert!(refusal.contains(&format!("{F}:1 Some(1)")), "{refusal}");
+        assert!(refusal.contains("tests/other.rs:3 Some(127)"), "{refusal}");
     }
 
     // ---- the three narrowings the original seventeen did not catch -----------

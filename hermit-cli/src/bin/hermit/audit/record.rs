@@ -11,12 +11,13 @@
 //!
 //! The step record is the run manifest at [`SCHEMA_V5`], kind `audited`:
 //! the guest command, the run's options under their long names (outputs
-//! left out, as in every manifest), the image's resolved identity, the
-//! guest's final environment, the Hermit binary's digest and the source
-//! revision its build embedded, and the `result`.
-//! It holds nothing about one particular execution, so two people who run
-//! the same step write the same `step.json`; the start time, the host and the
-//! binary's path go to `execution.json` instead.
+//! left out, as in every manifest), the image's content identity
+//! ([`StepImage`]), the guest's final environment, the Hermit binary's
+//! digest and the source revision its build embedded, and the `result`. It
+//! holds nothing about one particular execution or host, so two people who
+//! run the same step write the same `step.json`, whatever path or tag they
+//! found the image by: where the image was (the `--image` value), the start
+//! time, the host and the binary's path go to `execution.json` instead.
 //!
 //! Three digests:
 //!
@@ -24,11 +25,9 @@
 //!   stdout, stderr and the listing;
 //! - the **invocation digest** ([`StepRecord::invocation_digest`]) covers
 //!   everything except the `result`: the same invocation digest means the
-//!   same command, options, image, environment and Hermit. The image's
-//!   supplied reference and the `image` option are left out, because they
-//!   spell where the image was found (a tag, a host path), and the image's
-//!   content identity is kept, standing for the root digest a later step of
-//!   the plan adds;
+//!   same command, options, image content, environment and Hermit. The
+//!   image's content identity stands for the root digest a later step of the
+//!   plan adds;
 //! - the **step ID** ([`StepRecord::step_id`]) is the SHA-256 of
 //!   `step.json`'s bytes, which are canonical JSON.
 
@@ -50,6 +49,97 @@ use crate::app::manifest::is_sha256_hex;
 pub(crate) const STEP_FILE: &str = "step.json";
 pub(crate) const LISTING_FILE: &str = "listing.json";
 pub(crate) const EXECUTION_FILE: &str = "execution.json";
+
+/// The most bytes `hermit reproduce` reads from a record's step.json or
+/// execution.json: far more than any record hermit writes (the guest command,
+/// environment and options), and a bound on the memory a record from someone
+/// else can make the reader fill.
+pub(crate) const MAX_RECORD_JSON_BYTES: u64 = 64 << 20;
+
+/// The most bytes `hermit reproduce` reads from a record's listing.json. The
+/// listing holds one entry per path of the run's writable view, so it grows
+/// with the guest's output; 1 GiB is several million entries.
+pub(crate) const MAX_LISTING_BYTES: u64 = 1 << 30;
+
+/// Why a record file was not read. Each message names the file.
+#[derive(Debug)]
+pub(crate) enum RecordFileError {
+    /// The file does not exist.
+    Missing(String),
+    /// The file could not be opened or read: an I/O error, not a policy.
+    Io(String),
+    /// The file is not read on principle: a symbolic link, not a regular
+    /// file, or larger than the bound.
+    Refused(String),
+}
+
+impl std::fmt::Display for RecordFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing(message) | Self::Io(message) | Self::Refused(message) => {
+                f.write_str(message)
+            }
+        }
+    }
+}
+
+/// Reads `dir/name`, a file of a record that may come from someone else, the
+/// way the record's objects are opened: the open follows no symbolic link and
+/// never waits (`O_NOFOLLOW | O_NONBLOCK`, so a FIFO is refused instead of
+/// waited on), the descriptor must be a regular file, and at most `max` bytes
+/// are read.
+pub(crate) fn read_record_file(
+    dir: &Path,
+    name: &str,
+    max: u64,
+) -> Result<Vec<u8>, RecordFileError> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir.join(name);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                RecordFileError::Missing(format!("cannot read {}: {error}", path.display()))
+            } else if error.raw_os_error() == Some(libc::ELOOP) {
+                RecordFileError::Refused(format!(
+                    "{} is a symbolic link; a record's files are read only as regular files \
+                     in its own directory",
+                    path.display()
+                ))
+            } else {
+                RecordFileError::Io(format!("cannot read {}: {error}", path.display()))
+            }
+        })?;
+    let meta = file.metadata().map_err(|error| {
+        RecordFileError::Io(format!("cannot inspect {}: {error}", path.display()))
+    })?;
+    if !meta.is_file() {
+        return Err(RecordFileError::Refused(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    let too_large = |size: u64| {
+        RecordFileError::Refused(format!(
+            "{} holds {size} bytes, more than the {max} hermit reads from a record's {name}",
+            path.display()
+        ))
+    };
+    if meta.len() > max {
+        return Err(too_large(meta.len()));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| RecordFileError::Io(format!("cannot read {}: {error}", path.display())))?;
+    if bytes.len() as u64 > max {
+        return Err(too_large(bytes.len() as u64));
+    }
+    Ok(bytes)
+}
 
 /// The fixed names of a traced audited run's sinks in the record
 /// directory, outside `step.json` so tracing never moves the step
@@ -94,6 +184,73 @@ impl StepHermit {
             binary_sha256: hermit_binary_sha256()?,
             source,
         })
+    }
+}
+
+/// The image a step ran on, by content alone: a run manifest's resolved
+/// [`manifest::Image`] without the reference it was found by, which names a
+/// place (a tag in a store), not content. Where the image was is in
+/// `execution.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StepImage {
+    pub(crate) source: manifest::ImageSource,
+    /// The canonical content identity, as [`manifest::Image::identity`].
+    pub(crate) identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) manifest_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) image_id: Option<String>,
+}
+
+impl StepImage {
+    /// The content of a resolved image.
+    pub(crate) fn of(image: &manifest::Image) -> Self {
+        StepImage {
+            source: image.source,
+            identity: image.identity.clone(),
+            manifest_digest: image.manifest_digest.clone(),
+            image_id: image.image_id.clone(),
+        }
+    }
+
+    /// Checks the identity's shape as a run manifest checks its image, the
+    /// reference aside.
+    fn validate(&self) -> Result<(), Error> {
+        manifest::Image {
+            source: self.source,
+            reference: (self.source == manifest::ImageSource::PodmanStore)
+                .then(|| "reference-not-recorded".to_owned()),
+            identity: self.identity.clone(),
+            manifest_digest: self.manifest_digest.clone(),
+            image_id: self.image_id.clone(),
+        }
+        .validate()
+    }
+
+    /// The identity as a refusal names it.
+    pub(crate) fn describe(&self) -> String {
+        let source = match self.source {
+            manifest::ImageSource::PodmanStore => "podman-store image ID",
+            manifest::ImageSource::OciDir => "oci-dir manifest sha256",
+            manifest::ImageSource::DockerArchive => "docker-archive config sha256",
+        };
+        format!("{source} {}", self.identity)
+    }
+}
+
+/// `--audit-expect-image`'s value: the image as a step record writes it
+/// (JSON), its identity checked as the record's is.
+impl std::str::FromStr for StepImage {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, String> {
+        let image: StepImage = serde_json::from_str(value)
+            .map_err(|error| format!("not a step record's image (JSON): {error}"))?;
+        image
+            .validate()
+            .map_err(|error| format!("not a step record's image identity: {error:#}"))?;
+        Ok(image)
     }
 }
 
@@ -153,7 +310,7 @@ pub(crate) struct StepRecord {
     pub(crate) hermit: StepHermit,
     pub(crate) command: manifest::Command,
     pub(crate) inputs: manifest::Inputs,
-    pub(crate) image: manifest::Image,
+    pub(crate) image: StepImage,
     /// The guest's environment, sorted by name.
     pub(crate) guest_env: Vec<(String, String)>,
     /// The guest's stdin: always empty (`null`) in this version, which
@@ -202,25 +359,20 @@ impl StepRecord {
         Ok(Digest::new(&self.canonical_bytes()?).to_string())
     }
 
-    /// The invocation digest: the record without its `result`, the image's
-    /// supplied reference and the `image` option.
+    /// The invocation digest: the record without its `result`.
     pub(crate) fn invocation_digest(&self) -> Result<String, Error> {
+        Ok(Digest::new(super::canonical_json(&self.invocation()?).as_bytes()).to_string())
+    }
+
+    /// The record without its `result`, as JSON: what the invocation digest
+    /// covers, and what a rerun must match.
+    pub(crate) fn invocation(&self) -> Result<serde_json::Value, Error> {
         let mut value = serde_json::to_value(self)?;
-        let document = value
+        value
             .as_object_mut()
-            .ok_or_else(|| anyhow::anyhow!("a step record encodes as an object"))?;
-        document.remove("result");
-        if let Some(image) = document.get_mut("image").and_then(|i| i.as_object_mut()) {
-            image.remove("reference");
-        }
-        if let Some(run) = document
-            .get_mut("inputs")
-            .and_then(|inputs| inputs.get_mut("run"))
-            .and_then(|run| run.as_object_mut())
-        {
-            run.remove("image");
-        }
-        Ok(Digest::new(super::canonical_json(&value).as_bytes()).to_string())
+            .ok_or_else(|| anyhow::anyhow!("a step record encodes as an object"))?
+            .remove("result");
+        Ok(value)
     }
 
     /// Parses `step.json`, refusing anything this version did not write: a
@@ -254,6 +406,19 @@ impl StepRecord {
         anyhow::ensure!(
             self.stdin.is_none(),
             "the step record names a stdin, which this hermit's audited runs never have"
+        );
+        anyhow::ensure!(
+            self.result.policy_refusals.is_empty(),
+            "the step record names policy refusals ({:?}), which this hermit's audited runs \
+             never record",
+            self.result.policy_refusals
+        );
+        // Where the image was belongs to one execution (execution.json); a
+        // shared record names the image by content alone.
+        anyhow::ensure!(
+            !self.inputs.run.contains_key("image"),
+            "the step record names where its image was (inputs.run.image), which a step \
+             record never holds; the image is named by its content identity"
         );
         self.image.validate()?;
         let hex = |what: &str, value: &str| {
@@ -311,7 +476,8 @@ pub(crate) struct ExecutionHermit {
 pub(crate) struct Reproduction {
     /// The step ID of the record that was reproduced.
     pub(crate) of: String,
-    /// `REPRODUCED` or `DIFFERENT`.
+    /// `REPRODUCED`, `DIFFERENT`, or `REFUSED` for a rerun that did not run
+    /// the recorded invocation.
     pub(crate) verdict: String,
     /// The first difference, for `DIFFERENT`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -332,6 +498,11 @@ pub(crate) struct Execution {
     /// The host's capabilities, as `hermit host-capabilities --json` prints
     /// them.
     pub(crate) host: serde_json::Value,
+    /// Where this execution found its image: the `--image` value, a local
+    /// image's path made absolute. `hermit reproduce` reruns from here unless
+    /// given `--image`; the step record holds only the image's content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) image_locator: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reproduction: Option<Reproduction>,
 }
@@ -365,9 +536,10 @@ pub(crate) fn hermit_binary_sha256() -> Result<String, Error> {
     Ok(digest.to_string())
 }
 
-/// Writes `bytes` to `path` atomically: a temporary file in the same
-/// directory, then a rename.
+/// Writes `bytes` to `path` atomically, mode 0644 (a record is meant to be
+/// shared): a temporary file in the same directory, then a rename.
 pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    use std::os::unix::fs::PermissionsExt;
     let directory = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("{} has no directory", path.display()))?;
@@ -375,6 +547,9 @@ pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> Result<(), Error> {
         .map_err(|e| anyhow::anyhow!("cannot write in {}: {e}", directory.display()))?;
     std::io::Write::write_all(&mut file, bytes)
         .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", path.display()))?;
+    file.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o644))
+        .map_err(|e| anyhow::anyhow!("cannot set the mode of {}: {e}", path.display()))?;
     file.persist(path)
         .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", path.display()))?;
     Ok(())
@@ -423,13 +598,11 @@ pub(crate) mod tests {
                 run: BTreeMap::from([
                     ("strict".to_owned(), true.into()),
                     ("epoch".to_owned(), "2026-01-01T00:00:00Z".into()),
-                    ("image".to_owned(), "oci-dir:/host/path/a".into()),
                 ]),
                 host_drawn: BTreeMap::new(),
             },
-            image: manifest::Image {
+            image: StepImage {
                 source: manifest::ImageSource::OciDir,
-                reference: None,
                 identity: Digest::new(b"manifest").to_string(),
                 manifest_digest: Some(format!("sha256:{}", Digest::new(b"manifest"))),
                 image_id: None,
@@ -467,7 +640,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_invocation_digest_ignores_the_result_and_where_the_image_was_found() {
+    fn the_invocation_digest_ignores_the_result_only() {
         let record = sample();
         let base = record.invocation_digest().unwrap();
         let mut other = record.clone();
@@ -475,15 +648,6 @@ pub(crate) mod tests {
         other.result.kept.clear();
         assert_eq!(other.invocation_digest().unwrap(), base);
         assert_ne!(other.step_id().unwrap(), record.step_id().unwrap());
-        let mut moved = record.clone();
-        moved
-            .inputs
-            .run
-            .insert("image".to_owned(), "oci-dir:/elsewhere/a".into());
-        assert_eq!(moved.invocation_digest().unwrap(), base);
-        let mut tagged = record.clone();
-        tagged.image.reference = Some("example.com/a:tag".to_owned());
-        assert_eq!(tagged.invocation_digest().unwrap(), base);
         // Anything that changes what runs changes the digest.
         let mut argument = record.clone();
         argument.command.args = vec!["two".to_owned()];
@@ -594,6 +758,30 @@ pub(crate) mod tests {
         let mut digest = sample();
         digest.hermit.binary_sha256 = "not hex".to_owned();
         assert!(parse(&digest).is_err());
+        let mut refusals = sample();
+        refusals.result.policy_refusals = vec!["x".to_owned()];
+        assert!(parse(&refusals).is_err());
+        // Where the image was is never in a shared record.
+        let mut located = sample();
+        located
+            .inputs
+            .run
+            .insert("image".to_owned(), "oci-dir:/srv/images/image".into());
+        let error = parse(&located).unwrap_err();
+        assert!(error.to_string().contains("inputs.run.image"), "{error:#}");
+        let mut identity = sample();
+        identity.image.identity = "not hex".to_owned();
+        assert!(parse(&identity).is_err());
+        // The image is named by content alone: a reference (a tag, a place in
+        // a store) is not a field of the step record's image.
+        let mut referenced = serde_json::to_value(sample()).unwrap();
+        referenced["image"]
+            .as_object_mut()
+            .unwrap()
+            .insert("reference".to_owned(), "example.com/a:tag".into());
+        let error =
+            StepRecord::parse(super::super::canonical_json(&referenced).as_bytes()).unwrap_err();
+        assert!(error.to_string().contains("reference"), "{error:#}");
         let mut unknown = serde_json::to_value(sample()).unwrap();
         unknown
             .as_object_mut()
@@ -681,6 +869,7 @@ pub(crate) mod tests {
                 path: "/usr/bin/hermit".to_owned(),
             },
             host: serde_json::json!({"cpuid-faulting": true}),
+            image_locator: Some("oci-dir:/srv/images/image".to_owned()),
             reproduction: None,
         };
         let bytes = super::super::canonical_bytes(&execution).unwrap();
@@ -688,5 +877,54 @@ pub(crate) mod tests {
         let mut other = execution;
         other.schema = "hermit-step-execution/v0".to_owned();
         assert!(Execution::parse(&super::super::canonical_bytes(&other).unwrap()).is_err());
+    }
+
+    /// A record file is read only as a regular file of the record's own: a
+    /// symbolic link (even to the same bytes), a FIFO (refused, never waited
+    /// on: a wait would hang this test) and a file over the bound are refused
+    /// by name; a missing file is reported as missing.
+    #[test]
+    fn record_files_are_read_only_as_bounded_regular_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("real.json"), b"{}").unwrap();
+        assert_eq!(read_record_file(dir.path(), "real.json", 2).unwrap(), b"{}");
+
+        std::os::unix::fs::symlink(dir.path().join("real.json"), dir.path().join("link.json"))
+            .unwrap();
+        match read_record_file(dir.path(), "link.json", 2) {
+            Err(RecordFileError::Refused(reason)) => {
+                assert!(reason.contains("link.json is a symbolic link"), "{reason}")
+            }
+            other => panic!("a symbolic link was not refused: {other:?}"),
+        }
+
+        let fifo = dir.path().join("fifo.json");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) }, 0);
+        match read_record_file(dir.path(), "fifo.json", 2) {
+            Err(RecordFileError::Refused(reason)) => {
+                assert!(
+                    reason.contains("fifo.json is not a regular file"),
+                    "{reason}"
+                )
+            }
+            other => panic!("a FIFO was not refused: {other:?}"),
+        }
+
+        match read_record_file(dir.path(), "real.json", 1) {
+            Err(RecordFileError::Refused(reason)) => {
+                assert!(
+                    reason.contains("holds 2 bytes, more than the 1"),
+                    "{reason}"
+                )
+            }
+            other => panic!("a file over the bound was not refused: {other:?}"),
+        }
+
+        assert!(matches!(
+            read_record_file(dir.path(), "absent.json", 2),
+            Err(RecordFileError::Missing(_))
+        ));
     }
 }

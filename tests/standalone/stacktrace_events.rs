@@ -40,6 +40,17 @@ fn main() {
             .output()
             .expect("hermit run to succeed");
         eprintln!(":: First run exited with status: {:?}", output.status);
+        // Hermit refused the run by policy (exit 122, Hermit's
+        // HERMIT_POLICY_REFUSAL_EXIT) and recorded no schedule: pass its
+        // refusal on as this program's stderr and status, for the caller to
+        // classify, rather than fail reading the schedule below.
+        // EXIT-CLASS: hermit (Hermit's policy refusal, forwarded unchanged;
+        // this crate has no detcore-model dependency to name the constant)
+        if output.status.code() == Some(122) {
+            use std::io::Write as _;
+            let _ = std::io::stderr().write_all(&output.stderr);
+            std::process::exit(122);
+        }
 
         let preempts: PreemptionRecord = PreemptionReader::new(sched_path).load_all();
         preempts.into_global()

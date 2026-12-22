@@ -258,7 +258,8 @@ pub(crate) fn binary_suffix() -> &'static str {
 }
 
 /// The directory holding the probe's per-user coordination files (its
-/// lock and shared verdict): the user's runtime directory
+/// serialization lock and the decided verdict file beside it):
+/// the user's runtime directory
 /// (`$XDG_RUNTIME_DIR`) where there is a usable one, else the
 /// temporary directory. The runtime directory is the same for every
 /// process of one user on one host, where `TMPDIR` is routinely set
@@ -301,7 +302,7 @@ fn runtime_dir_usable(dir: &Path, euid: u32) -> bool {
 
 /// Why [`load_entry`] found no usable verdict. Every case is a miss, never
 /// a failure; callers that must name the reason match on it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LoadMiss {
     /// No file at the path.
     Absent,
@@ -311,6 +312,8 @@ pub(crate) enum LoadMiss {
     Corrupt,
     /// An entry of another cache schema.
     Schema,
+    /// A usable entry for another host key or inputs ([`load_checked`]).
+    OtherKey,
 }
 
 impl std::fmt::Display for LoadMiss {
@@ -323,6 +326,7 @@ impl std::fmt::Display for LoadMiss {
             ),
             LoadMiss::Corrupt => write!(f, "cache file does not parse as an entry"),
             LoadMiss::Schema => write!(f, "cache file of another schema"),
+            LoadMiss::OtherKey => write!(f, "cache file for another key"),
         }
     }
 }
@@ -339,6 +343,44 @@ pub(crate) fn load_entry<K: DeserializeOwned, T: DeserializeOwned>(
         return Err(LoadMiss::Schema);
     }
     Ok((entry.host, entry.inputs, entry.verdict))
+}
+
+impl LoadMiss {
+    /// A short stable name, so a caller can count each fail-closed case.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            LoadMiss::Absent => "missing",
+            LoadMiss::Unreadable => "unusable",
+            LoadMiss::Corrupt => "corrupt",
+            LoadMiss::Schema => "schema",
+            LoadMiss::OtherKey => "other-key",
+        }
+    }
+}
+
+/// [`load`] naming its miss case. The schema is read from the
+/// JSON envelope first, so an older schema's file is Schema,
+/// never Corrupt, even if its verdict would no longer parse.
+pub(crate) fn load_checked<T: DeserializeOwned>(
+    path: &Path,
+    host: &HostKey,
+    inputs: &str,
+) -> Result<T, LoadMiss> {
+    if !path.exists() {
+        return Err(LoadMiss::Absent);
+    }
+    let bytes = read_bounded(path).ok_or(LoadMiss::Unreadable)?;
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| LoadMiss::Corrupt)?;
+    if envelope.get("schema").and_then(|s| s.as_u64()) != Some(u64::from(SCHEMA)) {
+        return Err(LoadMiss::Schema);
+    }
+    let entry: Entry<HostKey, T> =
+        serde_json::from_value(envelope).map_err(|_| LoadMiss::Corrupt)?;
+    if entry.host != *host || entry.inputs != inputs {
+        return Err(LoadMiss::OtherKey);
+    }
+    Ok(entry.verdict)
 }
 
 /// The verdict cached at `path` for `host` and `inputs`, if there is one.
@@ -375,7 +417,8 @@ pub(crate) fn store<T: Serialize>(path: &Path, host: &HostKey, inputs: &str, ver
 }
 
 /// Whether a verdict could be stored at `path`: its directory exists, or can
-/// be made, and this process may write it.
+/// be made, and this process may write it. Production uses it
+/// to pick the truthful qualification warning.
 pub(crate) fn writable(path: &Path) -> bool {
     path.parent().is_some_and(|directory| {
         fs::create_dir_all(directory).is_ok()

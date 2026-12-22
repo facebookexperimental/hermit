@@ -332,7 +332,10 @@ def hermit_rust_test(
         tracereplay_chaos,
     )
 
-def hermit_chaos_stress_test(name, bin_target, preempt_interval, max_iterations):
+def hermit_chaos_stress_test(name, bin_target, preempt_interval, max_iterations, chaos_passover_bound = 2):
+    # The shipped default of --chaos-passover-bound; stated only when a
+    # caller widens it, so existing targets keep their exact command line.
+    passover_args = ["--chaos-passover-bound=" + str(chaos_passover_bound)] if chaos_passover_bound != 2 else []
     hermit_verify(
         "hermit_chaos_fail_" + name,
         guest = "$(location " + bin_target + ")",
@@ -362,7 +365,7 @@ def hermit_chaos_stress_test(name, bin_target, preempt_interval, max_iterations)
             "--base-env=minimal",
             "--cpu-profile=x86-64-v2",
             "--max-timeslice=" + str(preempt_interval),
-        ],
+        ] + passover_args,
         env = {},
         # Four Hermit processes in flight: account the target as
         # multiple CPU slots, not one.

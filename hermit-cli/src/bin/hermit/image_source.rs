@@ -21,7 +21,11 @@
 //!   which pins every layer: a run that finds a ready tree for it reuses that
 //!   tree, which was built only from verified layers, and reads no layer. A
 //!   run that builds the tree first verifies every layer blob digest, size
-//!   and `diff_id`, in one read per blob, before anything is applied.
+//!   and `diff_id`, in one read per blob, before anything is applied; that
+//!   read also writes the blob into a private copy (mode 0600, in a 0700
+//!   spool), bounded by the declared size, and only the copies are applied,
+//!   so a blob that changes afterwards is never read again. A layer whose
+//!   descriptor declares no size is refused.
 //! - `--image=docker-archive:/path.tar` — a `podman save`/`docker save`
 //!   archive (`manifest.json`, one config, ordered layer tars). Identity is
 //!   the SHA-256 of the config bytes, with every layer verified against the
@@ -112,6 +116,17 @@ const _: () = {
 /// image, and likewise the largest total bytes spooled for one
 /// docker-archive's referenced layers. Exceeding it is refused by name.
 pub(crate) const MAX_TOTAL_EXPANDED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// The total quota in force: [`MAX_TOTAL_EXPANDED_BYTES`], or a test's
+/// lower one. Each write it covers is bounded by what is left of it before
+/// the write, so no byte past it is ever written.
+fn total_quota() -> u64 {
+    #[cfg(test)]
+    if let Some(bytes) = test_seam::total_quota() {
+        return bytes;
+    }
+    MAX_TOTAL_EXPANDED_BYTES
+}
 
 /// Which local image format a `--image` prefix names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,12 +224,17 @@ pub(crate) struct LoadedImage {
     pub config: ImageRunConfig,
     /// Layers in application (base-first) order.
     layers: Vec<LayerFile>,
-    /// Spool directory holding docker-archive layers extracted from the
-    /// outer tar; kept alive until the layers have been applied.
+    /// The private spool directory (mode 0700) holding the layers: the
+    /// docker-archive layers extracted from the outer tar, or the OCI layers'
+    /// copies made by their verifying read. Kept alive until the layers have
+    /// been applied, and removed when the image is dropped.
     _spool: Option<tempfile::TempDir>,
 }
 
-/// One layer tar on disk (an OCI blob, or a spooled docker-archive layer).
+/// One layer tar on disk. In a [`LoadedImage`] it is always a file only
+/// Hermit wrote: an OCI layer's private copy, written by the one read that
+/// verified the image's blob ([`verify_oci_layer`]), or a docker-archive
+/// layer spooled when the archive was loaded.
 #[derive(Debug)]
 struct LayerFile {
     path: PathBuf,
@@ -503,6 +523,17 @@ fn layer_compression(media_type: Option<&str>, what: &str) -> Result<Compression
 }
 
 fn load_oci_metadata(dir: &Path) -> Result<OciMetadata, Error> {
+    load_oci_metadata_checked(dir, |_| Ok(()))
+}
+
+/// [`load_oci_metadata`], passing the image's identity
+/// (`oci-dir@sha256:<manifest>`) to `check` as soon as the index names it,
+/// before the manifest or the config is read or parsed: a refusal by
+/// identity is never pre-empted by a manifest or config that does not load.
+fn load_oci_metadata_checked(
+    dir: &Path,
+    check: impl FnOnce(&str) -> Result<(), Error>,
+) -> Result<OciMetadata, Error> {
     match std::fs::metadata(dir) {
         Ok(meta) if meta.is_dir() => {}
         Ok(_) => {
@@ -596,6 +627,7 @@ fn load_oci_metadata(dir: &Path) -> Result<OciMetadata, Error> {
     };
 
     let manifest_digest = parse_sha256_digest(&descriptor.digest, "the OCI manifest")?;
+    check(&oci_dir_identity(&manifest_digest))?;
     let manifest_bytes = read_oci_blob(dir, &manifest_digest, descriptor.size, "manifest")?;
     let manifest: OciManifest = serde_json::from_slice(&manifest_bytes).with_context(|| {
         format!(
@@ -744,56 +776,180 @@ pub(crate) fn open_local_image(
 }
 
 /// Verify every layer of the OCI layout at `dir`, whose verified metadata
-/// `meta` holds.
+/// `meta` holds, and keep what was verified: the one read that verifies a
+/// layer's blob also writes it into a new owner-only copy in a private spool
+/// directory ([`verify_oci_layer`]), and the [`LoadedImage`] returned names
+/// those copies, never the image's own blobs, which are not read again. So
+/// nothing is applied that was not verified, and each stored and each
+/// decompressed byte is hashed exactly once. The spool goes with the image.
 fn verify_oci_layers(
     dir: &Path,
     meta: OciMetadata,
     expanded_limit: u64,
     hashed: &mut LayerHashCount,
 ) -> Result<LoadedImage, Error> {
+    let spool = tempfile::Builder::new()
+        .prefix(LAYER_SPOOL_PREFIX)
+        .permissions(private_dir_permissions())
+        .tempdir()
+        .context("Failed to create a private spool directory for the image's layer copies")?;
+    require_private_dir(spool.path())?;
+    let quota = total_quota();
+    let mut spooled = 0u64;
     let mut layers = Vec::new();
     for (i, layer) in meta.layers.iter().enumerate() {
-        let layer_file = LayerFile {
-            path: layer.blob.clone(),
-            compression: layer.compression,
-            origin: format!("OCI blob sha256:{}", layer.blob_digest),
-        };
-        verify_oci_layer(
+        let what = format!("layer {i}");
+        let origin = format!("OCI blob sha256:{}", layer.blob_digest);
+        let path = spool.path().join(format!("layer-{i}"));
+        let written = verify_oci_layer(
             dir,
             layer,
-            &layer_file.origin,
-            &meta.diff_ids[i],
-            &format!("layer {i}"),
-            expanded_limit,
+            &LayerCheck {
+                what: &what,
+                origin: &origin,
+                expected_diff_id: &meta.diff_ids[i],
+                expanded_limit,
+            },
+            &LayerCopy {
+                path: &path,
+                room: quota.saturating_sub(spooled),
+                quota,
+            },
             hashed,
         )?;
-        layers.push(layer_file);
+        spooled = spooled.saturating_add(written);
+        layers.push(LayerFile {
+            path,
+            compression: layer.compression,
+            origin,
+        });
     }
     Ok(LoadedImage {
         identity: oci_dir_identity(&meta.manifest_digest),
         config: meta.config,
         layers,
-        _spool: None,
+        _spool: Some(spool),
     })
 }
 
-/// Verify one OCI layer blob in a single read that writes nothing: the
-/// stored bytes are hashed for the blob digest as they stream into the
-/// decompressor, whose output is hashed for the diff_id. The blob digest is
-/// judged first, then the declared size, then the decompression and the
-/// diff_id, so a blob with the wrong bytes is named as such even when it
-/// does not decompress.
+/// What [`verify_oci_layer`] checks a layer against, and names it by.
+struct LayerCheck<'a> {
+    /// The layer's position, for messages (`layer 0`).
+    what: &'a str,
+    /// The layer's origin, for messages (`OCI blob sha256:...`).
+    origin: &'a str,
+    /// The config's diff_id for the layer.
+    expected_diff_id: &'a str,
+    /// The per-layer expansion quota.
+    expanded_limit: u64,
+}
+
+/// Where [`verify_oci_layer`] keeps a layer's copy, and within what.
+struct LayerCopy<'a> {
+    /// The new owner-only file to write.
+    path: &'a Path,
+    /// What is left of the spool quota.
+    room: u64,
+    /// The whole spool quota, for the refusal.
+    quota: u64,
+}
+
+/// The write side of [`TeeToCopy`]: the copy, the room left in it, how many
+/// bytes it got, and the first write error.
+struct CopySink {
+    file: std::fs::File,
+    room: u64,
+    written: u64,
+    error: Option<std::io::Error>,
+}
+
+/// Passes on every byte read from `inner`, and writes the first of them, up
+/// to the sink's room, into the copy. Bytes past the room are passed on, so
+/// they are still hashed, but never written. A write error is kept in the
+/// sink, not returned, so the read and its hashes complete and the refusal
+/// order stays the verifier's.
+struct TeeToCopy<'a, R> {
+    inner: R,
+    sink: &'a mut CopySink,
+}
+
+impl<R: Read> Read for TeeToCopy<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::Write;
+        let n = self.inner.read(buf)?;
+        let keep = usize::try_from(self.sink.room.min(n as u64)).unwrap_or(n);
+        if keep > 0 && self.sink.error.is_none() {
+            match self.sink.file.write_all(&buf[..keep]) {
+                Ok(()) => self.sink.written += keep as u64,
+                Err(error) => self.sink.error = Some(error),
+            }
+        }
+        self.sink.room -= keep as u64;
+        Ok(n)
+    }
+}
+
+/// Verify one OCI layer blob in a single read, and keep it: the stored bytes
+/// are hashed for the blob digest as they stream into the decompressor,
+/// whose output is hashed for the diff_id, and the same read writes the
+/// stored bytes into the new owner-only file `copy.path`, the only thing a
+/// materialization then applies. The blob digest is judged first, then the
+/// declared size, then the decompression and the diff_id, so a blob with the
+/// wrong bytes is named as such even when it does not decompress; a failed
+/// write of the copy is judged last. Returns the bytes written.
+///
+/// The copy is bounded by the size the manifest declares: no byte past it
+/// reaches the disk, while the read still runs to the blob's end, so every
+/// stored byte is in the blob digest. A layer whose descriptor declares no
+/// size has no bound and is refused before anything is read; so is one that
+/// declares more than what is left of the spool quota.
 fn verify_oci_layer(
     dir: &Path,
     layer: &OciLayer,
-    origin: &str,
-    expected_diff_id: &str,
-    what: &str,
-    expanded_limit: u64,
+    check: &LayerCheck<'_>,
+    copy: &LayerCopy<'_>,
     hashed: &mut LayerHashCount,
-) -> Result<(), Error> {
+) -> Result<u64, Error> {
+    let LayerCheck {
+        what,
+        origin,
+        expected_diff_id,
+        expanded_limit,
+    } = *check;
+    let Some(declared) = layer.size else {
+        return Err(Error::msg(format!(
+            "{origin}: its manifest descriptor declares no size, so Hermit has no bound \
+             for the copy it applies the layer from. Nothing is applied from it; \
+             re-export the image (OCI descriptors carry a size)."
+        )));
+    };
+    if declared > copy.room {
+        #[cfg(test)]
+        test_seam::quota_refused(copy.path);
+        return Err(Error::msg(format!(
+            "OCI layout {} exceeds the {}-byte quota for spooled layer bytes at {what} \
+             ({origin}, {declared} bytes declared); refusing the image. Re-export it with \
+             smaller layers.",
+            dir.display(),
+            copy.quota
+        )));
+    }
     let file = open_oci_blob(&layer.blob, dir, what)?;
-    let mut stored = HashingReader::new(file);
+    let mut sink = CopySink {
+        file: create_private_file(copy.path).with_context(|| {
+            format!(
+                "Failed to create the private copy of {what} at {}",
+                copy.path.display()
+            )
+        })?,
+        room: declared,
+        written: 0,
+        error: None,
+    };
+    let mut stored = HashingReader::new(TeeToCopy {
+        inner: file,
+        sink: &mut sink,
+    });
     let exceeded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     // The decompressed tar's digest (None when the stored bytes are the
     // tar), or the read error that stopped it.
@@ -823,6 +979,8 @@ fn verify_oci_layer(
     let rest = drain(&mut stored);
     let (blob_digest, blob_bytes) = stored.finish();
     hashed.stored += blob_bytes;
+    #[cfg(test)]
+    test_seam::copy_written(copy.path);
     rest.with_context(|| format!("Failed to hash {}", layer.blob.display()))?;
     if blob_digest != layer.blob_digest {
         return Err(Error::msg(format!(
@@ -832,9 +990,7 @@ fn verify_oci_layer(
             layer.blob_digest
         )));
     }
-    if let Some(declared) = layer.size
-        && blob_bytes != declared
-    {
+    if blob_bytes != declared {
         return Err(Error::msg(format!(
             "OCI {what} size mismatch: the manifest declares {declared} \
              bytes but the blob is {blob_bytes} bytes. The layout is \
@@ -863,7 +1019,13 @@ fn verify_oci_layer(
             &tar_digest,
         ));
     }
-    Ok(())
+    if let Some(error) = sink.error {
+        return Err(Error::from(error).context(format!(
+            "Failed to write the private copy of {what} at {}",
+            copy.path.display()
+        )));
+    }
+    Ok(sink.written)
 }
 
 /// Open an OCI blob, naming a missing one as such.
@@ -895,6 +1057,23 @@ fn open_layer(layer: &LayerFile) -> Result<Box<dyn Read>, Error> {
         Compression::Plain => Ok(Box::new(file)),
         Compression::Gzip => Ok(Box::new(flate2::read::GzDecoder::new(file))),
     }
+}
+
+/// A layer's uncompressed tar stream read from `input`, the layer's one open
+/// descriptor, rewound to its first byte: each application pass reads the
+/// layer this way, so a file put in the layer's place meanwhile is never read.
+fn layer_stream<'a>(
+    input: &'a std::fs::File,
+    layer: &LayerFile,
+) -> Result<Box<dyn Read + 'a>, Error> {
+    use std::io::Seek;
+    let mut file = input;
+    file.seek(std::io::SeekFrom::Start(0))
+        .with_context(|| format!("Failed to rewind layer {}", layer.path.display()))?;
+    Ok(match layer.compression {
+        Compression::Plain => Box::new(file),
+        Compression::Gzip => Box::new(flate2::read::GzDecoder::new(file)),
+    })
 }
 
 /// A reader that fails once more than `limit` expanded bytes are read, so a
@@ -1064,7 +1243,7 @@ fn sniff_compression(path: &Path, what: &str) -> Result<Compression, Error> {
 
 /// Stream the outer tar of a docker archive once. When `spool_only` is
 /// `Some(set)`, only the named (manifest-referenced) layer entries are
-/// spooled to a temp directory, subject to [`MAX_TOTAL_EXPANDED_BYTES`];
+/// spooled to a temp directory, within [`MAX_TOTAL_EXPANDED_BYTES`];
 /// unreferenced entries are skipped, never spooled. Callers that need the
 /// referenced set scan first with `None` (names only), parse
 /// `manifest.json`, then scan again spooling just those layers.
@@ -1104,12 +1283,13 @@ fn scan_docker_archive(
     };
     let mut archive = tar::Archive::new(reader);
     let spool_dir = if spool_only.is_some() {
-        Some(
-            tempfile::Builder::new()
-                .prefix("hermit-docker-archive-")
-                .tempdir()
-                .context("Failed to create a spool directory for docker-archive layers")?,
-        )
+        let spool = tempfile::Builder::new()
+            .prefix("hermit-docker-archive-")
+            .permissions(private_dir_permissions())
+            .tempdir()
+            .context("Failed to create a spool directory for docker-archive layers")?;
+        require_private_dir(spool.path())?;
+        Some(spool)
     } else {
         None
     };
@@ -1187,24 +1367,45 @@ fn scan_docker_archive(
             };
             let target = spool_dir.path().join(format!("entry-{index}"));
             index += 1;
-            let mut out = std::fs::File::create(&target)
-                .with_context(|| format!("Failed to spool docker-archive entry {normalized}"))?;
-            let copied = std::io::copy(&mut entry, &mut out).map_err(|e| {
-                Error::from(e).context(format!(
-                    "{} is a truncated or corrupt docker-archive: {normalized} \
-                     cannot be read.",
-                    path.display()
-                ))
-            })?;
-            spooled_bytes = spooled_bytes.saturating_add(copied);
-            if spooled_bytes > MAX_TOTAL_EXPANDED_BYTES {
-                return Err(Error::msg(format!(
-                    "docker-archive {} exceeds the {MAX_TOTAL_EXPANDED_BYTES}-byte \
+            // The quota bounds the write, not only the total afterwards: an
+            // entry declaring more than what is left of it is refused before
+            // anything of it is spooled, and the copy itself never writes past
+            // it, whatever the entry then yields.
+            let quota = total_quota();
+            let remaining = quota.saturating_sub(spooled_bytes);
+            let refuse = |target: &Path| {
+                #[cfg(test)]
+                test_seam::quota_refused(target);
+                let _ = target;
+                Error::msg(format!(
+                    "docker-archive {} exceeds the {quota}-byte \
                      quota for spooled layer bytes; refusing the image. \
                      Re-export it with smaller layers.",
                     path.display()
-                )));
+                ))
+            };
+            if declared_size > remaining {
+                return Err(refuse(&target));
             }
+            let mut out = create_private_file(&target)
+                .with_context(|| format!("Failed to spool docker-archive entry {normalized}"))?;
+            let mut bounded = ReadBound {
+                inner: &mut entry,
+                remaining,
+                exceeded: false,
+            };
+            let copied = match std::io::copy(&mut bounded, &mut out) {
+                Ok(copied) => copied,
+                Err(_) if bounded.exceeded => return Err(refuse(&target)),
+                Err(e) => {
+                    return Err(Error::from(e).context(format!(
+                        "{} is a truncated or corrupt docker-archive: {normalized} \
+                         cannot be read.",
+                        path.display()
+                    )));
+                }
+            };
+            spooled_bytes = spooled_bytes.saturating_add(copied);
             scan.spooled.insert(normalized, target);
         } else {
             scan.entry_names.push(normalized);
@@ -1365,6 +1566,33 @@ pub(crate) fn peek_local_config(
     }
 }
 
+/// A local image's identity and its declared run config, read from the same
+/// content. `check` sees the identity before the config is read or parsed,
+/// so a refusal by identity is never pre-empted by a config that does not
+/// parse, and the config returned is the one that identity names: an
+/// oci-dir's config blob is verified by the digest its manifest names, and a
+/// docker-archive's identity is the digest of the very config bytes parsed.
+pub(crate) fn bind_local_image(
+    kind: LocalImageKind,
+    path: &Path,
+    check: impl FnOnce(&str) -> Result<(), Error>,
+) -> Result<(String, ImageRunConfig), Error> {
+    match kind {
+        LocalImageKind::OciDir => {
+            let meta = load_oci_metadata_checked(path, check)?;
+            Ok((oci_dir_identity(&meta.manifest_digest), meta.config))
+        }
+        LocalImageKind::DockerArchive => {
+            let scan = scan_docker_archive(path, None)?;
+            let (_, config_bytes) = docker_manifest_and_config(&scan, path)?;
+            let identity = format!("docker-archive@sha256:{}", sha256_hex(&config_bytes));
+            check(&identity)?;
+            let (config, _) = parse_image_config(&config_bytes, "the image config")?;
+            Ok((identity, config))
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Layer application: sequential tar with whiteouts, confined to the rootfs
 // ---------------------------------------------------------------------------
@@ -1395,19 +1623,136 @@ struct ApplyState {
     deferred_dirs: Vec<DeferredDir>,
 }
 
+/// The mode of every directory Hermit makes to hold layer bytes (the layer
+/// copies' spool and the docker-archive spool): the owner alone.
+fn private_dir_permissions() -> std::fs::Permissions {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::Permissions::from_mode(0o700)
+}
+
+/// Refuses `dir` unless it is a real directory (not a symlink), owned by the
+/// invoking user, with no group or other permission bits: the only kind of
+/// directory Hermit keeps an image's layer bytes in. The check reads the
+/// opened directory (`fstat`), so a name swapped after the open cannot pass
+/// for it.
+fn require_private_dir(dir: &Path) -> Result<(), Error> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+        .with_context(|| format!("Failed to open the layer directory {}", dir.display()))?;
+    let meta = opened
+        .metadata()
+        .with_context(|| format!("Failed to inspect the layer directory {}", dir.display()))?;
+    let (uid, _) = my_ids();
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        return Err(Error::msg(format!(
+            "the layer directory {} is not private (mode {:o}, owner uid {}): Hermit keeps \
+             an image's layer bytes only in a directory that the invoking user (uid {uid}) \
+             alone can enter, so no other user can read or change them",
+            dir.display(),
+            meta.mode() & 0o7777,
+            meta.uid()
+        )));
+    }
+    Ok(())
+}
+
+/// Creates `path`, which must not exist yet, readable and writable by its
+/// owner alone (mode 0600), and checks that mode on the opened file.
+fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    let mode = file.metadata()?.mode();
+    if mode & 0o077 != 0 {
+        return Err(std::io::Error::other(format!(
+            "{} was created with mode {:o}, not owner-only",
+            path.display(),
+            mode & 0o7777
+        )));
+    }
+    Ok(file)
+}
+
+/// The name prefix of the private spool directories that hold an OCI
+/// image's layer copies ([`verify_oci_layers`]).
+const LAYER_SPOOL_PREFIX: &str = "hermit-oci-layers-";
+
+/// A reader that never yields more than `remaining` bytes: once they have
+/// been read it probes for one more and, if there is one, fails instead of
+/// returning it. A copy written from it therefore never holds more than the
+/// bound, even when the source keeps growing.
+struct ReadBound<R: Read> {
+    inner: R,
+    remaining: u64,
+    exceeded: bool,
+}
+
+impl<R: Read> Read for ReadBound<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 {
+            let mut probe = [0u8; 1];
+            return match self.inner.read(&mut probe)? {
+                0 => Ok(0),
+                _ => {
+                    self.exceeded = true;
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "more bytes than the manifest declares",
+                    ))
+                }
+            };
+        }
+        let cap = usize::try_from(self.remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+        let read = self.inner.read(&mut buf[..cap])?;
+        self.remaining -= read as u64;
+        Ok(read)
+    }
+}
+
 /// Apply every layer of `image` onto `rootfs`, base first, then fix up
 /// directory modes/mtimes. Logs the uid/gid flattening count and any skipped
 /// device entries.
 pub(crate) fn apply_layers(image: &LoadedImage, rootfs: &Path) -> Result<(), Error> {
     let mut state = ApplyState::default();
     for layer in &image.layers {
+        // Every layer of a loaded image is a file only Hermit wrote, in a
+        // private spool: an OCI layer's copy, written by the one read that
+        // verified the image's blob, or a docker-archive layer spooled when
+        // the archive was loaded and verified. It is opened once, and both
+        // passes read that one descriptor from its first byte. Neither pass
+        // hashes it again: the verification that wrote it is the one hash
+        // (re-hashing an owner-only file guards it against nobody who could
+        // not equally change the published tree).
+        let input = std::fs::File::open(&layer.path)
+            .with_context(|| format!("Failed to open layer {}", layer.path.display()))?;
         // Two passes per layer, matching the podman-store path
         // (`image::apply_overlay_layer` applies whiteouts before copying
         // payload): whiteouts act on the lower-layer tree only.
-        let reader = open_layer(layer)?;
-        apply_layer_stream(reader, rootfs, &layer.origin, &mut state, true)?;
-        let reader = open_layer(layer)?;
-        apply_layer_stream(reader, rootfs, &layer.origin, &mut state, false)?;
+        apply_layer_stream(
+            layer_stream(&input, layer)?,
+            rootfs,
+            &layer.origin,
+            &mut state,
+            true,
+        )?;
+        #[cfg(test)]
+        test_seam::between_passes(&layer.path);
+        apply_layer_stream(
+            layer_stream(&input, layer)?,
+            rootfs,
+            &layer.origin,
+            &mut state,
+            false,
+        )?;
     }
     for dir in &state.deferred_dirs {
         // Re-run confinement at touch time: an ancestor may have been
@@ -1963,19 +2308,38 @@ fn apply_layer_stream<R: Read>(
         } else if entry_type.is_file() || entry_type == tar::EntryType::Continuous {
             let dest = ensure_parent_dirs(rootfs, &rel, origin, state)?;
             remove_existing(&dest)?;
-            let mut out = std::fs::File::create(&dest)
-                .with_context(|| format!("Failed to create {}", dest.display()))?;
-            let written = std::io::copy(&mut entry, &mut out)
-                .map_err(|e| tune_layer_read_error_ctx(e, origin, &rel))?;
-            state.expanded_total = state.expanded_total.saturating_add(written);
-            if state.expanded_total > MAX_TOTAL_EXPANDED_BYTES {
-                return Err(Error::msg(format!(
+            // The total quota bounds the write, as for a docker-archive
+            // spool: a file declaring more than what is left of it is refused
+            // before it is created, and the copy never writes past it.
+            let quota = total_quota();
+            let remaining = quota.saturating_sub(state.expanded_total);
+            let refuse = |dest: &Path| {
+                #[cfg(test)]
+                test_seam::quota_refused(dest);
+                let _ = dest;
+                Error::msg(format!(
                     "total expanded size of the image exceeds the \
-                     {MAX_TOTAL_EXPANDED_BYTES}-byte quota at {rel:?} in \
+                     {quota}-byte quota at {rel:?} in \
                      {origin}; refusing the image. Re-export it with \
                      smaller layers."
-                )));
+                ))
+            };
+            if header.size().unwrap_or(0) > remaining {
+                return Err(refuse(&dest));
             }
+            let mut out = std::fs::File::create(&dest)
+                .with_context(|| format!("Failed to create {}", dest.display()))?;
+            let mut bounded = ReadBound {
+                inner: &mut entry,
+                remaining,
+                exceeded: false,
+            };
+            let written = match std::io::copy(&mut bounded, &mut out) {
+                Ok(written) => written,
+                Err(_) if bounded.exceeded => return Err(refuse(&dest)),
+                Err(e) => return Err(tune_layer_read_error_ctx(e, origin, &rel)),
+            };
+            state.expanded_total = state.expanded_total.saturating_add(written);
             drop(out);
             set_mode(&dest, mode)?;
             set_mtime(&dest, mtime_sec, mtime_nsec, true)?;
@@ -2234,6 +2598,240 @@ pub(crate) fn write_test_oci_layout(
     .unwrap();
     std::fs::write(dir.join("index.json"), index).unwrap();
     layout
+}
+
+/// Test-only hooks, so a test can act at a point it could not otherwise
+/// reach in time: between a layer's two application passes (to replace the
+/// file it was opened from), when an OCI layer's verifying read has written
+/// its copy (to see how much was written before a refusal removes it), at a
+/// refusal at a quota (to see what was written of the file being written),
+/// and between the negative check of a final cache entry and its clearing,
+/// by a publish (not ready) or by prune (not live), to act as a concurrent
+/// materializer there. A test may also lower the total quota, make the next
+/// cache directory scans fail, or hold its own cache root in place of the
+/// user's. Each hook is per thread and lasts until its guard is dropped. Not
+/// compiled outside tests.
+#[cfg(test)]
+pub(crate) mod test_seam {
+    use std::cell::Cell;
+    use std::cell::RefCell;
+    use std::path::Path;
+    use std::path::PathBuf;
+
+    type Hook = Box<dyn FnMut(&Path)>;
+
+    thread_local! {
+        static BETWEEN_PASSES: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static COPY_WRITTEN: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static QUOTA_REFUSED: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static BEFORE_CLEAR: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static TOTAL_QUOTA: Cell<Option<u64>> = const { Cell::new(None) };
+        static SCAN_FAILURES: Cell<u32> = const { Cell::new(0) };
+        static CACHE_ROOT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    /// Calls `hook` with the layer file's path after each layer's first pass
+    /// on this thread, until the returned guard is dropped.
+    pub(crate) fn between_passes_hook(hook: impl FnMut(&Path) + 'static) -> Guard {
+        BETWEEN_PASSES.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        Guard(|| BETWEEN_PASSES.with(|slot| *slot.borrow_mut() = None))
+    }
+
+    /// Calls `hook` with an OCI layer copy's path once the verifying read
+    /// that writes it has ended, before any refusal, on this thread, until
+    /// the returned guard is dropped.
+    pub(crate) fn copy_written_hook(hook: impl FnMut(&Path) + 'static) -> Guard {
+        COPY_WRITTEN.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        Guard(|| COPY_WRITTEN.with(|slot| *slot.borrow_mut() = None))
+    }
+
+    /// Calls `hook` with the path of the file being written (a
+    /// docker-archive layer's spool file, an OCI layer's copy, or a layer
+    /// file in the rootfs) when it is refused at a quota on this thread,
+    /// until the returned guard is dropped.
+    pub(crate) fn quota_refused_hook(hook: impl FnMut(&Path) + 'static) -> Guard {
+        QUOTA_REFUSED.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        Guard(|| QUOTA_REFUSED.with(|slot| *slot.borrow_mut() = None))
+    }
+
+    /// Calls `hook` with a final cache entry's path after it was found not
+    /// ready (by a publish) or not live (by prune) and before it is cleared,
+    /// on this thread, until the returned guard is dropped.
+    pub(crate) fn before_clear_hook(hook: impl FnMut(&Path) + 'static) -> Guard {
+        BEFORE_CLEAR.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        Guard(|| BEFORE_CLEAR.with(|slot| *slot.borrow_mut() = None))
+    }
+
+    /// Lowers the total quota to `bytes` on this thread, until the returned
+    /// guard is dropped.
+    pub(crate) fn total_quota_of(bytes: u64) -> Guard {
+        TOTAL_QUOTA.with(|quota| quota.set(Some(bytes)));
+        Guard(|| TOTAL_QUOTA.with(|quota| quota.set(None)))
+    }
+
+    /// Makes the next `count` cache directory scans on this thread fail, until
+    /// the returned guard is dropped.
+    pub(crate) fn fail_scans(count: u32) -> Guard {
+        SCAN_FAILURES.with(|left| left.set(count));
+        Guard(|| SCAN_FAILURES.with(|left| left.set(0)))
+    }
+
+    /// Whether this cache directory scan is one a test made fail.
+    pub(crate) fn scan_fails() -> bool {
+        SCAN_FAILURES.with(|left| {
+            let n = left.get();
+            left.set(n.saturating_sub(1));
+            n > 0
+        })
+    }
+
+    /// Makes `root` Hermit's cache root on this thread, in place of
+    /// `$XDG_CACHE_HOME/hermit` or `$HOME/.cache/hermit`, until the returned
+    /// guard is dropped, so a test that materializes an image never writes
+    /// the user's cache. Podman commands run on this thread meanwhile keep
+    /// their home in `<root>/podman-home` (`podman_store::isolate_for_test`),
+    /// so a test that only resolves an image never writes podman's storage
+    /// into the user's home either; a test that reaches podman without
+    /// holding this root panics there by name.
+    pub(crate) fn cache_root_at(root: &Path) -> Guard {
+        CACHE_ROOT.with(|slot| *slot.borrow_mut() = Some(root.to_path_buf()));
+        Guard(|| CACHE_ROOT.with(|slot| *slot.borrow_mut() = None))
+    }
+
+    /// The cache root a test holds on this thread, if any.
+    pub(crate) fn cache_root() -> Option<PathBuf> {
+        CACHE_ROOT.with(|slot| slot.borrow().clone())
+    }
+
+    /// Removes its hook or quota when dropped.
+    pub(crate) struct Guard(fn());
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+
+    fn call(slot: &'static std::thread::LocalKey<RefCell<Option<Hook>>>, path: &Path) {
+        slot.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook(path);
+            }
+        });
+    }
+
+    pub(super) fn between_passes(layer: &Path) {
+        call(&BETWEEN_PASSES, layer);
+    }
+
+    pub(super) fn copy_written(copy: &Path) {
+        call(&COPY_WRITTEN, copy);
+    }
+
+    pub(super) fn quota_refused(target: &Path) {
+        call(&QUOTA_REFUSED, target);
+    }
+
+    pub(crate) fn before_clear(cache: &Path) {
+        call(&BEFORE_CLEAR, cache);
+    }
+
+    pub(super) fn total_quota() -> Option<u64> {
+        TOTAL_QUOTA.with(Cell::get)
+    }
+}
+
+/// Image fixtures for this crate's tests.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::path::Path;
+
+    /// A layer holding one regular file, `path`, with `data` in it (mode
+    /// 0755), and its parent directories.
+    pub(crate) fn one_file_layer(path: &str, data: &[u8]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(0o755);
+        header.set_mtime(1_700_000_000);
+        header.set_size(data.len() as u64);
+        builder.append_data(&mut header, path, data).unwrap();
+        builder.into_inner().unwrap()
+    }
+
+    /// Writes an `oci-dir` image at `root`: one uncompressed layer, `layer`,
+    /// and `run_config` as the `config` object of its image config (`Env`,
+    /// `WorkingDir`, `Cmd`, `Entrypoint`, written as given, so a test can
+    /// write one that does not parse).
+    pub(crate) fn write_oci_dir(root: &Path, layer: &[u8], run_config: serde_json::Value) {
+        write_oci_dir_sized(root, layer, run_config, true);
+    }
+
+    /// [`write_oci_dir`], with the layer descriptor's `size` written only
+    /// when `declare_size` is true.
+    pub(crate) fn write_oci_dir_sized(
+        root: &Path,
+        layer: &[u8],
+        run_config: serde_json::Value,
+        declare_size: bool,
+    ) {
+        let blob = |bytes: &[u8]| -> String {
+            let hex = super::sha256_hex(bytes);
+            let path = root.join("blobs").join("sha256").join(&hex);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            hex
+        };
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(
+            root.join("oci-layout"),
+            br#"{"imageLayoutVersion":"1.0.0"}"#,
+        )
+        .unwrap();
+        let config = serde_json::to_vec(&serde_json::json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "config": run_config,
+            "rootfs": {
+                "type": "layers",
+                "diff_ids": [format!("sha256:{}", super::sha256_hex(layer))],
+            },
+        }))
+        .unwrap();
+        let config_hex = blob(&config);
+        let layer_hex = blob(layer);
+        let mut descriptor = serde_json::json!({
+            "mediaType": "application/vnd.oci.image.layer.v1.tar",
+            "digest": format!("sha256:{layer_hex}"),
+        });
+        if declare_size {
+            descriptor["size"] = serde_json::json!(layer.len());
+        }
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": format!("sha256:{config_hex}"),
+                "size": config.len(),
+            },
+            "layers": [descriptor],
+        }))
+        .unwrap();
+        let manifest_hex = blob(&manifest);
+        let index = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [{
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": format!("sha256:{manifest_hex}"),
+                "size": manifest.len(),
+                "platform": {"architecture": "amd64", "os": "linux"},
+            }],
+        }))
+        .unwrap();
+        std::fs::write(root.join("index.json"), index).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -3139,6 +3737,61 @@ mod tests {
         );
     }
 
+    /// The layer is applied from Hermit's private copy alone. The one read
+    /// that verified the image's blob wrote that copy; a change to the
+    /// image's own blob afterwards does not change what is applied, because
+    /// that blob is not read again. The control: the unchanged image applies
+    /// the verified tree. The copies' spool goes with the loaded image.
+    #[test]
+    fn a_layer_is_applied_from_its_checked_copy_alone() {
+        use super::test_support::one_file_layer;
+        use super::test_support::write_oci_dir;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("oci");
+        let layer = one_file_layer("verified", b"the verified layer");
+        write_oci_dir(&dir, &layer, serde_json::json!({}));
+        let verified = || {
+            open_local_image(LocalImageKind::OciDir, &dir)
+                .unwrap()
+                .verify(&mut LayerHashCount::default())
+                .unwrap()
+        };
+
+        let control = tmp.path().join("control");
+        std::fs::create_dir_all(&control).unwrap();
+        apply_layers(&verified(), &control).unwrap();
+        assert_eq!(
+            std::fs::read(control.join("verified")).unwrap(),
+            b"the verified layer"
+        );
+
+        let loaded = verified();
+        // After the verification, before the application: the blob at the
+        // verified path now holds another valid layer.
+        let blob = dir.join("blobs").join("sha256").join(sha256_hex(&layer));
+        assert_ne!(
+            loaded.layers[0].path, blob,
+            "the loaded layer is the image's own blob"
+        );
+        std::fs::write(&blob, one_file_layer("swapped", b"not the verified layer")).unwrap();
+        let rootfs = tmp.path().join("rootfs");
+        std::fs::create_dir_all(&rootfs).unwrap();
+        apply_layers(&loaded, &rootfs).unwrap();
+        assert_eq!(
+            std::fs::read(rootfs.join("verified")).unwrap(),
+            b"the verified layer"
+        );
+        assert!(
+            !rootfs.join("swapped").exists(),
+            "the changed blob was applied"
+        );
+        let spool = loaded.layers[0].path.parent().unwrap().to_path_buf();
+        assert!(spool.is_dir());
+        drop(loaded);
+        assert!(!spool.exists(), "the layer copies outlived their image");
+    }
+
     /// M3: only manifest-referenced docker-archive layers are spooled; an
     /// unreferenced entry never lands in the spool directory.
     #[test]
@@ -3194,5 +3847,281 @@ mod tests {
             1,
             "only the one referenced layer may be spooled"
         );
+    }
+}
+
+/// Controls for the layer proof: each one fails where a layer is applied
+/// from bytes that were not verified, where its copy outgrows its bound, or
+/// where its bytes sit where another user could reach them.
+#[cfg(test)]
+mod layer_proof_tests {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+    use std::path::PathBuf;
+
+    use super::test_seam;
+    use super::test_support::one_file_layer;
+    use super::test_support::write_oci_dir;
+    use super::test_support::write_oci_dir_sized;
+    use super::*;
+
+    /// A docker-archive at `dir/image.tar` holding one uncompressed layer.
+    fn docker_archive(dir: &Path, layer: &[u8]) -> PathBuf {
+        let config = serde_json::to_vec(&serde_json::json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "config": {},
+            "rootfs": {"type": "layers", "diff_ids": [format!("sha256:{}", sha256_hex(layer))]},
+        }))
+        .unwrap();
+        let manifest = serde_json::to_vec(&serde_json::json!([{
+            "Config": "config.json",
+            "RepoTags": ["t:latest"],
+            "Layers": ["layer.tar"],
+        }]))
+        .unwrap();
+        let mut builder = tar::Builder::new(Vec::new());
+        for (name, data) in [
+            ("config.json", &config[..]),
+            ("layer.tar", layer),
+            ("manifest.json", &manifest[..]),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_mode(0o644);
+            header.set_size(data.len() as u64);
+            builder.append_data(&mut header, name, data).unwrap();
+        }
+        let path = dir.join("image.tar");
+        std::fs::write(&path, builder.into_inner().unwrap()).unwrap();
+        path
+    }
+
+    /// Opens the oci-dir image at `dir` and verifies its layers, counting the
+    /// bytes hashed.
+    fn verify_dir(dir: &Path, hashed: &mut LayerHashCount) -> Result<LoadedImage, Error> {
+        open_local_image(LocalImageKind::OciDir, dir)
+            .unwrap()
+            .verify(hashed)
+    }
+
+    /// Control (a): the copy a layer is applied from is mode 0600, and the
+    /// directory that holds it is mode 0700, as created, whatever the
+    /// default modes (tempfile makes 0777 directories and `create_new` makes
+    /// 0666 files, each then masked only by the umask).
+    #[test]
+    fn the_layer_copy_and_its_directory_are_owner_only() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("oci");
+        write_oci_dir(
+            &dir,
+            &one_file_layer("verified", b"the verified layer"),
+            serde_json::json!({}),
+        );
+        let loaded = verify_dir(&dir, &mut LayerHashCount::default()).unwrap();
+        let copy = &loaded.layers[0].path;
+        let file_mode = std::fs::metadata(copy).unwrap().mode() & 0o7777;
+        let dir_mode = std::fs::metadata(copy.parent().unwrap()).unwrap().mode() & 0o7777;
+        assert_eq!(
+            (file_mode, dir_mode),
+            (0o600, 0o700),
+            "the layer copy (file, directory) must be owner-only"
+        );
+    }
+
+    /// Control (a), docker-archive: the spool a docker-archive's layers are
+    /// written to is mode 0700 and each spooled layer is mode 0600.
+    #[test]
+    fn the_docker_archive_spool_is_owner_only() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let archive = docker_archive(
+            tmp.path(),
+            &one_file_layer("verified", b"the verified layer"),
+        );
+        let loaded = load_docker_archive(&archive).unwrap();
+        let spool = loaded._spool.as_ref().expect("docker layers are spooled");
+        assert_eq!(
+            std::fs::metadata(spool.path()).unwrap().mode() & 0o7777,
+            0o700,
+            "the docker-archive spool must be owner-only"
+        );
+        assert_eq!(
+            std::fs::metadata(&loaded.layers[0].path).unwrap().mode() & 0o7777,
+            0o600,
+            "a spooled docker-archive layer must be owner-only"
+        );
+    }
+
+    /// Control (c): a blob that grew past the size its manifest declares is
+    /// refused, and its copy never holds a byte past the declared size. The
+    /// verifying read still runs to the blob's end, so every stored byte is
+    /// hashed and the digest mismatch is named first, as the verifier always
+    /// names it.
+    #[test]
+    fn a_copy_stops_at_the_declared_size() {
+        const GROWN: usize = 64 * 1024;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("oci");
+        let layer = one_file_layer("verified", b"the verified layer");
+        write_oci_dir(&dir, &layer, serde_json::json!({}));
+        let blob = dir.join("blobs").join("sha256").join(sha256_hex(&layer));
+        let mut grown = layer.clone();
+        grown.extend(vec![0u8; GROWN]);
+        std::fs::write(&blob, &grown).unwrap();
+        let held = std::rc::Rc::new(std::cell::Cell::new(None));
+        let record = held.clone();
+        let _hook = test_seam::copy_written_hook(move |copy: &Path| {
+            record.set(Some(std::fs::metadata(copy).unwrap().len()));
+        });
+        let mut hashed = LayerHashCount::default();
+        let err = match verify_dir(&dir, &mut hashed) {
+            Ok(_) => panic!("a blob larger than declared must be refused"),
+            Err(err) => format!("{err:#}"),
+        };
+        let held = held.get().expect("the verifying read wrote a copy");
+        assert!(
+            held <= layer.len() as u64,
+            "the copy held {held} bytes, past the {} its manifest declares",
+            layer.len()
+        );
+        assert!(err.contains("OCI layer 0 digest mismatch"), "{err}");
+        assert_eq!(hashed.stored, (layer.len() + GROWN) as u64);
+    }
+
+    /// Control (c), no declared size: a layer whose descriptor declares no
+    /// size has no bound for its copy, so it is refused by name, and nothing
+    /// is read or copied.
+    #[test]
+    fn a_layer_without_a_declared_size_is_refused() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("oci");
+        let layer = one_file_layer("verified", b"the verified layer");
+        write_oci_dir_sized(&dir, &layer, serde_json::json!({}), false);
+        let copies = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let record = copies.clone();
+        let _hook = test_seam::copy_written_hook(move |_: &Path| record.set(record.get() + 1));
+        let mut hashed = LayerHashCount::default();
+        let err = match verify_dir(&dir, &mut hashed) {
+            Ok(_) => panic!("a layer with no declared size must be refused"),
+            Err(err) => format!("{err:#}"),
+        };
+        assert!(err.contains("declares no size"), "{err}");
+        assert_eq!(copies.get(), 0, "nothing may be copied without a bound");
+        assert_eq!(hashed, LayerHashCount::default(), "nothing may be read");
+    }
+
+    /// Records, at a refusal at a quota, how many bytes the file being
+    /// written held (none if it was never created).
+    fn held_at_refusal() -> (std::rc::Rc<std::cell::Cell<Option<u64>>>, test_seam::Guard) {
+        let held = std::rc::Rc::new(std::cell::Cell::new(None));
+        let record = held.clone();
+        let guard = test_seam::quota_refused_hook(move |target: &Path| {
+            record.set(Some(std::fs::metadata(target).map_or(0, |meta| meta.len())));
+        });
+        (held, guard)
+    }
+
+    /// Control (f), docker-archive: a referenced layer larger than what is
+    /// left of the spool quota is refused, by the quota, before any byte past
+    /// the quota is written to the spool.
+    #[test]
+    fn a_docker_archive_layer_past_the_quota_is_refused_before_it_is_spooled() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let archive = docker_archive(tmp.path(), &one_file_layer("big", &[0x5a; 8 * 1024]));
+        let quota = 1024;
+        let _quota = test_seam::total_quota_of(quota);
+        let (held, _hook) = held_at_refusal();
+        let err = load_docker_archive(&archive)
+            .err()
+            .expect("a layer past the spool quota must be refused");
+        let held = held.get().expect("the refusal must be the spool quota's");
+        assert!(
+            held <= quota,
+            "{held} bytes of the layer were spooled, past the {quota}-byte quota"
+        );
+        let msg = format!("{err:#}");
+        assert!(msg.contains("quota for spooled layer bytes"), "{msg}");
+    }
+
+    /// Control (f), OCI: a layer declaring more than what is left of the
+    /// spool quota is refused, by the quota, before its copy is created, so
+    /// the OCI copies are bounded as the docker-archive spool is.
+    #[test]
+    fn an_oci_layer_past_the_spool_quota_is_refused_before_it_is_copied() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("oci");
+        write_oci_dir(
+            &dir,
+            &one_file_layer("big", &[0x5a; 8 * 1024]),
+            serde_json::json!({}),
+        );
+        let quota = 1024;
+        let _quota = test_seam::total_quota_of(quota);
+        let (held, _hook) = held_at_refusal();
+        let mut hashed = LayerHashCount::default();
+        let err = match verify_dir(&dir, &mut hashed) {
+            Ok(_) => panic!("a layer past the spool quota must be refused"),
+            Err(err) => format!("{err:#}"),
+        };
+        assert_eq!(
+            held.get(),
+            Some(0),
+            "the refusal must be the spool quota's, before the copy exists"
+        );
+        assert!(err.contains("quota for spooled layer bytes"), "{err}");
+        assert_eq!(hashed, LayerHashCount::default(), "nothing may be read");
+    }
+
+    /// Control (f), layers: a layer file larger than what is left of the
+    /// total quota is refused, by the quota and naming the file, before any
+    /// byte past the quota is written into the rootfs.
+    #[test]
+    fn a_layer_file_past_the_quota_is_refused_before_it_is_written() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("oci");
+        write_oci_dir(
+            &dir,
+            &one_file_layer("big", &[0x5a; 8 * 1024]),
+            serde_json::json!({}),
+        );
+        let loaded = verify_dir(&dir, &mut LayerHashCount::default()).unwrap();
+        let quota = 1024;
+        let _quota = test_seam::total_quota_of(quota);
+        let (held, _hook) = held_at_refusal();
+        let rootfs = tmp.path().join("rootfs");
+        std::fs::create_dir_all(&rootfs).unwrap();
+        let err = apply_layers(&loaded, &rootfs)
+            .expect_err("a layer file past the total quota must be refused");
+        let held = held.get().expect("the refusal must be the total quota's");
+        assert!(
+            held <= quota,
+            "{held} bytes of the file were written, past the {quota}-byte quota"
+        );
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("exceeds the 1024-byte quota at \"big\""),
+            "{msg}"
+        );
+    }
+}
+
+/// The private-directory check itself.
+#[cfg(test)]
+mod private_dir_tests {
+    use super::*;
+
+    /// The private-directory check refuses a directory that its group or
+    /// others can enter.
+    #[test]
+    fn a_layer_directory_with_group_or_other_bits_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let open = tmp.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let err = require_private_dir(&open).expect_err("a 0750 directory is not private");
+        assert!(format!("{err:#}").contains("is not private"), "{err:#}");
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o700)).unwrap();
+        require_private_dir(&open).unwrap();
     }
 }

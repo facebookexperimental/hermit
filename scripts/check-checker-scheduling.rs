@@ -99,6 +99,17 @@ const ALLOWLIST: &[(&str, &str)] = &[
          Open defect in the scan itself: https://github.com/facebookexperimental/hermit/issues/335. \
          Delete this entry when that node lands.",
     ),
+    (
+        "scripts/check-rustfmt-roots.rs",
+        "Its one scheduler is Meta's internal Buck contract test, which assembles \
+         a tree from every package's :rustfmt-sources and runs this script over it \
+         at diff time, where Cargo cannot run; that scheduler is not exported, so \
+         nothing in this tree names it. This tree doesn't need a second formatting \
+         gate, because lint.rustfmt already checks the same files with the same \
+         pinned formatter through cargo fmt. The script's own unit tests aren't \
+         orphaned either: run-script-tests discovers them, so check.script_unit_tests \
+         runs them. Delete this entry if a DAG node ever runs the check itself.",
+    ),
 ];
 
 /// Is this tracked path a checker entrypoint?

@@ -39,7 +39,7 @@
 //! justify lines. Every run prints which comparison ran
 //! (`BASE: HEAD baseline compared` or `BASE: skipped: <reason>`);
 //! Sapling scope always skips. The real base comparison (explicit
-//! merge-base revision) is F4 follow-up dh-l4tx3z.
+//! merge-base revision) is left to the F4 follow-up.
 //! A syntax count is not a safety proof; it is a mechanical record
 //! that cannot drift silently.
 //!
@@ -580,7 +580,7 @@ fn locate_src(args: &Args) -> Result<PathBuf, String> {
 /// the gate (CI, validation, export) HEAD already contains the
 /// edited baseline, so a committed raise is enforced by the seat's
 /// review of its justify lines, not here. The real base comparison
-/// (explicit merge-base revision) is F4 follow-up dh-l4tx3z.
+/// (explicit merge-base revision) is left to the F4 follow-up.
 enum BaseComparison {
     Compared(Baseline),
     Skipped(&'static str),

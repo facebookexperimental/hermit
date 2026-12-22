@@ -15,6 +15,7 @@ use std::num::NonZeroU32;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::time::Duration;
 use std::time::SystemTime;
 
 use chrono::DateTime;
@@ -319,8 +320,33 @@ pub struct PropertyFile {
 /// threshold is clamped just short of the indefinite sentinel.
 pub const MAX_CHAOS_TIMED_WAIT_SPREAD: f64 = 1000.0;
 
+/// The default `--chaos-passover-bound` ([`Config::chaos_passover_bound`]):
+/// a runnable thread passed over at 2 chaos slice ends moves ahead of the
+/// thread that keeps passing it over.
+pub const DEFAULT_CHAOS_PASSOVER_BOUND: u32 = 2;
+
+/// The bound every run before `--chaos-passover-bound` existed used, when it
+/// was a scheduler constant. Readers of bytes written before the option
+/// (pre-field configurations, the legacy backend form, chaos recordings)
+/// pin this historical value, never the current default, so changing the
+/// default cannot silently change what existing bytes mean.
+pub const PRE_OPTION_CHAOS_PASSOVER_BOUND: u32 = 2;
+
+// The shipped default and historical bound are the same today. Because
+// record start and replay pin the historical bound, raising the default
+// alone would not change how existing chaos recordings replay; it would
+// make fresh chaos runs and new recordings of the same seed schedule
+// differently. Moving the record path itself to a new bound is what
+// requires a RECORD_VERSION bump. This guard forces that as a deliberate,
+// reviewed step, never a silent change.
+const _: () = assert!(
+    DEFAULT_CHAOS_PASSOVER_BOUND == PRE_OPTION_CHAOS_PASSOVER_BOUND,
+    "moving the shipped chaos passover default is a deliberate step; moving the record path with it requires a RECORD_VERSION bump"
+);
+
 /// Configuration options for detcore.
 #[derive(Debug, Serialize, Deserialize, Clone, Parser)]
+#[clap(group(clap::ArgGroup::new("choice_source").args(["choice_tape", "choice_controller"])))]
 pub struct Config {
     /// Disable virtual/logical time. Note that virtual time is required for virtual metadata.
     #[clap(long = "no-virtualize-time", action = clap::ArgAction::SetFalse)]
@@ -663,7 +689,9 @@ pub struct Config {
     /// monotonically increase. It is in RFC3339 format such as `2026-01-01T00:00:00Z`.
     /// The stable default here is for library callers and wire-format fixtures;
     /// the `hermit run` and `hermit oci run` commands replace an omitted CLI
-    /// default with one host wall-clock sample taken before backend dispatch.
+    /// default with one host wall-clock sample taken before backend dispatch,
+    /// except `hermit run --audit`, whose clock starts at this stable default
+    /// (2026-01-01T00:00:00Z), never at the host's time.
     ///
     /// A guest that checks TLS certificates over the host network (`--network=host` or
     /// `--record-networking`) checks them against this clock, so an epoch outside a server
@@ -844,6 +872,19 @@ pub struct Config {
     #[clap(skip)]
     pub container_procfs: bool,
 
+    /// Whether the host forces a process's write to its own memory through
+    /// `/proc/<pid>/mem` (its `proc_mem.force_override` policy), as Hermit's
+    /// outer process probed it before the run, from the host's own `/proc`;
+    /// in a replay, what the recording's probe found. Detcore serves a
+    /// guest's write-open of its own `mem` file, which a read-only `/proc`
+    /// refuses, and the writes through it, only where this is
+    /// [`crate::proc_mem::ProcMemForce::Always`]. The default, `NotProbed`
+    /// (every library caller that does not probe, and every older
+    /// configuration), serves none. Runtime provenance, not a user option.
+    #[serde(default)]
+    #[clap(skip)]
+    pub proc_mem_force: crate::proc_mem::ProcMemForce,
+
     /// Sequentialize thread execution deterministically.
     #[clap(long)]
     pub sequentialize_threads: bool,
@@ -874,8 +915,14 @@ pub struct Config {
     #[clap(long)]
     pub untrap_passthrough_syscalls: bool,
 
-    /// In chaos mode, uses much cheaper approximate preemption timers.  Only makes sense
-    /// when recording preemptions for later (precise) replay.
+    /// In a non-recording chaos run, use much cheaper approximate
+    /// preemption timers: an imprecise slice end lands at the first
+    /// exit at or past its target, so that run's schedule can change
+    /// from one run to the next. This does not apply while recording
+    /// preemptions: recorded slice ends form priority-history
+    /// checkpoints and always arm precisely, because an imprecise
+    /// stop stamps a counter that lags the guest position it stopped
+    /// at and precise replay would refuse it.
     #[clap(long)]
     pub imprecise_timers: bool,
 
@@ -1098,6 +1145,55 @@ pub struct Config {
     #[clap(long, value_name = "factor")]
     pub chaos_timed_wait_spread: Option<f64>,
 
+    /// How many chaos slice ends may pass a runnable thread over before the thread that keeps winning moves behind it.
+    ///
+    /// Under `--chaos` a running thread redraws its priority at each of its
+    /// timer-slice ends, while a runnable thread that has not run keeps the
+    /// priority it drew at creation. Each slice end at which the redrawn
+    /// priority still beats a queued thread counts one pass over that
+    /// thread, from its last committed turn; at this many passes, the
+    /// redrawing thread instead takes the priority one below the passed-over
+    /// thread, so that thread keeps the lead over the redrawing thread
+    /// until it blocks or the redrawing thread's next change point (at
+    /// the last priority the changing thread instead shares the waiter's
+    /// band, where the two round-robin). The default is 2
+    /// ([`DEFAULT_CHAOS_PASSOVER_BOUND`]).
+    ///
+    /// The default has a blind spot: demotion comes after only two slices,
+    /// so races that need a waiting thread held back longer can be
+    /// effectively unfindable however many seeds are swept. Measured on
+    /// the ptrace backend at this revision, in finite sweeps (which do not
+    /// prove no seed exists; reproduce with the `tests/chaos`
+    /// lock_granularity and order_violation guests under chaos-stress at
+    /// these bounds): the lock-granularity lost update was found
+    /// in 0 of 1000 seeds at 2 and 0 of 300 at 8, but 17 of 300 at 16;
+    /// the order race was found at about 1.5% of seeds at 4 and 12-14% at
+    /// 8. For race hunting pass a larger bound (8 or 16 in those
+    /// measurements). The cost is linear: a passed-over thread waits at
+    /// most this many slices of each thread ahead of it, so any finite
+    /// bound still demotes eventually, but a very large bound can hold a
+    /// waiter back for a very long run, up to the busy-wait hangs the
+    /// bound was added to stop.
+    ///
+    /// It applies only under `--chaos` with timer preemption and the
+    /// default scheduling heuristic, where every change point is such a
+    /// draw. It has no effect under any non-default heuristic (random or
+    /// connectbind), without timer preemption, under a preemption replay,
+    /// or while a schedule replay
+    /// dictates turns; past the end of a schedule replay, the replay
+    /// invocation's bound applies to the unguided rest. A preemption
+    /// recording stores the priority each change point took, so its replay
+    /// needs no bound. At least 1.
+    #[serde(default = "default_chaos_passover_bound")]
+    #[clap(
+        long,
+        default_value_t = DEFAULT_CHAOS_PASSOVER_BOUND,
+        value_name = "slices",
+        value_parser = parse_chaos_passover_bound,
+        requires = "chaos"
+    )]
+    pub chaos_passover_bound: u32,
+
     /// Record the timing of preemption events for future replay or experimentation.
     /// This is only useful in chaos modes.
     #[clap(long)]
@@ -1117,6 +1213,52 @@ pub struct Config {
     /// writer created nothing.
     #[clap(long, value_name = "filepath")]
     pub record_preemptions_to: Option<PathBuf>,
+
+    /// Experimental: answer the chaos scheduler's choice points (timeslice lengths,
+    /// priority redraws, and new threads' starting priorities) from this byte
+    /// tape, one byte per choice in run order. Byte 0, or an exhausted tape, takes the default (seeded) choice, so
+    /// an empty tape is the ordinary `--chaos` run. A slice byte b picks the mean
+    /// slice times 2^((b-128)/16), rounded half up; a priority byte spreads 255
+    /// levels over the priority range. ptrace backend only.
+    #[serde(default)]
+    #[clap(
+        long,
+        value_name = "filepath",
+        requires = "chaos",
+        conflicts_with_all = [
+            "choice_controller",
+            "replay_preemptions_from",
+            "replay_schedule_from",
+            "chaos_target_races",
+        ]
+    )]
+    pub choice_tape: Option<PathBuf>,
+
+    /// Experimental: ask an external controller listening on this Unix stream
+    /// socket for each chaos choice point: one JSON line per request (with
+    /// `"schema":1`) and one per answer, `{"i":N,"v":V}`, `{"i":N,"default":true}`
+    /// or `{"i":N,"refuse":"reason"}`. A refusal stops the run as a policy refusal
+    /// (exit 122), naming the choice.
+    /// ptrace backend only.
+    #[serde(default)]
+    #[clap(
+        long,
+        value_name = "socket-path",
+        requires = "chaos",
+        conflicts_with_all = [
+            "replay_preemptions_from",
+            "replay_schedule_from",
+            "chaos_target_races",
+        ]
+    )]
+    pub choice_controller: Option<PathBuf>,
+
+    /// Experimental: write every choice request and the answer used to this file,
+    /// one JSON line each (`"schema":1`). Needs `--choice-tape` or
+    /// `--choice-controller`.
+    #[serde(default)]
+    #[clap(long, value_name = "filepath", requires = "choice_source")]
+    pub choice_record: Option<PathBuf>,
 
     /// JSON file to read recorded preemptions from.  When `--chaos` mode is activated, these
     /// recorded preemption points take the place of randomized scheduling decisions.
@@ -1677,6 +1819,48 @@ pub struct Config {
     #[clap(long, value_name = "virtual-nanoseconds")]
     pub virtual_timeout: Option<NonZeroU64>,
 
+    /// How much host time one thread armed at the release barrier may be seen
+    /// asleep before the run is refused as `extio-valve-sleep`. When a
+    /// committed signal wakes a thread blocked in a call outside the run queue,
+    /// the scheduler commits no turn until that thread's continuation is posted
+    /// (`Scheduler::step2_release_signaled_background`). While it waits it
+    /// samples each armed thread's host task state at most every 100ms; a gap
+    /// between two samples counts unless both show the thread runnable or
+    /// stopped (`R`, `t` or `T`), and a state that cannot be read, or a backend
+    /// whose guest threads are not host tasks (KVM), counts. So a thread the
+    /// tracer holds in a stop under a loaded host does not count, and one that
+    /// stays asleep does. The count is sampled host residency, never guest
+    /// time: it only decides when a wait that is already outside the schedule
+    /// is refused, never a turn. A value is a whole number of milliseconds or
+    /// seconds (`1500ms`, `30s`), at least 100ms, and no more than
+    /// `--release-barrier-backstop`; any other is a configuration error
+    /// naming the flag, before launch (exit 125), not a policy refusal.
+    #[serde(default = "default_release_barrier_sleep_limit")]
+    #[clap(
+        long,
+        value_name = "duration",
+        default_value = "30s",
+        value_parser = parse_release_barrier_limit
+    )]
+    pub release_barrier_sleep_limit: Duration,
+
+    /// How much host time the release barrier may wait in all, from the first
+    /// pass that finds an armed thread's continuation unposted, before the run
+    /// is refused as `extio-valve-backstop`, whatever the armed threads' states
+    /// (`--release-barrier-sleep-limit`). A thread posting its continuation
+    /// does not restart it. A value is a whole number of milliseconds or
+    /// seconds (`1500ms`, `600s`), at least 100ms and at least
+    /// `--release-barrier-sleep-limit`; any other is a configuration error
+    /// naming the flag, before launch (exit 125), not a policy refusal.
+    #[serde(default = "default_release_barrier_backstop")]
+    #[clap(
+        long,
+        value_name = "duration",
+        default_value = "600s",
+        value_parser = parse_release_barrier_limit
+    )]
+    pub release_barrier_backstop: Duration,
+
     /// Shut down immediately upon SIGINT, rather than letting the guest handle it.
     #[clap(long)]
     pub sigint_instakill: bool,
@@ -1731,6 +1915,26 @@ pub struct Config {
     #[serde(default)]
     #[clap(skip = false)]
     pub replaying: bool,
+
+    /// **Internal:** Set only by `hermit replay --write-output-files`.
+    /// Detcore never reads it; the replay tool does. Without it replay
+    /// is rr-like: regular-file writes and opens are answered from the
+    /// recording and no regular-file output is created for them.
+    /// With it, replay re-applies them as it did before the rr-like
+    /// default. In both modes the disposable replay root still
+    /// receives what replay needs and what namespace state later live
+    /// calls observe: exec images and their dependencies (including
+    /// guest-built executables and symlink topology), the working
+    /// directory, mkdir/rename/symlink and other confined path-mutation
+    /// results, empty files a confined `mknod` makes, materialized
+    /// directories, and relative removals.
+    /// Kernel-object state (socket, eventfd, epoll) is likewise live
+    /// in both modes. Captured stdout/stderr are emitted either way.
+    ///
+    /// Like `replaying`, it never enters the legacy form.
+    #[serde(default)]
+    #[clap(skip = false)]
+    pub replay_write_output_files: bool,
 
     /// **Internal:** debugging option to stop execution after a specific scheduler commit, aka turn number
     /// (non-negative integer). This only makes sense if `--sequentialize-threads` is specified, as the scheduler is otherwise not engaged.
@@ -1952,6 +2156,24 @@ pub struct Config {
     #[clap(long, value_name = "count", value_parser = parse_virtual_cpus)]
     pub virtual_cpus: Option<NonZeroU32>,
 
+    /// Present a kernel with this release, so `uname -r`,
+    /// `/proc/sys/kernel/osrelease`, `/proc/version` and
+    /// `/proc/cmdline`'s boot image all name it. Without this flag the
+    /// guest sees Hermit's fixed 5.2.0. The kernel's build date stays the
+    /// epoch, so varying the release does not move the version string.
+    /// A release is at most 64 bytes of letters, digits and . _ + - ~:
+    /// `uname`'s field holds 64 bytes and a terminator, and
+    /// a longer value would make `uname` and procfs stop agreeing.
+    /// Hermit does not check that the release looks like one Linux has
+    /// shipped, and a genuinely old release may make glibc's ABI-tag
+    /// check refuse libraries the guest loads, as that kernel would.
+    /// Replaying a preemption record under another release isn't
+    /// refused: the schedule stays recorded while the guest sees this
+    /// release, and no warning marks the mismatch yet.
+    #[serde(default)]
+    #[clap(long, value_name = "release", value_parser = parse_kernel_release)]
+    pub kernel_release: Option<String>,
+
     /// How much of `/proc` the guest sees. Every level is the same on every
     /// backend and host. `minimal` (the default) shows a small set, modelled
     /// on gVisor's; `standard` shows every system-wide name Detcore serves or
@@ -2156,6 +2378,55 @@ fn parse_virtual_cpus(value: &str) -> Result<NonZeroU32, String> {
         })
 }
 
+/// The most bytes `--kernel-release` presents: a `utsname` field is 65
+/// bytes, and Detcore's `uname` fills the first 64 and leaves the last as
+/// the terminator, while procfs prints the release whole.
+pub const MAX_KERNEL_RELEASE_BYTES: usize = 64;
+
+/// Why `value` is not a kernel release Hermit can present, or `None` when
+/// it is one. The length bound is the load-bearing one. `uname` silently
+/// truncates its field at [`MAX_KERNEL_RELEASE_BYTES`], so a longer
+/// release would make `uname -r` and `/proc/sys/kernel/osrelease` name
+/// different kernels, which is exactly the disagreement one machine
+/// description exists to prevent. Whitespace and control characters go
+/// the same way for a smaller reason: `/proc/version` and
+/// `/proc/cmdline` are space-separated lines, and a release holding a
+/// space or a newline could not be read back out of either.
+fn kernel_release_refusal(value: &str) -> Option<String> {
+    if value.is_empty() {
+        return Some("expected a kernel release, for example --kernel-release 6.8.0".to_owned());
+    }
+    if value.len() > MAX_KERNEL_RELEASE_BYTES {
+        return Some(format!(
+            "expected a kernel release of at most {MAX_KERNEL_RELEASE_BYTES} bytes, \
+             because uname's release field holds no more and a longer value would \
+             make uname and procfs disagree, for example --kernel-release 6.8.0"
+        ));
+    }
+    // A Linux release names letters, digits and a few separators, and
+    // nothing else. The reproducer command line writes the value
+    // unquoted, so a semicolon or a dollar-parenthesis would stop being
+    // one argument there; refusing by character set keeps every
+    // accepted release one word everywhere it's written.
+    if let Some(c) = value
+        .chars()
+        .find(|c| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '_' | '+' | '-' | '~'))
+    {
+        return Some(format!(
+            "expected a kernel release of letters, digits and . _ + - ~, \
+             and {c:?} isn't one of those, for example --kernel-release 6.8.0"
+        ));
+    }
+    None
+}
+
+fn parse_kernel_release(value: &str) -> Result<String, String> {
+    match kernel_release_refusal(value) {
+        Some(refusal) => Err(refusal),
+        None => Ok(value.to_owned()),
+    }
+}
+
 /// Why a run may not rewrite exclusive loops in the guest's memory
 /// ([`Config::rewrite_exclusives_in_memory_refusal`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2233,6 +2504,13 @@ impl Config {
         self
     }
 
+    /// Whether a choice source (`--choice-tape` or `--choice-controller`)
+    /// answers this run's scheduling choices: the run goes through the
+    /// controller runner (`hermit-run-choices`) instead of the ordinary one.
+    pub fn has_choice_source(&self) -> bool {
+        self.choice_tape.is_some() || self.choice_controller.is_some()
+    }
+
     /// Whether the epoch is the stable library default omitted by `Display`.
     pub fn has_default_epoch(&self) -> bool {
         self.epoch == DEFAULT_EPOCH_STR.parse::<DateTime<Utc>>().unwrap()
@@ -2301,6 +2579,12 @@ impl Config {
                  requires, got {spread}"
             );
         }
+        assert!(
+            self.chaos_passover_bound >= 1,
+            "chaos_passover_bound must be at least 1, as `hermit run \
+             --chaos-passover-bound` requires, got {}",
+            self.chaos_passover_bound
+        );
         let minimum_max_timeslice = self.minimum_max_timeslice_nanos();
         assert!(
             self.max_timeslice
@@ -2308,6 +2592,14 @@ impl Config {
             "max_timeslice must be at least one RCB ({} virtual nanoseconds)",
             minimum_max_timeslice
         );
+        // The command line refuses these by name; a configuration that
+        // arrived another way (deserialized, or built by a library
+        // caller) must not present a release `uname` would truncate.
+        if let Some(release) = &self.kernel_release
+            && let Some(refusal) = kernel_release_refusal(release)
+        {
+            panic!("kernel_release {release:?}: {refusal}");
+        }
     }
 
     /// Whether this run may rewrite exclusive loops in the guest's memory,
@@ -2333,6 +2625,24 @@ impl Config {
         None
     }
 
+    /// The debug-only notice for inoperative `--imprecise-timers`: the
+    /// flag is set, but this run records preemptions, so
+    /// [`Self::imprecise_timers_apply`] is false. Pure: it reads no
+    /// tracing state, so callers that own a tracing subscriber emit it
+    /// at DEBUG after that subscriber exists. It is not a warning,
+    /// because precise recording is the intended behaviour and a clean
+    /// default-level run stays silent.
+    pub fn imprecise_timers_notice(&self) -> Option<&'static str> {
+        if self.imprecise_timers && !self.imprecise_timers_apply() {
+            Some(
+                "--imprecise-timers does not apply to recorded slice ends: \
+                 recording precisely for priority-history checkpoints",
+            )
+        } else {
+            None
+        }
+    }
+
     /// Sanity check the flags, and update any wherever flag B is implied by A.
     pub fn validate(&mut self) {
         self.validate_invariants();
@@ -2355,6 +2665,9 @@ impl Config {
         if self.record_preemptions_to.is_some() {
             self.record_preemptions = true;
         }
+        // No notice here: validation runs before any tracing subscriber
+        // exists. The CLI emits `imprecise_timers_notice()` at DEBUG
+        // after it initializes tracing for the run.
         // TODO: separate out recording flags: --record-preemptions vs --record-schedule-trace
         // if self.record_preemptions && !self.chaos {
         //     tracing::warn!(
@@ -2370,7 +2683,7 @@ impl Config {
             self.sequentialize_threads = true;
         }
 
-        if self.replay_preemptions_from.is_some() && self.imprecise_timers {
+        if self.replay_preemptions_from.is_some() && self.imprecise_timers_apply() {
             eprintln!(
                 "WARNING: Setting --imprecise timers with --replay-preemptions-from is probably not what you want. They won't replay precisely."
             );
@@ -2421,6 +2734,23 @@ impl Config {
     /// This is independent of RCB accounting and does not certify a clock.
     pub fn use_preemption_timer(&self) -> bool {
         self.max_timeslice.is_some() && self.backend.delivers_preemption_timer_events
+    }
+
+    /// Whether `--imprecise-timers` may take effect under this config. It
+    /// never may in a run recording preemptions (`record_preemptions`, or
+    /// `record_preemptions_to` before finalization folds it into
+    /// `record_preemptions`): every recorded slice end forms a priority-history
+    /// checkpoint, and an imprecise stop stamps a counter that lags the
+    /// guest position it stopped at, which precise replay later refuses.
+    /// Timer arming, overshoot reporting, handler-return reports and the
+    /// small-timeslice notice all ask this effective predicate, so a
+    /// recording runs with the same precise mechanisms as its replay.
+    /// Two deliberate raw-flag gates remain: `replays_lone_preemptions`
+    /// (so no lone slice end is ever taken stoplessly under the flag) and
+    /// the instruction-offset refusals, which only ever refuse a requested
+    /// combination.
+    pub fn imprecise_timers_apply(&self) -> bool {
+        self.imprecise_timers && !self.record_preemptions && self.record_preemptions_to.is_none()
     }
 
     /// Whether a thread that is the only one able to run may skip its
@@ -2828,6 +3158,9 @@ impl fmt::Display for Config {
         }
         if self.chaos {
             write!(f, " --chaos")?;
+            if self.chaos_passover_bound != DEFAULT_CHAOS_PASSOVER_BOUND {
+                write!(f, " --chaos-passover-bound={}", self.chaos_passover_bound)?;
+            }
         }
         if let Some(range) = self.chaos_timeslice_range {
             write!(f, " --chaos-timeslice-range={range}")?;
@@ -2956,6 +3289,20 @@ impl fmt::Display for Config {
         if let Some(bound) = self.virtual_timeout {
             write!(f, " --virtual-timeout={}", bound)?;
         }
+        if self.release_barrier_sleep_limit != DEFAULT_RELEASE_BARRIER_SLEEP_LIMIT {
+            write!(
+                f,
+                " --release-barrier-sleep-limit={}",
+                release_barrier_limit_text(self.release_barrier_sleep_limit)
+            )?;
+        }
+        if self.release_barrier_backstop != DEFAULT_RELEASE_BARRIER_BACKSTOP {
+            write!(
+                f,
+                " --release-barrier-backstop={}",
+                release_barrier_limit_text(self.release_barrier_backstop)
+            )?;
+        }
         if self.sigint_instakill {
             write!(f, " --sigint-instakill")?;
         }
@@ -3039,6 +3386,9 @@ impl fmt::Display for Config {
         }
         if let Some(cpus) = self.virtual_cpus {
             write!(f, " --virtual-cpus={cpus}")?;
+        }
+        if let Some(release) = &self.kernel_release {
+            write!(f, " --kernel-release={release}")?;
         }
         match self.proc_level {
             ProcLevel::Minimal => {}
@@ -3793,6 +4143,145 @@ fn signal_state_copy_default() -> bool {
     true
 }
 
+/// [`Config::release_barrier_sleep_limit`]'s default: 30 seconds of sampled
+/// sleep, the release barrier's wall-time bound before the limit existed.
+pub const DEFAULT_RELEASE_BARRIER_SLEEP_LIMIT: Duration = Duration::from_secs(30);
+
+/// [`Config::release_barrier_backstop`]'s default: 600 seconds of host time.
+pub const DEFAULT_RELEASE_BARRIER_BACKSTOP: Duration = Duration::from_secs(600);
+
+/// The shortest release-barrier limit accepted: the barrier's sampling
+/// interval. The barrier samples an armed thread at most this often, so a
+/// shorter limit would be passed by the first counted interval before the
+/// barrier could look again, and would measure the sampling interval rather
+/// than the thread.
+pub const MIN_RELEASE_BARRIER_LIMIT: Duration = Duration::from_millis(100);
+
+/// The longest release-barrier limit accepted: the most whole milliseconds
+/// the flags' parser can read ([`parse_release_barrier_limit`]).
+pub const MAX_RELEASE_BARRIER_LIMIT: Duration = Duration::from_millis(u64::MAX);
+
+/// `Config::release_barrier_sleep_limit` for a serialized configuration
+/// written before the field existed: the default.
+fn default_release_barrier_sleep_limit() -> Duration {
+    DEFAULT_RELEASE_BARRIER_SLEEP_LIMIT
+}
+
+/// `Config::release_barrier_backstop` for a serialized configuration written
+/// before the field existed: the default.
+fn default_release_barrier_backstop() -> Duration {
+    DEFAULT_RELEASE_BARRIER_BACKSTOP
+}
+
+/// Parses a release-barrier limit: a whole number of milliseconds (`1500ms`)
+/// or seconds (`30s`). Its range is checked on the resolved configuration
+/// ([`release_barrier_limits_refusal`]), so that a `--config` file and a
+/// `--from` manifest are checked the same way.
+pub fn parse_release_barrier_limit(src: &str) -> Result<Duration, String> {
+    let (digits, millis_per_unit) = if let Some(digits) = src.strip_suffix("ms") {
+        (digits, 1)
+    } else if let Some(digits) = src.strip_suffix('s') {
+        (digits, 1000)
+    } else {
+        return Err(format!(
+            "expected a whole number of milliseconds or seconds, such as 1500ms or 30s, not {src:?}"
+        ));
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!(
+            "expected a whole number of milliseconds or seconds, such as 1500ms or 30s, not {src:?}"
+        ));
+    }
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|count| count.checked_mul(millis_per_unit))
+        .map(Duration::from_millis)
+        .ok_or_else(|| format!("{src:?} is too long a duration"))
+}
+
+/// `limit` in whole milliseconds, or `None` when it is not a whole number of
+/// them or exceeds [`MAX_RELEASE_BARRIER_LIMIT`]: the values the parser can
+/// produce, so the only ones `Display` can write exactly.
+fn whole_release_barrier_millis(limit: Duration) -> Option<u64> {
+    (limit.subsec_nanos().is_multiple_of(1_000_000) && limit <= MAX_RELEASE_BARRIER_LIMIT)
+        .then(|| u64::try_from(limit.as_millis()).ok())
+        .flatten()
+}
+
+/// How [`Config`]'s `Display` writes a release-barrier limit: in the form
+/// [`parse_release_barrier_limit`] reads, or, for a value it cannot read (a
+/// configuration built or deserialized without the resolved check), exactly
+/// as `Duration`'s `Debug` writes it, which the parser refuses rather than
+/// rounds.
+fn release_barrier_limit_text(limit: Duration) -> String {
+    match whole_release_barrier_millis(limit) {
+        Some(millis) if millis.is_multiple_of(1000) => format!("{}s", millis / 1000),
+        Some(millis) => format!("{millis}ms"),
+        None => format!("{limit:?}"),
+    }
+}
+
+/// Why the release barrier's limits, `sleep_limit`
+/// ([`Config::release_barrier_sleep_limit`]) and `backstop`
+/// ([`Config::release_barrier_backstop`]), cannot configure a run, or `None`
+/// when they can: each must be a whole number of milliseconds from
+/// [`MIN_RELEASE_BARRIER_LIMIT`] to [`MAX_RELEASE_BARRIER_LIMIT`], so that it
+/// is written and read back exactly, and the backstop at least the sleep
+/// limit.
+pub fn release_barrier_limits_refusal(sleep_limit: Duration, backstop: Duration) -> Option<String> {
+    let minimum = release_barrier_limit_text(MIN_RELEASE_BARRIER_LIMIT);
+    for (flag, limit) in [
+        ("--release-barrier-sleep-limit", sleep_limit),
+        ("--release-barrier-backstop", backstop),
+    ] {
+        if whole_release_barrier_millis(limit).is_none() {
+            return Some(format!(
+                "{flag}={limit:?} is not a whole number of milliseconds no longer than {}",
+                release_barrier_limit_text(MAX_RELEASE_BARRIER_LIMIT)
+            ));
+        }
+        if limit < MIN_RELEASE_BARRIER_LIMIT {
+            return Some(format!(
+                "{flag}={} is shorter than {minimum}, the release barrier's sampling interval",
+                release_barrier_limit_text(limit)
+            ));
+        }
+    }
+    (backstop < sleep_limit).then(|| {
+        format!(
+            "--release-barrier-backstop={} is shorter than --release-barrier-sleep-limit={}: \
+             the backstop must be at least the sleep limit",
+            release_barrier_limit_text(backstop),
+            release_barrier_limit_text(sleep_limit)
+        )
+    })
+}
+
+/// `Config::chaos_passover_bound` for a serialized configuration written
+/// before the field existed: the historical bound of the runs that wrote
+/// it, never whatever the shipped default later becomes.
+fn default_chaos_passover_bound() -> u32 {
+    PRE_OPTION_CHAOS_PASSOVER_BOUND
+}
+
+/// Parse `--chaos-passover-bound` ([`Config::chaos_passover_bound`]): a
+/// count of slice ends, at least 1.
+fn parse_chaos_passover_bound(src: &str) -> Result<u32, String> {
+    let bound = src.parse::<u32>().map_err(|error| {
+        format!("--chaos-passover-bound takes a count of slices, got {src:?}: {error}")
+    })?;
+    if bound == 0 {
+        return Err(
+            "--chaos-passover-bound must be at least 1 (at 1 a passed-over thread \
+             already moves ahead at the first slice end); give 1 or more, or omit \
+             it for the default 2"
+                .to_owned(),
+        );
+    }
+    Ok(bound)
+}
+
 impl Default for Config {
     fn default() -> Self {
         let v: Vec<String> = vec![];
@@ -3837,7 +4326,17 @@ impl Default for Config {
 /// which has no effect without a PMU timer and reads back as false. So is
 /// [`Config::standard_stream_aliases`], added after this form froze, set only for KVM, which
 /// reads back as unset. So is [`Config::stacktrace_at_schedule_positions`], also added later,
-/// which reads back as false: the DBT runtime takes no stack traces. Every
+/// which reads back as false: the DBT runtime takes no stack traces.
+/// [`Config::kernel_release`] has no key either, but it is guest-visible,
+/// so this form does not drop it the way it drops `virtual_cpus`: a
+/// configuration that names a release fails to encode here, as one with
+/// strict schedule boundaries does, rather than running a guest that
+/// asked for one kernel under another. So are
+/// [`Config::choice_tape`], [`Config::choice_controller`] and
+/// [`Config::choice_record`], added after this form froze, which `hermit run`
+/// refuses on every backend but ptrace and which read back as unset. So is
+/// [`Config::chaos_passover_bound`], also added after it froze; the scheduler, not the runtime,
+/// bounds chaos starvation, so it reads back as 2. Every
 /// other field is serialized exactly as `serde_json::to_string(config)`
 /// serializes it.
 ///
@@ -3855,6 +4354,12 @@ pub fn to_legacy_backend_json(config: &Config) -> serde_json::Result<String> {
         return Err(serde::ser::Error::custom(
             "strict schedule boundaries cannot be represented by the legacy backend configuration",
         ));
+    }
+    if let Some(release) = &config.kernel_release {
+        return Err(serde::ser::Error::custom(format!(
+            "--kernel-release={release} cannot be represented by the legacy backend \
+             configuration, and dropping it would run the guest under a different kernel"
+        )));
     }
     let mut json = Vec::with_capacity(4096);
     let mut serializer = serde_json::Serializer::new(&mut json);
@@ -4340,6 +4845,11 @@ impl LegacyBackendKeys {
         // by the versioned envelope of `encode_backend_config_json`, never by
         // these keys.
         backend.rcb_clock_contract = None;
+        // Added after the legacy form froze: it reads back as false, DBT's
+        // value, the form's only reader. KVM, the one backend that
+        // reports true, is preserved exactly only by the versioned
+        // envelope of `encode_backend_config_json`, never by these keys.
+        backend.global_rpc_carries_live_tables = false;
         backend
     }
 }
@@ -4445,6 +4955,9 @@ mod legacy_backend_json {
     /// as false.
     /// `virtual_cpus` came after it too, and `hermit run` refuses it with the
     /// DBT backend: it is never written and reads as unset.
+    /// `kernel_release` came after it too, and reads as unset, but a
+    /// configuration that names one never reaches here: it is guest-visible,
+    /// so [`super::to_legacy_backend_json`] refuses to encode it at all.
     /// `expired_wait_charge` too: the scheduler charges turns, not the
     /// runtime, so it is never written and reads as unset.
     /// `notice_host_network_abstract_binds` came after it too. It is never written and
@@ -4505,6 +5018,9 @@ mod legacy_backend_json {
     /// `chaos_instruction_offset` came after it as well: the ptrace backend's
     /// precise timer takes its single steps, and `hermit run` refuses it on
     /// every other backend, so it is never written and reads as 0.
+    /// `chaos_passover_bound` came after it as well: the scheduler bounds how
+    /// long chaos passes a thread over, not the runtime, so it is never
+    /// written and reads as 2, the constant every legacy reader already had.
     /// `rewrite_exclusives_unmarked` likewise: it is never written and reads
     /// as empty.
     /// `rewrite_exclusives_overlay_requested` came after it too: the CLI
@@ -4515,7 +5031,18 @@ mod legacy_backend_json {
     /// `allow_unresolved_restart_codes` came after it too: only the ptrace
     /// backend on aarch64 asks Detcore about restart codes, so it is never
     /// written and reads as false.
-    const FIELDS_WITHOUT_A_LEGACY_KEY: [&str; 68] = [
+    /// `proc_mem_force` came after it too: Detcore serves the writes it
+    /// governs through the backend's forced write, which no backend that
+    /// reads the legacy form has, so it is never written and reads as not
+    /// probed, which serves none.
+    /// `choice_tape`, `choice_controller` and `choice_record` came after it
+    /// too. `hermit run` refuses the first two on every backend but ptrace,
+    /// and the third needs one of them, so they are never written and read as
+    /// unset.
+    /// `release_barrier_sleep_limit` and `release_barrier_backstop` came after
+    /// it as well: DBT arms no thread for the release barrier, so they are
+    /// never written and read as their defaults.
+    pub(super) const FIELDS_WITHOUT_A_LEGACY_KEY: &[&str] = &[
         "backend",
         "strict_schedule_boundaries",
         "record_host_inputs",
@@ -4533,6 +5060,7 @@ mod legacy_backend_json {
         "expired_wait_charge",
         "sleep_registration",
         "replaying",
+        "replay_write_output_files",
         "scheduler_turn_cost",
         "cap_preemption_charge",
         "virtual_timeout",
@@ -4556,6 +5084,7 @@ mod legacy_backend_json {
         "in_guest_signal_delivery",
         "annotated_priority_replay",
         "virtual_cpus",
+        "kernel_release",
         "notice_host_network_abstract_binds",
         "notice_autofs_eloop",
         "replay_edited_preemptions",
@@ -4582,8 +5111,15 @@ mod legacy_backend_json {
         "watch",
         "watch_from",
         "chaos_instruction_offset",
+        "chaos_passover_bound",
         "untrap_passthrough_syscalls",
         "allow_unresolved_restart_codes",
+        "proc_mem_force",
+        "release_barrier_sleep_limit",
+        "release_barrier_backstop",
+        "choice_tape",
+        "choice_controller",
+        "choice_record",
     ];
 
     /// Reads the top-level object or array of a legacy configuration. The
@@ -4683,8 +5219,8 @@ mod legacy_backend_json {
     /// [`Config::futex_wake_yields`], [`Config::replaying`],
     /// [`Config::scheduler_turn_cost`], [`Config::cap_preemption_charge`],
     /// [`Config::virtual_timeout`], [`Config::chaos_timed_wait_spread`],
-    /// [`Config::inherited_seccomp`] or [`Config::replay_edited_preemptions`] takes
-    /// an element. Each gets a
+    /// [`Config::inherited_seccomp`], [`Config::chaos_passover_bound`] or
+    /// [`Config::replay_edited_preemptions`] takes an element. Each gets a
     /// placeholder; [`super::from_legacy_backend_json`] replaces the first.
     struct LegacyPositions<'f, 'l, A> {
         inner: A,
@@ -4726,6 +5262,7 @@ mod legacy_backend_json {
                     | "futex_wake_yields"
                     | "cap_preemption_charge"
                     | "replaying"
+                    | "replay_write_output_files"
                     | "signal_delivery_check_fatal"
                     | "container_procfs"
                     | "notice_host_network_abstract_binds"
@@ -4785,6 +5322,7 @@ mod legacy_backend_json {
                     | "work_span_report"
                     | "signal_at"
                     | "virtual_cpus"
+                    | "kernel_release"
                     | "chaos_timeslice_range"
                     | "chaos_timeslice"
                     | "access_trace"
@@ -4792,16 +5330,36 @@ mod legacy_backend_json {
                     | "access_trace_max_bytes"
                     | "standard_stream_aliases"
                     | "post_crash_timeslice"
-                    | "property_snapshot",
+                    | "property_snapshot"
+                    | "choice_tape"
+                    | "choice_controller"
+                    | "choice_record",
                 ) => seed
                     .deserialize(serde_json::Value::Null)
                     .map(Some)
                     .map_err(<A::Error as de::Error>::custom),
+                // 2, as its serde default is: the constant the bound was
+                // before it was an option.
+                Some("chaos_passover_bound") => {
+                    let bound = serde_json::to_value(super::PRE_OPTION_CHAOS_PASSOVER_BOUND)
+                        .map_err(<A::Error as de::Error>::custom)?;
+                    seed.deserialize(bound)
+                        .map(Some)
+                        .map_err(<A::Error as de::Error>::custom)
+                }
                 // Per-slice, as its serde default is.
                 Some("chaos_timeslice_draw") => {
                     let slice = serde_json::to_value(super::ChaosTimesliceDraw::Slice)
                         .map_err(<A::Error as de::Error>::custom)?;
                     seed.deserialize(slice)
+                        .map(Some)
+                        .map_err(<A::Error as de::Error>::custom)
+                }
+                // Not probed, as its serde default is.
+                Some("proc_mem_force") => {
+                    let not_probed = serde_json::to_value(crate::proc_mem::ProcMemForce::NotProbed)
+                        .map_err(<A::Error as de::Error>::custom)?;
+                    seed.deserialize(not_probed)
                         .map(Some)
                         .map_err(<A::Error as de::Error>::custom)
                 }
@@ -4822,6 +5380,21 @@ mod legacy_backend_json {
                     let namespace = serde_json::to_value(crate::pid::GuestIds::Namespace)
                         .map_err(<A::Error as de::Error>::custom)?;
                     seed.deserialize(namespace)
+                        .map(Some)
+                        .map_err(<A::Error as de::Error>::custom)
+                }
+                // The defaults, as their serde defaults are.
+                Some("release_barrier_sleep_limit") => {
+                    let limit = serde_json::to_value(super::DEFAULT_RELEASE_BARRIER_SLEEP_LIMIT)
+                        .map_err(<A::Error as de::Error>::custom)?;
+                    seed.deserialize(limit)
+                        .map(Some)
+                        .map_err(<A::Error as de::Error>::custom)
+                }
+                Some("release_barrier_backstop") => {
+                    let limit = serde_json::to_value(super::DEFAULT_RELEASE_BARRIER_BACKSTOP)
+                        .map_err(<A::Error as de::Error>::custom)?;
+                    seed.deserialize(limit)
                         .map(Some)
                         .map_err(<A::Error as de::Error>::custom)
                 }
@@ -5088,6 +5661,7 @@ mod legacy_backend_json {
                 | "expired_wait_charge"
                 | "sleep_registration"
                 | "replaying"
+                | "replay_write_output_files"
                 | "scheduler_turn_cost"
                 | "cap_preemption_charge"
                 | "virtual_timeout"
@@ -5136,8 +5710,17 @@ mod legacy_backend_json {
                 | "watch"
                 | "watch_from"
                 | "chaos_instruction_offset"
+                | "chaos_passover_bound"
                 | "untrap_passthrough_syscalls"
-                | "allow_unresolved_restart_codes" => Ok(()),
+                | "allow_unresolved_restart_codes"
+                | "proc_mem_force"
+                | "choice_tape"
+                | "choice_controller"
+                | "choice_record" => Ok(()),
+                "release_barrier_sleep_limit" | "release_barrier_backstop" => Ok(()),
+                // Unset here by construction: `to_legacy_backend_json`
+                // refuses a configuration that names a release.
+                "kernel_release" => Ok(()),
                 "replay_continue_fairly" => Ok(()),
                 _ => self.inner.serialize_field(key, value),
             }
@@ -5595,6 +6178,9 @@ mod tests {
         // Added after the legacy form froze: it reads back as `None` (see
         // `LegacyBackendKeys::capabilities`).
         backend.rcb_clock_contract = None;
+        // Added after the legacy form froze: it reads back as false (see
+        // `LegacyBackendKeys::capabilities`).
+        backend.global_rpc_carries_live_tables = false;
         backend
     }
 
@@ -6139,7 +6725,7 @@ mod tests {
     /// `in_guest_reserved_signals`, `in_guest_refuses_host_timed_producers`,
     /// `in_guest_signal_delivery`,
     /// `launch_image`, `target_timeslice_syscalls_only`, `futex_wake_yields`,
-    /// `replaying`,
+    /// `replaying`, `replay_write_output_files`,
     /// `scheduler_turn_cost`, `cap_preemption_charge`, `chaos_timed_wait_spread`,
     /// `inherited_seccomp`, `replay_edited_preemptions`, `lenient_replay` or `detlog_anon`,
     /// which is the key order the encoder writes.
@@ -6173,6 +6759,7 @@ mod tests {
                 | "expired_wait_charge"
                 | "sleep_registration"
                 | "replaying"
+                | "replay_write_output_files"
                 | "scheduler_turn_cost"
                 | "cap_preemption_charge"
                 | "virtual_timeout"
@@ -6221,8 +6808,15 @@ mod tests {
                 | "watch"
                 | "watch_from"
                 | "chaos_instruction_offset"
+                | "chaos_passover_bound"
                 | "untrap_passthrough_syscalls"
-                | "allow_unresolved_restart_codes" => {}
+                | "allow_unresolved_restart_codes"
+                | "proc_mem_force"
+                | "choice_tape"
+                | "choice_controller"
+                | "choice_record" => {}
+                "release_barrier_sleep_limit" | "release_barrier_backstop" => {}
+                "kernel_release" => {}
                 "replay_continue_fairly" => {}
                 other => expected.push(other.to_owned()),
             }
@@ -6233,46 +6827,15 @@ mod tests {
             .map(|(key, _)| key)
             .collect();
         assert_eq!(keys, expected);
-        // `backend` becomes fifteen keys; `record_host_inputs`,
-        // `guest_may_inherit_a_terminal`,
-        // `in_guest_detlog_forward_policy`, `in_guest_site_patching_off`,
-        // `in_guest_reserved_signals`, `in_guest_refuses_host_timed_producers`,
-        // `launch_image`, `target_timeslice_syscalls_only`, `futex_wake_yields`,
-        // `pipe_wake_latency`, `expired_wait_charge`, `sleep_registration`, `replaying`,
-        // `scheduler_turn_cost`, `cap_preemption_charge`, `virtual_timeout`,
-        // `chaos_timed_wait_spread`, `inherited_seccomp`, `cpu_profile`,
-        // `cpu_profile_host`, `cpu_profile_source`,
-        // `signal_state_copy`, `container_mount_table`,
-        // `guest_may_inherit_a_terminal`, `in_guest_detlog_forward_policy`,
-        // `in_guest_site_patching_off`, `in_guest_reserved_signals`,
-        // `in_guest_refuses_host_timed_producers`, `launch_image`,
-        // `target_timeslice_syscalls_only`, `futex_wake_yields`,
-        // `pipe_wake_latency`, `replaying`, `scheduler_turn_cost`,
-        // `inherited_seccomp`, `cpu_profile`, `cpu_profile_host`,
-        // `cpu_profile_source`, `signal_state_copy`, `container_mount_table`,
-        // `mountinfo_mount_namespace`, `directory_placeholder`,
-        // `container_procfs`, `signal_delivery_check_fatal`,
-        // `work_span_report`, `signal_at`, `in_guest_signal_delivery`,
-        // `annotated_priority_replay`, `virtual_cpus`, `replay_edited_preemptions`,
-        // `notice_host_network_abstract_binds`, `eager_lone_preemptions`,
-        // `chaos_timeslice_range`, `chaos_timeslice_draw`, `chaos_timeslice`,
-        // `guest_ids`, `virtual_timeout`, `detlog_anon`,
-        // `access_trace`, `access_trace_from`, `access_trace_max_records`,
-        // `access_trace_max_bytes`, `replay_continue_fairly`,
-        // `standard_stream_aliases`, `sleep_registration`, `strict_binder`,
-        // `post_crash_timeslice`, `rewrite_exclusives_in_memory`,
-        // `stacktrace_at_schedule_positions`, `count_store_exclusives`,
-        // `property_snapshot`, `watch`, `watch_from`, `rewrite_exclusives_overlay`,
-        // `chaos_instruction_offset`, `rewrite_exclusives_overlay_requested`,
-        // `rewrite_exclusives_unmarked`, `untrap_passthrough_syscalls`,
-        // `allow_unresolved_restart_codes` and `strict_schedule_boundaries`
-        // none: fourteen more keys and sixty-seven fewer (lenient_replay joined
-        // them in dh-mvz7y, chaos_timed_wait_spread later, `autofs_roots` and
-        // `notice_autofs_eloop` later still, then
-        // `ephemeral_port_range_override`, then `startup_unmonitored`), so
-        // fifty-three keys fewer than fields.
+        // `backend` is replaced by the legacy backend keys. Every
+        // field in `FIELDS_WITHOUT_A_LEGACY_KEY` (including
+        // `backend` itself) contributes no direct legacy key.
         assert!(!fields.iter().any(|field| field == "shared_dequeue_timers"));
-        assert_eq!(fields.len(), keys.len() + 53);
+        assert_eq!(
+            fields.len(),
+            keys.len() + super::legacy_backend_json::FIELDS_WITHOUT_A_LEGACY_KEY.len()
+                - legacy_backend_keys(&Config::default()).len(),
+        );
     }
 
     /// `record_host_inputs` never enters the legacy form, whatever its value:
@@ -7246,6 +7809,275 @@ mod tests {
         );
     }
 
+    /// A release-barrier limit is a whole number of milliseconds or seconds;
+    /// its range is a separate check, made on the resolved configuration,
+    /// which also orders the two limits. `Display` writes a limit only when
+    /// it is not the default, in the form the parser reads.
+    #[test]
+    fn release_barrier_limits_parse_check_and_display() {
+        for (text, millis) in [
+            ("100ms", 100),
+            ("1500ms", 1500),
+            ("1s", 1000),
+            ("30s", 30_000),
+            ("0s", 0),
+        ] {
+            assert_eq!(
+                parse_release_barrier_limit(text),
+                Ok(Duration::from_millis(millis)),
+                "{text}"
+            );
+        }
+        for text in [
+            "",
+            "s",
+            "ms",
+            "30",
+            "1.5s",
+            "-1s",
+            "+1s",
+            "1 s",
+            "1m",
+            "1h",
+            "0x10s",
+            "18446744073709551615s",
+        ] {
+            assert!(parse_release_barrier_limit(text).is_err(), "{text:?}");
+        }
+
+        let ms = Duration::from_millis;
+        assert_eq!(release_barrier_limits_refusal(ms(100), ms(100)), None);
+        assert_eq!(
+            release_barrier_limits_refusal(
+                DEFAULT_RELEASE_BARRIER_SLEEP_LIMIT,
+                DEFAULT_RELEASE_BARRIER_BACKSTOP
+            ),
+            None
+        );
+        for (sleep, backstop, refusal) in [
+            (
+                ms(99),
+                ms(1000),
+                "--release-barrier-sleep-limit=99ms is shorter than 100ms, the release barrier's \
+                 sampling interval",
+            ),
+            (
+                ms(1000),
+                ms(0),
+                "--release-barrier-backstop=0s is shorter than 100ms, the release barrier's \
+                 sampling interval",
+            ),
+            (
+                ms(2000),
+                ms(1500),
+                "--release-barrier-backstop=1500ms is shorter than \
+                 --release-barrier-sleep-limit=2s: the backstop must be at least the sleep limit",
+            ),
+        ] {
+            assert_eq!(
+                release_barrier_limits_refusal(sleep, backstop).as_deref(),
+                Some(refusal)
+            );
+        }
+
+        let defaults = Config::default();
+        assert_eq!(
+            defaults.release_barrier_sleep_limit,
+            DEFAULT_RELEASE_BARRIER_SLEEP_LIMIT
+        );
+        assert_eq!(
+            defaults.release_barrier_backstop,
+            DEFAULT_RELEASE_BARRIER_BACKSTOP
+        );
+        assert!(!defaults.to_string().contains("--release-barrier"));
+        let set = Config::parse_from([
+            "detcore",
+            "--release-barrier-sleep-limit=1500ms",
+            "--release-barrier-backstop=700s",
+        ]);
+        let rendered = set.to_string();
+        assert!(
+            rendered.contains(" --release-barrier-sleep-limit=1500ms")
+                && rendered.contains(" --release-barrier-backstop=700s"),
+            "{rendered}"
+        );
+        let reparsed = Config::parse_from(
+            std::iter::once("detcore".to_owned()).chain(
+                shell_words::split(&rendered)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|token| token.starts_with("--release-barrier-")),
+            ),
+        );
+        assert_eq!(reparsed.release_barrier_sleep_limit, ms(1500));
+        assert_eq!(reparsed.release_barrier_backstop, ms(700_000));
+
+        // The longest limit the parser reads is written and read back exactly.
+        let longest = Config {
+            release_barrier_sleep_limit: MAX_RELEASE_BARRIER_LIMIT,
+            release_barrier_backstop: MAX_RELEASE_BARRIER_LIMIT,
+            ..Config::default()
+        };
+        assert_eq!(
+            release_barrier_limits_refusal(MAX_RELEASE_BARRIER_LIMIT, MAX_RELEASE_BARRIER_LIMIT),
+            None
+        );
+        assert!(
+            longest
+                .to_string()
+                .contains(" --release-barrier-backstop=18446744073709551615ms")
+        );
+        assert_eq!(
+            parse_release_barrier_limit("18446744073709551615ms"),
+            Ok(MAX_RELEASE_BARRIER_LIMIT)
+        );
+
+        // A value the parser cannot produce, from a configuration built
+        // directly or deserialized: part of a millisecond, or more milliseconds
+        // than it reads. The resolved check refuses it by name, and `Display`
+        // writes it exactly, in a form the parser refuses rather than rounds.
+        let fractional = Duration::from_micros(100_500);
+        let over = MAX_RELEASE_BARRIER_LIMIT + ms(1);
+        for (value, text) in [(fractional, "100.5ms"), (over, "18446744073709551.616s")] {
+            assert_eq!(
+                release_barrier_limits_refusal(value, MAX_RELEASE_BARRIER_LIMIT).as_deref(),
+                Some(
+                    format!(
+                        "--release-barrier-sleep-limit={text} is not a whole number of \
+                         milliseconds no longer than 18446744073709551615ms"
+                    )
+                    .as_str()
+                ),
+            );
+            assert_eq!(
+                release_barrier_limits_refusal(ms(100), value).as_deref(),
+                Some(
+                    format!(
+                        "--release-barrier-backstop={text} is not a whole number of \
+                         milliseconds no longer than 18446744073709551615ms"
+                    )
+                    .as_str()
+                ),
+            );
+            let built = Config {
+                release_barrier_sleep_limit: value,
+                ..Config::default()
+            };
+            assert!(
+                built
+                    .to_string()
+                    .contains(&format!(" --release-barrier-sleep-limit={text}")),
+                "{text}"
+            );
+            assert!(parse_release_barrier_limit(text).is_err(), "{text}");
+        }
+        let mut document = serde_json::to_value(Config::default()).unwrap();
+        document["release_barrier_sleep_limit"] =
+            serde_json::json!({"secs": 0, "nanos": 100_500_000});
+        let read: Config = serde_json::from_value(document).unwrap();
+        assert_eq!(read.release_barrier_sleep_limit, fractional);
+        assert!(
+            release_barrier_limits_refusal(
+                read.release_barrier_sleep_limit,
+                read.release_barrier_backstop
+            )
+            .is_some()
+        );
+    }
+
+    /// The release barrier's limits never enter the legacy form, whatever
+    /// their values: the legacy string keeps its bytes, and they read back as
+    /// their defaults from both the object and the array form, as a
+    /// serialized configuration without them does.
+    #[test]
+    fn release_barrier_limits_never_enter_the_legacy_form() {
+        let defaults = Config {
+            backend: BackendCapabilities::DBT,
+            ..Config::default()
+        };
+        let set = Config {
+            release_barrier_sleep_limit: Duration::from_millis(1500),
+            release_barrier_backstop: Duration::from_secs(7),
+            ..defaults.clone()
+        };
+        let json = to_legacy_backend_json(&set).unwrap();
+        assert_eq!(json, to_legacy_backend_json(&defaults).unwrap());
+        assert!(!json.contains("release_barrier"), "{json}");
+        let values: Vec<serde_json::Value> = ordered_entries(&json)
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect();
+        let array = serde_json::to_string(&values).unwrap();
+        for form in [&json, &array] {
+            let read = from_legacy_backend_json(form).unwrap();
+            assert_eq!(
+                read.release_barrier_sleep_limit,
+                DEFAULT_RELEASE_BARRIER_SLEEP_LIMIT
+            );
+            assert_eq!(
+                read.release_barrier_backstop,
+                DEFAULT_RELEASE_BARRIER_BACKSTOP
+            );
+        }
+        let mut current = serde_json::to_value(&set).unwrap();
+        let object = current.as_object_mut().unwrap();
+        assert!(object.remove("release_barrier_sleep_limit").is_some());
+        assert!(object.remove("release_barrier_backstop").is_some());
+        let read: Config = serde_json::from_value(current).unwrap();
+        assert_eq!(
+            read.release_barrier_sleep_limit,
+            DEFAULT_RELEASE_BARRIER_SLEEP_LIMIT
+        );
+        assert_eq!(
+            read.release_barrier_backstop,
+            DEFAULT_RELEASE_BARRIER_BACKSTOP
+        );
+    }
+
+    /// The choice driver's paths never enter the legacy form, whatever their
+    /// values: the legacy string keeps its bytes, and they read back as unset
+    /// from both the object and the array form.
+    #[test]
+    fn choice_sources_never_enter_the_legacy_form() {
+        let off = Config {
+            backend: BackendCapabilities::DBT,
+            ..Config::default()
+        };
+        let on = Config {
+            chaos: true,
+            choice_tape: Some(PathBuf::from("/choices/tape")),
+            choice_record: Some(PathBuf::from("/choices/record.jsonl")),
+            ..off.clone()
+        };
+        let controlled = Config {
+            chaos: true,
+            choice_controller: Some(PathBuf::from("/choices/controller.sock")),
+            ..off.clone()
+        };
+        let chaos = Config {
+            chaos: true,
+            ..off.clone()
+        };
+        for config in [&on, &controlled] {
+            let json = to_legacy_backend_json(config).unwrap();
+            assert_eq!(json, to_legacy_backend_json(&chaos).unwrap());
+            assert!(!json.contains("choice_"), "{json}");
+            let values: Vec<serde_json::Value> = ordered_entries(&json)
+                .into_iter()
+                .map(|(_, value)| value)
+                .collect();
+            let array = serde_json::to_string(&values).unwrap();
+            for decoded in [
+                from_legacy_backend_json(&json).unwrap(),
+                from_legacy_backend_json(&array).unwrap(),
+            ] {
+                assert_eq!(decoded.choice_tape, None);
+                assert_eq!(decoded.choice_controller, None);
+                assert_eq!(decoded.choice_record, None);
+            }
+        }
+    }
+
     /// `futex_wake_yields` never enters the legacy form, whatever its
     /// value: the legacy string keeps its bytes, and it reads
     /// back as false from both the object and the array form.
@@ -7534,6 +8366,111 @@ mod tests {
         assert_eq!(old.chaos_timed_wait_spread, None);
     }
 
+    /// `--chaos-passover-bound` defaults to 2, the constant it shipped as,
+    /// renders only a non-default bound of a chaos run, and a serialized
+    /// configuration written before it existed reads back as 2. Without
+    /// `--chaos` it is refused at parse; 0 names its remedy.
+    #[test]
+    fn chaos_passover_bound_defaults_to_two_and_round_trips() {
+        let default = Config::default();
+        assert_eq!(default.chaos_passover_bound, DEFAULT_CHAOS_PASSOVER_BOUND);
+        assert_eq!(default.chaos_passover_bound, 2);
+        assert!(!default.to_string().contains("passover"));
+        let explicit = Config::parse_from(["detcore", "--chaos", "--chaos-passover-bound=2"]);
+        assert_eq!(explicit.chaos_passover_bound, 2);
+        assert!(
+            !explicit.to_string().contains("passover"),
+            "{}",
+            explicit.to_string()
+        );
+        let config = Config::parse_from(["detcore", "--chaos", "--chaos-passover-bound=8"]);
+        assert_eq!(config.chaos_passover_bound, 8);
+        let rendered = config.to_string();
+        assert!(rendered.contains(" --chaos-passover-bound=8"), "{rendered}");
+        let reparsed =
+            Config::parse_from(std::iter::once("detcore").chain(rendered.split_whitespace()));
+        assert_eq!(reparsed.chaos_passover_bound, 8);
+        let back: Config = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(back.chaos_passover_bound, 8);
+        let mut legacy = serde_json::to_value(&default).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("chaos_passover_bound");
+        let old: Config = serde_json::from_value(legacy).unwrap();
+        assert_eq!(old.chaos_passover_bound, 2);
+        assert!(
+            Config::try_parse_from(["detcore", "--chaos-passover-bound=8"]).is_err(),
+            "a bound without --chaos was accepted"
+        );
+        let zero = Config::try_parse_from(["detcore", "--chaos", "--chaos-passover-bound=0"])
+            .unwrap_err()
+            .to_string();
+        assert!(zero.contains("at least 1"), "{zero}");
+        // Without chaos the bound decides nothing and is not rendered, as
+        // `chaos_epoch_length_ns` is not rendered without its slowdown.
+        let inert = Config {
+            chaos_passover_bound: 8,
+            ..Config::default()
+        };
+        assert!(!inert.to_string().contains("passover"));
+    }
+
+    /// `chaos_passover_bound` never enters the legacy form, whatever its
+    /// value: the legacy string keeps its bytes, and it reads back as 2
+    /// from both the object and the array form.
+    #[test]
+    fn chaos_passover_bound_never_enters_the_legacy_form() {
+        let off = Config {
+            backend: BackendCapabilities::DBT,
+            ..Config::default()
+        };
+        let on = Config {
+            chaos: true,
+            chaos_passover_bound: 16,
+            ..off.clone()
+        };
+        let chaos = Config {
+            chaos: true,
+            ..off.clone()
+        };
+        let json = to_legacy_backend_json(&on).unwrap();
+        assert_eq!(json, to_legacy_backend_json(&chaos).unwrap());
+        assert!(!json.contains("chaos_passover_bound"), "{json}");
+        assert_eq!(
+            from_legacy_backend_json(&json)
+                .unwrap()
+                .chaos_passover_bound,
+            PRE_OPTION_CHAOS_PASSOVER_BOUND
+        );
+        let values: Vec<serde_json::Value> = ordered_entries(&json)
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect();
+        let array = serde_json::to_string(&values).unwrap();
+        assert_eq!(
+            from_legacy_backend_json(&array)
+                .unwrap()
+                .chaos_passover_bound,
+            PRE_OPTION_CHAOS_PASSOVER_BOUND
+        );
+        assert!(
+            !to_legacy_backend_json(&off)
+                .unwrap()
+                .contains("chaos_passover_bound")
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "chaos_passover_bound must be at least 1")]
+    fn validate_rejects_a_zero_chaos_passover_bound() {
+        Config {
+            chaos_passover_bound: 0,
+            ..Config::default()
+        }
+        .validate_invariants();
+    }
+
     /// `replaying` never enters the legacy form, whatever its value: the
     /// legacy string keeps its bytes, and it reads back as false
     /// from both the object and the array form.
@@ -7545,12 +8482,19 @@ mod tests {
         };
         let on = Config {
             replaying: true,
+            replay_write_output_files: true,
             ..off.clone()
         };
         let json = to_legacy_backend_json(&on).unwrap();
         assert_eq!(json, to_legacy_backend_json(&off).unwrap());
         assert!(!json.contains("replaying"), "{json}");
+        assert!(!json.contains("replay_write_output_files"), "{json}");
         assert!(!from_legacy_backend_json(&json).unwrap().replaying);
+        assert!(
+            !from_legacy_backend_json(&json)
+                .unwrap()
+                .replay_write_output_files
+        );
         let values: Vec<serde_json::Value> = ordered_entries(&json)
             .into_iter()
             .map(|(_, value)| value)
@@ -7647,6 +8591,146 @@ mod tests {
         assert_eq!(Config::default().virtual_cpus, None);
         assert_eq!(Config::default().virtual_cpu_count(), 1);
         assert!(!Config::default().to_string().contains("virtual-cpus"));
+    }
+
+    /// `--kernel-release` takes a release `uname` and procfs can both
+    /// present whole, and refuses the rest by name. The length bound is
+    /// in bytes, because `uname`'s field is: 64 bytes fits with its
+    /// terminator, and 65 would truncate there while procfs printed it
+    /// whole. It reaches the reproducer command line.
+    #[test]
+    fn kernel_release_refuses_what_uname_would_not_present_whole() {
+        let parse = |release: &str| {
+            Config::try_parse_from(["detcore".to_owned(), format!("--kernel-release={release}")])
+        };
+        assert_eq!(
+            parse("6.8.0").unwrap().kernel_release.as_deref(),
+            Some("6.8.0")
+        );
+        let longest = "6".repeat(MAX_KERNEL_RELEASE_BYTES);
+        assert_eq!(
+            parse(&longest).unwrap().kernel_release.as_deref(),
+            Some(longest.as_str())
+        );
+        {
+            let too_long = "6".repeat(MAX_KERNEL_RELEASE_BYTES + 1);
+            let error = parse(&too_long).unwrap_err().to_string();
+            assert!(
+                error.contains("at most 64 bytes") && error.contains("uname and procfs disagree"),
+                "{too_long:?}: {error}"
+            );
+        }
+        let error = parse("").unwrap_err().to_string();
+        assert!(error.contains("expected a kernel release"), "{error}");
+        for refused in [
+            "6.8.0 build",
+            "6.8.0\n",
+            "6.8.0\t",
+            "6.8.0\0",
+            "6.8.0\u{7f}",
+        ] {
+            assert!(
+                parse_kernel_release(refused)
+                    .unwrap_err()
+                    .contains("letters, digits and . _ + - ~"),
+                "{refused:?}"
+            );
+        }
+        // Shell metacharacters would stop being one argument in the
+        // reproducer command line, so the character set refuses them.
+        for refused in [
+            "6.8.0;rm",
+            "6.8.0|cat",
+            "$(id)",
+            "6.8.0/x",
+            "6.8.0*",
+            "6.8.0\"",
+            "6.8.0'",
+            "6.8.0é",
+        ] {
+            assert!(
+                parse_kernel_release(refused)
+                    .unwrap_err()
+                    .contains("letters, digits and . _ + - ~"),
+                "{refused:?}"
+            );
+        }
+        let config = parse("6.8.0-31_generic+~1").unwrap();
+        assert!(
+            config
+                .to_string()
+                .contains(" --kernel-release=6.8.0-31_generic+~1")
+        );
+        // The reproducer line writes the release unquoted, so an accepted
+        // value has to survive as exactly one shell word.
+        let line = config.to_string();
+        let words: Vec<_> = line.split_whitespace().collect();
+        assert_eq!(
+            words
+                .iter()
+                .filter(|word| word.contains("kernel-release"))
+                .count(),
+            1,
+            "{line}"
+        );
+        assert_eq!(Config::default().kernel_release, None);
+        assert!(!Config::default().to_string().contains("kernel-release"));
+    }
+
+    /// A release that did not come through the command line is held to
+    /// the same bound, so a deserialized or hand-built configuration
+    /// cannot present one `uname` would truncate.
+    #[test]
+    fn a_truncating_kernel_release_fails_the_invariants() {
+        let refused = std::panic::catch_unwind(|| {
+            Config {
+                kernel_release: Some("6".repeat(MAX_KERNEL_RELEASE_BYTES + 1)),
+                ..Config::default()
+            }
+            .validate_invariants()
+        });
+        assert!(refused.is_err());
+        Config {
+            kernel_release: Some("6".repeat(MAX_KERNEL_RELEASE_BYTES)),
+            ..Config::default()
+        }
+        .validate_invariants();
+    }
+
+    /// The legacy form has no key for `kernel_release`, and the release
+    /// is guest-visible, so a configuration that names one fails to
+    /// encode rather than losing it. Unset, the form keeps its bytes and
+    /// both the object and the array form read the option back as unset.
+    #[test]
+    fn a_kernel_release_is_refused_by_the_legacy_form_not_dropped() {
+        let off = Config {
+            backend: BackendCapabilities::DBT,
+            ..Config::default()
+        };
+        let on = Config {
+            kernel_release: Some("6.8.0".to_owned()),
+            ..off.clone()
+        };
+        let error = to_legacy_backend_json(&on).unwrap_err().to_string();
+        assert!(
+            error.contains("--kernel-release=6.8.0") && error.contains("different kernel"),
+            "{error}"
+        );
+        let json = to_legacy_backend_json(&off).unwrap();
+        assert!(!json.contains("kernel_release"), "{json}");
+        assert_eq!(
+            from_legacy_backend_json(&json).unwrap().kernel_release,
+            None
+        );
+        let values: Vec<serde_json::Value> = ordered_entries(&json)
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect();
+        let array = serde_json::to_string(&values).unwrap();
+        assert_eq!(
+            from_legacy_backend_json(&array).unwrap().kernel_release,
+            None
+        );
     }
 
     /// `eager_lone_preemptions` came after the legacy form froze, so it never
@@ -9078,6 +10162,20 @@ mod tests {
         for (option, config) in on {
             assert!(config.replays_lone_preemptions(), "{option}");
         }
+        // Recording with imprecise timers arms recorded slice ends
+        // precisely (Detcore's effective-precision predicate), but the
+        // stopless gate keeps reading the raw flag: a lone end in such
+        // a run is never taken without a stop, so the imprecise lone
+        // backstop can never form a checkpoint.
+        assert!(
+            !Config {
+                imprecise_timers: true,
+                record_preemptions: true,
+                ..base.clone()
+            }
+            .replays_lone_preemptions(),
+            "--imprecise-timers --record-preemptions"
+        );
         // Chaos alone draws no offsets: its slice ends need no stop.
         assert!(
             Config {
@@ -9954,5 +11052,52 @@ mod strict_boundary_mode_tests {
                 .strict_schedule_boundaries
         );
         assert!(super::to_legacy_backend_json(&explicit).is_err());
+    }
+}
+
+#[cfg(test)]
+mod imprecise_notice_tests {
+    use std::path::PathBuf;
+
+    use super::Config;
+
+    const NOTICE: &str = "--imprecise-timers does not apply to recorded slice ends: \
+         recording precisely for priority-history checkpoints";
+
+    #[test]
+    fn imprecise_timers_notice_is_the_recording_predicate() {
+        // The flag alone applies imprecise timers: no notice.
+        let applying = Config {
+            imprecise_timers: true,
+            ..Config::default()
+        };
+        assert_eq!(applying.imprecise_timers_notice(), None);
+
+        // Recording directly: the flag cannot apply, so the notice is due.
+        let recording = Config {
+            imprecise_timers: true,
+            record_preemptions: true,
+            ..Config::default()
+        };
+        assert_eq!(recording.imprecise_timers_notice(), Some(NOTICE));
+
+        // Recording via a destination is the same, before and after
+        // validation folds it into `record_preemptions`.
+        let mut recording_to = Config {
+            imprecise_timers: true,
+            record_preemptions_to: Some(PathBuf::from("schedule.json")),
+            ..Config::default()
+        };
+        assert_eq!(recording_to.imprecise_timers_notice(), Some(NOTICE));
+        recording_to.validate();
+        assert_eq!(recording_to.imprecise_timers_notice(), Some(NOTICE));
+
+        // Without the flag there is nothing to notice, recording or not.
+        assert_eq!(Config::default().imprecise_timers_notice(), None);
+        let precise_recording = Config {
+            record_preemptions: true,
+            ..Config::default()
+        };
+        assert_eq!(precise_recording.imprecise_timers_notice(), None);
     }
 }

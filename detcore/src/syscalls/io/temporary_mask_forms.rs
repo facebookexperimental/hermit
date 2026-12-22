@@ -86,10 +86,10 @@ use super::pselect6_fd_set_len;
 use super::read_pselect6_fd_set;
 use super::stage_private_cells;
 use super::write_pselect6_fd_set;
-use crate::record_or_replay::RecordOrReplay;
 use crate::resources::Permission;
 use crate::resources::ResourceID;
 use crate::resources::Resources;
+use crate::run_mode::RunMode;
 use crate::syscalls::helpers::GuestHeldPollProof;
 use crate::syscalls::helpers::NonblockableSyscall;
 use crate::syscalls::helpers::TemporaryMaskCheck;
@@ -153,7 +153,7 @@ async fn unreadable_argument<T, G>(
     len: usize,
 ) -> Error
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     if crate::syscalls::signal::user_copy_faults(guest.tid().as_raw(), start, len) == Some(true) {
@@ -173,14 +173,14 @@ where
 /// A value of type `V` at `address`, an argument of `call` (`what`), read
 /// through Detcore's own memory access; a failed read is classified by
 /// [`unreadable_argument`].
-async fn read_argument<V: Copy, T, G>(
+async fn read_argument<V: Copy + zerocopy::FromBytes + zerocopy::IntoBytes, T, G>(
     guest: &mut G,
     call: &'static str,
     what: &'static str,
     address: usize,
 ) -> Result<V, Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let value = Addr::<V>::from_raw(address).and_then(|at| guest.memory().read_value(at).ok());
@@ -190,6 +190,25 @@ where
             Err(unreadable_argument(guest, call, what, address, std::mem::size_of::<V>()).await)
         }
     }
+}
+
+/// [`read_argument`] of a `timespec`, read as Detcore's derived mirror.
+async fn read_timespec_argument<T, G>(
+    guest: &mut G,
+    call: &'static str,
+    what: &'static str,
+    address: usize,
+) -> Result<Timespec, Error>
+where
+    T: RunMode,
+    G: Guest<Detcore<T>>,
+{
+    let ts =
+        read_argument::<crate::guest_abi::GuestTimespec, T, G>(guest, call, what, address).await?;
+    Ok(Timespec {
+        tv_sec: ts.tv_sec,
+        tv_nsec: ts.tv_nsec,
+    })
 }
 
 /// A temporary mask at `address`, an argument of `call`: the kernel-access
@@ -204,7 +223,7 @@ async fn read_temporary_mask<T, G>(
     first: bool,
 ) -> Result<KernelSigset, Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let Some(at) = Addr::<libc::sigset_t>::from_raw(address) else {
@@ -241,7 +260,7 @@ pub(super) async fn read_gated_fd_set<T, G>(
     len: usize,
 ) -> Result<Option<Vec<u8>>, Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     match read_pselect6_fd_set(guest, set, len) {
@@ -263,7 +282,7 @@ pub(super) async fn read_gated_fd_sets<T, G>(
     len: usize,
 ) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>), Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let readfds = read_gated_fd_set(guest, caller, call.readfds(), len).await?;
@@ -285,7 +304,7 @@ where
 /// from entry stay pending under it (IR-7 row (A)).
 pub(super) async fn yield_after_in_turn_result<T, G>(guest: &mut G)
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let dettid = guest.thread_state().dettid;
@@ -310,7 +329,7 @@ pub(super) async fn observe_deadline<T, G>(
     timeout: Option<Duration>,
 ) -> Option<(LogicalTime, LogicalTime)>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let timeout = timeout?;
@@ -420,7 +439,7 @@ impl TemporaryMaskCall {
         timeout: Option<Duration>,
     ) -> Result<Self, Error>
     where
-        T: RecordOrReplay,
+        T: RunMode,
         G: Guest<Detcore<T>>,
     {
         let mut call = Self {
@@ -534,7 +553,7 @@ impl TemporaryMaskCall {
         result: &Result<i64, Error>,
     ) -> Result<(), Error>
     where
-        T: RecordOrReplay,
+        T: RunMode,
         G: Guest<Detcore<T>>,
     {
         if self.finished {
@@ -560,7 +579,7 @@ impl TemporaryMaskCall {
     /// which is then the own mask.
     async fn put_back_own_mask<T, G>(guest: &mut G)
     where
-        T: RecordOrReplay,
+        T: RunMode,
         G: Guest<Detcore<T>>,
     {
         let own = crate::tool_global::publish_request_guest_mask(
@@ -577,7 +596,7 @@ impl TemporaryMaskCall {
         result: &Result<i64, Error>,
     ) -> Result<(), Error>
     where
-        T: RecordOrReplay,
+        T: RunMode,
         G: Guest<Detcore<T>>,
     {
         let dettid = guest.thread_state().dettid;
@@ -746,7 +765,7 @@ fn check_result(check: TemporaryMaskCheck, restart: Errno) -> Option<Errno> {
     }
 }
 
-impl<T: RecordOrReplay> Detcore<T> {
+impl<T: RunMode> Detcore<T> {
     /// `pselect6` under the in-guest delivery gate, threads sequentialized,
     /// in run mode (D39, D50 reader (3), IR-9), in Linux's order
     /// (fs/select.c at v6.12):
@@ -798,8 +817,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         };
         let timeout = match call.timeout() {
             Some(timeout) => Some(ppoll_timeout_duration(
-                read_argument::<Timespec, _, _>(guest, "pselect6", "the timeout", timeout.as_raw())
-                    .await?,
+                read_timespec_argument(guest, "pselect6", "the timeout", timeout.as_raw()).await?,
             )?),
             None => None,
         };
@@ -1260,8 +1278,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
         let timeout = match call.timeout() {
             Some(timeout) => Some(ppoll_timeout_duration(
-                read_argument::<Timespec, _, _>(guest, "ppoll", "the timeout", timeout.as_raw())
-                    .await?,
+                read_timespec_argument(guest, "ppoll", "the timeout", timeout.as_raw()).await?,
             )?),
             None => None,
         };
@@ -1501,9 +1518,8 @@ impl<T: RecordOrReplay> Detcore<T> {
         let mut masked = TemporaryMaskCall::enter(guest, mask, None).await?;
         crate::syscalls::timerfd::publish_expired(guest).await;
         let result = self
-            .record_or_replay(guest, probe)
-            .await
-            .map_err(Error::from);
+            .record_or_replay_preserving_tool_errors(guest, probe)
+            .await;
         masked.finish(guest, &result).await?;
         result
     }
@@ -1527,8 +1543,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         let timeout = match args.arg3 {
             0 => None,
             address => Some(ppoll_timeout_duration(
-                read_argument::<Timespec, _, _>(guest, "epoll_pwait2", "the timeout", address)
-                    .await?,
+                read_timespec_argument(guest, "epoll_pwait2", "the timeout", address).await?,
             )?),
         };
         if args.arg5 != KERNEL_SIGSET_SIZE {

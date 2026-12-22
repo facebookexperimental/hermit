@@ -21,6 +21,14 @@
 //! other run, including where the shared environment rule
 //! (`env_forbids_skip`) forbids the skip; exit 2 is a usage or
 //! read error.
+//!
+//! Reason mode: `host-fact-v3-verdict --reason`, with ONE bare
+//! refusal reason on stdin (the `--cpu-profile --json` verdict's
+//! `refusal` field; at most one trailing newline, trimmed). Exit 0
+//! iff `env_forbids_skip` is false and `is_host_fact_reason` holds
+//! ([`host_fact_v3::reason_exit_code`]); exit 1 otherwise (prints
+//! nothing; the caller owns skip wording); exit 2 on usage, read,
+//! or empty/whitespace-only input.
 
 #[allow(dead_code)]
 #[path = "host_fact_v3.rs"]
@@ -35,11 +43,18 @@ fn main() {
 fn verdict() -> i32 {
     let mut args = std::env::args().skip(1);
     let Some(status) = args.next() else {
-        eprintln!("usage: host-fact-v3-verdict EXIT_STATUS");
+        eprintln!("usage: host-fact-v3-verdict (EXIT_STATUS | --reason)");
         return 2;
     };
+    if status == "--reason" {
+        if args.next().is_some() {
+            eprintln!("usage: host-fact-v3-verdict (EXIT_STATUS | --reason)");
+            return 2;
+        }
+        return reason_verdict();
+    }
     if args.next().is_some() {
-        eprintln!("usage: host-fact-v3-verdict EXIT_STATUS");
+        eprintln!("usage: host-fact-v3-verdict (EXIT_STATUS | --reason)");
         return 2;
     }
     let Ok(status) = status.parse::<i32>() else {
@@ -68,4 +83,27 @@ fn verdict() -> i32 {
         }
         None => 1,
     }
+}
+
+fn reason_verdict() -> i32 {
+    let mut input = Vec::new();
+    if std::io::stdin().lock().read_to_end(&mut input).is_err() {
+        eprintln!("host-fact-v3-verdict: cannot read stdin");
+        return 2;
+    }
+    // Framing: trim at most one trailing newline; any other trailing
+    // bytes stay part of the reason and fail closed in the predicate,
+    // exactly as a malformed reuse marker does.
+    if input.last() == Some(&b'\n') {
+        input.pop();
+        if input.last() == Some(&b'\r') {
+            input.pop();
+        }
+    }
+    let reason = String::from_utf8_lossy(&input);
+    if reason.trim().is_empty() {
+        eprintln!("host-fact-v3-verdict: empty refusal reason");
+        return 2;
+    }
+    host_fact_v3::reason_exit_code(&reason, |key| std::env::var(key).ok())
 }

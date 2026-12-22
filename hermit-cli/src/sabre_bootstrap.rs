@@ -48,6 +48,7 @@ use object::ObjectSymbol;
 use reverie::syscalls::AddrMut;
 use reverie::syscalls::Errno;
 use reverie::syscalls::MemoryAccess;
+use reverie::syscalls::RemoteIoVec;
 use reverie::syscalls::Syscall;
 use reverie::syscalls::SyscallArgs;
 use reverie::syscalls::Sysno;
@@ -809,7 +810,31 @@ impl HeldObject {
 
 #[derive(Clone, Copy)]
 struct RemoteMemory(Pid);
+// The vectored methods pass `RemoteIoVec` arrays as the kernel's iovec arrays.
+const _: () = {
+    assert!(std::mem::size_of::<RemoteIoVec>() == std::mem::size_of::<libc::iovec>());
+    assert!(std::mem::align_of::<RemoteIoVec>() == std::mem::align_of::<libc::iovec>());
+};
+
 impl MemoryAccess for RemoteMemory {
+    const NUMERIC_VECTORED: bool = true;
+
+    fn read_vectored(
+        &self,
+        read_from: &[IoSlice],
+        write_to: &mut [IoSliceMut],
+    ) -> std::result::Result<usize, Errno> {
+        reverie::syscalls::read_vectored_by_number(self, read_from, write_to)
+    }
+
+    fn write_vectored(
+        &mut self,
+        read_from: &[IoSlice],
+        write_to: &mut [IoSliceMut],
+    ) -> std::result::Result<usize, Errno> {
+        reverie::syscalls::write_vectored_by_number(self, read_from, write_to)
+    }
+
     fn write_with_user_access(
         &mut self,
         address: AddrMut<u8>,
@@ -840,9 +865,9 @@ impl MemoryAccess for RemoteMemory {
         }
     }
 
-    fn read_vectored(
+    fn read_remote_vectored(
         &self,
-        remote: &[IoSlice],
+        remote: &[RemoteIoVec],
         local: &mut [IoSliceMut],
     ) -> std::result::Result<usize, Errno> {
         let n = unsafe {
@@ -861,10 +886,10 @@ impl MemoryAccess for RemoteMemory {
             Ok(n as usize)
         }
     }
-    fn write_vectored(
+    fn write_remote_vectored(
         &mut self,
         local: &[IoSlice],
-        remote: &mut [IoSliceMut],
+        remote: &[RemoteIoVec],
     ) -> std::result::Result<usize, Errno> {
         let n = unsafe {
             libc::process_vm_writev(

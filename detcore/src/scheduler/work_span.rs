@@ -1285,7 +1285,7 @@ mod tests {
         commit(&mut sched, 1, 0, None);
         commit(&mut sched, 2, 0, None);
         let futex = FutexID::private(MmId::initial(tid(1)), 0x40);
-        sched.sleep_futex_waiter(&tid(1), futex, None, u32::MAX, None);
+        sched.sleep_futex_waiter(&tid(1), futex, None, u32::MAX, None, None);
         commit(&mut sched, 2, 1_000, None);
         let wait = request(1, Some((ResourceID::FutexWait, Permission::R)));
         sched.work_span_note_arrival(tid(1), 0, Arrival::Other);
@@ -1305,7 +1305,7 @@ mod tests {
         commit(&mut sched, 1, 0, None);
         commit(&mut sched, 2, 0, None);
         let futex = FutexID::private(MmId::initial(tid(1)), 0x40);
-        sched.sleep_futex_waiter(&tid(1), futex, None, u32::MAX, None);
+        sched.sleep_futex_waiter(&tid(1), futex, None, u32::MAX, None, None);
         // Thread 2 computes 1,000 and wakes thread 1 in an RPC.
         sched.work_span_note_arrival(tid(2), 1_000, Arrival::Other);
         let wait = request(1, Some((ResourceID::FutexWait, Permission::R)));
@@ -1381,7 +1381,7 @@ mod tests {
             ResourceID::BlockingExternalIO(crate::resources::ExternalOpId::new(tid(1), 1));
         commit(&mut sched, 1, 10, Some((outside, Permission::RW)));
         let futex = FutexID::private(MmId::initial(tid(1)), 0x40);
-        sched.sleep_futex_waiter(&tid(2), futex, None, u32::MAX, None);
+        sched.sleep_futex_waiter(&tid(2), futex, None, u32::MAX, None, None);
         sched.work_span_note_arrival(tid(1), 900, Arrival::Other);
         assert_eq!(sched.work_span.cpu_now[&tid(1)], 10);
         assert!(
@@ -1409,7 +1409,7 @@ mod tests {
         sched.work_span_note_spawn(tid(1), tid(2));
         let futex = FutexID::private(MmId::initial(tid(1)), 0x40);
         commit(&mut sched, 3, 0, None);
-        sched.sleep_futex_waiter(&tid(3), futex, None, u32::MAX, None);
+        sched.sleep_futex_waiter(&tid(3), futex, None, u32::MAX, None, None);
         commit(&mut sched, 1, 5_100, None);
         let before = sched.work_span.waiting[&tid(3)].0;
         sched.work_span_note_arrival(tid(2), 5_000, Arrival::StartsThread);
@@ -1429,7 +1429,7 @@ mod tests {
         commit(&mut sched, 2, 10_000, exit(2));
         sched.committed_exits.insert(tid(2));
         let futex = FutexID::private(MmId::initial(tid(1)), 0x40);
-        sched.sleep_futex_waiter(&tid(1), futex, None, u32::MAX, None);
+        sched.sleep_futex_waiter(&tid(1), futex, None, u32::MAX, None, None);
         commit(&mut sched, 3, 0, None);
         let before = sched.work_span.waiting[&tid(1)].0;
         sched.work_span_note_arrival(tid(2), 10_500, Arrival::Other);

@@ -65,6 +65,12 @@ pub enum TimerFailure {
     Publication(ProcessSignalPublicationResult),
     /// Publication may have happened; no receipt was received before cancellation.
     PublicationUnknown,
+    /// A host-clock arming (`hermit record` with real time) under the
+    /// controlled signal model, whose timers keep virtual deadlines;
+    /// host-clock arming there is future KVM work. Refused by name
+    /// rather than silently kept virtual, since record keeps no guest
+    /// timeout on a virtual-only deadline.
+    HostClockArming,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

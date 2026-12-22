@@ -37,6 +37,9 @@ use std::os::fd::RawFd;
 
 use reverie::syscalls::Addr;
 use reverie::syscalls::MemoryAccess;
+use zerocopy::FromBytes;
+use zerocopy::Immutable;
+use zerocopy::IntoBytes;
 
 use crate::syscalls::scm_rights::Delivered;
 
@@ -73,7 +76,9 @@ const MAX_OBJECTS: usize = 4096;
 /// `struct binder_write_read`, the argument of `BINDER_WRITE_READ`: six
 /// 64-bit words on a 64-bit kernel, in the uapi header's order.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable
+)]
 pub(crate) struct WriteRead {
     pub(crate) write_size: u64,
     pub(crate) write_consumed: u64,

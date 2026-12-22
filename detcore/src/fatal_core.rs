@@ -155,19 +155,21 @@ pub(crate) enum Tier {
 
 /// Keeps a core for the death of `exit`'s process under `cfg`, if `exit`'s
 /// thread is the first of that death to be offered and one of the process's
-/// threads ran the kernel's core dump step, and reports the outcome on
-/// stderr. Never fails the run.
+/// threads ran the kernel's core dump step, and reports the outcome as a
+/// notice. Never fails the run.
 ///
 /// The first offer decides for the whole death, so a later offer neither
 /// writes a second core nor scans the process's threads again; the core is
 /// written while no thread of the process has left its exit stop.
 ///
-/// The report goes to stderr, not to the tracing log, which a `--verify` run
-/// compares. Hermit's stderr can still be the guest's stderr, which `--verify`
-/// also compares, so the report names only the dumping thread and the file:
-/// the core's size and tier depend on host timing and memory pressure, and so
-/// does which thread is offered first, and they would make two identical runs
-/// differ.
+/// With a host log file the report goes there as one controller record
+/// ([`crate::host_notice`]); without one it goes to stderr exactly as before,
+/// once and without waiting. It never goes through the tracing subscriber,
+/// whose INFO stream a `--verify` run compares. Hermit's stderr can still be
+/// the guest's stderr, which `--verify` also compares, so either way the
+/// report names only the dumping thread and the file: the core's size and
+/// tier depend on host timing and memory pressure, and so does which thread
+/// is offered first, and they would make two identical runs differ.
 pub(crate) fn capture_and_log(cfg: &FatalCoreCapture, exit: &FatalSignalExit, kept: &Kept) {
     let Some(process) = ProcessKey::of(exit.tid.as_raw()) else {
         return;
@@ -189,10 +191,15 @@ pub(crate) fn capture_and_log(cfg: &FatalCoreCapture, exit: &FatalSignalExit, ke
         Err(error) => format!("not kept: {error:#}"),
     };
     let line = format!(
-        "hermit: fatal core for thread {} ({}): {report}\n",
+        "hermit: fatal core for thread {} ({}): {report}",
         death.dumper, exit.signal
     );
-    crate::nonwaiting_write::write_without_waiting(libc::STDERR_FILENO, line.as_bytes());
+    if !crate::host_notice::to_sink(&line) {
+        crate::nonwaiting_write::write_without_waiting(
+            libc::STDERR_FILENO,
+            format!("{line}\n").as_bytes(),
+        );
+    }
 }
 
 /// A guest process, named by its TGID and its leader's start time

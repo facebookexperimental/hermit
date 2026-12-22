@@ -21,7 +21,7 @@ load(
     "required_host_caps",
 )
 load("@fbcode_macros//build_defs:fbcode_configured_alias.bzl", "fbcode_configured_alias")
-load("@fbcode_macros//build_defs:native_rules.bzl", "buck_genrule")
+load("@fbcode_macros//build_defs:native_rules.bzl", "buck_filegroup", "buck_genrule")
 load("@fbsource//tools/target_determinator/macros:ci.bzl", "ci")
 load(":defs.bzl", "hermit_e2e_bundle", "hermit_e2e_cells")
 load(":re_exclusions.json", _RE_EXCLUSIONS = "value")
@@ -234,4 +234,16 @@ hermit_e2e_cells(
     # by fb-only/e2e_cells.bzl: fbsource's CI hosts must give the kvm cells
     # /dev/kvm. The open-source build's stand-in requires none.
     require_host_caps_for = subset_required_host_caps(required_host_caps()),
+)
+
+# This package's Rust sources and Cargo manifests, at their paths, for the
+# pinned-rustfmt contract test (fb-only/contract_checks:check-rustfmt-roots-gate),
+# which assembles its tree from every Hermit package's :rustfmt-sources.
+buck_filegroup(
+    name = "rustfmt-sources",
+    srcs = glob([
+        "**/*.rs",
+        "**/Cargo.toml",
+    ]),
+    visibility = ["//hermetic_infra/hermit/fb-only/contract_checks:"],
 )

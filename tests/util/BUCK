@@ -35,3 +35,15 @@ export_file(
     name = "chaos_stress_wrapper.sh",
     src = "chaos_stress_wrapper.sh",
 )
+
+# This package's Rust sources and Cargo manifests, at their paths, for the
+# pinned-rustfmt contract test (fb-only/contract_checks:check-rustfmt-roots-gate),
+# which assembles its tree from every Hermit package's :rustfmt-sources.
+buck_filegroup(
+    name = "rustfmt-sources",
+    srcs = glob([
+        "**/*.rs",
+        "**/Cargo.toml",
+    ]),
+    visibility = ["//hermetic_infra/hermit/fb-only/contract_checks:"],
+)

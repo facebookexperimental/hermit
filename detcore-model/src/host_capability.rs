@@ -5,6 +5,9 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde::Serialize;
 
+#[cfg(target_arch = "x86_64")]
+use crate::r#unsafe::arch_prctl_set_cpuid_off;
+
 #[derive(
     Clone,
     Copy,
@@ -182,36 +185,6 @@ fn probe_cpuid_faulting() -> CapabilityVerdict {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn arch_prctl_set_cpuid_off() -> Result<(), i32> {
-    const ARCH_SET_CPUID: libc::c_int = 0x1012;
-    // SAFETY: the child performs one syscall and `_exit`s; it never returns into Rust.
-    let child = unsafe { libc::fork() };
-    if child < 0 {
-        return Err(0);
-    }
-    if child == 0 {
-        let result = unsafe { libc::syscall(libc::SYS_arch_prctl, ARCH_SET_CPUID, 0) };
-        let code = if result == 0 {
-            0
-        } else {
-            // SAFETY: reading thread-local errno immediately after the failed syscall.
-            let errno = unsafe { *libc::__errno_location() };
-            errno.clamp(1, 255)
-        };
-        // SAFETY: this is the forked probe child and it must not run Rust destructors.
-        unsafe { libc::_exit(code) };
-    }
-    let mut status = 0;
-    if unsafe { libc::waitpid(child, &mut status, 0) } != child || !libc::WIFEXITED(status) {
-        return Err(0);
-    }
-    match libc::WEXITSTATUS(status) {
-        0 => Ok(()),
-        errno => Err(errno),
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
 fn cpuinfo_advertises_cpuid_fault() -> Option<bool> {
     let text = std::fs::read_to_string("/proc/cpuinfo").ok()?;
     Some(text.split_whitespace().any(|word| word == "cpuid_fault"))
@@ -244,18 +217,18 @@ fn probe_kvm() -> CapabilityVerdict {
     }
 }
 
+/// `open("/dev/kvm", O_RDWR | O_CLOEXEC)`, closed again at once: std opens
+/// read-write as `O_RDWR` and always adds `O_CLOEXEC`, and dropping the file
+/// closes it. `Err(errno)` is clamped to 1..=255, as the evidence text expects.
 fn open_dev_kvm() -> Result<(), i32> {
-    let path = std::ffi::CString::new("/dev/kvm").expect("static path has no NUL");
-    // SAFETY: `path` is valid and the descriptor is closed immediately on success.
-    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-    if fd >= 0 {
-        // SAFETY: `fd` came from the successful open above.
-        unsafe { libc::close(fd) };
-        return Ok(());
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+    {
+        Ok(_file) => Ok(()),
+        Err(error) => Err(error.raw_os_error().unwrap_or(0).clamp(1, 255)),
     }
-    // SAFETY: reading thread-local errno immediately after the failed open.
-    let errno = unsafe { *libc::__errno_location() };
-    Err(errno.clamp(1, 255))
 }
 
 fn cpuinfo_advertises_virtualization() -> Option<bool> {

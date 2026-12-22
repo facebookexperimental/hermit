@@ -3432,6 +3432,240 @@ impl LockLedger {
 /// in [`locks_capture_without_repeats`] keep more.
 const SEQ_FILE_MIN_BUFFER_BYTES: usize = 4096;
 
+/// How many passes over `/proc/locks` one read takes at most, the first
+/// included, before it is refused ([`locks_pass_standing`]).
+pub(crate) const LOCKS_CAPTURE_PASSES: usize = 8;
+
+/// One pass over a procfs file: the file read from offset 0 until a read
+/// returned 0, as `Detcore::drain_procfs` takes it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ProcfsPass {
+    /// Every byte the reads returned, in order.
+    pub(crate) contents: Vec<u8>,
+    /// The length of each read that returned bytes, in order; the read that
+    /// returned 0 is not listed.
+    pub(crate) reads: Vec<usize>,
+}
+
+/// What the bytes of `pass`, a pass over `/proc/locks`, say about whether it
+/// may stand as the capture, given `before`, the pass taken just before it
+/// (`None` for the first).
+///
+/// The kernel prints `/proc/locks` through `seq_file`, which fills one page
+/// per `read` ([`SEQ_FILE_MIN_BUFFER_BYTES`]) however large the caller's
+/// buffer is, so a list of more than a page takes several reads. Within one
+/// read the walk holds the kernel's lock lists still. But each read restarts
+/// the walk at the position the last one stopped at (`start(m->index)`), and
+/// between two reads the host can take a lock ahead of that position, which
+/// prints the last record again, or release one, which skips a record. The
+/// pass then shows the list as it was at no moment, nothing in its bytes says
+/// so ([`locks_capture_without_repeats`] drops the repeats its length test can
+/// tell, and no test can tell a skip), and when the host does it is the host's
+/// choice. So the first pass stands when it took at most one read that
+/// returned bytes (one walk printed it). Any other pass stands when it shows
+/// the guest none of its rows twice and, where it took several reads, the same
+/// rows as the pass before it.
+///
+/// What it shows the guest is the rows the guest owns. The file lists the
+/// locks of other processes too, an OFD lock having no owning task and so
+/// printing in every PID namespace, and Detcore drops every row the guest does
+/// not own before the guest sees the list. A host whose other processes take
+/// and release locks all the time changes the file between any two passes
+/// without changing a row of the guest's, and a capture that waited for the
+/// whole file to hold still would be refused on a busy host. Passes that say
+/// the same lines agree at once ([`PassStanding::Compare`]); passes whose lines
+/// differ are compared on the rows the guest owns, which the caller decides,
+/// with the lock ledger, as it decides them for the capture that stands
+/// ([`guest_lines`]).
+///
+/// A row of the guest's that a pass shows twice ([`repeats_a_row`]) is what a
+/// lock taken ahead of the stop position prints, so such a pass does not
+/// stand, whatever the pass before it said, and a pass of one read that
+/// follows another pass is checked for it too: the capture already has a pass
+/// in doubt, and a list that has shrunk to a page since is no reason to serve
+/// that row again unchecked. Two passes can agree on a list
+/// that never was: `locks_start` holds the lock lists still for the length of
+/// one read, so a lock operation that another process attempts while a read
+/// runs waits for it to end and completes in the gap before the next read. The
+/// host's changes fall on the boundaries between our own reads, and a host
+/// that does the same in two passes in a row shows both the same repeat (a
+/// hand run saw two passes agree on two repeated rows and a missing one).
+///
+/// What this can still get wrong, named. A row a pass lacks leaves no
+/// signature: a lock the host released ahead of the stop position makes the
+/// walk skip a record, and nothing in the bytes says so. Only a pass that says
+/// something else shows it, so two passes that show the same skip in a row
+/// agree on a list that lacks a row. Detcore has no list of the guest's rows to
+/// check a pass against: the ledger follows the OFD locks and flocks that the
+/// guest's descriptions hold, read from their fdinfo, and uses them to match
+/// rows by their fields, never as a set the kernel must print; the POSIX
+/// record locks that `fcntl(F_SETLK)` takes it does not follow at all, and a
+/// POSIX row is the guest's by its taker's pid alone ([`guest_lock_rows`]). A
+/// pass of one read is trusted whole: when its walk stopped at the end of its
+/// page, a host that released every later record and one of the printed ones
+/// before the read that returned 0 leaves a pass that holds a lock already
+/// gone and lacks the rest. Both take the host changing its list more than
+/// once within the capture, at moments it chooses. A list that natively shows
+/// a row of the guest's twice (two descriptions of one process holding
+/// identical shared flocks, say) has no pass that stands, if it takes several
+/// reads, and is refused by name; one read that returns it stands at the first
+/// pass and at no later one. And a repeat or a skip of another process's
+/// row is neither noticed nor kept out of the pass that stands: the rows of
+/// other processes are dropped afterwards, whatever they say.
+pub(crate) fn locks_pass_standing<'a>(
+    before: Option<&'a ProcfsPass>,
+    pass: &ProcfsPass,
+) -> PassStanding<'a> {
+    let one_walk = pass.reads.len() <= 1;
+    match (before, one_walk) {
+        (None, true) => PassStanding::Stands,
+        (None, false) => PassStanding::Unconfirmed,
+        (Some(_), true) => PassStanding::Checked,
+        (Some(before), false) => PassStanding::Compare {
+            before,
+            same_lines: same_lock_lines(&before.contents, &pass.contents),
+        },
+    }
+}
+
+/// What the bytes of a pass say about whether it stands
+/// ([`locks_pass_standing`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PassStanding<'a> {
+    /// It stands: it is the first pass, and it took at most one read.
+    Stands,
+    /// It took several reads and no pass came before it, so nothing shows that
+    /// no lock moved between its reads: another pass is taken.
+    Unconfirmed,
+    /// It took at most one read, and a pass came before it that did not stand.
+    /// One walk printed it, so no restart can have printed a record again
+    /// within it, and there is no pass for it to agree with; but the capture is
+    /// in doubt, so it stands only when the rows the guest owns show none of
+    /// them twice ([`repeats_a_row`]).
+    Checked,
+    /// It took several reads, and the pass before it is `before`. It stands
+    /// when the rows the guest owns are the same in both, which `same_lines`
+    /// says at once where every line is the same and the lock ledger decides
+    /// where it is not, and the pass shows none of them twice
+    /// ([`repeats_a_row`]).
+    Compare {
+        before: &'a ProcfsPass,
+        same_lines: bool,
+    },
+}
+
+/// What `Detcore::drain_procfs` does with a pass once it has asked what its
+/// bytes alone could not say ([`PassStanding`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PassVerdict {
+    /// The pass is the capture.
+    Stands,
+    /// The pass does not stand: the file is read again, unless it was the
+    /// last pass the capture may take.
+    ReadAgain,
+    /// Which of the pass's rows the guest owns cannot be decided, for the
+    /// reason given: the pass can be neither compared nor checked, and the read
+    /// is refused by name ([`undecidable_locks_refusal`]).
+    Undecidable(String),
+}
+
+/// Whether `lines`, the guest's rows of a pass ([`guest_lines`]), show a row
+/// twice: two rows alike but for their sequence numbers. The kernel prints a
+/// granted lock once, so a row shown twice is a record that a read printed
+/// again, because a lock taken ahead of the position where the walk restarted
+/// moved it down by one. Locks that natively print alike exist (two
+/// descriptions of one process holding identical shared flocks), and a pass of
+/// such a list is taken for a pass with a repeat.
+pub(crate) fn repeats_a_row(lines: &[String]) -> bool {
+    let mut seen = BTreeSet::new();
+    lines.iter().any(|line| !seen.insert(line.as_str()))
+}
+
+/// The lines of `contents`, the rows of a `/proc/locks` capture, that `kept`
+/// marks as the guest's (`guest_lock_rows`: one flag for each row, in row
+/// order), each without its sequence number, which counts the locks of other
+/// PID namespaces too; `None` when `contents` are not whole lock lines or
+/// `kept` is not one flag for each line.
+pub(crate) fn guest_lines(contents: &[u8], kept: &[bool]) -> Option<Vec<String>> {
+    let lines = lines_without_sequence(contents)?;
+    (lines.len() == kept.len()).then(|| {
+        lines
+            .into_iter()
+            .zip(kept)
+            .filter(|(_, kept)| **kept)
+            .map(|(line, _)| line.to_owned())
+            .collect()
+    })
+}
+
+/// Whether two passes' bytes say the same: the same lines in the same order
+/// once the sequence number each begins with is taken off. That number is the
+/// line's position among every lock the kernel holds, those of other PID
+/// namespaces included (`locks_show` counts a lock it does not print), so a
+/// lock another namespace takes or drops renumbers locks that did not change.
+/// Bytes that are not whole lock lines (the sanitizer refuses them later)
+/// agree only when they are identical.
+fn same_lock_lines(first: &[u8], second: &[u8]) -> bool {
+    match (
+        lines_without_sequence(first),
+        lines_without_sequence(second),
+    ) {
+        (Some(first), Some(second)) => first == second,
+        _ => first == second,
+    }
+}
+
+/// `contents` as lines, each without its `SEQ:`; `None` when the bytes are not
+/// whole lines that each begin with a sequence number.
+fn lines_without_sequence(contents: &[u8]) -> Option<Vec<&str>> {
+    let text = std::str::from_utf8(contents).ok()?;
+    if !text.is_empty() && !text.ends_with('\n') {
+        return None;
+    }
+    text.split_inclusive('\n').map(without_sequence).collect()
+}
+
+/// `line` without the `SEQ:` it begins with; `None` when it begins with
+/// anything else.
+fn without_sequence(line: &str) -> Option<&str> {
+    let (sequence, rest) = line.split_once(':')?;
+    (!sequence.is_empty() && sequence.bytes().all(|byte| byte.is_ascii_digit())).then_some(rest)
+}
+
+/// Why a read of `/proc/locks` is refused after `passes` passes that never
+/// settled ([`locks_pass_standing`]).
+pub(crate) fn unsettled_locks_refusal(passes: usize) -> String {
+    format!(
+        "/proc/locks: the host kept changing the kernel's lock list while Detcore read the \
+         file: in {passes} passes over it, none showed the guest the same \
+         rows of its own as the pass before it without showing one of them twice, so none is the \
+         guest's list as of one moment. The kernel restarts its walk at every read, so a lock \
+         the host takes or releases between two reads shows a row twice or hides one"
+    )
+}
+
+/// Why a read of `/proc/locks` is refused when its capture needs another pass
+/// after pass `passes` and the descriptor cannot seek back to offset 0 to read
+/// the file again.
+pub(crate) fn unrewindable_locks_refusal(passes: usize) -> String {
+    format!(
+        "/proc/locks: the kernel prints the file a page per read and restarts its walk at every \
+         read, so a capture of several reads is read again to show that no lock moved between \
+         the reads, and this descriptor cannot seek back to offset 0 after pass {passes}"
+    )
+}
+
+/// Why a read of `/proc/locks` is refused when pass `passes` of its capture
+/// cannot be decided: `cause` says why the rows the guest owns cannot be told
+/// (rows that do not parse, or a lock ledger that cannot say whose a row is).
+pub(crate) fn undecidable_locks_refusal(passes: usize, cause: &str) -> String {
+    format!(
+        "/proc/locks: Detcore cannot tell which rows of pass {passes} over the file are the \
+         guest's ({cause}), so it can neither compare the pass with another nor check it for a \
+         row shown twice, and it does not serve a list it cannot check"
+    )
+}
+
 /// A `/proc/locks` capture, `contents`, without the records that the kernel
 /// printed again after the end of its list, given the lengths of the
 /// capture's nonzero reads, in order, each through a buffer of `chunk` bytes,
@@ -3497,6 +3731,14 @@ const SEQ_FILE_MIN_BUFFER_BYTES: usize = 4096;
 /// several reads stays exposed to the host's changes at every boundary before
 /// the last, and duplicates are kept whenever no read passes the length test.
 ///
+/// This runs on a pass that [`locks_pass_standing`] accepted, which closes that
+/// exposure: a pass of one read has no later read to drop from, and the
+/// passes of a settled capture of several reads agree on the guest's rows, so
+/// no change the host made is known to have shown in a row of the guest's (the
+/// residuals of [`locks_pass_standing`] name what that can miss), and none of
+/// those rows is a repeat it is known to have caused. What it drops there is
+/// a genuine row of identical text (the residual above).
+///
 /// Matching only the records that could have slid past the index (the last
 /// few of the capture) would narrow the residual, but it is not provably
 /// enough: a removal between the reads can drop one of those records and let
@@ -3551,10 +3793,7 @@ fn lock_records(contents: &[u8]) -> Option<Vec<(Vec<String>, &str)>> {
     let mut records: Vec<(Vec<String>, std::ops::Range<usize>)> = Vec::new();
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
-        let (sequence, rest) = line.split_once(':')?;
-        if sequence.is_empty() || !sequence.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
+        let rest = without_sequence(line)?;
         let span = offset..offset + line.len();
         offset = span.end;
         if rest.trim_start().starts_with("->") {
@@ -4732,6 +4971,285 @@ lock:\t4: OFDLCK ADVISORY  WRITE -1 00:2a:1003 0 EOF\n";
             kept(&[GUEST, unterminated]),
             format!("{GUEST}{unterminated}")
         );
+    }
+
+    /// A pass whose reads are `parts`.
+    fn pass(parts: &[&str]) -> ProcfsPass {
+        ProcfsPass {
+            contents: parts.concat().into_bytes(),
+            reads: parts.iter().map(|part| part.len()).collect(),
+        }
+    }
+
+    /// `text` with the sequence number of every line moved up by `by`.
+    fn renumbered(text: &str, by: usize) -> String {
+        text.lines()
+            .map(|line| {
+                let (sequence, rest) = line.split_once(':').expect("a numbered line");
+                let sequence: usize = sequence.parse().expect("a number");
+                format!("{}:{rest}\n", sequence + by)
+            })
+            .collect()
+    }
+
+    /// Whether the bytes of `pass` alone say that it stands, given `before`: it
+    /// took at most one read.
+    fn stands(before: Option<&ProcfsPass>, pass: &ProcfsPass) -> bool {
+        locks_pass_standing(before, pass) == PassStanding::Stands
+    }
+
+    /// What a pass of several reads is, where `before` came before it: to be
+    /// compared with `before`, whose lines are the same as its own or not.
+    fn compared(before: &ProcfsPass, same_lines: bool) -> PassStanding<'_> {
+        PassStanding::Compare { before, same_lines }
+    }
+
+    #[test]
+    fn the_first_pass_of_at_most_one_read_stands_alone() {
+        assert!(stands(None, &pass(&[])));
+        assert!(stands(None, &pass(&[GUEST])));
+        assert!(stands(None, &pass(&[REPEAT])));
+    }
+
+    /// A pass that follows another is one the capture has reason to doubt:
+    /// however few reads it took, it is checked for a row shown twice, and the
+    /// bytes alone never say that it stands.
+    #[test]
+    fn a_pass_of_at_most_one_read_that_follows_another_pass_is_checked() {
+        let several = pass(&[GUEST, REPEAT]);
+        let one = pass(&[GUEST]);
+        for before in [&several, &one] {
+            for later in [pass(&[]), pass(&[GUEST]), pass(&[REPEAT])] {
+                assert_eq!(
+                    locks_pass_standing(Some(before), &later),
+                    PassStanding::Checked
+                );
+                assert!(!stands(Some(before), &later));
+            }
+        }
+    }
+
+    #[test]
+    fn a_pass_of_several_reads_is_compared_with_the_pass_before_it() {
+        let (one, two) = (filler(1, 81), filler(82, 20));
+        let several = pass(&[&one, &two]);
+        // The first pass has nothing to be compared with.
+        assert_eq!(
+            locks_pass_standing(None, &several),
+            PassStanding::Unconfirmed
+        );
+        let same = pass(&[&one, &two]);
+        assert_eq!(
+            locks_pass_standing(Some(&same), &several),
+            compared(&same, true)
+        );
+        // What the passes say is compared, not where the reads split it.
+        let joined = pass(&[&format!("{one}{two}")]);
+        assert_eq!(
+            locks_pass_standing(Some(&joined), &several),
+            compared(&joined, true)
+        );
+        // One lock fewer, one more, another, or the same locks in another
+        // order: the lines differ, and the rows the guest owns decide.
+        let (fewer, more, other) = (filler(82, 19), filler(82, 21), filler(83, 20));
+        for before in [
+            pass(&[&one, &fewer]),
+            pass(&[&one, &more]),
+            pass(&[&one, &other]),
+            pass(&[&two, &one]),
+        ] {
+            assert_eq!(
+                locks_pass_standing(Some(&before), &several),
+                compared(&before, false)
+            );
+        }
+    }
+
+    #[test]
+    fn passes_say_the_same_whatever_their_sequence_numbers_say() {
+        // A lock of another PID namespace, taken between the passes, moves the
+        // number of every line after it up by one: the lines are the same.
+        let (one, two) = (filler(1, 81), filler(82, 20));
+        let later = pass(&[&renumbered(&one, 1), &renumbered(&two, 1)]);
+        let earlier = pass(&[&one, &two]);
+        assert_eq!(
+            locks_pass_standing(Some(&earlier), &later),
+            compared(&earlier, true)
+        );
+        // What follows the number is the line: another range, owner, depth of a
+        // waiter or access is another lock, and a waiter that left is a change.
+        let tree = "\
+5: POSIX  ADVISORY  WRITE 3 00:2a:1004 0 EOF
+5: -> POSIX  ADVISORY  WRITE 0 00:2a:1004 0 EOF
+";
+        let before = pass(&[&one, tree]);
+        for changed in [
+            tree.replace(" 0 EOF", " 0 9"),
+            tree.replace("WRITE 3", "WRITE 4"),
+            tree.replace("5: -> POSIX", "5:  -> POSIX"),
+            tree.replace("-> POSIX  ADVISORY  WRITE 0", "-> POSIX  ADVISORY  READ  0"),
+            tree.lines().next().expect("a root").to_owned() + "\n",
+        ] {
+            let after = pass(&[&one, &changed]);
+            assert_eq!(
+                locks_pass_standing(Some(&before), &after),
+                compared(&before, false),
+                "{changed}"
+            );
+        }
+    }
+
+    #[test]
+    fn bytes_that_are_not_lock_lines_say_the_same_only_when_identical() {
+        let garbage = pass(&["garbage\n", "more\n"]);
+        let identical = pass(&["garbage\n", "more\n"]);
+        assert_eq!(
+            locks_pass_standing(Some(&identical), &garbage),
+            compared(&identical, true)
+        );
+        let other = pass(&["garbage\n", "other\n"]);
+        assert_eq!(
+            locks_pass_standing(Some(&other), &garbage),
+            compared(&other, false)
+        );
+        // Numbered lines are compared without their numbers, but a pass that is
+        // not whole lines (here, without its last newline) has its bytes compared.
+        let numbered = pass(&["1: A\n", "2: B\n"]);
+        let renumbered_whole = pass(&["7: A\n", "8: B\n"]);
+        assert_eq!(
+            locks_pass_standing(Some(&renumbered_whole), &numbered),
+            compared(&renumbered_whole, true)
+        );
+        let unterminated = pass(&["1: A\n", "2: B"]);
+        let renumbered_cut = pass(&["7: A\n", "8: B"]);
+        assert_eq!(
+            locks_pass_standing(Some(&renumbered_cut), &unterminated),
+            compared(&renumbered_cut, false)
+        );
+        let same_cut = pass(&["1: A\n", "2: B"]);
+        assert_eq!(
+            locks_pass_standing(Some(&same_cut), &unterminated),
+            compared(&same_cut, true)
+        );
+    }
+
+    /// A row the guest is shown twice is a record that a read printed again:
+    /// the walk of the next read restarted one record early, because a lock
+    /// had been taken ahead of where the last one stopped.
+    #[test]
+    fn a_record_a_read_printed_again_is_a_row_shown_twice() {
+        let rows = "\
+1: POSIX  ADVISORY  WRITE 1 00:2a:1000 0 EOF
+2: POSIX  ADVISORY  WRITE 1 00:2a:1001 0 EOF
+";
+        let lines = guest_lines(rows.as_bytes(), &[true, true]).expect("whole rows");
+        assert!(!repeats_a_row(&lines));
+        assert!(!repeats_a_row(&[]));
+        // The last record again, under the number after it.
+        let again = format!("{rows}3: POSIX  ADVISORY  WRITE 1 00:2a:1001 0 EOF\n");
+        let lines = guest_lines(again.as_bytes(), &[true, true, true]).expect("whole rows");
+        assert!(repeats_a_row(&lines));
+        // A block of two records printed again is no adjacent pair.
+        let block = format!("{rows}3: POSIX  ADVISORY  WRITE 1 00:2a:1000 0 EOF\n");
+        let lines = guest_lines(block.as_bytes(), &[true, true, true]).expect("whole rows");
+        assert!(repeats_a_row(&lines));
+        // Only the guest's rows count: another process's record, printed again
+        // or alike, is dropped afterwards and is not looked at.
+        let lines = guest_lines(again.as_bytes(), &[true, true, false]).expect("whole rows");
+        assert!(!repeats_a_row(&lines));
+        // A lock and the waiter behind it are two lines, not one.
+        let waiting = "\
+1: POSIX  ADVISORY  WRITE 1 00:2a:1000 0 EOF
+1: -> POSIX  ADVISORY  WRITE 1 00:2a:1000 0 EOF
+";
+        let lines = guest_lines(waiting.as_bytes(), &[true, true]).expect("whole rows");
+        assert!(!repeats_a_row(&lines));
+    }
+
+    /// `lock_rows` makes one row of each line of a capture, a waiter's too, and
+    /// `guest_lock_rows` decides each, so the decision made for a capture has
+    /// the one flag for each line that `guest_lines` needs from it.
+    #[test]
+    fn the_decision_made_for_a_capture_has_a_flag_for_each_of_its_lines() {
+        let contents = "\
+1: POSIX  ADVISORY  WRITE 7 00:2a:1000 0 EOF
+1: -> POSIX  ADVISORY  WRITE 8 00:2a:1000 0 EOF
+2: POSIX  ADVISORY  WRITE 9 00:2a:1001 0 EOF
+3: OFDLCK ADVISORY  WRITE -1 00:2a:2000 0 EOF
+";
+        let rows = lock_rows(contents.as_bytes()).expect("whole rows");
+        assert_eq!(rows.len(), contents.lines().count());
+        let kept = guest_lock_rows(&rows, |owner| owner == 7 || owner == 8, &[]);
+        assert_eq!(kept, [true, true, false, false]);
+        assert_eq!(
+            guest_lines(contents.as_bytes(), &kept),
+            Some(vec![
+                " POSIX  ADVISORY  WRITE 7 00:2a:1000 0 EOF\n".to_owned(),
+                " -> POSIX  ADVISORY  WRITE 8 00:2a:1000 0 EOF\n".to_owned(),
+            ])
+        );
+    }
+
+    #[test]
+    fn the_guests_lines_are_the_rows_kept_without_their_numbers() {
+        let rows = "\
+1: POSIX  ADVISORY  WRITE 1 00:2a:1000 0 EOF
+2: OFDLCK ADVISORY  WRITE -1 00:2a:2000 0 EOF
+3: POSIX  ADVISORY  WRITE 1 00:2a:1001 0 EOF
+3: -> POSIX  ADVISORY  WRITE 7 00:2a:1001 0 EOF
+";
+        let kept = [true, false, true, true];
+        assert_eq!(
+            guest_lines(rows.as_bytes(), &kept),
+            Some(vec![
+                " POSIX  ADVISORY  WRITE 1 00:2a:1000 0 EOF\n".to_owned(),
+                " POSIX  ADVISORY  WRITE 1 00:2a:1001 0 EOF\n".to_owned(),
+                " -> POSIX  ADVISORY  WRITE 7 00:2a:1001 0 EOF\n".to_owned(),
+            ])
+        );
+        // The numbers count every lock, so they do not enter a row's line.
+        assert_eq!(
+            guest_lines(renumbered(rows, 40).as_bytes(), &kept),
+            guest_lines(rows.as_bytes(), &kept)
+        );
+        // No rows, no flags: nothing is the guest's.
+        assert_eq!(guest_lines(b"", &[]), Some(Vec::new()));
+        // One flag for each line, and whole lock lines, or no answer.
+        assert_eq!(guest_lines(rows.as_bytes(), &kept[..3]), None);
+        assert_eq!(guest_lines(b"garbage\n", &[true]), None);
+        assert_eq!(guest_lines(b"1: A\n2: B", &[true, true]), None);
+    }
+
+    #[test]
+    fn a_refused_read_names_the_file_and_the_passes() {
+        // A refusal about this file begins `/proc/locks: ` (docs/ERROR_CATALOG.md).
+        let text = unsettled_locks_refusal(8);
+        assert!(text.starts_with("/proc/locks: "), "{text}");
+        assert!(text.contains("in 8 passes"), "{text}");
+        // A refused capture need not have taken several reads in every pass: a list that
+        // shrinks to one read after two passes is refused after eight, so the text says
+        // only what holds of every such capture.
+        assert!(
+            text.contains("in 8 passes over it, none showed the guest the same rows of its own"),
+            "{text}"
+        );
+        let text = unrewindable_locks_refusal(3);
+        assert!(text.starts_with("/proc/locks: "), "{text}");
+        assert!(text.contains("cannot seek back to offset 0"), "{text}");
+        assert!(text.contains("after pass 3"), "{text}");
+        let text = undecidable_locks_refusal(2, "its rows do not parse as lock lines");
+        assert!(text.starts_with("/proc/locks: "), "{text}");
+        assert!(text.contains("pass 2"), "{text}");
+        assert!(
+            text.contains("its rows do not parse as lock lines"),
+            "{text}"
+        );
+    }
+
+    /// The changelog, the refusal's text and the catalog all say eight.
+    #[test]
+    fn a_capture_takes_at_most_eight_passes() {
+        assert_eq!(LOCKS_CAPTURE_PASSES, 8);
     }
 
     fn flock_held(access: &str) -> HeldLock {

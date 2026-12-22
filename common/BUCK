@@ -1,4 +1,5 @@
 load("@fbcode_macros//build_defs:export_files.bzl", "export_file")
+load("@fbcode_macros//build_defs:native_rules.bzl", "buck_filegroup")
 
 oncall("hermit")
 
@@ -14,3 +15,15 @@ export_file(
 # in this tree. Their code lives in detcore/src/digest.rs and
 # detcore/src/edit_distance/, and callers reach it through detcore rather than
 # through separate crates.
+
+# This package's Rust sources and Cargo manifests, at their paths, for the
+# pinned-rustfmt contract test (fb-only/contract_checks:check-rustfmt-roots-gate),
+# which assembles its tree from every Hermit package's :rustfmt-sources.
+buck_filegroup(
+    name = "rustfmt-sources",
+    srcs = glob([
+        "**/*.rs",
+        "**/Cargo.toml",
+    ]),
+    visibility = ["//hermetic_infra/hermit/fb-only/contract_checks:"],
+)

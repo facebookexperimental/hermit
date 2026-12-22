@@ -18,6 +18,7 @@ use reverie::Guest;
 use reverie::Stack;
 use reverie::syscalls::Addr;
 use reverie::syscalls::AddrMut;
+use reverie::syscalls::Fallocate;
 use reverie::syscalls::Fcntl;
 use reverie::syscalls::FcntlCmd;
 use reverie::syscalls::Ftruncate;
@@ -32,6 +33,7 @@ use reverie::syscalls::Pread64;
 use reverie::syscalls::Read;
 #[cfg(target_arch = "x86_64")]
 use reverie::syscalls::Readlink;
+use reverie::syscalls::Readlinkat;
 use reverie::syscalls::RtSigtimedwait;
 use reverie::syscalls::RtTgsigqueueinfo;
 use reverie::syscalls::Sendfile;
@@ -43,13 +45,33 @@ use reverie::syscalls::family::WriteFamily;
 use reverie::syscalls::ioctl;
 
 use super::ReplayOutputs;
-use super::Replayer;
+use super::ReplayerWithHost;
 use crate::event::FileCloneImage;
 use crate::event::ReplayFdKind;
 use crate::event::deterministic_ioctl_error;
 use crate::event::xattr_query_output;
+use crate::host::DescriptorAccess;
+use crate::host::RecordHost;
 use crate::vectored_offset;
 
+/// Why replay refuses a recorded successful `TIOCLINUX`.
+pub(super) const TIOCLINUX_SUCCESS_REFUSAL: &str = "a successful TIOCLINUX cannot be replayed: \
+    its result depends on its subcommand, and the recording does not hold the byte some \
+    subcommands write";
+
+/// Replay's decision on a recorded `TIOCLINUX` result: a recorded error is
+/// the guest's result, unchanged; a recorded success is refused with
+/// [`TIOCLINUX_SUCCESS_REFUSAL`], because replay cannot reproduce it.
+pub(super) fn tioclinux_replayed(
+    recorded: Result<i64, Errno>,
+) -> Result<Result<i64, Errno>, &'static str> {
+    match recorded {
+        Ok(_) => Err(TIOCLINUX_SUCCESS_REFUSAL),
+        Err(errno) => Ok(Err(errno)),
+    }
+}
+
+/// The head of a `kill`-sent `siginfo_t`. Only its field offsets are used.
 #[repr(C)]
 struct UserSignalInfoHead {
     signo: libc::c_int,
@@ -472,7 +494,9 @@ fn scatter_iovec_output<M: MemoryAccess>(
         };
         iovcnt
     ];
-    memory.read_values(addr, &mut iovecs)?;
+    // SAFETY: `iovec` holds only a raw pointer and a usize, so every bit pattern is a valid value.
+    // TODO(zerocopy-mirror): use a derived zerocopy mirror instead.
+    unsafe { memory.read_values_unchecked(addr, &mut iovecs) }?;
 
     let mut written = 0;
     for iovec in iovecs {
@@ -512,7 +536,9 @@ fn read_iovec_input<M: MemoryAccess>(
         };
         iovcnt
     ];
-    memory.read_values(addr, &mut iovecs)?;
+    // SAFETY: `iovec` holds only a raw pointer and a usize, so every bit pattern is a valid value.
+    // TODO(zerocopy-mirror): use a derived zerocopy mirror instead.
+    unsafe { memory.read_values_unchecked(addr, &mut iovecs) }?;
 
     let mut filled = 0;
     for iovec in iovecs {
@@ -615,7 +641,7 @@ fn finish_kernel_side_effect(
     Ok(result)
 }
 
-async fn inject_kernel_side_effect<G: Guest<Replayer>>(
+async fn inject_kernel_side_effect<H: RecordHost, G: Guest<ReplayerWithHost<H>>>(
     guest: &mut G,
     fd: libc::c_int,
     syscall: Syscall,
@@ -650,7 +676,7 @@ async fn inject_kernel_side_effect<G: Guest<Replayer>>(
     finish_kernel_side_effect(fd, result, restored)
 }
 
-impl Replayer {
+impl<H: RecordHost> ReplayerWithHost<H> {
     /// Moves the position of the replay-root file `fd` names in the table of
     /// task `task` of process `pid` past `length` bytes a recorded read took.
     fn advance_regular_file_position(
@@ -663,8 +689,13 @@ impl Replayer {
         if !self.fd_is_in_replay_root(task, fd) {
             return;
         }
-        let duplicate = crate::fd::duplicate_guest_thread_fd(pid, task, fd)
-            .unwrap_or_else(|error| panic!("failed to duplicate replay file for read: {error}"));
+        let duplicate = H::duplicate_guest_thread_fd(
+            &DescriptorAccess::<H, ()>::task(&self.init, task, task),
+            pid,
+            task,
+            fd,
+        )
+        .unwrap_or_else(|error| panic!("failed to duplicate replay file for read: {error}"));
         let offset = libc::off_t::try_from(length).expect("recorded read length exceeds off_t");
         // SAFETY: duplicate is an owned descriptor and the recorded read succeeded.
         let result = unsafe { libc::lseek(duplicate.as_raw_fd(), offset, libc::SEEK_CUR) };
@@ -688,7 +719,11 @@ impl Replayer {
         // made without `CLONE_FILES` has a table of its own.
         let (pid, tid) = (guest.pid(), guest.tid());
         if !self.fd_is_in_replay_root(tid, syscall.fd())
-            && !super::mmap::writes_shared_backing(tid, syscall.fd())
+            && !super::mmap::writes_shared_backing(
+                &DescriptorAccess::<H, ()>::task(&self.init, tid, tid),
+                tid,
+                syscall.fd(),
+            )
         {
             return Ok(());
         }
@@ -710,9 +745,25 @@ impl Replayer {
     ) -> Result<(), Error> {
         // The pages of a file that guest mappings share are the replay's
         // backing of it, which the write reaches too, as it reaches the page
-        // cache every mapping of the file maps under Linux.
+        // cache every mapping of the file maps under Linux. This runs in
+        // both modes (6805 slice 4): under the rr-like default the
+        // backing is a memfd, so no host file is touched, and later
+        // loads through the mapping must see these bytes.
         if let Some(offset) = offset.and_then(|offset| u64::try_from(offset).ok()) {
-            super::mmap::write_shared_backing(task, fd, bytes, offset).map_err(Error::Io)?;
+            super::mmap::write_shared_backing(
+                &DescriptorAccess::<H, ()>::task(&self.init, task, task),
+                task,
+                fd,
+                bytes,
+                offset,
+            )
+            .map_err(Error::Io)?;
+        }
+        // rr-like default (6805): the replay-root file itself is not
+        // written; reads of this descriptor are served from recorded
+        // bytes, so nothing later consumes them from a real file.
+        if !self.write_output_files {
+            return Ok(());
         }
         if !self.fd_is_in_replay_root(task, fd) {
             return Ok(());
@@ -728,9 +779,23 @@ impl Replayer {
                 "recorded regular-file write used negative offset {offset}"
             ))
         })?;
-        let duplicate = crate::fd::duplicate_guest_thread_fd(pid, task, fd).map_err(Error::Io)?;
+        let duplicate = H::duplicate_guest_thread_fd(
+            &DescriptorAccess::<H, ()>::task(&self.init, task, task),
+            pid,
+            task,
+            fd,
+        )
+        .map_err(Error::Io)?;
         let file = std::fs::File::from(duplicate);
         file.write_all_at(bytes, offset_u64).map_err(Error::Io)?;
+        // The mode-distinguishing witness for the output-files
+        // policy: only a write this controller actually applies
+        // to the intended replay file reaches this line.
+        tracing::debug!(
+            bytes = count,
+            offset = offset_u64,
+            "reapplied replay-root regular-file write"
+        );
 
         if advances_offset {
             let next = offset
@@ -780,6 +845,9 @@ impl Replayer {
         };
         match event.replay_fd_kind {
             ReplayFdKind::Eventfd => {
+                // The counter is kernel-object state live readiness
+                // calls observe, not an output file: consumed live
+                // under both policies (6805 seat findings).
                 let actual = inject_kernel_side_effect(guest, fd, syscall).await?;
                 assert_eq!(
                     actual,
@@ -876,7 +944,9 @@ impl Replayer {
             tv_nsec: 0,
         });
         let _guard = stack.commit()?;
-        guest.memory().write_value(set_addr, &set)?;
+        // SAFETY: `sigset_t` is 16 u64 words on 64-bit GNU, 128 bytes, no padding, so every byte of
+        // the value is initialized. TODO(zerocopy-mirror): use a derived zerocopy mirror instead.
+        unsafe { guest.memory().write_value_unchecked(set_addr, &set) }?;
         let consumed = guest
             .inject(
                 RtSigtimedwait::new()
@@ -905,10 +975,9 @@ impl Replayer {
             .reserve::<libc::siginfo_t>()
             .cast::<[u8; std::mem::size_of::<libc::siginfo_t>()]>();
         let _guard = stack.commit()?;
-        guest.memory().write_value(
-            info_addr.cast::<libc::siginfo_t>(),
-            &user_sigpipe_info(guest.pid().as_raw(), uid),
-        )?;
+        guest
+            .memory()
+            .write_value(info_addr, &user_sigpipe_info(guest.pid().as_raw(), uid))?;
         let queue = RtTgsigqueueinfo::new()
             .with_tgid(guest.pid().as_raw())
             .with_tid(guest.tid().as_raw())
@@ -924,20 +993,32 @@ impl Replayer {
     }
 }
 
+const SIGINFO_SIZE: usize = std::mem::size_of::<libc::siginfo_t>();
+const _: () = assert!(std::mem::size_of::<UserSignalInfoHead>() <= SIGINFO_SIZE);
+
 /// The `siginfo_t` of a `SIGPIPE` that process `pid`, owned by `uid`, sends
-/// itself with `kill`, as replay queues it.
-fn user_sigpipe_info(pid: libc::pid_t, uid: libc::uid_t) -> libc::siginfo_t {
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    assert!(std::mem::size_of::<UserSignalInfoHead>() <= std::mem::size_of_val(&info));
-    let head = unsafe { &mut *(&mut info as *mut libc::siginfo_t).cast::<UserSignalInfoHead>() };
-    *head = UserSignalInfoHead {
-        signo: libc::SIGPIPE,
-        errno: 0,
-        code: libc::SI_USER,
-        padding: 0,
-        pid,
-        uid,
-    };
+/// itself with `kill`, as the bytes replay queues. Built as bytes rather than
+/// a `libc::siginfo_t`, whose pad word and union need not be initialized:
+/// every byte outside the `kill` fields is zero.
+fn user_sigpipe_info(pid: libc::pid_t, uid: libc::uid_t) -> [u8; SIGINFO_SIZE] {
+    let mut info = [0u8; SIGINFO_SIZE];
+    let mut put = |at: usize, word: [u8; 4]| info[at..at + 4].copy_from_slice(&word);
+    put(
+        std::mem::offset_of!(UserSignalInfoHead, signo),
+        libc::SIGPIPE.to_ne_bytes(),
+    );
+    put(
+        std::mem::offset_of!(UserSignalInfoHead, code),
+        libc::SI_USER.to_ne_bytes(),
+    );
+    put(
+        std::mem::offset_of!(UserSignalInfoHead, pid),
+        pid.to_ne_bytes(),
+    );
+    put(
+        std::mem::offset_of!(UserSignalInfoHead, uid),
+        uid.to_ne_bytes(),
+    );
     info
 }
 
@@ -965,7 +1046,7 @@ impl ReplayOutputs {
     }
 }
 
-impl Replayer {
+impl<H: RecordHost> ReplayerWithHost<H> {
     async fn replay_output<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -1150,19 +1231,36 @@ impl Replayer {
                 let _guard = output_lock.lock().await;
                 truncate_replay_output(output, event.length)?;
             }
+            // The shared backing truncates in both modes (slice 4):
+            // under the default it is a memfd; only the replay-root
+            // file below stays gated. A captured-output alias is an
+            // independent overlapping destination, not a reason to
+            // skip the backing a mapping of the same file reads.
             if event.replay_regular_file
-                && event.output_fd.is_none()
                 && let Ok(length) = u64::try_from(event.length)
             {
-                super::mmap::truncate_shared_backing(guest.tid(), syscall.fd(), length)
-                    .map_err(Error::Io)?;
+                super::mmap::truncate_shared_backing(
+                    &DescriptorAccess::<H, ()>::task(&self.init, guest.tid(), guest.tid()),
+                    guest.tid(),
+                    syscall.fd(),
+                    length,
+                )
+                .map_err(Error::Io)?;
             }
-            if event.replay_regular_file
+            if self.write_output_files
+                && event.replay_regular_file
                 && event.output_fd.is_none()
                 && self.fd_is_in_replay_root(guest.pid(), syscall.fd())
             {
-                let duplicate =
-                    crate::fd::duplicate_guest_fd(guest.pid(), syscall.fd()).map_err(Error::Io)?;
+                let duplicate = {
+                    let pid = guest.pid();
+                    H::duplicate_guest_fd(
+                        &DescriptorAccess::guest_bound(&self.init, &mut *guest, pid),
+                        pid,
+                        syscall.fd(),
+                    )
+                    .map_err(Error::Io)?
+                };
                 let file = std::fs::File::from(duplicate);
                 let length = u64::try_from(event.length).map_err(|_| {
                     Error::Tool(anyhow::anyhow!(
@@ -1176,6 +1274,98 @@ impl Replayer {
         event.result.map_err(Error::from)
     }
 
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(6805): recorded fallocate replay.
+    /// Replays a recorded `fallocate` (6805 Astra B3: it used to run
+    /// natively as a Detcore passthrough, against a placeholder
+    /// under the rr-like default). The recorded result stands; a
+    /// hole-punching or zeroing mode also zeroes the shared backing
+    /// range in both output policies, because mapped loads observe
+    /// it. Plain allocation changes no bytes the backing does not
+    /// already read as zeros. Range-shifting modes
+    /// (`COLLAPSE_RANGE`/`INSERT_RANGE`) move file bytes in ways the
+    /// backing model does not reproduce, so a recorded success with
+    /// one is refused by name when a shared backing would diverge.
+    /// A descriptor aliasing captured output applies the extent to
+    /// the output endpoint instead, as `ftruncate` does. With
+    /// `--write-output-files`, the effect is also reapplied to the
+    /// replay-root file.
+    pub(super) async fn handle_fallocate<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        syscall: Fallocate,
+    ) -> Result<i64, Error> {
+        let event = next_event!(guest, Fallocate)?;
+        let recorded = event.write.result;
+        if recorded.is_ok() {
+            let mode = syscall.mode();
+            let access = DescriptorAccess::<H, ()>::task(&self.init, guest.tid(), guest.tid());
+            let has_backing =
+                super::mmap::writes_shared_backing(&access, guest.tid(), syscall.fd());
+            // Range-shifting modes move file bytes in ways the
+            // backing model does not reproduce, and modes outside
+            // the modeled set are not guessed at: both are refused
+            // by name when a shared backing would diverge, whether
+            // or not the descriptor also aliases captured output.
+            // Destinations overlap and apply independently below.
+            const WRITE_ZEROES: libc::c_int = 0x80;
+            const NO_HIDE_STALE: libc::c_int = 0x04;
+            let shifting = libc::FALLOC_FL_COLLAPSE_RANGE | libc::FALLOC_FL_INSERT_RANGE;
+            let modeled = libc::FALLOC_FL_KEEP_SIZE
+                | libc::FALLOC_FL_PUNCH_HOLE
+                | NO_HIDE_STALE
+                | libc::FALLOC_FL_ZERO_RANGE
+                | libc::FALLOC_FL_UNSHARE_RANGE
+                | WRITE_ZEROES;
+            if has_backing && (mode & shifting != 0 || mode & !modeled & !shifting != 0) {
+                return Err(Error::Tool(anyhow::anyhow!(
+                    "replay cannot reproduce a recorded fallocate with mode {mode:#x}: \
+                     unmodeled modes move shared file bytes"
+                )));
+            }
+            if let Some(output_fd) = event.write.output_fd {
+                // The extent effect lands on the captured output
+                // endpoint, as ftruncate's does, in both policies.
+                let outputs = guest.thread_state().outputs.clone();
+                let (output_lock, output) = outputs.output_endpoint(output_fd)?;
+                let _guard = output_lock.lock().await;
+                // SAFETY: output is an owned duplicate and the
+                // recorded call was accepted by the kernel.
+                if unsafe { libc::fallocate(output, mode, syscall.offset(), syscall.len()) } == -1 {
+                    return Err(Error::Io(std::io::Error::last_os_error()));
+                }
+            }
+            {
+                let zeroing =
+                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_ZERO_RANGE | WRITE_ZEROES;
+                if mode & zeroing != 0
+                    && let (Ok(offset), Ok(len)) = (
+                        u64::try_from(syscall.offset()),
+                        u64::try_from(syscall.len()),
+                    )
+                {
+                    super::mmap::punch_shared_backing(
+                        &access,
+                        guest.tid(),
+                        syscall.fd(),
+                        mode,
+                        offset,
+                        len,
+                    )
+                    .map_err(Error::Io)?;
+                }
+                if self.write_output_files && self.fd_is_in_replay_root(guest.pid(), syscall.fd()) {
+                    let actual = guest.inject_with_retry(Syscall::Fallocate(syscall)).await;
+                    assert_eq!(
+                        actual, recorded,
+                        "replayed fallocate returned a different result"
+                    );
+                }
+            }
+        }
+        recorded.map_err(Error::from)
+    }
+
     pub(super) async fn handle_stat_family<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -1183,7 +1373,10 @@ impl Replayer {
     ) -> Result<i64, Errno> {
         next_event!(guest, Stat).and_then(|event| {
             let addr = syscall.stat().ok_or(Errno::EFAULT)?;
-            guest.memory().write_value(addr.0, &event.statbuf)?;
+            guest.memory().write_value(
+                addr.0.cast::<detcore::guest_abi::GuestStat>(),
+                &detcore::guest_abi::GuestStat::from(&event.statbuf),
+            )?;
             // stat calls always return 0 on success.
             Ok(0)
         })
@@ -1209,21 +1402,46 @@ impl Replayer {
     ) -> Result<i64, Errno> {
         next_event!(guest, Statx).and_then(|buf| {
             let addr = syscall.statx().ok_or(Errno::EFAULT)?;
-            guest.memory().write_value(addr.0, &buf.into())?;
+            let statx: reverie::syscalls::linux_abi::Statx = buf.into();
+            guest.memory().write_value(
+                addr.0.cast::<detcore::guest_abi::GuestStatx>(),
+                &detcore::guest_abi::GuestStatx::from(&statx),
+            )?;
             // statx calls always return 0 on success.
             Ok(0)
         })
     }
 
+    /// Errors are the recorded errno, as `Error::Errno`, or the replay's
+    /// typed refusal of an event it cannot reproduce, which ends the run.
     pub(super) async fn handle_ioctl<G: Guest<Self>>(
         &self,
         guest: &mut G,
         syscall: Ioctl,
-    ) -> Result<i64, Errno> {
+    ) -> Result<i64, Error> {
         let request = syscall.request();
 
         if deterministic_ioctl_error(&request).is_some() {
-            return next_event!(guest, Return);
+            return Ok(next_event!(guest, Return)?);
+        }
+
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(https://github.com/facebookexperimental/hermit/issues/546):
+        // Review the replay refusal of a recorded TIOCLINUX success.
+        // A recording that holds a successful TIOCLINUX is marked unreplayable
+        // and refused at load; this guards every route that skips that check,
+        // such as the public `spawn_tracer` or an unmarked recording. Decided
+        // on the command as Linux reads it (`detcore::linux_ioctl_request`), as
+        // the recorder decides its mark, so every spelling of TIOCLINUX takes
+        // this branch; the recorder recorded its result as a return value.
+        if matches!(
+            detcore::linux_ioctl_request(syscall),
+            ioctl::Request::TIOCLINUX(_)
+        ) {
+            let recorded = tioclinux_replayed(next_event!(guest, Return)).map_err(|refusal| {
+                detcore::unserviceable_operation_error(reverie::syscalls::Sysno::ioctl, refusal)
+            })?;
+            return Ok(recorded?);
         }
 
         if matches!(
@@ -1231,6 +1449,12 @@ impl Replayer {
             ioctl::Request::FICLONE(_) | ioctl::Request::FICLONERANGE(_)
         ) {
             let snapshot = next_event!(guest, FileClone)?;
+            // rr-like default (6805): the clone's recorded success is
+            // the whole answer; no destination file is sized or
+            // written. Later reads replay from the recording.
+            if !self.write_output_files {
+                return Ok(0);
+            }
             let destination_is_internal = self.fd_is_in_replay_root(guest.pid(), syscall.fd());
             if destination_is_internal {
                 let path = format!("/proc/{}/fd/{}", guest.pid().as_raw(), syscall.fd());
@@ -1314,10 +1538,22 @@ impl Replayer {
             request,
             ioctl::Request::FIOCLEX | ioctl::Request::FIONCLEX | ioctl::Request::FIONBIO(_)
         ) {
-            self.handle_replayed_side_effect(guest, Syscall::from(syscall), "ioctl")
-                .await
+            let cloexec = match request {
+                ioctl::Request::FIOCLEX => Some(true),
+                ioctl::Request::FIONCLEX => Some(false),
+                _ => None,
+            };
+            let recorded = self
+                .handle_replayed_side_effect(guest, Syscall::from(syscall), "ioctl")
+                .await;
+            if recorded.is_ok()
+                && let Some(cloexec) = cloexec
+            {
+                super::mmap::set_placeholder_cloexec(guest.tid(), syscall.fd(), cloexec);
+            }
+            Ok(recorded?)
         } else if crate::event::ioctl_status_only(&request) {
-            next_event!(guest, Return)
+            Ok(next_event!(guest, Return)?)
         } else if let Some(buffer) = crate::event::ioctl_int_output(&request) {
             // The recorded status, and on success the int the call wrote
             // (`crate::event::ioctl_int_output`).
@@ -1333,7 +1569,7 @@ impl Replayer {
                     .memory()
                     .write_exact(buffer.ok_or(Errno::EFAULT)?, &bytes)?;
             }
-            recorded
+            Ok(recorded?)
         } else if request.direction() == ioctl::Direction::Read {
             let output = next_event!(guest, Ioctl)?;
             request.write_output(&mut guest.memory(), &output)?;
@@ -1355,6 +1591,23 @@ impl Replayer {
         debug_assert!(buf.len() <= syscall.bufsize());
 
         // Write out the buffer.
+        guest
+            .memory()
+            .write_exact(syscall.buf().unwrap().cast::<u8>(), &buf)?;
+        Ok(buf.len() as i64)
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(6805): recorded ordinary-path readlinkat.
+    pub(super) async fn handle_readlinkat<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        syscall: Readlinkat,
+    ) -> Result<i64, Errno> {
+        let buf = next_event!(guest, Bytes)?;
+
+        debug_assert!(buf.len() <= syscall.buf_len());
+
         guest
             .memory()
             .write_exact(syscall.buf().unwrap().cast::<u8>(), &buf)?;
@@ -1460,6 +1713,39 @@ mod tests {
     use tokio::io::unix::AsyncFd;
 
     use super::*;
+
+    /// A recorded TIOCLINUX success, zero or positive, is refused with the
+    /// named reason; a recorded error is the guest's result, unchanged.
+    #[test]
+    fn a_recorded_tioclinux_success_is_refused_and_its_errors_replay() {
+        for success in [Ok(0), Ok(7)] {
+            assert_eq!(
+                tioclinux_replayed(success),
+                Err(TIOCLINUX_SUCCESS_REFUSAL),
+                "{success:?}"
+            );
+        }
+        for errno in [Errno::ENOTTY, Errno::EBADF] {
+            assert_eq!(tioclinux_replayed(Err(errno)), Ok(Err(errno)));
+        }
+        // The typed refusal replay returns for it is the policy refusal's
+        // shape: the unsupported-syscall value, with the reason as context.
+        let Error::Tool(inner) = detcore::unserviceable_operation_error(
+            reverie::syscalls::Sysno::ioctl,
+            TIOCLINUX_SUCCESS_REFUSAL,
+        ) else {
+            panic!("not a tool error");
+        };
+        assert!(
+            inner
+                .chain()
+                .any(|cause| cause.is::<detcore::UnsupportedSyscallError>())
+        );
+        assert_eq!(
+            format!("{inner:#}"),
+            format!("{TIOCLINUX_SUCCESS_REFUSAL}: unsupported syscall: ioctl")
+        );
+    }
 
     #[test]
     fn successful_kernel_side_effect_restore_preserves_the_injected_result() {

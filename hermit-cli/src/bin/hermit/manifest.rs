@@ -149,6 +149,7 @@ const RUN_OUTPUTS: &[&str] = &[
     // (see `audit_inputs` and `saved_run_config`, which capture
     // implied recording as given). Existing records that carry
     // it reproduce as themselves.
+    "choice-record",
     "record-preemptions-to",
     "summary-json",
     "verify-json",

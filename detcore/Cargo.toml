@@ -89,6 +89,7 @@ sha2 = "0.11"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["full", "test-util", "tracing"] }
 tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+zerocopy = { version = "0.8.63", features = ["derive"] }
 
 [dev-dependencies]
 # Only the unit tests in src/ build against these. The integration tests and
@@ -100,3 +101,9 @@ test-case = "3.3.1"
 
 # Unit controls use the same native formatter as the CLI.
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+# `fbcode_build` is supplied by the internal Buck build only; declare
+# it once here so no per-item `unexpected_cfgs` allow can mask a
+# misspelled cfg elsewhere in the crate.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fbcode_build)'] }

@@ -74,6 +74,7 @@ mod chosen_input_tests;
 mod fatal_core_reader_tests;
 pub mod physical_exit_watch;
 pub mod preemption_admission;
+pub mod proc_mem_probe;
 pub mod proc_mount;
 pub mod sleep_registration_admission;
 pub mod vm_teardown;
@@ -176,6 +177,8 @@ mod replay_departure_completion_tests;
 #[cfg(test)]
 mod replay_departure_test_fixture;
 mod timeout_survivors;
+// Safe wrappers for unsafe calls (src/unsafe.rs); new unsafe code goes there.
+mod r#unsafe;
 
 pub use canonical_verdict::Verdict;
 
@@ -287,7 +290,11 @@ pub const HERMIT_ANALYZE_PRECONDITION_EXIT: i32 = 2;
 ///
 /// REVIEWER RULE: a change to `tests/stress_suite.rs` inside an exit-code head
 /// SHOULD BE REFUSED ON SIGHT AND QUESTIONED.
-pub const HERMIT_INTERNAL_FAILURE_EXIT: i32 = 125;
+///
+/// Defined once, in `detcore-model`, and re-exported here: `detcore` exits a
+/// container child with it for a fault of Hermit's own in the choice protocol
+/// (see the 125 row of the allocation table below).
+pub use detcore_model::HERMIT_INTERNAL_FAILURE_EXIT;
 
 /// A deadline hermit itself was asked to enforce expired: **124**.
 ///
@@ -422,7 +429,9 @@ pub const GUEST_PROGRAM_NOT_EXECUTABLE_EXIT: i32 = 126;
 //              read the refusal and change your program or flags, versus file a
 //              bug. Defined in `detcore-model` because `detcore` emits it and
 //              this crate recognises it, and that is the only crate both
-//              depend on.
+//              depend on. A run's choice session refuses a choice source or
+//              an answer this way (`HERMIT_CHOICE_REFUSED:`); a fault of
+//              Hermit's own in that protocol is 125 instead (below).
 //   123        HERMIT_LOG_CAP_EXIT -- a LOG BYTE CAP fired. Hermit's own
 //              `--max-log-bytes` budget on its tracing output, and the value
 //              reserved for dev-hermit's `bin/safehermit` log-cap kill (which,
@@ -444,6 +453,14 @@ pub const GUEST_PROGRAM_NOT_EXECUTABLE_EXIT: i32 = 126;
 //              relays hermit's status otherwise) and because 125/126/127 is one
 //              GNU scheme that cannot be broken up. Tracked as
 //              `hermit_s_125_collides`.
+//              Also the container child's own status for a fault of Hermit's
+//              own in a run's choice protocol (`detcore::choice`'s
+//              `internal:` reasons, never a choice source's or the guest's):
+//              the child prints `HERMIT_INTERNAL_FAILURE class=choice-internal`
+//              and leaves a note, and Hermit then prints
+//              `HERMIT_INTERNAL_FAILURE class=container-child-exit
+//              status=Exited(125) cause=choice-internal`. Defined in
+//              `detcore-model` for the reason 122 is.
 //   126        GUEST_PROGRAM_NOT_EXECUTABLE_EXIT.
 //   127        GUEST_PROGRAM_NOT_FOUND_EXIT -- the ABSOLUTE-PATH form. The
 //              bare-name-on-guest-PATH form currently exits 125 instead, which
@@ -982,11 +999,43 @@ pub struct Recording {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CapabilityProbe {
     Namespaces,
+    /// PID and IPC namespaces only, for a real-root run that creates no
+    /// user namespace.
+    NamespacesWithoutUser,
+    /// This process is real root (euid 0) with CAP_SYS_ADMIN effective.
+    RealRoot,
     Ptrace,
     Seccomp,
 }
 
+/// Whether this process is real root with `CAP_SYS_ADMIN` effective, read
+/// from its own status: the precondition of a `--real-root-no-userns` run,
+/// which mounts `/proc` in the initial user namespace instead of a
+/// descendant one (where the kernel refuses the mount).
+fn real_root_probe() -> Result<bool, Error> {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } != 0 {
+        return Ok(false);
+    }
+    let status =
+        fs::read_to_string("/proc/self/status").context("Failed to read /proc/self/status")?;
+    for line in status.lines() {
+        if let Some(value) = line.strip_prefix("CapEff:") {
+            let effective = u64::from_str_radix(value.trim(), 16)
+                .context("Failed to parse CapEff in /proc/self/status")?;
+            // CAP_SYS_ADMIN is capability 21 (linux/capability.h).
+            return Ok((effective >> 21) & 1 == 1);
+        }
+    }
+    anyhow::bail!("/proc/self/status has no CapEff line")
+}
+
 fn run_capability_probe(probe: CapabilityProbe) -> Result<bool, Error> {
+    // The real-root fact is this process's own, so it is read here rather
+    // than in the forked probe child.
+    if probe == CapabilityProbe::RealRoot {
+        return real_root_probe();
+    }
     // SAFETY: The child calls only async-signal-safe syscalls and exits immediately.
     let pid = unsafe { libc::fork() };
     if pid == -1 {
@@ -997,6 +1046,12 @@ fn run_capability_probe(probe: CapabilityProbe) -> Result<bool, Error> {
             CapabilityProbe::Namespaces => unsafe {
                 libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWPID | libc::CLONE_NEWIPC) == 0
             },
+            CapabilityProbe::NamespacesWithoutUser => unsafe {
+                libc::unshare(libc::CLONE_NEWPID | libc::CLONE_NEWIPC) == 0
+            },
+            // Answered above, in this process; the forked child never
+            // evaluates it.
+            CapabilityProbe::RealRoot => false,
             CapabilityProbe::Ptrace => {
                 // SAFETY: PTRACE_TRACEME ignores the pid and address arguments.
                 unsafe {
@@ -1062,6 +1117,13 @@ pub enum NamespaceUse {
     Creates,
     /// The run creates no namespace (`--no-namespace`).
     None,
+    /// The run unshares its PID and IPC namespaces but no user namespace
+    /// (`--real-root-no-userns`): the starter must already be real root,
+    /// so the container mounts `/proc` in the initial user namespace,
+    /// where that mount is allowed, instead of a descendant one, where the
+    /// kernel refuses it. Never chosen from the effective uid alone; the
+    /// starter must ask for it.
+    RealRootNoUser,
 }
 
 /// Check the host mechanisms needed by a retained exec-stop launcher or a
@@ -1071,12 +1133,32 @@ pub fn validate_tracing_environment(namespaces: NamespaceUse) -> Result<(), Erro
 }
 
 /// Refuses a ptrace run that `probe` says this environment cannot host: the
-/// namespace probe for a run that creates namespaces, then the ptrace and
-/// seccomp probes for every run, which a `--no-namespace` run needs too.
+/// namespace probe for a run that creates namespaces (for a
+/// `--real-root-no-userns` run, the real-root probe first, then the PID and
+/// IPC probe), then the ptrace and seccomp probes for every run, which a
+/// `--no-namespace` run needs too.
 fn check_tracing_environment(
     namespaces: NamespaceUse,
     mut probe: impl FnMut(CapabilityProbe) -> Result<bool, Error>,
 ) -> Result<(), Error> {
+    if namespaces == NamespaceUse::RealRootNoUser {
+        if !probe(CapabilityProbe::RealRoot)? {
+            anyhow::bail!(
+                "--real-root-no-userns requires real root: Hermit must start as euid 0 with \
+                 CAP_SYS_ADMIN effective, so it can mount /proc in the initial user namespace. \
+                 Hermit never falls back to creating a user namespace for this mode; omit the \
+                 flag to run in a descendant user namespace as an unprivileged user."
+            );
+        }
+        if !probe(CapabilityProbe::NamespacesWithoutUser)? {
+            anyhow::bail!(
+                "Hermit cannot create its required PID and IPC namespaces for \
+                 --real-root-no-userns: unshare(CLONE_NEWPID | CLONE_NEWIPC) was denied. Allow \
+                 PID namespaces, IPC namespaces (user.max_ipc_namespaces) and the unshare \
+                 syscall in the host/container policy."
+            );
+        }
+    }
     if namespaces == NamespaceUse::Creates && !probe(CapabilityProbe::Namespaces)? {
         anyhow::bail!(
             "Hermit cannot create its required user, PID and IPC namespaces: \
@@ -1219,6 +1301,17 @@ fn validate_preload_constructor_library(
     }
     path.canonicalize()
 }
+
+/// What `hermit run` warns, after `WARNING: --choice-tape: ` or
+/// `WARNING: --choice-controller: `, when its choice source will be asked for
+/// priorities only: the run has no slice bound (no usable preemption timer,
+/// or `--max-timeslice=disabled`, and no `--target-timeslice`), so Detcore
+/// draws no timeslices (`ThreadState::next_timeslice`). Shared with the choice
+/// driver's tests, which check for it and for its absence, so that the
+/// warning and those checks cannot drift apart.
+pub const PRIORITY_ONLY_CHOICES_WARNING: &str = "--max-timeslice is off (no usable preemption \
+     timer, or --max-timeslice=disabled) and no --target-timeslice is given, so this run has no \
+     timeslice choices, only priority choices.";
 
 /// Environment variable naming the in-guest Detcore preload
 /// (`libdetcore_liteinst.so`) explicitly.
@@ -3783,25 +3876,15 @@ async fn run_kvm(
             &cwd,
         )
         .map_err(|error| anyhow!("failed to load KVM guest executable {program:?}: {error}"))?;
-    // On KVM a guest's open of `/proc/self/maps` still reaches the
-    // executor's synthetic proc path (Detcore renders the file from
-    // its memory map only where that rendering applies, and reads
-    // the executor's file elsewhere; see `maps_from_memory_map` in
-    // detcore's syscalls/files.rs). The synthetic maps snapshot is
-    // served by the procfs extension, so register it here to keep
-    // the guest-visible file byte-identical until Detcore renders
-    // maps on every KVM path and the executor file can go away.
-    // This is the flagged allow-until debt in
-    // scripts/linuxemu-graph-deny.txt.
-    //
-    // Every build links the extension (fbcode Buck through
-    // LIBHERMIT_DEPS, Cargo through the workspace dependency on
-    // reverie-linuxemu-ext-procfs), so registration is unconditional:
-    // without it a KVM guest's `/proc/self/maps` open is refused by
-    // the executor instead of serving the synthetic file.
-    backend
-        .install_extension_table(reverie_linuxemu_ext_procfs::extension_table())
-        .map_err(|error| anyhow!("failed to install the KVM procfs extension: {error}"))?;
+    // Detcore renders `/proc/self/maps` on every KVM path and refuses
+    // by name every case it cannot render (package K slice K10;
+    // `Detcore::maps_from_memory_map` and
+    // `Detcore::render_address_space_file` in detcore's
+    // syscalls/files.rs), so Hermit no longer registers the procfs
+    // extension's synthetic maps claim. Standalone LinuxEmu
+    // compositions keep registering it themselves. The allow-until
+    // lines in scripts/linuxemu-graph-deny.txt are deleted by S2-H1,
+    // not here.
     // The placeholder directory Detcore serves `/proc` and the descriptor
     // directories on (`DetConfig::directory_placeholder`, a container's
     // empty read-only tmpfs at `/proc/fs/nfsd`): the executor reaches it only
@@ -4065,13 +4148,21 @@ pub fn run_with_backend_timeout_claiming(
     timeout: Option<Duration>,
     claims_determinism: bool,
 ) -> Result<ExitStatus, Error> {
+    // The host's `/proc/<pid>/mem` forced-write policy, probed in this
+    // process before its tracer starts, or the answer of the launch that
+    // armed the probe before it cloned this process's container
+    // (`proc_mem_probe`). A replay keeps its recording's decision
+    // (`proc_mem_probe::decision`).
+    let proc_mem_force = proc_mem_probe::arm();
     if backend == Backend::Ptrace {
         let summary_path = print_summary_to_json_file.clone();
         let command = tracer_thread::SendCommand::new(command);
         return ptrace_completion::run_on_tracer_thread(timeout, move |control| async move {
             let command = command.into_inner();
             let report = SkidOvershootReport::begin(true);
-            let config = prepare_backend_config(config, backend);
+            let mut config = prepare_backend_config(config, backend);
+            config.proc_mem_force =
+                proc_mem_probe::decision(config.replaying, &config.proc_mem_force, proc_mem_force);
             let result = dispatch_backend(
                 command,
                 config,
@@ -4089,7 +4180,9 @@ pub fn run_with_backend_timeout_claiming(
     if backend == Backend::Kvm {
         ensure_kvm_stdin_reserved()?;
     }
-    let config = prepare_backend_config(config, backend);
+    let mut config = prepare_backend_config(config, backend);
+    config.proc_mem_force =
+        proc_mem_probe::decision(config.replaying, &config.proc_mem_force, proc_mem_force);
     let result = run_with_backend_inner(
         command,
         config,
@@ -5591,6 +5684,18 @@ impl HermitData {
         replay_from(&data)
     }
 
+    /// Replays the given recording ID, optionally re-applying
+    /// regular-file writes and recorded opens in the replay root
+    /// (`--write-output-files`) instead of the rr-like default.
+    pub fn replay_with_output_files(
+        &self,
+        id: Id,
+        write_output_files: bool,
+    ) -> Result<ExitStatus, Error> {
+        let data = self.data_dir.join(id.to_string());
+        replay_from_with_output_files(&data, write_output_files)
+    }
+
     /// Replays the given recording ID with a gdbserver available to attach to.
     ///
     /// The ptrace session runs on a tracer thread, so the calling thread needs no
@@ -5598,6 +5703,18 @@ impl HermitData {
     pub fn replay_with_gdbserver(&self, id: Id, port: u16) -> Result<ExitStatus, Error> {
         let data = self.data_dir.join(id.to_string());
         replay_with_gdbserver(&data, port)
+    }
+
+    /// [`Self::replay_with_gdbserver`] with the output-file choice of
+    /// [`Self::replay_with_output_files`].
+    pub fn replay_with_gdbserver_and_output_files(
+        &self,
+        id: Id,
+        port: u16,
+        write_output_files: bool,
+    ) -> Result<ExitStatus, Error> {
+        let data = self.data_dir.join(id.to_string());
+        replay_with_gdbserver_and_output_files(&data, port, write_output_files)
     }
 
     /// Returns an iterator over the recordings.
@@ -6177,7 +6294,17 @@ async fn record_with_output_async(
 /// The ptrace session runs on a tracer thread, so the calling thread needs no
 /// particular stack; see [`run`].
 pub fn replay_from(dir: &Path) -> Result<ExitStatus, Error> {
-    replay_plain(dir, None, &[])
+    replay_plain(dir, None, &[], false)
+}
+
+/// Replays, re-applying regular-file writes and recorded opens in the
+/// replay root (`hermit replay --write-output-files`) instead of the
+/// rr-like default of answering them from the recording alone.
+pub fn replay_from_with_output_files(
+    dir: &Path,
+    write_output_files: bool,
+) -> Result<ExitStatus, Error> {
+    replay_plain(dir, None, &[], write_output_files)
 }
 
 /// Replays with a gdb server.
@@ -6185,7 +6312,18 @@ pub fn replay_from(dir: &Path) -> Result<ExitStatus, Error> {
 /// The ptrace session runs on a tracer thread, so the calling thread needs no
 /// particular stack; see [`run`].
 pub fn replay_with_gdbserver(dir: &Path, port: u16) -> Result<ExitStatus, Error> {
-    replay_plain(dir, Some(port), &[])
+    replay_plain(dir, Some(port), &[], false)
+}
+
+/// Replays with a gdb server, optionally re-applying regular-file
+/// writes and recorded opens in the replay root (see
+/// [`replay_from_with_output_files`]).
+pub fn replay_with_gdbserver_and_output_files(
+    dir: &Path,
+    port: u16,
+    write_output_files: bool,
+) -> Result<ExitStatus, Error> {
+    replay_plain(dir, Some(port), &[], write_output_files)
 }
 
 /// Replays with a gdb server and mounts inside the replay chroot.
@@ -6197,16 +6335,21 @@ pub fn replay_with_gdbserver_and_mounts(
     port: u16,
     mounts: &[Mount],
 ) -> Result<ExitStatus, Error> {
-    replay_plain(dir, Some(port), mounts)
+    replay_plain(dir, Some(port), mounts, false)
 }
 
-fn replay_plain(dir: &Path, port: Option<u16>, mounts: &[Mount]) -> Result<ExitStatus, Error> {
+fn replay_plain(
+    dir: &Path,
+    port: Option<u16>,
+    mounts: &[Mount],
+    write_output_files: bool,
+) -> Result<ExitStatus, Error> {
     let dir = dir.to_owned();
     let mounts = mounts.to_vec();
     ptrace_completion::run_on_tracer_thread(None, move |control| async move {
         let report = SkidOvershootReport::begin(true);
         let result = async {
-            Replay::spawn(&dir, false, port, &mounts)
+            Replay::spawn(&dir, false, port, &mounts, write_output_files)
                 .await?
                 .wait(control)
                 .await
@@ -6234,7 +6377,7 @@ pub fn replay_with_output_and_mounts(dir: &Path, mounts: &[Mount]) -> Result<Out
     ptrace_completion::run_on_tracer_thread(None, move |control| async move {
         let report = SkidOvershootReport::begin(true);
         let result = async {
-            Replay::spawn(&dir, true, None, &mounts)
+            Replay::spawn(&dir, true, None, &mounts, false)
                 .await?
                 .wait_with_output(control)
                 .await
@@ -6741,6 +6884,52 @@ mod tests {
             ran,
             [
                 CapabilityProbe::Namespaces,
+                CapabilityProbe::Ptrace,
+                CapabilityProbe::Seccomp
+            ]
+        );
+    }
+
+    /// A `--real-root-no-userns` run proves real root first, before any
+    /// namespace probe: without it the run is refused by name and no other
+    /// probe runs, so it can never fall back to creating a user namespace.
+    /// With root proved it still needs its PID and IPC namespaces, then
+    /// ptrace and seccomp like every run.
+    #[test]
+    fn real_root_no_userns_refuses_by_name_without_root() {
+        let (refusal, ran) =
+            check_with_denied(NamespaceUse::RealRootNoUser, &[CapabilityProbe::RealRoot]);
+        assert!(
+            refusal
+                .as_deref()
+                .is_some_and(|refusal| refusal.contains("--real-root-no-userns requires real root")),
+            "{refusal:?}"
+        );
+        assert_eq!(ran, [CapabilityProbe::RealRoot]);
+        let (refusal, ran) = check_with_denied(
+            NamespaceUse::RealRootNoUser,
+            &[CapabilityProbe::NamespacesWithoutUser],
+        );
+        assert!(
+            refusal
+                .as_deref()
+                .is_some_and(|refusal| refusal.contains("unshare(CLONE_NEWPID | CLONE_NEWIPC)")),
+            "{refusal:?}"
+        );
+        assert_eq!(
+            ran,
+            [
+                CapabilityProbe::RealRoot,
+                CapabilityProbe::NamespacesWithoutUser
+            ]
+        );
+        let (refusal, ran) = check_with_denied(NamespaceUse::RealRootNoUser, &[]);
+        assert_eq!(refusal, None);
+        assert_eq!(
+            ran,
+            [
+                CapabilityProbe::RealRoot,
+                CapabilityProbe::NamespacesWithoutUser,
                 CapabilityProbe::Ptrace,
                 CapabilityProbe::Seccomp
             ]
@@ -9894,6 +10083,7 @@ mod tests {
         );
         serde_json::json!({
             "tool_shares_guest_descriptor_table": sabre || dbt,
+            "global_rpc_carries_live_tables": kvm,
             "rediscovers_descriptors_after_exec": sabre || dbt,
             "loopback_pollers_yield_to_peers": sabre,
             "guest_clock_reads_bypass_backend": sabre,

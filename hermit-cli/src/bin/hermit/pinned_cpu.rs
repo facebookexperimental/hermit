@@ -67,7 +67,8 @@
 //!
 //! A run that cannot keep other runs off its CPU (it shares one, cannot
 //! reserve one, or can reserve one only within its network namespace) says
-//! so by name on Hermit's own stderr, once per process, or, under `hermit run
+//! so by name once per process, in the host log file when `--log-file` gives
+//! one and otherwise on Hermit's own stderr (`write_notice`), or, under `hermit run
 //! --pinned-cpu=refuse` or `wait`, refuses before the guest starts (`admit`).
 //!
 //! A process holds one reservation at a time (`HELD`). Its later runs (the
@@ -810,8 +811,10 @@ pub(crate) struct PinnedCpuPlacementArgs {
     pub(crate) pinned_cpu_dir: Option<std::path::PathBuf>,
 
     /// Whether a pinned run prints its cpu-shared, cpu-unreserved or
-    /// cpu-netns-only notice on stderr (default `on`, or `off` when
-    /// `HERMIT_PINNED_CPU_NOTICE=0`). Placement is the same either way.
+    /// cpu-netns-only notice (default `on`, or `off` when
+    /// `HERMIT_PINNED_CPU_NOTICE=0`): into the --log-file when one is given,
+    /// as a DEBUG-shaped hermit::controller record, otherwise on stderr.
+    /// Placement is the same either way.
     #[clap(long, value_name = "on|off", value_parser = ["on", "off"])]
     pub(crate) pinned_cpu_notice: Option<String>,
 }
@@ -1072,9 +1075,21 @@ fn admit(
 /// trials, print each kind once.
 static NOTICED: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
 
+/// Write one notice to the host log file when the run has one
+/// (`detcore::host_notice`; a failed log write falls back to stderr there,
+/// with a line naming the failure), and otherwise to Hermit's own stderr
+/// exactly as before.
+pub(crate) fn write_notice(text: &str) {
+    use std::io::Write;
+    if !detcore::host_notice::to_sink(text) {
+        let _ = writeln!(io::stderr().lock(), "{text}");
+    }
+}
+
 /// [`admit`] for this process: the settings `set_settings` gave, real
-/// attempts, sleeps and time, and each kind of notice printed once on
-/// Hermit's own stderr unless the notices are off.
+/// attempts, sleeps and time, and each kind of notice written once, unless
+/// the notices are off, to the host log file when there is one and otherwise
+/// to Hermit's own stderr (`write_notice`).
 pub(crate) fn place(allowed: &[usize]) -> Result<Option<Choice>, PlacementRefusal> {
     let settings = SETTINGS
         .lock()
@@ -1102,8 +1117,7 @@ pub(crate) fn place(allowed: &[usize]) -> Result<Option<Choice>, PlacementRefusa
                 .unwrap_or_else(|poison| poison.into_inner())
                 .insert(kind);
             if settings.notice && first {
-                use std::io::Write;
-                let _ = writeln!(io::stderr().lock(), "{text}");
+                write_notice(text);
             }
         },
     );
@@ -2418,16 +2432,25 @@ mod tests {
                 .unwrap_err()
                 .ends_with("is not a directory")
         );
-        if euid != 0 {
-            // Root's, but not the shared form: the refusal names the remedy.
-            let refusal = open_lock_dir(Path::new("/")).unwrap_err();
-            assert!(
-                refusal.ends_with(
-                    "/ belongs to user 0 and is not root's shared form (mode 1777, sticky); as \
-                     root, `install -d -m 1777 -o root -g root /` creates the shared form"
-                ),
-                "{refusal}"
-            );
+        // A real directory this user doesn't own, stat'd rather than assumed:
+        // `/` belongs to root on an ordinary host and to nobody in some
+        // containers, and the contract is about whichever owner isn't an
+        // acceptable one. The refusal names that owner and the remedy.
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::metadata("/").unwrap();
+            if !acceptable_owner(meta.uid(), meta.mode(), euid) {
+                let refusal = open_lock_dir(Path::new("/")).unwrap_err();
+                assert_eq!(
+                    refusal,
+                    format!(
+                        "/ belongs to user {} and is not root's shared form (mode 1777, \
+                         sticky); as root, `install -d -m 1777 -o root -g root /` creates \
+                         the shared form",
+                        meta.uid()
+                    )
+                );
+            }
         }
         assert!(acceptable_owner(1000, 0o40700, 1000));
         assert!(acceptable_owner(0, 0o41777, 1000), "the shared root form");

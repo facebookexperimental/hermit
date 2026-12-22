@@ -63,8 +63,9 @@ fn procfs_positioned_reads_are_mediated_and_deterministic() {
     );
 
     // First a plain strict run so the guest's stdout reaches this process. The
-    // probe itself asserts that pread observed the *sanitized* snapshot (stat
-    // starttime == 0) and that a procfs sendfile input was refused; a nonzero
+    // probe itself asserts that pread observed Detcore's snapshot (stat
+    // starttime is the virtual start a read shows, nonzero and no later than
+    // /proc/uptime) and that a procfs sendfile input was refused; a nonzero
     // guest exit fails `status.success()`, and the markers confirm both checks
     // actually executed rather than being skipped.
     let mut run_command = Command::new("timeout");

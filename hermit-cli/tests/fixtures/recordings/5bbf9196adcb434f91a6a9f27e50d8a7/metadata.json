@@ -1,0 +1,849 @@
+{
+  "exe": "/tmp/v2record/work/cpuid-v2-probe",
+  "program": "/tmp/v2record/work/cpuid-v2-probe",
+  "arg0": "/tmp/v2record/work/cpuid-v2-probe",
+  "args": [],
+  "current_dir": "/tmp/v2record/work",
+  "hostname": null,
+  "domainname": null,
+  "envs": {
+    "ASAN_OPTIONS": "detect_leaks=0",
+    "HOME": "/root",
+    "HOSTNAME": "hermetic-container.local",
+    "LOGNAME": "root",
+    "LSAN_OPTIONS": "detect_leaks=0",
+    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "USER": "root"
+  },
+  "version": 442,
+  "rcb_identity": "rcb:cond-retired:user:v1",
+  "replay_refused": null,
+  "proc_readonly": false,
+  "mountinfo_root_rewrites": [
+    {
+      "raw_mount_id": 19326,
+      "deterministic_root": [
+        47,
+        116,
+        109,
+        112,
+        118,
+        111,
+        108,
+        47,
+        46,
+        104,
+        101,
+        114,
+        109,
+        105,
+        116,
+        47,
+        101,
+        116,
+        99
+      ],
+      "raw_root_prefix": null,
+      "deterministic_root_prefix": null,
+      "raw_mountpoint_prefix": null,
+      "deterministic_mountpoint_prefix": null
+    },
+    {
+      "raw_mount_id": 19327,
+      "deterministic_root": [
+        47,
+        116,
+        109,
+        112,
+        118,
+        111,
+        108,
+        47,
+        46,
+        104,
+        101,
+        114,
+        109,
+        105,
+        116,
+        47,
+        101,
+        116,
+        99,
+        47,
+        103,
+        114,
+        111,
+        117,
+        112
+      ],
+      "raw_root_prefix": null,
+      "deterministic_root_prefix": null,
+      "raw_mountpoint_prefix": null,
+      "deterministic_mountpoint_prefix": null
+    },
+    {
+      "raw_mount_id": 19328,
+      "deterministic_root": [
+        47,
+        116,
+        109,
+        112,
+        118,
+        111,
+        108,
+        47,
+        46,
+        104,
+        101,
+        114,
+        109,
+        105,
+        116,
+        47,
+        101,
+        116,
+        99,
+        47,
+        108,
+        100,
+        46,
+        115,
+        111,
+        46,
+        99,
+        97,
+        99,
+        104,
+        101
+      ],
+      "raw_root_prefix": null,
+      "deterministic_root_prefix": null,
+      "raw_mountpoint_prefix": null,
+      "deterministic_mountpoint_prefix": null
+    }
+  ],
+  "mountinfo_mount_ids": [
+    19308,
+    19309,
+    19310,
+    19311,
+    19312,
+    19313,
+    19314,
+    19315,
+    19316,
+    19317,
+    19318,
+    19319,
+    19320,
+    19321,
+    19322,
+    19324,
+    19325,
+    19326,
+    19327,
+    19328,
+    19329,
+    19307
+  ],
+  "mountinfo_mount_ids_captured": true,
+  "mount_id_assignment_order": [],
+  "container_mount_table": {
+    "mounts": [
+      {
+        "raw_mount_id": 19308,
+        "raw_parent_id": 19307,
+        "major": 0,
+        "minor": 267,
+        "root": [
+          47
+        ],
+        "mountpoint": [
+          47
+        ],
+        "mount_options": [
+          114,
+          119,
+          44,
+          114,
+          101,
+          108,
+          97,
+          116,
+          105,
+          109,
+          101
+        ],
+        "optional_fields": [],
+        "fstype": [
+          114,
+          97,
+          109,
+          102,
+          115
+        ],
+        "source": [
+          114,
+          97,
+          109,
+          102,
+          115
+        ],
+        "super_options": [
+          114,
+          119
+        ]
+      },
+      {
+        "raw_mount_id": 19309,
+        "raw_parent_id": 19308,
+        "major": 0,
+        "minor": 271,
+        "root": [
+          47
+        ],
+        "mountpoint": [
+          47,
+          112,
+          114,
+          111,
+          99
+        ],
+        "mount_options": [
+          114,
+          119,
+          44,
+          114,
+          101,
+          108,
+          97,
+          116,
+          105,
+          109,
+          101
+        ],
+        "optional_fields": [],
+        "fstype": [
+          112,
+          114,
+          111,
+          99
+        ],
+        "source": [
+          112,
+          114,
+          111,
+          99
+        ],
+        "super_options": [
+          114,
+          119
+        ]
+      },
+      {
+        "raw_mount_id": 19321,
+        "raw_parent_id": 19308,
+        "major": 0,
+        "minor": 279,
+        "root": [
+          47
+        ],
+        "mountpoint": [
+          47,
+          100,
+          101,
+          118
+        ],
+        "mount_options": [
+          114,
+          119,
+          44,
+          114,
+          101,
+          108,
+          97,
+          116,
+          105,
+          109,
+          101
+        ],
+        "optional_fields": [],
+        "fstype": [
+          114,
+          97,
+          109,
+          102,
+          115
+        ],
+        "source": [
+          114,
+          97,
+          109,
+          102,
+          115
+        ],
+        "super_options": [
+          114,
+          119
+        ]
+      },
+      {
+        "raw_mount_id": 19322,
+        "raw_parent_id": 19321,
+        "major": 0,
+        "minor": 280,
+        "root": [
+          47
+        ],
+        "mountpoint": [
+          47,
+          100,
+          101,
+          118,
+          47,
+          115,
+          104,
+          109
+        ],
+        "mount_options": [
+          114,
+          119,
+          44,
+          114,
+          101,
+          108,
+          97,
+          116,
+          105,
+          109,
+          101
+        ],
+        "optional_fields": [],
+        "fstype": [
+          114,
+          97,
+          109,
+          102,
+          115
+        ],
+        "source": [
+          114,
+          97,
+          109,
+          102,
+          115
+        ],
+        "super_options": [
+          114,
+          119,
+          44,
+          109,
+          111,
+          100,
+          101,
+          61,
+          49,
+          55,
+          55,
+          55
+        ]
+      },
+      {
+        "raw_mount_id": 19324,
+        "raw_parent_id": 19308,
+        "major": 0,
+        "minor": 289,
+        "root": [
+          47
+        ],
+        "mountpoint": [
+          47,
+          115,
+          121,
+          115
+        ],
+        "mount_options": [
+          114,
+          111,
+          44,
+          114,
+          101,
+          108,
+          97,
+          116,
+          105,
+          109,
+          101
+        ],
+        "optional_fields": [],
+        "fstype": [
+          115,
+          121,
+          115,
+          102,
+          115
+        ],
+        "source": [
+          110,
+          111,
+          110,
+          101
+        ],
+        "super_options": [
+          114,
+          111
+        ]
+      },
+      {
+        "raw_mount_id": 19325,
+        "raw_parent_id": 19309,
+        "major": 0,
+        "minor": 290,
+        "root": [
+          47
+        ],
+        "mountpoint": [
+          47,
+          112,
+          114,
+          111,
+          99
+        ],
+        "mount_options": [
+          114,
+          119,
+          44,
+          114,
+          101,
+          108,
+          97,
+          116,
+          105,
+          109,
+          101
+        ],
+        "optional_fields": [],
+        "fstype": [
+          112,
+          114,
+          111,
+          99
+        ],
+        "source": [
+          110,
+          111,
+          110,
+          101
+        ],
+        "super_options": [
+          114,
+          119
+        ]
+      },
+      {
+        "raw_mount_id": 19326,
+        "raw_parent_id": 19308,
+        "major": 0,
+        "minor": 267,
+        "root": [
+          47,
+          116,
+          109,
+          112,
+          47,
+          118,
+          50,
+          114,
+          101,
+          99,
+          111,
+          114,
+          100,
+          47,
+          116,
+          109,
+          112,
+          47,
+          46,
+          116,
+          109,
+          112,
+          105,
+          119,
+          104,
+          83,
+          86,
+          113,
+          47,
+          101,
+          116,
+          99
+        ],
+        "mountpoint": [
+          47,
+          101,
+          116,
+          99
+        ],
+        "mount_options": [
+          114,
+          119,
+          44,
+          114,
+          101,
+          108,
+          97,
+          116,
+          105,
+          109,
+          101
+        ],
+        "optional_fields": [],
+        "fstype": [
+          114,
+          97,
+          109,
+          102,
+          115
+        ],
+        "source": [
+          114,
+          97,
+          109,
+          102,
+          115
+        ],
+        "super_options": [
+          114,
+          119
+        ]
+      },
+      {
+        "raw_mount_id": 19327,
+        "raw_parent_id": 19326,
+        "major": 0,
+        "minor": 267,
+        "root": [
+          47,
+          116,
+          109,
+          112,
+          47,
+          118,
+          50,
+          114,
+          101,
+          99,
+          111,
+          114,
+          100,
+          47,
+          116,
+          109,
+          112,
+          47,
+          46,
+          116,
+          109,
+          112,
+          105,
+          119,
+          104,
+          83,
+          86,
+          113,
+          47,
+          101,
+          116,
+          99,
+          47,
+          103,
+          114,
+          111,
+          117,
+          112
+        ],
+        "mountpoint": [
+          47,
+          101,
+          116,
+          99,
+          47,
+          103,
+          114,
+          111,
+          117,
+          112
+        ],
+        "mount_options": [
+          114,
+          111,
+          44,
+          114,
+          101,
+          108,
+          97,
+          116,
+          105,
+          109,
+          101
+        ],
+        "optional_fields": [],
+        "fstype": [
+          114,
+          97,
+          109,
+          102,
+          115
+        ],
+        "source": [
+          114,
+          97,
+          109,
+          102,
+          115
+        ],
+        "super_options": [
+          114,
+          119
+        ]
+      },
+      {
+        "raw_mount_id": 19328,
+        "raw_parent_id": 19326,
+        "major": 0,
+        "minor": 267,
+        "root": [
+          47,
+          116,
+          109,
+          112,
+          47,
+          118,
+          50,
+          114,
+          101,
+          99,
+          111,
+          114,
+          100,
+          47,
+          116,
+          109,
+          112,
+          47,
+          46,
+          116,
+          109,
+          112,
+          105,
+          119,
+          104,
+          83,
+          86,
+          113,
+          47,
+          101,
+          116,
+          99,
+          47,
+          108,
+          100,
+          46,
+          115,
+          111,
+          46,
+          99,
+          97,
+          99,
+          104,
+          101
+        ],
+        "mountpoint": [
+          47,
+          101,
+          116,
+          99,
+          47,
+          108,
+          100,
+          46,
+          115,
+          111,
+          46,
+          99,
+          97,
+          99,
+          104,
+          101
+        ],
+        "mount_options": [
+          114,
+          111,
+          44,
+          114,
+          101,
+          108,
+          97,
+          116,
+          105,
+          109,
+          101
+        ],
+        "optional_fields": [],
+        "fstype": [
+          114,
+          97,
+          109,
+          102,
+          115
+        ],
+        "source": [
+          114,
+          97,
+          109,
+          102,
+          115
+        ],
+        "super_options": [
+          114,
+          119
+        ]
+      },
+      {
+        "raw_mount_id": 19329,
+        "raw_parent_id": 19322,
+        "major": 0,
+        "minor": 291,
+        "root": [
+          47
+        ],
+        "mountpoint": [
+          47,
+          100,
+          101,
+          118,
+          47,
+          115,
+          104,
+          109
+        ],
+        "mount_options": [
+          114,
+          119,
+          44,
+          110,
+          111,
+          115,
+          117,
+          105,
+          100,
+          44,
+          110,
+          111,
+          100,
+          101,
+          118
+        ],
+        "optional_fields": [],
+        "fstype": [
+          116,
+          109,
+          112,
+          102,
+          115
+        ],
+        "source": [
+          116,
+          109,
+          112,
+          102,
+          115
+        ],
+        "super_options": [
+          114,
+          119,
+          44,
+          105,
+          110,
+          111,
+          100,
+          101,
+          54,
+          52,
+          44,
+          104,
+          117,
+          103,
+          101,
+          61,
+          119,
+          105,
+          116,
+          104,
+          105,
+          110,
+          95,
+          115,
+          105,
+          122,
+          101
+        ]
+      }
+    ],
+    "hidden_ancestors": [
+      [
+        19310,
+        19308
+      ],
+      [
+        19311,
+        19308
+      ],
+      [
+        19312,
+        19308
+      ],
+      [
+        19313,
+        19308
+      ],
+      [
+        19314,
+        19308
+      ],
+      [
+        19315,
+        19308
+      ],
+      [
+        19316,
+        19308
+      ],
+      [
+        19317,
+        19308
+      ],
+      [
+        19318,
+        19308
+      ],
+      [
+        19319,
+        19308
+      ],
+      [
+        19320,
+        19308
+      ]
+    ]
+  },
+  "local_networking": true,
+  "proc_level": "Minimal",
+  "cpu_profile": "x86-64-v2",
+  "cpu_profile_host": null,
+  "cpu_table_digest": "5e9ca3f97333dadef72fbbe8b848c2d3f61267165fd823ea68b99cc5fe1f5839",
+  "cpu_profile_residual": null,
+  "schedule": "Default"
+}

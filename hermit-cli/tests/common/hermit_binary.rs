@@ -131,10 +131,21 @@ fn v3_skip_enabled(cmd: Option<&Command>) -> bool {
         && V3_SKIP_SUPPRESSED.with(|held| held.get() == 0)
 }
 
+/// The profile a launch names, as the bead reads it: `auto` names the
+/// auto choice, which is also what a launch naming no profile gets
+/// (the flag's default), so it is no explicit profile and the bead is
+/// decided from the guest's declarations. Any other name stays
+/// explicit. Applied after the flag-then-variable resolution, so a
+/// `--cpu-profile auto` flag still wins over the variable.
+fn explicit_profile(named: Option<String>) -> Option<String> {
+    named.filter(|profile| profile != "auto")
+}
+
 /// The bead a host-fact v3 refusal of `command` names, where the
 /// launch requests x86-64-v3 at all (host_fact_v3::bead_for on the
 /// command's facts): its explicit profile (flag, else the command's
-/// or this process's HERMIT_CPU_PROFILE), whether the launch can
+/// or this process's HERMIT_CPU_PROFILE; `auto` named either way is
+/// the auto choice, [`explicit_profile`]), whether the launch can
 /// present v3 ([`admits_x86_64_v3`]), and, for an auto choice only,
 /// whether its guest declares more than v2
 /// ([`guest_needs_above_v2`]). `None` where the launch never
@@ -173,6 +184,7 @@ pub fn v3_skip_bead(cmd: &Command) -> Option<&'static str> {
             None => std::env::var("HERMIT_CPU_PROFILE").ok(),
         };
     }
+    let explicit = explicit_profile(explicit);
     let admits = admits_x86_64_v3(cmd);
     let needs = explicit.is_none() && admits && guest_needs_above_v2(cmd);
     host_fact_v3::bead_for(explicit.as_deref(), admits, needs)
@@ -202,7 +214,8 @@ pub fn abort_on_host_fact_v3_refusal(label: &str, cmd: &Command, output: &Output
 /// this module can read (a shell script, a wrapper pipeline). An
 /// explicit process-level `HERMIT_CPU_PROFILE` counts as in
 /// [`v3_skip_bead`]: an explicit x86-64-v3 requests v3 without a
-/// guest declaration, and any other explicit profile never does.
+/// guest declaration, `auto` is the auto choice
+/// ([`explicit_profile`]), and any other explicit profile never does.
 #[allow(dead_code)]
 pub fn abort_on_host_fact_v3_refusal_for(
     label: &str,
@@ -214,7 +227,7 @@ pub fn abort_on_host_fact_v3_refusal_for(
     if !v3_skip_enabled(None) {
         return;
     }
-    let explicit = std::env::var("HERMIT_CPU_PROFILE").ok();
+    let explicit = explicit_profile(std::env::var("HERMIT_CPU_PROFILE").ok());
     let needs = program.is_some_and(needs_above_v2);
     if host_fact_v3::bead_for(explicit.as_deref(), admits, needs).is_none() {
         return;
@@ -257,6 +270,30 @@ pub(crate) fn record_v3_skip(
         // The runner's sidecar, named by HERMIT_TEST_SKIP_FILE:
         // record_test_skip_to's None only prints, so resolve here.
         None => test_skip::record_test_skip(label, &reason),
+    }
+    // The one minting path for a typed host-capability label: only
+    // here, only for the x86-64-v3 check, and only with the fact the
+    // predicate itself returns for this refusal. Every caller has
+    // already gated on `host_fact_refusal`, so the fact must exist;
+    // a refusal the predicate does not decide mints no label and is
+    // a programming error, like the marker length asserts. Today
+    // this path is reached only through the run_node-gated abort,
+    // and run_node.py ignores the typed line; under nextest it does
+    // not run. Minting on the paths nextest folds is the named
+    // follow-up wiring, not part of this change.
+    if bead == host_fact_v3::SKIP_ISSUE_XSAVE {
+        let fact = host_fact_v3::host_fact_fact(refusal)
+            .expect("a v3 skip is recorded only for a host fact");
+        match skip_file {
+            Some(path) => test_skip::record_typed_host_capability_skip_to(
+                Some(path),
+                label,
+                bead,
+                fact,
+                refusal,
+            ),
+            None => test_skip::record_typed_host_capability_skip(label, bead, fact, refusal),
+        }
     }
     host_fact_v3::skip_abort_payload(bead, refusal)
 }
@@ -767,8 +804,12 @@ fn glibc_c_library(interpreter: &Path) -> Option<PathBuf> {
 /// process's own, unless the test set one itself, so that Hermit's host
 /// qualification cache (`~/.cache/hermit/`) never carries a verdict from one
 /// test, or from the developer's own runs, into another test
-/// (<https://github.com/rrnewton/hermit/issues/4515>). Nextest runs each test
-/// in its own process, so each test starts with an empty cache.
+/// (<https://github.com/rrnewton/hermit/issues/4515>). The qualification
+/// decided cache does not live there: it sits beside the probe lock
+/// in the runtime directory, shared per boot by design, so tests
+/// that need a cold cache set their own `XDG_RUNTIME_DIR`. Nextest
+/// runs each test in its own process, so each test starts with an
+/// empty cache home.
 pub fn isolate_cache_home(command: &mut Command) {
     static CACHE_HOME: OnceLock<PathBuf> = OnceLock::new();
     if command.get_envs().any(|(key, _)| key == "XDG_CACHE_HOME") {

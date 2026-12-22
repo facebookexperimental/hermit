@@ -83,8 +83,11 @@ install-hooks: ## Install this checkout's git pre-commit hooks (Reverie pin poli
 
 # A release build stamps the source revision into `hermit --version`; regular
 # builds do not (see hermit-cli/build_support.rs, `HERMIT_STAMP_GIT_SHA`).
+# It also maps CARGO_HOME and the toolchain's rust-src out of embedded source
+# paths, then checks the binary carries none (scripts/release-path-remap.sh).
 release-core: check-submodules ## Build the lean core-only release binary (ptrace/kvm)
-	HERMIT_STAMP_GIT_SHA=1 $(CARGO) build --release --locked -p hermit-run
+	HERMIT_STAMP_GIT_SHA=1 scripts/release-path-remap.sh run $(CARGO) build --release --locked -p hermit-run
+	scripts/release-path-remap.sh check "$${CARGO_TARGET_DIR:-target}/release/hermit"
 
 # `make build` produces target/debug/hermit but never rebuilds an existing
 # target/release/hermit. A release binary left over from an earlier

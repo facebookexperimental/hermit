@@ -158,25 +158,25 @@ mod callback_history_scheduler_tests {
             )
         };
         let signal = SigWrapper(libc::SIGUSR1);
-        let answer = scheduler.grant_answer(tid, true, false, vec![], false, false);
+        let answer = scheduler.grant_answer(tid, true, false, vec![], false, false, false);
         assert!(
             matches!(answer, SchedResponse::InGuestFatalAlarm),
             "{answer:?}"
         );
         assert_eq!(staged(&scheduler), (Some(slice), Some(offset), None));
-        let answer = scheduler.grant_answer(tid, false, true, vec![signal], false, false);
+        let answer = scheduler.grant_answer(tid, false, true, vec![signal], false, false, false);
         assert!(
             matches!(&answer, SchedResponse::Signaled(Some(signals)) if *signals == [signal]),
             "{answer:?}"
         );
         assert_eq!(staged(&scheduler), (Some(slice), Some(offset), None));
-        let answer = scheduler.grant_answer(tid, false, false, vec![], true, false);
+        let answer = scheduler.grant_answer(tid, false, false, vec![], true, false, false);
         assert!(
             matches!(answer, SchedResponse::Go(Some(SchedValue::TimeOut))),
             "{answer:?}"
         );
         assert_eq!(staged(&scheduler), (Some(slice), Some(offset), None));
-        let answer = scheduler.grant_answer(tid, false, false, vec![], false, true);
+        let answer = scheduler.grant_answer(tid, false, false, vec![], false, false, true);
         assert!(
             matches!(answer, SchedResponse::GoAlone(Some(SchedValue::Value(nanos))) if nanos == slice.as_nanos()),
             "{answer:?}"

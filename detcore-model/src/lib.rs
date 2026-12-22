@@ -8,6 +8,16 @@
 
 //! Widely-shared type definitions.
 
+#![deny(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+#[cfg(target_arch = "x86_64")]
+#[expect(
+    unsafe_code,
+    reason = "the crate's unsafe operations live only in this module, each behind a safe API whose soundness the module argues"
+)]
+mod r#unsafe;
+
 pub mod backend_engagement;
 pub mod build_info;
 pub mod canonical_test_epoch;
@@ -130,6 +140,21 @@ const _: () = assert!(
 /// It lives here for the reason [`HERMIT_POLICY_REFUSAL_EXIT`] does: `detcore`
 /// emits it and `hermit-cli` recognises it.
 pub const HERMIT_GUEST_DEADLOCK_EXIT: i32 = 121;
+
+/// Exit status for a failure of HERMIT ITSELF, as distinct from the guest's
+/// and from a refusal: **125**, the GNU wrapper-failed convention. The full
+/// account of the value, and the allocation table, are on `hermit-cli`'s
+/// re-export of this constant (`hermit::HERMIT_INTERNAL_FAILURE_EXIT`).
+///
+/// It lives here for the reason [`HERMIT_POLICY_REFUSAL_EXIT`] does: `detcore`
+/// emits it too (a fault of Hermit's own in the choice protocol,
+/// `detcore::choice`'s `internal:` reasons), and `hermit-cli` recognises it.
+pub const HERMIT_INTERNAL_FAILURE_EXIT: i32 = 125;
+
+const _: () = assert!(
+    HERMIT_INTERNAL_FAILURE_EXIT == 125,
+    "125 is the GNU wrapper-failed convention; see the allocation table in hermit-cli"
+);
 
 /// The stderr class line Hermit prints, last, for a run that ended with
 /// [`HERMIT_GUEST_DEADLOCK_EXIT`]: a deadlock under Hermit's model. Named for
@@ -369,6 +394,7 @@ pub mod network_engine;
 pub mod network_trace;
 pub mod pedigree;
 pub mod pid;
+pub mod proc_mem;
 pub mod procfs;
 pub mod replay_departure;
 pub mod schedule;

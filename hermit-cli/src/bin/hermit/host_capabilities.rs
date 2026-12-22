@@ -17,6 +17,8 @@ use hermit::Error;
 use hermit::ExitStatus;
 use reverie_ptrace::PmuValidationError;
 
+use super::global_opts::GlobalOpts;
+
 #[derive(Debug, Args)]
 pub struct HostCapabilitiesOpts {
     /// Emit JSON: the complete producer-owned capability record, or with
@@ -32,7 +34,11 @@ pub struct HostCapabilitiesOpts {
 }
 
 impl HostCapabilitiesOpts {
-    pub fn main(&self) -> Result<ExitStatus, Error> {
+    pub fn main(&self, global: &GlobalOpts) -> Result<ExitStatus, Error> {
+        // The qualification's calibration diagnostics ride the
+        // same tracing every other command installs; without this
+        // they are computed and dropped.
+        let _guard = global.init_tracing();
         if let Some(profile) = self.cpu_profile {
             return qualify_cpu_profile(profile, self.json);
         }
@@ -200,7 +206,8 @@ fn cpu_identity_from(cpuinfo: &str) -> String {
 }
 
 /// The schema version of the `--cpu-profile --json` verdict object.
-const PROFILE_QUALIFICATION_VERDICT_SCHEMA: u32 = 1;
+/// Schema 2 adds the top-level `hypervisor` fact (below).
+const PROFILE_QUALIFICATION_VERDICT_SCHEMA: u32 = 2;
 
 /// The `--cpu-profile --json` verdict: one JSON object on stdout, with the
 /// text form's exit status (0 qualified, 122 refused), so a consumer reads
@@ -211,12 +218,16 @@ const PROFILE_QUALIFICATION_VERDICT_SCHEMA: u32 = 1;
 /// whether this host qualifies for x86-64-v3; it does not say which
 /// profile an auto run presents. The verdict deliberately carries no
 /// run/skip classification: a consumer applies its own policy to
-/// `qualified` and the refusal reason.
+/// `qualified` and the refusal reason. `hypervisor` is
+/// `cpu_profile_admission::under_hypervisor()`, the very fact auto's
+/// present-v2-under-a-hypervisor rule reads; it is set on qualified
+/// and refused verdicts alike, for every profile.
 #[derive(serde::Serialize)]
 struct ProfileQualificationVerdict {
     schema: u32,
     profile: String,
     qualified: bool,
+    hypervisor: bool,
     refusal: Option<String>,
     probe: Option<serde_json::Value>,
 }
@@ -232,6 +243,7 @@ fn write_verdict_json(
         schema: PROFILE_QUALIFICATION_VERDICT_SCHEMA,
         profile: profile.to_string(),
         qualified,
+        hypervisor: hermit::cpu_profile_admission::under_hypervisor(),
         refusal,
         probe,
     };
@@ -390,7 +402,8 @@ mod tests {
         )
         .unwrap();
         let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(value["schema"], 1);
+        assert_eq!(value["schema"], 2);
+        assert!(value["hypervisor"].is_boolean());
         assert_eq!(value["profile"], "x86-64-v3");
         assert_eq!(value["qualified"], false);
         assert!(

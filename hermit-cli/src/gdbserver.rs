@@ -80,10 +80,14 @@ impl GdbPort {
             None,
         )
         .context("Failed to create the gdbserver's TCP socket")?;
-        // As std's TcpListener::bind, which the gdbserver used: a port whose
-        // last session is still in TIME_WAIT can be bound again at once.
-        nix::sys::socket::setsockopt(&socket, ReuseAddr, &true)
-            .context("Failed to set SO_REUSEADDR on the gdbserver's TCP socket")?;
+        // As std's TcpListener::bind, which the gdbserver used: a fixed port
+        // whose last session is still in TIME_WAIT can be bound again at once.
+        // A port the system picks is free by choice and goes without, so no
+        // other socket can bind it too before this one listens.
+        if port != 0 {
+            nix::sys::socket::setsockopt(&socket, ReuseAddr, &true)
+                .context("Failed to set SO_REUSEADDR on the gdbserver's TCP socket")?;
+        }
         nix::sys::socket::bind(socket.as_raw_fd(), &SockaddrIn::new(127, 0, 0, 1, port))
             .with_context(|| format!("Failed to bind 127.0.0.1:{port} for the gdbserver"))?;
         let port = nix::sys::socket::getsockname::<SockaddrIn>(socket.as_raw_fd())
@@ -111,8 +115,8 @@ impl GdbPort {
     /// gdbserver must listen on, or the error that left the port unusable,
     /// before any guest exists.
     fn relay(self) -> Result<GdbConnection, Error> {
-        // With SO_REUSEADDR, another socket may have bound the port too and
-        // listened first; then this fails, and the run with it.
+        // With SO_REUSEADDR (a fixed port), another socket may have bound the
+        // port too and listened first; then this fails, and the run with it.
         nix::sys::socket::listen(&self.socket, Backlog::new(1)?).with_context(|| {
             format!(
                 "The gdbserver cannot listen on 127.0.0.1:{}, which another process took after \
@@ -273,16 +277,31 @@ mod tests {
         );
     }
 
-    /// SO_REUSEADDR lets another socket bind the port while it does not
-    /// listen yet. If that one listens first, the relay fails before the
-    /// tracer spawns anything, naming the remedy, instead of leaving a guest
-    /// waiting for a client that cannot reach it.
+    /// SO_REUSEADDR, set for a fixed port, lets another socket bind the port
+    /// while it does not listen yet. If that one listens first, the relay
+    /// fails before the tracer spawns anything, naming the remedy, instead of
+    /// leaving a guest waiting for a client that cannot reach it.
     #[test]
     fn a_port_another_socket_listened_on_first_fails_before_the_guest_spawns() {
         let runtime = runtime();
         let _guard = runtime.enter();
-        let port = GdbPort::bind(0).unwrap();
-        let other = std::net::TcpListener::bind(("127.0.0.1", port.port())).unwrap();
+        // The other socket binds first, with SO_REUSEADDR, on a port the
+        // system picks, and holds it: no port is released between its choice
+        // and the gdbserver's bind of it as a fixed port.
+        let other = nix::sys::socket::socket(
+            AddressFamily::Inet,
+            SockType::Stream,
+            SockFlag::SOCK_CLOEXEC,
+            None,
+        )
+        .unwrap();
+        nix::sys::socket::setsockopt(&other, ReuseAddr, &true).unwrap();
+        nix::sys::socket::bind(other.as_raw_fd(), &SockaddrIn::new(127, 0, 0, 1, 0)).unwrap();
+        let fixed = nix::sys::socket::getsockname::<SockaddrIn>(other.as_raw_fd())
+            .unwrap()
+            .port();
+        let port = GdbPort::bind(fixed).unwrap();
+        nix::sys::socket::listen(&other, Backlog::new(1).unwrap()).unwrap();
         let Err(error) = port.relay() else {
             panic!("the relay listened on a port another socket listens on");
         };
@@ -292,6 +311,16 @@ mod tests {
             "{error}"
         );
         drop(other);
+    }
+
+    /// A port the system picks is free by choice, so it is bound without
+    /// SO_REUSEADDR: no other socket can bind it too before the gdbserver
+    /// listens on it, as one can a fixed port's.
+    #[test]
+    fn a_port_the_system_picks_cannot_be_bound_by_another_socket() {
+        let port = GdbPort::bind(0).unwrap();
+        let error = std::net::TcpListener::bind(("127.0.0.1", port.port())).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse, "{error}");
     }
 
     /// The only test that touches the process-wide slot, so tests running

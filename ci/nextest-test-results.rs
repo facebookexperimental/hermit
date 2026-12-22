@@ -46,6 +46,22 @@ use serde_json::Value;
 #[path = "../scripts/lib/rust_script_prelude.rs"]
 mod rust_script_prelude;
 
+/// The one detcore-model value `host_fact_v3` reads, pinned here
+/// because this producer links no detcore-model (the same pattern
+/// as `SKID_INFRA_ATTEMPTS` below); the unit test pins it to 122,
+/// detcore_model's policy-refusal exit. The self alias lets the
+/// included file's `use detcore_model::...` resolve to this crate
+/// root, where the constant lives.
+pub const HERMIT_POLICY_REFUSAL_EXIT: i32 = 122;
+extern crate self as detcore_model;
+
+/// The one x86-64-v3 host-fact predicate, included exactly as the
+/// verdict binary includes it, so the typed label below is
+/// re-derived by the same code that decided the skip.
+#[allow(dead_code)]
+#[path = "../hermit-cli/tests/common/host_fact_v3.rs"]
+mod host_fact_v3;
+
 #[path = "manifest-plan/src/nextest_cpu.rs"]
 // This shared module also contains the writer used by the compiled wrapper.
 // The event adapter intentionally uses only its reader and report writer.
@@ -822,6 +838,20 @@ struct SkipMarker {
 }
 
 const SKIP_MARKER_PREFIX: &str = "HERMIT-TEST-SKIP: ";
+const TYPED_HOST_FACT_PREFIX: &str = "HERMIT-TEST-SKIP-HOST-FACT: ";
+
+/// One typed host-capability marker, minted only by the harness's
+/// one minting path beside its plain marker:
+/// `HERMIT-TEST-SKIP-HOST-FACT: <test-name>\t<bead>\t<fact>\t<reason>`,
+/// where reason is Hermit's raw refusal reason. The fold re-checks
+/// it against the predicate before it can become a label record.
+#[derive(Debug, Eq, PartialEq)]
+struct TypedSkipMarker {
+    name: String,
+    bead: String,
+    fact: String,
+    reason: String,
+}
 const SKID_INFRA_MARKER_PREFIX: &str = "HERMIT-SKID-INFRA: ";
 /// One append must stay under PIPE_BUF so parallel test processes cannot
 /// interleave entries in the shared sidecar.
@@ -886,19 +916,169 @@ fn parse_skip_sidecar(bytes: &[u8]) -> Result<Vec<SkipMarker>, String> {
     parse_marker_sidecar(bytes, SKIP_MARKER_PREFIX, "skip")
 }
 
+fn parse_typed_host_fact_sidecar(bytes: &[u8]) -> Result<Vec<TypedSkipMarker>, String> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !bytes.ends_with(b"\n") {
+        return Err(
+            "nextest-test-results: typed host-fact sidecar ends in a truncated line; refusing to guess"
+                .to_string(),
+        );
+    }
+    let text = std::str::from_utf8(bytes).map_err(|error| {
+        format!("nextest-test-results: typed host-fact sidecar is not UTF-8: {error}")
+    })?;
+    let mut markers: Vec<TypedSkipMarker> = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let line_number = index + 1;
+        if line.len() + 1 > SKIP_MARKER_MAX_BYTES {
+            return Err(format!(
+                "nextest-test-results: typed host-fact sidecar line {line_number} exceeds {SKIP_MARKER_MAX_BYTES} bytes"
+            ));
+        }
+        let entry = line.strip_prefix(TYPED_HOST_FACT_PREFIX).ok_or_else(|| {
+            format!(
+                "nextest-test-results: typed host-fact sidecar line {line_number} lacks the {TYPED_HOST_FACT_PREFIX:?} prefix"
+            )
+        })?;
+        let fields: Vec<&str> = entry.split('\t').collect();
+        let [name, bead, fact, reason] = fields.as_slice() else {
+            return Err(format!(
+                "nextest-test-results: typed host-fact sidecar line {line_number} does not have name, bead, fact and reason fields"
+            ));
+        };
+        if [name, bead, fact, reason]
+            .iter()
+            .any(|field| field.is_empty() || field.trim().len() != field.len())
+        {
+            return Err(format!(
+                "nextest-test-results: typed host-fact sidecar line {line_number} has an empty or untrimmed field"
+            ));
+        }
+        if markers.iter().any(|m: &TypedSkipMarker| m.name == *name) {
+            return Err(format!(
+                "nextest-test-results: typed host-fact sidecar names test {name:?} twice; refusing to guess"
+            ));
+        }
+        markers.push(TypedSkipMarker {
+            name: name.to_string(),
+            bead: bead.to_string(),
+            fact: fact.to_string(),
+            reason: reason.to_string(),
+        });
+    }
+    Ok(markers)
+}
+
+/// Split one sidecar's lines by marker kind: every line must carry
+/// a known prefix, so a free-form line can never be silently
+/// classified later.
+fn split_marker_kinds(bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        return Err(
+            "nextest-test-results: skip sidecar ends in a truncated line; refusing to guess"
+                .to_string(),
+        );
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|error| format!("nextest-test-results: skip sidecar is not UTF-8: {error}"))?;
+    let (mut plain, mut typed) = (String::new(), String::new());
+    for line in text.lines() {
+        if line.starts_with(TYPED_HOST_FACT_PREFIX) {
+            typed.push_str(line);
+            typed.push('\n');
+        } else if line.starts_with(SKIP_MARKER_PREFIX) {
+            plain.push_str(line);
+            plain.push('\n');
+        } else {
+            return Err(format!(
+                "nextest-test-results: skip sidecar line lacks a known marker prefix: {line:?}"
+            ));
+        }
+    }
+    Ok((plain.into_bytes(), typed.into_bytes()))
+}
+
+/// Re-derive labels from typed markers: each must pair a plain
+/// marker of the same test whose reason is exactly the bead's
+/// skip-issue form of the same refusal, and the refusal must be
+/// the decided host fact the marker names under the ONE predicate.
+/// Any mismatch refuses the fold by name: a label is never minted
+/// from marker text the predicate does not itself decide.
+fn host_capability_labels(
+    results: &[TestResult],
+    plain: &[SkipMarker],
+    typed: &[TypedSkipMarker],
+) -> Result<Vec<serde_json::Value>, String> {
+    let mut labels = Vec::new();
+    for marker in typed {
+        if marker.bead != host_fact_v3::SKIP_ISSUE_XSAVE {
+            return Err(format!(
+                "nextest-test-results: typed host-fact marker for {:?} names bead {:?}, not the x86-64-v3 check's bead; refusing the fold",
+                marker.name, marker.bead
+            ));
+        }
+        if host_fact_v3::host_fact_fact(&marker.reason) != Some(marker.fact.as_str()) {
+            return Err(format!(
+                "nextest-test-results: typed host-fact marker for {:?} names fact {:?} the predicate does not decide for its refusal; refusing the fold",
+                marker.name, marker.fact
+            ));
+        }
+        let plain = plain
+            .iter()
+            .find(|candidate| candidate.name == marker.name)
+            .ok_or_else(|| {
+                format!(
+                    "nextest-test-results: typed host-fact marker for {:?} has no plain skip marker; refusing the fold",
+                    marker.name
+                )
+            })?;
+        if plain.reason != host_fact_v3::skip_issue_reason(&marker.bead, &marker.reason) {
+            return Err(format!(
+                "nextest-test-results: typed host-fact marker for {:?} does not pair its plain marker's reason; refusing the fold",
+                marker.name
+            ));
+        }
+        let matches: Vec<&TestResult> = results
+            .iter()
+            .filter(|result| {
+                let test = result
+                    .id
+                    .rsplit_once('$')
+                    .map_or(result.id.as_str(), |(_, test)| test);
+                test == marker.name || test.ends_with(&format!("::{}", marker.name))
+            })
+            .collect();
+        let [row] = matches.as_slice() else {
+            return Err(format!(
+                "nextest-test-results: typed host-fact marker for {:?} matches {} terminal row(s); refusing to guess",
+                marker.name,
+                matches.len()
+            ));
+        };
+        labels.push(serde_json::json!({
+            "id": row.id,
+            "kind": host_fact_v3::LABEL_KIND_HOST_CAPABILITY,
+            "check": host_fact_v3::LABEL_CHECK_X86_64_V3,
+            "fact": marker.fact,
+            "bead": marker.bead,
+        }));
+    }
+    Ok(labels)
+}
+
 fn parse_skid_infra_sidecar(bytes: &[u8]) -> Result<Vec<SkipMarker>, String> {
     parse_marker_sidecar(bytes, SKID_INFRA_MARKER_PREFIX, "skid-infra")
 }
 
-/// The skip markers for this run, when the runner wired the sidecar channel.
-///
-/// `HERMIT_TEST_SKIP_FILE` is set by `run-nextest-counted.sh` only for a node
-/// that opted into schema 5 (`HERMIT_NEXTEST_RESULTS_SCHEMA=5`). An unset
-/// variable means the channel is off and there is nothing to read.
-fn read_skip_markers() -> Result<Vec<SkipMarker>, ProducerError> {
+/// Both marker kinds from the one sidecar: plain skip markers and
+/// typed host-capability markers, split by prefix so neither parser
+/// ever has to guess at the other's lines.
+fn read_skip_sidecars() -> Result<(Vec<SkipMarker>, Vec<TypedSkipMarker>), ProducerError> {
     let path = match env::var("HERMIT_TEST_SKIP_FILE") {
         Ok(value) => value,
-        Err(env::VarError::NotPresent) => return Ok(Vec::new()),
+        Err(env::VarError::NotPresent) => return Ok((Vec::new(), Vec::new())),
         Err(env::VarError::NotUnicode(_)) => {
             return Err("nextest-test-results HERMIT_TEST_SKIP_FILE is not UTF-8".into());
         }
@@ -909,7 +1089,11 @@ fn read_skip_markers() -> Result<Vec<SkipMarker>, ProducerError> {
     let bytes = fs::read(&path).map_err(|error| {
         format!("nextest-test-results: cannot read skip sidecar {path}: {error}")
     })?;
-    Ok(parse_skip_sidecar(&bytes)?)
+    let (plain, typed) = split_marker_kinds(&bytes)?;
+    Ok((
+        parse_skip_sidecar(&plain)?,
+        parse_typed_host_fact_sidecar(&typed)?,
+    ))
 }
 
 /// The skid-infra markers for this run, when the runner wired the sidecar
@@ -1328,7 +1512,16 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), ProducerError> {
         .transpose()?;
     let parsed = parse_events(Path::new(&events), inventory.as_ref())?;
     let schema_5 = schema_5_opted_in()?;
-    let markers = read_skip_markers()?;
+    let (markers, typed_markers) = read_skip_sidecars()?;
+    if !typed_markers.is_empty() && !schema_5 {
+        return Err(
+            "nextest-test-results: typed host-fact markers were recorded but this node has not opted into schema 5 (HERMIT_NEXTEST_RESULTS_SCHEMA=5); refusing to fold them into passes"
+                .into(),
+        );
+    }
+    // Labels are re-derived from the pre-fold rows: the typed
+    // marker's refusal must still decide as the named host fact.
+    let labels = host_capability_labels(&parsed.results, &markers, &typed_markers)?;
     if !markers.is_empty() && !schema_5 {
         return Err(
             "nextest-test-results: skip markers were recorded but this node has not opted into schema 5 (HERMIT_NEXTEST_RESULTS_SCHEMA=5); refusing to fold them into passes"
@@ -1408,6 +1601,22 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), ProducerError> {
     }
     if output != "-" {
         publish_with_recovery(&report, Path::new(&output), schema_5)?;
+        // The typed labels sidecar rides beside the results file
+        // for the follow-up census wiring: at these bytes no
+        // production caller feeds outcomes or labels to census,
+        // and the zero-skips gate does not read labels, so nothing
+        // accepts a skip on this record yet. Always written for a
+        // schema-5 file output, empty when no typed marker was
+        // folded, so a missing sidecar is itself visible downstream
+        // once that wiring lands.
+        if schema_5 {
+            let labels_path = format!("{output}.labels.json");
+            let labels_text = serde_json::to_string(&labels)
+                .map_err(|e| format!("nextest-test-results: cannot encode labels: {e}"))?;
+            fs::write(&labels_path, labels_text).map_err(|error| {
+                format!("nextest-test-results: cannot write labels sidecar {labels_path}: {error}")
+            })?;
+        }
     }
     if let Some((cpu_report, output)) = cpu_report {
         if output != "-" {
@@ -2388,6 +2597,124 @@ mod tests {
             apply_skip_markers(ambiguous_rows, &[ambiguous])
                 .unwrap_err()
                 .contains("matches 2")
+        );
+    }
+
+    #[test]
+    fn typed_host_fact_markers_mint_labels_and_refuse_forgeries() {
+        // The pinned policy-refusal exit is detcore_model's value.
+        assert_eq!(crate::HERMIT_POLICY_REFUSAL_EXIT, 122);
+        let refusal =
+            "XINUSE is not stable across a host FPU reload: XSTATE_BV 0x2fd against 0x2ff";
+        let typed = parse_typed_host_fact_sidecar(
+            format!("HERMIT-TEST-SKIP-HOST-FACT: skips\tdh-38lkn5\txinuse-unstable\t{refusal}\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        let rows = vec![TestResult::new("suite$skips".into(), true, 1).unwrap()];
+        let plain = vec![SkipMarker {
+            name: "skips".into(),
+            reason: host_fact_v3::skip_issue_reason(host_fact_v3::SKIP_ISSUE_XSAVE, refusal),
+        }];
+        let labels = host_capability_labels(&rows, &plain, &typed).unwrap();
+        assert_eq!(labels[0]["kind"], "host-capability");
+        assert_eq!(labels[0]["fact"], "xinuse-unstable");
+        assert_eq!(labels[0]["bead"], host_fact_v3::SKIP_ISSUE_XSAVE);
+
+        // A calibration reason is not a host fact: no label, fold refused.
+        let calibration = vec![TypedSkipMarker {
+            name: "skips".into(),
+            bead: host_fact_v3::SKIP_ISSUE_XSAVE.into(),
+            fact: "xinuse-unstable".into(),
+            reason: "the interrupt-counter calibration on CPU 4 did not finish in 100 spins".into(),
+        }];
+        assert!(host_capability_labels(&rows, &plain, &calibration).is_err());
+        // A typed marker whose fact disagrees with its own refusal.
+        let mismatched = vec![TypedSkipMarker {
+            fact: "xcr0-coverage".into(),
+            ..TypedSkipMarker {
+                name: "skips".into(),
+                bead: host_fact_v3::SKIP_ISSUE_XSAVE.into(),
+                fact: String::new(),
+                reason: refusal.into(),
+            }
+        }];
+        assert!(host_capability_labels(&rows, &plain, &mismatched).is_err());
+        // A decided-cached FPU-reload refusal is the same host
+        // fact the measuring process saw, so it mints its label
+        // by what remains after its one marker is stripped. The
+        // removed sharing's reuse marker mints nothing, below.
+        let cached_reason = "XINUSE is not stable across a host FPU reload: \
+                             XSTATE_BV 0x2fd against 0x2ff \
+                             (decided-cached: boot 1234-boot)";
+        let cached = vec![TypedSkipMarker {
+            name: "skips".into(),
+            bead: host_fact_v3::SKIP_ISSUE_XSAVE.into(),
+            fact: "xinuse-unstable".into(),
+            reason: cached_reason.into(),
+        }];
+        let plain_cached = vec![SkipMarker {
+            name: "skips".into(),
+            reason: host_fact_v3::skip_issue_reason(host_fact_v3::SKIP_ISSUE_XSAVE, cached_reason),
+        }];
+        let cached_labels = host_capability_labels(&rows, &plain_cached, &cached).unwrap();
+        assert_eq!(cached_labels[0]["fact"], "xinuse-unstable");
+        // A reuse marker in any shape fails closed: no label.
+        // Its plain marker pairs exactly, so only the predicate
+        // re-derivation can refuse it.
+        let reused_reason = "XINUSE is not stable across a host FPU reload: \
+                             XSTATE_BV 0x2fd against 0x2ff (reused refusal: \
+                             measured by another Hermit process on this host \
+                             some time ago)";
+        let reused = vec![TypedSkipMarker {
+            name: "skips".into(),
+            bead: host_fact_v3::SKIP_ISSUE_XSAVE.into(),
+            fact: "xinuse-unstable".into(),
+            reason: reused_reason.into(),
+        }];
+        let plain_reused = vec![SkipMarker {
+            name: "skips".into(),
+            reason: host_fact_v3::skip_issue_reason(host_fact_v3::SKIP_ISSUE_XSAVE, reused_reason),
+        }];
+        assert!(host_capability_labels(&rows, &plain_reused, &reused).is_err());
+        // A calibration disagreement is not a host fact,
+        // likewise with its plain marker paired exactly.
+        let disagreement_reason = "the interrupts-taken counter failed calibration: \
+                                   counter disagreement: the counter saw 312 \
+                                   interrupts but the CPU took only 237 in all";
+        let disagreement = vec![TypedSkipMarker {
+            name: "skips".into(),
+            bead: host_fact_v3::SKIP_ISSUE_XSAVE.into(),
+            fact: "xinuse-unstable".into(),
+            reason: disagreement_reason.into(),
+        }];
+        let plain_disagreement = vec![SkipMarker {
+            name: "skips".into(),
+            reason: host_fact_v3::skip_issue_reason(
+                host_fact_v3::SKIP_ISSUE_XSAVE,
+                disagreement_reason,
+            ),
+        }];
+        assert!(host_capability_labels(&rows, &plain_disagreement, &disagreement).is_err());
+        // Printed SKIP-ISSUE text without a typed marker mints nothing.
+        assert!(
+            host_capability_labels(&rows, &plain, &[])
+                .unwrap()
+                .is_empty()
+        );
+        // The same bare name ending two test paths is ambiguous: the
+        // label must refuse, never attach to the first row it finds.
+        let ambiguous_rows = vec![
+            TestResult::new("bin_a$mod1::skips".into(), true, 1).unwrap(),
+            TestResult::new("bin_b$mod2::skips".into(), true, 1).unwrap(),
+        ];
+        assert!(host_capability_labels(&ambiguous_rows, &plain, &typed).is_err());
+        // A torn last append is refused by the split itself, before
+        // either per-kind parser can see a rebuilt line.
+        assert!(split_marker_kinds(b"HERMIT-TEST-SKIP: foo\tSKIP-ISSUE dh-3").is_err());
+        assert!(
+            split_marker_kinds(b"HERMIT-TEST-SKIP-HOST-FACT: skips\tdh-38lkn5\txinuse-unstable")
+                .is_err()
         );
     }
 

@@ -1041,6 +1041,7 @@ c-programs/ptrace-traceme-eperm verify in-guest-trap
 c-programs/ptrace-traceme-eperm verify kvm
 c-programs/ptrace-traceme-eperm verify liteinst
 c-programs/ptrace-traceme-eperm verify ptrace
+c-programs/pty-gptpeer verify ptrace
 c-programs/pty-nr-count replay ptrace
 c-programs/pty-nr-count verify dbt
 c-programs/pty-nr-count verify in-guest-trap

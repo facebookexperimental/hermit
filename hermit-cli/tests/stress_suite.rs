@@ -530,6 +530,10 @@ fn schedule_bisect_localizes_publish_ordering_race() {
     assert!(!report["critical_event2"]["stack"].is_null());
 }
 
+/// The search records preemptions, so `--imprecise-timers` does not make its
+/// recorded slice ends imprecise: they arm precisely, which is what lets the
+/// precise replay below reproduce a failure this search finds. The flag
+/// stays on the command to exercise exactly that override.
 fn cas_search_command(seed: u64, schedule: &Path) -> Command {
     let mut command = timed_hermit_command(COMMAND_TIMEOUT_SECONDS);
     command
@@ -581,7 +585,7 @@ fn slow_cas_search_and_replay() {
         let schedule = schedules.path().join(format!("preemptions-{seed}.json"));
         match run_guest(
             cas_search_command(seed, &schedule),
-            &format!("imprecise CAS search seed={seed}"),
+            &format!("recorded CAS search seed={seed}"),
         ) {
             GuestOutcome::Clean => {
                 clean_seed.get_or_insert(seed);

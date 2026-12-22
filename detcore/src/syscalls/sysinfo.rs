@@ -15,9 +15,12 @@ use reverie::syscalls::MemoryAccess;
 use reverie::syscalls::Sysno;
 
 use crate::Detcore;
-use crate::RecordOrReplay;
+use crate::run_mode::RunMode;
 use crate::tool_global::thread_observe_time;
 use crate::tool_local::ResourceLimit;
+use crate::r#unsafe::GuestCopies;
+use crate::r#unsafe::ReportedUsage;
+use crate::r#unsafe::write_rusage;
 
 // Linux exposes USER_HZ, not the kernel's configurable scheduler HZ, through times(2).
 const CLOCK_TICKS_PER_SECOND: u64 = 100;
@@ -52,15 +55,101 @@ fn timeval_from_logical(duration: crate::types::LogicalTime) -> libc::timeval {
     }
 }
 
+/// A virtual time as the time since the run's virtual boot instant, which is
+/// `offset_seconds` (`--sysinfo-uptime-offset`, 120 by default) before the
+/// run's epoch, where the first guest task starts. It is the one projection
+/// of Detcore's virtual clock that `/proc/uptime` prints
+/// ([`Self::proc_uptime_field`]), that a task's `stat` shows as its start
+/// time (field 22, `procfs::task_stat::TaskStat::start_ticks`,
+/// [`Self::stat_ticks`]) and that `times(2)` returns
+/// ([`Self::clock_t_ticks`]), so the three agree tick for tick wherever
+/// field 22 can hold the ticks; `/proc/stat`'s `btime` names the same
+/// instant ([`procfs_boot_time_seconds`]). Field 22 and `times(2)` part only
+/// past field 22's range, an offset above `u64::MAX / 100` seconds: field 22
+/// is unsigned and is refused there, where `times(2)` wraps as `clock_t`
+/// does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct VirtualUptime {
+    /// The whole seconds from the virtual boot instant to the epoch.
+    pub(crate) offset_seconds: u64,
+    /// The clock ticks (`USER_HZ`, so centiseconds) from the epoch to the
+    /// time, truncated, as Linux's `nsec_to_clock_t` truncates
+    /// (kernel/time/time.c:733-736 at v6.16). The offset is whole seconds,
+    /// so with it this is the truncation of the whole time since the virtual
+    /// boot. A first read's snapshot carries this alone
+    /// (`Detcore::first_read_uptime`): the offset is fixed for the run.
+    pub(crate) elapsed_ticks: u64,
+}
+
+impl VirtualUptime {
+    /// `time` since the virtual boot, `boot` being the run's epoch: the
+    /// elapsed time is subtracted before it is truncated, so a fractional
+    /// epoch never makes a run look a tick older than it is.
+    pub(crate) fn at(
+        time: crate::types::LogicalTime,
+        boot: crate::types::LogicalTime,
+        offset_seconds: u64,
+    ) -> Self {
+        Self {
+            offset_seconds,
+            elapsed_ticks: clock_ticks(time - boot),
+        }
+    }
+
+    /// In clock ticks, what `times(2)` returns at this time: the offset
+    /// multiplies and adds with wrapping, as `clock_t` arithmetic does in
+    /// Linux, and the caller casts the sum to `clock_t`
+    /// (`logical_clock_ticks`). Only `times(2)` wraps: a task's start time in
+    /// its `stat` is unsigned and never wraps ([`Self::stat_ticks`]).
+    pub(crate) fn clock_t_ticks(self) -> u64 {
+        self.offset_seconds
+            .wrapping_mul(CLOCK_TICKS_PER_SECOND)
+            .wrapping_add(self.elapsed_ticks)
+    }
+
+    /// A task's start time as its `stat` shows it (field 22), for a task that
+    /// started at this time: the clock ticks since the virtual boot, the
+    /// ticks `/proc/uptime` prints as seconds and two digits
+    /// ([`Self::proc_uptime_field`]), as the `unsigned long long` Linux's
+    /// `do_task_stat` prints with `%llu` (fs/proc/array.c:586-587 at v6.16),
+    /// which does not wrap. `None` where they exceed `u64::MAX`: past an
+    /// offset of `u64::MAX / 100` seconds (184,467,440,737,095,516 s), which
+    /// no Linux uptime reaches (CLOCK_BOOTTIME counts signed 64-bit
+    /// nanoseconds, about 292 years) but `--sysinfo-uptime-offset` accepts.
+    /// The caller refuses such a start (`Detcore::stat_start_ticks`) rather
+    /// than show a wrapped one.
+    pub(crate) fn stat_ticks(self) -> Option<u64> {
+        self.offset_seconds
+            .checked_mul(CLOCK_TICKS_PER_SECOND)?
+            .checked_add(self.elapsed_ticks)
+    }
+
+    /// The whole seconds since the virtual boot: `/proc/uptime`'s integer
+    /// part, and the uptime `/proc/stat`'s CPU columns count.
+    pub(crate) fn whole_seconds(self) -> u64 {
+        self.offset_seconds + self.elapsed_ticks / CLOCK_TICKS_PER_SECOND
+    }
+
+    /// `/proc/uptime`'s first field as Linux's `uptime_proc_show` prints it
+    /// (fs/proc/uptime.c:33-35 at v6.16): the whole seconds, a point, and two
+    /// digits of truncated centiseconds (`uptime.tv_nsec / (NSEC_PER_SEC /
+    /// 100)`). A clock tick is a centisecond, so the digits are the elapsed
+    /// ticks past the last whole second.
+    pub(crate) fn proc_uptime_field(self) -> String {
+        format!(
+            "{}.{:02}",
+            self.whole_seconds(),
+            self.elapsed_ticks % CLOCK_TICKS_PER_SECOND
+        )
+    }
+}
+
 fn logical_clock_ticks(
     now: crate::types::LogicalTime,
     boot: crate::types::LogicalTime,
     uptime_offset_seconds: u64,
 ) -> libc::clock_t {
-    let ticks = uptime_offset_seconds
-        .wrapping_mul(CLOCK_TICKS_PER_SECOND)
-        .wrapping_add(clock_ticks(now - boot));
-    clock_t_from_ticks(ticks)
+    clock_t_from_ticks(VirtualUptime::at(now, boot, uptime_offset_seconds).clock_t_ticks())
 }
 
 /// Project elapsed logical time into Linux's integer `sysinfo(2)` uptime.
@@ -88,21 +177,6 @@ fn sysinfo_uptime_seconds(
     // wrapping extension, including the subsequent SysInfo -> c_long ABI cast.
     // Ordinary Linux uptime semantics apply within the nonnegative c_long range.
     Ok(uptime_offset_seconds.wrapping_add(seconds))
-}
-
-/// Render the whole-second part of `/proc/uptime` from an absolute logical clock.
-///
-/// Linux's `uptime_proc_show` prints `tv_sec` followed by truncated
-/// centiseconds, so the integer part is the floor of the elapsed time.
-/// Subtract before truncating. Truncating `now` and `boot` separately makes a
-/// sub-second run appear one second old whenever it crosses an absolute-second
-/// boundary, even though less than one logical second elapsed.
-fn procfs_uptime_seconds(
-    now: crate::types::LogicalTime,
-    boot: crate::types::LogicalTime,
-    uptime_offset_seconds: u64,
-) -> u64 {
-    uptime_offset_seconds + (now - boot).as_secs()
 }
 
 /// Render `/proc/stat`'s `btime` from the logical boot instant.
@@ -168,7 +242,7 @@ fn validate_resource_limit_mutation(
 /// producer A5 step 3c refuses there by name. Nothing on any other backend,
 /// for another resource, or for another errno (EINVAL, for a soft limit above
 /// the hard one, comes first and arms nothing).
-fn warn_refused_cpu_limit<G: Guest<Detcore<T>>, T: RecordOrReplay>(
+fn warn_refused_cpu_limit<G: Guest<Detcore<T>>, T: RunMode>(
     guest: &G,
     call: &str,
     resource: u32,
@@ -205,7 +279,7 @@ pub(crate) fn record_early_limit_read(
     }
 }
 
-impl<T: RecordOrReplay> Detcore<T> {
+impl<T: RunMode> Detcore<T> {
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(#663)
     /// Return one deterministic process resource limit through the legacy ABI.
@@ -227,7 +301,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             rlim_cur: limit.current,
             rlim_max: limit.maximum,
         };
-        guest.memory().write_value(address, &result)?;
+        guest.memory().write_plain(address, &result)?;
         Ok(0)
     }
 
@@ -241,7 +315,7 @@ impl<T: RecordOrReplay> Detcore<T> {
     ) -> Result<i64, Error> {
         let resource = u32::try_from(call.resource()).map_err(|_| Errno::EINVAL)?;
         let address = call.rlim().ok_or(Errno::EFAULT)?;
-        let requested: libc::rlimit = guest.memory().read_value(address)?;
+        let requested: libc::rlimit = guest.memory().read_plain(address)?;
         let requested = ResourceLimit {
             current: requested.rlim_cur,
             maximum: requested.rlim_max,
@@ -312,7 +386,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
 
         let requested = if let Some(address) = call.new_rlim() {
-            let limit: libc::rlimit64 = guest.memory().read_value(address)?;
+            let limit: libc::rlimit64 = guest.memory().read_plain(address)?;
             Some(ResourceLimit {
                 current: limit.rlim_cur,
                 maximum: limit.rlim_max,
@@ -381,7 +455,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 rlim_cur: previous.current,
                 rlim_max: previous.maximum,
             };
-            guest.memory().write_value(address, &previous)?;
+            guest.memory().write_plain(address, &previous)?;
         }
 
         crate::detlog!(
@@ -430,9 +504,6 @@ impl<T: RecordOrReplay> Detcore<T> {
 
         let usage_addr = call.usage().ok_or(Errno::EFAULT)?;
 
-        // SAFETY: `libc::rusage` is a plain-old-data C struct that is valid when zero-initialized.
-        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-
         let (user, system) = match who {
             libc::RUSAGE_THREAD => guest.thread_state_mut().thread_cpu_time(),
             libc::RUSAGE_CHILDREN => {
@@ -445,17 +516,20 @@ impl<T: RecordOrReplay> Detcore<T> {
                 (cpu.user, cpu.system)
             }
         };
-        usage.ru_utime = timeval_from_logical(user);
-        usage.ru_stime = timeval_from_logical(system);
-
         // RUSAGE_SELF/RUSAGE_THREAD report this process's peak RSS. RUSAGE_CHILDREN aggregates
         // terminated children only; with no such accounting we leave it zero, matching Linux when
         // no child has exited.
-        if matches!(who, libc::RUSAGE_SELF | libc::RUSAGE_THREAD) {
-            usage.ru_maxrss = self.guest_peak_rss_kb(guest) as libc::c_long;
-        }
-
-        guest.memory().write_value(usage_addr, &usage)?;
+        let max_rss_kb = if matches!(who, libc::RUSAGE_SELF | libc::RUSAGE_THREAD) {
+            self.guest_peak_rss_kb(guest) as libc::c_long
+        } else {
+            0
+        };
+        let usage = ReportedUsage {
+            user: timeval_from_logical(user),
+            system: timeval_from_logical(system),
+            max_rss_kb,
+        };
+        write_rusage(&mut guest.memory(), usage_addr, &usage)?;
         Ok(0)
     }
 
@@ -484,7 +558,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 tms_cutime: clock_t_from_ticks(clock_ticks(cpu.children_user)),
                 tms_cstime: clock_t_from_ticks(clock_ticks(cpu.children_system)),
             };
-            guest.memory().write_value(address, &usage)?;
+            guest.memory().write_plain(address, &usage)?;
         }
 
         Ok(ticks as i64)
@@ -520,17 +594,54 @@ impl<T: RecordOrReplay> Detcore<T> {
         Ok(0)
     }
 
-    /// Whole-second `/proc/uptime` value (floor of elapsed logical time).
+    /// The virtual uptime now, as `/proc/uptime` and `/proc/stat` render it
+    /// ([`VirtualUptime`]): the global virtual time since the virtual boot,
+    /// to the clock tick (centisecond).
     pub(super) async fn calculate_procfs_uptime<G: Guest<Self>>(
         &self,
         guest: &mut G,
-    ) -> Result<u64, Error> {
+    ) -> Result<VirtualUptime, Error> {
         let global_time = thread_observe_time(guest).await;
-        Ok(procfs_uptime_seconds(
-            global_time,
+        Ok(self.virtual_uptime_at(global_time))
+    }
+
+    /// The virtual time `time` since the run's virtual boot instant
+    /// ([`VirtualUptime`]), from this run's epoch and
+    /// `--sysinfo-uptime-offset`.
+    pub(crate) fn virtual_uptime_at(&self, time: crate::types::LogicalTime) -> VirtualUptime {
+        VirtualUptime::at(
+            time,
             crate::types::DetTime::new(&self.cfg).as_nanos(),
             self.cfg.sysinfo_uptime_offset,
-        ))
+        )
+    }
+
+    /// A task's start time as its `stat` shows it (field 22): its start
+    /// (`procfs::task_stat::TaskStatFacts::start`, the global virtual time of
+    /// its registration) in clock ticks since the virtual boot
+    /// ([`VirtualUptime::stat_ticks`]), the instant `/proc/uptime` counts
+    /// from and `/proc/stat`'s `btime` names; 0 for a task Detcore did not
+    /// create (Hermit's own init, started at that instant). A task Detcore
+    /// created starts above 0 wherever the offset is above 0; at offset 0, a
+    /// task created at the epoch itself starts at 0, as a Linux task started
+    /// within the first tick after boot does.
+    ///
+    /// `EOVERFLOW` where those ticks exceed field 22's unsigned 64-bit range
+    /// (an offset above `u64::MAX / 100` seconds), rather than a start
+    /// wrapped as `times(2)` wraps. As for `btime`
+    /// ([`Self::calculate_procfs_boot_time`]), only a `stat`'s snapshot asks,
+    /// so the refusal stays local to the `stat` read.
+    pub(crate) fn stat_start_ticks(
+        &self,
+        start: Option<crate::types::LogicalTime>,
+    ) -> Result<u64, Error> {
+        match start {
+            None => Ok(0),
+            Some(start) => self
+                .virtual_uptime_at(start)
+                .stat_ticks()
+                .ok_or_else(|| Errno::EOVERFLOW.into()),
+        }
     }
 
     /// Whole-second `/proc/stat` `btime`, fixed for the life of the run.
@@ -612,12 +723,131 @@ mod tests {
     use super::*;
     use crate::types::LogicalTime;
 
+    /// `/proc/uptime`'s whole seconds at `now` ([`VirtualUptime::whole_seconds`]).
+    fn procfs_uptime_seconds(now: LogicalTime, boot: LogicalTime, offset: u64) -> u64 {
+        VirtualUptime::at(now, boot, offset).whole_seconds()
+    }
+
     #[test]
     fn logical_clock_ticks_include_boot_offset_and_fractional_seconds() {
         let boot = LogicalTime::from_secs(1_000);
         let now = boot + LogicalTime::from_millis(25);
 
         assert_eq!(logical_clock_ticks(now, boot, 120), 12_002);
+    }
+
+    /// The time since the virtual boot, in ticks and as `/proc/uptime`
+    /// prints it: the offset's ticks for the epoch (where the first guest
+    /// task starts), plus the elapsed ticks truncated; `/proc/uptime`'s
+    /// field is the same ticks as seconds and two digits of centiseconds;
+    /// a start time (field 22) and `times(2)` show the same ticks; and every
+    /// projection is non-decreasing in the time and advances by every tick
+    /// that passes.
+    #[test]
+    fn virtual_uptime_counts_ticks_from_the_virtual_boot() {
+        let boot = LogicalTime::from_nanos(1_767_225_600_000_000_000);
+        let at = |nanos: u64| VirtualUptime::at(boot + LogicalTime::from_nanos(nanos), boot, 120);
+        for (nanos, ticks, field) in [
+            (0, 12_000, "120.00"),
+            (9_999_999, 12_000, "120.00"),
+            (10_000_000, 12_001, "120.01"),
+            (530_000_000, 12_053, "120.53"),
+            (999_999_999, 12_099, "120.99"),
+            (1_000_000_000, 12_100, "121.00"),
+            (1_234_000_000, 12_123, "121.23"),
+            (5_070_000_001, 12_507, "125.07"),
+        ] {
+            assert_eq!(at(nanos).stat_ticks(), Some(ticks), "{nanos} ns");
+            assert_eq!(at(nanos).clock_t_ticks(), ticks, "{nanos} ns");
+            assert_eq!(at(nanos).proc_uptime_field(), field, "{nanos} ns");
+            assert_eq!(at(nanos).whole_seconds(), ticks / 100, "{nanos} ns");
+        }
+        let start = |uptime: VirtualUptime| {
+            uptime
+                .stat_ticks()
+                .unwrap_or_else(|| panic!("{uptime:?} is within field 22's range"))
+        };
+        let mut previous = at(0);
+        for nanos in (0..3_000_000_000u64).step_by(7_000_003) {
+            let uptime = at(nanos);
+            assert_eq!(uptime.clock_t_ticks(), start(uptime), "{nanos} ns");
+            assert_eq!(
+                uptime.clock_t_ticks() as libc::clock_t,
+                logical_clock_ticks(boot + LogicalTime::from_nanos(nanos), boot, 120)
+            );
+            assert_eq!(start(uptime), 12_000 + nanos / 10_000_000);
+            assert!(start(uptime) >= start(previous), "{nanos} ns");
+            // The printed field is the ticks, so a start never exceeds an
+            // uptime read at or after it.
+            let (seconds, centiseconds) = uptime.proc_uptime_field().split_once('.').map_or_else(
+                || panic!("{uptime:?}"),
+                |(seconds, centiseconds)| {
+                    (
+                        seconds.parse::<u64>().unwrap(),
+                        centiseconds.parse::<u64>().unwrap(),
+                    )
+                },
+            );
+            assert_eq!(seconds * 100 + centiseconds, start(uptime), "{nanos} ns");
+            previous = uptime;
+        }
+        // A fractional epoch: the elapsed time is truncated, not the
+        // absolute times.
+        let fractional = LogicalTime::from_nanos(1_000_999_999_999);
+        assert_eq!(
+            VirtualUptime::at(fractional + LogicalTime::from_nanos(1), fractional, 120)
+                .proc_uptime_field(),
+            "120.00"
+        );
+        assert_eq!(
+            VirtualUptime::at(fractional + LogicalTime::from_millis(10), fractional, 120)
+                .proc_uptime_field(),
+            "120.01"
+        );
+        // An offset above the ticks' range keeps its whole seconds.
+        assert_eq!(
+            VirtualUptime::at(boot + LogicalTime::from_millis(70), boot, 1 << 63)
+                .proc_uptime_field(),
+            "9223372036854775808.07"
+        );
+    }
+
+    /// A start time (field 22) is the ticks since the virtual boot wherever
+    /// they fit field 22's `unsigned long long`, up to `u64::MAX` itself, and
+    /// none past that, which `Detcore::stat_start_ticks` refuses with
+    /// `EOVERFLOW`; it never wraps, where `times(2)` keeps `clock_t`'s
+    /// wrapping. At the large offset of the uptime test above, `1 << 63`
+    /// seconds, `/proc/uptime` keeps its whole seconds while the start, which
+    /// wrapped to the elapsed ticks alone (7) before field 22 had a range of
+    /// its own, is refused.
+    #[test]
+    fn a_start_time_shows_every_tick_field_22_holds_and_never_wraps() {
+        let boot = LogicalTime::from_nanos(1_767_225_600_000_000_000);
+        let at = |offset: u64, ticks: u64| {
+            VirtualUptime::at(boot + LogicalTime::from_millis(ticks * 10), boot, offset)
+        };
+        // The largest offset whose epoch field 22 holds:
+        // 184_467_440_737_095_516 * 100 = 18_446_744_073_709_551_600, which
+        // is u64::MAX - 15.
+        const LAST: u64 = u64::MAX / 100;
+        assert_eq!(LAST * 100, u64::MAX - 15);
+        // At offset 0, a task created at the epoch itself starts at 0.
+        assert_eq!(at(0, 0).stat_ticks(), Some(0));
+        assert_eq!(at(0, 1).stat_ticks(), Some(1));
+        assert_eq!(at(120, 0).stat_ticks(), Some(12_000));
+        // The boundary: u64::MAX is shown, the tick after it is refused.
+        assert_eq!(at(LAST, 15).stat_ticks(), Some(u64::MAX));
+        assert_eq!(at(LAST, 16).stat_ticks(), None);
+        assert_eq!(at(LAST + 1, 0).stat_ticks(), None);
+        assert_eq!(at(u64::MAX, 0).stat_ticks(), None);
+        // The uptime test's offset.
+        assert_eq!(at(1 << 63, 7).proc_uptime_field(), "9223372036854775808.07");
+        assert_eq!(at(1 << 63, 0).stat_ticks(), None);
+        assert_eq!(at(1 << 63, 7).stat_ticks(), None);
+        // times(2) wraps there, as clock_t arithmetic does: (1 << 63) * 100
+        // is 0 modulo 2^64.
+        assert_eq!(at(1 << 63, 7).clock_t_ticks(), 7);
+        assert_eq!(at(LAST, 16).clock_t_ticks(), 0);
     }
 
     #[test]

@@ -217,7 +217,7 @@ pub(crate) const MAX_UNCHARGED_BOOTSTRAP_SYSCALLS: u32 = 32768;
 /// - side outputs: the old value written by `setitimer` or `timer_settime`,
 ///   and the seconds `alarm` returns;
 /// - a `read` of a procfs file Detcore renders from virtual time, such as
-///   `/proc/uptime` (whole seconds);
+///   `/proc/uptime` (to the centisecond);
 /// - `utime` and `utimes` with no times given, and every write that updates a
 ///   file's modification time (`write`, `writev`, `pwrite64`, `pwritev`,
 ///   `pwritev2` and `sendfile`), which stamp the file with the virtual time,

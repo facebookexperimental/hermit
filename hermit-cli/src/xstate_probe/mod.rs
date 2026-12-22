@@ -103,13 +103,87 @@ pub type ProbeRefusal = String;
 
 /// How the FPU-reload instability refusal begins. `Probe::compare` writes
 /// this constant verbatim as that refusal's lead, so admission, which
-/// recognizes that deterministic refusal by it (to cache it and to name the
-/// host on it), matches the producer's own bytes by construction.
+/// recognizes that deterministic refusal by it (to name the host on it),
+/// matches the producer's own bytes by construction.
 pub const FPU_RELOAD_INSTABILITY: &str = "XINUSE is not stable across a host FPU reload:";
 
+/// How a decided calibration disagreement is named, re-exported
+/// from its producer ([`irq_counter::CALIBRATION_DECIDED`]) so
+/// admission matches the probe's own constant from one place.
+pub const CALIBRATION_DECIDED: &str = irq_counter::CALIBRATION_DECIDED;
+
+/// Whether a probe refusal reason is a decided calibration
+/// disagreement: it carries [`CALIBRATION_DECIDED`] verbatim, the
+/// name only [`irq_counter::calibration_verdict`]'s near-exclusive
+/// upper-bound failure writes and no other refusal does. The one
+/// classification admission and the decided cache read, so they
+/// can never disagree about what is decided. It is never a host
+/// fact in the harness: a decided disagreement stays a named
+/// failure on every host.
+pub fn is_decided_calibration_refusal(reason: &str) -> bool {
+    // One marker rule: the decided name must LEAD
+    // the calibration sentence, never merely appear in the reason.
+    // The full refusal lead ("the interrupts-taken counter failed
+    // calibration: ") is stripped when present, so the bare verdict
+    // text and the wrapped refusal classify the same; a reason that
+    // only mentions the marker later (a wrapper, an older Hermit, a
+    // different refusal quoting it) is not decided.
+    let reason = reason
+        .strip_prefix("the interrupts-taken counter failed calibration: ")
+        .unwrap_or(reason);
+    reason.starts_with(CALIBRATION_DECIDED)
+}
+
+/// The shared phrase every did-not-finish producer writes: the
+/// calibration builder ("did not finish in {n} windows"), the
+/// calibration budget ("did not finish within 30 seconds") and
+/// the probe deadline ("did not finish within {} seconds"). One
+/// constant so producer and classifier cannot drift.
+pub const DID_NOT_FINISH_MARKER: &str = "did not finish";
+
+/// Whether a probe refusal reason is an undecided outcome: the
+/// probe or its calibration ran out of attempts, budget or
+/// decidable windows without reaching a verdict about the
+/// counter. Undecided is load-dependent by construction, the
+/// counterpart of [`is_decided_calibration_refusal`]'s decided
+/// disagreement.
+pub fn is_did_not_finish_refusal(reason: &str) -> bool {
+    reason.contains(DID_NOT_FINISH_MARKER)
+}
+
+/// The inconclusive-trials refusal text, built in one place so
+/// producer and classifier test share the exact bytes.
+pub(crate) fn inconclusive_refusal(mode: Mode, attempts: u32) -> String {
+    format!(
+        "no {mode:?} trial was certified in {attempts} attempts, so the \
+         probe {DID_NOT_FINISH_MARKER}: the result is inconclusive"
+    )
+}
+
+/// The counter-reopenings-exhausted refusal text, likewise.
+pub(crate) fn unreliable_refusal(why: &str, reopens: u32) -> String {
+    format!(
+        "{why}, and it stayed unreliable after {reopens} \
+         reopenings, so the qualification {DID_NOT_FINISH_MARKER}"
+    )
+}
+
+/// The probe lock-wait refusal text, built in ONE place so the
+/// production producer and its end-to-end test share the exact
+/// bytes: a queueing timeout is a did-not-finish by construction.
+pub(crate) fn lock_wait_refusal(path: &std::path::Path, wait: std::time::Duration) -> String {
+    format!(
+        "the probe lock {} was still held after {}ms, so the \
+         qualification {DID_NOT_FINISH_MARKER}: another Hermit \
+         probe is measuring or stuck",
+        path.display(),
+        wait.as_millis()
+    )
+}
+
 /// How the hypervisor-exit instability refusal begins, written verbatim by
-/// [`Probe::compare`] like [`FPU_RELOAD_INSTABILITY`]. Admission neither
-/// caches nor names it.
+/// [`Probe::compare`] like [`FPU_RELOAD_INSTABILITY`]. Admission does not
+/// name it.
 const HYPERVISOR_EXIT_INSTABILITY: &str = "XINUSE is not stable across a hypervisor exit:";
 
 /// The admitted component sets: x87, SSE and AVX are required by v3; the two
@@ -184,19 +258,15 @@ pub fn check_forced_extra_bits(xcr0: u64) -> Result<(), ProbeRefusal> {
 /// (admission, naming, the exit-122 policy refusal) on any host.
 /// Refuse-only, like [`XCR0_EXTRA_TEST_ENV`]: every value, malformed
 /// included, refuses — there is no value that admits, passes or
-/// measures — and a forced refusal is never persisted to the
-/// per-host cache or the shared verdict, and never read back as a
-/// reused one, so it cannot outlive the process that set it. Unset
+/// measures — so it cannot outlive the process that set it. Unset
 /// in every real run; no node, DAG or .bzl sets it.
 pub const PROBE_REFUSAL_TEST_ENV: &str = "HERMIT_TEST_XSTATE_PROBE_REFUSAL";
 
 /// The forced refusal for a value of [`PROBE_REFUSAL_TEST_ENV`]:
 /// hand copies of the producers' texts. `fpu-reload` is
 /// [`Probe::compare`]'s reload form (its lead constant verbatim),
-/// `fpu-reload-reused` wraps that same reason in
-/// [`reused_refusal`], and `calibration` copies the
-/// interrupts-taken calibration sentence. An unrecognized value
-/// refuses too, naming the seam.
+/// and `calibration` copies the interrupts-taken calibration
+/// sentence. An unrecognized value refuses too, naming the seam.
 fn forced_refusal_from(value: Option<&std::ffi::OsStr>) -> Option<ProbeRefusal> {
     let value = value?;
     let fresh = || {
@@ -208,22 +278,20 @@ fn forced_refusal_from(value: Option<&std::ffi::OsStr>) -> Option<ProbeRefusal> 
     };
     Some(match value.to_str() {
         Some("fpu-reload") => fresh(),
-        Some("fpu-reload-reused") => reused_refusal(fresh(), 1),
         Some("calibration") => format!(
             "the interrupts-taken counter failed calibration: \
              the counter saw 232 interrupts but the CPU took only 220 in all \
              (forced by {PROBE_REFUSAL_TEST_ENV} for tests)"
         ),
         _ => format!(
-            "{PROBE_REFUSAL_TEST_ENV}={value:?} is not fpu-reload, \
-             fpu-reload-reused or calibration"
+            "{PROBE_REFUSAL_TEST_ENV}={value:?} is not fpu-reload \
+             or calibration"
         ),
     })
 }
 
 /// The forced refusal when [`PROBE_REFUSAL_TEST_ENV`] is set, else
-/// `None`. Callers return it before any cached or shared verdict
-/// can stand in for measuring and never publish it, so the seam is
+/// `None`. Callers return it before measuring, so the seam is
 /// confined to the process that set it.
 pub fn forced_probe_refusal() -> Option<ProbeRefusal> {
     forced_refusal_from(std::env::var_os(PROBE_REFUSAL_TEST_ENV).as_deref())
@@ -243,6 +311,436 @@ pub fn pkru_usable(xcr0: u64, ospke: bool) -> Result<bool, ProbeRefusal> {
         ));
     }
     Ok(component)
+}
+
+/// The cheap CPUID facts a decided-verdict cache key binds, as
+/// this CPU reads them at `xcr0`: leaf 0xD subleaf 0's EBX (the
+/// save-area size Layout reads) and, for each enabled component
+/// i >= 2, subleaf i's (EAX, EBX) - exactly the reads Layout
+/// makes - plus OSPKE and the hypervisor bit.
+pub(crate) fn cache_key_cpuid_facts(xcr0: u64) -> String {
+    let d0 = std::arch::x86_64::__cpuid_count(0xD, 0);
+    let mut components = String::new();
+    for component in 2..64u32 {
+        if xcr0 & (1u64 << component) != 0 {
+            let leaf = std::arch::x86_64::__cpuid_count(0xD, component);
+            components.push_str(&format!(" {component}:{:#x},{:#x}", leaf.eax, leaf.ebx));
+        }
+    }
+    let hypervisor = std::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0;
+    format!(
+        "leaf0d0_ebx={:#x} leaf0d=[{components}] ospke={} hypervisor={}",
+        d0.ebx,
+        native_ospke(),
+        hypervisor
+    )
+}
+
+/// Whether `cpu` could be measured by a probe in this process
+/// now: allowed and not tickless. Load-free (affinity and the
+/// nohz_full sysfs list, no idle sampling).
+pub(crate) fn cpu_usable(cpu: usize) -> bool {
+    allowed_cpus().is_ok_and(|allowed| allowed.contains(&cpu)) && !nohz_full_cpus().contains(&cpu)
+}
+
+/// The CPU a probe would measure first, without pinning: the
+/// same allowed-set and idle choice Probe::run makes. Costs the
+/// 100 ms idle sample [`probe_cpu_excluding`] takes.
+#[cfg(test)]
+pub(crate) fn candidate_cpu() -> Option<usize> {
+    probe_cpu_excluding(&allowed_cpus().ok()?, &[]).ok()
+}
+
+/// Whether the calibration counter opens AND reads completely
+/// on this host, recomputed cheaply for a cache lookup: one
+/// open, one complete 24-byte read with equal enabled and
+/// running times (exactly what calibration requires of every
+/// read), and close. No windows measured.
+pub(crate) fn perf_counter_opens() -> bool {
+    irq_counter::IrqCounter::open(irq_counter::CpuModel::host())
+        .and_then(|counter| counter.read_with_enabled())
+        .is_ok()
+}
+
+/// The equivalence key for one measured CPU: its actual CPU
+/// signature and microcode. The CPU number and core id only
+/// enumerate candidates; they are deliberately not identity.
+pub(crate) fn cpu_identity_from(signature: &str, microcode: &str) -> String {
+    format!("sig={signature} microcode={microcode}")
+}
+
+/// Every processor's actual signature from `/proc/cpuinfo`, in
+/// the same spelling `crate::host_qualification::cpu_signature`
+/// produces from CPUID. Any missing or malformed required field
+/// makes the whole map unknown.
+pub(crate) fn cpu_signatures_from_cpuinfo(
+    text: &str,
+) -> Option<std::collections::BTreeMap<usize, String>> {
+    let mut signatures = std::collections::BTreeMap::new();
+    for block in text.split("\n\n") {
+        let mut processor = None;
+        let mut vendor = None;
+        let mut family = None;
+        let mut model = None;
+        let mut stepping = None;
+        for line in block.lines() {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            let value = value.trim();
+            match name.trim() {
+                "processor" => processor = Some(value.parse().ok()?),
+                "vendor_id" => vendor = Some(value),
+                "cpu family" => family = value.parse::<u32>().ok(),
+                "model" => model = value.parse::<u32>().ok(),
+                "stepping" => stepping = value.parse::<u32>().ok(),
+                _ => {}
+            }
+        }
+        if let Some(cpu) = processor {
+            signatures.insert(
+                cpu,
+                format!(
+                    "{} family {:#x} model {:#x} stepping {:#x}",
+                    vendor?, family?, model?, stepping?
+                ),
+            );
+        }
+    }
+    (!signatures.is_empty()).then_some(signatures)
+}
+
+fn cpu_signatures() -> Option<std::collections::BTreeMap<usize, String>> {
+    cpu_signatures_from_cpuinfo(&std::fs::read_to_string("/proc/cpuinfo").ok()?)
+}
+
+fn cpu_identities() -> Option<std::collections::BTreeMap<usize, String>> {
+    cpu_signatures()?
+        .into_iter()
+        .map(|(cpu, signature)| {
+            let microcode = std::fs::read_to_string(format!(
+                "/sys/devices/system/cpu/cpu{cpu}/microcode/version"
+            ))
+            .ok()?;
+            let microcode = microcode.trim();
+            (!microcode.is_empty()).then(|| (cpu, cpu_identity_from(&signature, microcode)))
+        })
+        .collect()
+}
+
+/// One CPU's identity, read for that CPU. Any unreadable input
+/// is unknown (`None`), never a matching identity string.
+pub(crate) fn cpu_identity(cpu: usize) -> Option<String> {
+    cpu_identities()?.remove(&cpu)
+}
+
+/// The identities of every CPU this thread may run on, so a
+/// stored refusal (whose text names no CPU) is stored only
+/// where every candidate shares one identity. Any unreadable
+/// candidate makes the whole set unknown.
+pub(crate) fn allowed_cpu_identities() -> Option<Vec<String>> {
+    let identities = cpu_identities()?;
+    allowed_cpus()
+        .ok()?
+        .iter()
+        .map(|cpu| identities.get(cpu).cloned())
+        .collect()
+}
+
+/// `f_type` of a mounted sysfs (include/uapi/linux/magic.h).
+const SYSFS_MAGIC: i64 = 0x6265_6572;
+
+/// Whether an ENOENT under a parent with this statfs magic is
+/// a KNOWN absence: only a parent on a mounted sysfs counts.
+/// A missing or masked /sys proves nothing.
+fn interface_known_absent(parent_magic: Option<i64>) -> bool {
+    parent_magic == Some(SYSFS_MAGIC)
+}
+
+/// Whether an absent livepatch directory is known: known-absent
+/// only on a mounted sysfs AND with TAINT_LIVEPATCH clear (a
+/// set taint with no directory is contradictory, hence unknown).
+fn livepatch_absent_known(taint_set: bool, parent_magic: Option<i64>) -> bool {
+    !taint_set && interface_known_absent(parent_magic)
+}
+
+fn parent_statfs_magic(path: &std::path::Path) -> Option<i64> {
+    use std::os::fd::AsRawFd as _;
+    let parent = std::fs::File::open(path.parent()?).ok()?;
+    // SAFETY: an all-zero `statfs` is a valid value, and
+    // `fstatfs` writes only through the pointer.
+    let mut filesystem: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(parent.as_raw_fd(), &mut filesystem) } != 0 {
+        return None;
+    }
+    Some(filesystem.f_type as i64)
+}
+
+/// The effective init_pkru, observed without privilege: a
+/// freshly spawned thread that has never run WRPKRU reads the
+/// value the kernel seeded it with via RDPKRU
+/// (pkru_write_default writes pkru_get_init_value(),
+/// arch/x86/include/asm/pkru.h in the kernel tree). Without
+/// OSPKE there is no PKRU to observe. A spawn or join failure
+/// is unknown, never a reusable value.
+pub(crate) fn init_pkru_observed() -> Option<String> {
+    init_pkru_observed_with(native_ospke(), &fresh_thread_pkru)
+}
+
+/// [`init_pkru_observed`] with OSPKE and the fresh-thread read
+/// as parameters, so a test plants a spawn failure: unknown is
+/// `None`, never a constant.
+fn init_pkru_observed_with(ospke: bool, spawn: &dyn Fn() -> Option<u32>) -> Option<String> {
+    if !ospke {
+        return Some("pkru:n/a (no OSPKE)".to_owned());
+    }
+    spawn().map(|value| format!("pkru:{value:#x}"))
+}
+
+fn fresh_thread_pkru() -> Option<u32> {
+    std::thread::Builder::new()
+        .spawn(|| {
+            let pkru: u32;
+            // SAFETY: RDPKRU with ECX 0 reads this thread's PKRU;
+            // OSPKE was just checked, and the fresh thread has run
+            // no WRPKRU of its own.
+            unsafe {
+                std::arch::asm!(
+                    "rdpkru",
+                    in("ecx") 0u32,
+                    lateout("eax") pkru,
+                    out("edx") _,
+                );
+            }
+            pkru
+        })
+        .ok()?
+        .join()
+        .ok()
+}
+
+/// The kernel live-patch state a verdict was measured under:
+/// a live patch replaces kernel functions, FPU code included,
+/// inside one boot without changing the release or boot id, so
+/// the cache key binds it - TAINT_LIVEPATCH (bit 15 of
+/// /proc/sys/kernel/tainted) plus each loaded patch's enabled
+/// and transition state. Any unavailable required read makes
+/// the whole state unknown. A missing livepatch directory is
+/// its own observed state (`patches=absent`), never an empty
+/// patch list.
+pub(crate) fn livepatch_state() -> Option<String> {
+    let tainted: u64 = std::fs::read_to_string("/proc/sys/kernel/tainted")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let init_pkru = init_pkru_observed()?;
+    let taint = tainted & (1 << 15) != 0;
+    let entries = match std::fs::read_dir("/sys/kernel/livepatch") {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Known absent only on a mounted sysfs with the
+            // taint clear; a masked /sys (or a set taint with no
+            // directory) is unknown, never a matching fact.
+            if !livepatch_absent_known(
+                taint,
+                parent_statfs_magic(std::path::Path::new("/sys/kernel/livepatch")),
+            ) {
+                return None;
+            }
+            return Some(format!(
+                "livepatch_taint={taint} patches=absent init_pkru={init_pkru}"
+            ));
+        }
+        Err(_) => return None,
+    };
+    let mut names: Vec<_> = entries
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()
+        .ok()?;
+    names.sort();
+    let mut patches = String::new();
+    for path in names {
+        let read = |name: &str| {
+            std::fs::read_to_string(path.join(name))
+                .map(|text| text.trim().to_owned())
+                .ok()
+                .filter(|text| !text.is_empty())
+        };
+        patches.push_str(&format!(
+            " {}:enabled={} transition={}",
+            path.file_name()?.to_string_lossy(),
+            read("enabled")?,
+            read("transition")?
+        ));
+    }
+    Some(format!(
+        "livepatch_taint={taint} patches=[{patches}] init_pkru={init_pkru}"
+    ))
+}
+
+/// The kernel's nohz_full state as a cache-key fact. A missing
+/// sysfs file is its own observed state (`absent`), distinct
+/// from a present empty list; every other read or parse failure
+/// is unknown.
+pub(crate) fn nohz_full_state() -> Option<String> {
+    match std::fs::read_to_string("/sys/devices/system/cpu/nohz_full") {
+        Ok(text) => parse_cpu_list_checked(text.trim()).map(|cpus| format!("nohz={cpus:?}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => interface_known_absent(
+            parent_statfs_magic(std::path::Path::new("/sys/devices/system/cpu/nohz_full")),
+        )
+        .then(|| "nohz=absent".to_owned()),
+        Err(_) => None,
+    }
+}
+
+fn parse_cpu_list_checked(text: &str) -> Option<Vec<usize>> {
+    if text.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut cpus = Vec::new();
+    for part in text.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        match part.split_once('-') {
+            Some((lo, hi)) => {
+                let lo: usize = lo.parse().ok()?;
+                let hi: usize = hi.parse().ok()?;
+                if lo > hi {
+                    return None;
+                }
+                cpus.extend(lo..=hi);
+            }
+            None => cpus.push(part.parse().ok()?),
+        }
+    }
+    Some(cpus)
+}
+
+/// The probe algorithm version in every decided-cache key:
+/// bump it when calibration semantics change.
+pub(crate) const DECIDED_CACHE_ALGORITHM_VERSION: &str = "xinuse-v3";
+
+/// Every live fact a decided-verdict cache key binds besides
+/// the HostKey and the measured CPU (which travels inside the
+/// stored verdict and is validated after load: it is only
+/// known after measuring). One struct, destructured
+/// exhaustively by [`decided_cache_inputs_from`], so a new
+/// verdict input cannot bypass the key without a compile
+/// error here.
+#[derive(Clone)]
+pub(crate) struct DecidedKeyFacts {
+    pub(crate) xcr0: u64,
+    pub(crate) repetitions: u32,
+    pub(crate) forced_exit: Option<bool>,
+    pub(crate) cpuid_facts: String,
+    pub(crate) livepatch: Option<String>,
+    pub(crate) nohz_full: Option<String>,
+    pub(crate) perf_opens: bool,
+}
+
+impl DecidedKeyFacts {
+    /// Whether every required live input was actually observed.
+    /// Unknown state can be serialized for diagnosis, but it
+    /// must never satisfy a cache lookup or publication.
+    pub(crate) fn usable(&self) -> bool {
+        self.livepatch.is_some() && self.nohz_full.is_some() && self.perf_opens
+    }
+}
+
+/// The live key facts read on `cpu`, for validating or storing
+/// a verdict measured there: XCR0 is read live with XGETBV on
+/// that pinned CPU, so a moved XCR0 compares unequal at the
+/// caller. A spawn, pin or join failure is unknown state,
+/// never facts from another CPU.
+pub(crate) fn decided_key_facts_on(cpu: usize, options: &ProbeOptions) -> DecidedKeyFacts {
+    let options = *options;
+    std::thread::Builder::new()
+        .spawn(move || {
+            pin_to(cpu).ok()?;
+            if current_cpu().ok()? != cpu {
+                return None;
+            }
+            // SAFETY: XGETBV with ECX 0, as in `Layout::host`.
+            let xcr0 = unsafe { std::arch::x86_64::_xgetbv(0) };
+            Some(decided_key_facts(xcr0, &options))
+        })
+        .ok()
+        .and_then(|handle| handle.join().ok())
+        .flatten()
+        .unwrap_or(DecidedKeyFacts {
+            xcr0: 0,
+            repetitions: options.repetitions,
+            forced_exit: options.forced_exit,
+            cpuid_facts: String::new(),
+            livepatch: None,
+            nohz_full: None,
+            perf_opens: false,
+        })
+}
+
+/// The live key facts on this host, as the probe read them.
+pub(crate) fn decided_key_facts(xcr0: u64, options: &ProbeOptions) -> DecidedKeyFacts {
+    DecidedKeyFacts {
+        xcr0,
+        repetitions: options.repetitions,
+        forced_exit: options.forced_exit,
+        cpuid_facts: cache_key_cpuid_facts(xcr0),
+        livepatch: livepatch_state(),
+        nohz_full: nohz_full_state(),
+        perf_opens: perf_counter_opens(),
+    }
+}
+
+/// The cache inputs string for planted `facts`: pure, so a
+/// test can mutate each field and watch the key change. Every
+/// measurement constant the verdict reads is named beside the
+/// facts, so a params change misses even where the binary
+/// identity would not change.
+pub(crate) fn decided_cache_inputs_from(facts: &DecidedKeyFacts) -> String {
+    let DecidedKeyFacts {
+        xcr0,
+        repetitions,
+        forced_exit,
+        cpuid_facts,
+        livepatch,
+        nohz_full,
+        perf_opens,
+    } = facts;
+    let livepatch = livepatch.as_deref().unwrap_or("livepatch=unreadable");
+    let nohz_full = nohz_full.as_deref().unwrap_or("nohz=unreadable");
+    format!(
+        "{DECIDED_CACHE_ALGORITHM_VERSION} profile=x86-64-v3 reps={repetitions} \
+         forced_exit={forced_exit:?} xcr0={xcr0:#x} {cpuid_facts} \
+         {livepatch} {nohz_full} perf_opens={perf_opens} params=share:{} near:{} ticks:{} slack:{} capdiv:{} \
+         readdiv:{} budget_s:{} attempts:{} reopens:{} spin_ms:{} \
+         spinmax_ms:{} short_ticks:{} calib_attempts:{} abandon:{} pause_ms:{} \
+         jiffy_min_ms:{} idle_enough:{} covered_xcr0:{:#x} mxcsr:{:?} \
+         reps_range:{}..={}",
+        irq_counter::MIN_RUNTIME_SHARE,
+        irq_counter::NEAR_EXCLUSIVE_SHARE,
+        irq_counter::MIN_CALIBRATION_TICKS,
+        irq_counter::CALIBRATION_SLACK,
+        irq_counter::ALLOWANCE_CAP_DIVISOR,
+        irq_counter::READ_SHARE_DISCARD_DIVISOR,
+        CALIBRATION_BUDGET.as_secs(),
+        MAX_ATTEMPTS,
+        MAX_COUNTER_REOPENS,
+        CALIBRATION_SPIN.as_millis(),
+        CALIBRATION_SPIN_MAX.as_millis(),
+        SHORT_SPIN_TICKS,
+        CALIBRATION_ATTEMPTS,
+        CALIBRATION_ABANDON_WINDOWS,
+        CALIBRATION_PAUSE.as_millis(),
+        JIFFY_IDLE_MIN_WINDOW.as_millis(),
+        IDLE_ENOUGH,
+        COVERED_XCR0,
+        MXCSR_VALUES,
+        MIN_REPETITIONS,
+        MAX_REPETITIONS
+    )
 }
 
 /// CPUID.7.0:ECX.OSPKE on this CPU.
@@ -306,6 +804,20 @@ pub fn case_list(xcr0: u64) -> Result<Vec<Case>, ProbeRefusal> {
     push(Kind::FxrstorInit, 0b11);
     push(Kind::VzeroallAll, 0b1100_0110);
     Ok(cases)
+}
+
+/// Cells a complete matrix at `xcr0` with `cases` cases
+/// certifies: every case under every peer state the XCR0
+/// admits (three without PKRU, six with) and every MXCSR value.
+pub(crate) fn expected_cell_count(xcr0: u64, cases: usize) -> usize {
+    let states = if xcr0 & (1 << PKRU_COMPONENT) != 0 {
+        6
+    } else {
+        3
+    };
+    cases
+        .saturating_mul(states)
+        .saturating_mul(MXCSR_VALUES.len())
 }
 
 /// The number of cases [`case_list`] must produce for `xcr0`, derived
@@ -574,7 +1086,6 @@ pub fn parse_schedstat_timeslices(text: &str, cpu: usize) -> Result<u64, ProbeRe
 }
 
 /// What the probe found, bound into a run's manifest and printed on request.
-/// Serialized into the host qualification cache.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProbeReport {
     pub cpu: usize,
@@ -602,6 +1113,13 @@ pub struct ProbeOptions {
     pub repetitions: u32,
     /// `None`: on exactly when CPUID.1:ECX bit 31 (hypervisor) is set.
     pub forced_exit: Option<bool>,
+    /// When the caller's total budget clock started, so a lock
+    /// wait and a retry share ONE clock with this probe's own
+    /// calibration budget. `None`: the probe starts its own clock.
+    pub started: Option<std::time::Instant>,
+    /// The whole probe's wall bound from `started`, calibration
+    /// and matrix together. `None`: the `PROBE_WALL_DEADLINE` const.
+    pub deadline: Option<std::time::Duration>,
 }
 
 impl Default for ProbeOptions {
@@ -609,17 +1127,11 @@ impl Default for ProbeOptions {
         ProbeOptions {
             repetitions: MIN_REPETITIONS,
             forced_exit: None,
+            started: None,
+            deadline: None,
         }
     }
 }
-
-/// How long a process that finds another user's probe already running
-/// waits for its shared verdict before falling back to queueing for the
-/// lock itself. A probe's trials and counter reopens are bounded
-/// ([`MAX_ATTEMPTS`], [`MAX_COUNTER_REOPENS`]), and the slowest passing
-/// probe measured under donor load took about 12 s, so this is an order
-/// of magnitude past a healthy holder.
-const SHARED_VERDICT_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// The longest one probe may run, wall clock, before it refuses itself.
 /// The holder of the per-user probe lock is a process other qualifications
@@ -631,115 +1143,63 @@ const SHARED_VERDICT_WAIT: std::time::Duration = std::time::Duration::from_secs(
 /// per-trial attempt and counter-reopen bounds to judge progress within it.
 const PROBE_WALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// How long a qualification waits for the probe lock before
+/// refusing by name: one holder's whole deadline plus half again.
+/// A deep queue of healthy holders can also pass it; either way
+/// the timeout is a load-dependent did-not-finish, never a
+/// decided refusal.
+#[cfg(test)]
+const PROBE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// The one deadline-refusal text every budget check returns.
+fn deadline_refusal(bound: std::time::Duration) -> ProbeRefusal {
+    format!(
+        "the XINUSE probe {DID_NOT_FINISH_MARKER} within {} seconds, so its result \
+         would be inconclusive",
+        bound.as_secs()
+    )
+}
+
 /// Refuses once `started` is more than `bound` ago.
 fn check_probe_deadline(
     started: std::time::Instant,
     bound: std::time::Duration,
 ) -> Result<(), ProbeRefusal> {
     if started.elapsed() > bound {
-        return Err(format!(
-            "the XINUSE probe did not finish within {} seconds, so its result \
-             would be inconclusive",
-            bound.as_secs()
-        ));
+        return Err(deadline_refusal(bound));
     }
     Ok(())
 }
 
-/// Whether a report read from the shared verdict file is one this call's
-/// probe would produce on this host: the XCR0 and case count for the XCR0
-/// this process reads, and the same repetitions, forced-exit choice and
-/// certified-pair count the cached-verdict check in
-/// `cpu_profile_admission` requires. A report that disagrees is ignored,
-/// never a refusal: the caller measures for itself.
-fn shared_report_matches(
-    report: &ProbeReport,
-    xcr0: u64,
-    options: ProbeOptions,
-    hypervisor: bool,
-) -> bool {
-    report.xcr0 == xcr0
-        && report.cases == expected_case_count(xcr0)
-        && report.repetitions == options.repetitions
-        && report.forced_exit == options.forced_exit.unwrap_or(hypervisor)
-        && report.certified_pairs == report.cells as u64 * u64::from(report.repetitions)
+/// The CPU and key facts captured coherently on the CPU that
+/// actually measured a probe outcome.
+#[derive(Clone)]
+pub(crate) struct MeasuredFacts {
+    pub(crate) cpu: usize,
+    pub(crate) identity: Option<String>,
+    pub(crate) facts: DecidedKeyFacts,
 }
 
-/// How long a probe refusal published in the shared verdict is reused
-/// instead of measuring again. A refusal can be transient (host load
-/// switched the probe's calibration spins out), so it is never kept
-/// like a pass; but a caller that spawns Hermit processes in a loop —
-/// a chaos search starts one per iteration — must not pay a fresh
-/// multi-second refusal in every process while the condition lasts.
-/// One minute bounds that to at most one probe attempt per minute per
-/// host and binary, and a host that recovers is re-measured within it.
-/// The verdict's key (the host key and the probe options) does not
-/// include CPU affinity, so a refusal measured by a CPU-confined
-/// process — the probe chooses its CPU among the ones that process
-/// may run on — can be reused by an unconfined process for at most
-/// this minute; that bounded over-refusal is accepted rather than
-/// keying coordination by every affinity mask.
-const REFUSAL_REUSE: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// One probe outcome as published for other processes of this user on
-/// this host: a passing report, or a refusal with the
-/// `CLOCK_BOOTTIME` second it was measured, reused only within
-/// [`REFUSAL_REUSE`]. The per-host cache in
-/// `crate::host_qualification` still stores passes only; this file
-/// is coordination between concurrent processes, not a record.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-enum SharedVerdict {
-    Passed(ProbeReport),
-    Refused {
-        reason: String,
-        at_boottime_secs: u64,
-    },
+/// One probe outcome with the measurement facts bound to it.
+pub(crate) struct ProbeOutcome {
+    pub(crate) measured: Option<MeasuredFacts>,
+    pub(crate) result: Result<ProbeReport, ProbeRefusal>,
 }
 
-/// The current `CLOCK_BOOTTIME` in seconds, or 0 if the clock cannot
-/// be read. Zero therefore means "unknown" — a failed clock read, or
-/// the first second after boot — and is never treated as a usable
-/// stamp ([`refusal_age`]). Boottime, not wall time, so a backward
-/// clock step cannot keep a refusal fresh; the host key the verdict
-/// is stored under already pins the boot (`HostKey.boot_id`), so
-/// boottime stamps are only ever compared within one boot.
-fn boottime_now_secs() -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `ts` is a writable timespec and CLOCK_BOOTTIME is a
-    // valid clock id.
-    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } != 0 {
-        return 0;
-    }
-    u64::try_from(ts.tv_sec).unwrap_or(0)
-}
+/// A decided-cache recheck taken under the probe lock.
+pub(crate) type DecidedRecheck<'a> = &'a dyn Fn() -> Option<Result<ProbeReport, ProbeRefusal>>;
 
-/// The age in seconds of a refusal stamped `at_boottime_secs` when
-/// the boottime clock now reads `now`, or `None` when the age is
-/// unknown: either value is the unknown stamp 0 (with a persistently
-/// unreadable clock both read 0 and an age of 0 would keep the first
-/// refusal "fresh" until reboot, breaking the [`REFUSAL_REUSE`]
-/// bound), or the stamp is ahead of the reader's clock (a different
-/// time namespace has its own `CLOCK_BOOTTIME`). An unknown age
-/// measures instead of reusing (fail-closed).
-fn refusal_age(at_boottime_secs: u64, now: u64) -> Option<u64> {
-    if at_boottime_secs == 0 || now == 0 {
-        return None;
-    }
-    now.checked_sub(at_boottime_secs)
-}
+/// Publication of a decided verdict, called under the probe lock.
+pub(crate) type DecidedStore<'a> =
+    &'a dyn Fn(Option<&MeasuredFacts>, &Result<ProbeReport, ProbeRefusal>);
 
-/// A refusal measured by another Hermit process and reused within
-/// [`REFUSAL_REUSE`], marked as such: the run that presents it did
-/// not measure this host itself.
-fn reused_refusal(reason: String, age_secs: u64) -> ProbeRefusal {
-    format!(
-        "{reason} (reused refusal: measured by another Hermit process on this \
-         host {age_secs}s ago and reused for up to {}s instead of measuring again)",
-        REFUSAL_REUSE.as_secs()
-    )
+/// The decided-cache hooks one bounded qualification carries:
+/// the under-lock recheck, publication under the lock, and the
+/// announce called only when it will really measure.
+pub(crate) struct DecidedHooks<'a> {
+    pub(crate) recheck: DecidedRecheck<'a>,
+    pub(crate) store: DecidedStore<'a>,
+    pub(crate) announce: &'a dyn Fn(),
 }
 
 /// Whether a qualification may take its calibration from the per-host
@@ -750,81 +1210,113 @@ pub enum CalibrationSource {
     Fresh,
 }
 
-/// Runs the qualification on a new thread pinned to an idle, low-numbered CPU.
-/// Returns the report, or the reason v3 cannot be offered on this host.
-/// The calibration may come from the per-host cache (`CalibrationKey`).
-pub fn qualify(options: ProbeOptions) -> Result<ProbeReport, ProbeRefusal> {
-    qualify_with_source(options, CalibrationSource::Cached)
-}
-
-/// [`qualify`] measuring its calibration fresh: no calibration-cache load
-/// or store. The shared-verdict coordination is unchanged.
-pub fn qualify_fresh(options: ProbeOptions) -> Result<ProbeReport, ProbeRefusal> {
-    qualify_with_source(options, CalibrationSource::Fresh)
-}
-
-fn qualify_with_source(
+/// [`qualify`] with a total budget for the lock wait plus
+/// calibration, and a decided-cache recheck taken right after
+/// the lock is acquired: a queue collapses as soon as the first
+/// holder stores a decided verdict. `recheck` returns that
+/// verdict, or `None` to measure.
+pub(crate) fn qualify_cached(
     options: ProbeOptions,
+    budget: std::time::Duration,
+    hooks: &DecidedHooks<'_>,
+) -> Result<ProbeReport, ProbeRefusal> {
+    qualify_bounded(options, budget, Some(hooks), CalibrationSource::Cached)
+}
+
+fn qualify_bounded(
+    options: ProbeOptions,
+    budget: std::time::Duration,
+    hooks: Option<&DecidedHooks<'_>>,
     source: CalibrationSource,
 ) -> Result<ProbeReport, ProbeRefusal> {
-    // The refuse-only test seam, before any shared or cached
-    // verdict can stand in for measuring: with it unset nothing
-    // here runs.
     if let Some(forced) = forced_probe_refusal() {
         return Err(forced);
     }
     // SAFETY: getuid has no preconditions.
     let uid = unsafe { libc::getuid() };
-    // The lock serializes probes of every Hermit build of this user
-    // (they contend for the same pinned CPU), so its name is per user
-    // only. The verdict is one binary's measurement, so its name also
-    // carries the binary suffix: two builds no longer overwrite each
-    // other's verdict on every run (issue 452). Both live in the
-    // coordination directory, which per-test TMPDIR isolation cannot
-    // split ([`crate::host_qualification::coordination_dir`]).
     let dir = crate::host_qualification::coordination_dir();
     let lock_path = dir.join(format!("hermit-xinuse-probe-{uid}.lock"));
-    let verdict_path = dir.join(format!(
-        "hermit-xinuse-probe-{uid}-{}.json",
-        crate::host_qualification::binary_suffix()
-    ));
-    qualify_coordinated(
+    let started = options.started.unwrap_or_else(std::time::Instant::now);
+    qualify_serialized_within(options, &lock_path, started, budget, hooks, |options| {
+        match std::thread::Builder::new()
+            .name("xinuse-probe".into())
+            .spawn(move || Probe::run_with_measured_facts(options, source))
+        {
+            Ok(handle) => handle.join().unwrap_or_else(|_| ProbeOutcome {
+                measured: None,
+                result: Err("the probe thread panicked".to_owned()),
+            }),
+            Err(error) => ProbeOutcome {
+                measured: None,
+                result: Err(format!("cannot start the probe thread: {error}")),
+            },
+        }
+    })
+}
+
+/// Runs the qualification on a new thread pinned to an idle, low-numbered CPU.
+/// Returns the report, or the reason v3 cannot be offered on this host.
+pub fn qualify(options: ProbeOptions) -> Result<ProbeReport, ProbeRefusal> {
+    // The lock serializes probes of every Hermit build of this user
+    // (they contend for the same pinned CPU), so its name is per user
+    // only. It lives in the coordination directory, which per-test
+    // TMPDIR isolation cannot split
+    // ([`crate::host_qualification::coordination_dir`]).
+    qualify_bounded(options, CALIBRATION_BUDGET, None, CalibrationSource::Cached)
+}
+
+/// [`qualify`] measuring its calibration fresh: no calibration-cache load
+/// or store, and no decided cache either.
+pub fn qualify_fresh(options: ProbeOptions) -> Result<ProbeReport, ProbeRefusal> {
+    qualify_bounded(options, CALIBRATION_BUDGET, None, CalibrationSource::Fresh)
+}
+
+/// [`qualify`] with its lock path and probe runner named, for tests.
+/// Probes pin themselves to the same CPU, so two at once would switch
+/// each other out until both refused; they serialize per user on
+/// `lock_path`. This layer always measures when called; the
+/// decided-only cache in admission decides whether to call it,
+/// rechecks under this lock, and publishes a decided verdict
+/// before the lock drops. Only decided verdicts are shared,
+/// under a key binding every verdict input (the CPU actually
+/// measured, XCR0 and leaf 0xD/OSPKE, perf availability, the
+/// measurement parameters); an undecided outcome is never shared.
+#[cfg(test)]
+fn qualify_serialized(
+    options: ProbeOptions,
+    lock_path: &std::path::Path,
+    run: impl FnOnce(ProbeOptions) -> Result<ProbeReport, ProbeRefusal>,
+) -> Result<ProbeReport, ProbeRefusal> {
+    let started = options.started.unwrap_or_else(std::time::Instant::now);
+    qualify_serialized_within(
         options,
-        &lock_path,
-        &verdict_path,
-        SHARED_VERDICT_WAIT,
-        move |options| {
-            std::thread::Builder::new()
-                .name("xinuse-probe".into())
-                .spawn(move || Probe::run(options, source))
-                .map_err(|e| format!("cannot start the probe thread: {e}"))?
-                .join()
-                .map_err(|_| "the probe thread panicked".to_owned())?
+        lock_path,
+        started,
+        CALIBRATION_BUDGET,
+        None,
+        |options| ProbeOutcome {
+            // No hooks run on this test-only path, so no
+            // measured facts are captured for a store that
+            // cannot happen.
+            measured: None,
+            result: run(options),
         },
     )
 }
 
-/// [`qualify`] with its coordination paths, wait bound and probe runner
-/// named, for tests. Probes pin themselves to the same CPU, so two at once
-/// would switch each other out until both refused; they serialize per user
-/// on `lock_path`. A waiter does not just queue on that lock: the holder
-/// publishes its outcome at `verdict_path` (under the host qualification
-/// key, like the per-host cache), and a waiter polls for it and reuses
-/// it, so concurrent Hermit processes on one host — donor validations
-/// with separate cache directories included — measure the host once
-/// instead of one timing out behind the other. A refusal is published
-/// too but reused only within [`REFUSAL_REUSE`], so processes started
-/// in a loop do not each pay a fresh multi-second refusal while the
-/// condition lasts, and no refusal outlives it by more than that bound.
-/// Under a hypervisor
-/// nothing is shared, for the live-migration reason the per-host cache
-/// gives; waiters there queue as before.
-fn qualify_coordinated(
-    options: ProbeOptions,
+/// `qualify_serialized` within one total clock: the lock wait
+/// gets only what remains of `budget` from `started`, the probe
+/// thread's own budget clock is backdated so its calibration
+/// checks expire at the same instant, and a decided verdict
+/// stored by the holder we waited behind is rechecked before
+/// any measuring.
+fn qualify_serialized_within(
+    mut options: ProbeOptions,
     lock_path: &std::path::Path,
-    verdict_path: &std::path::Path,
-    wait: std::time::Duration,
-    run: impl FnOnce(ProbeOptions) -> Result<ProbeReport, ProbeRefusal>,
+    started: std::time::Instant,
+    budget: std::time::Duration,
+    hooks: Option<&DecidedHooks<'_>>,
+    run: impl FnOnce(ProbeOptions) -> ProbeOutcome,
 ) -> Result<ProbeReport, ProbeRefusal> {
     if !(MIN_REPETITIONS..=MAX_REPETITIONS).contains(&options.repetitions) {
         return Err(format!(
@@ -832,96 +1324,50 @@ fn qualify_coordinated(
             options.repetitions
         ));
     }
-    // The refuse-only test seam, before any cached or shared verdict can
-    // stand in for measuring: with it unset nothing here runs.
+    // The refuse-only test seam, before measuring: with it unset
+    // nothing here runs.
     if std::env::var_os(XCR0_EXTRA_TEST_ENV).is_some() {
         // SAFETY: XGETBV with ECX 0, as in `Layout::host`.
         let xcr0 = unsafe { std::arch::x86_64::_xgetbv(0) };
         check_forced_extra_bits(xcr0)?;
     }
-    let hypervisor = std::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0;
-    if hypervisor {
-        let _serialized = ProbeLock::acquire(lock_path)?;
-        return run(options);
+    let remaining = budget.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err(deadline_refusal(budget));
     }
-    let host = crate::host_qualification::HostKey::current();
-    let inputs = format!("options={options:?}");
-    // The shared verdict as this call may use it: a passing report this
-    // host's probe would produce, or a refusal still within
-    // REFUSAL_REUSE. A mismatched pass and a stale refusal are both
-    // ignored, never a refusal: the caller measures for itself.
-    let shared = |path: &std::path::Path| -> Option<Result<ProbeReport, ProbeRefusal>> {
-        // SAFETY: XGETBV with ECX 0, as in `Layout::host`.
-        let xcr0 = unsafe { std::arch::x86_64::_xgetbv(0) };
-        match crate::host_qualification::load::<SharedVerdict>(path, &host, &inputs)? {
-            SharedVerdict::Passed(report) => {
-                shared_report_matches(&report, xcr0, options, hypervisor).then_some(Ok(report))
-            }
-            SharedVerdict::Refused {
-                reason,
-                at_boottime_secs,
-            } => refusal_age(at_boottime_secs, boottime_now_secs())
-                .filter(|age| *age < REFUSAL_REUSE.as_secs())
-                .map(|age| Err(reused_refusal(reason, age))),
-        }
-    };
-    let publish = |verdict: &SharedVerdict| {
-        crate::host_qualification::store(verdict_path, &host, &inputs, verdict);
-    };
-    // Measure once (the caller holds the probe lock) and publish the
-    // outcome, pass or refusal, for the processes waiting on it.
-    fn measure<F: FnOnce(ProbeOptions) -> Result<ProbeReport, ProbeRefusal>>(
-        run: F,
-        options: ProbeOptions,
-        publish: &impl Fn(&SharedVerdict),
-    ) -> Result<ProbeReport, ProbeRefusal> {
-        match run(options) {
-            Ok(report) => {
-                publish(&SharedVerdict::Passed(report.clone()));
-                Ok(report)
-            }
-            Err(reason) => {
-                publish(&SharedVerdict::Refused {
-                    reason: reason.clone(),
-                    at_boottime_secs: boottime_now_secs(),
-                });
-                Err(reason)
-            }
-        }
+    let _serialized = ProbeLock::acquire_within(lock_path, remaining)?;
+    check_probe_deadline(started, budget)?;
+    if let Some(hit) = hooks.and_then(|hooks| (hooks.recheck)()) {
+        check_probe_deadline(started, budget)?;
+        return hit;
     }
-    if let Some(outcome) = shared(verdict_path) {
-        return outcome;
+    check_probe_deadline(started, budget)?;
+    let remaining = budget.saturating_sub(started.elapsed());
+    let backdated = std::time::Instant::now()
+        .checked_sub(CALIBRATION_BUDGET.saturating_sub(remaining))
+        .unwrap_or_else(std::time::Instant::now);
+    check_probe_deadline(backdated, CALIBRATION_BUDGET)?;
+    // Measuring for real, after the final miss: only now does
+    // the caller announce that qualification takes seconds.
+    if let Some(hooks) = hooks {
+        (hooks.announce)();
     }
-    if let Some(_serialized) = ProbeLock::try_acquire(lock_path)? {
-        if let Some(outcome) = shared(verdict_path) {
-            return outcome;
-        }
-        return measure(run, options, &publish);
+    options.started = Some(backdated);
+    // One clock for the whole call: the matrix shares the same
+    // budget instant the calibration checks expire at.
+    options.deadline = Some(CALIBRATION_BUDGET);
+    let outcome = run(options);
+    // Publish BEFORE the lock drops, so the next waiter's
+    // under-lock recheck already sees this verdict. The store
+    // hook refuses to START a publication after the deadline;
+    // a store already in flight may still complete past it,
+    // and this call then returns the deadline refusal below
+    // while later runs may reuse that stored verdict.
+    if let Some(hooks) = hooks {
+        (hooks.store)(outcome.measured.as_ref(), &outcome.result);
     }
-    let deadline = std::time::Instant::now() + wait;
-    loop {
-        if let Some(outcome) = shared(verdict_path) {
-            return outcome;
-        }
-        if let Some(_serialized) = ProbeLock::try_acquire(lock_path)? {
-            if let Some(outcome) = shared(verdict_path) {
-                return outcome;
-            }
-            return measure(run, options, &publish);
-        }
-        if std::time::Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    // No verdict within the bound and the holder is still running (a dead
-    // holder's lock is free, and the loop above takes it): queue for the
-    // lock as before rather than refuse a host that may well qualify.
-    let _serialized = ProbeLock::acquire(lock_path)?;
-    if let Some(outcome) = shared(verdict_path) {
-        return outcome;
-    }
-    measure(run, options, &publish)
+    check_probe_deadline(started, budget)?;
+    outcome.result
 }
 
 /// An exclusive `flock` on a per-user file in the coordination
@@ -959,23 +1405,44 @@ impl ProbeLock {
         Ok(file)
     }
 
+    #[cfg(test)]
     fn acquire(path: &std::path::Path) -> Result<Self, ProbeRefusal> {
+        Self::acquire_within(path, PROBE_LOCK_WAIT)
+    }
+
+    /// The lock, waiting at most `wait` for a holder to finish: an
+    /// unbounded queue behind a stuck or merely slow probe would
+    /// hang every later qualification with it (dh-jqhfx), so past
+    /// the bound the wait refuses by name instead.
+    fn acquire_within(
+        path: &std::path::Path,
+        wait: std::time::Duration,
+    ) -> Result<Self, ProbeRefusal> {
         use std::os::fd::AsRawFd;
         let file = Self::open(path)?;
-        // SAFETY: the descriptor is open for the duration of the call.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(format!(
-                "cannot lock {}: {}",
-                path.display(),
-                std::io::Error::last_os_error()
-            ));
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            // SAFETY: the descriptor is open for the duration of the call.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(ProbeLock { _file: file });
+            }
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EWOULDBLOCK) {
+                return Err(format!("cannot lock {}: {error}", path.display()));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(lock_wait_refusal(path, wait));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        Ok(ProbeLock { _file: file })
     }
 
     /// The lock if no probe holds it, `None` if one does. An open or lock
     /// failure other than contention is the refusal
-    /// [`ProbeLock::acquire`] reports.
+    /// `ProbeLock::acquire` reports. Test-only: production
+    /// queues on the lock within its budget and rechecks the
+    /// decided cache under it, instead of polling the lock.
+    #[cfg(test)]
     fn try_acquire(path: &std::path::Path) -> Result<Option<Self>, ProbeRefusal> {
         use std::os::fd::AsRawFd;
         let file = Self::open(path)?;
@@ -1014,24 +1481,55 @@ fn pin_to(cpu: usize) -> Result<(), ProbeRefusal> {
 /// Low-numbered among those, because each reload trial reads /proc/schedstat
 /// up to the chosen CPU's line, which costs about 80 us at CPU 15 and 1.3 ms at
 /// CPU 300.
-fn probe_cpu() -> Result<usize, ProbeRefusal> {
-    let allowed = allowed_cpus()?;
+/// The CPUs rotation may still try: the allowed set read ONCE,
+/// before any pin, minus the CPUs already tried. Pure, so the
+/// rotation-sees-other-CPUs property is unit-tested: reading
+/// affinity after pinning to the first CPU would see only it.
+fn rotation_candidates(allowed: &[usize], excluded: &[usize]) -> Vec<usize> {
+    allowed
+        .iter()
+        .copied()
+        .filter(|cpu| !excluded.contains(cpu))
+        .collect()
+}
+
+fn probe_cpu_excluding(allowed: &[usize], excluded: &[usize]) -> Result<usize, ProbeRefusal> {
+    let allowed = rotation_candidates(allowed, excluded);
     let read = || {
         std::fs::read_to_string("/proc/stat").map_err(|e| format!("cannot read /proc/stat: {e}"))
     };
     let before = read()?;
     std::thread::sleep(std::time::Duration::from_millis(100));
     let after = read()?;
-    choose_probe_cpu(&allowed, &before, &after)
-        .ok_or_else(|| "the probe may run on no CPU".to_owned())
+    let nohz = nohz_full_cpus();
+    choose_probe_cpu(&allowed, &before, &after, &nohz).ok_or_else(|| {
+        if !allowed.is_empty() && allowed.iter().all(|cpu| nohz.contains(cpu)) {
+            "every CPU the probe may run on is tickless (nohz_full): its local \
+             timer is not periodic, so the counter cannot bind"
+                .to_owned()
+        } else {
+            "the probe may run on no CPU".to_owned()
+        }
+    })
 }
 
 /// The fraction of the sampled interval a CPU must have been idle for
-/// [`probe_cpu`] to prefer it by number rather than by idleness.
+/// [`probe_cpu_excluding`] to prefer it by number rather than by idleness.
 const IDLE_ENOUGH: f64 = 0.95;
 
-/// [`probe_cpu`]'s choice among `allowed`, from two /proc/stat texts.
-fn choose_probe_cpu(allowed: &[usize], before: &str, after: &str) -> Option<usize> {
+/// [`probe_cpu_excluding`]'s choice among `allowed`, from two /proc/stat texts.
+fn choose_probe_cpu(
+    allowed: &[usize],
+    before: &str,
+    after: &str,
+    nohz_full: &[usize],
+) -> Option<usize> {
+    // A tickless CPU cannot bind the counter; never choose one.
+    let allowed: Vec<usize> = allowed
+        .iter()
+        .copied()
+        .filter(|cpu| !nohz_full.contains(cpu))
+        .collect();
     // (idle and iowait, all fields) jiffies of one CPU line.
     let times = |text: &str, cpu: usize| -> Option<(u64, u64)> {
         let want = format!("cpu{cpu} ");
@@ -1165,10 +1663,18 @@ struct Probe {
 }
 
 impl Probe {
-    fn run(options: ProbeOptions, source: CalibrationSource) -> Result<ProbeReport, ProbeRefusal> {
-        let probe_started = std::time::Instant::now();
-        let cpu = probe_cpu()?;
-        pin_to(cpu)?;
+    fn run_with_measured_facts(options: ProbeOptions, source: CalibrationSource) -> ProbeOutcome {
+        let mut measured = None;
+        let result = Self::run_inner(options, &mut measured, source);
+        ProbeOutcome { measured, result }
+    }
+
+    fn run_inner(
+        options: ProbeOptions,
+        measured: &mut Option<MeasuredFacts>,
+        source: CalibrationSource,
+    ) -> Result<ProbeReport, ProbeRefusal> {
+        let probe_started = options.started.unwrap_or_else(std::time::Instant::now);
         let layout = Layout::host()?;
         check_forced_extra_bits(layout.xcr0)?;
         let mpx = layout.xcr0 & MPX_COMPONENTS == MPX_COMPONENTS;
@@ -1190,14 +1696,84 @@ impl Probe {
             ));
         }
         let hypervisor = std::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0;
-        let (counter, calibration) = open_calibrated_counter(
-            cpu,
-            0,
-            probe_started,
-            PROBE_WALL_DEADLINE,
-            source,
-            hypervisor,
-        )?;
+        // Calibration chooses the probe's CPU: a CPU that has not
+        // begun deciding (few used windows, or none of them
+        // near-exclusive) is abandoned early and the next candidate -
+        // re-sampled, excluding every CPU already tried - is
+        // calibrated instead. The CPU that calibrates is the CPU
+        // the whole probe then runs on: pin, peer and the reload
+        // certificate's schedstat line all follow it. A decided
+        // refusal on any CPU ends the probe at once; only
+        // did-not-finish rotates.
+        let (cpu, counter, calibration) = {
+            // Read once, before the first pin: afterwards this
+            // thread's affinity is the pinned CPU alone, and
+            // rotation would see no other candidate.
+            let allowed = allowed_cpus()?;
+            let mut tried: Vec<usize> = Vec::new();
+            let mut last_undecided: Option<ProbeRefusal> = None;
+            loop {
+                // One overall calibration budget across every CPU
+                // tried: past it the named did-not-finish returns
+                // at once, well before any per-case test bound
+                // could kill the run unnamed.
+                if let Some(why) = &last_undecided
+                    && !rotation_continues(probe_started.elapsed(), CALIBRATION_BUDGET)
+                {
+                    return Err(why.clone());
+                }
+                let cpu = match probe_cpu_excluding(&allowed, &tried) {
+                    Ok(cpu) => cpu,
+                    Err(why) => return Err(last_undecided.unwrap_or(why)),
+                };
+                pin_to(cpu)?;
+                // Bind the layout actually used to this pinned
+                // CPU: a layout read elsewhere that differs here
+                // is undecided, never a measurement under the
+                // wrong layout.
+                if Layout::host()? != layout {
+                    return Err(format!(
+                        "the XSAVE layout read on CPU {cpu} differs from the \
+                         layout the probe measured with: {DID_NOT_FINISH_MARKER}"
+                    ));
+                }
+                *measured = Some(MeasuredFacts {
+                    cpu,
+                    identity: cpu_identity(cpu),
+                    facts: decided_key_facts(layout.xcr0, &options),
+                });
+                // Re-check after the candidate sampling: the budget
+                // can run out inside it, and the first CPU's summary
+                // must remain the final reason rather than the
+                // generic deadline text of a later entry check.
+                if let Some(why) = &last_undecided
+                    && !rotation_continues(probe_started.elapsed(), CALIBRATION_BUDGET)
+                {
+                    return Err(why.clone());
+                }
+                match open_calibrated_counter(
+                    cpu,
+                    0,
+                    probe_started,
+                    CALIBRATION_BUDGET,
+                    source,
+                    hypervisor,
+                ) {
+                    Ok((counter, calibration)) => break (cpu, counter, calibration),
+                    Err(CalibrateError::DidNotFinish(why)) => {
+                        tracing::info!("xinuse probe: calibration undecided on CPU {cpu}: {why}");
+                        tried.push(cpu);
+                        // The first summary stays the final reason: a
+                        // later generic entry-check text must not
+                        // replace a window diagnosis already gathered.
+                        if last_undecided.is_none() {
+                            last_undecided = Some(why);
+                        }
+                    }
+                    Err(CalibrateError::Refused(why)) => return Err(why),
+                }
+            }
+        };
         let forced_exit = options.forced_exit.unwrap_or(hypervisor);
 
         let mut save = [Area::boxed(), Area::boxed(), Area::boxed()];
@@ -1308,7 +1884,7 @@ impl Probe {
             forced_exit,
             reload_bound,
             started: probe_started,
-            deadline: PROBE_WALL_DEADLINE,
+            deadline: options.deadline.unwrap_or(PROBE_WALL_DEADLINE),
             source,
             hypervisor,
         };
@@ -1585,9 +2161,7 @@ impl Probe {
                 Mode::ForcedExit => self.report.retried_exits += 1,
             }
         }
-        Err(format!(
-            "no {mode:?} trial was certified in {MAX_ATTEMPTS} attempts; the result is inconclusive"
-        ))
+        Err(inconclusive_refusal(mode, MAX_ATTEMPTS))
     }
 
     /// Replaces a counter that failed a read (another PMU user kept it off the
@@ -1597,9 +2171,7 @@ impl Probe {
     fn reopen_counter(&mut self, why: irq_counter::CounterRefusal) -> Result<(), ProbeRefusal> {
         self.report.counter_reopens += 1;
         if self.report.counter_reopens > MAX_COUNTER_REOPENS {
-            return Err(format!(
-                "{why}, and it stayed unreliable after {MAX_COUNTER_REOPENS} reopenings"
-            ));
+            return Err(unreliable_refusal(&why.to_string(), MAX_COUNTER_REOPENS));
         }
         let (counter, calibration) = open_calibrated_counter(
             self.cpu,
@@ -1608,7 +2180,8 @@ impl Probe {
             self.deadline,
             self.source,
             self.hypervisor,
-        )?;
+        )
+        .map_err(CalibrateError::into_refusal)?;
         self.counter = counter;
         self.report.calibration = calibration;
         Ok(())
@@ -1717,6 +2290,23 @@ fn install_signal_counter() -> Result<(), ProbeRefusal> {
 /// How many times a counter that lost PMU coverage may be replaced.
 const MAX_COUNTER_REOPENS: u32 = 5;
 
+/// A calibration that ended without a verdict about the counter,
+/// distinguished from every refusal that decided something: the
+/// caller in `Probe::run` may try another CPU, and no
+/// classifier may ever treat it as a host fact.
+enum CalibrateError {
+    Refused(ProbeRefusal),
+    DidNotFinish(ProbeRefusal),
+}
+
+impl CalibrateError {
+    fn into_refusal(self) -> ProbeRefusal {
+        match self {
+            CalibrateError::Refused(why) | CalibrateError::DidNotFinish(why) => why,
+        }
+    }
+}
+
 /// Opens the interrupt counter and calibrates it. A counter that fails a read
 /// during calibration is replaced, up to [`MAX_COUNTER_REOPENS`] times in all.
 fn open_calibrated_counter(
@@ -1726,28 +2316,33 @@ fn open_calibrated_counter(
     bound: std::time::Duration,
     source: CalibrationSource,
     hypervisor: bool,
-) -> Result<(IrqCounter, String), ProbeRefusal> {
+) -> Result<(IrqCounter, String), CalibrateError> {
     let mut reopens = reopens;
     loop {
-        check_probe_deadline(started, bound)?;
-        let counter = IrqCounter::open(CpuModel::host()).map_err(|e| e.to_string())?;
+        check_probe_deadline(started, bound).map_err(CalibrateError::DidNotFinish)?;
+        let counter = IrqCounter::open(CpuModel::host())
+            .map_err(|e| CalibrateError::Refused(e.to_string()))?;
         match calibrate_or_reuse(
             source,
             || consult_calibration_cache(hypervisor),
             || calibrate(&counter, cpu, started, bound),
             |sums| store_calibration(cpu, hypervisor, sums),
         ) {
-            Ok(text) => return Ok((counter, text)),
+            Ok(calibration) => return Ok((counter, calibration)),
             Err(CalibrationFailure::CounterLost(why)) if reopens < MAX_COUNTER_REOPENS => {
                 reopens += 1;
                 tracing::debug!("xinuse probe: reopening the interrupt counter: {why}");
             }
             Err(CalibrationFailure::CounterLost(why)) => {
-                return Err(format!(
-                    "{why}, and it stayed unreliable after {MAX_COUNTER_REOPENS} reopenings"
-                ));
+                return Err(CalibrateError::Refused(unreliable_refusal(
+                    &why.to_string(),
+                    MAX_COUNTER_REOPENS,
+                )));
             }
-            Err(CalibrationFailure::Refused(why)) => return Err(why),
+            Err(CalibrationFailure::Refused(why)) => return Err(CalibrateError::Refused(why)),
+            Err(CalibrationFailure::DidNotFinish(why)) => {
+                return Err(CalibrateError::DidNotFinish(why));
+            }
         }
     }
 }
@@ -1757,137 +2352,450 @@ enum CalibrationFailure {
     /// The counter lost PMU coverage; a new one may do better.
     CounterLost(irq_counter::CounterRefusal),
     Refused(ProbeRefusal),
+    /// No verdict about the counter was reached on this CPU
+    /// (attempts or the calibration sub-budget spent): another CPU
+    /// may still decide, and nothing here is a host fact.
+    DidNotFinish(ProbeRefusal),
 }
 
-/// Condition C11's binding calibration: over spins with no context switch or
-/// fault, summed, the counter sees at least this CPU's local-timer interrupts
-/// and no more than all of them.
+/// Condition C11's binding calibration, judged by
+/// [`irq_counter::calibration_verdict`] over accounted windows
+/// ([`irq_counter::sum_windows`]): each used window's timer
+/// interrupts are scaled by the share of it the probe thread ran
+/// for - runtime from the counter's own enabled time - and only
+/// windows whose CPU stayed busy (never idle, so its timer was
+/// periodic) and within the read-share cap are summed. Host load
+/// changes how many windows the sums need, never what they decide;
+/// a window is discarded only where it cannot bind, or when its
+/// counter read fails (the counter is then reopened).
 ///
-/// On a busy machine a long spin is often preempted, by per-CPU kernel work if
-/// nothing else, and a preempted spin says nothing. So each spin is short,
-/// [`CALIBRATION_SPIN`] at first, and starts after a short sleep, which lets
-/// pending work on the CPU run first. The clean spins' counts are summed until
-/// they hold [`irq_counter::MIN_CALIBRATION_TICKS`] local-timer interrupts, and
-/// the verdict judges the sums, so its absolute slack is as tight a share as
-/// one long spin's was. Up to [`CALIBRATION_ATTEMPTS`] spins are tried. A clean
-/// spin that saw fewer than [`SHORT_SPIN_TICKS`] interrupts (a host with a
-/// lower timer frequency) makes the next spins twice as long, up to
-/// [`CALIBRATION_SPIN_MAX`]; a tickless CPU never reaches the floor and is
-/// refused.
+/// Each window is short, [`CALIBRATION_SPIN`] at first, and starts
+/// after a short sleep, which lets pending work on the CPU run
+/// first. Windows are summed until the expected timer interrupts
+/// reach [`irq_counter::MIN_CALIBRATION_TICKS`]. Up to
+/// [`CALIBRATION_ATTEMPTS`] windows are tried. A window expecting
+/// fewer than [`SHORT_SPIN_TICKS`] interrupts (a host with a lower
+/// timer frequency, or one so loaded the thread barely ran), or
+/// discarded for its read share, makes the next windows twice as
+/// long, up to [`CALIBRATION_SPIN_MAX`] - longer windows also
+/// dilute the fixed read cost below the read-share cap. A tickless
+/// (nohz_full) CPU is refused by name before any window. A CPU with
+/// fewer than two deciding windows - or none near-exclusive - in
+/// the first [`CALIBRATION_ABANDON_WINDOWS`], or calibration past its
+/// [`CALIBRATION_BUDGET`], ends in the named did-not-finish - the
+/// caller rotates only within that same overall budget, and past
+/// it the did-not-finish is the outcome. At extreme contention (a share below about
+/// 2r/37, where r is the CPU-milliseconds one `/proc/interrupts`
+/// read costs: 0.03 at 0.5 ms reads to 0.21 at 4 ms) no window can
+/// both run at a deciding share and stay within the read-share cap,
+/// so did-not-finish is the honest outcome there, never a verdict
+/// about the counter.
+/// One measured attempt, as the calibration loop consumes it: a
+/// made window, or a wrapped/incomparable one that decides
+/// nothing. The seam exists so tests drive the loop's own
+/// abandonment and verdict decisions with planted windows;
+/// production measures through [`measure_window`].
+enum MeasuredWindow {
+    Made(irq_counter::CalibrationWindow),
+    Wrapped,
+}
+
+/// The calibration loop over an injected window source: budget
+/// exits, recording, the ONE post-attempt abandonment decision
+/// (counting wrapped windows), spin growth and the verdict.
+/// `measure` receives the current spin and returns the window it
+/// made plus the context-switch delta if the thread moved.
+fn calibrate_with(
+    cpu: usize,
+    started: std::time::Instant,
+    bound: std::time::Duration,
+    mut spin: std::time::Duration,
+    mut measure: impl FnMut(
+        std::time::Duration,
+    ) -> Result<(MeasuredWindow, Option<Switches>), CalibrationFailure>,
+) -> Result<(String, irq_counter::CalibrationSums), CalibrationFailure> {
+    let calibration_started = std::time::Instant::now();
+    let mut lost_spins = Switches::default();
+    let (mut switched, mut wrapped) = (0, 0);
+    let mut recorded: Vec<irq_counter::CalibrationWindow> = Vec::new();
+    let mut sum = irq_counter::CalibrationSums::default();
+    let did_not_finish = |sum: &irq_counter::CalibrationSums,
+                          windows_tried: usize,
+                          switched: u32,
+                          wrapped: u32,
+                          lost_spins: &Switches|
+     -> CalibrationFailure {
+        CalibrationFailure::DidNotFinish(format!(
+            "the interrupt-counter calibration on CPU {cpu} {DID_NOT_FINISH_MARKER} in \
+             {windows_tried} windows: {} used windows expected {} local-timer \
+             interrupts while the probe thread ran and {} on near-exclusive \
+             windows (need {} of each), discarded {} \
+             ({} idle, {} migrated, {} read share, {} below share floor) \
+             and {wrapped} wrapped, \
+             {switched} with the thread switched out or faulted in them ({} \
+             involuntary and {} voluntary context switches and {} page faults \
+             in all)",
+            sum.used,
+            sum.timer_expected(),
+            sum.timer_near_expected(),
+            irq_counter::MIN_CALIBRATION_TICKS,
+            sum.discarded,
+            sum.discarded_idle,
+            sum.discarded_migrated,
+            sum.discarded_outside,
+            sum.discarded_share,
+            lost_spins.involuntary,
+            lost_spins.voluntary,
+            lost_spins.faults
+        ))
+    };
+    for attempt in 0..CALIBRATION_ATTEMPTS {
+        if started.elapsed() > bound || calibration_started.elapsed() > CALIBRATION_BUDGET {
+            return Err(did_not_finish(
+                &sum,
+                attempt,
+                switched,
+                wrapped,
+                &lost_spins,
+            ));
+        }
+        check_probe_deadline(started, bound).map_err(CalibrationFailure::DidNotFinish)?;
+        std::thread::sleep(CALIBRATION_PAUSE);
+        let (measured, moved) = measure(spin)?;
+        if let Some(delta) = moved {
+            switched += 1;
+            lost_spins.add(&delta);
+        }
+        let outside_before = sum.discarded_outside;
+        let window = match measured {
+            MeasuredWindow::Made(window) => Some(window),
+            MeasuredWindow::Wrapped => {
+                wrapped += 1;
+                None
+            }
+        };
+        if let Some(window) = window {
+            recorded.push(window);
+            sum = irq_counter::sum_windows(&recorded);
+        }
+        if abandon_after(attempt + 1, sum.used, sum.used_near) {
+            return Err(did_not_finish(
+                &sum,
+                attempt + 1,
+                switched,
+                wrapped,
+                &lost_spins,
+            ));
+        }
+        let Some(window) = window else { continue };
+        let expected =
+            irq_counter::expected_timer(window.local_timer, window.runtime_us, window.wall_us);
+        tracing::debug!(
+            "xinuse probe calibration window: cpu={cpu} share={:.3} decision={} \
+             near_exclusive={} read_outside={:.3} spin_ms={} wall_us={} counter={} \
+             timer={} total={}",
+            irq_counter::window_share(&window),
+            irq_counter::window_discard_reason(&window).unwrap_or("used"),
+            irq_counter::window_share(&window) >= irq_counter::NEAR_EXCLUSIVE_SHARE,
+            window.outside,
+            spin.as_millis(),
+            window.wall_us,
+            window.counter,
+            window.local_timer,
+            window.cpu_total,
+        );
+        if expected < SHORT_SPIN_TICKS as f64 || sum.discarded_outside > outside_before {
+            spin = (spin * 2).min(CALIBRATION_SPIN_MAX);
+        }
+        let timer_expected = sum.timer_expected();
+        if timer_expected < irq_counter::MIN_CALIBRATION_TICKS
+            || sum.timer_near_expected() < irq_counter::MIN_CALIBRATION_TICKS
+        {
+            continue;
+        }
+        let allowance = sum.allowance();
+        let cpu_total = sum.total_near;
+        sum.verdict().map_err(|why| {
+            CalibrationFailure::Refused(irq_counter::CounterRefusal::Calibration(why).to_string())
+        })?;
+        return Ok((
+            format!(
+                "counter {}, local timer {} expected while running ({} on the CPU, \
+             {} on near-exclusive windows in all), allowance {} (cap {}), margins lower {} \
+             upper {}, over {} used windows ({} discarded: {} idle, {} \
+             migrated, {} read share, {} below share floor, {} wrapped) \
+             ({:.1}% of the interval outside the counter)",
+                sum.counter,
+                timer_expected,
+                sum.timer_total,
+                cpu_total,
+                allowance,
+                timer_expected / irq_counter::ALLOWANCE_CAP_DIVISOR,
+                (sum.counter + allowance).saturating_sub(timer_expected),
+                (cpu_total + irq_counter::CALIBRATION_SLACK).saturating_sub(sum.counter_near),
+                sum.used,
+                sum.discarded + u64::from(wrapped),
+                sum.discarded_idle,
+                sum.discarded_migrated,
+                sum.discarded_outside,
+                sum.discarded_share,
+                wrapped,
+                sum.outside() * 100.0
+            ),
+            sum,
+        ));
+    }
+    Err(did_not_finish(
+        &sum,
+        CALIBRATION_ATTEMPTS,
+        switched,
+        wrapped,
+        &lost_spins,
+    ))
+}
+
 fn calibrate(
     counter: &IrqCounter,
     cpu: usize,
     started: std::time::Instant,
     bound: std::time::Duration,
-) -> Result<(String, CalibrationSum), CalibrationFailure> {
-    let refused = |e: irq_counter::CounterRefusal| CalibrationFailure::Refused(e.to_string());
-    let lost = CalibrationFailure::CounterLost;
-    let mut spin = CALIBRATION_SPIN;
-    let mut lost_spins = Switches::default();
-    let (mut switched, mut slow_reads, mut clean) = (0, 0, 0);
-    let mut sum = CalibrationSum::default();
-    for _attempt in 0..CALIBRATION_ATTEMPTS {
-        check_probe_deadline(started, bound).map_err(CalibrationFailure::Refused)?;
-        std::thread::sleep(CALIBRATION_PAUSE);
-        // SAFETY: RDTSC is available on every x86_64 processor.
-        let tsc = || unsafe { std::arch::x86_64::_rdtsc() };
-        let measured_from = tsc();
-        let before = irq_counter::snapshot_proc_interrupts().map_err(refused)?;
-        let switches = Switches::now().map_err(CalibrationFailure::Refused)?;
-        let start_count = counter.read().map_err(lost)?;
-        let start = tsc();
-        let spin_start = std::time::Instant::now();
-        while spin_start.elapsed() < spin {
-            std::hint::spin_loop();
-        }
-        let end_count = counter.read().map_err(lost)?;
-        let end = tsc();
-        let switches_after = Switches::now().map_err(CalibrationFailure::Refused)?;
-        let after = irq_counter::snapshot_proc_interrupts().map_err(refused)?;
-        let measured_to = tsc();
-        let outside = 1.0 - (end - start) as f64 / (measured_to - measured_from) as f64;
-        // A spin that was switched out or faulted says nothing, and one whose
-        // surrounding reads took over 30% of the interval binds loosely.
-        if switches_after != switches {
-            switched += 1;
-            lost_spins.add(&switches_after.since(&switches));
-            continue;
-        }
-        if outside > 0.3 {
-            slow_reads += 1;
-            continue;
-        }
-        let before = irq_counter::interrupts_of(&before, cpu).map_err(refused)?;
-        let after = irq_counter::interrupts_of(&after, cpu).map_err(refused)?;
-        let kernel = irq_counter::CpuInterrupts {
-            local_timer: after.local_timer - before.local_timer,
-            total: after.total - before.total,
-        };
-        clean += 1;
-        sum.add(end_count - start_count, kernel, outside);
-        if kernel.local_timer < SHORT_SPIN_TICKS {
-            spin = (spin * 2).min(CALIBRATION_SPIN_MAX);
-        }
-        if sum.kernel.local_timer < irq_counter::MIN_CALIBRATION_TICKS {
-            continue;
-        }
-        let outside = sum.outside();
-        irq_counter::calibration_verdict(sum.counter, sum.kernel, outside).map_err(|why| {
-            CalibrationFailure::Refused(irq_counter::CounterRefusal::Calibration(why).to_string())
-        })?;
-        return Ok((
-            format!(
-                "counter {}, local timer {}, CPU total {} over {clean} clean spins \
-                 ({:.1}% of the interval outside the counter)",
-                sum.counter,
-                sum.kernel.local_timer,
-                sum.kernel.total,
-                outside * 100.0
-            ),
-            sum,
+) -> Result<(String, irq_counter::CalibrationSums), CalibrationFailure> {
+    if cpu_is_nohz_full(cpu) {
+        return Err(CalibrationFailure::Refused(
+            irq_counter::CounterRefusal::Calibration(format!(
+                "CPU {cpu} is tickless (nohz_full): its local timer is not \
+                 periodic, so the counter cannot bind here"
+            ))
+            .to_string(),
         ));
     }
-    Err(CalibrationFailure::Refused(format!(
-        "the interrupt-counter calibration on CPU {cpu} did not finish in \
-         {CALIBRATION_ATTEMPTS} spins: {clean} clean spins saw {} local-timer interrupts \
-         (need {}), {switched} were switched out or faulted ({} involuntary and {} \
-         voluntary context switches and {} page faults in all), and {slow_reads} spent \
-         over 30% of their interval reading /proc/interrupts",
-        sum.kernel.local_timer,
-        irq_counter::MIN_CALIBRATION_TICKS,
-        lost_spins.involuntary,
-        lost_spins.voluntary,
-        lost_spins.faults
-    )))
+    let exact_idle = cpu_idle_us(cpu).is_some();
+    let spin = if exact_idle {
+        CALIBRATION_SPIN
+    } else {
+        // Idle is then read in USER_HZ ticks (10 ms at USER_HZ
+        // 100), which can hide that much idle in a window: only
+        // windows long enough for that bias to stay inside the
+        // read-share fraction are scaled. The fallback's guarantee
+        // is then about 0.82 of the true timer ticks: the
+        // allowance cap's 7/8 times the 15/16 a hidden tick in a
+        // 160 ms window can cost.
+        CALIBRATION_SPIN.max(JIFFY_IDLE_MIN_WINDOW)
+    };
+    calibrate_with(cpu, started, bound, spin, |spin| {
+        measure_window(counter, cpu, spin)
+    })
 }
 
-/// The clean calibration spins' counts, summed.
-#[derive(Clone, Copy, Debug, Default)]
-struct CalibrationSum {
-    counter: u64,
-    kernel: irq_counter::CpuInterrupts,
-    /// The kernel's interrupts during the reads around each spin, estimated
-    /// as that spin's total times its share of time outside the counter.
-    outside_interrupts: f64,
-}
-
-impl CalibrationSum {
-    fn add(&mut self, counter: u64, kernel: irq_counter::CpuInterrupts, outside: f64) {
-        self.counter += counter;
-        self.kernel.local_timer += kernel.local_timer;
-        self.kernel.total += kernel.total;
-        self.outside_interrupts += kernel.total as f64 * outside;
+/// Measure one calibration window on `cpu` with the real counter:
+/// snapshot, spin, snapshot, and build the window (or report it
+/// wrapped). Production's window source for [`calibrate_with`].
+fn measure_window(
+    counter: &IrqCounter,
+    cpu: usize,
+    spin: std::time::Duration,
+) -> Result<(MeasuredWindow, Option<Switches>), CalibrationFailure> {
+    let refused = |e: irq_counter::CounterRefusal| CalibrationFailure::Refused(e.to_string());
+    let lost = CalibrationFailure::CounterLost;
+    // SAFETY: RDTSC is available on every x86_64 processor.
+    let tsc = || unsafe { std::arch::x86_64::_rdtsc() };
+    let measured_from = tsc();
+    let before = irq_counter::snapshot_proc_interrupts().map_err(refused)?;
+    let stat_before = snapshot_proc_stat().map_err(CalibrationFailure::Refused)?;
+    let idle_before = cpu_idle_us(cpu);
+    let usage_before = cpu_idle_usage(cpu);
+    let cpu_before = current_cpu().map_err(CalibrationFailure::Refused)?;
+    let switches = Switches::now().map_err(CalibrationFailure::Refused)?;
+    let window_start = std::time::Instant::now();
+    let (start_count, start_enabled) = counter.read_with_enabled().map_err(lost)?;
+    let start = tsc();
+    let spin_start = std::time::Instant::now();
+    while spin_start.elapsed() < spin {
+        std::hint::spin_loop();
     }
+    let (end_count, end_enabled) = counter.read_with_enabled().map_err(lost)?;
+    let end = tsc();
+    let switches_after = Switches::now().map_err(CalibrationFailure::Refused)?;
+    let wall_us = window_start.elapsed().as_micros() as u64;
+    let cpu_after = current_cpu().map_err(CalibrationFailure::Refused)?;
+    let idle_after = cpu_idle_us(cpu);
+    let after = irq_counter::snapshot_proc_interrupts().map_err(refused)?;
+    let stat_after = snapshot_proc_stat().map_err(CalibrationFailure::Refused)?;
+    let measured_to = tsc();
+    let outside = 1.0 - (end - start) as f64 / (measured_to - measured_from) as f64;
+    let moved = switches_after
+        .moved(&switches)
+        .then(|| switches_after.since(&switches));
+    let before_self = irq_counter::interrupts_of(&before, cpu).map_err(refused)?;
+    let after_self = irq_counter::interrupts_of(&after, cpu).map_err(refused)?;
+    // Busy throughout, decided by [`cpu_busy_throughout`]:
+    // exact cpuidle deltas where a driver publishes them, else
+    // idle+iowait USER_HZ ticks over a long-enough window.
+    let usage_after = cpu_idle_usage(cpu);
+    let exact_idle = match (idle_before, idle_after, usage_before, usage_after) {
+        (Some(t0), Some(t1), Some(u0), Some(u1)) => Some((t1.checked_sub(t0), u1.checked_sub(u0))),
+        _ => None,
+    };
+    let jiffy_idle = match (
+        cpu_idle_jiffies(&stat_before, cpu),
+        cpu_idle_jiffies(&stat_after, cpu),
+    ) {
+        (Some(a), Some(b)) => b.checked_sub(a),
+        _ => None,
+    };
+    let cpu_busy = cpu_busy_throughout(exact_idle, jiffy_idle, wall_us);
+    let window = irq_counter::window_from_samples(
+        (start_count, end_count),
+        (start_enabled, end_enabled),
+        &before_self,
+        &after_self,
+        wall_us,
+        outside,
+        cpu_busy,
+        cpu_before != cpu || cpu_after != cpu,
+    )
+    .map_err(|why| {
+        CalibrationFailure::Refused(irq_counter::CounterRefusal::Calibration(why).to_string())
+    })?;
+    Ok((
+        match window {
+            Some(window) => MeasuredWindow::Made(window),
+            None => {
+                tracing::debug!(
+                    "xinuse probe calibration window: cpu={cpu} decision=wrapped \
+                     wall_us={wall_us}"
+                );
+                MeasuredWindow::Wrapped
+            }
+        },
+        moved,
+    ))
+}
 
-    /// The share of the summed interval the counter did not cover, weighted by
-    /// each spin's interrupts, for [`irq_counter::calibration_verdict`].
-    fn outside(&self) -> f64 {
-        if self.kernel.total == 0 {
-            0.0
-        } else {
-            self.outside_interrupts / self.kernel.total as f64
+/// The shortest window the USER_HZ idle count can certify busy:
+/// one tick of undetectable idle (10 ms at USER_HZ 100) is 1/16
+/// of it. With that hidden tick, scaled expectations can understate
+/// true timer ticks by 1/16, so the fallback's binding guarantee
+/// is about 0.82 of the true timer ticks (the allowance cap's
+/// 7/8 times 15/16), against 7/8 with exact cpuidle readings.
+const JIFFY_IDLE_MIN_WINDOW: std::time::Duration = std::time::Duration::from_millis(160);
+
+/// `cpu`'s exact idle time in microseconds, summed over its cpuidle
+/// states, where a driver publishes them; None where it does not.
+fn cpu_idle_us(cpu: usize) -> Option<u64> {
+    let dir = format!("/sys/devices/system/cpu/cpu{cpu}/cpuidle");
+    let mut total = 0u64;
+    let mut any = false;
+    for state in 0..16 {
+        let Ok(text) = std::fs::read_to_string(format!("{dir}/state{state}/time")) else {
+            break;
+        };
+        total += text.trim().parse::<u64>().ok()?;
+        any = true;
+    }
+    any.then_some(total)
+}
+
+/// `cpu`'s exact idle entries, summed over its cpuidle states
+/// (the `usage` counters beside the `time` ones [`cpu_idle_us`]
+/// reads), where a driver publishes them.
+fn cpu_idle_usage(cpu: usize) -> Option<u64> {
+    let dir = format!("/sys/devices/system/cpu/cpu{cpu}/cpuidle");
+    let mut total = 0u64;
+    let mut any = false;
+    for state in 0..16 {
+        let Ok(text) = std::fs::read_to_string(format!("{dir}/state{state}/usage")) else {
+            break;
+        };
+        total += text.trim().parse::<u64>().ok()?;
+        any = true;
+    }
+    any.then_some(total)
+}
+
+/// Whether the CPU was busy throughout a window - pure, so both
+/// branches are table-tested. With exact cpuidle deltas
+/// (time, entries): busy exactly where neither advanced. With only
+/// USER_HZ idle ticks: busy where they did not advance over a
+/// window of at least [`JIFFY_IDLE_MIN_WINDOW`], which bounds the
+/// undetectable idle (one tick, 10 ms at USER_HZ 100) to 1/16 of
+/// the window - so the fallback binds at about 0.82 of the true
+/// timer ticks (7/8 allowance cap times 15/16), not 7/8. No
+/// reading at all is never busy.
+fn cpu_busy_throughout(
+    exact_idle: Option<(Option<u64>, Option<u64>)>,
+    jiffy_idle: Option<u64>,
+    wall_us: u64,
+) -> bool {
+    match exact_idle {
+        Some((time, usage)) => time == Some(0) && usage == Some(0),
+        None => jiffy_idle == Some(0) && wall_us >= JIFFY_IDLE_MIN_WINDOW.as_micros() as u64,
+    }
+}
+
+/// Whether `cpu` is in the kernel's nohz_full set
+/// (/sys/devices/system/cpu/nohz_full, a CPU list like "1-3,8").
+fn cpu_is_nohz_full(cpu: usize) -> bool {
+    let Ok(text) = std::fs::read_to_string("/sys/devices/system/cpu/nohz_full") else {
+        return false;
+    };
+    cpu_in_list(text.trim(), cpu)
+}
+
+/// The kernel's nohz_full set, read once
+/// (/sys/devices/system/cpu/nohz_full, a CPU list); empty where
+/// the file does not exist.
+fn nohz_full_cpus() -> Vec<usize> {
+    let Ok(text) = std::fs::read_to_string("/sys/devices/system/cpu/nohz_full") else {
+        return Vec::new();
+    };
+    parse_cpu_list(text.trim())
+}
+
+/// A sysfs CPU list (`0,158`, `0-3,8-11`) as CPU numbers.
+fn parse_cpu_list(text: &str) -> Vec<usize> {
+    let mut cpus = Vec::new();
+    for part in text.split(',') {
+        let part = part.trim();
+        match part.split_once('-') {
+            Some((lo, hi)) => {
+                if let (Ok(lo), Ok(hi)) = (lo.parse::<usize>(), hi.parse::<usize>()) {
+                    cpus.extend(lo..=hi);
+                }
+            }
+            None => {
+                if let Ok(cpu) = part.parse::<usize>() {
+                    cpus.push(cpu);
+                }
+            }
         }
     }
+    cpus
+}
+
+/// Whether `cpu` is in a sysfs CPU list (`0,158`, `0-3,8-11`):
+/// the one parser ([`parse_cpu_list`]) every reader shares.
+fn cpu_in_list(text: &str, cpu: usize) -> bool {
+    parse_cpu_list(text).contains(&cpu)
+}
+
+/// Reads `/proc/stat` whole (its per-CPU lines carry the idle count
+/// the busy-throughout test needs).
+fn snapshot_proc_stat() -> Result<String, ProbeRefusal> {
+    std::fs::read_to_string("/proc/stat").map_err(|e| format!("cannot read /proc/stat: {e}"))
+}
+
+/// `cpu`'s idle plus iowait jiffies in a `/proc/stat` text (fields
+/// four and five of its line, as [`choose_probe_cpu`] reads them).
+fn cpu_idle_jiffies(text: &str, cpu: usize) -> Option<u64> {
+    let want = format!("cpu{cpu} ");
+    let line = text.lines().find(|line| line.starts_with(&want))?;
+    let fields: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|field| field.parse().ok())
+        .collect();
+    Some(fields.get(3)? + fields.get(4)?)
 }
 
 /// The calibration cache's code version is the probe-source digest in
@@ -2004,9 +2912,14 @@ fn read_trimmed_file(path: &str) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct CachedCalibration {
     counter: u64,
-    local_timer: u64,
-    total: u64,
-    outside_interrupts: f64,
+    timer_expected: f64,
+    timer_total: u64,
+    counter_near: u64,
+    total_near: u64,
+    timer_near_expected: f64,
+    /// The share of the summed interval outside the counter's reads
+    /// (`irq_counter::CalibrationSumss::outside`), for the allowance and the report.
+    outside: f64,
     /// The CPU the binding was measured on (provenance for the reused
     /// report string; the binding itself is per core type).
     cpu: usize,
@@ -2063,17 +2976,16 @@ fn calibration_inputs(event_config: u64) -> String {
 /// its tightness (the outside share), and where it was measured, so a
 /// loose binding extended to later builds stays visible in every report.
 fn reused_calibration_text(key: &CalibrationKey, cached: CachedCalibration) -> String {
-    let outside = if cached.total == 0 {
-        0.0
-    } else {
-        cached.outside_interrupts / cached.total as f64 * 100.0
-    };
+    let outside = cached.outside * 100.0;
     let boot: String = key.boot_id.chars().take(8).collect();
     let version: String = key.code_version.chars().take(12).collect();
     format!(
         "reused calibration: counter {}, local timer {}, CPU total {}, \
          outside {outside:.1}% measured on CPU {} boot {boot} probe {version}",
-        cached.counter, cached.local_timer, cached.total, cached.cpu
+        cached.counter,
+        cached.timer_expected.floor() as u64,
+        cached.total_near,
+        cached.cpu
     )
 }
 
@@ -2135,22 +3047,27 @@ fn consult_calibration_cache_at(
     if inputs != calibration_inputs(config) {
         return Err(CalibrationMiss::Inputs);
     }
-    let kernel = irq_counter::CpuInterrupts {
-        local_timer: cached.local_timer,
-        total: cached.total,
-    };
-    let outside = if cached.total == 0 {
-        0.0
-    } else {
-        cached.outside_interrupts / cached.total as f64
-    };
-    irq_counter::calibration_verdict(cached.counter, kernel, outside)
-        .map_err(CalibrationMiss::VerdictRefused)?;
+    // The cached sums are judged again by the same verdict the
+    // measurement passed, near-exclusive upper bound included: a
+    // file whose sums no longer bind is a miss, never a binding.
+    irq_counter::calibration_verdict(
+        cached.counter,
+        cached.timer_expected.floor() as u64,
+        irq_counter::calibration_allowance(
+            cached.timer_total,
+            cached.outside,
+            cached.timer_expected.floor() as u64,
+        ),
+        cached.counter_near,
+        cached.total_near,
+        cached.timer_near_expected.floor() as u64,
+    )
+    .map_err(CalibrationMiss::VerdictRefused)?;
     Ok(cached)
 }
 
 /// Stores a passed calibration's sums for the production key and config.
-fn store_calibration(cpu: usize, hypervisor: bool, sums: &CalibrationSum) {
+fn store_calibration(cpu: usize, hypervisor: bool, sums: &irq_counter::CalibrationSums) {
     let Some(config) = irq_counter::interrupts_taken_event(CpuModel::host()) else {
         return;
     };
@@ -2172,7 +3089,7 @@ fn store_calibration_at(
     hypervisor: bool,
     hybrid: bool,
     cpu: usize,
-    sums: &CalibrationSum,
+    sums: &irq_counter::CalibrationSums,
 ) -> bool {
     if hypervisor || hybrid || key.empty_field().is_some() {
         return false;
@@ -2182,9 +3099,12 @@ fn store_calibration_at(
     };
     let cached = CachedCalibration {
         counter: sums.counter,
-        local_timer: sums.kernel.local_timer,
-        total: sums.kernel.total,
-        outside_interrupts: sums.outside_interrupts,
+        timer_expected: sums.timer_expected,
+        timer_total: sums.timer_total,
+        counter_near: sums.counter_near,
+        total_near: sums.total_near,
+        timer_near_expected: sums.timer_near_expected,
+        outside: sums.outside(),
         cpu,
     };
     crate::host_qualification::store_for(&path, key, &calibration_inputs(config), &cached)
@@ -2197,8 +3117,8 @@ fn store_calibration_at(
 fn calibrate_or_reuse(
     source: CalibrationSource,
     consult: impl FnOnce() -> Result<String, CalibrationMiss>,
-    measure: impl FnOnce() -> Result<(String, CalibrationSum), CalibrationFailure>,
-    store: impl FnOnce(&CalibrationSum),
+    measure: impl FnOnce() -> Result<(String, irq_counter::CalibrationSums), CalibrationFailure>,
+    store: impl FnOnce(&irq_counter::CalibrationSums),
 ) -> Result<String, CalibrationFailure> {
     match source {
         CalibrationSource::Fresh => {
@@ -2220,23 +3140,65 @@ fn calibrate_or_reuse(
     }
 }
 
-/// How long a calibration spin lasts at first: about 70 local-timer
-/// interrupts at 1000 Hz.
+/// How long a calibration window's spin lasts at first: about 70
+/// local-timer interrupts at 1000 Hz.
 const CALIBRATION_SPIN: std::time::Duration = std::time::Duration::from_millis(70);
 /// The longest a calibration spin may grow to on a host with a lower timer
 /// frequency: 56 interrupts at 100 Hz.
 const CALIBRATION_SPIN_MAX: std::time::Duration = std::time::Duration::from_millis(560);
-/// A clean spin with fewer local-timer interrupts than this doubles the next
-/// spins' length.
+/// A window expecting fewer local-timer interrupts than this doubles the
+/// next windows' length.
 const SHORT_SPIN_TICKS: u64 = 30;
-/// How many calibration spins are tried. At 1000 Hz three clean spins reach the
-/// floor.
+/// How many calibration windows are tried. At 1000 Hz three windows the
+/// thread ran through reach the floor.
 const CALIBRATION_ATTEMPTS: usize = 100;
-/// The sleep before each calibration spin.
+/// A CPU with fewer than two deciding windows - or no
+/// near-exclusive one at all - in this many is abandoned for the
+/// caller to rotate: sustained contention shows within the first
+/// windows, and spending the whole attempt budget on it would
+/// only prove the same thing slower (on a large host, at the
+/// overall budget's edge).
+const CALIBRATION_ABANDON_WINDOWS: usize = 20;
+/// Calibration's own sub-budget inside [`PROBE_WALL_DEADLINE`]:
+/// past it the calibration ends in its named did-not-finish
+/// instead of spinning on, so rotation across CPUs and the named
+/// outcome both stay inside the probe deadline and any per-case
+/// test bound a caller runs under. At a share too low for any
+/// window to decide it is attempts and abandonment that end
+/// calibration first; this bounds the slow-read hosts, where one
+/// window's reads plus a stretched spin cost the most wall time.
+pub(crate) const CALIBRATION_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether CPU rotation may try another CPU within the overall
+/// calibration budget - pure, so the bound that keeps the named
+/// did-not-finish ahead of any per-case test bound is tested
+/// without a host.
+fn rotation_continues(elapsed: std::time::Duration, budget: std::time::Duration) -> bool {
+    elapsed <= budget
+}
+
+/// The early-abandon decision after one calibration attempt,
+/// counted over EVERY attempt - recorded, discarded and wrapped
+/// alike - on the common post-attempt path, with `>=`. The
+/// one-shot attempt-keyed equality it replaces was skipped
+/// entirely when the 20th attempt wrapped (its `continue` ran
+/// first), so that CPU calibrated to the attempt or budget end
+/// instead of rotating; keying only on recorded windows would
+/// still let repeated wraps burn the budget the rotation needs.
+/// Pure, so a
+/// planted trace whose 20th window wraps - and one where every
+/// window from the 20th on wraps - is a unit test, not a host
+/// experiment. `used`/`used_near` are the recorded sums so far.
+fn abandon_after(attempts: usize, used: u64, used_near: u64) -> bool {
+    attempts >= CALIBRATION_ABANDON_WINDOWS && (used < 2 || used_near == 0)
+}
+/// The sleep before each calibration window.
 const CALIBRATION_PAUSE: std::time::Duration = std::time::Duration::from_millis(2);
 
-/// This thread's context switches and page faults, from getrusage.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// This thread's context switches and page faults, from
+/// getrusage: what [`Switches::moved`] judges. (Calibration
+/// runtime comes from the counter's own enabled time, not rusage.)
+#[derive(Clone, Copy, Debug, Default)]
 struct Switches {
     voluntary: i64,
     involuntary: i64,
@@ -2260,6 +3222,14 @@ impl Switches {
             involuntary: u.ru_nivcsw,
             faults: u.ru_minflt + u.ru_majflt,
         })
+    }
+
+    /// Whether the thread was switched out or faulted since `earlier`
+    /// (its CPU time advancing is not movement).
+    fn moved(&self, earlier: &Self) -> bool {
+        self.voluntary != earlier.voluntary
+            || self.involuntary != earlier.involuntary
+            || self.faults != earlier.faults
     }
 
     fn since(&self, earlier: &Self) -> Self {
@@ -2314,17 +3284,13 @@ mod tests {
         let fresh =
             forced_refusal_from(Some(OsStr::new("fpu-reload"))).expect("fpu-reload refuses");
         assert!(fresh.starts_with(FPU_RELOAD_INSTABILITY), "{fresh}");
-        let reused = forced_refusal_from(Some(OsStr::new("fpu-reload-reused")))
-            .expect("fpu-reload-reused refuses");
-        assert!(reused.starts_with(&fresh), "{reused}");
-        assert!(reused.contains("(reused refusal:"), "{reused}");
         let calibration =
             forced_refusal_from(Some(OsStr::new("calibration"))).expect("calibration refuses");
         assert!(
             calibration.starts_with("the interrupts-taken counter failed calibration:"),
             "{calibration}"
         );
-        for refusal in [&fresh, &reused, &calibration] {
+        for refusal in [&fresh, &calibration] {
             assert!(refusal.contains(PROBE_REFUSAL_TEST_ENV), "{refusal}");
         }
         for bad in ["", "pass", "admit", "none", "FPU-RELOAD"] {
@@ -2334,306 +3300,237 @@ mod tests {
         }
     }
 
-    fn coordinated_paths(
-        name: &str,
-    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
-        let directory = std::env::temp_dir().join(format!(
-            "hermit-probe-lock-test-{}-{name}",
-            std::process::id()
-        ));
+    /// Attempt-local calibration: every
+    /// qualification measures for itself under the lock - a second
+    /// call runs its probe again instead of reusing the first
+    /// call's verdict, pass or refusal alike.
+    #[test]
+    fn every_qualification_measures_for_itself() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+        let directory =
+            std::env::temp_dir().join(format!("hermit-probe-attempt-local-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
-        (
-            directory.join("probe.lock"),
-            directory.join("probe.json"),
-            directory,
-        )
-    }
-
-    fn fake_report(cpu: usize) -> ProbeReport {
-        // SAFETY: XGETBV with ECX 0, as in `Layout::host`.
-        let xcr0 = unsafe { std::arch::x86_64::_xgetbv(0) };
-        ProbeReport {
-            cpu,
-            xcr0,
-            cases: expected_case_count(xcr0),
-            cells: 0,
-            repetitions: MIN_REPETITIONS,
-            certified_pairs: 0,
-            forced_exit: false,
-            reload_bound: 0,
-            cpuid_min_cycles: 0,
-            calibration: "test".into(),
-            retried_references: 0,
-            retried_reloads: 0,
-            retried_exits: 0,
-            counter_reopens: 0,
+        let lock_path = directory.join("probe.lock");
+        let runs = AtomicUsize::new(0);
+        for _ in 0..2 {
+            let outcome = qualify_serialized(ProbeOptions::default(), &lock_path, |_| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Err("the interrupts-taken counter failed calibration: \
+                         counter disagreement: planted"
+                    .to_owned())
+            });
+            assert!(
+                matches!(&outcome, Err(reason) if is_decided_calibration_refusal(reason)),
+                "{outcome:?}"
+            );
         }
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            2,
+            "no verdict may stand in for measuring"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
-    /// A qualification that finds another process's probe already running
-    /// succeeds with that probe's published verdict instead of queueing
-    /// behind it until its caller gives up (dh-jqhfx): the synthetic
-    /// holder below still holds the lock when the waiter returns, and the
-    /// waiter's own probe never runs. Under a hypervisor nothing is
-    /// shared, so the waiter there queues and measures for itself; the
-    /// assertions cover whichever host this is.
+    /// Two initial misses, one holder and one waiter: the
+    /// holder stores its decided verdict under the lock, the
+    /// waiter's under-lock recheck finds it, and exactly ONE
+    /// probe run happens for both.
     #[test]
-    fn a_concurrent_qualification_reuses_the_first_probers_verdict() {
-        use std::sync::atomic::AtomicBool;
-        let (lock_path, verdict_path, directory) = coordinated_paths("reuse");
-        let hypervisor = std::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0;
-        let holder_verdict = verdict_path.clone();
-        let holder_lock = lock_path.clone();
-        let (held_tx, held_rx) = std::sync::mpsc::channel();
+    fn a_waiter_collapses_onto_the_holders_stored_verdict() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+        let directory =
+            std::env::temp_dir().join(format!("hermit-probe-collapse-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let lock_path = directory.join("probe.lock");
+        let stored = std::sync::Mutex::new(None::<Result<ProbeReport, ProbeRefusal>>);
+        let runs = AtomicUsize::new(0);
+        let run_once = |stored: &std::sync::Mutex<Option<Result<ProbeReport, ProbeRefusal>>>,
+                        runs: &AtomicUsize,
+                        lock_path: &std::path::Path| {
+            let recheck = || stored.lock().unwrap().clone();
+            let store = |_: Option<&MeasuredFacts>, result: &Result<ProbeReport, ProbeRefusal>| {
+                // A store that is NOT instant: it completes long
+                // after the waiter has queued on the lock, so a
+                // publish-after-unlock mutant lets the waiter's
+                // recheck miss and measure a second time.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                *stored.lock().unwrap() = Some(result.clone());
+            };
+            qualify_serialized_within(
+                ProbeOptions::default(),
+                lock_path,
+                std::time::Instant::now(),
+                CALIBRATION_BUDGET,
+                Some(&DecidedHooks {
+                    recheck: &recheck,
+                    store: &store,
+                    announce: &|| {},
+                }),
+                |_options| {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    ProbeOutcome {
+                        measured: None,
+                        result: Err("counter disagreement: planted decided".to_owned()),
+                    }
+                },
+            )
+        };
+        let (first, second) = std::thread::scope(|scope| {
+            let holder = scope.spawn(|| run_once(&stored, &runs, &lock_path));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let waiter = scope.spawn(|| run_once(&stored, &runs, &lock_path));
+            (holder.join().unwrap(), waiter.join().unwrap())
+        });
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "exactly one probe run");
+        assert_eq!(first, second);
+        assert!(matches!(&first, Err(why) if why.contains("planted decided")));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// A waiter cannot measure while a holder owns the probe lock,
+    /// and measures for itself once the holder releases: with no
+    /// decided hooks the lock serializes contention and never
+    /// hands over a verdict. The negative observation is the
+    /// absence of the waiter's entered signal within a bounded
+    /// receive, not a sleep-then-peek.
+    #[test]
+    fn a_waiter_measures_only_after_the_holder_releases_the_lock() {
+        let directory =
+            std::env::temp_dir().join(format!("hermit-probe-holder-waiter-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let lock_path = directory.join("probe.lock");
+        let holder = ProbeLock::acquire(&lock_path).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let waiter_path = lock_path.clone();
+        let waiter = std::thread::spawn(move || {
+            qualify_serialized(ProbeOptions::default(), &waiter_path, |_| {
+                entered_tx.send(()).unwrap();
+                Err("planted refusal".to_owned())
+            })
+        });
+        assert_eq!(
+            entered_rx.recv_timeout(std::time::Duration::from_millis(200)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "the waiter measured while the holder owned the lock"
+        );
+        drop(holder);
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the waiter measures once the holder releases");
+        let outcome = waiter.join().unwrap();
+        assert!(matches!(&outcome, Err(reason) if reason == "planted refusal"));
+        // The wait itself is bounded: a held lock refuses by name
+        // instead of queueing without bound.
+        let holder = ProbeLock::acquire(&lock_path).unwrap();
+        let refused = ProbeLock::acquire_within(&lock_path, std::time::Duration::from_millis(50))
+            .err()
+            .expect("a held lock past the bound refuses");
+        assert!(refused.contains("still held after"), "{refused}");
+        // A queueing event is load-dependent: it classifies as
+        // undecided, never as a decided refusal.
+        assert!(is_did_not_finish_refusal(&refused), "{refused}");
+        assert!(!is_decided_calibration_refusal(&refused), "{refused}");
+        drop(holder);
+        // Timeout-then-admitted: a holder that releases inside the
+        // bound lets the waiter in; only past the bound refuses.
+        let holder = ProbeLock::acquire(&lock_path).unwrap();
+        let (released_tx, released_rx) = std::sync::mpsc::channel::<()>();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(holder);
+            released_tx.send(()).unwrap();
+        });
+        let admitted = ProbeLock::acquire_within(&lock_path, std::time::Duration::from_secs(10));
+        assert!(admitted.is_ok(), "released inside the bound admits");
+        released_rx.recv().unwrap();
+        releaser.join().unwrap();
+        drop(admitted);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// A verdictless holder finishes holding the lock without
+    /// publishing any verdict: the waiter takes the lock, its
+    /// under-lock recheck still misses, it measures for itself,
+    /// publishes its decided verdict before the lock drops, and
+    /// the next waiter's recheck finds that verdict without a
+    /// second probe run (U39: main's
+    /// `a_concurrent_qualification_measures_after_a_verdictless_holder`,
+    /// 79d99eb3 mod.rs:1964, whose publish-for-the-next-waiter half
+    /// no other test at this head covers).
+    #[test]
+    fn a_concurrent_qualification_measures_and_publishes_after_a_verdictless_holder() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+        let directory =
+            std::env::temp_dir().join(format!("hermit-probe-verdictless-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let lock_path = directory.join("probe.lock");
+        let stored = std::sync::Mutex::new(None::<Result<ProbeReport, ProbeRefusal>>);
+        let runs = AtomicUsize::new(0);
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let holder_path = lock_path.clone();
         let holder = std::thread::spawn(move || {
-            let _lock = ProbeLock::acquire(&holder_lock).unwrap();
+            let _lock = ProbeLock::acquire(&holder_path).unwrap();
             held_tx.send(()).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(250));
-            let host = crate::host_qualification::HostKey::current();
-            crate::host_qualification::store(
-                &holder_verdict,
-                &host,
-                &format!("options={:?}", ProbeOptions::default()),
-                &SharedVerdict::Passed(fake_report(98765)),
-            );
-            std::thread::sleep(std::time::Duration::from_secs(2));
         });
         held_rx.recv().unwrap();
-        let ran = std::sync::Arc::new(AtomicBool::new(false));
-        let waiter_ran = ran.clone();
-        let started = std::time::Instant::now();
-        let report = qualify_coordinated(
-            ProbeOptions::default(),
-            &lock_path,
-            &verdict_path,
-            std::time::Duration::from_secs(30),
-            move |_| {
-                waiter_ran.store(true, Ordering::SeqCst);
-                Ok(fake_report(12345))
-            },
-        )
-        .unwrap();
-        if hypervisor {
-            assert_eq!(report.cpu, 12345, "under a hypervisor nothing is shared");
-            assert!(ran.load(Ordering::SeqCst));
-        } else {
-            assert_eq!(report.cpu, 98765, "the waiter reuses the holder's verdict");
-            assert!(!ran.load(Ordering::SeqCst), "the waiter's probe never ran");
-            assert!(
-                ProbeLock::try_acquire(&lock_path).unwrap().is_none(),
-                "the waiter returned while the holder still holds the lock"
-            );
-            assert!(started.elapsed() < std::time::Duration::from_secs(2));
-        }
+        let qualify_once = |stored: &std::sync::Mutex<
+            Option<Result<ProbeReport, ProbeRefusal>>,
+        >,
+                            runs: &AtomicUsize,
+                            lock_path: &std::path::Path| {
+            let recheck = || stored.lock().unwrap().clone();
+            let store = |_: Option<&MeasuredFacts>, result: &Result<ProbeReport, ProbeRefusal>| {
+                *stored.lock().unwrap() = Some(result.clone());
+            };
+            qualify_serialized_within(
+                ProbeOptions::default(),
+                lock_path,
+                std::time::Instant::now(),
+                CALIBRATION_BUDGET,
+                Some(&DecidedHooks {
+                    recheck: &recheck,
+                    store: &store,
+                    announce: &|| {},
+                }),
+                |_options| {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    ProbeOutcome {
+                        measured: None,
+                        result: Err("counter disagreement: planted decided".to_owned()),
+                    }
+                },
+            )
+        };
+        let waiter = qualify_once(&stored, &runs, &lock_path);
         holder.join().unwrap();
-        std::fs::remove_dir_all(&directory).ok();
-    }
-
-    /// The other concurrent outcome: the holder finishes without a
-    /// publishable verdict, so the waiter takes the lock, measures for
-    /// itself, and publishes for the next waiter.
-    #[test]
-    fn a_concurrent_qualification_measures_after_a_verdictless_holder() {
-        use std::sync::atomic::AtomicBool;
-        let (lock_path, verdict_path, directory) = coordinated_paths("measure");
-        let holder_lock = lock_path.clone();
-        let (held_tx, held_rx) = std::sync::mpsc::channel();
-        let holder = std::thread::spawn(move || {
-            let _lock = ProbeLock::acquire(&holder_lock).unwrap();
-            held_tx.send(()).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(250));
-        });
-        held_rx.recv().unwrap();
-        let ran = std::sync::Arc::new(AtomicBool::new(false));
-        let waiter_ran = ran.clone();
-        let report = qualify_coordinated(
-            ProbeOptions::default(),
-            &lock_path,
-            &verdict_path,
-            std::time::Duration::from_secs(30),
-            move |_| {
-                waiter_ran.store(true, Ordering::SeqCst);
-                Ok(fake_report(12345))
-            },
-        )
-        .unwrap();
-        assert_eq!(report.cpu, 12345);
-        assert!(ran.load(Ordering::SeqCst), "the waiter measured for itself");
-        holder.join().unwrap();
-        let hypervisor = std::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0;
-        if !hypervisor {
-            let published: Option<SharedVerdict> = crate::host_qualification::load(
-                &verdict_path,
-                &crate::host_qualification::HostKey::current(),
-                &format!("options={:?}", ProbeOptions::default()),
-            );
-            assert_eq!(published, Some(SharedVerdict::Passed(fake_report(12345))));
-        }
-        std::fs::remove_dir_all(&directory).ok();
-    }
-
-    /// A shared verdict that is not one this host's probe would produce
-    /// (here its XCR0 disagrees with the XCR0 this process reads) is
-    /// ignored: the waiter measures for itself instead of reusing it.
-    #[test]
-    fn a_mismatched_shared_verdict_is_ignored() {
-        use std::sync::atomic::AtomicBool;
-        let (lock_path, verdict_path, directory) = coordinated_paths("mismatch");
-        let mut mismatched = fake_report(98765);
-        mismatched.xcr0 ^= 1 << PKRU_COMPONENT;
-        crate::host_qualification::store(
-            &verdict_path,
-            &crate::host_qualification::HostKey::current(),
-            &format!("options={:?}", ProbeOptions::default()),
-            &SharedVerdict::Passed(mismatched),
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "the waiter measured for itself after the verdictless holder"
         );
-        let ran = std::sync::Arc::new(AtomicBool::new(false));
-        let waiter_ran = ran.clone();
-        let report = qualify_coordinated(
-            ProbeOptions::default(),
-            &lock_path,
-            &verdict_path,
-            std::time::Duration::from_secs(30),
-            move |_| {
-                waiter_ran.store(true, Ordering::SeqCst);
-                Ok(fake_report(12345))
-            },
-        )
-        .unwrap();
-        assert_eq!(report.cpu, 12345, "the mismatched verdict was not reused");
-        assert!(ran.load(Ordering::SeqCst), "the waiter measured for itself");
-        std::fs::remove_dir_all(&directory).ok();
-    }
-
-    /// A fresh shared refusal is the waiter's outcome without its probe
-    /// running, so a loop of Hermit processes pays one refusal per
-    /// REFUSAL_REUSE instead of one per process. Under a hypervisor
-    /// nothing is shared and the waiter measures.
-    #[test]
-    fn a_fresh_shared_refusal_is_reused_without_measuring() {
-        use std::sync::atomic::AtomicBool;
-        let (lock_path, verdict_path, directory) = coordinated_paths("refused");
-        crate::host_qualification::store(
-            &verdict_path,
-            &crate::host_qualification::HostKey::current(),
-            &format!("options={:?}", ProbeOptions::default()),
-            &SharedVerdict::Refused {
-                reason: "synthetic refusal".into(),
-                at_boottime_secs: boottime_now_secs(),
-            },
+        assert!(
+            matches!(&waiter, Err(why) if why.contains("planted decided")),
+            "{waiter:?}"
         );
-        let ran = std::sync::Arc::new(AtomicBool::new(false));
-        let waiter_ran = ran.clone();
-        let outcome = qualify_coordinated(
-            ProbeOptions::default(),
-            &lock_path,
-            &verdict_path,
-            std::time::Duration::from_secs(30),
-            move |_| {
-                waiter_ran.store(true, Ordering::SeqCst);
-                Ok(fake_report(12345))
-            },
+        assert_eq!(
+            stored.lock().unwrap().clone(),
+            Some(waiter.clone()),
+            "the waiter published its decided verdict before the lock dropped"
         );
-        let hypervisor = std::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0;
-        if hypervisor {
-            assert_eq!(outcome.unwrap().cpu, 12345);
-            assert!(ran.load(Ordering::SeqCst));
-        } else {
-            let refusal = outcome.unwrap_err();
-            assert!(
-                refusal.starts_with("synthetic refusal (reused refusal:"),
-                "a reused refusal is marked as measured elsewhere: {refusal}"
-            );
-            assert!(!ran.load(Ordering::SeqCst), "the waiter's probe never ran");
-        }
-        std::fs::remove_dir_all(&directory).ok();
-    }
-
-    /// A refusal older than REFUSAL_REUSE is stale: the waiter measures
-    /// for itself (and here passes), because a transient refusal must
-    /// not keep x86-64-v3 off a host that has recovered.
-    #[test]
-    fn a_stale_shared_refusal_is_ignored() {
-        use std::sync::atomic::AtomicBool;
-        let (lock_path, verdict_path, directory) = coordinated_paths("stale-refusal");
-        crate::host_qualification::store(
-            &verdict_path,
-            &crate::host_qualification::HostKey::current(),
-            &format!("options={:?}", ProbeOptions::default()),
-            &SharedVerdict::Refused {
-                reason: "synthetic old refusal".into(),
-                at_boottime_secs: boottime_now_secs().saturating_sub(REFUSAL_REUSE.as_secs() + 60),
-            },
+        let next = qualify_once(&stored, &runs, &lock_path);
+        assert_eq!(next, waiter, "the next waiter reuses the published verdict");
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "no second probe run for the next waiter"
         );
-        let ran = std::sync::Arc::new(AtomicBool::new(false));
-        let waiter_ran = ran.clone();
-        let report = qualify_coordinated(
-            ProbeOptions::default(),
-            &lock_path,
-            &verdict_path,
-            std::time::Duration::from_secs(30),
-            move |_| {
-                waiter_ran.store(true, Ordering::SeqCst);
-                Ok(fake_report(12345))
-            },
-        )
-        .unwrap();
-        assert_eq!(report.cpu, 12345, "the stale refusal was not reused");
-        assert!(ran.load(Ordering::SeqCst), "the waiter measured for itself");
-        std::fs::remove_dir_all(&directory).ok();
-    }
-
-    /// A holder whose probe refuses publishes that refusal, stamped
-    /// now, so the next process reuses it instead of measuring again.
-    #[test]
-    fn a_refusing_holder_publishes_its_refusal() {
-        let (lock_path, verdict_path, directory) = coordinated_paths("publish-refusal");
-        let outcome = qualify_coordinated(
-            ProbeOptions::default(),
-            &lock_path,
-            &verdict_path,
-            std::time::Duration::from_secs(30),
-            |_| Err("synthetic refusal".to_owned()),
-        );
-        assert_eq!(outcome.unwrap_err(), "synthetic refusal");
-        let hypervisor = std::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0;
-        if !hypervisor {
-            let published: Option<SharedVerdict> = crate::host_qualification::load(
-                &verdict_path,
-                &crate::host_qualification::HostKey::current(),
-                &format!("options={:?}", ProbeOptions::default()),
-            );
-            match published {
-                Some(SharedVerdict::Refused {
-                    reason,
-                    at_boottime_secs,
-                }) => {
-                    assert_eq!(reason, "synthetic refusal");
-                    assert!(
-                        boottime_now_secs().saturating_sub(at_boottime_secs)
-                            < REFUSAL_REUSE.as_secs(),
-                        "the published refusal is stamped fresh"
-                    );
-                }
-                other => panic!("expected a published refusal, got {other:?}"),
-            }
-        }
-        std::fs::remove_dir_all(&directory).ok();
-    }
-
-    /// A zero boottime stamp or reading, and a stamp ahead of the
-    /// reader's clock, have no age: with a persistently unreadable
-    /// clock a saturating subtraction would reuse the first refusal
-    /// until reboot, and a stamp from another time namespace must
-    /// not read as fresh either. Known in-range stamps age.
-    #[test]
-    fn a_zero_boottime_stamp_or_reading_has_no_age() {
-        assert_eq!(refusal_age(0, 0), None);
-        assert_eq!(refusal_age(0, 5000), None);
-        assert_eq!(refusal_age(5000, 0), None);
-        assert_eq!(refusal_age(5030, 5000), None, "a future stamp is stale");
-        assert_eq!(refusal_age(5000, 5030), Some(30));
-        assert_eq!(refusal_age(5000, 5000), Some(0));
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     /// The cooperative wall deadline the matrix, trials and calibration
@@ -2648,13 +3545,470 @@ mod tests {
         assert!(refusal.contains("did not finish"), "{refusal}");
     }
 
+    /// The overall calibration budget ends rotation with the named
+    /// did-not-finish well before the smallest caller wall could
+    /// kill the run unnamed: caller walls are 60 s
+    /// (command_strict_verify), the 120 s cli launch and test
+    /// deadlines and the 180 s nextest backstop, and one clock
+    /// bounds wait + calibration + matrix by this budget.
+    #[test]
+    fn decided_classification_needs_the_marker_at_the_lead() {
+        // The bare verdict text and the wrapped refusal lead agree.
+        assert!(is_decided_calibration_refusal(
+            "counter disagreement: the counter saw 312 interrupts"
+        ));
+        assert!(is_decided_calibration_refusal(
+            "the interrupts-taken counter failed calibration: \
+             counter disagreement: the counter saw 312 interrupts"
+        ));
+        // A mention later in the string is not the marker: the old
+        // contains() rule classified these decided, the harness
+        // leading-prefix rule never did.
+        assert!(!is_decided_calibration_refusal(
+            "the probe thread panicked while reporting counter disagreement: x"
+        ));
+        assert!(!is_decided_calibration_refusal(
+            "the interrupts-taken counter failed calibration: \
+             it did not finish (no counter disagreement: was decided)"
+        ));
+        // A did-not-finish calibration sentence is never decided.
+        assert!(!is_decided_calibration_refusal(
+            "the interrupts-taken counter failed calibration: \
+             calibration did not finish within 30 seconds"
+        ));
+    }
+
+    #[test]
+    fn refusal_reuse_binds_signatures_not_core_ids() {
+        // The equivalence key is built only from the actual
+        // signature and microcode: two different CPU numbers
+        // with those same facts are one identity, while a
+        // different signature or microcode is another.
+        let one = cpu_identity_from("Vendor family 0x6 model 0x1 stepping 0x2", "0x10");
+        let another_cpu = cpu_identity_from("Vendor family 0x6 model 0x1 stepping 0x2", "0x10");
+        assert_eq!(one, another_cpu);
+        assert!(!one.contains("core="), "{one}");
+        assert_ne!(
+            one,
+            cpu_identity_from("Vendor family 0x6 model 0x2 stepping 0x2", "0x10")
+        );
+        assert_ne!(
+            one,
+            cpu_identity_from("Vendor family 0x6 model 0x1 stepping 0x2", "0x11")
+        );
+    }
+
+    #[test]
+    fn known_absence_requires_a_mounted_sysfs() {
+        // Present parent on sysfs: known absent.
+        assert!(interface_known_absent(Some(SYSFS_MAGIC)));
+        assert!(livepatch_absent_known(false, Some(SYSFS_MAGIC)));
+        // Masked /sys (parent on another filesystem, or no
+        // statfs at all): unknown, never known-absent.
+        assert!(!interface_known_absent(Some(0x794c_7630)));
+        assert!(!interface_known_absent(None));
+        assert!(!livepatch_absent_known(false, None));
+        // A set livepatch taint with the directory absent is
+        // contradictory: unknown, even on sysfs.
+        assert!(!livepatch_absent_known(true, Some(SYSFS_MAGIC)));
+    }
+
+    #[test]
+    fn live_key_fact_producers_return_keyable_state() {
+        // The producers themselves, not only planted facts:
+        // each either yields its keyed form or fails closed as
+        // unknown (None), never a substitute value.
+        if let Some(pkru) = init_pkru_observed() {
+            assert!(
+                pkru.starts_with("pkru:"),
+                "unexpected pkru observation {pkru}"
+            );
+        }
+        if let Some(state) = livepatch_state() {
+            assert!(state.contains("init_pkru=pkru:"), "{state}");
+            assert!(state.contains("livepatch_taint="), "{state}");
+        }
+        if let Some(state) = nohz_full_state() {
+            assert!(state.starts_with("nohz="), "{state}");
+        }
+        assert_eq!(expected_cell_count(0x2ff, 2), 24);
+        assert_eq!(expected_cell_count(0x07, 2), 12);
+        assert_eq!(expected_cell_count(0x2ff, usize::MAX), usize::MAX);
+    }
+
+    #[test]
+    fn unknown_key_inputs_are_not_usable_facts() {
+        assert_eq!(parse_cpu_list_checked(""), Some(Vec::new()));
+        assert_eq!(parse_cpu_list_checked("1-3,8"), Some(vec![1, 2, 3, 8]));
+        assert_eq!(parse_cpu_list_checked("3-1"), None);
+        assert_eq!(parse_cpu_list_checked("1,,2"), None);
+        assert_eq!(parse_cpu_list_checked("x"), None);
+        // The usable gate itself: fully observed facts are
+        // usable, and any one unknown input is not.
+        let base = DecidedKeyFacts {
+            xcr0: 0x2ff,
+            repetitions: 4096,
+            forced_exit: None,
+            cpuid_facts: "planted cpuid".to_owned(),
+            livepatch: Some("planted livepatch".to_owned()),
+            nohz_full: Some("planted nohz".to_owned()),
+            perf_opens: true,
+        };
+        assert!(base.usable());
+        assert!(
+            !DecidedKeyFacts {
+                livepatch: None,
+                ..base.clone()
+            }
+            .usable()
+        );
+        assert!(
+            !DecidedKeyFacts {
+                nohz_full: None,
+                ..base.clone()
+            }
+            .usable()
+        );
+        assert!(
+            !DecidedKeyFacts {
+                perf_opens: false,
+                ..base
+            }
+            .usable()
+        );
+    }
+
+    /// Two processors differing only in processor number and
+    /// core id spell one signature: the identity is the CPU
+    /// signature and microcode, never its core id. A block
+    /// missing a required field makes the whole map unknown.
+    #[test]
+    fn cpuinfo_signatures_ignore_core_identity_fields() {
+        let text = "processor\t: 0\nvendor_id\t: Vendor\ncpu family\t: 6\nmodel\t\t: 1\nstepping\t: 2\ncore id\t\t: 0\nphysical id\t: 0\n\nprocessor\t: 1\nvendor_id\t: Vendor\ncpu family\t: 6\nmodel\t\t: 1\nstepping\t: 2\ncore id\t\t: 7\nphysical id\t: 1\n";
+        let signatures = cpu_signatures_from_cpuinfo(text).expect("fixture parses");
+        assert_eq!(signatures.len(), 2);
+        assert_eq!(signatures[&0], signatures[&1]);
+        assert_eq!(
+            cpu_identity_from(&signatures[&0], "0x10"),
+            cpu_identity_from(&signatures[&1], "0x10")
+        );
+        let missing_stepping =
+            "processor\t: 0\nvendor_id\t: Vendor\ncpu family\t: 6\nmodel\t\t: 1\n";
+        assert_eq!(cpu_signatures_from_cpuinfo(missing_stepping), None);
+    }
+
+    /// The init_pkru observation: no OSPKE is the explicit n/a
+    /// state (and the read never runs); a spawn failure is
+    /// unknown, never a constant.
+    #[test]
+    fn init_pkru_spawn_failure_is_unknown_never_a_constant() {
+        assert_eq!(
+            init_pkru_observed_with(false, &|| panic!("read PKRU without OSPKE")),
+            Some("pkru:n/a (no OSPKE)".to_owned())
+        );
+        assert_eq!(init_pkru_observed_with(true, &|| None), None);
+        assert_eq!(
+            init_pkru_observed_with(true, &|| Some(0x5555_5554)),
+            Some("pkru:0x55555554".to_owned())
+        );
+    }
+
+    /// Key facts are read on the CPU they name: the read spawns
+    /// its own pinned thread, and a CPU that cannot be pinned
+    /// yields unknown facts, never facts read elsewhere.
+    #[test]
+    fn decided_key_facts_on_reads_on_the_named_cpu() {
+        // CPU_SETSIZE - 1: in bounds for CPU_SET, but no host
+        // this test runs on has that CPU to pin to.
+        let unknown = decided_key_facts_on(1023, &ProbeOptions::default());
+        assert!(!unknown.usable(), "facts for an unpinnable CPU were usable");
+        assert_eq!(unknown.xcr0, 0);
+        if let Some(cpu) = candidate_cpu() {
+            let facts = decided_key_facts_on(cpu, &ProbeOptions::default());
+            assert_ne!(facts.xcr0, 0);
+            assert_eq!(facts.xcr0, {
+                // SAFETY: XGETBV with ECX 0, as in Layout::host.
+                unsafe { std::arch::x86_64::_xgetbv(0) }
+            });
+        }
+    }
+
+    /// Every key fact changes the key: mutating any one field
+    /// of the planted facts changes the inputs string, so a
+    /// dropped component in the builder turns this red.
+    #[test]
+    fn every_key_fact_changes_the_decided_inputs() {
+        let base = DecidedKeyFacts {
+            xcr0: 0x2ff,
+            repetitions: 4096,
+            forced_exit: None,
+            cpuid_facts: "planted cpuid".to_owned(),
+            livepatch: Some("planted livepatch".to_owned()),
+            nohz_full: Some("planted nohz".to_owned()),
+            perf_opens: true,
+        };
+        let base_inputs = decided_cache_inputs_from(&base);
+        let variants = [
+            DecidedKeyFacts {
+                xcr0: 0x2e7,
+                ..base.clone()
+            },
+            DecidedKeyFacts {
+                repetitions: 8192,
+                ..base.clone()
+            },
+            DecidedKeyFacts {
+                forced_exit: Some(true),
+                ..base.clone()
+            },
+            DecidedKeyFacts {
+                cpuid_facts: "other cpuid".to_owned(),
+                ..base.clone()
+            },
+            DecidedKeyFacts {
+                livepatch: Some("other livepatch".to_owned()),
+                ..base.clone()
+            },
+            DecidedKeyFacts {
+                nohz_full: Some("other nohz".to_owned()),
+                ..base.clone()
+            },
+            DecidedKeyFacts {
+                livepatch: None,
+                ..base.clone()
+            },
+            DecidedKeyFacts {
+                nohz_full: None,
+                ..base.clone()
+            },
+            DecidedKeyFacts {
+                perf_opens: false,
+                ..base.clone()
+            },
+        ];
+        for variant in &variants {
+            assert_ne!(decided_cache_inputs_from(variant), base_inputs);
+        }
+    }
+
+    /// Every real did-not-finish producer's own output classifies
+    /// as undecided through the one exported marker: the probe
+    /// deadline text, the calibration budget text (the same
+    /// producer at the 30 s bound) and the calibration loop's
+    /// did-not-finish builder. Changing a producer's text without
+    /// the constant fails here.
+    #[test]
+    fn every_did_not_finish_producer_classifies_as_undecided() {
+        let started = std::time::Instant::now() - std::time::Duration::from_secs(61);
+        for bound in [
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(57),
+        ] {
+            let refusal = check_probe_deadline(started, bound).unwrap_err();
+            assert!(
+                is_did_not_finish_refusal(&refusal),
+                "deadline producer: {refusal}"
+            );
+            assert!(!is_decided_calibration_refusal(&refusal), "{refusal}");
+        }
+        let outcome = calibrate_with(
+            0,
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(60),
+            CALIBRATION_SPIN,
+            |_| Ok((MeasuredWindow::Wrapped, None)),
+        );
+        let Err(CalibrationFailure::DidNotFinish(why)) = outcome else {
+            panic!("all-wrapped calibration must not decide: {outcome:?}");
+        };
+        assert!(is_did_not_finish_refusal(&why), "builder producer: {why}");
+        assert!(!is_decided_calibration_refusal(&why), "{why}");
+        // The other load-dependent producers, called directly:
+        // inconclusive trials and counter reopenings exhausted.
+        for text in [
+            inconclusive_refusal(Mode::Reload, MAX_ATTEMPTS),
+            unreliable_refusal("the counter lost coverage", MAX_COUNTER_REOPENS),
+        ] {
+            assert!(is_did_not_finish_refusal(&text), "{text}");
+            assert!(!is_decided_calibration_refusal(&text), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_calibration_budget_ends_rotation_before_any_case_bound() {
+        // The smallest caller wall is 60 s (command_strict_verify;
+        // cli launch and test deadlines are 120 s, nextest's
+        // backstop 180 s): the one total clock - lock wait,
+        // calibration and matrix, retry included - stays inside
+        // it with launch margin.
+        assert!(CALIBRATION_BUDGET < std::time::Duration::from_secs(60));
+        assert!(CALIBRATION_BUDGET < PROBE_WALL_DEADLINE);
+        assert!(rotation_continues(
+            std::time::Duration::from_secs(29),
+            CALIBRATION_BUDGET
+        ));
+        assert!(!rotation_continues(
+            std::time::Duration::from_secs(31),
+            CALIBRATION_BUDGET
+        ));
+        let started = std::time::Instant::now() - std::time::Duration::from_secs(31);
+        let refusal = check_probe_deadline(started, CALIBRATION_BUDGET).unwrap_err();
+        assert!(
+            refusal.contains("did not finish within 30 seconds"),
+            "{refusal}"
+        );
+    }
+
+    /// The required abandonment traces: the
+    /// abandonment decision sits on the common post-attempt path
+    /// counting discarded (wrapped) windows, with `>=`, so a wrap
+    /// can neither skip nor defer it. The pre-fix check was a
+    /// one-shot `attempt + 1 == 20` placed after the wrapped
+    /// window's `continue`: a wrapped 20th window disabled it for
+    /// that CPU entirely.
+    #[test]
+    fn abandonment_fires_when_the_twentieth_window_wraps() {
+        // Attempts 1..19 recorded, none near-exclusive: not yet.
+        for attempts in 1..CALIBRATION_ABANDON_WINDOWS {
+            assert!(!abandon_after(attempts, 0, 0), "attempts={attempts}");
+        }
+        // Attempt 20 wraps (no window recorded): fires at once,
+        // on the sums the 19 recorded windows produced.
+        assert!(abandon_after(CALIBRATION_ABANDON_WINDOWS, 0, 0));
+        // Either sum condition alone fires; deciding windows do not.
+        assert!(abandon_after(CALIBRATION_ABANDON_WINDOWS, 1, 1));
+        assert!(abandon_after(CALIBRATION_ABANDON_WINDOWS, 5, 0));
+        assert!(!abandon_after(CALIBRATION_ABANDON_WINDOWS, 5, 1));
+    }
+
+    #[test]
+    fn repeated_wrapped_windows_cannot_burn_the_rotation_budget() {
+        // Every window from the 20th on wraps: abandonment must
+        // already have fired at the 20th attempt, so no later
+        // attempt is ever reached with these sums; the decision
+        // stays fired for every attempt at or past the count.
+        for attempts in CALIBRATION_ABANDON_WINDOWS..=CALIBRATION_ATTEMPTS {
+            assert!(abandon_after(attempts, 0, 0), "attempts={attempts}");
+        }
+        // A CPU that produced deciding windows is never abandoned,
+        // however many later windows wrap.
+        for attempts in CALIBRATION_ABANDON_WINDOWS..=CALIBRATION_ATTEMPTS {
+            assert!(!abandon_after(attempts, 5, 1), "attempts={attempts}");
+        }
+    }
+
+    fn planted_window(share: f64, outside: f64) -> irq_counter::CalibrationWindow {
+        irq_counter::CalibrationWindow {
+            counter: 70,
+            local_timer: 70,
+            cpu_total: 77,
+            runtime_us: (70_000.0 * share) as u64,
+            wall_us: 70_000,
+            outside,
+            cpu_busy: true,
+            migrated: false,
+        }
+    }
+
+    /// The loop itself, through its injected source: 19 deciding-
+    /// nothing windows then a wrapped 20th ends the CPU at exactly
+    /// 20 attempts. Deleting the loop's abandon_after call makes
+    /// this run to the full attempt budget instead.
+    #[test]
+    fn calibrate_abandons_at_twenty_when_the_twentieth_wraps() {
+        let calls = std::cell::Cell::new(0usize);
+        let outcome = calibrate_with(
+            0,
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(60),
+            CALIBRATION_SPIN,
+            |_| {
+                calls.set(calls.get() + 1);
+                Ok((
+                    if calls.get() == CALIBRATION_ABANDON_WINDOWS {
+                        MeasuredWindow::Wrapped
+                    } else {
+                        MeasuredWindow::Made(planted_window(0.40, 0.0))
+                    },
+                    None,
+                ))
+            },
+        );
+        assert_eq!(calls.get(), CALIBRATION_ABANDON_WINDOWS);
+        assert!(
+            matches!(outcome, Err(CalibrationFailure::DidNotFinish(_))),
+            "{outcome:?}"
+        );
+    }
+
+    /// Every window wraps: abandonment still fires at the 20th
+    /// attempt, so wrapped windows cannot burn the budget the
+    /// caller's rotation needs.
+    #[test]
+    fn calibrate_abandons_at_twenty_under_repeated_wraps() {
+        let calls = std::cell::Cell::new(0usize);
+        let outcome = calibrate_with(
+            0,
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(60),
+            CALIBRATION_SPIN,
+            |_| {
+                calls.set(calls.get() + 1);
+                Ok((MeasuredWindow::Wrapped, None))
+            },
+        );
+        assert_eq!(calls.get(), CALIBRATION_ABANDON_WINDOWS);
+        assert!(
+            matches!(outcome, Err(CalibrationFailure::DidNotFinish(_))),
+            "{outcome:?}"
+        );
+    }
+
+    /// A window discarded for read share doubles the next spin:
+    /// the loop compares the discard count from BEFORE the window
+    /// was recorded. Taking it after the recompute (the delta
+    /// regression) leaves the spin unchanged here.
+    #[test]
+    fn calibrate_doubles_the_spin_after_a_read_share_discard() {
+        let spins = std::cell::RefCell::new(Vec::new());
+        let outcome = calibrate_with(
+            0,
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(60),
+            CALIBRATION_SPIN,
+            |spin| {
+                spins.borrow_mut().push(spin);
+                Ok((
+                    if spins.borrow().len() == 1 {
+                        MeasuredWindow::Made(planted_window(0.90, 0.5))
+                    } else {
+                        MeasuredWindow::Made(planted_window(0.40, 0.0))
+                    },
+                    None,
+                ))
+            },
+        );
+        assert!(
+            matches!(outcome, Err(CalibrationFailure::DidNotFinish(_))),
+            "{outcome:?}"
+        );
+        let spins = spins.borrow();
+        assert_eq!(spins.len(), CALIBRATION_ABANDON_WINDOWS);
+        assert_eq!(spins[1], spins[0] * 2, "spins: {spins:?}");
+    }
+
     /// At its predictable shared-directory path the probe lock follows
     /// neither a planted link nor a planted FIFO: both refuse promptly
     /// instead of locking whatever they name or blocking on the FIFO.
     #[test]
     fn the_probe_lock_refuses_a_link_or_fifo_instead_of_a_regular_file() {
         use std::os::unix::ffi::OsStrExt;
-        let (lock_path, _verdict_path, directory) = coordinated_paths("hardened");
+        let directory = std::env::temp_dir().join(format!(
+            "hermit-probe-lock-test-{}-hardened",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let lock_path = directory.join("probe.lock");
         let target = directory.join("elsewhere.lock");
         std::fs::write(&target, b"").unwrap();
         std::os::unix::fs::symlink(&target, &lock_path).unwrap();
@@ -2681,25 +4035,37 @@ mod tests {
         assert!(pkru_usable(0x207, false).is_err());
     }
 
-    /// Clean spins sum their counts, and the outside share is weighted by each
-    /// spin's interrupts, not averaged per spin.
     #[test]
-    fn calibration_spins_are_summed_with_interrupt_weighted_outside_time() {
-        let mut sum = CalibrationSum::default();
-        assert_eq!(sum.outside(), 0.0);
-        let kernel = |local_timer, total| irq_counter::CpuInterrupts { local_timer, total };
-        sum.add(60, kernel(64, 70), 0.1);
-        sum.add(130, kernel(132, 140), 0.0);
-        assert_eq!(sum.counter, 190);
-        assert_eq!(sum.kernel.local_timer, 196);
-        assert_eq!(sum.kernel.total, 210);
-        // 7 of 210 interrupts fell outside: 1/30, where a per-spin mean would
-        // give 1/20.
-        assert!(
-            (sum.outside() - 7.0 / 210.0).abs() < 1e-12,
-            "{}",
-            sum.outside()
-        );
+    fn busy_throughout_decides_both_branches() {
+        let min = JIFFY_IDLE_MIN_WINDOW.as_micros() as u64;
+        // Exact cpuidle: busy only where neither time nor entries moved.
+        assert!(cpu_busy_throughout(Some((Some(0), Some(0))), None, 1));
+        assert!(!cpu_busy_throughout(Some((Some(1), Some(0))), None, min));
+        assert!(!cpu_busy_throughout(Some((Some(0), Some(1))), None, min));
+        assert!(!cpu_busy_throughout(Some((None, Some(0))), Some(0), min));
+        // Jiffy fallback: zero idle ticks over a long-enough window.
+        assert!(cpu_busy_throughout(None, Some(0), min));
+        assert!(!cpu_busy_throughout(None, Some(0), min - 1));
+        assert!(!cpu_busy_throughout(None, Some(1), min));
+        assert!(!cpu_busy_throughout(None, None, min));
+    }
+
+    #[test]
+    fn cpu_lists_parse_for_nohz_membership() {
+        assert!(cpu_in_list("2,160", 160));
+        assert!(cpu_in_list("1-3,8", 2));
+        assert!(!cpu_in_list("1-3,8", 4));
+        assert!(!cpu_in_list("", 0));
+        assert!(!cpu_in_list("(null)", 0));
+    }
+
+    #[test]
+    fn cpu_idle_jiffies_reads_the_cpus_own_line() {
+        let text = "cpu  1 2 3 40 5 6 7 8\ncpu0 1 2 3 40 5 6 7 8\ncpu12 1 2 3 400 50 6 7 8\n";
+        assert_eq!(cpu_idle_jiffies(text, 0), Some(45));
+        assert_eq!(cpu_idle_jiffies(text, 12), Some(450));
+        assert_eq!(cpu_idle_jiffies(text, 3), None);
+        assert_eq!(cpu_idle_jiffies("", 0), None);
     }
 
     /// RDPKRU. Safety: CR4.PKE must be set (CPUID.7.0:ECX.OSPKE).
@@ -2963,13 +4329,61 @@ mod tests {
         let before = proc_stat(&[(1, 0, 0), (2, 0, 0), (40, 0, 0), (41, 0, 0)]);
         // CPUs 1 and 2 busy, 40 and 41 idle: the lowest idle one, 40.
         let after = proc_stat(&[(1, 10, 0), (2, 9, 1), (40, 0, 10), (41, 0, 10)]);
-        assert_eq!(choose_probe_cpu(&[1, 2, 40, 41], &before, &after), Some(40));
+        assert_eq!(
+            choose_probe_cpu(&[1, 2, 40, 41], &before, &after, &[]),
+            Some(40)
+        );
         // Every CPU at least partly busy: the idlest, the lower on a tie.
         let after = proc_stat(&[(1, 10, 0), (2, 5, 5), (40, 2, 8), (41, 2, 8)]);
-        assert_eq!(choose_probe_cpu(&[1, 2, 40, 41], &before, &after), Some(40));
+        assert_eq!(
+            choose_probe_cpu(&[1, 2, 40, 41], &before, &after, &[]),
+            Some(40)
+        );
         // Only allowed CPUs are considered.
-        assert_eq!(choose_probe_cpu(&[1, 2], &before, &after), Some(2));
-        assert_eq!(choose_probe_cpu(&[], &before, &after), None);
+        assert_eq!(choose_probe_cpu(&[1, 2], &before, &after, &[]), Some(2));
+        assert_eq!(choose_probe_cpu(&[], &before, &after, &[]), None);
+    }
+
+    #[test]
+    fn affinity_collapses_after_a_pin_but_the_pre_pin_set_rotates() {
+        // The R1 trap itself, on a spawned thread (the test
+        // process's own affinity is untouched): after pinning,
+        // allowed_cpus() sees only the pinned CPU, while the set
+        // read before the pin still offers another candidate.
+        // The premise needs two allowed CPUs (one to pin, one to
+        // rotate to): assert it by name rather than passing
+        // silently on a one-CPU host.
+        let before = allowed_cpus().expect("affinity readable");
+        assert!(
+            before.len() >= 2,
+            "rotation premise needs at least 2 allowed CPUs, host offers {before:?}"
+        );
+        let first = before[0];
+        let handle = std::thread::spawn(move || {
+            pin_to(first).expect("pin succeeds");
+            allowed_cpus().expect("affinity readable after pin")
+        });
+        let after = handle.join().expect("pin thread panicked");
+        assert_eq!(after, vec![first], "post-pin affinity collapses");
+        assert!(
+            !rotation_candidates(&before, &[first]).is_empty(),
+            "the pre-pin set still offers another CPU"
+        );
+    }
+
+    #[test]
+    fn rotation_sees_the_other_cpus_after_a_pin() {
+        // The allowed set is read once before any pin; excluding
+        // the tried ones from THAT set (not from a re-read of the
+        // pinned thread's affinity) is what lets rotation reach
+        // the other CPUs at all.
+        assert_eq!(rotation_candidates(&[2, 160], &[2]), vec![160]);
+        assert_eq!(rotation_candidates(&[2, 160], &[]), vec![2, 160]);
+        assert_eq!(
+            rotation_candidates(&[2, 160], &[2, 160]),
+            Vec::<usize>::new()
+        );
+        assert_eq!(rotation_candidates(&[2, 160], &[3]), vec![2, 160]);
     }
 
     #[test]
@@ -3433,23 +4847,26 @@ mod tests {
         }
     }
 
-    fn calibration_sum() -> CalibrationSum {
-        CalibrationSum {
-            counter: 200,
-            kernel: irq_counter::CpuInterrupts {
-                local_timer: 200,
-                total: 210,
-            },
-            outside_interrupts: 0.0,
-        }
+    fn calibration_sum() -> irq_counter::CalibrationSums {
+        let mut sums = irq_counter::CalibrationSums::default();
+        sums.counter = 200;
+        sums.timer_expected = 200.0;
+        sums.timer_total = 200;
+        sums.counter_near = 200;
+        sums.total_near = 210;
+        sums.timer_near_expected = 200.0;
+        sums
     }
 
     fn cached_calibration() -> CachedCalibration {
         CachedCalibration {
             counter: 200,
-            local_timer: 200,
-            total: 210,
-            outside_interrupts: 0.0,
+            timer_expected: 200.0,
+            timer_total: 200,
+            counter_near: 200,
+            total_near: 210,
+            timer_near_expected: 200.0,
+            outside: 0.0,
             cpu: 3,
         }
     }

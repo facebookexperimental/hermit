@@ -548,9 +548,17 @@ fn proc_self_stat_is_deterministic() {
         let comm_end = text.rfind(") ").expect("stat has no comm terminator");
         let fields = text[comm_end + 2..].split_whitespace().collect::<Vec<_>>();
         assert!(fields.len() >= 50, "stat has too few fields");
-        for field in [10, 11, 12, 13, 21, 22, 24, 39, 42, 43, 44] {
+        for field in [10, 11, 12, 13, 21, 24, 39, 42, 43, 44] {
             assert_eq!(fields[field - 3], "0", "stat field {field} is volatile");
         }
+        // The start time (field 22) is the task's creation in clock ticks
+        // since the virtual boot, which is the epoch less the 120-second
+        // uptime offset: `cat`, the run's first task, starts at the epoch.
+        assert_eq!(
+            fields[22 - 3],
+            "12000",
+            "stat field 22 is the start since the virtual boot"
+        );
         // The CPU times (14-17) are Detcore's CPU accounting, the same in
         // every run, which the comparison of the runs checks.
         for field in 14..=17 {
@@ -598,6 +606,278 @@ fn proc_self_cgroup_reads_as_the_root_cgroup() {
             );
         }
     });
+}
+
+/// A process's `uid_map` and `gid_map`, through the process's and the
+/// thread's directory, map the container namespace's root to root, `0 0 1`,
+/// whoever runs Hermit: the kernel's showed that user's uid and gid, `0 <uid>
+/// 1` (https://github.com/facebookexperimental/hermit/issues/439). Still one
+/// id mapped, not the initial namespace's whole range: the guest lives in a
+/// user namespace of its own, and the kernel's permission checks treat it so.
+#[test]
+fn process_id_maps_map_root_to_root_whoever_runs_hermit() {
+    // `uid_m_show` and `gid_m_show` (kernel/user_namespace.c) print each
+    // extent as "%10u %10u %10u\n".
+    const ROOT_TO_ROOT: &[u8] = b"         0          0          1\n";
+    assert_batched_exact(
+        &[
+            ("/proc/self/uid_map", ROOT_TO_ROOT),
+            ("/proc/self/gid_map", ROOT_TO_ROOT),
+            ("/proc/thread-self/uid_map", ROOT_TO_ROOT),
+            ("/proc/thread-self/gid_map", ROOT_TO_ROOT),
+        ],
+        false,
+    );
+}
+
+/// Makes `command` run in a user namespace of its own whose caller is the
+/// unprivileged user 1000, mapped to this process's effective ids, whatever
+/// user runs the suite: root under the pinned-root validation, where
+/// Hermit's own namespace would otherwise map root to root and the host's id
+/// would never show. Unprivileged Linux allows a process to map its own ids
+/// into a namespace it creates, with `setgroups` denied first.
+fn in_a_user_namespace_as_user_1000(command: &mut Command) {
+    let euid = unsafe { libc::geteuid() };
+    let egid = unsafe { libc::getegid() };
+    // Everything the child writes is made before the fork: pre_exec runs
+    // between fork and exec, where allocating is not safe.
+    let uid_map = format!("1000 {euid} 1");
+    let gid_map = format!("1000 {egid} 1");
+    let writes: [(&'static [u8], Vec<u8>); 3] = [
+        (b"/proc/self/setgroups\0", b"deny".to_vec()),
+        (b"/proc/self/uid_map\0", uid_map.into_bytes()),
+        (b"/proc/self/gid_map\0", gid_map.into_bytes()),
+    ];
+    // SAFETY: the hook calls only unshare, open, write and close, on buffers
+    // made before the fork, and touches only the child.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::unshare(libc::CLONE_NEWUSER) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            for (path, contents) in &writes {
+                let fd = libc::open(path.as_ptr().cast(), libc::O_WRONLY);
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let written = libc::write(fd, contents.as_ptr().cast(), contents.len());
+                let error = std::io::Error::last_os_error();
+                libc::close(fd);
+                if written != contents.len() as isize {
+                    return Err(error);
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+/// `tests/c/proc_id_maps.c`, built into a fresh directory under the test
+/// target's scratch space.
+fn proc_id_maps_guest() -> (tempfile::TempDir, PathBuf) {
+    let build = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("create guest directory");
+    let guest = build.path().join("proc-id-maps");
+    compile_c(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli must be inside the repository")
+            .join("tests/c/proc_id_maps.c"),
+        &guest,
+    );
+    (build, guest)
+}
+
+/// A process's `uid_map` and `gid_map` under a caller that is not root, which
+/// the pinned-root validation reaches through a user namespace of its own
+/// (`in_a_user_namespace_as_user_1000`). The kernel's files showed `0 1000 1`
+/// there (https://github.com/facebookexperimental/hermit/issues/439).
+/// `tests/c/proc_id_maps.c` checks:
+/// - the container's own maps read `0 0 1`;
+/// - a writev of no bytes after a one-byte read leaves the position at 1, so
+///   the next read returns the rest of the row;
+/// - readv, preadv and preadv2 run the file's plain read once per vector,
+///   each continuing the one before; preadv leaves the file position, and
+///   preadv2 takes no flag but RWF_HIPRI;
+/// - pwritev2 at the file position meets it as write does, and at a position
+///   of its own is ESPIPE;
+/// - fdinfo shows the file position after a read, a seek and a pread, and
+///   after a write the kernel took;
+/// - a descriptor passed over SCM_RIGHTS, and one an exec kept, read on from
+///   where the sender's or the exec'ing process's read stopped, and the
+///   sender then finds the end the receiver's read reached;
+/// - a forked child reads on from the parent's partial read, and the parent
+///   then reads the end of the file, as both hold one open file description;
+/// - a descriptor opened in the container and first read by a child in a
+///   namespace of its own (`clone(CLONE_NEWUSER)`) reads the OPENER's view,
+///   `0 0 1`, as Linux prints a map for the file's `f_cred`;
+/// - SEEK_END, SEEK_DATA and SEEK_HOLE after a read are EINVAL (`seq_lseek`);
+/// - a child's map, read while unwritten and then written through the same
+///   descriptor, reads the written map wherever seq_file starts it again: a
+///   pread at 5, a read where the write left the position (the count
+///   written), a pread at 0, a rewind, partial reads, and a seek to 10;
+/// - a write to an unwritten map after `lseek(1)` is EINVAL, one at 0 is
+///   taken, and a second one at 0 after a read and a rewind is EPERM, as
+///   `map_write` decides at the position the guest's reads and seeks left;
+/// - a pread at 5 of an unwritten map, and a read and a seek to 5 through a
+///   second descriptor, traverse the empty map; once a third descriptor
+///   writes it, the pread at 5 and the next read each read the whole first
+///   row, as seq_file keeps its record index apart from the position and
+///   traverses at the seek;
+/// - a map a guest made two namespaces below the container's (`0 1000 1`
+///   under `1000 0 1`), read there, keeps its outside id, 1000: the
+///   guest's own choice, not a host id.
+///
+/// Every expected line is Linux's, measured natively with the same namespace
+/// layout, except the container's own maps, which Linux shows with the
+/// caller's id.
+#[test]
+fn process_id_maps_are_the_openers_without_the_hosts_id() {
+    let _guard = hermit_run_lock();
+    let (_build, guest) = proc_id_maps_guest();
+    let mut command = Command::new(hermit_test::hermit_binary());
+    command.args([
+        "--log=error",
+        "run",
+        "--base-env=minimal",
+        // x86-64-v2 beside --no-virtualize-cpuid: see read_procfs_with.
+        "--no-virtualize-cpuid",
+        "--cpu-profile=x86-64-v2",
+        "--max-timeslice=disabled",
+        "--",
+    ]);
+    command.arg(&guest);
+    hermit_test::configure_guest_execution(&mut command);
+    // After configure_guest_execution, which may rebuild the command.
+    in_a_user_namespace_as_user_1000(&mut command);
+    let rendered = format!("{command:?}");
+    let output = hermit_test::hermit_output(&rendered, &mut command);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "id map guest failed: {rendered}\nstatus: {}\nstdout:\n{stdout}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+    );
+    const ROOT_TO_ROOT: &str = "[         0          0          1\\n]";
+    const NESTED: &str = "[         0       1000          1\\n]";
+    // The row from its byte 5, and from its byte 1.
+    const FROM_5: &str = "[    0          0          1\\n]";
+    const FROM_1: &str = "[        0          0          1\\n]";
+    let expected = [
+        format!("self_uid={ROOT_TO_ROOT}"),
+        format!("self_gid={ROOT_TO_ROOT}"),
+        format!("thread_uid={ROOT_TO_ROOT}"),
+        format!("zero_writev={FROM_1}"),
+        format!("readv_split={ROOT_TO_ROOT}"),
+        format!("preadv_at5={FROM_5}"),
+        "preadv_kept_pos=7".to_owned(),
+        format!("preadv2_cur={ROOT_TO_ROOT}"),
+        format!("preadv2_at5_hipri={FROM_5}"),
+        "preadv2_nowait=EOPNOTSUPP".to_owned(),
+        "pwritev2_cur=EPERM".to_owned(),
+        "pwritev2_at0=ESPIPE".to_owned(),
+        "fdinfo_pos=5,10,10".to_owned(),
+        "fork_parent_head=[     ]".to_owned(),
+        format!("fork_child={FROM_5}"),
+        "fork_parent_after=[]".to_owned(),
+        "seek_end=EINVAL".to_owned(),
+        "seek_data=EINVAL".to_owned(),
+        "seek_hole=EINVAL".to_owned(),
+        format!("scm_rights={FROM_5}"),
+        "scm_parent_after=[]".to_owned(),
+        format!("exec_kept={FROM_5}"),
+        format!("inherited_uid={ROOT_TO_ROOT}"),
+        "child_first=[]".to_owned(),
+        "child_write=OK".to_owned(),
+        "child_pread5=[    0          0          1\\n]".to_owned(),
+        "child_after_write=[   0          0          1\\n]".to_owned(),
+        format!("child_pread0={ROOT_TO_ROOT}"),
+        format!("child_rewind={ROOT_TO_ROOT}"),
+        "child_partial_head=[     ]".to_owned(),
+        "child_partial_tail=[    0          0          1\\n]".to_owned(),
+        "child_seek10=[          0          1\\n]".to_owned(),
+        "fresh_first=[]".to_owned(),
+        "fresh_write1=EINVAL".to_owned(),
+        "fresh_write0=OK".to_owned(),
+        "fdinfo_after_write=6".to_owned(),
+        format!("fresh_read={ROOT_TO_ROOT}"),
+        "fresh_second_write=EPERM".to_owned(),
+        "unwritten_pread5=[]".to_owned(),
+        "unwritten_read=[]".to_owned(),
+        "unwritten_seek5=OK".to_owned(),
+        "install=OK".to_owned(),
+        format!("installed_pread5={ROOT_TO_ROOT}"),
+        format!("installed_after_seek5={ROOT_TO_ROOT}"),
+        format!("nested_uid={NESTED}"),
+        format!("nested_gid={NESTED}"),
+    ];
+    assert_eq!(stdout.lines().collect::<Vec<_>>(), expected, "{rendered}");
+}
+
+/// A process's `uid_map` passed over SCM_RIGHTS to a child forked before the
+/// open (`tests/c/proc_id_maps.c --passed-only`) records and replays as the
+/// kernel's file. Record and replay leave an id map unclassified at its open,
+/// so no holder models its iterator there: the receiver reads on from the
+/// sender's 5 bytes in the kernel's file, the sender then finds the end, and
+/// the replay serves both reads from the recording. Before, a receipt that
+/// joined no modeled open file was marked as one whose sequence Detcore
+/// cannot know in every mode, so the record refused the receiver's read by
+/// name, and a recording made before that refusal no longer replayed.
+#[test]
+fn a_received_id_map_records_and_replays_as_the_kernels_file() {
+    let _guard = hermit_run_lock();
+    let (_build, guest) = proc_id_maps_guest();
+    let data =
+        tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("create recording directory");
+    let mut record = Command::new(hermit_test::hermit_binary());
+    record
+        .args(["--log=error", "record", "start", "--record-timeout=120"])
+        .arg(format!("--data-dir={}", data.path().display()))
+        .arg("--")
+        .arg(&guest)
+        .arg("--passed-only");
+    let rendered = format!("{record:?}");
+    let recorded = hermit_test::hermit_output(&rendered, &mut record);
+    let recorded_stdout = String::from_utf8_lossy(&recorded.stdout).into_owned();
+    assert!(
+        recorded.status.success(),
+        "recording the id map transfer failed: {rendered}\nstatus: {}\nstdout:\n{recorded_stdout}\nstderr:\n{}",
+        recorded.status,
+        String::from_utf8_lossy(&recorded.stderr),
+    );
+    // The row from its byte 5, whichever ids the kernel's map shows the
+    // recording, then the end: one 33-byte "%10u %10u %10u\n" row, of which
+    // the receiver reads the last 28 bytes (escaped `\n` included, 29).
+    let lines = recorded_stdout.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 2, "{rendered}\n{recorded_stdout}");
+    let received = lines[0]
+        .strip_prefix("scm_rights=[")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or_else(|| panic!("no scm_rights read: {}", lines[0]));
+    assert!(
+        received.len() == 29 && received.ends_with("1\\n"),
+        "the receiver did not read bytes 5 to 33 of one row: {}",
+        lines[0]
+    );
+    assert_eq!(lines[1], "scm_parent_after=[]", "{rendered}");
+    let mut replay = Command::new(hermit_test::hermit_binary());
+    replay
+        .args(["--log=error", "replay", "--autopilot"])
+        .arg(format!("--data-dir={}", data.path().display()));
+    let rendered = format!("{replay:?}");
+    let replayed = hermit_test::hermit_output(&rendered, &mut replay);
+    assert!(
+        replayed.status.success(),
+        "replaying the id map transfer failed: {rendered}\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
+        replayed.status,
+        String::from_utf8_lossy(&replayed.stdout),
+        String::from_utf8_lossy(&replayed.stderr),
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&replayed.stdout),
+        recorded_stdout,
+        "{rendered}"
+    );
 }
 
 /// `tests/c/process_cgroup.c`, built into a fresh directory under the test
@@ -1250,6 +1530,7 @@ fn proc_loadavg_uses_virtual_values() {
     let output = command
         .output()
         .unwrap_or_else(|error| panic!("failed to run {rendered}: {error}"));
+    hermit_test::abort_on_host_fact_v3_refusal(&rendered, &command, &output);
     assert!(
         output.status.success(),
         "recording a read of /proc/loadavg did not replay: {rendered}\nstatus: {}\n\
@@ -1351,6 +1632,7 @@ fn a_name_outside_the_level_through_a_directory_alias_is_refused_before_its_turn
         let output = command
             .output()
             .unwrap_or_else(|error| panic!("failed to run {rendered}: {error}"));
+        hermit_test::abort_on_host_fact_v3_refusal(&rendered, &command, &output);
         assert!(
             output.status.success(),
             "{rendered}\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
@@ -1417,24 +1699,76 @@ fn a_name_outside_the_level_through_a_directory_alias_is_refused_before_its_turn
     );
 }
 
-/// /proc/uptime shows the virtual uptime, and the one of the read: opened,
-/// then read 5 seconds later, it shows the later uptime, as Linux renders it
-/// when it is read (https://github.com/rrnewton/hermit/issues/4213).
+/// /proc/uptime shows the virtual uptime, to the centisecond as Linux's
+/// `uptime_proc_show` prints it, and the one of the read: opened, then read 5
+/// seconds later, it shows the later uptime, as Linux renders it when it is
+/// read (https://github.com/rrnewton/hermit/issues/4213). Its value is the
+/// virtual time since the epoch at the read, which lies between the guest's
+/// CLOCK_REALTIME reads just before and just after it, plus the 120-second
+/// offset of the virtual boot; the idle time is 0. Before the uptime was
+/// printed to the centisecond, cat read `120.00 0.00` and the fixture
+/// `125.00 0.00`: whole seconds, `.00` whatever the virtual time.
 #[test]
 fn proc_uptime_uses_virtual_time() {
     assert_deterministic_at_epoch("/proc/uptime", Some(ACCOUNTING_EPOCH), |contents| {
-        assert_eq!(contents, b"120.00 0.00\n");
+        // cat's read comes well inside the first virtual second.
+        let text = std::str::from_utf8(contents).expect("/proc/uptime is UTF-8");
+        let (seconds, centiseconds) = uptime_field(text);
+        assert_eq!(seconds, 120, "{text:?}");
+        assert!(centiseconds < 100, "{text:?}");
     });
-    assert_eq!(
-        read_procfs_at_first_read("/proc/uptime"),
-        "125.00 0.00\n",
-        "the uptime read 5 seconds after the open"
+    let (uptime, clock) = read_procfs_at_first_read_with_clock("/proc/uptime");
+    let (seconds, centiseconds) = uptime_field(&uptime);
+    let ticks = (seconds - 120) * 100 + centiseconds;
+    let realtime_ticks = |label: &str| -> u64 {
+        let line = clock
+            .lines()
+            .find_map(|line| line.strip_prefix(label))
+            .unwrap_or_else(|| panic!("no {label} line in the fixture's stderr:\n{clock}"));
+        let (seconds, nanoseconds) = line.trim().split_once('.').unwrap();
+        let nanos =
+            seconds.parse::<u128>().unwrap() * 1_000_000_000 + nanoseconds.parse::<u128>().unwrap();
+        // ACCOUNTING_EPOCH, 2026-01-01T00:00:00.123456789Z, in nanoseconds
+        // as the virtual clock starts it: to the microsecond (detcore-model's
+        // `DetTime::starting_micros`), where uptime counts from.
+        let epoch: u128 = 1_767_225_600_123_456_000;
+        u64::try_from((nanos - epoch) / 10_000_000).unwrap()
+    };
+    let (before, after) = (
+        realtime_ticks("realtime-before"),
+        realtime_ticks("realtime-after"),
     );
+    assert!(
+        (500..600).contains(&before),
+        "the read 5 seconds after the open: {before} ticks past the epoch"
+    );
+    assert!(
+        (before..=after).contains(&ticks),
+        "{uptime:?} is {ticks} ticks past the epoch, not within the guest's clock reads \
+         {before}..={after} around the read"
+    );
+}
+
+/// `/proc/uptime`'s first field, the whole seconds and the two digits of
+/// centiseconds, from a file whose idle time is 0.
+fn uptime_field(contents: &str) -> (u64, u64) {
+    let (seconds, centiseconds) = contents
+        .strip_suffix(" 0.00\n")
+        .and_then(|field| field.split_once('.'))
+        .unwrap_or_else(|| panic!("not an uptime with an idle time of 0: {contents:?}"));
+    assert_eq!(centiseconds.len(), 2, "{contents:?}");
+    (seconds.parse().unwrap(), centiseconds.parse().unwrap())
 }
 
 /// What the guest reads from `path` opened at the accounting epoch and read
 /// 5 seconds later (`tests/fixtures/procfs_at_first_read.c`).
 fn read_procfs_at_first_read(path: &str) -> String {
+    read_procfs_at_first_read_with_clock(path).0
+}
+
+/// [`read_procfs_at_first_read`], and the fixture's stderr, which holds its
+/// CLOCK_REALTIME reads just before and just after the read.
+fn read_procfs_at_first_read_with_clock(path: &str) -> (String, String) {
     let _guard = hermit_run_lock();
     let build =
         tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("create guest build directory");
@@ -1469,7 +1803,10 @@ fn read_procfs_at_first_read(path: &str) -> String {
         output.status,
         String::from_utf8_lossy(&output.stderr),
     );
-    String::from_utf8(output.stdout).expect("procfs contents are UTF-8")
+    (
+        String::from_utf8(output.stdout).expect("procfs contents are UTF-8"),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
 }
 
 #[test]
@@ -1683,6 +2020,15 @@ fn proc_self_mountinfo_is_deterministic() {
     {
         let contents = first;
         let text = std::str::from_utf8(contents).expect("mountinfo should be UTF-8");
+        // The host TMPDIR holding the run's staged /etc reaches the guest by
+        // no name, its own or any the stage's directory takes in it.
+        let host = host_tmpdir.path();
+        let host_name = host.file_name().unwrap().to_str().unwrap();
+        assert!(
+            !text.contains(host_name) && !text.contains(".hermit-etc-"),
+            "the host TMPDIR {} reached the guest's mountinfo:\n{text}",
+            host.display()
+        );
         assert!(!text.contains("/tmpvol/.tmp"));
         assert!(text.lines().all(|line| line.contains(" - ")));
         assert!(text.contains(" /tmpvol/.hermit/"));
@@ -2403,24 +2749,31 @@ fn ordered_nested_user_mounts_preserve_linux_stacking() {
     }
 }
 
+/// A user bind that does not replace /tmp (here one into it) leaves the
+/// private /tmp, bound at /tmp after the user's mounts, showing its
+/// deterministic root.
 #[test]
-fn user_root_mount_keeps_the_later_private_tmp_provenance() {
+fn a_user_bind_into_private_tmp_keeps_its_provenance() {
     let _guard = hermit_run_lock();
+    let source = tempfile::tempdir().expect("create user bind source");
     let read = || {
         read_procfs_with("/proc/self/mountinfo", None, |command| {
-            command.arg("--mount=type=bind,source=/,target=/");
+            command.arg(format!(
+                "--mount=type=bind,source={},target=/tmp/user-bind",
+                source.path().display()
+            ));
         })
     };
     let first = assert_runs_equal_while_host_mountinfo_stable(
         read,
-        "user root mount discarded the later private /tmp provenance",
+        "a user bind into /tmp discarded the private /tmp provenance",
     );
     let text = std::str::from_utf8(&first).expect("mountinfo should be UTF-8");
     assert!(
         text.lines().any(|line| {
             line.split(' ').nth(4) == Some("/tmp") && line.contains("/tmpvol/.hermit/tmp")
         }),
-        "the active private /tmp row was not canonicalized after a root bind:\n{text}"
+        "the active private /tmp row was not canonicalized beside a user bind:\n{text}"
     );
 }
 

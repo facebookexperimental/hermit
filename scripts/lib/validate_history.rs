@@ -2046,7 +2046,7 @@ pub fn self_test() -> Result<String, String> {
     }
     // A green stamped --build-mode buck keeps release_builder at cargo, so
     // only the mode stamps distinguish it from the explicitly-Cargo green
-    // above (the dh-yeycju reviewer probe): it must never be the baseline.
+    // above (a reviewer's probe): it must never be the baseline.
     for (why, stamp) in [
         (
             "build_mode buck with its cohort modes",

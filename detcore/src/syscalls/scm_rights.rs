@@ -422,6 +422,74 @@
 //! ledger feeds nothing the guest reads there
 //! (`Detcore::refresh_received_locks`), and counts no copy in flight for
 //! these messages.
+//!
+//! # Kernel contract for received-membership proofs (Linux v6.17)
+//!
+//! The reserved-input `Received` membership design
+//! (`DESIGN-receivedclass-v4`, issue #565) rests on the facts below,
+//! re-verified in v6.17 source for Diff 1. They constrain any future
+//! backend receipt; this module's model enumeration stays
+//! corroboration, never the receipt. Mapping-rendering tables for the
+//! interval certificate live in one place only:
+//! `reverie-ptrace/src/task/reserved_input.rs` beside
+//! `authenticate_mapping`.
+//!
+//! - Rights install before their header, and header failure is silent:
+//!   `scm_detach_fds` installs each fitting descriptor (integer store,
+//!   then `fd_install`) and only afterward writes
+//!   `cmsg_level/type/len`; the function is `void`, a header failure
+//!   neither advances the control pointer nor uninstalls, and
+//!   `MSG_CTRUNC` reflects fit, not header success
+//!   (<https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/net/core/scm.c?h=v6.17#n354>).
+//!   The integer store itself precedes `fd_install` and its fault
+//!   installs nothing
+//!   (<https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/file.c?h=v6.17#n1355>).
+//!   So `Ok` with a readable prefix proves neither emptiness nor
+//!   completeness, and no errno proves no-install for a receive.
+//! - No room proves no install, in audited scope only: `scm_max_fds`
+//!   is zero iff the remaining `msg_controllen` is below
+//!   `CMSG_LEN(sizeof(int))` (20 on native x86_64; remainders 0..19)
+//!   (<https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/net/core/scm.c?h=v6.17#n347>),
+//!   which also excludes a one-int `SCM_PIDFD`. The audit covers the
+//!   v6.17 `AF_UNIX` path (`SCM_RIGHTS` and `SCM_PIDFD` install;
+//!   credentials and timestamps do not), native ABI only; any other
+//!   family, baseline or ABI is unproved.
+//! - `recvmmsg` imports each entry when reached, stores `msg_len`,
+//!   then counts it; a positive-short return can hide a tail entry
+//!   that installed before a later fault: the entry at index `ret`
+//!   may itself have been attempted and installed before its own
+//!   `msg_len`/copyout fault, and only entries after the faulting
+//!   entry were not attempted. No ordinary execution returns
+//!   `ret == 0` with `vlen > 0`
+//!   (<https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/net/socket.c?h=v6.17#n2922>).
+//!   Captured entry geometry therefore equals consumed geometry only
+//!   where no earlier output of the same call rewrote it.
+//! - `SCM_PIDFD` prepares with `PIDFD_STALE`, so sender exit still
+//!   yields a valid stale pidfd; the deterministic negative payload
+//!   is receiver-table exhaustion (`EMFILE`)
+//!   (<https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/net/core/scm.c?h=v6.17#n465>,
+//!   <https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/kernel/fork.c?h=v6.17#n1816>).
+//!   A negative payload installs nothing and is never a descriptor.
+//! - Mapped permissions never prove copyout: protection keys deny by
+//!   the receiver's PKRU while the mapping stays `rw-p`
+//!   (<https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/arch/x86/mm/fault.c?h=v6.17#n1050>),
+//!   shadow-stack VMAs render writable yet reject ordinary stores,
+//!   and a recoverable COW/OOM uaccess fault returns `-EFAULT`
+//!   through the kernelmode fixup with mappings unchanged. Which
+//!   store faults decides installation (header: after; integer:
+//!   before), so room-case output bytes are never a receipt.
+//! - Virtual disjointness is not storage disjointness: a private
+//!   file-backed mapping read-faults onto the page-cache folio
+//!   (<https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/mm/filemap.c?h=v6.17#n3403>),
+//!   so a disjoint shared alias can rewrite captured geometry
+//!   mid-call. Ordinary private-anonymous storage has no such
+//!   alias: its only sharings (zero page, fork COW, KSM) break
+//!   toward the writer before the store, and `MREMAP_DONTUNMAP`
+//!   moves page tables, leaving the old range unmapped
+//!   (<https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/mm/mremap.c?h=v6.17#n1208>).
+//!   This storage lemma is for this Detcore path, whose `madvise`
+//!   and `process_madvise` policies already exclude lazy-free
+//!   discard; it is not a claim about arbitrary anonymous VMAs.
 
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
@@ -448,9 +516,10 @@ use crate::fd::InFlightOpenFile;
 use crate::fd::OpenFileHandle;
 use crate::fd::SentDescriptor;
 use crate::fd::TakenRights;
-use crate::record_or_replay::RecordOrReplay;
+use crate::run_mode::RunMode;
 use crate::syscalls::files::SocketRole;
 use crate::tool_local::Detcore;
+use crate::r#unsafe::GuestCopies;
 
 /// The bytes `received_descriptor_link` gives the path
 /// `/proc/thread-self/fd/<fd>`: 21, up to 10 digits and the terminating NUL.
@@ -591,7 +660,7 @@ pub(crate) fn delivered_descriptors<M: MemoryAccess>(
         Syscall::Recvmsg(call) => {
             let header: Option<Msghdr> = call
                 .msg()
-                .and_then(|address| memory.read_value(address).ok());
+                .and_then(|address| memory.read_plain(address).ok());
             Some(header.map_or_else(Vec::new, |header| delivered_through(memory, &header)))
         }
         Syscall::Recvmmsg(call) => {
@@ -603,7 +672,10 @@ pub(crate) fn delivered_descriptors<M: MemoryAccess>(
             // valid staging values that `read_values` overwrites.
             let mut messages: Vec<Mmsghdr> =
                 (0..count).map(|_| unsafe { std::mem::zeroed() }).collect();
-            if memory.read_values(address.into(), &mut messages).is_err() {
+            if memory
+                .read_plain_values(address.into(), &mut messages)
+                .is_err()
+            {
                 return Some(Vec::new());
             }
             Some(
@@ -671,7 +743,7 @@ fn message_fields<M: MemoryAccess>(memory: &M, message: &Msghdr) -> Option<Messa
         let mut iovecs: Vec<libc::iovec> =
             (0..count).map(|_| unsafe { std::mem::zeroed() }).collect();
         memory
-            .read_values(
+            .read_plain_values(
                 Addr::<libc::iovec>::from_raw(message.msg_iov as usize)?,
                 &mut iovecs,
             )
@@ -708,7 +780,7 @@ pub(crate) fn iovecs_are_empty<M: MemoryAccess>(
     // SAFETY: `iovec` is a plain C record; all-zero values are valid staging
     // values that `read_values` overwrites.
     let mut iovecs: Vec<libc::iovec> = (0..count).map(|_| unsafe { std::mem::zeroed() }).collect();
-    memory.read_values(iov, &mut iovecs).is_ok() && iovecs.iter().all(|iov| iov.iov_len == 0)
+    memory.read_plain_values(iov, &mut iovecs).is_ok() && iovecs.iter().all(|iov| iov.iov_len == 0)
 }
 
 /// Whether any output range overlaps any input range other than its own
@@ -943,7 +1015,7 @@ pub(crate) fn receive_buffers<M: MemoryAccess>(
             // staging values that `read_values` overwrites.
             let mut iovecs: Vec<libc::iovec> =
                 (0..count).map(|_| unsafe { std::mem::zeroed() }).collect();
-            memory.read_values(iov, &mut iovecs).ok()?;
+            memory.read_plain_values(iov, &mut iovecs).ok()?;
             iovecs
                 .iter()
                 .map(|iov| (iov.iov_base as usize, iov.iov_len))
@@ -966,12 +1038,12 @@ pub(crate) fn message_receive_buffers<M: MemoryAccess>(
     call: &Syscall,
 ) -> Option<(Vec<(usize, usize)>, bool)> {
     let header: Msghdr = match call {
-        Syscall::Recvmsg(call) => memory.read_value(call.msg()?).ok()?,
+        Syscall::Recvmsg(call) => memory.read_plain(call.msg()?).ok()?,
         Syscall::Recvmmsg(call) => {
             if let Some(timeout) = call.timeout() {
-                let _: libc::timespec = memory.read_value(timeout.cast()).ok()?;
+                let _: libc::timespec = memory.read_plain(timeout.cast()).ok()?;
             }
-            let entry: Mmsghdr = memory.read_value(call.mmsg()?).ok()?;
+            let entry: Mmsghdr = memory.read_plain(call.mmsg()?).ok()?;
             entry.msg_hdr
         }
         _ => return Some((Vec::new(), false)),
@@ -1215,7 +1287,7 @@ pub(crate) fn both_ends_guest_made(
 }
 
 /// Runs `f` on the run's [`UnixConnections`].
-fn with_connections<T: RecordOrReplay, G: Guest<Detcore<T>>, R>(
+fn with_connections<T: RunMode, G: Guest<Detcore<T>>, R>(
     guest: &G,
     f: impl FnOnce(&mut UnixConnections) -> R,
 ) -> R {
@@ -1224,6 +1296,40 @@ fn with_connections<T: RecordOrReplay, G: Guest<Detcore<T>>, R>(
         .lock()
         .expect("AF_UNIX connection registry poisoned");
     f(&mut connections)
+}
+
+/// Host-only fallthrough diagnostic (Diff 1, no behavior change): the
+/// entry geometry Detcore already decoded above, one line per entry
+/// for each geometry read. `ReceiveGeometry::before` is read at entry
+/// when wanted, again before each in-turn attempt, and once more
+/// where `receive_one_message` reads a non-null control, so one call
+/// can log several lines per entry; join them to a result on the
+/// header address and use the last read before that result.
+/// `initial_capacity_bound` tests only the entry's initial
+/// `msg_controllen` against the native one-int bound
+/// (`CMSG_LEN(sizeof(int))` is 20 on native x86_64). It does NOT
+/// account for credentials/timestamps prefix consumption before
+/// detach, so `true` does not prove room at detach time; the raw
+/// pointer and capacity are logged so any bound can be recomputed
+/// offline. This never feeds a decision.
+fn log_received_geometry(geometry: &ReceiveGeometry) {
+    for (entry, message) in geometry.messages.iter().enumerate() {
+        let (control, capacity) = message.control;
+        debug!(
+            "[detcore] received-geometry batch={} entry={entry} header={:#x} control={:#x} capacity={capacity} initial_capacity_bound={} unusable={:?}",
+            geometry.batch,
+            message.header.0,
+            control,
+            control != 0 && capacity >= 20,
+            geometry.unusable,
+        );
+    }
+    if geometry.messages.is_empty() {
+        debug!(
+            "[detcore] received-geometry batch={} entries=0 unusable={:?}",
+            geometry.batch, geometry.unusable,
+        );
+    }
 }
 
 impl ReceiveGeometry {
@@ -1249,18 +1355,20 @@ impl ReceiveGeometry {
         match call {
             Syscall::Recvmsg(call) => {
                 let address = call.msg()?;
-                let message: Msghdr = memory.read_value(address).ok()?;
+                let message: Msghdr = memory.read_plain(address).ok()?;
                 let header = (address.as_raw(), size_of::<Msghdr>());
                 let (messages, unusable) = match message_input(header, &message) {
                     Some(input) => (vec![input], None),
                     None => (vec![], Some("its iovec array cannot be read")),
                 };
-                Some(ReceiveGeometry {
+                let geometry = ReceiveGeometry {
                     messages,
                     batch: false,
                     timeout: None,
                     unusable,
-                })
+                };
+                log_received_geometry(&geometry);
+                Some(geometry)
             }
             Syscall::Recvmmsg(call) => {
                 let base = call.mmsg().map_or(0, |vector| vector.as_raw());
@@ -1268,19 +1376,21 @@ impl ReceiveGeometry {
                     .timeout()
                     .map(|timeout| (timeout.as_raw(), size_of::<libc::timespec>()));
                 if call.vlen() as usize > MAX_SNAPSHOT_ENTRIES {
-                    return Some(ReceiveGeometry {
+                    let geometry = ReceiveGeometry {
                         messages: Vec::new(),
                         batch: true,
                         timeout,
                         unusable: Some("its vector is too long to read before the call"),
-                    });
+                    };
+                    log_received_geometry(&geometry);
+                    return Some(geometry);
                 }
                 let mut messages = Vec::new();
                 let mut unusable = None;
                 for index in 0..call.vlen() as usize {
                     let at = base.saturating_add(index * size_of::<Mmsghdr>());
                     let Some(Ok(entry)) =
-                        Addr::<Mmsghdr>::from_raw(at).map(|entry| memory.read_value(entry))
+                        Addr::<Mmsghdr>::from_raw(at).map(|entry| memory.read_plain(entry))
                     else {
                         unusable = Some("an entry of its vector cannot be read");
                         break;
@@ -1294,12 +1404,14 @@ impl ReceiveGeometry {
                         }
                     }
                 }
-                Some(ReceiveGeometry {
+                let geometry = ReceiveGeometry {
                     messages,
                     batch: true,
                     timeout,
                     unusable,
-                })
+                };
+                log_received_geometry(&geometry);
+                Some(geometry)
             }
             _ => None,
         }
@@ -1513,7 +1625,7 @@ impl ReceiveGeometry {
     fn still_named<M: MemoryAccess>(&self, memory: &M) -> bool {
         self.messages.iter().all(|message| {
             Addr::<Msghdr>::from_raw(message.header.0)
-                .and_then(|at| memory.read_value(at).ok())
+                .and_then(|at| memory.read_plain(at).ok())
                 .and_then(|now: Msghdr| message_fields(memory, &now))
                 .is_some_and(|now| now == message.fields)
         })
@@ -1715,7 +1827,7 @@ enum ReceiptMode {
     Unrecorded(&'static str),
 }
 
-impl<T: RecordOrReplay> Detcore<T> {
+impl<T: RunMode> Detcore<T> {
     /// How this run handles received descriptors. Recorded only where the
     /// tool does not share the guest's descriptor table (it discovers them
     /// there), and with sequentialized threads (otherwise another thread could
@@ -2893,25 +3005,40 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
     }
 
-    /// Name this thread's descriptor table to the global state
-    /// (`GlobalRequest::HoldTable`), at the thread's start and after an exec
-    /// gave it a new table, for the terminal receipt of a death by a fatal
-    /// signal to let go of (`GlobalState::release_tables_at_death`): the death
-    /// of a process by a fatal signal's default action (its own `SIGTERM`, an
-    /// `abort()`, a `SIGSEGV`) is no guest call of its own, so no handler of
-    /// the dying process runs at the point of the schedule where it ends.
-    /// Only where those receipts exist, a run whose backend's process signal
-    /// control is `ToolControlled` (KVM), whose tool runs in Detcore's own
-    /// process, so that the request carries the table itself
-    /// (`tool_global::HeldTable`), and only where tables go at their last
-    /// holder's exit ([`releases_tables_at_exits`]).
+    /// Name this thread's descriptor table to the global state, at the
+    /// thread's start and after an exec gave it a new table. The naming
+    /// serves two consumers: the terminal receipt of a death by a fatal
+    /// signal (`GlobalState::release_tables_at_death`, which lets go of
+    /// the tables the dying threads named, because a fatal death is no
+    /// guest call of its own and no handler of the dying process runs
+    /// where it ends), and a foreign `pidfd_getfd` capture
+    /// (`GlobalRequest::CaptureForeignFd`, which reads the named table).
+    ///
+    /// The table is handed to the global state only where the transport
+    /// carries live tables in memory
+    /// (`BackendCapabilities::global_rpc_carries_live_tables`, KVM):
+    /// on an encoding transport the request would arrive carrying no
+    /// table and the global state would stop the run by name at this
+    /// first naming (`GlobalState::hold_table`). Everywhere else the
+    /// table is only registered in this process
+    /// (`tool_global::register_table_in_process`, as at the clone that
+    /// made it), which a coordinator in the same process (ptrace, KVM)
+    /// reads directly; on a backend whose tool runs in the guest
+    /// (LiteInst, whose `tool_shares_guest_descriptor_table` is false)
+    /// that registration stays in the guest's process, the coordinator
+    /// holds nothing, and a foreign capture is refused with
+    /// `EOPNOTSUPP` — the named refusal for that backend, not a startup
+    /// stop. Only where tables go at their last holder's exit
+    /// ([`releases_tables_at_exits`]).
     pub(crate) async fn name_table_for_death<G: Guest<Self>>(&self, guest: &mut G) {
-        if !releases_tables_at_exits(&self.cfg)
-            || guest.signal_control_mode() != reverie::BackendSignalControlMode::ToolControlled
-        {
+        if !releases_tables_at_exits(&self.cfg) {
             return;
         }
         let table = Arc::clone(&guest.thread_state().file_metadata);
+        crate::tool_global::register_table_in_process(guest.thread_state().dettid, &table);
+        if !self.cfg.backend.global_rpc_carries_live_tables {
+            return;
+        }
         crate::tool_global::hold_table(guest, table).await;
     }
 
@@ -3133,7 +3260,11 @@ impl<T: RecordOrReplay> Detcore<T> {
             link.as_deref(),
         )?;
         // A per-process file that follows its record's sequence which the
-        // kernel opened, received without joining the open file its sender's
+        // kernel opened, or, in run mode, a process's uid_map or gid_map, whose
+        // iterator and position the open file holds too (where a write to it
+        // at the file position is refused as well,
+        // `Detcore::refuses_unknown_id_map_write`), received without joining
+        // the open file its sender's
         // table modeled (above): where the tool runs in each guest process
         // (LiteInst, in-guest-trap), every such receipt; where one tool
         // process serves every guest, one Detcore could not match. That
@@ -3145,12 +3276,19 @@ impl<T: RecordOrReplay> Detcore<T> {
         // (`FileMetadata::discover_fd_from_current_process`). Before, it read
         // the kernel's file, where the sender's captures had left it (end of
         // file), unsanitized. Its link is read through the recording, as
-        // every received fact is.
+        // every received fact is. Record and replay leave an id map
+        // unclassified at its open, so no holder models its iterator there:
+        // such a receipt stays the kernel's file, read through the recording
+        // as before, after the same link read in the same recorded order.
         if stat.st_mode & libc::S_IFMT == libc::S_IFREG
             && stat.st_size == 0
             && stat.st_nlink > 0
             && let Some(link) = self.received_descriptor_link(guest, fd).await?
-            && let Some(path) = crate::tool_local::kernel_record_file_link(stat, &link)
+            && let Some(path) = crate::tool_local::kernel_record_file_link(
+                stat,
+                &link,
+                !self.cfg.recordreplay_modes,
+            )
         {
             guest.thread_state().with_detfd(fd, |detfd| {
                 detfd.set_path(path.clone());

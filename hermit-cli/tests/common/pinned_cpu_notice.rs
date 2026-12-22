@@ -55,11 +55,17 @@ fn hold(dir: &Path, cpu: usize) -> fs::File {
 /// socket names other tests' runs hold live in the test's namespace, which
 /// it cannot see, and the lock directory is private to the test.
 fn pinned_hermit(cpu: usize, dir: &Path, args: &[&str]) -> Output {
+    pinned_hermit_with(cpu, dir, &[], args)
+}
+
+/// [`pinned_hermit`] with Hermit's global options `global` before `run`.
+fn pinned_hermit_with(cpu: usize, dir: &Path, global: &[&str], args: &[&str]) -> Output {
     let mut command = Command::new("unshare");
     command.arg("-rn").arg(env!("CARGO_BIN_EXE_hermit"));
     assert_eq!(args.first(), Some(&"run"));
     let dir_arg = format!("--pinned-cpu-dir={}", dir.display());
-    let mut with_dir = vec!["run", dir_arg.as_str()];
+    let mut with_dir = global.to_vec();
+    with_dir.extend(["run", dir_arg.as_str()]);
     with_dir.extend_from_slice(&args[1..]);
     super::append_hermit_args(&mut command, &with_dir);
     command
@@ -262,5 +268,59 @@ fn sharing_a_cpu_changes_nothing_the_guest_sees() {
     assert_eq!(
         shared_report["compared_outputs"], alone_report["compared_outputs"],
         "the guest's exit, stdout and stderr hashes"
+    );
+}
+
+/// The cpu-shared notice is Hermit's, not the guest's. With `--log-file`, it
+/// goes into the log file as one controller record (written where a
+/// controller diagnostic goes, `GlobalOpts::write_controller_diagnostic`), and
+/// the run's stderr holds exactly the guest's bytes. Without `--log-file` it
+/// is the same bare line on stderr as before, ahead of the guest's bytes.
+#[test]
+fn a_cpu_shared_notice_goes_to_the_log_file_and_leaves_the_guests_stderr_exact() {
+    let cpu = one_cpu();
+    let dir = lock_dir();
+    let logs = lock_dir();
+    let log = logs.path().join("hermit.log");
+    let log_arg = format!("--log-file={}", log.display());
+    let _other_run = hold(dir.path(), cpu);
+    let notice = format!(
+        "hermit: warning: cpu-shared: every allowed CPU ({cpu}) is held by another Hermit run; \
+         this run shares CPU {cpu} and runs slower (placement only: guest output is unaffected). \
+         --pinned-cpu=wait or =refuse avoids sharing."
+    );
+    let args = [
+        "run",
+        "--pin-threads",
+        "--max-timeslice=disabled",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--",
+        "/bin/sh",
+        "-c",
+        "printf 'guest-out\\n'; printf 'guest-err\\n' >&2",
+    ];
+
+    let logged = pinned_hermit_with(cpu, dir.path(), &[&log_arg], &args);
+    assert!(logged.status.success(), "{logged:?}");
+    assert_eq!(super::stdout(&logged), "guest-out\n");
+    assert_eq!(
+        super::stderr(&logged),
+        "guest-err\n",
+        "with --log-file, the run's stderr is the guest's alone"
+    );
+    let file = fs::read_to_string(&log).expect("the log file");
+    let records = file
+        .lines()
+        .filter(|line| line.ends_with(&format!(" DEBUG hermit::controller: {notice}")))
+        .count();
+    assert_eq!(records, 1, "one notice record in the log file:\n{file}");
+
+    let plain = pinned_hermit(cpu, dir.path(), &args);
+    assert!(plain.status.success(), "{plain:?}");
+    assert_eq!(super::stdout(&plain), "guest-out\n");
+    assert_eq!(
+        super::stderr(&plain),
+        format!("{notice}\nguest-err\n"),
+        "without --log-file, the notice is on stderr as before"
     );
 }

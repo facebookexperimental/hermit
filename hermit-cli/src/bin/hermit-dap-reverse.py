@@ -18,6 +18,8 @@ import os
 import re
 import select
 import shutil
+import socket
+import struct
 import subprocess
 import threading
 import time
@@ -35,6 +37,17 @@ frames = importlib.import_module("gdb.dap.frames")
 _replay_command = HERMIT_REPLAY_COMMAND  # noqa: F821
 _replay_target = HERMIT_REPLAY_TARGET  # noqa: F821
 _client_fds = HERMIT_CLIENT_FDS  # noqa: F821
+# On a port the system picks (--gdbserver-port=0), each replay reports the port
+# it bound, on a socket this script holds, and _replay_target then names that
+# replay's port.
+_replay_port_reported = _replay_target.rsplit(":", 1)[1] == "0"
+_report_socket = None
+_report_owner = None
+# The variable that names the report socket to each replay: REPLAY_REPORT_ENV
+# in hermit's dap_adapter.rs, which reads it.
+_REPORT_VARIABLE = "HERMIT_DAP_REPLAY_REPORT"
+# How long a replay may take to report its port, from its start.
+_REPORT_TIMEOUT = 60.0
 _replay_process = None
 _setpriv = None
 _history = []
@@ -758,10 +771,89 @@ def _await_replay_listening():
     return None
 
 
+def _bind_report_socket():
+    # The abstract socket each replay on a port the system picks reports its
+    # port on, named as hermit's dap_adapter.rs names it
+    # (dap_supervisor_socket_name): hermit-dap-listen/PID/TOKEN, PID this
+    # process and TOKEN random. Each replay is told PID:TOKEN in
+    # _REPORT_VARIABLE and reports through dap_adapter.rs's
+    # report_gdbserver_port, the one sender for this socket and the supervisor
+    # of `hermit run --dap-listen`.
+    global _report_socket, _report_owner
+    token = os.urandom(16).hex()
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+    listener.bind("\0hermit-dap-listen/{}/{}".format(os.getpid(), token))
+    listener.listen(4)
+    _report_socket = listener
+    _report_owner = "{}:{}".format(os.getpid(), token)
+
+
+def _await_port_report(pid):
+    # The port that the replay with process ID pid reports it bound: one
+    # connection, whose peer (SO_PEERCRED) must be that replay, carrying the
+    # decimal port and then the end of the stream. Raises gdb.error, naming
+    # why, when the replay exits first, no report comes within
+    # _REPORT_TIMEOUT, the peer is another process, or the report is no port.
+    deadline = time.monotonic() + _REPORT_TIMEOUT
+    while True:
+        failure = _replay_failure("Hermit replay exited before GDB attached")
+        if failure is not None:
+            raise gdb.error(failure)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise gdb.error(
+                "Hermit replay (pid {}) reported no gdbserver port within {:.0f} s".format(
+                    pid, _REPORT_TIMEOUT
+                )
+            )
+        _report_socket.settimeout(min(remaining, 0.05))
+        try:
+            connection, _ = _report_socket.accept()
+        except socket.timeout:
+            continue
+        with connection:
+            credentials = connection.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
+            )
+            peer = struct.unpack("3i", credentials)[0]
+            if peer != pid:
+                raise gdb.error(
+                    "a gdbserver port report came from pid {}, not from the "
+                    "replay (pid {})".format(peer, pid)
+                )
+            connection.settimeout(max(deadline - time.monotonic(), 0.05))
+            data = b""
+            try:
+                while len(data) <= 5:
+                    chunk = connection.recv(8)
+                    if not chunk:
+                        break
+                    data += chunk
+            except socket.timeout:
+                raise gdb.error(
+                    "Hermit replay (pid {}) did not finish its gdbserver port "
+                    "report".format(pid)
+                )
+        text = data.decode("ascii", "replace")
+        if not (text.isdigit() and len(text) <= 5 and 0 < int(text) < 65536):
+            raise gdb.error(
+                "Hermit replay (pid {}) reported {!r}, which is not a gdbserver "
+                "port".format(pid, text)
+            )
+        return int(text)
+
+
 def _start_replay():
-    global _replay_process, _replay_tail, _replay_drain
+    global _replay_process, _replay_tail, _replay_drain, _replay_target
     read_end, write_end = os.pipe()
     tail = bytearray()
+    environment = None
+    if _replay_port_reported:
+        environment = dict(os.environ)
+        environment[_REPORT_VARIABLE] = _report_owner
+        # Never a port an earlier replay reported: this replay's port, once it
+        # has reported it, or none at all.
+        _replay_target = None
     try:
         _replay_process = subprocess.Popen(
             [_setpriv, "--pdeathsig", "SIGKILL", "--"] + _replay_command,
@@ -769,6 +861,7 @@ def _start_replay():
             stdout=subprocess.DEVNULL,
             stderr=write_end,
             close_fds=True,
+            env=environment,
         )
     except BaseException:
         os.close(read_end)
@@ -780,6 +873,14 @@ def _start_replay():
         target=_keep_tail, args=(read_end, tail), daemon=True
     )
     _replay_drain.start()
+    if _replay_port_reported:
+        try:
+            port = _await_port_report(_replay_process.pid)
+        except BaseException:
+            _terminate_replay()
+            _replay_process = None
+            raise
+        _replay_target = "127.0.0.1:{}".format(port)
     time.sleep(0.5)
     failure = _replay_failure("Hermit replay exited before GDB attached")
     if failure is not None:
@@ -1306,9 +1407,27 @@ gdb.events.new_objfile.connect(_install_line_breakpoints)
 gdb.events.stop.connect(_remember_stop)
 gdb.events.gdb_exiting.connect(_cleanup)
 try:
+    if _replay_port_reported:
+        _bind_report_socket()
     _start_replay()
 except Exception as error:
     _refuse("failed to start replay: {}".format(error))
+
+# On a port the system picked, no hint so far could name the port (`hermit
+# replay --dap-listen` printed its hint before any replay existed). Name it
+# now, on the client's stderr, before GDB's DAP server takes the streams.
+if _replay_port_reported:
+    _hint = (
+        "hermit-dap: managed replay serves its gdbserver on {0}; its attach "
+        'request needs "target": "{0}"\n'.format(_replay_target)
+    )
+    if _client_fds is None:
+        gdb.write(_hint, gdb.STDERR)
+    else:
+        try:
+            _write_all(_client_fds[2], _hint.encode())
+        except OSError:
+            pass
 
 # Startup succeeded; from here on GDB's DAP server owns the client's streams.
 if _client_fds is not None:

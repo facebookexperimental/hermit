@@ -209,11 +209,16 @@ fn run(program: &Path, mode: &str, hermit: bool, directory: &Path) -> Output {
     };
     let stderr = reader.join().expect("stderr reader");
     let stdout = fs::read(&output_path).expect("read stdout after exit");
-    Output {
+    let output = Output {
         status,
         stdout,
         stderr,
+    };
+    // Before any caller judges the run.
+    if hermit {
+        hermit_binary::abort_on_host_fact_v3_refusal(&format!("ptrace {mode}"), &command, &output);
     }
+    output
 }
 
 const READER_DEADLOCK: &str = "Deadlock detected: thread(s) retrying a pipe or socket-pair call no remaining thread can satisfy";
@@ -485,19 +490,30 @@ fn run_observed(program: &Path, mode: &str, hermit: bool, directory: &Path) -> O
     let stderr = reader.join().expect("stderr reader");
     let status = child.reap();
     let stdout = fs::read(&output_path).expect("read stdout after exit");
+    let output = Output {
+        status,
+        stdout,
+        stderr,
+    };
+    // Here, where the run's status and stderr are first both known: a
+    // refused run never announces its read descriptor, so the expect below
+    // would otherwise fail the case before any caller judged the run.
+    if hermit {
+        hermit_binary::abort_on_host_fact_v3_refusal(
+            &format!("observed ptrace {mode}"),
+            &command,
+            &output,
+        );
+    }
     if read_fd.is_none() {
-        read_fd = String::from_utf8_lossy(&stdout)
+        read_fd = String::from_utf8_lossy(&output.stdout)
             .lines()
             .find_map(|line| line.strip_prefix("WAIT fd="))
             .map(|value| value.parse::<i32>().expect("fixture fd"));
     }
     let trace = Arc::try_unwrap(trace).unwrap().into_inner().unwrap();
     ObservedRun {
-        output: Output {
-            status,
-            stdout,
-            stderr,
-        },
+        output,
         trace,
         sent,
         signal_error,

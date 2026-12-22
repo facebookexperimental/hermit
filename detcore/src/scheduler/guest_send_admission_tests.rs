@@ -89,6 +89,23 @@ fn polling(s: &mut Scheduler, tid: DetTid, fyi: &str, marker: Option<Errno>, mas
     s.run_queue.push_poller(tid, DEFAULT_PRIORITY, 1);
 }
 
+/// `tid` polls in `fyi` with the Interruptible wake contract an unmasked
+/// poll/ppoll registration now names (dh-ng607m), as `polling` files it.
+fn polling_interruptible(s: &mut Scheduler, tid: DetTid, fyi: &str) {
+    polling(s, tid, fyi, Some(Errno::EINTR), None);
+    let mut r = s.next_turns[&tid]
+        .req
+        .try_read()
+        .and_then(Result::ok)
+        .expect("the polling request is filed");
+    r.set_signal_wake_contract(crate::resources::SignalWakeContract::Interruptible);
+    // As the real registration does on sequentialized KVM
+    // (`guest_signal_state_task`): the scheduler may read this thread's
+    // backend-reported state in the drain filter.
+    r.signal_state_task = Some((tid.as_raw(), tid.as_raw()));
+    s.next_turns.get_mut(&tid).unwrap().req = Ivar::full(Ok(r));
+}
+
 /// `tid` of `pid` is parked in an emulated `pause` at a controlled site, as
 /// `handle_pause` files it and its admission registers it.
 fn parked_in_pause(s: &mut Scheduler, pid: DetPid, tid: DetTid) {
@@ -142,8 +159,24 @@ fn tgkill(s: &Scheduler, tid: DetTid, signal: i32) -> SendAdmission {
     s.guest_send_admission(SENDER, Some(TARGET), tid, SendScope::Thread, signal)
 }
 
+/// A KVM scheduler with the sending process and a one-thread target
+/// process, each thread scripted with `sets` (as `two_processes`).
+fn one_thread_target(sets: SignalSets) -> (Scheduler, Arc<ScriptedControl>) {
+    let control = Arc::new(ScriptedControl::default());
+    let mut s = kvm_scheduler(&control, true);
+    for (pid, tid) in [(SENDER_PID, SENDER), (TARGET, LEADER)] {
+        add_bound_thread(&mut s, pid, tid);
+        control.script(tid, vec![Ok(sets)]);
+    }
+    (s, control)
+}
+
 fn catch(receiver: DetTid, reach: CatchReach) -> SendAdmission {
     SendAdmission::Catch { receiver, reach }
+}
+
+fn die(receiver: DetTid, reach: CatchReach) -> SendAdmission {
+    SendAdmission::Die { receiver, reach }
 }
 
 fn refused(refusal: SendRefusal) -> SendAdmission {
@@ -247,6 +280,135 @@ fn kill_stop_and_die_are_refused_by_name() {
     );
 }
 
+/// A default-fatal copy for a one-thread target is admitted (slice
+/// F-minimal): the receiver reaches its own boundary and dies there, at
+/// its boundary when runnable and through its parked observation when
+/// parked in `pause`.
+#[test]
+fn a_fatal_copy_for_a_one_thread_target_is_admitted_at_its_reach() {
+    let (mut s, _control) = one_thread_target(state(0, 0, 0, 0, 0));
+    runnable(&mut s, LEADER);
+    assert_eq!(kill(&s, libc::SIGTERM), die(LEADER, CatchReach::Boundary));
+    assert_eq!(
+        tgkill(&s, LEADER, libc::SIGTERM),
+        die(LEADER, CatchReach::Boundary)
+    );
+
+    let (mut s, _control) = one_thread_target(state(0, 0, 0, 0, 0));
+    parked_in_pause(&mut s, TARGET, LEADER);
+    assert_eq!(kill(&s, libc::SIGTERM), die(LEADER, CatchReach::Parked));
+}
+
+/// A fork that has already checked in (`ParentContinue`) is not the filed
+/// clone a fatal send could race: its child process already exists in
+/// schedule order before the send, so the still-one-thread parent is
+/// admitted and dies at its boundary. A thread creation that has checked
+/// in is a second live thread of the target, so the same request there
+/// is refused with the two-thread shapes below.
+#[test]
+fn a_fatal_copy_after_a_fork_has_checked_in_is_admitted() {
+    let (mut s, _control) = one_thread_target(state(0, 0, 0, 0, 0));
+    add_bound_thread(&mut s, DetPid::from_raw(30), DetTid::from_raw(30));
+    let mut request = Resources::new(LEADER);
+    request.insert(
+        ResourceID::ParentContinue {
+            parent: LEADER,
+            child: DetTid::from_raw(30),
+        },
+        Permission::W,
+    );
+    s.queue_request_for_test(LEADER, request);
+    assert_eq!(kill(&s, libc::SIGTERM), die(LEADER, CatchReach::Boundary));
+
+    let (mut s, _control) = two_processes(state(0, 0, 0, 0, 0));
+    let mut request = Resources::new(LEADER);
+    request.insert(
+        ResourceID::ParentContinue {
+            parent: LEADER,
+            child: SIBLING,
+        },
+        Permission::W,
+    );
+    s.queue_request_for_test(LEADER, request);
+    runnable(&mut s, SIBLING);
+    assert_eq!(kill(&s, libc::SIGTERM), refused(SendRefusal::Die));
+}
+
+/// Every other fatal shape stays refused by name: a vfork parent, a live
+/// vfork child, no chosen receiver (the one thread has a copy of its own
+/// to take first), and — by its reach's own refusal, as for a caught copy —
+/// a futex wait. A two-thread target is `kill_stop_and_die_are_refused_by_name`.
+#[test]
+fn a_fatal_copy_for_any_other_shape_stays_refused_by_name() {
+    let (mut s, _control) = one_thread_target(state(0, 0, 0, 0, 0));
+    runnable(&mut s, LEADER);
+    s.vfork_barriers.insert(LEADER, None);
+    assert_eq!(kill(&s, libc::SIGTERM), refused(SendRefusal::Die));
+
+    let (mut s, _control) = one_thread_target(state(0, 0, 0, 0, 0));
+    runnable(&mut s, LEADER);
+    s.vfork_barriers.insert(DetTid::from_raw(99), Some(LEADER));
+    assert_eq!(kill(&s, libc::SIGTERM), refused(SendRefusal::Die));
+
+    let usr1 = bit(libc::SIGUSR1);
+    let (mut s, _control) = one_thread_target(state(usr1, 0, 0, 0, usr1));
+    runnable(&mut s, LEADER);
+    assert_eq!(kill(&s, libc::SIGTERM), refused(SendRefusal::Die));
+
+    let (mut s, _control) = one_thread_target(state(0, 0, 0, 0, 0));
+    s.park_futex_waiter(
+        &LEADER,
+        FutexID::private(MmId::initial(TARGET), 0x1000),
+        None,
+        !0,
+        None,
+        false,
+    );
+    assert_eq!(kill(&s, libc::SIGTERM), refused(SendRefusal::Futex(LEADER)));
+}
+
+/// A default-fatal copy for a one-thread receiver polling in
+/// `rt_sigtimedwait` is refused by name, whether it waits for another
+/// signal or for this one unblocked: that probe takes only wait-set
+/// copies and would not end the wait, where Linux ends the group at
+/// once. The blocked waiter is the exception above, not this branch: it
+/// still takes the copy by the wait (a catch).
+#[test]
+fn a_fatal_copy_for_an_rt_sigtimedwait_poller_is_refused_but_a_blocked_waiter_takes_it() {
+    let term = bit(libc::SIGTERM);
+    let usr1 = bit(libc::SIGUSR1);
+
+    // Waiting for another signal, which its own mask blocks.
+    let (mut s, _control) = one_thread_target(state(0, 0, usr1, 0, 0));
+    polling(&mut s, LEADER, "rt_sigtimedwait", None, None);
+    assert!(s.set_sigtimedwait_set(LEADER, Some(usr1)));
+    assert_eq!(kill(&s, libc::SIGTERM), refused(SendRefusal::Die));
+    assert_eq!(tgkill(&s, LEADER, libc::SIGTERM), refused(SendRefusal::Die));
+
+    // Waiting for SIGTERM itself, unblocked outside the wait.
+    let (mut s, _control) = one_thread_target(state(0, 0, 0, 0, 0));
+    polling(&mut s, LEADER, "rt_sigtimedwait", None, None);
+    assert!(s.set_sigtimedwait_set(LEADER, Some(term)));
+    assert_eq!(kill(&s, libc::SIGTERM), refused(SendRefusal::Die));
+
+    // The typed wait state, not the request's debugging label, carries
+    // the capability: the same unblocked waiter under another label is
+    // still refused.
+    let (mut s, _control) = one_thread_target(state(0, 0, 0, 0, 0));
+    polling(&mut s, LEADER, "renamed-debug-label", None, None);
+    assert!(s.set_sigtimedwait_set(LEADER, Some(term)));
+    assert_eq!(kill(&s, libc::SIGTERM), refused(SendRefusal::Die));
+
+    // Waiting for SIGTERM and blocking it: a catch by the wait.
+    let (mut s, _control) = one_thread_target(state(0, 0, term, 0, 0));
+    polling(&mut s, LEADER, "rt_sigtimedwait", None, None);
+    assert!(s.set_sigtimedwait_set(LEADER, Some(term)));
+    assert_eq!(
+        kill(&s, libc::SIGTERM),
+        catch(LEADER, CatchReach::ProbeWaitSetOnly)
+    );
+}
+
 /// A caught copy for a runnable thread is taken at its next boundary: the
 /// named leader for a process-directed send, the named thread for a
 /// thread-directed one.
@@ -289,7 +451,7 @@ fn the_walk_reads_a_calls_temporary_mask() {
 #[test]
 fn each_receiver_state_is_admitted_or_refused_by_name() {
     type Setup = fn(&mut Scheduler);
-    let rows: [(&str, Setup, SendAdmission); 13] = [
+    let rows: [(&str, Setup, SendAdmission); 15] = [
         (
             "runnable",
             |s| runnable(s, LEADER),
@@ -316,14 +478,24 @@ fn each_receiver_state_is_admitted_or_refused_by_name() {
             catch(LEADER, CatchReach::RestartablePoll),
         ),
         (
-            "poll whose probe takes no signal",
+            "poll with no wake contract, whose probe takes no signal",
             |s| polling(s, LEADER, "poll", Some(Errno::EINTR), None),
             refused(SendRefusal::Poll(LEADER)),
         ),
         (
-            "unmasked ppoll",
+            "unmasked ppoll with no wake contract",
             |s| polling(s, LEADER, "ppoll", Some(Errno::EINTR), None),
             refused(SendRefusal::Poll(LEADER)),
+        ),
+        (
+            "interruptible poll (dh-ng607m)",
+            |s| polling_interruptible(s, LEADER, "poll"),
+            catch(LEADER, CatchReach::RestartablePoll),
+        ),
+        (
+            "interruptible unmasked ppoll (dh-ng607m)",
+            |s| polling_interruptible(s, LEADER, "ppoll"),
+            catch(LEADER, CatchReach::RestartablePoll),
         ),
         (
             "poller outside the run queue",
@@ -336,7 +508,7 @@ fn each_receiver_state_is_admitted_or_refused_by_name() {
         (
             "parked in pause",
             |s| parked_in_pause(s, TARGET, LEADER),
-            refused(SendRefusal::Parked(LEADER)),
+            catch(LEADER, CatchReach::Parked),
         ),
         (
             "futex wait",
@@ -376,6 +548,166 @@ fn each_receiver_state_is_admitted_or_refused_by_name() {
         setup(&mut s);
         assert_eq!(kill(&s, libc::SIGUSR1), expected, "{name}");
     }
+}
+
+/// dh-ng607m (seat F2b): the Interruptible drain runs through the
+/// production backend-state filter on the real KVM row. Blocked, ignored
+/// and held copies do not wake the poll; an unreadable state keeps the
+/// existing wake (its own turn then settles authoritatively, never a
+/// bare EINTR from this filter); a second batch merges into the wake in
+/// place with the contract kept; and a send after the poll completed
+/// records nothing.
+#[test]
+fn interruptible_poll_drain_filters_by_backend_state() {
+    let usr1 = SigWrapper::from(Signal::SIGUSR1);
+    let usr2 = SigWrapper::from(Signal::SIGUSR2);
+    let chld = SigWrapper::from(Signal::SIGCHLD);
+
+    let filed = |s: &Scheduler| {
+        s.next_turns[&LEADER]
+            .req
+            .try_read()
+            .and_then(Result::ok)
+            .expect("the leader holds a request")
+    };
+
+    for (name, sets, signal, discarded, wakes) in [
+        (
+            "caught unblocked wakes",
+            state(0, 0, 0, 0, bit(libc::SIGUSR1)),
+            usr1,
+            false,
+            true,
+        ),
+        (
+            "blocked does not wake",
+            state(0, 0, bit(libc::SIGUSR1), 0, bit(libc::SIGUSR1)),
+            usr1,
+            false,
+            false,
+        ),
+        (
+            "ignored does not wake",
+            state(0, 0, 0, bit(libc::SIGUSR1), 0),
+            usr1,
+            true,
+            false,
+        ),
+        (
+            "held SIGCHLD does not wake",
+            state(0, 0, 0, 0, bit(libc::SIGCHLD)),
+            chld,
+            false,
+            false,
+        ),
+    ] {
+        let (mut s, control) = two_processes(sets);
+        polling_interruptible(&mut s, LEADER, "poll");
+        let _ = &control;
+        if discarded {
+            // The sender-turn half of the fate record (`discarded_at_send`):
+            // on this route an ignored copy is refused when it is sent, so
+            // the drain's mask-only filter for standard signals never sees
+            // it. Record that send as the sender's turn would.
+            let queue = crate::scheduler::discarded_at_send::QueueId::Thread(LEADER);
+            let pre = s.discarded_at_send.pre_send(queue, signal.raw(), false);
+            s.discarded_at_send
+                .note_send(queue, signal.raw(), true, pre, None);
+        }
+        s.notify_signal_pending(LEADER, signal);
+        s.drain_pending_cross_task_signals();
+        if wakes {
+            assert_eq!(s.inbound_signals(LEADER), vec![signal], "{name}");
+            let resources = filed(&s);
+            assert_eq!(
+                resources.signal_interrupt_errno(),
+                Some(Errno::EINTR.into_raw()),
+                "{name}: the rewrite keeps the EINTR marker"
+            );
+            assert_eq!(
+                resources.signal_wake_contract(),
+                Some(crate::resources::SignalWakeContract::Interruptible),
+                "{name}: the rewrite keeps the contract"
+            );
+        } else {
+            assert!(s.inbound_signals(LEADER).is_empty(), "{name}");
+            assert!(
+                filed(&s)
+                    .resources
+                    .contains_key(&ResourceID::InternalIOPolling),
+                "{name}: the poll keeps polling"
+            );
+        }
+    }
+
+    // Unreadable backend state: the drain keeps every signal it does not
+    // hold, as the restartable path always did; the woken poll's own turn
+    // settles authoritatively before any EINTR.
+    let (mut s, control) = two_processes(catching());
+    control.script(LEADER, vec![Err(reverie::FactError::Errno(Errno::ENOSYS))]);
+    polling_interruptible(&mut s, LEADER, "poll");
+    s.notify_signal_pending(LEADER, usr1);
+    s.drain_pending_cross_task_signals();
+    assert_eq!(
+        s.inbound_signals(LEADER),
+        vec![usr1],
+        "unreadable state wakes for its own turn to settle"
+    );
+
+    // A second batch merges into the already-woken poll in place.
+    let both = state(0, 0, 0, 0, bit(libc::SIGUSR1) | bit(libc::SIGUSR2));
+    let (mut s, _control) = two_processes(both);
+    polling_interruptible(&mut s, LEADER, "poll");
+    s.notify_signal_pending(LEADER, usr1);
+    s.drain_pending_cross_task_signals();
+    s.notify_signal_pending(LEADER, usr2);
+    s.drain_pending_cross_task_signals();
+    assert_eq!(s.inbound_signals(LEADER), vec![usr1, usr2]);
+    let resources = filed(&s);
+    assert_eq!(
+        resources.resources.len(),
+        1,
+        "one resource, merged in place"
+    );
+    assert_eq!(
+        resources.signal_wake_contract(),
+        Some(crate::resources::SignalWakeContract::Interruptible)
+    );
+
+    // Drain filter in isolation (seat N4): a copy already recorded as
+    // pending (notify gates bypassed) whose backend disposition has since
+    // become SIG_IGN is refused by the drain's own backend-state filter.
+    // A real-time signal is used because standard signals on this route
+    // are filtered by mask alone at the drain (their fate was decided at
+    // send); real-time copies keep the full disposition test there.
+    let rt: SigWrapper = "SIG40".parse().expect("a realtime signal spelling");
+    let (mut s, _control) = two_processes(state(0, 0, 0, bit(40), 0));
+    polling_interruptible(&mut s, LEADER, "poll");
+    s.pending_cross_task_signals
+        .entry(LEADER)
+        .or_default()
+        .push(rt);
+    s.drain_pending_cross_task_signals();
+    assert!(
+        s.inbound_signals(LEADER).is_empty(),
+        "the drain filter alone refuses a since-ignored copy"
+    );
+    assert!(
+        filed(&s)
+            .resources
+            .contains_key(&ResourceID::InternalIOPolling),
+        "the poll keeps polling"
+    );
+
+    // After the poll completed (an ordinary request replaced it), a send
+    // records no wake for the finished poll.
+    let (mut s, _control) = two_processes(catching());
+    polling_interruptible(&mut s, LEADER, "poll");
+    s.next_turns.get_mut(&LEADER).unwrap().req = Ivar::full(Ok(Resources::new(LEADER)));
+    s.notify_signal_pending(LEADER, usr1);
+    s.drain_pending_cross_task_signals();
+    assert!(s.inbound_signals(LEADER).is_empty());
+    assert!(s.pending_cross_task_signals.is_empty());
 }
 
 /// A receiver that cannot take the copy is refused, not passed over: Linux's
@@ -493,10 +825,13 @@ fn a_waiter_in_rt_sigtimedwait_takes_a_default_fatal_signal_it_blocks() {
     polling(&mut s, LEADER, "rt_sigtimedwait", None, None);
     assert!(s.set_sigtimedwait_set(LEADER, Some(term)));
     runnable(&mut s, SIBLING);
-    assert_eq!(kill(&s, libc::SIGTERM), catch(LEADER, CatchReach::Probe));
+    assert_eq!(
+        kill(&s, libc::SIGTERM),
+        catch(LEADER, CatchReach::ProbeWaitSetOnly)
+    );
     assert_eq!(
         tgkill(&s, LEADER, libc::SIGTERM),
-        catch(LEADER, CatchReach::Probe)
+        catch(LEADER, CatchReach::ProbeWaitSetOnly)
     );
 
     let (mut s, control) = two_processes(state(0, 0, term, 0, 0));
@@ -558,13 +893,23 @@ fn a_claim_stands_until_its_copy_is_taken() {
     let (mut s, control) = two_processes(state(0, 0, 0, 0, usr1 | usr2));
     runnable(&mut s, LEADER);
     runnable(&mut s, SIBLING);
+    s.committed_time = LogicalTime::from_nanos(7);
     s.guest_send_committed(LEADER, SendScope::Process, libc::SIGUSR1);
+    let mut expected = GuestSendClaim::default();
+    expected.insert(
+        SendScope::Process,
+        libc::SIGUSR1,
+        LogicalTime::from_nanos(7),
+    );
+    assert_eq!(s.guest_send_claims.get(&LEADER), Some(&expected));
+    // A second standing copy keeps the earliest due time.
+    s.committed_time = LogicalTime::from_nanos(9);
+    s.guest_send_committed(LEADER, SendScope::Thread, libc::SIGUSR2);
     assert_eq!(
-        s.guest_send_claims.get(&LEADER),
-        Some(&GuestSendClaim {
-            shared: usr1,
-            private: 0
-        })
+        s.guest_send_claims
+            .get(&LEADER)
+            .and_then(|claim| claim.earliest_due()),
+        Some(LogicalTime::from_nanos(7))
     );
     // Linux's `signal_wake_up` makes the chosen thread busy: the next copy
     // goes to its sibling.
@@ -577,6 +922,20 @@ fn a_claim_stands_until_its_copy_is_taken() {
     }
     assert_eq!(s.audit_guest_send_claims(), None);
     assert!(s.guest_send_claims.contains_key(&LEADER));
+    // The audit kept the standing copy's due time and pruned the private
+    // copy's, whose queue no longer holds it.
+    let claim = s
+        .guest_send_claims
+        .get(&LEADER)
+        .expect("the standing claim");
+    assert_eq!(
+        claim.due_for(reverie::PendingDomain::Process, libc::SIGUSR1),
+        Some(LogicalTime::from_nanos(7))
+    );
+    assert_eq!(
+        claim.due_for(reverie::PendingDomain::Thread, libc::SIGUSR2),
+        None
+    );
     // Taken: nothing pending any more.
     for tid in [LEADER, SIBLING] {
         control.script(tid, vec![Ok(catching())]);
@@ -585,10 +944,72 @@ fn a_claim_stands_until_its_copy_is_taken() {
     assert!(s.guest_send_claims.is_empty());
 }
 
+/// The same signal claimed in both queues keeps a distinct due time in
+/// each: a later private copy does not overwrite (or inherit) the shared
+/// copy's due time, and consuming the shared copy leaves the private
+/// copy standing with its own.
+#[test]
+fn a_claim_keeps_a_due_time_per_queue() {
+    let usr1 = bit(libc::SIGUSR1);
+    let (mut s, control) = two_processes(state(usr1, usr1, 0, 0, usr1));
+    runnable(&mut s, LEADER);
+    runnable(&mut s, SIBLING);
+    s.committed_time = LogicalTime::from_nanos(7);
+    s.guest_send_committed(LEADER, SendScope::Process, libc::SIGUSR1);
+    s.committed_time = LogicalTime::from_nanos(13);
+    s.guest_send_committed(LEADER, SendScope::Thread, libc::SIGUSR1);
+    let claim = s.guest_send_claims.get(&LEADER).expect("the claim");
+    assert_eq!(claim.shared(), usr1);
+    assert_eq!(claim.private(), usr1);
+    assert_eq!(
+        claim.due_for(reverie::PendingDomain::Process, libc::SIGUSR1),
+        Some(LogicalTime::from_nanos(7))
+    );
+    assert_eq!(
+        claim.due_for(reverie::PendingDomain::Thread, libc::SIGUSR1),
+        Some(LogicalTime::from_nanos(13))
+    );
+    assert_eq!(claim.earliest_due(), Some(LogicalTime::from_nanos(7)));
+
+    // The shared copy is taken; the private copy stands with its own due.
+    for tid in [LEADER, SIBLING] {
+        control.script(tid, vec![Ok(state(usr1, 0, 0, 0, usr1))]);
+    }
+    assert_eq!(s.audit_guest_send_claims(), None);
+    let claim = s.guest_send_claims.get(&LEADER).expect("the claim");
+    assert_eq!(claim.shared(), 0);
+    assert_eq!(
+        claim.due_for(reverie::PendingDomain::Process, libc::SIGUSR1),
+        None
+    );
+    assert_eq!(
+        claim.due_for(reverie::PendingDomain::Thread, libc::SIGUSR1),
+        Some(LogicalTime::from_nanos(13))
+    );
+}
+
+/// A sibling of the claimed receiver may not take the claimed shared
+/// copy itself (the poll entry fallback, dh-ng607m R1): the scheduler
+/// subtracts another thread's claimed bits from the sibling's eligible
+/// shared set, and leaves the receiver's own untouched.
+#[test]
+fn a_claimed_shared_copy_is_not_eligible_for_a_sibling() {
+    let usr1 = bit(libc::SIGUSR1);
+    let usr2 = bit(libc::SIGUSR2);
+    let (mut s, _control) = two_processes(state(0, 0, 0, 0, usr1 | usr2));
+    runnable(&mut s, LEADER);
+    runnable(&mut s, SIBLING);
+    s.guest_send_committed(LEADER, SendScope::Process, libc::SIGUSR1);
+    assert_eq!(s.shared_pending_eligible(SIBLING, usr1 | usr2), usr2);
+    assert_eq!(s.shared_pending_eligible(LEADER, usr1 | usr2), usr1 | usr2);
+}
+
 /// A claimed receiver that begins to wait where it cannot take its copy ends
-/// the run with that refusal: a host call for either copy, and an emulated
-/// `pause` for a shared copy. A copy in its own queue reaches a parked
-/// thread through the observation of its own signals.
+/// the run with that refusal: a host call for either copy. An emulated
+/// `pause` is no refusal for either copy: the observation pass serves a
+/// parked receiver (`select_guest_sent_receiver`), as the observation of
+/// its own signals already reached a copy in its own queue there, so the
+/// claim stands for that pass.
 #[test]
 fn a_claimed_receiver_that_waits_where_it_cannot_take_the_copy_is_refused() {
     let usr1 = bit(libc::SIGUSR1);
@@ -616,21 +1037,8 @@ fn a_claimed_receiver_that_waits_where_it_cannot_take_the_copy_is_refused() {
     runnable(&mut s, SIBLING);
     parked_in_pause(&mut s, TARGET, LEADER);
     s.guest_send_committed(LEADER, SendScope::Process, libc::SIGUSR1);
-    let refusal = s.audit_guest_send_claims();
-    assert_eq!(
-        refusal,
-        Some(ClaimRefusal {
-            receiver: LEADER,
-            signal: libc::SIGUSR1,
-            reason: ClaimReason::Waits(SendRefusal::Parked(LEADER)),
-        })
-    );
-    let text = refusal.unwrap().to_string();
-    assert!(
-        text.starts_with("HERMIT_KVM_SIGNAL_CLAIM_REFUSED: signal 10 ")
-            && text.contains("stage X1 slice D"),
-        "{text}"
-    );
+    assert_eq!(s.audit_guest_send_claims(), None);
+    assert!(s.guest_send_claims.contains_key(&LEADER));
 }
 
 /// A shared copy whose receiver exited, or blocked the signal, before taking

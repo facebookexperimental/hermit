@@ -6,6 +6,42 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+/// Why this host cannot run a test of a process's writes to its own
+/// `/proc/<pid>/mem`, or `None` when it can. Linux forces such a write
+/// through page protection only where `proc_mem.force_override` is `always`
+/// (its default): a guest's native run needs that to write through a
+/// read-only page, and Detcore serves the write on the read-only `/proc`
+/// fallback only then. Hermit's own probe answers, from this test process.
+// Not every test target that includes this module calls it.
+#[allow(dead_code)]
+pub fn proc_mem_writes_unforced() -> Option<String> {
+    unforced_skip(hermit::proc_mem_probe::arm())
+}
+
+/// [`proc_mem_writes_unforced`]'s decision for one probe outcome (`force`):
+/// only a host that does not force such writes skips. A probe that did not
+/// decide (it failed, or made no answer) fails the calling test by the
+/// probe's own description, so a broken probe cannot turn these tests into
+/// skips on every host.
+// Not every test target that includes this module calls it.
+#[allow(dead_code)]
+pub fn unforced_skip(force: detcore_model::proc_mem::ProcMemForce) -> Option<String> {
+    use detcore_model::proc_mem::ProcMemForce;
+    match force {
+        ProcMemForce::Always => None,
+        ProcMemForce::NotForced => Some(format!(
+            "the host does not force a process's writes to its own /proc/<pid>/mem ({}), which \
+             a native run and Detcore's serving on the read-only /proc fallback both need",
+            force.describe()
+        )),
+        undecided => panic!(
+            "the probe of the host's /proc/<pid>/mem policy did not decide ({}): a test that \
+             needs its answer fails by name rather than skip",
+            undecided.describe()
+        ),
+    }
+}
+
 /// Deny flags-zero mount requests with EPERM, allowing the MS_RDONLY retry.
 /// Install only in a test child: seccomp filters cannot be removed.
 /// This also denies flags-zero tmpfs/sysfs mounts, so callers must avoid them.

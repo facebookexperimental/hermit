@@ -54,9 +54,11 @@ Known limits, the same on ptrace and KVM unless a line says otherwise:
   to the other. Detcore's own record of late events cannot replace the count: it
   writes the same process-global counter, and it sees only a clock past the
   target, not an exit exactly at the target that the backend did not step to.
-* `--strict` accepts `--imprecise-timers`. An imprecise slice end lands at the
-  first exit at or past its target, a host-timed point, so the schedule of such
-  a run can change from one run to the next.
+* `--strict` accepts `--imprecise-timers` in a non-recording run. An imprecise
+  slice end lands at the first exit at or past its target, a host-timed point,
+  so the schedule of such a run can change from one run to the next. While
+  recording preemptions the flag does not apply: recorded slice ends arm
+  precisely, so the recording can be replayed precisely.
 * Where the runtime cannot unwind guest stacks, `--stacktrace-event` (with or
   without `--stacktrace-signal`, which acts only at those events) and the stack
   phase of `hermit analyze` are not refused: they print `Could not read
@@ -151,7 +153,7 @@ configuration without changing scheduling behavior.
 
 | Setting | Relevant behavior |
 | --- | --- |
-| `--imprecise-timers` | Selects an imprecise rather than precise timer arm in `post_handler_hook`. |
+| `--imprecise-timers` | Selects an imprecise rather than precise timer arm in `post_handler_hook` only where it applies: non-recording runs. Recorded slice ends (and kept-timer re-arms) always arm precisely, and their overshoots are reported as in a precise run. |
 | `--interrupt-at` | Needs a timer and RCB logical time to stop at the requested branch count. |
 | `--preemption-stacktrace`, `--preemption-stacktrace-log-file` | Produce the requested output in the timer-event handler. Refused where the runtime cannot unwind guest stacks (`provides_guest_backtraces`: false on KVM). |
 | `--panic-on-rbc-overshoot` (alias `--panic-on-rcb-overshoot`) | Checks a precise timer's branch-count overshoot during RCB sampling. |

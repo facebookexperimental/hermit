@@ -130,6 +130,28 @@ pub(crate) fn report_proc_mode(recorded: Option<bool>, actual: Option<bool>) {
     }
 }
 
+/// A replay's warning where its recording's decision on serving a guest's
+/// write to its own memory on a read-only `/proc` and this host's
+/// `/proc/<pid>/mem` policy differ (`detcore_model::proc_mem::replay_mismatch`).
+/// The replay follows the recording either way. Only a recording whose
+/// `/proc` was read-only (`recorded_readonly`), or whose mode is unknown, took
+/// that decision: on a writable `/proc` the kernel served the open itself.
+pub(crate) fn report_proc_mem_mismatch(
+    recorded_readonly: Option<bool>,
+    recorded: &detcore_model::proc_mem::ProcMemForce,
+    here: &detcore_model::proc_mem::ProcMemForce,
+) {
+    if recorded_readonly == Some(false) {
+        return;
+    }
+    if let Some(mismatch) = detcore_model::proc_mem::replay_mismatch(recorded, here) {
+        write_warning(&format!(
+            "hermit: warning: /proc mem writes on a read-only /proc: {mismatch}; the replay \
+             follows the recording.\n"
+        ));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::fd::AsRawFd;

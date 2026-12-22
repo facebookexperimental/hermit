@@ -793,7 +793,7 @@ wrap_test_suite(
         name: (
             "cpuid-faulting+userns-mount",
             CPUID_FAULTING_REASON
-            + "; and it opens /proc/self/mem O_RDWR, which needs a writable procfs mounted in fresh user, mount and PID namespaces (where refused, Hermit falls back to a read-only /proc and the open fails with EROFS)",
+            + "; and it opens /proc/self/mem O_RDWR, which needs a writable procfs mounted in fresh user, mount and PID namespaces (where refused, Hermit falls back to a read-only /proc, where it serves that open only if the host forces a process's /proc mem writes; rr_suite's rr_syscall_bp_on_a_readonly_proc tests that shape)",
         )
         if name == "rr_syscall_bp"
         else ("cpuid-faulting", CPUID_FAULTING_REASON)
@@ -883,4 +883,16 @@ record_c_workloads("tests")
 buck_export_file(
     name = "Cargo.toml",
     visibility = ["//hermetic_infra/hermit:"],
+)
+
+# This package's Rust sources and Cargo manifests, at their paths, for the
+# pinned-rustfmt contract test (fb-only/contract_checks:check-rustfmt-roots-gate),
+# which assembles its tree from every Hermit package's :rustfmt-sources.
+buck_filegroup(
+    name = "rustfmt-sources",
+    srcs = glob([
+        "**/*.rs",
+        "**/Cargo.toml",
+    ]),
+    visibility = ["//hermetic_infra/hermit/fb-only/contract_checks:"],
 )

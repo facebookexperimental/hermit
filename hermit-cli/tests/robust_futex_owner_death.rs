@@ -46,6 +46,7 @@ use std::fs::File;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::process::Output;
 use std::process::Stdio;
 
 fn repository() -> &'static Path {
@@ -90,6 +91,18 @@ fn run_captured(
         stdout: fs::read_to_string(stdout_path).unwrap_or_default(),
         stderr: fs::read_to_string(stderr_path).unwrap_or_default(),
     };
+    if !status.success() {
+        // A host that will not qualify the x86-64-v3 profile this launch
+        // requests (a host fact, dh-38lkn5) takes the shared named skip, as
+        // hermit_output does for every other case: it records the marker and
+        // exits this process. Any other failure falls through unchanged.
+        let output = Output {
+            status,
+            stdout: captured.stdout.clone().into_bytes(),
+            stderr: captured.stderr.clone().into_bytes(),
+        };
+        hermit_test::abort_on_host_fact_v3_refusal(label, &command, &output);
+    }
     if expect_success {
         assert!(
             status.success(),
@@ -1132,7 +1145,7 @@ fn ptrace_records_a_self_aliased_word_woken_once_and_refuses_older_recordings() 
     // and a recording from before the change, 0x14f, is still refused by
     // the exact-match gate.
     assert_eq!(
-        metadata["version"], 0x1aa,
+        metadata["version"], 0x1bc,
         "RECORD_VERSION moved; point this test at the current version and the one before"
     );
     metadata["version"] = serde_json::json!(0x14f);

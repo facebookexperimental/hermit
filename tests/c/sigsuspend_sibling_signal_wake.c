@@ -54,13 +54,13 @@
  *                 wait with EINTR and one handler run on the waiting thread.
  *   raw-blocked:  a sibling stores a word that blocks SIGUSR1 before the
  *                 waiter enters. Its SIGUSR1 must stay pending without ending
- *                 the wait, and its SIGUSR2 a second later ends it.
+ *                 the wait, and its SIGUSR2 one unit later ends it.
  *   raw-race:     a sibling stores the blocking word and sends SIGUSR1 while
- *                 the waiter is entering the call, and sends SIGUSR2 a second
+ *                 the waiter is entering the call, and sends SIGUSR2 one unit
  *                 later. Linux installs whichever word the kernel copies, so
  *                 either signal may end the wait; the phase prints only what
  *                 holds either way, and the run must not hang.
- *   raw-stale:    as raw-race, but the sibling waits a second after its store
+ *   raw-stale:    as raw-race, but the sibling waits one unit after its store
  *                 before it sends SIGUSR1, and another before SIGUSR2.
  *
  * Detcore reads the word in the waiter's turn and passes the real call its
@@ -123,6 +123,12 @@
  *   unmasked: ignored-alarm, ignored-chld and fatal-term, whose signals are
  *             not blocked outside the call.
  *   all:      every phase, as with no argument.
+ *
+ * One masked-phase delay unit is 100 ms. The 25 rounds request 22.5 s of
+ * sleep in total. Using whole seconds would require 225 s just to record
+ * the guest, beyond the 180 s limit for recording and replay together.
+ * The unmasked phases still need a three-second delay to outlast the
+ * one-second alarm and child exit.
  *
  * Each mode runs its phases in the same order and with the same checks as the
  * full run, so every phase checks Linux behavior in every mode, natively and
@@ -289,9 +295,17 @@ static void sleep_one_second(void) {
   nanosleep(&one_second, NULL);
 }
 
+/* The masked phases' fixture unit (see the comment at the top): 100 ms
+ * where a phase slept a second, so every sleep keeps its place and its
+ * relative length. The unmasked phases never call this. */
+static void sleep_masked_units(int units) {
+  struct timespec delay = {0, units * 100000000L};
+  nanosleep(&delay, NULL);
+}
+
 static void* send_usr1(void* arg) {
   (void)arg;
-  sleep_one_second();
+  sleep_masked_units(1);
   syscall(SYS_tgkill, getpid(), waiter_tid, SIGUSR1);
   return NULL;
 }
@@ -300,9 +314,9 @@ static void* block_usr1_before_wait(void* arg) {
   (void)arg;
   atomic_store(&raw_mask, SIGNAL_BIT(SIGUSR1));
   atomic_store(&sibling_ready, 1);
-  sleep_one_second();
+  sleep_masked_units(1);
   syscall(SYS_tgkill, getpid(), waiter_tid, SIGUSR1);
-  sleep_one_second();
+  sleep_masked_units(1);
   send_wake(SIGUSR2);
   return NULL;
 }
@@ -322,7 +336,7 @@ static void* block_usr1_during_wait(void* arg) {
   wait_for_waiter_entering();
   atomic_store(&raw_mask, SIGNAL_BIT(SIGUSR1));
   syscall(SYS_tgkill, getpid(), waiter_tid, SIGUSR1);
-  sleep_one_second();
+  sleep_masked_units(1);
   syscall(SYS_tgkill, getpid(), waiter_tid, SIGUSR2);
   return NULL;
 }
@@ -332,10 +346,19 @@ static void* block_usr1_after_entry(void* arg) {
   atomic_store(&sibling_ready, 1);
   wait_for_waiter_entering();
   atomic_store(&raw_mask, SIGNAL_BIT(SIGUSR1));
-  sleep_one_second();
+  sleep_masked_units(1);
   syscall(SYS_tgkill, getpid(), waiter_tid, SIGUSR1);
-  sleep_one_second();
+  sleep_masked_units(1);
   syscall(SYS_tgkill, getpid(), waiter_tid, SIGUSR2);
+  return NULL;
+}
+
+/* Restart-handled's sibling: three fixture units, as the unmasked sibling
+ * sleeps three seconds, then the waking SIGUSR2. */
+static void* sibling_masked(void* arg) {
+  (void)arg;
+  sleep_masked_units(3);
+  send_wake(SIGUSR2);
   return NULL;
 }
 
@@ -358,6 +381,37 @@ static int raw_phase(const char* name, void* (*sibling_main)(void*)) {
   atomic_store(&raw_mask, 0);
   atomic_store(&sibling_ready, 0);
   atomic_store(&waiter_entering, 0);
+
+  /* Raw-race and raw-stale send both signals, and their premise is that one
+   * ends the wait while the other stays pending. With an empty sa_mask the
+   * second signal can interrupt the first handler before sigreturn when the
+   * waiter is descheduled there, which runs both handlers in the wait and
+   * leaves nothing pending through no fault of the scheduler. Blocking both
+   * user signals during these two phases' handlers makes the premise hold
+   * however the threads are scheduled. It changes nothing the phases test:
+   * Linux still chooses the delivered signal under the temporary mask, the
+   * other still stays pending, and run_pending_handlers still runs it. No
+   * other phase installs this, so no other case's handler semantics move. */
+  int pair_phase = sibling_main == block_usr1_during_wait ||
+      sibling_main == block_usr1_after_entry;
+  struct sigaction previous[2];
+  if (pair_phase) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sigemptyset(&sa.sa_mask);
+    sigaddset(&sa.sa_mask, SIGUSR1);
+    sigaddset(&sa.sa_mask, SIGUSR2);
+    sa.sa_handler = on_usr1;
+    if (sigaction(SIGUSR1, &sa, &previous[0]) != 0) {
+      puts("SIGSUSPEND_SIBLING_SIGACTION_FAILED");
+      return 1;
+    }
+    sa.sa_handler = on_usr2;
+    if (sigaction(SIGUSR2, &sa, &previous[1]) != 0) {
+      puts("SIGSUSPEND_SIBLING_SIGACTION_FAILED");
+      return 1;
+    }
+  }
 
   pthread_t thread;
   if (pthread_create(&thread, NULL, sibling_main, NULL) != 0) {
@@ -395,9 +449,14 @@ static int raw_phase(const char* name, void* (*sibling_main)(void*)) {
     return 1;
   }
   int on_waiter = usr1_on_waiter && (usr2_runs == 0 || usr2_on_waiter);
+  if (pair_phase &&
+      (sigaction(SIGUSR1, &previous[0], NULL) != 0 ||
+       sigaction(SIGUSR2, &previous[1], NULL) != 0)) {
+    puts("SIGSUSPEND_SIBLING_SIGACTION_FAILED");
+    return 1;
+  }
 
-  if (sibling_main == block_usr1_during_wait ||
-      sibling_main == block_usr1_after_entry) {
+  if (pair_phase) {
     /* Either signal may end the wait, and the other one stays pending until
      * the handlers run above. */
     printf(
@@ -416,7 +475,7 @@ static int raw_phase(const char* name, void* (*sibling_main)(void*)) {
              usr2_runs == 1 && on_waiter);
   }
   /* raw-blocked: the blocked SIGUSR1 must not end the wait, so it ends only
-   * with the SIGUSR2 that the sibling sends a second after SIGUSR1. */
+   * with the SIGUSR2 that the sibling sends one unit after SIGUSR1. */
   int wake_checked = sibling_main == block_usr1_before_wait;
   int after_send = wake_checked && woke_after_send(name, &end);
   printf(
@@ -462,7 +521,7 @@ static int restart_handled_phase(void) {
   usr2_on_waiter = 0;
 
   pthread_t thread;
-  if (pthread_create(&thread, NULL, sibling, NULL) != 0) {
+  if (pthread_create(&thread, NULL, sibling_masked, NULL) != 0) {
     puts("SIGSUSPEND_SIBLING_PTHREAD_CREATE_FAILED");
     return 1;
   }

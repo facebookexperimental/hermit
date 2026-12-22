@@ -72,7 +72,7 @@ set -uo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 readonly SCRIPT_DIR
 
-base_listed= base_dir= candidate_listed= candidate_outcomes= dropped= suite=nextest
+base_listed='' base_dir='' candidate_listed='' candidate_outcomes='' candidate_labels='' dropped='' suite=nextest
 report_only=0 case_selected=0
 expected_base_commit=${HERMIT_CENSUS_EXPECTED_BASE_COMMIT:-${HERMIT_CENSUS_BASE_COMMIT:-}}
 while (($#)); do
@@ -81,6 +81,7 @@ while (($#)); do
         --base-dir) base_dir=$2; shift 2 ;;
         --candidate-listed) candidate_listed=$2; shift 2 ;;
         --candidate-outcomes) candidate_outcomes=$2; shift 2 ;;
+        --candidate-labels) candidate_labels=$2; shift 2 ;;
         --dropped) dropped=$2; shift 2 ;;
         --suite) suite=$2; shift 2 ;;
         --report-only) report_only=1; shift ;;
@@ -131,7 +132,7 @@ fi
 # disagrees with the file is truncated/short, and one stamped with a
 # different commit than expected is stale. All refusals name the file
 # and the check that failed; none degrades to a pass.
-base_commit= base_declared_count=
+base_commit='' base_declared_count=''
 base_header=$(head -n 1 -- "$base_listed")
 base_header_re='^# census-base: commit=([0-9a-f]{7,40}) count=([0-9]+)$'
 if [[ $base_header =~ $base_header_re ]]; then
@@ -143,7 +144,9 @@ if [[ -z $base_commit ]]; then
     exit 2
 fi
 if [[ -n $base_commit ]]; then
-    base_actual_count=$(grep -Ev '^[[:space:]]*$|^#' -- "$base_listed" | wc -l)
+    # grep -c exits 1 on a zero count; that 0 is the answer here, and
+    # the truncated refusal below must still run under errexit callers.
+    base_actual_count=$(grep -cEv '^[[:space:]]*$|^#' -- "$base_listed" || true)
     base_actual_count=${base_actual_count//[[:space:]]/}
     if [[ $base_actual_count != "$base_declared_count" ]]; then
         printf 'census-check: census-base-truncated: base population %s declares count=%s but holds %s ids; a short/truncated base is refused by name\n' "$base_listed" "$base_declared_count" "$base_actual_count" >&2
@@ -156,6 +159,10 @@ if [[ -n $base_commit ]]; then
 fi
 if [[ -n $candidate_listed && ! -s $candidate_listed ]]; then
     printf 'census-check: candidate population %s is missing or empty; refusing\n' "$candidate_listed" >&2
+    exit 2
+fi
+if [[ -n $candidate_labels && ! -s $candidate_labels ]]; then
+    printf 'census-check: candidate labels %s are missing or empty; refusing\n' "$candidate_labels" >&2
     exit 2
 fi
 if [[ -n $candidate_outcomes && ! -s $candidate_outcomes ]]; then
@@ -193,6 +200,9 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 mkdir "$scratch/base" "$scratch/candidate"
 grep -Ev '^#' -- "$base_listed" >"$scratch/base/$suite.listed-ids"
+if [[ -n $candidate_labels ]]; then
+    cp -- "$candidate_labels" "$scratch/candidate/$suite.labels.json"
+fi
 if [[ -n $candidate_outcomes ]]; then
     cp -- "$candidate_outcomes" "$scratch/candidate/$suite.outcomes.json"
 elif [[ -n $candidate_listed ]]; then

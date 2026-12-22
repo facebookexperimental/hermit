@@ -74,6 +74,7 @@ static IOV_OVERWRITTEN_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static LITEINST_COMPAT_FIXTURE: OnceLock<PathBuf> = OnceLock::new();
 static LITEINST_SEMANTIC_FIXTURE: OnceLock<PathBuf> = OnceLock::new();
 static LITEINST_COMPRESSED_FIXTURES: OnceLock<[PathBuf; 2]> = OnceLock::new();
+static MODE_PROBE: OnceLock<PathBuf> = OnceLock::new();
 
 const COMPAT_FIXTURE_CONTENT: &[u8] = b"liteinst compatibility fixture\n";
 const COMPAT_FIXTURE_SHA256: &str =
@@ -1166,9 +1167,26 @@ const SIGALRM_PIPE_READ_EINTR: &str = concat!(
 /// of a child that exits first interrupts nothing (`childexit`). A SIGALRM
 /// blocked across the read does not interrupt it: the read returns the byte,
 /// and the handler runs when SIGALRM is unblocked, before `sigprocmask`
-/// returns (`blocked`, coord7 review of ec9b2177, S4(a)). (`scmswitch_other`,
-/// the unrelated-pipe control of finding 1 of rev5338-cx's review of
-/// 4d17d5ab, moved to the refusal test in round 10.2: see there.)
+/// returns (`blocked`).
+///
+/// EXPECTATION CORRECTION, for behaviour the pinned Reverie already has: the
+/// unrelated-pipe control for `scmswitch` (`scmswitch_other`) is back here
+/// from the refusal test, where the whole-vector over-refusal (every pipe
+/// untracked when no `msg_len` of the batch is proven private) had put it.
+/// The child rewrites shared control data during the parent's two-message
+/// `sendmmsg` to name a third pipe, so the read end itself is never passed
+/// and Linux returns EINTR after the handler. In-guest, while the runtime
+/// holds a descriptor of its own (its coordinator connection, in every run),
+/// reverie-inguest dispatches such a call one message at a time, each from a
+/// copy taken after the earlier messages were sent and their `msg_len`
+/// stored (`dispatch_with_scm_rights_copy`, Reverie d0cb83c1ca and
+/// ae8ccf94fb). Detcore's batch rule never treats one message as a batch,
+/// so each dispatch untracks only the pipe its message names, and the
+/// unnamed read end stays admitted, as on Linux. A call the runtime passes
+/// whole still meets the whole-vector rule. This row is the end-to-end guard
+/// for that per-message dispatch: with the copy bypassed, the in-guest run
+/// refuses the read with errno 95 before the alarm, which fails the exact
+/// comparison with Linux's output. Each backend is verified at L2.
 #[test]
 fn in_guest_trap_sigalrm_interrupts_a_guest_held_pipe_read_as_ptrace_does() {
     let _guard = hermit_run_guard();
@@ -1207,6 +1225,8 @@ fn in_guest_trap_sigalrm_interrupts_a_guest_held_pipe_read_as_ptrace_does() {
                 "child_exit=0\n",
             ),
         ),
+        // Expectation correction: see the doc comment above.
+        ("scmswitch_other", SIGALRM_PIPE_READ_EINTR),
     ] {
         for backend in ["ptrace", "in-guest-trap"] {
             let stdout = strict_sigalrm_fixture_run(&guest, backend, Some("1"), "0", mode);
@@ -1269,15 +1289,11 @@ fn in_guest_trap_sigalrm_interrupts_a_guest_held_pipe_read_as_ptrace_does() {
 ///   it once the first message is sent, so the child receives the read end,
 ///   and Linux returns EAGAIN at once (finding 1 of rev5338-cx's review of
 ///   4d17d5ab).
-/// - `scmswitch_other`: as `scmswitch`, where the control data is rewritten
-///   to a third pipe's read end, so the read end itself is never passed and
-///   Linux returns EINTR after the handler (rev5338-cx's unrelated-pipe
-///   control). In-guest, the runtime maps shared memory Detcore does not
-///   see, so no `msg_len` of the batch is proven private, and the send
-///   untracks every pipe the parent holds (round 10.2, coord7, 2:32 PM ET;
-///   `tool_runs_in_guest_process`). The read is then refused by name: a
-///   deliberate over-refusal until minibeads dh-cge466 has the runtime
-///   register those mappings. ptrace stays compared with Linux.
+/// - (`scmswitch_other`, the unrelated-pipe control for `scmswitch`, which
+///   the whole-vector over-refusal refused here because no `msg_len` of the
+///   batch was proven private, is compared with Linux and ptrace again in
+///   `in_guest_trap_sigalrm_interrupts_a_guest_held_pipe_read_as_ptrace_does`,
+///   an expectation correction: see there.)
 /// - `stdin`: of the container's standard input, which phase 1's earlier
 ///   rule refuses as stdio that may wait. Under ptrace the guest's standard
 ///   input is the container's own, empty, so the read returns 0: the
@@ -1364,9 +1380,6 @@ fn in_guest_trap_refuses_by_name_the_sigalrm_pipe_reads_slice_2_does_not_place()
         // marked every pipe the parent holds untracked.
         ("scmalias_shared", eagain, diverged),
         ("scmalias_shared_wait", eagain, diverged),
-        // An unrelated pipe passed by a batch whose later entry reads control
-        // data: in-guest, no msg_len is proven private (see the doc above).
-        ("scmswitch_other", SIGALRM_PIPE_READ_EINTR, diverged),
         (
             "stdin",
             concat!(
@@ -3578,6 +3591,73 @@ fn liteinst_in_guest_refuses_exec_and_thread_creation_by_name() {
                 "{backend} {program}: {stderr}"
             );
         }
+    }
+}
+
+/// The epoch the mode probe's runs use.
+const MODE_PROBE_EPOCH: &str = "2026-01-01T00:00:00Z";
+
+/// `tests/fixtures/liteinst_mode_probe.c`: reports whether the runtime of its
+/// own process image patched a syscall site in that image's text, by
+/// comparing the bytes of its one syscall function before and after calling
+/// through it. It reads no runtime state, configuration or clock.
+fn mode_probe() -> &'static Path {
+    MODE_PROBE.get_or_init(|| {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let build_root = process_build_root("liteinst-mode-probe");
+        fs::create_dir_all(&build_root).expect("failed to create the mode probe directory");
+        let probe = build_root.join("liteinst_mode_probe");
+        let compiled = Command::new("cc")
+            .args(["-O2", "-Wall", "-Wextra", "-Werror"])
+            .arg(fixtures.join("liteinst_mode_probe.c"))
+            .arg("-o")
+            .arg(&probe)
+            .output()
+            .expect("failed to compile the mode probe");
+        assert!(compiled.status.success(), "{compiled:?}");
+        probe
+    })
+}
+
+/// Runs the mode probe as the first image under `backend`, strict, with the
+/// timer off and the mode probe's epoch; `tag` is the probe's one argument.
+fn run_mode_probe(backend: &str, tag: &str) -> Output {
+    let mut command = Command::new(hermit_binary());
+    command
+        .args(["--log=error", "--backend", backend, "run"])
+        .args(["--max-timeslice=disabled", "--strict", "--base-env=minimal"])
+        .arg("--")
+        .arg(mode_probe())
+        .arg(tag)
+        .env("HERMIT_EPOCH", MODE_PROBE_EPOCH)
+        .env_remove("REVERIE_LITEINST_SITE_PATCHING")
+        .stdin(Stdio::null());
+    super::hermit_test::hermit_output("hermit run", &mut command)
+}
+
+/// The mode probe's controls, each the run's only image: under
+/// `--backend=liteinst` (site patching on) its syscall site is patched, which
+/// shows the site is patchable; under `--backend=in-guest-trap` (patching off)
+/// it is not. An unpatchable site fails this test; it never skips.
+#[test]
+fn the_mode_probe_sees_patching_under_liteinst_and_none_under_in_guest_trap() {
+    let _guard = hermit_run_guard();
+    for (backend, expected) in [
+        ("liteinst", "root patched\n"),
+        ("in-guest-trap", "root unpatched\n"),
+    ] {
+        let output = run_mode_probe(backend, "root");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{backend}: {:?}: {stderr}",
+            output.status
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            expected,
+            "{backend}: {stderr}"
+        );
     }
 }
 

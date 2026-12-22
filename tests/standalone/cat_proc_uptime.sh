@@ -9,8 +9,11 @@
 # verified run that reads it must be reproducible bit for bit, and the value
 # must advance as virtual time advances: a frozen rendering would be
 # reproducible too, so parity alone is not enough. The guest therefore reads
-# uptime, sleeps a virtual second, reads again, sleeps, reads: the
-# whole-second values must strictly increase, identically in both runs.
+# uptime, sleeps a virtual second, reads again, sleeps, reads: Detcore prints
+# the uptime to the centisecond, as Linux's uptime_proc_show does, so each read
+# must be at least a whole second (100 centiseconds) past the one before,
+# identically in both runs. The first read comes within the first virtual
+# second, 120 seconds after the virtual boot.
 #
 # This test used to assert the opposite: it ran a relaxed
 # `--verify --no-sequentialize-threads --no-deterministic-io` and required the
@@ -42,13 +45,19 @@ if [ "$res" != 0 ]; then
     exit 1
 fi
 
-mapfile -t secs < <(printf '%s\n' "$out" | sed -nE 's/^([0-9]+)\.[0-9]{2} [0-9]+\.[0-9]{2}$/\1/p')
-if [ "${#secs[@]}" != 3 ]; then
-    echo "Error!  Expected 3 /proc/uptime lines, saw ${#secs[@]}."
+mapfile -t centis < <(printf '%s\n' "$out" | sed -nE 's/^([0-9]+)\.([0-9]{2}) 0\.00$/\1\2/p')
+if [ "${#centis[@]}" != 3 ]; then
+    echo "Error!  Expected 3 /proc/uptime lines with no idle time, saw ${#centis[@]}."
     exit 1
 fi
-if ! [ "${secs[0]}" -lt "${secs[1]}" ] || ! [ "${secs[1]}" -lt "${secs[2]}" ]; then
-    echo "Error!  /proc/uptime did not strictly increase across sleeps: ${secs[*]}."
+# Base 10: the digits keep the centiseconds' leading zero.
+first=$((10#${centis[0]})); second=$((10#${centis[1]})); third=$((10#${centis[2]}))
+if [ "$first" -lt 12000 ] || [ "$first" -ge 12100 ]; then
+    echo "Error!  The first /proc/uptime read is not within its first virtual second: ${centis[0]} centiseconds."
+    exit 1
+fi
+if [ $((second - first)) -lt 100 ] || [ $((third - second)) -lt 100 ]; then
+    echo "Error!  /proc/uptime did not advance a whole second across each sleep: ${centis[*]} centiseconds."
     exit 1
 fi
 

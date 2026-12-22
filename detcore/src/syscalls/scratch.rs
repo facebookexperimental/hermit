@@ -22,7 +22,7 @@ use reverie::syscalls::Syscall;
 use tracing::info;
 use tracing::warn;
 
-use crate::record_or_replay::RecordOrReplay;
+use crate::run_mode::RunMode;
 use crate::tool_local::Detcore;
 
 /// Inject the syscall that `call` makes for a buffer of `N` bytes holding
@@ -47,7 +47,7 @@ pub(crate) async fn inject_with_scratch<G, T, const N: usize>(
 ) -> Result<(i64, [u8; N]), Errno>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match on_stack(guest, &initial, &call).await {
         Err(Errno::EFAULT) => {
@@ -61,6 +61,23 @@ where
     }
 }
 
+/// [`inject_with_scratch`] with the buffer only in a transient private
+/// page, never in the guest stack scratch: for a probe made while a
+/// forwarded call is being staged, whose stack scratch the forwarded
+/// call itself may still need (the fdlink respell walk,
+/// `Detcore::guest_fd_link_target`).
+pub(crate) async fn inject_in_transient_page<G, T, const N: usize>(
+    guest: &mut G,
+    initial: [u8; N],
+    call: impl Fn(AddrMut<'_, u8>) -> Syscall,
+) -> Result<(i64, [u8; N]), Errno>
+where
+    G: Guest<Detcore<T>>,
+    T: RunMode,
+{
+    in_transient_page(guest, &initial, &call).await
+}
+
 /// [`inject_with_scratch`] with the buffer in the guest stack scratch.
 /// `Err(EFAULT)` when the scratch cannot hold it.
 async fn on_stack<G, T, const N: usize>(
@@ -70,7 +87,7 @@ async fn on_stack<G, T, const N: usize>(
 ) -> Result<(i64, [u8; N]), Errno>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let mut stack = guest.stack().await;
     let buffer = stack.reserve::<[u8; N]>().cast::<u8>();
@@ -99,7 +116,7 @@ async fn in_transient_page<G, T, const N: usize>(
 ) -> Result<(i64, [u8; N]), Errno>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let mapped = guest
         .inject_with_retry(Syscall::Mmap(
@@ -142,7 +159,7 @@ async fn run<G, T, const N: usize>(
 ) -> Result<(i64, [u8; N]), Errno>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     guest.memory().write_exact(buffer, initial)?;
     let result = guest.inject_with_retry(call(buffer)).await?;

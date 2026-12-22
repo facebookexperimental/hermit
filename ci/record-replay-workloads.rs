@@ -29,7 +29,7 @@ pub const REQUIRED_ENV: &str = "HERMIT_PREPARED_NEXTEST_REQUIRED";
 pub const PACKAGE: &str = "hermetic_infra_hermit_tests";
 pub const C_FLAGS: [&str; 3] = ["-O0", "-g", "-pthread"];
 
-pub const C_SOURCES: [(&str, &str); 50] = [
+pub const C_SOURCES: [(&str, &str); 51] = [
     ("c_getpid", "tests/c/getpid.c"),
     ("c_getsockopt_null", "tests/c/getsockopt_null.c"),
     ("c_setsockopt_replay", "tests/c/record_replay_setsockopt.c"),
@@ -175,6 +175,10 @@ pub const C_SOURCES: [(&str, &str); 50] = [
     (
         "c_record_replay_shared_mappings",
         "tests/c/record_replay_shared_mappings.c",
+    ),
+    (
+        "c_record_replay_thread_reopen_flock",
+        "tests/c/record_replay_thread_reopen_flock.c",
     ),
 ];
 
@@ -1065,8 +1069,24 @@ fn prune_stale(build_root: &Path, current: &Path) -> Result<(), String> {
 
 /// Removes each directory in `build_root` whose name `select` accepts and
 /// whose newest of its own and its envelope's modification time is at least
-/// `age` old.
+/// `age` old. A directory already gone when its removal runs is pruned: test
+/// processes share `build_root`, and one removes its own Cargo log directory
+/// whenever its preparation ends, which can be after this listing named it.
 fn prune(build_root: &Path, select: impl Fn(&str) -> bool, age: Duration) -> Result<(), String> {
+    prune_with(build_root, select, age, |path: &Path| {
+        fs::remove_dir_all(path)
+    })
+}
+
+/// [`prune`], removing each directory with `remove`. A test replaces it to
+/// make a directory vanish just before its removal, as a concurrent test
+/// process's own cleanup can.
+fn prune_with(
+    build_root: &Path,
+    select: impl Fn(&str) -> bool,
+    age: Duration,
+    remove: impl Fn(&Path) -> std::io::Result<()>,
+) -> Result<(), String> {
     let now = std::time::SystemTime::now();
     for entry in fs::read_dir(build_root).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
@@ -1083,7 +1103,11 @@ fn prune(build_root: &Path, select: impl Fn(&str) -> bool, age: Duration) -> Res
         if used.is_some_and(|used| now.duration_since(used).unwrap_or_default() < age) {
             continue;
         }
-        fs::remove_dir_all(&path).map_err(|e| format!("cannot prune {}: {e}", path.display()))?;
+        match remove(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("cannot prune {}: {error}", path.display())),
+        }
     }
     Ok(())
 }
@@ -1700,6 +1724,68 @@ mod tests {
                 fs::File::open(&path).unwrap().set_modified(then).unwrap();
             }
         }
+    }
+
+    /// Old Cargo log directories under `root`, named `<prefix><n>-<n>` for
+    /// each of `numbers`, each aged past `PRUNE_AFTER`.
+    fn old_cargo_logs(root: &Path, numbers: &[u32]) -> Vec<PathBuf> {
+        numbers
+            .iter()
+            .map(|number| {
+                let path = root.join(format!("{CARGO_LOGS_PREFIX}{number}-{number}"));
+                fs::create_dir(&path).unwrap();
+                age(&path, PRUNE_AFTER * 2);
+                path
+            })
+            .collect()
+    }
+
+    /// An old directory that is already gone when prune removes it, because
+    /// a concurrent test process's own cleanup removed it after the listing
+    /// named it, counts as pruned, and the scan goes on to the others. The
+    /// remover makes each directory vanish first, deterministically.
+    #[test]
+    fn prune_counts_a_directory_already_gone_at_its_removal_as_pruned() {
+        let fixture = Fixture::new();
+        old_cargo_logs(&fixture.0, &[1, 2]);
+        let removals = std::cell::Cell::new(0);
+        let pruned = prune_with(
+            &fixture.0,
+            |name| name.starts_with(CARGO_LOGS_PREFIX),
+            PRUNE_AFTER,
+            |path: &Path| {
+                removals.set(removals.get() + 1);
+                // Another process removes it first.
+                fs::remove_dir_all(path)?;
+                fs::remove_dir_all(path)
+            },
+        );
+        assert_eq!(pruned, Ok(()));
+        assert_eq!(
+            removals.get(),
+            2,
+            "the scan stopped at a vanished directory"
+        );
+        assert_eq!(directories(&fixture.0), Vec::<String>::new());
+    }
+
+    /// Only NotFound counts as already pruned: any other removal error still
+    /// fails the preparation, naming the directory and the error.
+    #[test]
+    fn prune_still_fails_on_any_other_removal_error() {
+        let fixture = Fixture::new();
+        let paths = old_cargo_logs(&fixture.0, &[3]);
+        let pruned = prune_with(
+            &fixture.0,
+            |name| name.starts_with(CARGO_LOGS_PREFIX),
+            PRUNE_AFTER,
+            |_: &Path| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        );
+        let error = pruned.expect_err("a permission error did not fail the prune");
+        assert_eq!(
+            error,
+            format!("cannot prune {}: permission denied", paths[0].display())
+        );
     }
 
     /// Two preparations at once, each with its own lock description as two

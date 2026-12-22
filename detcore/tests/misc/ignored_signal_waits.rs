@@ -10,6 +10,7 @@
 
 use detcore::Config;
 use detcore::Detcore;
+use detcore_testutils::emit_line;
 use reverie::ExitStatus;
 
 /// A 200 ms timeout in both forms, kept on a read-only page
@@ -142,7 +143,7 @@ fn kernel_run_poll_waits_time_out_through_ignored_signals() {
                 libc::sigismember(&mask, libc::SIGWINCH) == 1
                     || libc::sigismember(&mask, libc::SIGCHLD) == 1
             };
-            println!("{results:?} blocked: {blocked}");
+            emit_line(format!("{results:?} blocked: {blocked}"));
         },
         detcore_testutils::prepare_ptrace_timer_config(config),
         true,

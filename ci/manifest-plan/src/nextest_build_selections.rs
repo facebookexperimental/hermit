@@ -1,8 +1,10 @@
-// Copyright (c) Meta Platforms, Inc. and affiliates.
-// All rights reserved.
-//
-// This source code is licensed under the BSD-style license found in the
-// LICENSE file in the root directory of this source tree.
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
 
 //! Authored Cargo build selections for the committed validation graph.
 //! Runtime consumers read the selection recorded in that graph. The generator
@@ -55,6 +57,19 @@ pub(super) fn for_step(tag: &str) -> Option<&'static [&'static str]> {
             "--lib",
             "--bins",
         ]),
+        // The skid-refusal ranking binary alone, prepared in its own cohort
+        // (nextest_binaries::SKID_REFUSAL_COHORT) so Detcore's test-only
+        // skid-overshoot hook never enters another build. The binary runs
+        // the hermit executable Cargo built beside it, which carries the
+        // hook, so the selection needs no other target.
+        "test.skid_refusal_ranking" => Some(&[
+            "-p",
+            "hermit-run",
+            "--features",
+            "rcb-overshoot-test-hook",
+            "--test",
+            "skid_refusal_ranking",
+        ]),
         "test.detcore_unit" => Some(&["-p", "hermit-detcore", "--lib", "--bins"]),
         "test.inherited_terminal_read" => Some(&[
             "-p",
@@ -103,6 +118,8 @@ pub(super) fn for_step(tag: &str) -> Option<&'static [&'static str]> {
             "--test",
             "arch_status_determinism",
             "--test",
+            "audit",
+            "--test",
             "block_inflight_determinism",
             "--test",
             "btrfs_commit_determinism",
@@ -120,6 +137,8 @@ pub(super) fn for_step(tag: &str) -> Option<&'static [&'static str]> {
             "chaos_stress_pmu_detection",
             "--test",
             "child_time_rpc",
+            "--test",
+            "choice_driver",
             "--test",
             "chown_virtual_root_identity",
             "--test",
@@ -232,6 +251,8 @@ pub(super) fn for_step(tag: &str) -> Option<&'static [&'static str]> {
             "perf_event_refusal",
             "--test",
             "pidfd_creation",
+            "--test",
+            "poll_negative_timeout",
             "--test",
             "ppoll_simulation",
             "--test",
@@ -375,6 +396,8 @@ pub(super) fn for_step(tag: &str) -> Option<&'static [&'static str]> {
             "--test",
             "arch_status_determinism",
             "--test",
+            "audit",
+            "--test",
             "block_inflight_determinism",
             "--test",
             "btrfs_commit_determinism",
@@ -392,6 +415,8 @@ pub(super) fn for_step(tag: &str) -> Option<&'static [&'static str]> {
             "chaos_stress_pmu_detection",
             "--test",
             "child_time_rpc",
+            "--test",
+            "choice_driver",
             "--test",
             "chown_virtual_root_identity",
             "--test",
@@ -502,6 +527,8 @@ pub(super) fn for_step(tag: &str) -> Option<&'static [&'static str]> {
             "perf_event_refusal",
             "--test",
             "pidfd_creation",
+            "--test",
+            "poll_negative_timeout",
             "--test",
             "ppoll_simulation",
             "--test",
@@ -671,6 +698,7 @@ pub(super) fn for_step(tag: &str) -> Option<&'static [&'static str]> {
         | "privileged-test.pmu_cli_cases"
         | "privileged-test.binder_cli_cases"
         | "privileged-cpuid.cpu_profile_v3"
+        | "super.release_barrier_held_past_thirty_seconds"
         | "super.dbt_pipe_backpressure_diagnostic"
         | "super.dbt_failed_exec_recovery_diagnostic"
         | "super.dbt_unsupported_syscall_aggregation_diagnostic"
@@ -1144,6 +1172,311 @@ pub(super) fn assert_producers_build_the_unified_selection(
     Ok(())
 }
 
+/// The step environment key under which the graph records, as typed JSON, the
+/// Cargo compilations a validation producer runs. The internal pinned-Reverie
+/// compile gate checks exactly these against the Reverie
+/// commit the export pins, so a consumer reads compile configurations from
+/// here and never from command text.
+pub const BUILD_RECORDS_ENV: &str = "HERMIT_CARGO_BUILD_RECORDS";
+/// The shape of a build record; a consumer refuses any other version.
+pub const BUILD_RECORD_SCHEMA: u64 = 1;
+/// A plain `cargo build` of `argv`: library and binaries in normal mode, and
+/// whatever test, bench or example targets `argv` selects.
+pub const BUILD_OPERATION: &str = "build";
+/// `cargo nextest list` of `argv`, which compiles the selected targets as
+/// `cargo test --no-run` does, `#[cfg(test)]` harnesses included.
+pub const NEXTEST_LIST_OPERATION: &str = "nextest-list";
+/// The normal-mode compilation of the selected packages' binaries that a
+/// Nextest listing implies: for every integration test it compiles, Cargo
+/// also builds the package's binaries in normal mode (for
+/// `CARGO_BIN_EXE_*`), with the listing's features. Its argv
+/// (`nextest_binaries::implied_binaries_selection`) keeps the listing's
+/// integration tests selected next to `--bins`, so the binaries resolve their
+/// dependencies with the listing's dev-dependency feature unification.
+pub const NEXTEST_LIST_BINARIES_OPERATION: &str = "nextest-list-binaries";
+
+fn build_record(
+    name: String,
+    operation: &str,
+    profile: &str,
+    cohort: crate::nextest_binaries::PreparedCohort,
+    argv: &[String],
+) -> serde_json::Value {
+    serde_json::json!({
+        "schema": BUILD_RECORD_SCHEMA,
+        "name": name,
+        "operation": operation,
+        "profile": profile,
+        "cohort": cohort.name(),
+        "cargo_profile": crate::nextest_binaries::cargo_profile_for(profile),
+        "argv": argv,
+    })
+}
+
+/// The JSON array of build records for one step, in a fixed order.
+pub fn build_records_text(records: &[serde_json::Value]) -> String {
+    serde_json::to_string(records).expect("build records serialize")
+}
+
+/// The records a cohort's compile node carries: its one `cargo build` of the
+/// cohort selection, the value `validation_dag::materialize_cohort_producers`
+/// formats that node's command from ([`for_step`] of the cohort's consumer).
+/// The cohort's prepare must list exactly that selection.
+fn cohort_compile_build_records(
+    cfg: &dagrun::model::DagConfig,
+    compile_tag: &str,
+    consumer: &str,
+    cohort: crate::nextest_binaries::PreparedCohort,
+) -> Result<Vec<serde_json::Value>, String> {
+    // The node's typed value: its command (materialize_cohort_producers) and
+    // this record share its argv and Cargo profile.
+    let compile = crate::validation_dag::cohort_compiles()?
+        .into_iter()
+        .find(|(tag, _)| *tag == compile_tag)
+        .map(|(_, compile)| compile)
+        .ok_or_else(|| format!("{compile_tag} is not a cohort compile node"))?;
+    let declared = for_step(consumer)
+        .ok_or_else(|| format!("{consumer} has no declared Cargo build selection"))?;
+    if compile.selection != declared {
+        return Err(format!(
+            "{compile_tag} builds {:?}, not {consumer}'s declared selection {declared:?}",
+            compile.selection
+        ));
+    }
+    let prepared = crate::nextest_binaries::prepared_listing_selections(
+        cfg,
+        crate::recorded_compiles::COHORT_GRAPH_PROFILE,
+        cohort,
+    )?;
+    if prepared != [compile.selection.clone()] {
+        return Err(format!(
+            "{compile_tag} builds {:?}, but cohort {} prepares {prepared:?}",
+            compile.selection,
+            cohort.name()
+        ));
+    }
+    // The node then builds nextest-cpu-wrapper, formatted from
+    // recorded_compiles::CPU_WRAPPER by the same typed value.
+    let wrapper = crate::recorded_compiles::CPU_WRAPPER;
+    Ok(vec![
+        serde_json::json!({
+            "schema": BUILD_RECORD_SCHEMA,
+            "name": format!("{compile_tag}:{BUILD_OPERATION}"),
+            "operation": BUILD_OPERATION,
+            "profile": crate::recorded_compiles::COHORT_GRAPH_PROFILE,
+            "cohort": cohort.name(),
+            "cargo_profile": compile.cargo_profile(),
+            "argv": compile.selection,
+        }),
+        serde_json::json!({
+            "schema": BUILD_RECORD_SCHEMA,
+            "name": format!("{compile_tag}:{}", wrapper.id),
+            "operation": wrapper.operation(),
+            "profile": "authored",
+            "cohort": "default",
+            "cargo_profile": wrapper.cargo_profile,
+            "argv": wrapper.argv(),
+        }),
+    ])
+}
+
+/// The records one preparation producer carries: a unifying default-cohort
+/// producer's unified workspace build (the argv
+/// `nextest_binaries::unified_prebuild_command` formats, and
+/// assert_producers_build_the_unified_selection proves the producer runs),
+/// then every listing its `prepare` compiles, each followed by the
+/// normal-mode binaries it implies ([`NEXTEST_LIST_BINARIES_OPERATION`]).
+fn producer_build_records(
+    cfg: &dagrun::model::DagConfig,
+    tag: &str,
+    profile: &str,
+    cohort: crate::nextest_binaries::PreparedCohort,
+) -> Result<Vec<serde_json::Value>, String> {
+    let mut records = Vec::new();
+    let mut build = None;
+    if cohort.is_default() && crate::nextest_binaries::unifies(profile) {
+        let argv = crate::nextest_binaries::unified_build_selection(cfg, profile)?;
+        records.push(build_record(
+            format!("{tag}:{BUILD_OPERATION}"),
+            BUILD_OPERATION,
+            profile,
+            cohort,
+            &argv,
+        ));
+        build = Some(argv);
+    }
+    let listings = crate::nextest_binaries::prepared_listing_selections(cfg, profile, cohort)?;
+    for (index, argv) in listings.iter().enumerate() {
+        let name = format!("{tag}:{NEXTEST_LIST_OPERATION}#{}", index + 1);
+        records.push(build_record(
+            name.clone(),
+            NEXTEST_LIST_OPERATION,
+            profile,
+            cohort,
+            argv,
+        ));
+        if let Some(binaries) =
+            crate::nextest_binaries::implied_binaries_selection(argv, build.as_deref())?
+        {
+            records.push(build_record(
+                format!("{name}:binaries"),
+                NEXTEST_LIST_BINARIES_OPERATION,
+                profile,
+                cohort,
+                &binaries,
+            ));
+        }
+    }
+    // The guest programs prepare builds for hermit_modes and record_replay
+    // selections, from the same typed selection prepare's command uses.
+    if crate::nextest_binaries::prepare_builds_guests(cfg, profile, cohort)? {
+        records.push(build_record(
+            format!("{tag}:guests"),
+            BUILD_OPERATION,
+            profile,
+            cohort,
+            &crate::recorded_compiles::TEST_GUESTS_ARGV
+                .iter()
+                .map(|word| (*word).to_owned())
+                .collect::<Vec<_>>(),
+        ));
+    }
+    Ok(records)
+}
+
+/// Every step that compiles canonical selections or authored compiles, with
+/// the records it must carry: each preparation producer, each cohort compile
+/// node (its cohort build, then the nextest-cpu-wrapper build), and each step
+/// whose whole command recorded_compiles builds, or derives from one (its
+/// authored compile after any records it carries as a producer).
+fn expected_build_records(
+    cfg: &dagrun::model::DagConfig,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut expected = std::collections::BTreeMap::<String, Vec<serde_json::Value>>::new();
+    for step in &cfg.steps {
+        let command = if step.tag() == crate::validation_dag::PINNED_WORKSPACE_PREPARE_TAG {
+            crate::validation_dag::pinned_workspace_producer_payload(cfg)?
+        } else {
+            execution_command(step)?
+        };
+        if let Some((profile, cohort)) = preparation_profile(&step.tag(), &command)? {
+            let records = producer_build_records(cfg, &step.tag(), profile, cohort)?;
+            expected.insert(step.tag(), records);
+        }
+    }
+    if expected.is_empty() {
+        return Err("the graph has no preparation producer whose builds to record".into());
+    }
+    for (compile_tag, consumer, cohort) in crate::validation_dag::cohort_compile_nodes() {
+        let records = cohort_compile_build_records(cfg, compile_tag, consumer, cohort)?;
+        if expected.insert(compile_tag.to_owned(), records).is_some() {
+            return Err(format!(
+                "{compile_tag} is both a producer and a cohort compile node"
+            ));
+        }
+    }
+    crate::recorded_compiles::assert_authored_steps(cfg)?;
+    crate::recorded_compiles::assert_cohort_compiles(cfg)?;
+    crate::recorded_compiles::assert_prepare_nodes(cfg)?;
+    for tag in crate::recorded_compiles::recorded_tags(cfg) {
+        let records = crate::recorded_compiles::records_of(&tag);
+        expected.entry(tag).or_default().extend(records);
+    }
+    // Every step that carries records has a command bound to a typed payload.
+    crate::recorded_compiles::assert_record_carriers_bound(expected.keys())?;
+    // Every record's argv, whatever produced it, must be a selection the
+    // canonical parser admits: no option that moves the target, manifest,
+    // configuration or profile, and none that compiles nothing.
+    for (tag, records) in &expected {
+        for record in records {
+            let argv = record["argv"]
+                .as_array()
+                .and_then(|words| {
+                    words
+                        .iter()
+                        .map(|word| word.as_str().map(str::to_owned))
+                        .collect::<Option<Vec<_>>>()
+                })
+                .ok_or_else(|| format!("{tag}: record {} has no string argv", record["name"]))?;
+            crate::nextest_binaries::admit_record_selection(&argv).map_err(|error| {
+                format!(
+                    "{tag}: record {} is not a supported Cargo selection: {error}",
+                    record["name"]
+                )
+            })?;
+        }
+    }
+    Ok(expected
+        .into_iter()
+        .map(|(tag, records)| (tag, build_records_text(&records)))
+        .collect())
+}
+
+/// Record, in each compiling step's environment ([`BUILD_RECORDS_ENV`]), the
+/// compilations it runs. Runs after every command is formatted.
+pub(super) fn record_producer_builds(cfg: &mut dagrun::model::DagConfig) -> Result<(), String> {
+    let mut expected = expected_build_records(cfg)?;
+    for step in &mut cfg.steps {
+        if step.env.contains_key(BUILD_RECORDS_ENV) {
+            return Err(format!(
+                "{} carries {BUILD_RECORDS_ENV} before the graph records it",
+                step.tag()
+            ));
+        }
+        if let Some(records) = expected.remove(&step.tag()) {
+            step.env.insert(BUILD_RECORDS_ENV.into(), records);
+        }
+    }
+    if let Some(tag) = expected.keys().next() {
+        return Err(format!(
+            "{tag} compiles canonical selections but is not in the graph"
+        ));
+    }
+    Ok(())
+}
+
+/// Every canonical-selection compilation the graph's producers run is
+/// recorded, exactly: each preparation producer carries the records its
+/// profile and cohort derive (its unified workspace build when it has one,
+/// each listing, and the normal-mode binaries each integration-test listing
+/// builds), each cohort compile node carries its build of the cohort's
+/// prepared selection and its nextest-cpu-wrapper build, each authored
+/// compile step and derived twin carries its authored compile
+/// (recorded_compiles: lint.clippy's all-features configuration, the
+/// prebuilds, the release, privileged, manifest-plan and test-guest builds),
+/// and no other step carries any. A record that is missing, altered or
+/// misplaced is refused by name. Doc builds carry no records; a consumer must
+/// name them as outside its coverage.
+pub(super) fn assert_producer_build_records(cfg: &dagrun::model::DagConfig) -> Result<(), String> {
+    let mut expected = expected_build_records(cfg)?;
+    for step in &cfg.steps {
+        let tag = step.tag();
+        match (step.env.get(BUILD_RECORDS_ENV), expected.remove(&tag)) {
+            (Some(actual), Some(wanted)) if *actual == wanted => {}
+            (Some(_), Some(wanted)) => {
+                return Err(format!(
+                    "{tag} records builds that differ from what it compiles: expected {wanted}"
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(format!(
+                    "{tag} compiles canonical selections but records no {BUILD_RECORDS_ENV}"
+                ));
+            }
+            (Some(_), None) => {
+                return Err(format!(
+                    "{tag} records {BUILD_RECORDS_ENV} but is no producer"
+                ));
+            }
+            (None, None) => {}
+        }
+    }
+    if let Some(tag) = expected.keys().next() {
+        return Err(format!("{tag} is a producer missing from the graph"));
+    }
+    Ok(())
+}
+
 pub(super) fn assert_preparation_dependencies(
     cfg: &dagrun::model::DagConfig,
 ) -> Result<(), String> {
@@ -1577,6 +1910,526 @@ mod tests {
         }
         assert!(preparation_profile("producer", "./ci/nextest-binaries.rs prepare ").is_err());
         assert_eq!(preparation_profile("other", "cargo build").unwrap(), None);
+    }
+
+    #[test]
+    fn every_record_is_a_selection_the_canonical_parser_admits() {
+        let admit = |argv: &[&str]| {
+            crate::nextest_binaries::admit_record_selection(
+                &argv
+                    .iter()
+                    .map(|word| (*word).to_owned())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        // The committed graph's 87 records all pass: the skid-refusal
+        // cohort's compile, cpu wrapper, listing and binaries companion,
+        // and super's cli listing with its companion, joined the earlier
+        // 81 (expected_build_records
+        // admits every record it emits).
+        let graph = dagrun::io::dag_from_json(include_str!("../../dag/validate.json")).unwrap();
+        let expected = expected_build_records(&graph).unwrap();
+        assert_eq!(
+            expected
+                .values()
+                .map(|text| serde_json::from_str::<Vec<serde_json::Value>>(text)
+                    .unwrap()
+                    .len())
+                .sum::<usize>(),
+            87
+        );
+        // Each selector form the records use is admitted.
+        for argv in [
+            &["--workspace", "--all-targets", "--all-features"][..],
+            &["--workspace", "--features", "liteinst"],
+            &[
+                "-p",
+                "hermit-run",
+                "--features",
+                "liteinst",
+                "--bin",
+                "hermit",
+            ],
+            &["-p", "hermit-manifest-plan", "--bins"],
+            &[
+                "-p",
+                "hermit-run",
+                "--features",
+                "liteinst,kvm-execution-tests",
+                "--lib",
+                "--test",
+                "cli",
+            ],
+            &[
+                "--workspace",
+                "--all-targets",
+                "--features",
+                "hermit-run/kvm-native-test-support,hermit-run/liteinst",
+            ],
+        ] {
+            assert!(admit(argv).is_ok(), "{argv:?}");
+        }
+        // A word that moves the target, manifest, configuration or profile,
+        // or compiles nothing, and an option-shaped or malformed value: each
+        // refused.
+        for argv in [
+            &[
+                "--workspace",
+                "--features",
+                "liteinst",
+                "--target-dir",
+                "target/shared",
+            ][..],
+            &["--workspace", "--features", "liteinst", "--help"],
+            &["--workspace", "-h"],
+            &["--workspace", "--manifest-path", "other/Cargo.toml"],
+            &["--workspace", "--config", "build.target-dir=\"x\""],
+            &["--workspace", "--profile", "release"],
+            &["--workspace", "--release"],
+            &["--workspace", "--target", "x86_64-unknown-linux-musl"],
+            &["--workspace", "-Zunstable-options"],
+            &["--workspace", "--features=liteinst"],
+            &["-p", "--target-dir"],
+            &["-p", "hermit-run", "--bin", "-h"],
+            &["-p", "hermit-run", "--features", "liteinst --target-dir"],
+            &["-p", "hermit-run", "--features", ""],
+            &["-p", "hermit-run", "--test", "cli;true"],
+        ] {
+            assert!(admit(argv).is_err(), "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn the_committed_graph_records_every_canonical_compilation() {
+        let graph = dagrun::io::dag_from_json(include_str!("../../dag/validate.json")).unwrap();
+        assert_producer_build_records(&graph).unwrap();
+        let mut records = Vec::new();
+        for step in &graph.steps {
+            if let Some(text) = step.env.get(BUILD_RECORDS_ENV) {
+                let parsed: Vec<serde_json::Value> = serde_json::from_str(text).unwrap();
+                records.extend(parsed);
+            }
+        }
+        let has = |operation: &str, profile: &str, cohort: &str, argv: &[&str]| {
+            records.iter().any(|record| {
+                record["schema"] == BUILD_RECORD_SCHEMA
+                    && record["operation"] == operation
+                    && record["profile"] == profile
+                    && record["cohort"] == cohort
+                    && record["argv"] == serde_json::json!(argv)
+            })
+        };
+        // The full and hosted-portable workspace unions are distinct builds.
+        let full = [
+            "--workspace",
+            "--all-targets",
+            "--features",
+            "hermit-run/kvm-execution-tests,hermit-run/kvm-native-test-support,hermit-run/liteinst",
+        ];
+        let hosted = [
+            "--workspace",
+            "--all-targets",
+            "--features",
+            "hermit-run/kvm-native-test-support,hermit-run/liteinst",
+        ];
+        for operation in [BUILD_OPERATION, NEXTEST_LIST_OPERATION] {
+            assert!(has(operation, "full", "default", &full), "{operation} full");
+            assert!(
+                has(operation, "hosted-portable", "default", &hosted),
+                "{operation} hosted"
+            );
+        }
+        // Each non-default cohort: its compile node's build and its prepared
+        // listing, both of its own selection.
+        for (_, consumer, cohort) in crate::validation_dag::cohort_compile_nodes() {
+            let selection = for_step(consumer).unwrap();
+            for operation in [BUILD_OPERATION, NEXTEST_LIST_OPERATION] {
+                assert!(
+                    has(operation, "full", cohort.name(), selection),
+                    "{operation} {}",
+                    cohort.name()
+                );
+            }
+        }
+        // A non-unifying profile lists each selection separately.
+        assert!(has(
+            NEXTEST_LIST_OPERATION,
+            "quick",
+            "default",
+            &["-p", "hermit-detcore", "--lib"]
+        ));
+        // A listing of named integration tests also records the normal-mode
+        // binaries Cargo builds for them: its own selection with --bins, with
+        // the listing's exact features. A listing of only library and binary
+        // test targets (quick's, the native-exec and exec-stop-launcher
+        // cohorts') builds no normal-mode binary. The skid-refusal cohort
+        // names its one integration test instead, so its full-profile
+        // listing carries the companion, as does super's cli listing.
+        assert!(has(
+            NEXTEST_LIST_BINARIES_OPERATION,
+            "privileged",
+            "default",
+            &[
+                "-p",
+                "hermit-run",
+                "--features",
+                "liteinst,kvm-execution-tests",
+                "--lib",
+                "--test",
+                "cli",
+                "--bins"
+            ]
+        ));
+        assert!(has(
+            NEXTEST_LIST_BINARIES_OPERATION,
+            "full",
+            "skid-refusal",
+            &[
+                "-p",
+                "hermit-run",
+                "--features",
+                "rcb-overshoot-test-hook",
+                "--test",
+                "skid_refusal_ranking",
+                "--bins"
+            ]
+        ));
+        assert!(has(
+            NEXTEST_LIST_BINARIES_OPERATION,
+            "super",
+            "default",
+            &[
+                "-p",
+                "hermit-run",
+                "--features",
+                "liteinst",
+                "--test",
+                "cli",
+                "--bins"
+            ]
+        ));
+        // The unified workspace listings select --all-targets: their implied
+        // binaries are compiled by the same producer's build of exactly that
+        // selection, so they carry no companion. Pin every companion in
+        // these profiles across all cohorts, so an unexpected one in any
+        // cohort fails here: the full profile holds exactly the
+        // skid-refusal listing's, and hosted-portable holds none.
+        for (profile, union) in [("full", &full[..]), ("hosted-portable", &hosted[..])] {
+            assert!(has(BUILD_OPERATION, profile, "default", union), "{profile}");
+        }
+        let companions = |profile: &str| {
+            records
+                .iter()
+                .filter(|record| {
+                    record["operation"] == NEXTEST_LIST_BINARIES_OPERATION
+                        && record["profile"] == profile
+                })
+                .map(|record| {
+                    (
+                        record["name"].as_str().unwrap().to_owned(),
+                        record["cohort"].as_str().unwrap().to_owned(),
+                        record["argv"].clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            companions("full"),
+            [(
+                "build.hermit_skid_refusal_in_pinned_root:nextest-list#1:binaries".to_owned(),
+                "skid-refusal".to_owned(),
+                serde_json::json!([
+                    "-p",
+                    "hermit-run",
+                    "--features",
+                    "rcb-overshoot-test-hook",
+                    "--test",
+                    "skid_refusal_ranking",
+                    "--bins"
+                ]),
+            )]
+        );
+        assert_eq!(companions("hosted-portable"), Vec::new());
+        // Every listing has a binaries record exactly when the typed selection
+        // implies one, given its producer's build, and it is that selection.
+        let argv_of = |record: &serde_json::Value| -> Vec<String> {
+            serde_json::from_value(record["argv"].clone()).unwrap()
+        };
+        for record in &records {
+            if record["operation"] != NEXTEST_LIST_OPERATION {
+                continue;
+            }
+            let name = record["name"].as_str().unwrap();
+            let tag = name.split_once(':').unwrap().0;
+            let build = records
+                .iter()
+                .find(|other| other["name"] == format!("{tag}:{BUILD_OPERATION}"))
+                .map(argv_of);
+            let implied = crate::nextest_binaries::implied_binaries_selection(
+                &argv_of(record),
+                build.as_deref(),
+            )
+            .unwrap();
+            let binaries = records
+                .iter()
+                .find(|other| other["name"] == format!("{name}:binaries"))
+                .map(argv_of);
+            assert_eq!(implied, binaries, "{record}");
+            if let Some(binaries) = binaries {
+                assert_eq!(
+                    binaries.iter().filter(|arg| *arg == "--bins").count(),
+                    1,
+                    "{record}"
+                );
+            }
+        }
+        assert!(
+            records.iter().all(|record| record["argv"]
+                .as_array()
+                .is_some_and(|argv| !argv.is_empty())),
+            "an empty argv was recorded"
+        );
+    }
+
+    #[test]
+    fn a_listing_builds_normal_mode_binaries_exactly_for_its_integration_tests() {
+        use crate::nextest_binaries::implied_binaries_selection;
+        let words = |list: &[&str]| {
+            list.iter()
+                .map(|word| (*word).to_owned())
+                .collect::<Vec<_>>()
+        };
+        // Named integration tests exist (Cargo refuses a missing one): the
+        // listing's exact args, features included, with --bins added once and
+        // an existing --bins kept, never repeated.
+        for (listing, implied) in [
+            (
+                &["-p", "x", "--test", "t"][..],
+                &["-p", "x", "--test", "t", "--bins"][..],
+            ),
+            (
+                &["-p", "x", "--features", "a,b", "--lib", "--test", "t"],
+                &[
+                    "-p",
+                    "x",
+                    "--features",
+                    "a,b",
+                    "--lib",
+                    "--test",
+                    "t",
+                    "--bins",
+                ],
+            ),
+            (
+                &["-p", "x", "--lib", "--bins", "--test", "t"],
+                &["-p", "x", "--lib", "--bins", "--test", "t"],
+            ),
+            (
+                &["-p", "x", "--bins", "--test", "t", "--test", "u"],
+                &["-p", "x", "--bins", "--test", "t", "--test", "u"],
+            ),
+            // A versioned package spec still names one package.
+            (
+                &["-p", "x@0.1.0", "--test", "t"],
+                &["-p", "x@0.1.0", "--test", "t", "--bins"],
+            ),
+        ] {
+            assert_eq!(
+                implied_binaries_selection(&words(listing), None),
+                Ok(Some(words(implied))),
+                "{listing:?}"
+            );
+        }
+        // Only library and binary test targets: no integration test, so no
+        // implied binaries. --all-targets beside a producer build of exactly
+        // that selection: that build already compiles them.
+        let union = words(&["--workspace", "--all-targets", "--features", "x/a,x/b"]);
+        for (listing, build) in [
+            (words(&["-p", "x", "--lib"]), None),
+            (words(&["-p", "x", "--lib", "--bins"]), None),
+            (words(&["-p", "x", "--features", "f", "--bins"]), None),
+            (union.clone(), Some(union.as_slice())),
+        ] {
+            assert_eq!(
+                implied_binaries_selection(&listing, build),
+                Ok(None),
+                "{listing:?}"
+            );
+        }
+        // Integration targets selected by kind depend on target membership the
+        // producer does not represent, and are refused: --tests, no target
+        // selector, --all-targets without a build of that exact selection, and
+        // named tests across several packages (which package owns each test is
+        // not represented). So are selector forms the typed selection does not
+        // support.
+        let other_build = words(&["--workspace", "--all-targets"]);
+        for (refused, build) in [
+            (words(&["-p", "x", "--tests"]), None),
+            (words(&["-p", "x", "--bins", "--tests"]), None),
+            (words(&["-p", "x"]), None),
+            (words(&["-p", "x", "--features", "f"]), None),
+            (union.clone(), None),
+            (union.clone(), Some(other_build.as_slice())),
+            (words(&["-p", "x", "-p", "y", "--test", "t"]), None),
+            (words(&["-p", "fixture-*", "--test", "t"]), None),
+            (words(&["-p", "fixture-?", "--test", "t"]), None),
+            (words(&["-p", "fixture-[ab]", "--test", "t"]), None),
+            (
+                words(&["-p", "x", "-p", "y", "--bins", "--test", "t"]),
+                None,
+            ),
+            (words(&["--workspace", "--test", "t"]), None),
+            (words(&["-p", "x", "--test=t"]), None),
+            (words(&["-p", "x", "--bench", "b"]), None),
+            (words(&["-p", "x", "--examples"]), None),
+            (words(&["-p", "x", "--bin", "b"]), None),
+            (words(&["--features", "f", "--test", "t"]), None),
+        ] {
+            assert!(
+                implied_binaries_selection(&refused, build).is_err(),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_build_commands_keep_every_argument_boundary() {
+        use crate::nextest_binaries::COHORT_ENV;
+        use crate::nextest_binaries::SELECTION_ENV;
+        let graph = dagrun::io::dag_from_json(include_str!("../../dag/validate.json")).unwrap();
+        // A valid prepared selection whose one feature argument holds a space,
+        // made the full profile's only default-cohort selection, so it is its
+        // own union and reaches the unified build command as recorded.
+        let spaced = [
+            "-p",
+            "hermit-run",
+            "--features",
+            "liteinst kvm-native-test-support",
+            "--lib",
+            "--bins",
+        ]
+        .map(String::from)
+        .to_vec();
+        let mut changed = graph.clone();
+        let mut kept = false;
+        for step in &mut changed.steps {
+            if step.env.contains_key(COHORT_ENV) || !step.env.contains_key(SELECTION_ENV) {
+                continue;
+            }
+            if !kept && step.labels.iter().any(|label| label == "full") {
+                step.env.insert(
+                    SELECTION_ENV.into(),
+                    serde_json::to_string(&spaced).unwrap(),
+                );
+                kept = true;
+            } else {
+                step.env.remove(SELECTION_ENV);
+            }
+        }
+        assert!(kept, "no full-profile selection to replace");
+        assert_eq!(
+            crate::nextest_binaries::unified_build_selection(&changed, "full").unwrap(),
+            spaced
+        );
+        let command = crate::nextest_binaries::unified_prebuild_command(&changed, "full").unwrap();
+        let cargo = command
+            .strip_prefix("cargo build --locked --profile validate ")
+            .and_then(|rest| rest.split(" && ").next())
+            .unwrap();
+        assert_eq!(shell_words::split(cargo).unwrap(), spaced, "{command}");
+        // Each cohort compile node formats its declared selection the same way.
+        for (compile_tag, consumer, _) in crate::validation_dag::cohort_compile_nodes() {
+            let step = graph
+                .steps
+                .iter()
+                .find(|step| step.tag() == compile_tag)
+                .unwrap();
+            let words = shell_words::join(for_step(consumer).unwrap());
+            assert!(
+                execution_command(step).unwrap().contains(&format!(
+                    "cargo build --locked --profile validate {words} && "
+                )),
+                "{compile_tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_altered_or_stray_build_record_is_refused_by_name() {
+        let graph = dagrun::io::dag_from_json(include_str!("../../dag/validate.json")).unwrap();
+        let refused = |edit: &dyn Fn(&mut dagrun::model::DagConfig)| {
+            let mut changed = graph.clone();
+            edit(&mut changed);
+            assert_producer_build_records(&changed).unwrap_err()
+        };
+        let hosted = "build.workspace_on_host";
+        let error = refused(&|cfg| {
+            let step = cfg
+                .steps
+                .iter_mut()
+                .find(|step| step.tag() == hosted)
+                .unwrap();
+            step.env.remove(BUILD_RECORDS_ENV);
+        });
+        assert!(
+            error.contains(hosted) && error.contains("records no"),
+            "{error}"
+        );
+        let error = refused(&|cfg| {
+            let step = cfg
+                .steps
+                .iter_mut()
+                .find(|step| step.tag() == hosted)
+                .unwrap();
+            let text = step.env[BUILD_RECORDS_ENV].replace(
+                "hermit-run/liteinst",
+                "hermit-run/liteinst,hermit-run/native-exec",
+            );
+            step.env.insert(BUILD_RECORDS_ENV.into(), text);
+        });
+        assert!(
+            error.contains(hosted) && error.contains("differ"),
+            "{error}"
+        );
+        let error = refused(&|cfg| {
+            let step = cfg
+                .steps
+                .iter_mut()
+                .find(|step| step.tag() == "pre.reverie_pin")
+                .unwrap();
+            step.env.insert(BUILD_RECORDS_ENV.into(), "[]".into());
+        });
+        assert!(
+            error.contains("pre.reverie_pin") && error.contains("is no producer"),
+            "{error}"
+        );
+        let (compile_tag, consumer, _) = crate::validation_dag::cohort_compile_nodes()[0];
+        let error = refused(&|cfg| {
+            let step = cfg
+                .steps
+                .iter_mut()
+                .find(|step| step.tag() == compile_tag)
+                .unwrap();
+            step.env.remove(BUILD_RECORDS_ENV);
+        });
+        assert!(
+            error.contains(compile_tag) && error.contains("records no"),
+            "{error}"
+        );
+        // A cohort whose prepared selection disappears is refused, never
+        // checked as a smaller population.
+        let error = refused(&|cfg| {
+            let step = cfg
+                .steps
+                .iter_mut()
+                .find(|step| step.tag() == consumer)
+                .unwrap();
+            step.env.remove(crate::nextest_binaries::SELECTION_ENV);
+        });
+        assert!(
+            error.contains("no prepared Nextest selections in cohort"),
+            "{error}"
+        );
     }
 
     #[test]

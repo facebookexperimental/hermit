@@ -393,6 +393,20 @@ fn run_bounded_attempt(
              later lines were drained but omitted]"
         ));
     }
+    // Before the watchdog's verdict below and before any caller judges the
+    // run.
+    if let Some(status) = status {
+        let output = std::process::Output {
+            status,
+            stdout: stdout.clone().into_bytes(),
+            stderr: stderr.clone().into_bytes(),
+        };
+        hermit_test::abort_on_host_fact_v3_refusal(
+            &format!("{backend} {args:?}"),
+            &command,
+            &output,
+        );
+    }
     if let Some(reason) = failure {
         panic!("{reason}\nguest stdout:\n{stdout}\nhermit stderr:\n{stderr}");
     }

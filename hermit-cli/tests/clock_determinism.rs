@@ -604,3 +604,172 @@ fn preemption_replay_preserves_equal_rcb_software_callback_boundaries() {
     // priority and register field. No normalization or summary-only oracle.
     assert_eq!(fs::read(&replayed_path).unwrap(), original);
 }
+
+/// The notice for an inoperative `--imprecise-timers` is debug-only in
+/// the real binary: with `--log debug --log-file` it lands in the log
+/// exactly once, because the run emits it after its tracing subscriber
+/// exists, and a default-level run says nothing on stderr or in its
+/// log. No PMU is needed: the notice's predicate reads only the
+/// imprecise-timers and recording flags, so this test records with
+/// `--max-timeslice=disabled`, the portable shape this file's other
+/// recording tests use. With a timeslice armed, a host without a
+/// usable performance counter would downgrade it with a stderr
+/// warning, which is placement, not what this test measures.
+#[test]
+fn imprecise_timers_notice_is_once_in_the_debug_log_and_never_on_stderr() {
+    let _guard = hermit_clock_lock();
+    const NOTICE: &str = "--imprecise-timers does not apply to recorded slice ends";
+    let run = |label: &str, debug: bool| -> String {
+        let record = schedule_path(&format!("imprecise-notice-{label}-record.json"));
+        let log = schedule_path(&format!("imprecise-notice-{label}.log"));
+        let mut command = Command::new(hermit_binary::hermit_binary());
+        command.env_remove("HERMIT_EPOCH");
+        if debug {
+            command.args(["--log", "debug"]);
+        }
+        command.arg("--log-file").arg(&log);
+        command.args([
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            // x86-64-v2 beside --no-virtualize-cpuid: see
+            // run_replay_epoch_guest.
+            "--no-virtualize-cpuid",
+            "--cpu-profile=x86-64-v2",
+            "--max-timeslice=disabled",
+            "--imprecise-timers",
+        ]);
+        command
+            .arg(format!("--epoch={REPEATABLE_EPOCH}"))
+            .arg(format!("--record-preemptions-to={}", record.display()))
+            .args(["--", "/bin/true"]);
+        hermit_binary::configure_guest_execution(&mut command);
+        let rendered = format!("{command:?}");
+        let output = hermit_binary::hermit_output_attempts(&rendered, 1, &mut command);
+        assert_success(&output, &rendered);
+        assert!(output.stdout.is_empty(), "{label} run: {output:?}");
+        assert!(
+            output.stderr.is_empty(),
+            "{label} run wrote to stderr: {output:?}"
+        );
+        fs::read_to_string(&log)
+            .unwrap_or_else(|error| panic!("{label} run left no log file at {log:?}: {error}"))
+    };
+
+    let debug_log = run("debug", true);
+    assert_eq!(
+        debug_log.matches(NOTICE).count(),
+        1,
+        "debug log:\n{debug_log}"
+    );
+    assert!(
+        debug_log
+            .lines()
+            .any(|line| line.contains("DEBUG") && line.contains(NOTICE)),
+        "debug log:\n{debug_log}"
+    );
+
+    let default_log = run("default", false);
+    assert_eq!(
+        default_log.matches(NOTICE).count(),
+        0,
+        "default log:\n{default_log}"
+    );
+}
+
+/// A verification leg installs its own tracing subscriber, so it must
+/// emit the same debug-only notice after that subscriber exists. With
+/// canonical verification and an explicit debug level, the golden
+/// verification log contains the notice exactly once; with the default
+/// canonical level (INFO when no `--log` is given) it contains none.
+/// Neither invocation writes the notice to stderr. No PMU is needed:
+/// as in the non-verification notice test above, recording uses
+/// `--max-timeslice=disabled`.
+#[test]
+fn imprecise_timers_notice_is_once_in_a_debug_verification_leg_and_absent_by_default() {
+    let _guard = hermit_clock_lock();
+    const NOTICE: &str = "--imprecise-timers does not apply to recorded slice ends";
+    let run = |label: &str, debug: bool| -> String {
+        let record = schedule_path(&format!("imprecise-notice-verify-{label}-record.json"));
+        let logs = schedule_path(&format!("imprecise-notice-verify-{label}.logs"));
+        if logs.exists() {
+            fs::remove_dir_all(&logs)
+                .unwrap_or_else(|error| panic!("{label} verification log directory: {error}"));
+        }
+        fs::create_dir_all(&logs)
+            .unwrap_or_else(|error| panic!("{label} verification log directory: {error}"));
+        let mut command = Command::new(hermit_binary::hermit_binary());
+        command.env_remove("HERMIT_EPOCH");
+        if debug {
+            command.args(["--log", "debug"]);
+        }
+        command.args([
+            "run",
+            "--strict",
+            "--verify",
+            "--verify-strict",
+            "--keep-logs",
+            "--base-env=minimal",
+            // x86-64-v2 beside --no-virtualize-cpuid: see
+            // run_replay_epoch_guest.
+            "--no-virtualize-cpuid",
+            "--cpu-profile=x86-64-v2",
+            "--max-timeslice=disabled",
+            "--imprecise-timers",
+        ]);
+        command
+            .arg(format!("--epoch={REPEATABLE_EPOCH}"))
+            .arg(format!("--record-preemptions-to={}", record.display()))
+            .arg("--verify-log-dir")
+            .arg(&logs)
+            .args(["--", "/bin/true"]);
+        hermit_binary::configure_guest_execution(&mut command);
+        let rendered = format!("{command:?}");
+        let output = hermit_binary::hermit_output_attempts(&rendered, 1, &mut command);
+        assert_success(&output, &rendered);
+        assert!(output.stdout.is_empty(), "{label} run: {output:?}");
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).contains(NOTICE),
+            "{label} run wrote the notice to stderr: {output:?}"
+        );
+        let mut retained = fs::read_dir(&logs)
+            .unwrap_or_else(|error| panic!("{label} verification logs at {logs:?}: {error}"))
+            .map(|entry| {
+                entry
+                    .unwrap_or_else(|error| {
+                        panic!("{label} verification log entry at {logs:?}: {error}")
+                    })
+                    .path()
+            })
+            .filter(|path| path.is_file())
+            .collect::<Vec<_>>();
+        retained.sort();
+        assert_eq!(
+            retained.len(),
+            1,
+            "{label} verification retained logs: {retained:?}"
+        );
+        fs::read_to_string(&retained[0])
+            .unwrap_or_else(|error| panic!("{label} verification log at {retained:?}: {error}"))
+    };
+
+    let debug_log = run("debug", true);
+    assert_eq!(
+        debug_log.matches(NOTICE).count(),
+        1,
+        "debug verification log:\n{debug_log}"
+    );
+    assert!(
+        debug_log
+            .lines()
+            .any(|line| line.contains("DEBUG") && line.contains(NOTICE)),
+        "debug verification log:\n{debug_log}"
+    );
+
+    let default_log = run("default", false);
+    assert_eq!(
+        default_log.matches(NOTICE).count(),
+        0,
+        "default verification log:\n{default_log}"
+    );
+}

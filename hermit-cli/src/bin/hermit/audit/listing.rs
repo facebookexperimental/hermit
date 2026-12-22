@@ -12,18 +12,22 @@
 //! Each entry holds the path as the guest saw it, its kind, its permission
 //! bits (setuid, setgid and sticky included), its uid and gid as the guest
 //! saw them, a file's size and SHA-256 or a symlink's target, the index of
-//! the first entry sharing its inode when there is more than one, and its
-//! `user.*` extended attributes, each name with the SHA-256 of its value.
+//! the first entry sharing its inode when there is more than one, and the
+//! extended attributes the guest itself sets and reads back
+//! ([`LISTED_XATTRS`]): `user.*`, POSIX ACLs (`system.posix_acl_access`,
+//! `system.posix_acl_default`) and file capabilities (`security.capability`),
+//! each name with the SHA-256 of its value.
 //!
 //! Left out, each for a reason: atime (reading changes it), ctime and birth
 //! time (the host kernel sets them from the host clock), inode and device
 //! numbers (host identities), allocated blocks and directory sizes
 //! (allocation details), directory entry order (the listing is sorted), the
 //! mtime (in v1: the host copy carries host write times, not the virtual
-//! times the guest saw), and extended attributes outside `user.*`: the host's
-//! security module sets `security.*` labels and the guest cannot set
-//! `trusted.*` from its user namespace, so those vary by host rather than by
-//! what the guest did.
+//! times the guest saw), and every other extended attribute: the labels the
+//! host's security module assigns (`security.selinux`, `security.apparmor`,
+//! `security.SMACK64*`, `security.ima`, `security.evm`) vary by host rather
+//! than by what the guest did, and the guest cannot set `trusted.*` from its
+//! user namespace.
 //!
 //! A device node refuses the listing by name: no guest of an audited run can
 //! make a real one, and its numbers would name host devices.
@@ -41,6 +45,9 @@ use detcore::Digest;
 use hermit::Error;
 use serde::Deserialize;
 use serde::Serialize;
+
+use crate::r#unsafe::lgetxattr;
+use crate::r#unsafe::llistxattr;
 
 /// The listing format's name.
 pub(crate) const LISTING_SCHEMA: &str = "hermit-output-listing/v1";
@@ -93,8 +100,8 @@ pub(crate) struct Entry {
     /// included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) link: Option<usize>,
-    /// `user.*` extended attributes: each escaped name with the SHA-256 of
-    /// its value, sorted by name.
+    /// The listed extended attributes ([`LISTED_XATTRS`]): each escaped name
+    /// with the SHA-256 of its value, sorted by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) xattrs: Vec<(String, String)>,
 }
@@ -445,7 +452,7 @@ pub(crate) fn walk(
             sha256,
             target,
             link,
-            xattrs: user_xattrs(&item.host, &item.guest)?,
+            xattrs: listed_xattrs(&item.host, &item.guest)?,
         });
     }
     Ok(Walked {
@@ -470,15 +477,35 @@ fn host_path(base: &Path, guest: &[u8]) -> PathBuf {
     base.join(std::ffi::OsStr::from_bytes(relative))
 }
 
-/// The `user.*` extended attributes of the entry at `host` (never following
-/// a symlink), each name with the SHA-256 of its value, sorted by name. A
-/// filesystem without extended attributes has none.
-fn user_xattrs(host: &Path, guest: &[u8]) -> Result<Vec<(String, String)>, Error> {
+/// The extended attributes a listing records, as names (`NAME`) or name
+/// prefixes (`PREFIX.`): those the guest sets and can read back. Every other
+/// name is a label the host assigns or one the guest cannot set (module
+/// documentation).
+pub(crate) const LISTED_XATTRS: &[&str] = &[
+    "user.",
+    "system.posix_acl_access",
+    "system.posix_acl_default",
+    "security.capability",
+];
+
+/// Whether a listing records the extended attribute `name`.
+pub(crate) fn is_listed_xattr(name: &[u8]) -> bool {
+    LISTED_XATTRS.iter().any(|listed| {
+        let listed = listed.as_bytes();
+        if listed.ends_with(b".") {
+            name.starts_with(listed)
+        } else {
+            name == listed
+        }
+    })
+}
+
+/// The listed extended attributes ([`LISTED_XATTRS`]) of the entry at
+/// `host` (never following a symlink), each name with the SHA-256 of its
+/// value, sorted by name. A filesystem without extended attributes has none.
+fn listed_xattrs(host: &Path, guest: &[u8]) -> Result<Vec<(String, String)>, Error> {
     let path = std::ffi::CString::new(host.as_os_str().as_bytes())?;
-    let names = match xattr_call(|buffer, size| {
-        // SAFETY: `path` is NUL-terminated and `buffer` holds `size` bytes.
-        unsafe { libc::llistxattr(path.as_ptr(), buffer.cast(), size) }
-    }) {
+    let names = match xattr_call(|buffer| llistxattr(&path, buffer)) {
         Ok(names) => names,
         Err(error) if is_unsupported(&error) => return Ok(Vec::new()),
         Err(error) => anyhow::bail!(
@@ -491,16 +518,11 @@ fn user_xattrs(host: &Path, guest: &[u8]) -> Result<Vec<(String, String)>, Error
         .split(|byte| *byte == 0)
         .filter(|name| !name.is_empty())
     {
-        if !name.starts_with(b"user.") {
+        if !is_listed_xattr(name) {
             continue;
         }
         let c_name = std::ffi::CString::new(name)?;
-        let value = xattr_call(|buffer, size| {
-            // SAFETY: both strings are NUL-terminated and `buffer` holds
-            // `size` bytes.
-            unsafe { libc::lgetxattr(path.as_ptr(), c_name.as_ptr(), buffer.cast(), size) }
-        })
-        .map_err(|error| {
+        let value = xattr_call(|buffer| lgetxattr(&path, &c_name, buffer)).map_err(|error| {
             anyhow::anyhow!(
                 "cannot read extended attribute {} of {}: {error}",
                 escape_bytes(name),
@@ -522,25 +544,25 @@ fn is_unsupported(error: &std::io::Error) -> bool {
 /// ERANGE or, after a probe that found 0 bytes, as a second call that answers
 /// a size instead of reading (a call with size 0 only asks for the size);
 /// either way the bytes are read again, never taken from the short buffer.
-fn xattr_call(mut call: impl FnMut(*mut u8, usize) -> libc::ssize_t) -> std::io::Result<Vec<u8>> {
+/// `call` writes into the buffer it is given and answers the size; an empty
+/// buffer only asks for the size.
+fn xattr_call(
+    mut call: impl FnMut(&mut [u8]) -> std::io::Result<usize>,
+) -> std::io::Result<Vec<u8>> {
     loop {
-        let size = call(std::ptr::null_mut(), 0);
-        if size < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let mut buffer = vec![0u8; size as usize];
-        let read = call(buffer.as_mut_ptr(), buffer.len());
-        if read >= 0 {
-            if read as usize > buffer.len() {
+        let size = call(&mut [])?;
+        let mut buffer = vec![0u8; size];
+        match call(&mut buffer) {
+            Ok(read) if read > buffer.len() => {
                 // The probe found 0 bytes and the value has grown since.
                 continue;
             }
-            buffer.truncate(read as usize);
-            return Ok(buffer);
-        }
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ERANGE) {
-            return Err(error);
+            Ok(read) => {
+                buffer.truncate(read);
+                return Ok(buffer);
+            }
+            Err(error) if error.raw_os_error() == Some(libc::ERANGE) => {}
+            Err(error) => return Err(error),
         }
     }
 }
@@ -716,40 +738,110 @@ mod tests {
         );
     }
 
+    fn set_xattr(path: &Path, name: &str, value: &[u8]) -> std::io::Result<()> {
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let c_name = std::ffi::CString::new(name).unwrap();
+        // SAFETY: NUL-terminated strings and a valid buffer.
+        let rc = unsafe {
+            libc::lsetxattr(
+                c_path.as_ptr(),
+                c_name.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    /// An access ACL with an entry beyond the mode bits (`user:<uid>:r--`
+    /// and a mask), so the kernel keeps it as an attribute instead of folding
+    /// it into the mode: the `posix_acl_xattr` format, version 2.
+    pub(crate) fn extended_access_acl(uid: u32) -> Vec<u8> {
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [
+            (0x01u16, 6u16, u32::MAX), // ACL_USER_OBJ rw-
+            (0x02, 4, uid),            // ACL_USER r--
+            (0x04, 4, u32::MAX),       // ACL_GROUP_OBJ r--
+            (0x10, 4, u32::MAX),       // ACL_MASK r--
+            (0x20, 4, u32::MAX),       // ACL_OTHER r--
+        ] {
+            acl.extend_from_slice(&tag.to_le_bytes());
+            acl.extend_from_slice(&perm.to_le_bytes());
+            acl.extend_from_slice(&id.to_le_bytes());
+        }
+        acl
+    }
+
     #[test]
-    fn user_xattrs_are_listed_by_name_and_value_digest() {
+    fn the_listed_xattr_names_are_user_acls_and_capabilities_only() {
+        for listed in [
+            &b"user.a"[..],
+            b"user.",
+            b"system.posix_acl_access",
+            b"system.posix_acl_default",
+            b"security.capability",
+        ] {
+            assert!(is_listed_xattr(listed), "{}", escape_bytes(listed));
+        }
+        for left_out in [
+            &b"security.selinux"[..],
+            b"security.apparmor",
+            b"security.SMACK64",
+            b"security.ima",
+            b"security.evm",
+            b"trusted.overlay.opaque",
+            b"system.posix_acl_accessx",
+            b"security.capabilityx",
+            b"userx",
+        ] {
+            assert!(!is_listed_xattr(left_out), "{}", escape_bytes(left_out));
+        }
+    }
+
+    #[test]
+    fn user_xattrs_and_acls_are_listed_by_name_and_value_digest() {
+        const TEST: &str = "user_xattrs_and_acls_are_listed_by_name_and_value_digest";
         let tmp = tempfile::TempDir::new().unwrap();
         let base = tmp.path();
         std::fs::create_dir(base.join("tmp")).unwrap();
         let file = base.join("tmp/f");
         std::fs::write(&file, b"").unwrap();
-        let c_path = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
-        let set = |name: &str, value: &[u8]| {
-            let c_name = std::ffi::CString::new(name).unwrap();
-            // SAFETY: NUL-terminated strings and a valid buffer.
-            unsafe {
-                libc::lsetxattr(
-                    c_path.as_ptr(),
-                    c_name.as_ptr(),
-                    value.as_ptr().cast(),
-                    value.len(),
-                    0,
-                )
-            }
-        };
-        if set("user.b", b"2") != 0 {
-            // This host's temporary filesystem has no user xattrs.
+        if let Err(error) = set_xattr(&file, "user.b", b"2") {
+            crate::test_skip::record_test_skip(
+                TEST,
+                &format!("this host's temporary filesystem refuses user xattrs: {error}"),
+            );
             return;
         }
-        assert_eq!(set("user.a", b"1"), 0);
+        set_xattr(&file, "user.a", b"1").unwrap();
+        let acl = extended_access_acl(nix::unistd::getuid().as_raw());
+        let with_acl = set_xattr(&file, "system.posix_acl_access", &acl);
         let walked = walk_all(base, &["/tmp"]);
-        assert_eq!(
-            walked.listing.entry("/tmp/f").unwrap().xattrs,
-            [
-                ("user.a".to_owned(), Digest::new(b"1").to_string()),
-                ("user.b".to_owned(), Digest::new(b"2").to_string()),
-            ]
-        );
+        let mut expected = vec![
+            ("user.a".to_owned(), Digest::new(b"1").to_string()),
+            ("user.b".to_owned(), Digest::new(b"2").to_string()),
+        ];
+        match with_acl {
+            Ok(()) => expected.insert(
+                0,
+                (
+                    "system.posix_acl_access".to_owned(),
+                    Digest::new(&acl).to_string(),
+                ),
+            ),
+            Err(error) => crate::test_skip::record_test_skip(
+                TEST,
+                &format!(
+                    "the ACL half: this host's temporary filesystem refuses POSIX ACLs: {error}"
+                ),
+            ),
+        }
+        assert_eq!(walked.listing.entry("/tmp/f").unwrap().xattrs, expected);
     }
 
     #[test]
@@ -956,19 +1048,45 @@ mod tests {
     #[test]
     fn an_xattr_that_grows_after_an_empty_probe_is_read_again() {
         let mut calls = 0;
-        let value = xattr_call(|buffer, size| {
+        let value = xattr_call(|buffer| {
             calls += 1;
             let current: &[u8] = if calls == 1 { b"" } else { b"abc" };
-            if size == 0 {
-                return current.len() as libc::ssize_t;
+            if buffer.is_empty() {
+                return Ok(current.len());
             }
-            assert!(size >= current.len(), "the fake's value never shrinks");
-            // SAFETY: the caller's buffer holds `size` bytes, at least
-            // `current.len()`.
-            unsafe { std::ptr::copy_nonoverlapping(current.as_ptr(), buffer, current.len()) };
-            current.len() as libc::ssize_t
+            assert!(
+                buffer.len() >= current.len(),
+                "the fake's value never shrinks"
+            );
+            buffer[..current.len()].copy_from_slice(current);
+            Ok(current.len())
         })
         .unwrap();
         assert_eq!(value, b"abc");
+    }
+
+    /// A read that answers ERANGE (the value grew past the probed size since
+    /// the probe) is probed and read again, never returned as an error. The
+    /// fake answers as lgetxattr does: a call with size 0 asks for the size,
+    /// and a buffer smaller than the value gets ERANGE.
+    #[test]
+    fn an_xattr_read_that_answers_erange_is_probed_and_read_again() {
+        let mut calls = 0;
+        let value = xattr_call(|buffer| {
+            calls += 1;
+            // "ab" at the first probe, "abc" from the first read on.
+            let current: &[u8] = if calls == 1 { b"ab" } else { b"abc" };
+            if buffer.is_empty() {
+                return Ok(current.len());
+            }
+            if buffer.len() < current.len() {
+                return Err(std::io::Error::from_raw_os_error(libc::ERANGE));
+            }
+            buffer[..current.len()].copy_from_slice(current);
+            Ok(current.len())
+        })
+        .unwrap();
+        assert_eq!(value, b"abc");
+        assert_eq!(calls, 4, "probe, ERANGE, probe again, read");
     }
 }

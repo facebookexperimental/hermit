@@ -76,11 +76,20 @@ pub const NATIVE_EXEC_COHORT: PreparedCohort = PreparedCohort {
 pub const EXEC_STOP_LAUNCHER_COHORT: PreparedCohort = PreparedCohort {
     slug: Some("exec-stop-launcher"),
 };
+/// The skid-refusal ranking runs, the one build carrying Detcore's test-only
+/// skid-overshoot hook. Its own cohort for the native-exec cohort's reason,
+/// at higher stakes: the hook lets a guest file a skid report by naming its
+/// thread, so it must never enter the default workspace union or a shipped
+/// binary.
+pub const SKID_REFUSAL_COHORT: PreparedCohort = PreparedCohort {
+    slug: Some("skid-refusal"),
+};
 /// Every registered cohort, the default first, in registration order.
-pub const REGISTERED_COHORTS: [PreparedCohort; 3] = [
+pub const REGISTERED_COHORTS: [PreparedCohort; 4] = [
     DEFAULT_COHORT,
     NATIVE_EXEC_COHORT,
     EXEC_STOP_LAUNCHER_COHORT,
+    SKID_REFUSAL_COHORT,
 ];
 
 impl PreparedCohort {
@@ -89,8 +98,9 @@ impl PreparedCohort {
             None | Some("default") => Ok(DEFAULT_COHORT),
             Some("native-exec") => Ok(NATIVE_EXEC_COHORT),
             Some("exec-stop-launcher") => Ok(EXEC_STOP_LAUNCHER_COHORT),
+            Some("skid-refusal") => Ok(SKID_REFUSAL_COHORT),
             Some(other) => Err(format!(
-                "unknown prepared Nextest cohort {other:?}; known cohorts are the default, \"native-exec\" and \"exec-stop-launcher\""
+                "unknown prepared Nextest cohort {other:?}; known cohorts are the default, \"native-exec\", \"exec-stop-launcher\" and \"skid-refusal\""
             )),
         }
     }
@@ -139,6 +149,7 @@ impl PreparedCohort {
             None => None,
             Some("native-exec") => Some("target/cohort-native-exec"),
             Some("exec-stop-launcher") => Some("target/cohort-exec-stop-launcher"),
+            Some("skid-refusal") => Some("target/cohort-skid-refusal"),
             Some(_) => unreachable!("from_slug admits only registered cohorts"),
         }
     }
@@ -154,6 +165,7 @@ impl PreparedCohort {
                 "hermit-run/kvm-native-test-support,hermit-run/liteinst,hermit-run/native-exec",
             ),
             Some("exec-stop-launcher") => Some("hermit-run/exec-stop-launcher,hermit-run/liteinst"),
+            Some("skid-refusal") => Some("hermit-run/rcb-overshoot-test-hook"),
             Some(_) => unreachable!("from_slug admits only registered cohorts"),
         }
     }
@@ -169,7 +181,9 @@ impl PreparedCohort {
     pub fn pinned_build_mode(self) -> Option<&'static str> {
         match self.slug {
             None => None,
-            Some("native-exec") | Some("exec-stop-launcher") => Some("cargo"),
+            Some("native-exec") | Some("exec-stop-launcher") | Some("skid-refusal") => {
+                Some("cargo")
+            }
             Some(_) => unreachable!("from_slug admits only registered cohorts"),
         }
     }
@@ -208,6 +222,9 @@ pub fn cohort_for_step(tag: &str) -> PreparedCohort {
         "build.hermit_exec_stop_launcher_compile_in_pinned_root"
         | "build.hermit_exec_stop_launcher_in_pinned_root"
         | "test.hermit_exec_stop_launcher" => EXEC_STOP_LAUNCHER_COHORT,
+        "build.hermit_skid_refusal_compile_in_pinned_root"
+        | "build.hermit_skid_refusal_in_pinned_root"
+        | "test.skid_refusal_ranking" => SKID_REFUSAL_COHORT,
         _ => DEFAULT_COHORT,
     }
 }
@@ -2384,6 +2401,27 @@ fn package_executables(
         .collect()
 }
 
+/// Whether `prepare` of `profile` in `cohort` builds the guest programs
+/// (`recorded_compiles::TEST_GUESTS_ARGV`): [`selections_build_guests`] of
+/// its selections as the graph records them, the predicate `prepare` itself
+/// calls.
+pub(crate) fn prepare_builds_guests(
+    graph: &dagrun::model::DagConfig,
+    profile: &str,
+    cohort: PreparedCohort,
+) -> Result<bool, String> {
+    Ok(selections_build_guests(&config_selections_in_cohort(
+        graph, profile, cohort,
+    )?))
+}
+
+/// The one predicate for whether a `prepare` of `selections` builds the guest
+/// programs: when they include the hermit_modes or record_replay tests.
+fn selections_build_guests(selections: &BTreeMap<String, Vec<String>>) -> bool {
+    has_test_selection(selections.values(), "hermit_modes")
+        || has_test_selection(selections.values(), "record_replay")
+}
+
 fn has_test_selection<'a>(selections: impl Iterator<Item = &'a Vec<String>>, name: &str) -> bool {
     selections
         .into_iter()
@@ -2901,6 +2939,39 @@ pub fn unified_selection(
     Ok(union)
 }
 
+/// The Cargo selection a unifying profile's producer builds before preparing
+/// it: the profile's unified selection. [`unified_prebuild_command`] formats
+/// the build from exactly this value, and the graph's build records
+/// (`nextest_build_selections::BUILD_RECORDS_ENV`) record it.
+pub fn unified_build_selection(
+    cfg: &dagrun::model::DagConfig,
+    profile: &str,
+) -> Result<Vec<String>, String> {
+    if !unifies(profile) {
+        return Err(format!(
+            "profile {profile} lists each selection separately and has no unified workspace build"
+        ));
+    }
+    unified_selection(&config_selections(cfg, profile)?)
+}
+
+/// The Cargo selections `prepare` lists for one profile's cohort, in the
+/// order it lists them. A unifying profile ([`unifies`]) lists its one
+/// unified selection; any other profile lists each prepared selection
+/// separately.
+pub fn prepared_listing_selections(
+    cfg: &dagrun::model::DagConfig,
+    profile: &str,
+    cohort: PreparedCohort,
+) -> Result<Vec<Vec<String>>, String> {
+    Ok(
+        listings(profile, &config_selections_in_cohort(cfg, profile, cohort)?)?
+            .into_iter()
+            .map(|(selectors, _)| selectors)
+            .collect(),
+    )
+}
+
 /// The workspace build a producer of a unifying profile runs immediately before
 /// preparing it: exactly the profile's unified selection, so preparation
 /// compiles nothing it did not already build (see [`unified_selection`]).
@@ -2908,15 +2979,18 @@ pub fn unified_prebuild_command(
     cfg: &dagrun::model::DagConfig,
     profile: &str,
 ) -> Result<String, String> {
-    if !unifies(profile) {
-        return Err(format!(
-            "profile {profile} lists each selection separately and has no unified workspace build"
-        ));
-    }
-    let unified = unified_selection(&config_selections(cfg, profile)?)?;
-    let cargo_profile = cargo_profile_for(profile)
-        .map(|name| format!(" --profile {name}"))
-        .unwrap_or_default();
+    Ok(format!(
+        "{} && {}",
+        unified_build_command(cfg, profile)?,
+        unified_prepare_command(profile)
+    ))
+}
+
+/// What a unifying profile's producer runs after its unified workspace build
+/// ([`unified_prebuild_command`]): `prepare` of the profile, then the LiteInst
+/// staging. The pinned-root workspace prepare node runs exactly this after the
+/// rust-script environment.
+pub fn unified_prepare_command(profile: &str) -> String {
     // Only the full producer carries the Reverie build-mode segment; the
     // hosted twin's derivation strips it (its profile has no Buck build).
     let build_mode = if profile == "full" {
@@ -2924,9 +2998,26 @@ pub fn unified_prebuild_command(
     } else {
         ""
     };
+    format!(
+        "./ci/nextest-binaries.rs prepare {profile}{build_mode} && target/validate/stage-detcore-liteinst --source-copy target"
+    )
+}
+
+/// The unified workspace build alone, as [`unified_prebuild_command`] starts:
+/// `cargo build --locked`, the profile's Cargo profile, then the profile's
+/// unified selection ([`unified_build_selection`]), shell-quoted, so the shell
+/// hands Cargo exactly the recorded argv, argument boundaries included.
+pub fn unified_build_command(
+    cfg: &dagrun::model::DagConfig,
+    profile: &str,
+) -> Result<String, String> {
+    let unified = unified_build_selection(cfg, profile)?;
+    let cargo_profile = cargo_profile_for(profile)
+        .map(|name| format!(" --profile {name}"))
+        .unwrap_or_default();
     Ok(format!(
-        "cargo build --locked{cargo_profile} {} && ./ci/nextest-binaries.rs prepare {profile}{build_mode} && target/validate/stage-detcore-liteinst --source-copy target",
-        unified.join(" ")
+        "cargo build --locked{cargo_profile} {}",
+        shell_words::join(&unified)
     ))
 }
 
@@ -2969,22 +3060,105 @@ struct CargoSelection {
     packages: Vec<String>,
     excluded: Vec<String>,
     unqualified_features: Vec<String>,
+    all_features: bool,
     lib: bool,
     bins: bool,
     tests: bool,
     all_targets: bool,
     named_tests: Vec<String>,
+    named_bins: Vec<String>,
+}
+
+/// Whether `value` is a selector value this parser supports: not empty, not
+/// an option (no leading `-`), and only name characters. A package spec may
+/// also carry `@version` (`.` and `+` included) and Cargo's glob characters,
+/// which `implied_binaries_selection` refuses by name.
+fn supported_selector_value(flag: &str, value: &str) -> bool {
+    let name = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    !value.is_empty()
+        && !value.starts_with('-')
+        && match flag {
+            "-p" | "--package" | "--exclude" => value
+                .chars()
+                .all(|c| name(c) || matches!(c, '@' | '.' | '+' | '*' | '?' | '[' | ']')),
+            _ => value.chars().all(name),
+        }
+}
+
+/// A feature name this parser supports: name characters, optionally qualified
+/// by one package (`package/feature`), never an option.
+fn supported_feature(feature: &str) -> bool {
+    let name = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('-')
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    };
+    match feature.split_once('/') {
+        Some((package, feature)) => name(package) && name(feature),
+        None => name(feature),
+    }
+}
+
+/// Admit `argv` as a build record's Cargo selection: exactly the package,
+/// target and feature selectors [`CargoSelection`] supports, package-qualified
+/// features included. Anything else, an option that changes where or how
+/// Cargo builds (`--target-dir`, `--manifest-path`, `--config`, `--profile`,
+/// `--release`, `--target`, `-Z`), one that compiles nothing (`--help`), or a
+/// value that is an option or has other characters, is refused. Every record
+/// the generator emits passes through here, so the gate  only
+/// ever checks a selection, in its own target and in the profile its mode
+/// names.
+pub(crate) fn admit_record_selection(argv: &[String]) -> Result<(), String> {
+    CargoSelection::parse_in(argv, true, SelectionDomain::Record).map(|_| ())
+}
+
+/// Which selections [`CargoSelection`] admits. A prepared selection (what
+/// Nextest lists and the unified build reproduces) admits no named binary and
+/// no `--all-features`; a build record also admits those two selectors,
+/// which the authored compiles name (`--bin hermit`, lint.clippy's
+/// `--all-features`). Everything else is the same parser and the same values.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectionDomain {
+    Prepared,
+    Record,
 }
 
 impl CargoSelection {
     fn parse(args: &[String]) -> Result<Self, String> {
+        Self::parse_with(args, false)
+    }
+
+    /// As [`Self::parse`]; `qualified_features` also accepts package-qualified
+    /// feature names, for callers that read only the package and target
+    /// selectors (features never change which targets are selected).
+    fn parse_with(args: &[String], qualified_features: bool) -> Result<Self, String> {
+        Self::parse_in(args, qualified_features, SelectionDomain::Prepared)
+    }
+
+    fn parse_in(
+        args: &[String],
+        qualified_features: bool,
+        domain: SelectionDomain,
+    ) -> Result<Self, String> {
+        let record = domain == SelectionDomain::Record;
         let mut parsed = Self::default();
         let mut index = 0;
         while index < args.len() {
             let value = || {
-                args.get(index + 1)
+                let flag = args[index].as_str();
+                let value = args
+                    .get(index + 1)
                     .cloned()
-                    .ok_or_else(|| format!("{args:?}: {} has no value", args[index]))
+                    .ok_or_else(|| format!("{args:?}: {flag} has no value"))?;
+                if flag == "-F" || flag == "--features" || supported_selector_value(flag, &value) {
+                    Ok(value)
+                } else {
+                    Err(format!(
+                        "{args:?}: {value:?} is not a supported value for {flag}"
+                    ))
+                }
             };
             match args[index].as_str() {
                 "--workspace" | "--all" => parsed.workspace = true,
@@ -2992,6 +3166,7 @@ impl CargoSelection {
                 "--bins" => parsed.bins = true,
                 "--tests" => parsed.tests = true,
                 "--all-targets" => parsed.all_targets = true,
+                "--all-features" if record => parsed.all_features = true,
                 "-p" | "--package" => {
                     parsed.packages.push(value()?);
                     index += 1;
@@ -3004,9 +3179,22 @@ impl CargoSelection {
                     parsed.named_tests.push(value()?);
                     index += 1;
                 }
+                "--bin" if record => {
+                    parsed.named_bins.push(value()?);
+                    index += 1;
+                }
                 "-F" | "--features" => {
-                    for feature in value()?.split([',', ' ']).filter(|f| !f.is_empty()) {
-                        if feature.contains('/') {
+                    let features = value()?;
+                    if features.split([',', ' ']).all(|f| f.is_empty()) {
+                        return Err(format!("{args:?}: {features:?} names no feature"));
+                    }
+                    for feature in features.split([',', ' ']).filter(|f| !f.is_empty()) {
+                        if !supported_feature(feature) {
+                            return Err(format!(
+                                "{args:?}: {feature:?} is not a supported feature name"
+                            ));
+                        }
+                        if feature.contains('/') && !qualified_features {
                             return Err(format!(
                                 "{args:?}: package-qualified feature {feature} is not a supported prepared selector"
                             ));
@@ -3017,7 +3205,8 @@ impl CargoSelection {
                 }
                 other => {
                     return Err(format!(
-                        "{args:?}: {other} is not a supported prepared Cargo selector"
+                        "{args:?}: {other} is not a supported {} Cargo selector",
+                        if record { "record" } else { "prepared" }
                     ));
                 }
             }
@@ -3046,16 +3235,95 @@ impl CargoSelection {
     /// every target whose manifest `test` flag is set; `--tests` means the same
     /// set explicitly; `--lib`, `--bins` and `--test NAME` add their kinds.
     fn selects_target(&self, kind: &str, name: &str, tested_by_default: bool) -> bool {
-        let explicit =
-            self.lib || self.bins || self.tests || self.all_targets || !self.named_tests.is_empty();
+        let explicit = self.lib
+            || self.bins
+            || self.tests
+            || self.all_targets
+            || !self.named_tests.is_empty()
+            || !self.named_bins.is_empty();
         if (!explicit || self.tests) && tested_by_default {
             return true;
         }
         self.all_targets
             || (self.lib && matches!(kind, "lib" | "proc-macro"))
             || (self.bins && kind == "bin")
+            || (kind == "bin" && self.named_bins.iter().any(|bin| bin == name))
             || (kind == "test" && self.named_tests.iter().any(|test| test == name))
     }
+}
+
+/// The selection of the normal-mode binaries compilation that a Nextest
+/// listing of `args` implies and no other record already compiles, or None.
+/// For each integration test a listing compiles, Cargo also builds that
+/// package's binaries in normal mode (for `CARGO_BIN_EXE_*`), with the
+/// listing's features and with its dev-dependencies active.
+/// - `--test NAME` with one package names integration targets of that package
+///   that must exist (Cargo refuses a missing one), so the implied selection
+///   is the listing's args with `--bins` (kept, not repeated, when the
+///   listing already selects it): checked in normal mode, it compiles that
+///   package's binaries with the listing's features and dev-dependency
+///   resolution (`--bins` filters out a binary whose required features are
+///   off, as Cargo does for the listing). Named tests across several packages
+///   (or `--workspace`) are refused: which package owns each test is target
+///   membership not represented here.
+/// - `--all-targets` selects integration targets by kind, so whether a
+///   package has one is resolved target membership, which this selection does
+///   not represent. Its implied binaries are compiled when the same producer
+///   records a build of exactly this selection (`producer_build`): that build
+///   compiles every normal-mode binary of the selection with the same features
+///   and dev-dependency resolution, a superset of the implied ones. Otherwise
+///   it is refused.
+/// - `--tests`, or no target selector (Cargo's default test selection), also
+///   select integration targets by kind, and are refused until target
+///   membership is represented; a listing can name its tests with `--test`.
+/// - Only `--lib` and `--bins`: no integration test, no implied binaries.
+///
+/// Parsed by [`CargoSelection`], so any selector form it does not support is
+/// refused, never approximated.
+pub(crate) fn implied_binaries_selection(
+    args: &[String],
+    producer_build: Option<&[String]>,
+) -> Result<Option<Vec<String>>, String> {
+    let selection = CargoSelection::parse_with(args, true)?;
+    if selection.all_targets {
+        return if producer_build == Some(args) {
+            Ok(None)
+        } else {
+            Err(format!(
+                "{args:?}: --all-targets selects integration tests by kind, so the normal-mode binaries it implies depend on target membership this producer does not represent; record a build of exactly this selection beside the listing, or name the tests with --test"
+            ))
+        };
+    }
+    if !selection.named_tests.is_empty() {
+        // `--bins` selects the binaries of every selected package, but only
+        // the packages that own a named test build theirs; with one package
+        // that is exactly it, with more the owner of each test is target
+        // membership this selection does not represent.
+        if selection.workspace || selection.packages.len() != 1 {
+            return Err(format!(
+                "{args:?}: named integration tests across several packages imply the normal-mode binaries of only the packages that own them, which this producer does not represent; list each package's tests separately"
+            ));
+        }
+        // One `-p` operand is one package only when it is not a Cargo glob
+        // pattern (`*`, `?`, `[`, `]`), which may match several.
+        if selection.packages[0].contains(['*', '?', '[', ']']) {
+            return Err(format!(
+                "{args:?}: the package selector {:?} is a Cargo glob pattern, which may select several packages; name the package",
+                selection.packages[0]
+            ));
+        }
+        let mut implied = args.to_vec();
+        if !selection.bins {
+            implied.push("--bins".into());
+        }
+        return Ok(Some(implied));
+    }
+    if selection.tests || !(selection.lib || selection.bins) {
+        return Err(format!(
+            "{args:?}: --tests, or no target selector, selects integration tests by kind, so the normal-mode binaries it implies depend on target membership this producer does not represent; name the tests with --test"
+        ));
+    }
+    Ok(None)
 }
 
 /// A listing of exactly one selection must hand that selection every
@@ -3542,20 +3810,21 @@ pub fn prepare(
     let needs_guests = has_test_selection(selections.values(), "hermit_modes");
     let needs_record_workloads = has_test_selection(selections.values(), "record_replay");
     let guest_path = generation.join("guests.jsonl");
-    if needs_guests || needs_record_workloads {
+    // The same predicate the producer's guest build record derives from
+    // (prepare_builds_guests).
+    if selections_build_guests(&selections) {
         let mut args = ["build", "--locked"].map(String::from).to_vec();
         if let Some(cargo_profile) = cargo_profile {
             args.extend(["--profile".into(), cargo_profile.into()]);
         }
+        // The same typed selection the producer's build record names
+        // (prepare_builds_guests).
         args.extend(
-            [
-                "-p",
-                "hermetic_infra_hermit_tests",
-                "--bins",
-                "--message-format=json",
-            ]
-            .map(String::from),
+            crate::recorded_compiles::TEST_GUESTS_ARGV
+                .iter()
+                .map(|word| (*word).to_owned()),
         );
+        args.push("--message-format=json".into());
         cargo_output(&root, &args, &guest_path)?;
     }
     let needs_lit_guests = has_test_selection(selections.values(), "lit");
@@ -4820,12 +5089,28 @@ mod tests {
         let population = record_workloads::consume_prepared(true, Some(&raw))
             .unwrap()
             .unwrap();
-        assert_eq!(population.len(), 76);
+        // The 76 workloads the consumer carried before (50 C sources and
+        // 26 Rust ones), plus the thread-reopen flock guest, which is the
+        // only workload the combined tree adds: no name or path left, and
+        // the exact set comparison below holds every one of them.
+        assert_eq!(population.len(), 77);
+        assert_eq!(record_workloads::C_SOURCES.len(), 51);
+        assert_eq!(record_workloads::RUST_SOURCES.len(), 26);
         assert!(
             population
                 .iter()
                 .any(|workload| workload.name == "c_record_replay_shared_mappings"),
             "the shared-mapping workload must reach the prepared consumer"
+        );
+        assert!(
+            population
+                .iter()
+                .any(|workload| workload.name == "c_record_replay_thread_reopen_flock"),
+            "the thread-reopen flock workload must reach the prepared consumer"
+        );
+        assert_eq!(
+            record_workloads::source("c_record_replay_thread_reopen_flock"),
+            Some("tests/c/record_replay_thread_reopen_flock.c")
         );
         assert_eq!(
             population.iter().map(|w| w.name).collect::<BTreeSet<_>>(),
@@ -6168,6 +6453,28 @@ mod tests {
             EXEC_STOP_LAUNCHER_COHORT.expected_feature_set().unwrap()
         );
         assert_eq!(EXEC_STOP_LAUNCHER_COHORT.pinned_build_mode(), Some("cargo"));
+        // The skid-refusal cohort likewise, and its constant is the feature
+        // set its one test binary derives: the test-only hook, nothing else.
+        assert_eq!(
+            SKID_REFUSAL_COHORT.record_path(store),
+            store.join("cohorts/skid-refusal.json")
+        );
+        assert_eq!(
+            SKID_REFUSAL_COHORT.target_dir(),
+            Some("target/cohort-skid-refusal")
+        );
+        assert_eq!(
+            PreparedCohort::from_slug(Some("skid-refusal")).unwrap(),
+            SKID_REFUSAL_COHORT
+        );
+        let skid = selections(&[
+            "-p hermit-run --features rcb-overshoot-test-hook --test skid_refusal_ranking",
+        ]);
+        assert_eq!(
+            prepared_feature_set(&skid).unwrap(),
+            SKID_REFUSAL_COHORT.expected_feature_set().unwrap()
+        );
+        assert_eq!(SKID_REFUSAL_COHORT.pinned_build_mode(), Some("cargo"));
     }
 
     #[test]
@@ -6928,7 +7235,8 @@ esac
             vec![
                 ("default", "buck".to_string()),
                 ("native-exec", "cargo".to_string()),
-                ("exec-stop-launcher", "cargo".to_string())
+                ("exec-stop-launcher", "cargo".to_string()),
+                ("skid-refusal", "cargo".to_string())
             ]
         );
         assert_eq!(
@@ -6936,7 +7244,8 @@ esac
             vec![
                 ("default", "cargo".to_string()),
                 ("native-exec", "cargo".to_string()),
-                ("exec-stop-launcher", "cargo".to_string())
+                ("exec-stop-launcher", "cargo".to_string()),
+                ("skid-refusal", "cargo".to_string())
             ]
         );
         // End to end through the consumer check: the cargo-stamped

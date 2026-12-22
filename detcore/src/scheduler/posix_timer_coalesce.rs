@@ -1446,6 +1446,32 @@ impl Scheduler {
         };
         Some(LogicalTime::from_nanos(remaining))
     }
+
+    /// `process`'s POSIX timer `timer` as a reader on the host clock sees it,
+    /// if it is armed on the host clock: with a recorded host read,
+    /// `timer_gettime` and `timer_settime`'s old value give the remaining
+    /// time on the clock the timer fires by.
+    pub(crate) fn posix_timer_host_reading(
+        &self,
+        process: DetPid,
+        timer: i32,
+    ) -> Option<super::timed_waiters::HostTimerReading> {
+        self.blocked
+            .timed_waiters
+            .signal_timer_host(SignalTimerId::Posix(process, timer))
+    }
+
+    /// `process`'s `ITIMER_REAL` (the timer `alarm` and `setitimer` arm) as
+    /// a reader on the host clock sees it, if it is armed on the host
+    /// clock.
+    pub(crate) fn alarm_host_reading(
+        &self,
+        process: DetPid,
+    ) -> Option<super::timed_waiters::HostTimerReading> {
+        self.blocked
+            .timed_waiters
+            .signal_timer_host(SignalTimerId::Alarm(process))
+    }
 }
 
 #[cfg(test)]

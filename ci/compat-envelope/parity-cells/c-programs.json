@@ -8,59 +8,59 @@
   "population_rule": "Every manifest test whose ptrace verify cell full validation selects (Population::Required), crossed with every candidate backend (dbt, in-guest-trap, kvm, liteinst, sabre). A candidate whose verify cell is disabled, enabled but not selected, red, refused or missing is in the population and scores 0. A cell whose ptrace reference left no usable golden log is outside it and is counted apart.",
   "counts": {
     "all": {
-      "cells": 1530,
+      "cells": 1535,
       "applicable": 1257,
       "selectable": 1017,
-      "population": 1520,
+      "population": 1525,
       "population_candidate_selected": 1017,
       "population_candidate_not_selected": 240,
-      "population_candidate_disabled": 263
+      "population_candidate_disabled": 268
     },
     "by_backend": {
       "dbt": {
-        "cells": 306,
+        "cells": 307,
         "applicable": 267,
         "selectable": 266,
-        "population": 304,
+        "population": 305,
         "population_candidate_selected": 266,
         "population_candidate_not_selected": 1,
-        "population_candidate_disabled": 37
+        "population_candidate_disabled": 38
       },
       "in-guest-trap": {
-        "cells": 306,
+        "cells": 307,
         "applicable": 227,
         "selectable": 227,
-        "population": 304,
+        "population": 305,
         "population_candidate_selected": 227,
-        "population_candidate_not_selected": 0,
-        "population_candidate_disabled": 77
-      },
-      "kvm": {
-        "cells": 306,
-        "applicable": 298,
-        "selectable": 298,
-        "population": 304,
-        "population_candidate_selected": 298,
-        "population_candidate_not_selected": 0,
-        "population_candidate_disabled": 6
-      },
-      "liteinst": {
-        "cells": 306,
-        "applicable": 226,
-        "selectable": 226,
-        "population": 304,
-        "population_candidate_selected": 226,
         "population_candidate_not_selected": 0,
         "population_candidate_disabled": 78
       },
+      "kvm": {
+        "cells": 307,
+        "applicable": 298,
+        "selectable": 298,
+        "population": 305,
+        "population_candidate_selected": 298,
+        "population_candidate_not_selected": 0,
+        "population_candidate_disabled": 7
+      },
+      "liteinst": {
+        "cells": 307,
+        "applicable": 226,
+        "selectable": 226,
+        "population": 305,
+        "population_candidate_selected": 226,
+        "population_candidate_not_selected": 0,
+        "population_candidate_disabled": 79
+      },
       "sabre": {
-        "cells": 306,
+        "cells": 307,
         "applicable": 239,
         "selectable": 0,
-        "population": 304,
+        "population": 305,
         "population_candidate_selected": 0,
         "population_candidate_not_selected": 239,
-        "population_candidate_disabled": 65
+        "population_candidate_disabled": 66
       }
     }
   },
@@ -777,7 +777,7 @@
     {"test_id":"c-programs/pause-alarm-interrupt","backend":"sabre","category":"c-programs","applicable":true,"selectable":false,"selected":true,"reason":"in the population, scored 0 unless run: sabre verify is not selected by full validation: Only the archived-nightly run type selects this cell, by its manifest label; full validation does not."},
     {"test_id":"c-programs/pause-cross-task-signal","backend":"dbt","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: dbt verify is disabled: Config::backend_supports_blocked_wait_signal_interruption is false on DBT, so the scheduler does not model signal targets and a cross-task signal to a thread parked in an emulated pause or nanosleep is not recorded for the step2 drain (https://github.com/rrnewton/hermit/issues/3982); qualify DBT separately"},
     {"test_id":"c-programs/pause-cross-task-signal","backend":"in-guest-trap","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: in-guest-trap verify is disabled: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)"},
-    {"test_id":"c-programs/pause-cross-task-signal","backend":"kvm","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: kvm verify is disabled: NAMED REFUSAL (https://github.com/rrnewton/hermit/issues/5036, https://github.com/rrnewton/hermit/issues/4485): Detcore refuses by name the guest's first kill of its child, a SIGTERM whose default action ends the process (`KVM cannot yet carry out for a signal another process sends (stage X1 slice F)`), a fail-closed policy refusal (HERMIT_POLICY_REFUSAL); its caught signals to a child parked in pause or nanosleep wait for slice D; ptrace passes"},
+    {"test_id":"c-programs/pause-cross-task-signal","backend":"kvm","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: kvm verify is disabled: NAMED REFUSAL (https://github.com/rrnewton/hermit/issues/5036, https://github.com/rrnewton/hermit/issues/4485): Detcore refuses by name pause-stop's kill of its child, a SIGTSTP whose default action stops the process (`KVM does not support (stage X2)`), a fail-closed policy refusal (HERMIT_POLICY_REFUSAL), after pause-fatal, pause-caught and pause-ignored pass (stage X1 slices D1 and F-minimal), so sleep-fatal and sleep-caught do not run in this program on KVM; ptrace passes"},
     {"test_id":"c-programs/pause-cross-task-signal","backend":"liteinst","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: liteinst verify is disabled: Owner reset 2026-10-04 - the ptrace-owned LiteInst hybrid is being replaced by in-guest Detcore, and LiteInst cells return only on the new architecture (https://github.com/rrnewton/hermit/issues/3745, step 1 of https://github.com/rrnewton/hermit/issues/3520)"},
     {"test_id":"c-programs/pause-cross-task-signal","backend":"sabre","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: sabre verify is disabled: Config::backend_supports_blocked_wait_signal_interruption is false on SaBRe, so the scheduler does not model signal targets and a cross-task signal to a thread parked in an emulated pause or nanosleep is not recorded for the step2 drain (https://github.com/rrnewton/hermit/issues/3982); qualify SaBRe separately"},
     {"test_id":"c-programs/perf-event-refusals","backend":"dbt","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
@@ -1015,6 +1015,11 @@
     {"test_id":"c-programs/ptrace-traceme-eperm","backend":"kvm","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"c-programs/ptrace-traceme-eperm","backend":"liteinst","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"c-programs/ptrace-traceme-eperm","backend":"sabre","category":"c-programs","applicable":true,"selectable":false,"selected":true,"reason":"in the population, scored 0 unless run: sabre verify is not selected by full validation: Only the archived-nightly run type selects this cell, by its manifest label; full validation does not."},
+    {"test_id":"c-programs/pty-gptpeer","backend":"dbt","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: dbt verify is disabled: Not yet run for this guest: this change qualified it on ptrace only (2026-12-08), and DBT discovers an unknown descriptor by its device number on its own path, so a dbt run must qualify this cell before it is enabled"},
+    {"test_id":"c-programs/pty-gptpeer","backend":"in-guest-trap","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: in-guest-trap verify is disabled: Not yet run for this guest: this change qualified it on ptrace only (2026-12-08), and in-guest LiteInst discovers and registers descriptors through its own model, so an in-guest-trap run must qualify this cell before it is enabled"},
+    {"test_id":"c-programs/pty-gptpeer","backend":"kvm","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: kvm verify is disabled: KVM cannot serve this guest yet: its executor refuses the guest's grantpt ioctl (TIOCGPTN answers ENOTTY under the KVM backend), as hermit-cli/tests/pty_blocking_read.rs records for the same pair setup"},
+    {"test_id":"c-programs/pty-gptpeer","backend":"liteinst","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: liteinst verify is disabled: Not yet run for this guest: this change qualified it on ptrace only (2026-12-08), and in-guest LiteInst discovers and registers descriptors through its own model, so a liteinst run must qualify this cell before it is enabled"},
+    {"test_id":"c-programs/pty-gptpeer","backend":"sabre","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: sabre verify is disabled: Not yet run for this guest: this change qualified it on ptrace only (2026-12-08), and SaBRe forwards descriptors on its own path, so a sabre run must qualify this cell before it is enabled"},
     {"test_id":"c-programs/pty-nr-count","backend":"dbt","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"c-programs/pty-nr-count","backend":"in-guest-trap","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"c-programs/pty-nr-count","backend":"kvm","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},

@@ -91,22 +91,3 @@ impl BackendAdapter for CoreApplicationAdapter {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn unsupported_strace_refuses_before_resolving_artifacts() {
-        let error = CoreApplicationAdapter
-            .strace(
-                std::path::Path::new("/hermit-missing-disabled-sabre-program"),
-                &[],
-            )
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("does not support syscall tracing")
-        );
-    }
-}

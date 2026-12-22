@@ -1110,7 +1110,7 @@ fn negative_controls(deny: &DenyList, today: &Date) -> Result<(), String> {
     ];
     // A same-named optional dependency activated by default through
     // `dep:procfs` must not make the distinct non-default feature
-    // `procfs` look default (General Reviewer, D132127408).
+    // `procfs` look default (General Reviewer, on the extension-package refusal).
     let feature_dep_collision: Vec<(&str, String)> = vec![
         (
             "Cargo.toml",

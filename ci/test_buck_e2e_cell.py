@@ -58,6 +58,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -156,8 +157,51 @@ test, mode, backend = flag("--test"), flag("--mode"), flag("--backend")
 # /proc/<pid>/stat, which tells it from a later process that reuses the pid), and never
 # finish, like a harness whose guest hangs past the cell's deadline.
 if os.environ.get("FAKE_HANG_PID_FILE"):
-    import subprocess, time
-    child = subprocess.Popen(["sleep", "1000"])
+    import signal, subprocess, time
+    # FAKE_HANG_CHILD picks the child: plain `sleep`; `ignores-term`, a `sleep` that ignores
+    # SIGTERM (the shell sets the disposition and execs, so the pid and start time are the
+    # sleep's); or `own-group`, a `sleep` in a process group of its own, as the real
+    # harness starts every invocation (manifest-plan runner.rs, `process_group(0)`).
+    # `leader-exited`: a Python process that ignores SIGTERM, starts a sleeping thread and
+    # ends its main thread with pthread_exit, so its /proc/<pid>/stat reads Z while the
+    # other thread still runs. `new-session`: a `sleep` that ignores SIGTERM in a session of
+    # its own (setsid), out of the cell's reach by design.
+    hang_child = os.environ.get("FAKE_HANG_CHILD", "")
+    if hang_child == "ignores-term":
+        child = subprocess.Popen(["sh", "-c", 'trap "" TERM; exec sleep 1000'])
+    elif hang_child == "own-group":
+        child = subprocess.Popen(["sleep", "1000"], preexec_fn=lambda: os.setpgid(0, 0))
+    elif hang_child == "new-session":
+        child = subprocess.Popen(["sh", "-c", 'trap "" TERM; exec sleep 1000'], start_new_session=True)
+    elif hang_child == "leader-exited":
+        child = subprocess.Popen([sys.executable, "-c", (
+            "import ctypes, signal, threading, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "threading.Thread(target=time.sleep, args=(1000,)).start()\n"
+            "ctypes.CDLL(None).pthread_exit(None)\n")])
+    else:
+        child = subprocess.Popen(["sleep", "1000"])
+    if hang_child in ("ignores-term", "new-session"):
+        # Wait until the spawned child ignores SIGTERM (the SigIgn mask in its
+        # /proc/<pid>/status), which the shell sets before it execs sleep; a pid and its start
+        # time stay the same across that exec, so the recorded process is the sleep that
+        # ignores SIGTERM. The wait names no executable: an image's sleep can be a multi-call
+        # binary, whose /proc/<pid>/exe names that binary instead.
+        term_bit = 1 << (signal.SIGTERM - 1)
+        while True:
+            with open(f"/proc/{child.pid}/status") as f:
+                ignored = next(int(line.split()[1], 16) for line in f if line.startswith("SigIgn:"))
+            if ignored & term_bit:
+                break
+            time.sleep(0.01)
+    if hang_child == "leader-exited":
+        # Wait until the main thread has exited and the other thread runs on.
+        while True:
+            with open(f"/proc/{child.pid}/stat") as f:
+                fields = f.read().rsplit(")", 1)[1].split()
+            if fields[0] == "Z" and int(fields[17]) >= 2:
+                break
+            time.sleep(0.01)
     with open(f"/proc/{child.pid}/stat") as f:
         started = f.read().rsplit(")", 1)[1].split()[19]
     with open(os.environ["FAKE_HANG_PID_FILE"], "w") as f:
@@ -405,11 +449,13 @@ os.execv("/usr/bin/timeout", ["timeout"] + sys.argv[1:])
 # verdict normalizer (`python3 - .../tpx.jsonl ...`) die before it does anything, and
 # FAKE_NORMALIZER=finish-then-crash lets it finish and then die without printing;
 # FAKE_PUBLISHER does the same to the step that writes the finished copy of result.json
-# (`python3 - .../result.json CANDIDATE ...`). Anything else runs.
+# (`python3 - .../result.json CANDIDATE ...`), and FAKE_SWEEP=crash to the session sweep
+# (`python3 - .../harness.sid`). Anything else runs.
 FAKE_PYTHON = r"""#!/bin/bash
 knob=
 [[ ${1:-} == - && ${2:-} == */tpx.jsonl ]] && knob=${FAKE_NORMALIZER:-}
 [[ ${1:-} == - && ${2:-} == */result.json ]] && knob=${FAKE_PUBLISHER:-}
+[[ ${1:-} == - && ${2:-} == */harness.sid ]] && knob=${FAKE_SWEEP:-}
 case $knob in
 crash) exit 3 ;;
 finish-then-crash) "$REAL_PYTHON" "$@" >/dev/null; exit 3 ;;
@@ -423,6 +469,314 @@ FAKE_MV = r"""#!/bin/bash
 [[ ${FAKE_MV:-} == fail && $* == *result*.json* ]] && exit 1
 exec /usr/bin/mv "$@"
 """
+
+# cell.sh's own session sweep (its python, cut out of end_harness_session), run with a test
+# double. With SWEEP_EACCES_PID set, opening that process's stat through its /proc/<pid>
+# directory fd always fails EACCES, as a permission or I/O error would; with SWEEP_ENOMEM_PID,
+# it fails ENOMEM the first SWEEP_ENOMEM_TIMES times (every time if 0); with
+# SWEEP_IGNORE_KILL_PID, the sweep's SIGKILL to that process is dropped, so it stays alive as
+# a member SIGKILL cannot end would; SWEEP_SCAN_COUNT names a file that receives the number of
+# times the sweep scanned /proc; with SWEEP_FORK_PIDLOG, just before the sweep's SIGKILL
+# lands (the first SWEEP_FORK_TIMES times, every time if 0) the double sends the member SIGUSR1
+# and waits until FORKING_MEMBER's handler has logged the child it forked; with
+# SWEEP_REFUSE_KILL_PID, the sweep's SIGKILL to that process fails EPERM, and with
+# SWEEP_REFUSE_THEN_END=1 the double then ends that process itself, as another killer might;
+# and with SWEEP_REUSE_PID, once the sweep
+# has sent its SIGKILL to that process and that process has been released, the double has the
+# newest child in SWEEP_FORK_PIDLOG fork one more and shows it to the sweep at the released
+# pid (/proc lists it under that pid, and opening /proc/<that pid> opens the child's own
+# directory), as the kernel would once its pid counter came round; it then writes "<released
+# pid> <child pid>" to SWEEP_REUSE_LOG. With SWEEP_MISS_LOG, at the start of the sweep's second
+# /proc scan the double has the newest child in SWEEP_FORK_PIDLOG fork one more, ends that
+# child itself and waits until it has gone (as a detaching daemon's parent exits), and leaves
+# the new child out of that one scan (as a member born at a number the scan has passed); it then
+# writes the new child's pid to SWEEP_MISS_LOG. The pid counter knobs plant the counter (the last
+# field of /proc/loadavg) themselves, never from the real one, which is small in a fresh pid
+# namespace: with SWEEP_WRAP_AT=N, the sweep's reads before the Nth read 4000000, 4000001, ...
+# and from the Nth on 300, 301, ... (the counter wrapped once); with SWEEP_WRAP_ALWAYS=1, they
+# read 4000000, 3999999, ..., each one below the read before it (every pair of scans sees a
+# wrap, and the values stay positive); with SWEEP_LASTPID_TEXT=T, the last field reads T from the
+# sweep's SWEEP_LASTPID_TEXT_AT-th read on (default 1);
+# SWEEP_LASTPID_COUNT names a file that receives the number of those reads; with
+# SWEEP_LASTPID_EACCES=N, opening /proc/loadavg fails EACCES from the sweep's Nth read on (1:
+# every read); os.fstat of an fd on /proc/loadavg, or on a file the double plants in its place,
+# reports the real /proc/loadavg's device, and with SWEEP_LOADAVG_FOREIGN=1 another device (a
+# file bind-mounted over procfs's, as LXCFS does); and with SWEEP_NSPID,
+# the NSpid line of /proc/self/status reads those numbers instead (a /proc of another pid
+# namespace). With SWEEP_HOLD_CLOCK=1, the sweep's time.monotonic() stands still until the double
+# sees the sweep's first SIGKILL (its first kill pass), and from then on runs with the real
+# clock: the backstop counts from the first kill pass, so the probes, counter reads and first
+# /proc scan cost it nothing however slow a loaded host makes them, and a test's window starts at
+# the same point of the sweep's work every run; with SWEEP_DELAY_FIRST_SCAN_S=N, the sweep's first
+# /proc scan takes N s longer (a loaded host, planted); and SWEEP_CLOCK_LOG names a file that
+# receives the real seconds from that first SIGKILL to the end of the sweep (-1 if none was sent).
+# Everything else the sweep does is the real thing.
+SWEEP_DOUBLE = r'''
+import errno, os, signal, sys, time
+env = os.environ
+eacces, source = env.get("SWEEP_EACCES_PID"), env["SWEEP_SOURCE"]
+enomem, enomem_times = env.get("SWEEP_ENOMEM_PID"), int(env.get("SWEEP_ENOMEM_TIMES", "0"))
+ignore_kill, scan_count = env.get("SWEEP_IGNORE_KILL_PID"), env.get("SWEEP_SCAN_COUNT")
+fork_log, fork_times = env.get("SWEEP_FORK_PIDLOG"), int(env.get("SWEEP_FORK_TIMES", "0"))
+refuse_kill, refuse_then_end = env.get("SWEEP_REFUSE_KILL_PID"), env.get("SWEEP_REFUSE_THEN_END") == "1"
+reuse_pid, reuse_log = env.get("SWEEP_REUSE_PID"), env.get("SWEEP_REUSE_LOG")
+miss_log, wrap_at = env.get("SWEEP_MISS_LOG"), int(env.get("SWEEP_WRAP_AT", "0"))
+lastpid_count, lastpid_eacces = env.get("SWEEP_LASTPID_COUNT"), int(env.get("SWEEP_LASTPID_EACCES", "0"))
+wrap_always, loadavg_foreign = env.get("SWEEP_WRAP_ALWAYS") == "1", env.get("SWEEP_LOADAVG_FOREIGN") == "1"
+lastpid_text, lastpid_text_at = env.get("SWEEP_LASTPID_TEXT"), int(env.get("SWEEP_LASTPID_TEXT_AT", "1"))
+WRAP_BASE = 4000000  # a planted counter value above any real one a test sees, and far from 0 for any backstop
+nspid, planted_dir = env.get("SWEEP_NSPID"), os.path.dirname(source)
+hold_clock, clock_log = env.get("SWEEP_HOLD_CLOCK") == "1", env.get("SWEEP_CLOCK_LOG")
+delay_first_scan = float(env.get("SWEEP_DELAY_FIRST_SCAN_S", "0"))
+real_open, real_scandir, real_kill, real_fstat = os.open, os.scandir, signal.pidfd_send_signal, os.fstat
+real_monotonic = time.monotonic  # the double's own waits always use the real clock
+clock = {"held": real_monotonic(), "since": None}  # since: the real time of the sweep's first SIGKILL
+def held_monotonic():
+    return clock["held"] if clock["since"] is None else clock["held"] + (real_monotonic() - clock["since"])
+seen = {"enomem": 0, "scans": 0, "forks": 0, "reuse_killed": False, "reuse_tried": False, "lastpid": 0}
+reuse = {}  # once planted: "pid", the released pid, and "child", the pid of the child shown there
+reuse_fd = os.pidfd_open(int(reuse_pid)) if reuse_pid else None
+def logged():
+    try:
+        with open(fork_log) as f:
+            return len(f.read().split())
+    except FileNotFoundError:
+        return 0
+def names(fd, pid):
+    return bool(pid) and fd is not None and os.readlink(f"/proc/self/fd/{fd}") == f"/proc/{pid}"
+class Entry:
+    def __init__(self, name):
+        self.name = name
+def plant_reuse():
+    end = real_monotonic() + 10
+    while real_monotonic() < end:
+        try:
+            real_kill(reuse_fd, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.01)
+    else:
+        return
+    with open(fork_log) as f:
+        newest = int(f.read().split()[-1])
+    before = logged()
+    fd = os.pidfd_open(newest)
+    try:
+        real_kill(fd, signal.SIGUSR1)
+    finally:
+        os.close(fd)
+    end = real_monotonic() + 5
+    while logged() <= before and real_monotonic() < end:
+        time.sleep(0.005)
+    if logged() <= before:
+        return
+    with open(fork_log) as f:
+        child = f.read().split()[-1]
+    reuse.update(pid=reuse_pid, child=child)
+    with open(reuse_log, "w") as f:
+        f.write(f"{reuse_pid} {child}\n")
+def plant_miss():
+    with open(fork_log) as f:
+        parent = int(f.read().split()[-1])
+    before = logged()
+    pfd = os.pidfd_open(parent)
+    try:
+        real_kill(pfd, signal.SIGUSR1)
+        end = real_monotonic() + 5
+        while logged() <= before and real_monotonic() < end:
+            time.sleep(0.005)
+        if logged() <= before:
+            return None
+        real_kill(pfd, signal.SIGKILL)
+        end = real_monotonic() + 10
+        while real_monotonic() < end:
+            try:
+                real_kill(pfd, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.01)
+        else:
+            return None
+    finally:
+        os.close(pfd)
+    with open(fork_log) as f:
+        child = f.read().split()[-1]
+    with open(miss_log, "w") as f:
+        f.write(f"{child}\n")
+    return child
+def read_fd(fd):
+    chunks = []
+    try:
+        while chunk := os.read(fd, 4096):
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    return b"".join(chunks).decode()
+def planted_file(name, text):
+    path = os.path.join(planted_dir, name)
+    with open(path, "w") as f:
+        f.write(text)
+    return real_open(path, os.O_RDONLY)
+def planted_open(path, flags, mode=0o777, *, dir_fd=None):
+    if dir_fd is None and path == "/proc/loadavg":
+        seen["lastpid"] += 1
+        if lastpid_eacces and seen["lastpid"] >= lastpid_eacces:
+            raise PermissionError(errno.EACCES, "Permission denied (planted by the test)", path)
+        # The planted counter values never depend on the real counter, which is small in a fresh pid namespace.
+        planted = None
+        if wrap_always:
+            planted = str(WRAP_BASE - (seen["lastpid"] - 1))
+        elif wrap_at:
+            n = seen["lastpid"]
+            planted = str(WRAP_BASE + n - 1) if n < wrap_at else str(300 + n - wrap_at)
+        if lastpid_text is not None and seen["lastpid"] >= lastpid_text_at:
+            planted = lastpid_text
+        if planted is not None:
+            fields = read_fd(real_open(path, flags, mode)).split()
+            fields[-1] = planted
+            return planted_file(f"loadavg.{seen['lastpid']}", " ".join(fields) + "\n")
+    if dir_fd is None and path == "/proc/self/status" and nspid:
+        text = read_fd(real_open(path, flags, mode))
+        lines = ["NSpid:\t" + "\t".join(nspid.split()) if l.startswith("NSpid:") else l for l in text.splitlines()]
+        return planted_file("status", "\n".join(lines) + "\n")
+    if reuse and dir_fd is None and path == f"/proc/{reuse['pid']}":
+        path = f"/proc/{reuse['child']}"
+    if path == "stat" and names(dir_fd, eacces):
+        raise PermissionError(errno.EACCES, "Permission denied (planted by the test)", "stat")
+    if path == "stat" and names(dir_fd, enomem) and (enomem_times == 0 or seen["enomem"] < enomem_times):
+        seen["enomem"] += 1
+        raise OSError(errno.ENOMEM, "Cannot allocate memory (planted by the test)", "stat")
+    return real_open(path, flags, mode, dir_fd=dir_fd)
+def counted_scandir(path="."):
+    if path == "/proc":
+        seen["scans"] += 1
+        if seen["scans"] == 1 and delay_first_scan:
+            time.sleep(delay_first_scan)
+        if reuse_pid and seen["reuse_killed"] and not seen["reuse_tried"]:
+            seen["reuse_tried"] = True
+            plant_reuse()
+        if reuse:
+            return iter([e for e in real_scandir(path) if e.name != reuse["child"]] + [Entry(reuse["pid"])])
+        if miss_log and seen["scans"] == 2:
+            missed = plant_miss()
+            if missed:
+                return iter([e for e in real_scandir(path) if e.name != missed])
+    return real_scandir(path)
+def planted_kill(pidfd, sig, siginfo=None, flags=0):
+    if sig == signal.SIGKILL and clock["since"] is None:
+        clock["since"] = real_monotonic()  # the sweep's first kill pass: from here its clock runs
+    if sig == signal.SIGKILL and names(pidfd, ignore_kill):
+        return None
+    if sig == signal.SIGKILL and fork_log and (fork_times == 0 or seen["forks"] < fork_times):
+        seen["forks"] += 1
+        before = logged()
+        real_kill(pidfd, signal.SIGUSR1)
+        end = real_monotonic() + 5
+        while logged() <= before and real_monotonic() < end:
+            time.sleep(0.005)
+    if sig == signal.SIGKILL and names(pidfd, reuse_pid):
+        seen["reuse_killed"] = True
+    if sig == signal.SIGKILL and names(pidfd, refuse_kill):
+        if refuse_then_end:
+            real_kill(pidfd, sig)
+        raise PermissionError(errno.EPERM, "Operation not permitted (planted by the test)")
+    return real_kill(pidfd, sig, siginfo, flags)
+def serves_loadavg(fd):
+    path = os.readlink(f"/proc/self/fd/{fd}")
+    return path == "/proc/loadavg" or (os.path.dirname(path) == os.path.realpath(planted_dir)
+                                       and os.path.basename(path).startswith("loadavg."))
+def planted_fstat(fd):
+    st = real_fstat(fd)
+    if serves_loadavg(fd):
+        fields = list(st[:10])
+        fields[2] = os.stat("/proc/loadavg").st_dev + (1 if loadavg_foreign else 0)  # st_dev
+        return os.stat_result(fields)
+    return st
+os.open, os.scandir, signal.pidfd_send_signal, os.fstat = planted_open, counted_scandir, planted_kill, planted_fstat
+if hold_clock:
+    time.monotonic = held_monotonic
+sys.argv = ["-"] + sys.argv[1:]
+try:
+    exec(compile(open(source).read(), "cell.sh session sweep", "exec"), {"__name__": "__main__"})
+finally:
+    if scan_count:
+        with open(scan_count, "w") as f:
+            f.write(f"{seen['scans']}\n")
+    if clock_log:
+        with open(clock_log, "w") as f:
+            f.write(f"{real_monotonic() - clock['since']:.3f}\n" if clock["since"] is not None else "-1\n")
+    if lastpid_count:
+        with open(lastpid_count, "w") as f:
+            f.write(f"{seen['lastpid']}\n")
+'''
+
+# A member for the fork tests: on SIGUSR1 it forks a child, which returns to the same sleep
+# with the same handler, and logs the child's pid; it writes READY once its handler is set.
+FORKING_MEMBER = r'''
+import os, signal, sys, time
+log, ready = sys.argv[1], sys.argv[2]
+def on_usr1(signum, frame):
+    child = os.fork()
+    if child:
+        with open(log, "a") as f:
+            f.write(f"{child}\n")
+signal.signal(signal.SIGUSR1, on_usr1)
+open(ready, "w").close()
+while True:
+    time.sleep(1000)
+'''
+
+# A parent outside the member's session, for the reuse and missed-member tests: it becomes a
+# child subreaper (PR_SET_CHILD_SUBREAPER), so every orphan of the session it starts is its
+# child; starts FORKING_MEMBER (its source, then LOG and READY) in a session of its own; writes
+# that member's pid to PIDFILE; and reaps every child as soon as it dies, until none is left, so a
+# dead member's pid is released at once wherever it sits in the session.
+REAPING_PARENT = r'''
+import ctypes, os, sys
+source, log, ready, pidfile = sys.argv[1:5]
+if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
+    sys.exit(f"PR_SET_CHILD_SUBREAPER failed: errno {ctypes.get_errno()}")
+member = os.fork()
+if member == 0:
+    os.setsid()
+    os.execv(sys.executable, [sys.executable, "-c", source, log, ready])
+with open(pidfile + ".part", "w") as f:
+    f.write(f"{member}\n")
+os.rename(pidfile + ".part", pidfile)
+while True:
+    try:
+        os.wait()
+    except ChildProcessError:
+        break
+'''
+
+
+def proc_state(pid: int) -> tuple[str, str] | None:
+    """(state, session) of /proc/<pid>, or None once it is gone."""
+    try:
+        fields = (PROC / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    return fields[0], fields[3]
+
+
+def kill_session_leftovers(pids: list[int], sid: int) -> None:
+    """SIGKILL each pid that is still alive in session `sid`, through a pidfd opened before the check, so a
+    reused pid is never signalled."""
+    for pid in pids:
+        try:
+            fd = os.pidfd_open(pid)
+        except OSError:
+            continue
+        try:
+            st = proc_state(pid)
+            if st is not None and st[1] == str(sid) and st[0] not in ("Z", "X"):
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        finally:
+            os.close(fd)
+
 
 # The links the container's image libraries get in the private copy's client directory.
 IMAGE_LINKS = {
@@ -478,6 +832,18 @@ def child_alive(pid: int, started: str) -> bool:
     because the fake's child (`sleep`) is single-threaded; a multithreaded process whose
     main thread exited first would show Z while its other threads still ran."""
     return child_state(pid, started) not in (None, "Z", "X")
+
+
+def process_alive_counting_threads(pid: int, started: str) -> bool:
+    """Whether that process still runs, by its thread count: a zombie (Z) or dead (X) leader
+    with one thread has exited, but a Z leader with other live threads still runs."""
+    try:
+        fields = (PROC / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    if fields[19] != started:
+        return False
+    return not (fields[0] in ("Z", "X") and int(fields[17]) <= 1)
 
 
 def await_child_death(pid: int, started: str, backstop_s: float) -> str | None:
@@ -1724,6 +2090,622 @@ class CellTest(unittest.TestCase):
             os.kill(child, 9)
         self.assertIsNone(state, f"the harness's child (pid {child}, state {state}) outlived the cell's "
                                  f"deadline: still alive {backstop_s} s after timeout(1) ended the harness")
+
+    def assert_the_deadline_kills_the_hung_child(self, kind: str) -> None:
+        """The deadline must end the fake harness's hung child of `kind` (FAKE_HANG_CHILD), with
+        the assertions of test_the_deadline_kills_the_harness_and_its_children."""
+        pid_file = self.tmp / "hang.pid"
+        deadline_s = 11
+        done, result = self.run_cell(FAKE_HANG_PID_FILE=str(pid_file), FAKE_HANG_CHILD=kind,
+                                     CELL_DEADLINE_S=str(deadline_s))
+        self.assertEqual(done["status"], "failed")
+        self.assertIn(result["harness_rc"], (124, 137))
+        (harness_timeout,) = [c["argv"] for c in self.calls_by("timeout")
+                              if c["argv"][2].endswith("/bin/test-harness")]
+        self.assertEqual(harness_timeout[0], f"--kill-after={KILL_AFTER_S}", harness_timeout)
+        backstop_s = deadline_s + KILL_AFTER_S
+        child, started = hung_child(pid_file)
+        state = await_child_death(child, started, backstop_s)
+        if state is not None:
+            os.kill(child, 9)
+        self.assertIsNone(state, f"the harness's {kind} child (pid {child}, state {state}) outlived the "
+                                 f"cell's deadline: still alive {backstop_s} s after timeout(1) ended the harness")
+        # The sweep, not chance, ended it: its line names the child.
+        stderr = (self.tmp / "tpx" / "artifacts" / "harness.stderr").read_text()
+        self.assertRegex(stderr, rf"cell\.sh: SIGKILLed \d+ process\(es\) the harness left in its session \d+: "
+                                 rf"(.*, )?{child} \(")
+
+    def test_the_deadline_kills_a_child_that_ignores_sigterm(self) -> None:
+        # timeout(1) sends its --kill-after SIGKILL only while the harness, its direct child,
+        # is alive. The harness dies on the deadline's SIGTERM, so a member of its process
+        # group that ignores SIGTERM is never sent the SIGKILL; the cell must still end it.
+        self.assert_the_deadline_kills_the_hung_child("ignores-term")
+
+    def test_the_deadline_kills_a_child_in_its_own_process_group(self) -> None:
+        # The real harness starts each invocation (Hermit and its guests) in a process group of
+        # its own, which timeout(1)'s group signals never reach; the cell must still end it.
+        self.assert_the_deadline_kills_the_hung_child("own-group")
+
+    def test_the_deadline_kills_a_multithreaded_child_whose_main_thread_exited(self) -> None:
+        # /proc/<tgid>/stat shows the thread-group leader. A process whose main thread exited
+        # while another thread runs on reads Z there, yet it is alive: the cell must end it,
+        # not skip it as a zombie. Its liveness here counts threads, since c32's child_alive
+        # rightly treats Z as dead for the single-threaded `sleep` only.
+        pid_file = self.tmp / "hang.pid"
+        deadline_s = 11
+        done, result = self.run_cell(FAKE_HANG_PID_FILE=str(pid_file), FAKE_HANG_CHILD="leader-exited",
+                                     CELL_DEADLINE_S=str(deadline_s))
+        self.assertEqual(done["status"], "failed")
+        self.assertIn(result["harness_rc"], (124, 137))
+        backstop_s = deadline_s + KILL_AFTER_S
+        child, started = hung_child(pid_file)
+        end = time.monotonic() + backstop_s
+        while process_alive_counting_threads(child, started) and time.monotonic() < end:
+            time.sleep(0.2)
+        alive = process_alive_counting_threads(child, started)
+        if alive:
+            os.kill(child, 9)
+        self.assertFalse(alive, f"the harness's leader-exited child (pid {child}) outlived the cell's deadline: "
+                                f"its other thread still ran {backstop_s} s after timeout(1) ended the harness")
+
+    def test_the_deadline_leaves_a_child_in_a_new_session(self) -> None:
+        # The named limit, pinned: a process that left the harness's session with setsid(2)
+        # is out of the cell's reach. It must SURVIVE the cell (the sweep never reaches
+        # outside its session); the test then ends it itself.
+        pid_file = self.tmp / "hang.pid"
+        done, result = self.run_cell(FAKE_HANG_PID_FILE=str(pid_file), FAKE_HANG_CHILD="new-session",
+                                     CELL_DEADLINE_S="11")
+        self.assertEqual(done["status"], "failed")
+        self.assertIn(result["harness_rc"], (124, 137))
+        child, started = hung_child(pid_file)
+        survived = child_alive(child, started)
+        if survived:
+            os.kill(child, 9)
+        self.assertTrue(survived, f"the harness's new-session child (pid {child}) did not survive the cell: the "
+                                  f"sweep reached outside the harness's session")
+
+    def test_every_run_probes_the_session_sweeps_kill_primitive(self) -> None:
+        # The sweep kills through a /proc directory fd used as a pidfd. A cell whose harness
+        # leaves nothing behind never kills anything, so it must still try that primitive, on
+        # itself with signal 0, and say so: a passing cell then proves the primitive works on
+        # its host (the land condition's RE cell reads this line).
+        done, _ = self.run_cell()
+        self.assertEqual(done["status"], "passed", done)
+        stderr = (self.tmp / "tpx" / "artifacts" / "harness.stderr").read_text()
+        self.assertIn("cell.sh: session-sweep kill primitive OK: pidfd_send_signal(0) through /proc/self's "
+                      "directory fd\n", stderr, "the cell never probed the session sweep's kill primitive")
+
+    def test_a_failed_session_sweep_makes_the_cell_evidence_incomplete(self) -> None:
+        # A sweep that cannot run (no python3, an old one, a refused syscall, a traceback) or
+        # that leaves a member alive must not leave a passing cell: its exit status is
+        # evidence, and a non-zero one fails the cell by name.
+        bin_dir = self.tmp / "python-bin"
+        write_exe(bin_dir / "python3", FAKE_PYTHON)
+        env = {"PATH": f"{bin_dir}:{self.tmp / 'image-bin'}:{os.environ['PATH']}", "REAL_PYTHON": sys.executable}
+        with self.subTest("the stand-in alone changes nothing"):
+            done, result = self.run_cell(**env)
+            self.assertEqual(done["status"], "passed", done)
+            self.assertEqual(result["missing"], [])
+        with self.subTest("a sweep that exits non-zero"):
+            done, result = self.run_cell(FAKE_SWEEP="crash", **env)
+            self.assertEqual(done["status"], "failed", "a failed session sweep left a passing cell")
+            self.assertEqual(details_json(done)["reason"], "evidence incomplete: session-sweep", done)
+            self.assertEqual(result["missing"], ["session-sweep"])
+
+    def test_the_session_sweep_never_looks_a_process_up_by_its_bare_pid(self) -> None:
+        # The sweep reads pids from /proc, numbered in the PID namespace of that /proc mount.
+        # pidfd_open(pid) and kill(pid) resolve a number in the CALLER's namespace instead, so
+        # where the two differ they reach no process (a false "outlived") or another one. The
+        # sweep must read each process's stat through its /proc/<pid> directory fd and signal
+        # that same fd (a /proc/<tgid> directory fd is a pidfd), never look a pid up again.
+        text = CELL_SH.read_text()
+        start = text.find("end_harness_session() {")
+        end = text.find("\nPY\n}", start) if start >= 0 else -1
+        self.assertGreater(end, start, "cell.sh has no session sweep (end_harness_session and its python) to check")
+        sweep = text[start:end]
+        for lookup in ("pidfd_open", "os.kill(", "os.killpg("):
+            self.assertNotIn(lookup, sweep, f"the session sweep looks a process up by its bare pid ({lookup}), "
+                                            f"which resolves in the caller's PID namespace, not the scanned /proc's")
+        self.assertNotRegex(sweep, r"\bkill\s+-", "the session sweep kills by a bare pid with kill(1)")
+        for needed in ("os.O_DIRECTORY", "dir_fd=", "signal.pidfd_send_signal("):
+            self.assertIn(needed, sweep, f"the session sweep no longer signals a /proc directory fd ({needed})")
+
+    def run_sweep(self, sidfile: Path, eacces_pid: int | None = None, backstop_s: str = "20",
+                  timeout_s: float = 120, **knobs: str) -> subprocess.CompletedProcess:
+        """cell.sh's own session sweep on SIDFILE with a backstop of `backstop_s`, through SWEEP_DOUBLE:
+        with `eacces_pid`, opening that process's /proc stat fails EACCES; each keyword knob
+        (enomem_pid, enomem_times, ignore_kill_pid, scan_count, fork_pidlog, fork_times, refuse_kill_pid,
+        refuse_then_end, reuse_pid, reuse_log, miss_log, wrap_at, wrap_always, lastpid_count, lastpid_eacces,
+        lastpid_text, lastpid_text_at, loadavg_foreign, nspid, hold_clock, delay_first_scan_s, clock_log) sets
+        SWEEP_<KNOB>, as SWEEP_DOUBLE describes."""
+        text = CELL_SH.read_text()
+        start = text.find("end_harness_session() {")
+        body = text.find("<<'PY'\n", start) + len("<<'PY'\n") if start >= 0 else -1
+        end = text.find("\nPY\n}", body) if body >= 0 else -1
+        self.assertTrue(0 <= start < body < end, "cell.sh has no session sweep (end_harness_session and its python) to run")
+        source = self.tmp / "sweep.py"
+        source.write_text(text[body:end] + "\n")
+        env = {**os.environ, "SWEEP_SOURCE": str(source)}
+        if eacces_pid is not None:
+            env["SWEEP_EACCES_PID"] = str(eacces_pid)
+        env.update({f"SWEEP_{k.upper()}": str(v) for k, v in knobs.items()})
+        return subprocess.run([sys.executable, "-c", SWEEP_DOUBLE, str(sidfile), backstop_s], env=env,
+                              capture_output=True, text=True, timeout=timeout_s)
+
+    def start_forking_member(self) -> tuple[subprocess.Popen, Path, Path]:
+        """FORKING_MEMBER in a session of its own (its pid is the session id), once its handler is set."""
+        log, ready = self.tmp / "forks.txt", self.tmp / "member.ready"
+        member = subprocess.Popen([sys.executable, "-c", FORKING_MEMBER, str(log), str(ready)], start_new_session=True)
+        end = time.monotonic() + 30
+        while not ready.exists() and member.poll() is None and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertTrue(ready.exists(), "the forking member never set its handler")
+        sidfile = self.tmp / "member.sid"
+        sidfile.write_text(f"{member.pid}\n")
+        return member, log, sidfile
+
+    def test_a_child_forked_just_before_its_parents_kill_is_killed_too(self) -> None:
+        # The kill passes scan /proc again after each pass. A child forked before its parent's
+        # SIGKILL landed already exists then (the kernel links it under the lock that signal
+        # delivery takes), and that rescan must find and kill it; the wait polls only held fds,
+        # so nothing else would. The double makes the member fork once, just before its kill.
+        member, log, sidfile = self.start_forking_member()
+        children: list[int] = []
+        try:
+            swept = self.run_sweep(sidfile, fork_pidlog=str(log), fork_times="1")
+            children = [int(x) for x in log.read_text().split()] if log.exists() else []
+            states = {c: proc_state(c) for c in children}
+        finally:
+            kill_session_leftovers(children + [member.pid], member.pid)
+            member.wait()
+        self.assertEqual(len(children), 1, swept.stdout + swept.stderr)
+        (child,) = children
+        self.assertEqual(swept.returncode, 0, swept.stdout + swept.stderr)
+        self.assertRegex(swept.stdout, rf"cell\.sh: SIGKILLed 2 process\(es\) the harness left in its session "
+                                       rf"{member.pid}: .*\b{child} \(")
+        self.assertTrue(states[child] is None or states[child][0] in ("Z", "X"),
+                        f"the child {child}, forked just before its parent's kill, was left alive: {states[child]}")
+
+    def start_reaped_forking_member(self, where: Path) -> tuple[subprocess.Popen, int, Path, Path]:
+        """FORKING_MEMBER in a session of its own under REAPING_PARENT, once its handler is set, with its files in
+        WHERE: (the parent, the member's pid, which is the session id, the fork log, the session-id file)."""
+        log, ready, pidfile = where / "forks.txt", where / "member.ready", where / "member.pid"
+        parent = subprocess.Popen([sys.executable, "-c", REAPING_PARENT, FORKING_MEMBER, str(log), str(ready),
+                                   str(pidfile)])
+        end = time.monotonic() + 30
+        while not (ready.exists() and pidfile.exists()) and parent.poll() is None and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertTrue(ready.exists() and pidfile.exists(), "the reaped forking member never set its handler")
+        member = int(pidfile.read_text())
+        sidfile = where / "member.sid"
+        sidfile.write_text(f"{member}\n")
+        return parent, member, log, sidfile
+
+    def fork_from(self, pid: int, log: Path) -> int:
+        """Have the FORKING_MEMBER process PID fork one child (SIGUSR1), and return that child's pid from LOG."""
+        def count() -> int:
+            return len(log.read_text().split()) if log.exists() else 0
+
+        before = count()
+        fd = os.pidfd_open(pid)
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGUSR1)
+        finally:
+            os.close(fd)
+        end = time.monotonic() + 10
+        while count() <= before and time.monotonic() < end:
+            time.sleep(0.01)
+        self.assertGreater(count(), before, f"{pid} forked no child")
+        return int(log.read_text().split()[-1])
+
+    def test_a_member_at_a_pid_reused_during_the_sweep_is_killed(self) -> None:
+        # The sweep tells processes apart by the directory fd it kept for each, never by a bare
+        # pid. A member it has already handled (sent SIGKILL, or failed to kill by name) may be
+        # released, and its pid may then name a new member; that new member must be killed, not
+        # skipped as already handled. The kernel reuses a pid only once it has been released and
+        # its pid counter has come round, which a test cannot arrange on a shared host, so the
+        # double plants the reuse. A live session leader's pid is never reused (it stays the
+        # session's id while any member lives), so the reuse is planted at a non-leader member's:
+        # the leader forks that member first; in the sweep, the leader forks one more child just
+        # before its kill; once the non-leader member has been released (the subreaper reaps it),
+        # that child forks one more, which the double shows to the sweep at the non-leader's pid.
+        for refuse in (False, True):
+            with self.subTest("a member whose kill failed" if refuse else "a member sent SIGKILL"):
+                where = self.tmp / ("refused" if refuse else "killed")
+                where.mkdir()
+                parent, leader, log, sidfile = self.start_reaped_forking_member(where)
+                planted, children = where / "reuse.txt", []
+                try:
+                    member = self.fork_from(leader, log)
+                    knobs = {"fork_pidlog": str(log), "fork_times": "1", "reuse_pid": str(member),
+                             "reuse_log": str(planted)}
+                    if refuse:
+                        knobs.update(refuse_kill_pid=str(member), refuse_then_end="1")
+                    swept = self.run_sweep(sidfile, **knobs)
+                    children = [int(x) for x in log.read_text().split()] if log.exists() else []
+                    states = {c: proc_state(c) for c in children}
+                finally:
+                    children = children or ([int(x) for x in log.read_text().split()] if log.exists() else [])
+                    kill_session_leftovers(children + [leader], leader)
+                    parent.wait()
+                self.assertTrue(planted.exists(),
+                                f"the double did not plant the reused pid: {swept.stdout}{swept.stderr}")
+                reused, child = (int(x) for x in planted.read_text().split())
+                self.assertEqual((reused, len(children), children[0], children[-1]), (member, 3, member, child),
+                                 swept.stdout)
+                self.assertNotEqual(member, leader)
+                self.assertTrue(states[child] is None or states[child][0] in ("Z", "X"),
+                                f"the member shown at the reused pid {member} (really {child}) was left alive: "
+                                f"{states[child]}; {swept.stdout}")
+                if refuse:
+                    self.assertNotEqual(swept.returncode, 0, swept.stdout + swept.stderr)
+                    self.assertRegex(swept.stdout, rf"cell\.sh: could not SIGKILL 1 process\(es\) of the harness "
+                                                   rf"session {leader}: {member} \(\S+\) \S+: EPERM")
+                    self.assertRegex(swept.stdout, rf"cell\.sh: SIGKILLed 3 process\(es\) the harness left in its "
+                                                   rf"session {leader}: ")
+                else:
+                    self.assertEqual(swept.returncode, 0, swept.stdout + swept.stderr)
+                    self.assertRegex(swept.stdout, rf"cell\.sh: SIGKILLed 4 process\(es\) the harness left in its "
+                                                   rf"session {leader}: ")
+
+    def test_a_member_whose_kill_fails_is_named_and_not_retried_while_it_is_there(self) -> None:
+        # A member whose kill fails (EPERM, planted) fails the sweep by name. While that same
+        # process is still there, the sweep must count it as handled, not take it for a new member
+        # at each scan and retry it until the backstop. The double counts the sweep's /proc scans:
+        # the first, the one after its kill pass, the one that confirms it, and at most one counted
+        # re-scan if some host entry happened to be unreadable. The double holds the sweep's clock
+        # until its first kill pass and makes its first /proc scan 4 s slow (a loaded host): the
+        # backstop counts from that kill pass, so no load can spend it before the kill is tried.
+        child = subprocess.Popen(["sleep", "1000"], start_new_session=True)
+        scans = self.tmp / "scans.txt"
+        try:
+            sidfile = self.tmp / "member.sid"
+            sidfile.write_text(f"{child.pid}\n")
+            swept = self.run_sweep(sidfile, backstop_s="3", refuse_kill_pid=str(child.pid), scan_count=str(scans),
+                                   hold_clock="1", delay_first_scan_s="4")
+        finally:
+            child.kill()
+            child.wait()
+        self.assertNotEqual(swept.returncode, 0, swept.stdout + swept.stderr)
+        self.assertRegex(swept.stdout, rf"cell\.sh: could not SIGKILL 1 process\(es\) of the harness session "
+                                       rf"{child.pid}: {child.pid} \(sleep\) \S+: EPERM")
+        self.assertNotRegex(swept.stdout, r"still appearing after \d+ kill pass", "the sweep retried the member at "
+                                                                                "each scan until the backstop")
+        count = int(scans.read_text())
+        self.assertLessEqual(count, 4, f"the sweep scanned all of /proc {count} times for one member whose kill failed")
+
+    def test_a_member_born_where_a_scan_has_passed_is_found_by_the_confirming_scan(self) -> None:
+        # A scan lists /proc in pid order, so it misses a member born at a number it has already
+        # passed whose parent exits before the scan reaches the parent (a detaching daemon; the
+        # pid counter lies below the parent's number after any wrap since the parent's birth). So
+        # one scan that finds no new member is not enough: a second must confirm it. The double
+        # plants the miss: the leader forks a child just before its kill; at the start of the next
+        # scan that child forks one more and is ended by the double, and the scan does not list
+        # the new child, as if its number lay behind the scan's position.
+        where = self.tmp / "missed"
+        where.mkdir()
+        parent, leader, log, sidfile = self.start_reaped_forking_member(where)
+        missed, children = where / "missed.txt", []
+        try:
+            swept = self.run_sweep(sidfile, fork_pidlog=str(log), fork_times="1", miss_log=str(missed))
+            children = [int(x) for x in log.read_text().split()] if log.exists() else []
+            states = {c: proc_state(c) for c in children}
+        finally:
+            children = children or ([int(x) for x in log.read_text().split()] if log.exists() else [])
+            kill_session_leftovers(children + [leader], leader)
+            parent.wait()
+        self.assertTrue(missed.exists(), f"the double did not plant the missed member: {swept.stdout}{swept.stderr}")
+        child = int(missed.read_text())
+        self.assertEqual((len(children), children[-1]), (2, child), swept.stdout)
+        self.assertTrue(states[child] is None or states[child][0] in ("Z", "X"),
+                        f"the member a scan missed ({child}) was left alive: {states[child]}; {swept.stdout}")
+        self.assertEqual(swept.returncode, 0, swept.stdout + swept.stderr)
+        self.assertRegex(swept.stdout, rf"cell\.sh: SIGKILLed 2 process\(es\) the harness left in its session "
+                                       rf"{leader}: .*\b{child} \(")
+        self.assertIn("cell.sh: session-sweep confirmed: two consecutive scans found no new member", swept.stdout)
+
+    def test_a_pid_counter_wrap_across_the_confirming_scans_starts_a_new_pair(self) -> None:
+        # Two scans that find no new member confirm each other only if the pid counter did not
+        # wrap between the read before the first and the read after the second; after a wrap, a
+        # new pair must confirm. The double makes the counter wrap once, at the sweep's fourth
+        # read of the counter, the last field of /proc/loadavg (one at the start, one before each of
+        # the first two scans, then the one after the second, quiet, scan). The double plants the
+        # counter, never from the real one: 4000000 and up before that read, 300 and up from it on.
+        # The sweep must then scan a new pair, at least five scans in all.
+        child = subprocess.Popen(["sleep", "1000"], start_new_session=True)
+        scans, reads = self.tmp / "scans.txt", self.tmp / "lastpid-reads.txt"
+        try:
+            sidfile = self.tmp / "member.sid"
+            sidfile.write_text(f"{child.pid}\n")
+            swept = self.run_sweep(sidfile, wrap_at="4", lastpid_count=str(reads), scan_count=str(scans))
+        finally:
+            child.kill()
+            child.wait()
+        self.assertEqual(swept.returncode, 0, swept.stdout + swept.stderr)
+        self.assertRegex(swept.stdout, r"cell\.sh: session-sweep pid counter wrapped across its two confirming scans "
+                                       r"\(\d+ -> 300\), so it scans again")
+        self.assertRegex(swept.stdout, r"cell\.sh: session-sweep confirmed: two consecutive scans found no new member, "
+                                       r"and the pid counter did not wrap between them \(\d+ -> \d+\)")
+        self.assertRegex(swept.stdout, rf"cell\.sh: SIGKILLed 1 process\(es\) the harness left in its session "
+                                       rf"{child.pid}: {child.pid} \(sleep\)")
+        self.assertGreaterEqual(int(scans.read_text()), 5, swept.stdout)
+        self.assertGreaterEqual(int(reads.read_text()), 6, swept.stdout)
+
+    def test_a_proc_of_another_pid_namespace_or_no_readable_counter_fails_the_sweep_by_name(self) -> None:
+        # The pid counter (the last field of /proc/loadavg) is the reader's own pid namespace's, so
+        # the confirming check means nothing for a /proc of another namespace, nothing without the
+        # counter, and nothing if /proc/loadavg is not procfs's own file (a bind mount such as
+        # LXCFS prints its own numbers): each must fail the sweep by name before it kills anything.
+        # The double plants each: the NSpid line of /proc/self/status names two numbers (the /proc
+        # of an outer namespace); opening /proc/loadavg fails EACCES; or its fd reports a device
+        # other than /proc/self's.
+        for knobs, reason in (({"nspid": "4242 7"}, "the /proc it scans belongs to another pid namespace (NSpid 4242 7 "),
+                              ({"lastpid_eacces": "1"}, "cannot read the pid counter in /proc/loadavg ("),
+                              ({"loadavg_foreign": "1"}, "/proc/loadavg is not procfs's own file (its device is ")):
+            with self.subTest(knobs=knobs):
+                child = subprocess.Popen(["sleep", "1000"], start_new_session=True)
+                try:
+                    sidfile = self.tmp / "member.sid"
+                    sidfile.write_text(f"{child.pid}\n")
+                    swept = self.run_sweep(sidfile, **knobs)
+                finally:
+                    child.kill()
+                    child.wait()
+                self.assertNotEqual(swept.returncode, 0, swept.stdout + swept.stderr)
+                self.assertIn("cell.sh: session-sweep failed: " + reason, swept.stdout)
+                self.assertNotIn("SIGKILLed", swept.stdout)
+
+    def test_a_counter_still_wrapping_at_the_backstop_fails_the_sweep_by_name(self) -> None:
+        # Scanning past the backstop is bounded: if the pid counter still wraps across every pair
+        # of confirming scans when the backstop expires, the sweep cannot tell whether a scan
+        # missed a member, so it must name that and fail (exit 4), never print "confirmed". The
+        # double plants the counter, never from the real one: 4000000 at the first read, then each
+        # read one below the read before it, so each pair's read after its second scan is below its
+        # read before the first, and every value stays positive. The double holds the sweep's clock
+        # until its first kill pass and makes its first /proc scan 3 s slow (a loaded host): the
+        # backstop counts from that kill pass, and the sweep must still scan for its whole 2 s after it.
+        child = subprocess.Popen(["sleep", "1000"], start_new_session=True)
+        clock = self.tmp / "clock.txt"
+        try:
+            sidfile = self.tmp / "member.sid"
+            sidfile.write_text(f"{child.pid}\n")
+            swept = self.run_sweep(sidfile, backstop_s="2", wrap_always="1", hold_clock="1", delay_first_scan_s="3",
+                                   clock_log=str(clock))
+        finally:
+            child.kill()
+            child.wait()
+        self.assertEqual(swept.returncode, 4, swept.stdout + swept.stderr)
+        self.assertRegex(swept.stdout, r"cell\.sh: the pid counter still wrapped across a pair of confirming scans when "
+                                       r"the 2 s backstop expired \(\d+ -> \d+\)")
+        self.assertNotIn("session-sweep confirmed", swept.stdout)
+        self.assertRegex(swept.stdout, rf"cell\.sh: SIGKILLed 1 process\(es\) the harness left in its session "
+                                       rf"{child.pid}: {child.pid} \(sleep\)")
+        self.assertGreaterEqual(float(clock.read_text()), 2, "the sweep stopped scanning before its 2 s backstop")
+
+    def test_a_counter_that_is_not_a_non_negative_integer_is_unreadable_by_name(self) -> None:
+        # The last field of /proc/loadavg is a pid count, so only ASCII digits are one. Anything
+        # else (here "-1") must make the counter unreadable by name, never be reported or compared
+        # as a value: at the first read the sweep fails before any kill (exit 3); from the third
+        # read on (after the first scan has killed the member) it stops scanning, still waits for
+        # and reports the member, names the read, and fails (exit 4). The double plants the field.
+        why = "cannot read the pid counter in /proc/loadavg: its last field is not a non-negative integer (it read "
+        for at, code in (("1", 3), ("3", 4)):
+            with self.subTest(read=at):
+                child = subprocess.Popen(["sleep", "1000"], start_new_session=True)
+                try:
+                    sidfile = self.tmp / "member.sid"
+                    sidfile.write_text(f"{child.pid}\n")
+                    swept = self.run_sweep(sidfile, lastpid_text="-1", lastpid_text_at=at)
+                    state = proc_state(child.pid)
+                finally:
+                    child.kill()
+                    child.wait()
+                self.assertEqual(swept.returncode, code, swept.stdout + swept.stderr)
+                self.assertNotIn("-1 ->", swept.stdout)
+                self.assertNotIn("session-sweep confirmed", swept.stdout)
+                if code == 3:
+                    self.assertIn(f"cell.sh: session-sweep failed: {why}", swept.stdout)
+                    self.assertNotIn("SIGKILLed", swept.stdout)
+                    continue
+                self.assertRegex(swept.stdout, rf"cell\.sh: SIGKILLed 1 process\(es\) the harness left in its session "
+                                               rf"{child.pid}: {child.pid} \(sleep\)")
+                self.assertIn(f"cell.sh: the sweep stopped scanning when a read of its pid counter failed: {why}",
+                              swept.stdout)
+                self.assertTrue(state is None or state[0] in ("Z", "X"), f"the killed member was not waited for: {state}")
+
+    def test_a_counter_read_failing_mid_sweep_still_reports_and_waits(self) -> None:
+        # A read of the pid counter that fails after the sweep has started killing must not lose
+        # what it did: the sweep stops scanning, still waits for and reports the members it
+        # killed, names the failed read and fails (exit 4). The double makes opening /proc/loadavg
+        # fail EACCES from the sweep's third read on (the first at the start, the second before
+        # its first scan, which kills the member, the third before its next scan).
+        child = subprocess.Popen(["sleep", "1000"], start_new_session=True)
+        try:
+            sidfile = self.tmp / "member.sid"
+            sidfile.write_text(f"{child.pid}\n")
+            swept = self.run_sweep(sidfile, lastpid_eacces="3")
+            state = proc_state(child.pid)
+        finally:
+            child.kill()
+            child.wait()
+        self.assertEqual(swept.returncode, 4, swept.stdout + swept.stderr)
+        self.assertRegex(swept.stdout, rf"cell\.sh: SIGKILLed 1 process\(es\) the harness left in its session "
+                                       rf"{child.pid}: {child.pid} \(sleep\)")
+        self.assertIn("cell.sh: the sweep stopped scanning when a read of its pid counter failed: cannot read the pid "
+                      "counter in /proc/loadavg (", swept.stdout)
+        self.assertTrue(state is None or state[0] in ("Z", "X"), f"the killed member was not waited for: {state}")
+
+    def test_a_counter_read_failing_at_the_confirming_read_still_reports_and_waits(self) -> None:
+        # The same must hold at the counter's other read, the one after the second scan of a pair
+        # that found no new member. The double makes opening /proc/loadavg fail EACCES from the
+        # sweep's fourth read on: the first at the start, the second before its first scan, which
+        # kills the member, the third before the next scan, which starts a pair, and the fourth
+        # after the scan that would confirm it. The count of reads shows the fourth was the last.
+        child = subprocess.Popen(["sleep", "1000"], start_new_session=True)
+        try:
+            sidfile, counted = self.tmp / "member.sid", self.tmp / "lastpid-count.txt"
+            sidfile.write_text(f"{child.pid}\n")
+            swept = self.run_sweep(sidfile, lastpid_eacces="4", lastpid_count=str(counted))
+            state = proc_state(child.pid)
+        finally:
+            child.kill()
+            child.wait()
+        self.assertEqual(swept.returncode, 4, swept.stdout + swept.stderr)
+        self.assertRegex(swept.stdout, rf"cell\.sh: SIGKILLed 1 process\(es\) the harness left in its session "
+                                       rf"{child.pid}: {child.pid} \(sleep\)")
+        self.assertIn("cell.sh: the sweep stopped scanning when a read of its pid counter failed: cannot read the pid "
+                      "counter in /proc/loadavg (", swept.stdout)
+        self.assertNotIn("session-sweep confirmed", swept.stdout)
+        self.assertEqual(counted.read_text().strip(), "4", "the failed read was not the confirming one")
+        self.assertTrue(state is None or state[0] in ("Z", "X"), f"the killed member was not waited for: {state}")
+
+    def test_a_failed_counter_read_keeps_the_last_scans_unreadable_entries_named(self) -> None:
+        # A failed read of the counter ends the scans, so the entries the last scan could not read
+        # must still be named in the report. The double makes the member's stat fail EACCES, and
+        # opening /proc/loadavg fail from the sweep's third read on: the second read precedes the
+        # scan that cannot read the member, which then re-scans once, and the third precedes that
+        # re-scan.
+        child = subprocess.Popen(["sleep", "1000"], start_new_session=True)
+        try:
+            sidfile = self.tmp / "member.sid"
+            sidfile.write_text(f"{child.pid}\n")
+            swept = self.run_sweep(sidfile, child.pid, lastpid_eacces="3")
+        finally:
+            child.kill()
+            child.wait()
+        self.assertEqual(swept.returncode, 4, swept.stdout + swept.stderr)
+        self.assertIn("cell.sh: the sweep stopped scanning when a read of its pid counter failed: cannot read the pid "
+                      "counter in /proc/loadavg (", swept.stdout)
+        self.assertIn(f"cell.sh: could not read 1 /proc entry, so the sweep cannot tell whether they are in the harness "
+                      f"session {child.pid}: {child.pid}: opening /proc/{child.pid}/stat: EACCES", swept.stdout)
+
+    def test_a_member_that_keeps_forking_hits_the_backstop_and_is_named(self) -> None:
+        # A member that keeps forking escapes each kill pass, since its children are born between
+        # the scan and the kill. The kill passes must stop at the same backstop as the wait, name
+        # what is still appearing, and fail: without that bound the sweep chases until Tpx kills
+        # the cell, and Tpx returns no artifacts from a remote action it kills. The double makes
+        # every member fork a child just before its kill, so each pass finds a new one. The double
+        # holds the sweep's clock until its first kill pass and makes its first /proc scan 4 s slow (a
+        # loaded host): the backstop counts from that kill pass, so the passes run for its whole 3 s,
+        # and the backstop must expire then.
+        member, log, sidfile = self.start_forking_member()
+        children: list[int] = []
+        clock = self.tmp / "clock.txt"
+        try:
+            swept = self.run_sweep(sidfile, backstop_s="3", timeout_s=45, fork_pidlog=str(log), fork_times="0",
+                                   hold_clock="1", delay_first_scan_s="4", clock_log=str(clock))
+        finally:
+            children = [int(x) for x in log.read_text().split()] if log.exists() else []
+            kill_session_leftovers(children + [member.pid], member.pid)
+            member.wait()
+        self.assertNotEqual(swept.returncode, 0, swept.stdout + swept.stderr)
+        self.assertRegex(swept.stdout, rf"cell\.sh: 1 process\(es\) of the harness session {member.pid} still "
+                                       rf"appearing after \d+ kill pass\(es\) when the 3 s backstop expired: \d+ \(")
+        self.assertGreaterEqual(len(children), 2, "the member did not keep forking")
+        self.assertGreaterEqual(float(clock.read_text()), 3, "the kill passes stopped before their 3 s backstop")
+
+    def test_a_session_member_the_sweep_cannot_read_fails_it_by_name(self) -> None:
+        # Only a missing /proc entry (ENOENT) or a process that has gone (ESRCH) means gone. Any
+        # other error reading a session member's stat (a permission or I/O error) must fail the
+        # sweep by name, never count that live member as gone and pass. A process in a session
+        # of its own (its pid is the session id) stands in for what the harness left.
+        for planted in (False, True):
+            with self.subTest("an EACCES read of the member's stat" if planted else "control: no planted error"):
+                child = subprocess.Popen(["sleep", "1000"], start_new_session=True)
+                try:
+                    sidfile = self.tmp / "member.sid"
+                    sidfile.write_text(f"{child.pid}\n")
+                    swept = self.run_sweep(sidfile, child.pid if planted else None)
+                finally:
+                    child.kill()
+                    child.wait()
+                if not planted:
+                    # The same sweep, without the double's error, kills the member and passes.
+                    self.assertEqual(swept.returncode, 0, swept.stdout + swept.stderr)
+                    self.assertRegex(swept.stdout, rf"cell\.sh: SIGKILLed 1 process\(es\) the harness left in its "
+                                                   rf"session {child.pid}: {child.pid} \(sleep\)")
+                    continue
+                self.assertNotEqual(swept.returncode, 0, "the sweep passed with a live session member it could not "
+                                                         f"read: {swept.stdout}")
+                self.assertIn(f"{child.pid}: opening /proc/{child.pid}/stat: EACCES", swept.stdout)
+                self.assertIn("cell.sh: session-sweep failed: ", swept.stdout)
+
+    def test_a_member_sigkill_cannot_end_is_waited_for_without_rescanning_proc(self) -> None:
+        # Once every member has been sent SIGKILL the session cannot grow (a process with SIGKILL
+        # pending cannot fork), so a member that outlives SIGKILL is waited for through the
+        # /proc directory fd the sweep holds, never by scanning all of /proc again: on a host-wide
+        # filesystem stall, every hung cell would otherwise burn about half a CPU rescanning. The
+        # double drops the sweep's SIGKILL to one live member, which stays alive to a 3 s backstop,
+        # and counts the sweep's /proc scans: the first, the one after its kill pass, the one that
+        # confirms it, and at most one counted re-scan if some host entry happened to be unreadable.
+        # The double holds the sweep's clock until its first kill pass and makes its first /proc scan
+        # 4 s slow (a loaded host): the backstop counts from that kill pass, so the sweep must wait
+        # for its whole 3 s after it.
+        child = subprocess.Popen(["sleep", "1000"], start_new_session=True)
+        scans = self.tmp / "scans.txt"
+        clock = self.tmp / "clock.txt"
+        try:
+            sidfile = self.tmp / "member.sid"
+            sidfile.write_text(f"{child.pid}\n")
+            swept = self.run_sweep(sidfile, backstop_s="3", ignore_kill_pid=str(child.pid), scan_count=str(scans),
+                                   hold_clock="1", delay_first_scan_s="4", clock_log=str(clock))
+        finally:
+            child.kill()
+            child.wait()
+        self.assertNotEqual(swept.returncode, 0, swept.stdout + swept.stderr)
+        self.assertRegex(swept.stdout, rf"cell\.sh: 1 process\(es\) of the harness session {child.pid} outlived SIGKILL "
+                                       rf"for 3 s: {child.pid} \(sleep\) ")
+        count = int(scans.read_text())
+        self.assertLessEqual(count, 4, f"the sweep scanned all of /proc {count} times while it waited 3 s for one held "
+                                       f"member")
+        self.assertGreaterEqual(float(clock.read_text()), 3, "the sweep stopped waiting before its 3 s backstop")
+
+    def test_one_counted_rescan_absorbs_a_transient_read_error_then_fails_closed(self) -> None:
+        # A transient error reading one host entry (ENOMEM) must not fail the cell: when a scan
+        # finds no member left to kill but holds an unreadable entry, the sweep scans exactly once
+        # more and says so with its count. An error that persists past that one re-scan still
+        # fails the sweep by name.
+        for times, passes in (("1", True), ("0", False)):
+            with self.subTest("a transient ENOMEM" if passes else "a persistent ENOMEM"):
+                child = subprocess.Popen(["sleep", "1000"], start_new_session=True)
+                try:
+                    sidfile = self.tmp / "member.sid"
+                    sidfile.write_text(f"{child.pid}\n")
+                    swept = self.run_sweep(sidfile, enomem_pid=str(child.pid), enomem_times=times)
+                finally:
+                    child.kill()
+                    child.wait()
+                rescans = re.findall(r"^cell\.sh: session-sweep re-scan (\d+) of 1: 1 /proc entry could not be read: "
+                                     rf"{child.pid}: opening /proc/{child.pid}/stat: ENOMEM$", swept.stdout, re.M)
+                self.assertEqual(rescans, ["1"], swept.stdout)
+                if passes:
+                    self.assertEqual(swept.returncode, 0, swept.stdout + swept.stderr)
+                    self.assertRegex(swept.stdout, rf"cell\.sh: SIGKILLed 1 process\(es\) the harness left in its "
+                                                   rf"session {child.pid}: {child.pid} \(sleep\)")
+                else:
+                    self.assertNotEqual(swept.returncode, 0, swept.stdout)
+                    self.assertIn(f"could not read 1 /proc entry, so the sweep cannot tell whether they are in the "
+                                  f"harness session {child.pid}: {child.pid}: opening /proc/{child.pid}/stat: ENOMEM",
+                                  swept.stdout)
+
+    def test_the_sweeps_backstop_is_what_tpx_leaves_the_cell(self) -> None:
+        # The sweep's backstop bounds a hang on wall time, so it must not gate a cell that can
+        # pass on a short wall clock: cell.sh gives it what Tpx's timeout leaves the cell when the
+        # sweep starts, less 15 s for the rest of the cell, and at least 5 s.
+        for tpx_timeout_s, floor in ((600, False), (15, True)):
+            with self.subTest(tpx_timeout_s=tpx_timeout_s):
+                done, result = self.run_cell(TPX_TIMEOUT_SEC=str(tpx_timeout_s))
+                self.assertEqual(done["status"], "passed", done)
+                stderr = (self.tmp / "tpx" / "artifacts" / "harness.stderr").read_text()
+                backstops = re.findall(r"^cell\.sh: session-sweep backstop (\d+) s$", stderr, re.M)
+                self.assertEqual(len(backstops), 1, stderr)
+                backstop_s = int(backstops[0])
+                if floor:
+                    self.assertEqual(backstop_s, 5, "the backstop's 5 s floor")
+                    continue
+                elapsed_ceil_s = (result["wall_ms"] + 999) // 1000
+                self.assertLessEqual(backstop_s, tpx_timeout_s - 15)
+                self.assertGreaterEqual(backstop_s, tpx_timeout_s - 15 - elapsed_ceil_s)
 
     # Each of these changes one part of the withheld pair; each must stay a plain failure,
     # not a skip, so every clause of cell.sh's withheld_here predicate is pinned.

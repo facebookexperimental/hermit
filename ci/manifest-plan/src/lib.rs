@@ -79,6 +79,7 @@ pub mod nextest_cohort;
 pub mod nextest_cpu;
 pub mod parity;
 pub mod parity_outcomes;
+mod recorded_compiles;
 pub mod retired_ids;
 pub mod runner;
 pub mod self_test_selection;

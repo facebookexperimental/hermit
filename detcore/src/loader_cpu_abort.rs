@@ -88,6 +88,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::exec_record::x86_64_level_name;
+use crate::r#unsafe::GuestCopies;
 
 /// What glibc's loader writes before the level when the CPU is below the
 /// x86-64 level the loader was built for. Quoted from the loader binaries
@@ -166,7 +167,7 @@ pub(crate) fn read_writev<M: MemoryAccess>(
         count
     ];
     if count > 0 {
-        memory.read_values(iov?, &mut iovecs).ok()?;
+        memory.read_plain_values(iov?, &mut iovecs).ok()?;
     }
     let total = iovecs
         .iter()

@@ -7,6 +7,68 @@ branches from 0.5.0.
 
 ## Unreleased
 
+- `/proc/locks`: a guest whose list is longer than a page gets the list as
+  of one moment. The kernel prints the file a page per `read` and restarts
+  its walk at every `read`, so a lock the host took or released between two
+  reads could make a row appear twice or go missing, at moments the host
+  chose, and the guest's list could differ between two runs. Detcore now
+  reads such a list again from offset 0 until two passes show the guest the
+  same rows, none of them twice (the locks of other processes, which it
+  drops from the file, may change as they like), and refuses the read by
+  name (exit 122, or `EOPNOTSUPP` with `--allow-unsupported-syscalls`) when
+  eight passes never do, when it cannot tell which rows of a pass are the
+  guest's, or when the descriptor cannot seek back to offset 0 to read the
+  file again (every later read through that open file description is then
+  refused too). A list that one read returns is read once, as before; a pass
+  of one read that follows another pass is checked for a row shown twice, as
+  any later pass is. A recording keeps every read and every rewind of every
+  pass, so a replay takes the same passes and ends where the recording did.
+  Two passes that both skip the same row still agree, since a skipped row
+  leaves nothing to see; and a list that itself shows one of the guest's rows
+  twice, over several reads, is refused.
+- `hermit run --kernel-release=RELEASE` presents a kernel with that
+  release instead of Hermit's fixed 5.2.0. `uname`, `/proc/version`,
+  `/proc/sys/kernel/osrelease` and `/proc/cmdline` all name it, while the
+  version string's date stays at the epoch. A release longer than the 64
+  bytes `uname` holds is refused rather than truncated. The option runs
+  on the ptrace backend only; `--namespace-only`, the other backends and
+  `hermit record` do not take it, and replaying a preemption record under
+  another release is not refused yet.
+- `hermit run --chaos-passover-bound=N` sets how many chaos slice ends
+  may pass a runnable thread over before the thread that keeps winning
+  moves behind it (default 2, the bound Hermit shipped before this
+  option; the longer bound a thread that has not yet run gets under
+  short slices scales with it).
+  Race hunting may need a larger bound: at the default some races are
+  effectively unfindable, so the help and user guide give the measured
+  detection rates and recommend 8 or 16 there.
+  - Recordings made before this change are refused: the recording version
+    moves from 0x1aa to 0x1ba, and a replay requires an exact match
+    (`Version mismatch`, exit 122, before any guest runs). Record again with
+    this build; an older Hermit refuses a recording this build made.
+- Record and replay no longer panic on ioctl requests Hermit's decoder did not
+  model (https://github.com/facebookexperimental/hermit/issues/546). Recording
+  a successful call to one of 40 common terminal or socket requests, such as
+  `FIOASYNC`, `TCGETA` or `FIOGETOWN`, crashed the recorder, and replaying a
+  failed one crashed the replayer; they now record and replay as Linux
+  answered them.
+  - Under `hermit record` and `hermit replay`, `ioctl(TIOCGPTPEER)`, which
+    glibc's `openpty()` issues, stops the run by name with exit 122 and
+    `HERMIT_POLICY_REFUSAL class=policy-refusal`
+    (https://github.com/facebookexperimental/hermit/issues/555). `hermit run`
+    is unchanged.
+  - A successful `TIOCLINUX` during recording marks the recording as one
+    replay must refuse, and says so at the end of the recording. Replaying it
+    refuses before the guest starts. A recording without that mark refuses at
+    the event. Both exit 122. Its failures record and replay exactly.
+  - Replaying any recording marked as not replayable now exits 122 with the
+    policy class, where it exited with an ordinary error before.
+  - The recording version moves, so recordings made before this change are
+    refused by name, and older Hermit binaries refuse recordings made after it
+    by name instead of crashing.
+  - Library callers: `hermit_replay::spawn_tracer` refuses a configuration
+    that is not a replay configuration, before the guest starts.
+
 ## 0.5.8
 
 Released 2026-12-04. It summarizes the changes since 0.5.7, about 400
@@ -35,6 +97,17 @@ commits.
   `--cpu-profile host-no-rdrand`. `hermit record start --no-pin-threads` does
   the same for a recording and the replays it runs for `--verify` and
   `--verify-run`.
+- Experimental: `hermit run --chaos` can take its timeslice and priority
+  draws from an external search tool. `--choice-tape FILE` answers each chaos
+  choice point (timeslice lengths, priority redraws, and new threads' and
+  processes' starting priorities) from a byte tape, where byte 0 or the end
+  of the tape keeps the seeded choice. `--choice-controller SOCKET`
+  asks a controller over a Unix socket, one JSON line each way.
+  `--choice-record FILE` writes every request and answer as JSON lines
+  (`"schema":1`). The same answers give the same run. A controller's refusal
+  stops the run as a policy refusal (exit 122). ptrace backend only; the
+  other backends refuse the options. See "Choice points for an external
+  controller" in docs/USER_GUIDE.md.
 - Determinism loss: a run that claims determinism (Hermit's default thread
   sequentialization, with or without `--strict`) and records a determinism
   loss is now refused with exit 122, after the guest's output, which is

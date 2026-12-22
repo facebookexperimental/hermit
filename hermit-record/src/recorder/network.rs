@@ -37,7 +37,7 @@ use reverie::syscalls::Syscall;
 use reverie::syscalls::Timespec;
 use reverie::syscalls::family::SockOptFamily;
 
-use super::Recorder;
+use super::RecorderWithHost;
 use crate::event::AcceptEvent;
 use crate::event::EpollWaitEvent;
 use crate::event::InterruptedPoll;
@@ -48,6 +48,8 @@ use crate::event::SelectEvent;
 use crate::event::SockOptEvent;
 use crate::event::SyscallEvent;
 use crate::event::fd_set_bytes;
+use crate::host::DescriptorAccess;
+use crate::host::RecordHost;
 
 fn read_bytes<M: MemoryAccess>(
     memory: &M,
@@ -314,7 +316,10 @@ fn read_pollfds<M: MemoryAccess>(
     nfds: usize,
 ) -> Result<Vec<PollFd>, Errno> {
     let mut fds = vec![PollFd::default(); nfds];
-    memory.read_values(address.into(), &mut fds)?;
+    // SAFETY: `PollFd` is `repr(C)`: a `c_int` fd and two `PollFlags`,
+    // bitflags over `c_short` that keep unknown bits, so every bit pattern is
+    // a valid value. TODO(zerocopy-mirror): derive a zerocopy mirror instead.
+    unsafe { memory.read_values_unchecked(address.into(), &mut fds) }?;
     Ok(fds)
 }
 
@@ -521,7 +526,7 @@ fn capture_select_event<M: MemoryAccess>(
     }
 }
 
-impl Recorder {
+impl<H: RecordHost> RecorderWithHost<H> {
     #[cfg(target_arch = "x86_64")]
     pub(super) async fn handle_epoll_wait<G: Guest<Self>>(
         &self,
@@ -581,20 +586,35 @@ impl Recorder {
     ) -> Result<i64, Errno> {
         let result = guest.inject(syscall).await;
 
-        let event = result.and_then(|ret| {
-            let updated = ret as usize;
-            let mut bytes = vec![0; updated * std::mem::size_of::<libc::epoll_event>()];
-            if !bytes.is_empty() {
-                let address = events.and_then(Addr::<u8>::from_raw).ok_or(Errno::EFAULT)?;
-                guest.memory().read_exact(address, &mut bytes)?;
+        let event = match result {
+            Ok(ret) => {
+                let updated = ret as usize;
+                let mut bytes = vec![0; updated * std::mem::size_of::<libc::epoll_event>()];
+                let copied = if bytes.is_empty() {
+                    Ok(())
+                } else {
+                    events
+                        .and_then(Addr::<u8>::from_raw)
+                        .ok_or(Errno::EFAULT)
+                        .and_then(|address| guest.memory().read_exact(address, &mut bytes))
+                };
+                match copied {
+                    Ok(()) => {
+                        let pid = guest.pid();
+                        let replay_kernel_side_effect = self
+                            .epoll_requires_replay_kernel_side_effect(guest, pid, epfd)
+                            .await;
+                        Ok(SyscallEvent::EpollWait(EpollWaitEvent {
+                            events: bytes,
+                            updated,
+                            replay_kernel_side_effect,
+                        }))
+                    }
+                    Err(error) => Err(error),
+                }
             }
-            Ok(SyscallEvent::EpollWait(EpollWaitEvent {
-                events: bytes,
-                updated,
-                replay_kernel_side_effect: self
-                    .epoll_requires_replay_kernel_side_effect(guest.pid(), epfd),
-            }))
-        });
+            Err(error) => Err(error),
+        };
 
         self.record_event(guest, event);
         result
@@ -766,11 +786,17 @@ impl Recorder {
         // The socket is in the accepting thread's table, which is not the
         // leader's when the thread was cloned without CLONE_FILES.
         let pid = guest.pid();
-        let peer = crate::fd::duplicate_guest_thread_fd(pid, guest.tid(), accepted_fd(fd))
-            .and_then(|socket| accepted_peer_address(socket.as_fd()))
-            .unwrap_or_else(|error| {
-                panic!("accept4 returned fd {fd}, but its peer address could not be read: {error}")
-            });
+        let table = guest.tid();
+        let peer = H::duplicate_guest_thread_fd(
+            &DescriptorAccess::guest_bound(&self.init, &mut *guest, table),
+            pid,
+            table,
+            accepted_fd(fd),
+        )
+        .and_then(|socket| accepted_peer_address(socket.as_fd()))
+        .unwrap_or_else(|error| {
+            panic!("accept4 returned fd {fd}, but its peer address could not be read: {error}")
+        });
         let copy_out = match peer {
             Some((address, kernel_len)) => copy_peer_address_out(
                 &mut guest.memory(),
@@ -866,7 +892,9 @@ impl Recorder {
         let input = syscall
             .msg()
             .ok_or(Errno::EFAULT)
-            .and_then(|address| guest.memory().read_value(address))
+            // SAFETY: `msghdr` holds only raw pointers and integers, so every bit pattern is a
+            // valid value. TODO(zerocopy-mirror): use a derived zerocopy mirror instead.
+            .and_then(|address| unsafe { guest.memory().read_value_unchecked(address) })
             .map(|message: libc::msghdr| (message.msg_namelen as usize, message.msg_controllen));
         let result = guest.inject(syscall).await;
 
@@ -875,7 +903,10 @@ impl Recorder {
             result.and_then(|result| {
                 let (name_capacity, control_capacity) = input?;
                 let message_address = syscall.msg().ok_or(Errno::EFAULT)?;
-                let output: libc::msghdr = guest.memory().read_value(message_address)?;
+                // SAFETY: `msghdr` holds only raw pointers and integers, so every bit pattern is a
+                // valid value. TODO(zerocopy-mirror): use a derived zerocopy mirror instead.
+                let output: libc::msghdr =
+                    unsafe { guest.memory().read_value_unchecked(message_address) }?;
                 let iovecs = crate::read_iovecs(&guest.memory(), &output)?;
                 let mut remaining = usize::try_from(result).map_err(|_| Errno::EINVAL)?;
                 let mut buffers = Vec::with_capacity(iovecs.len());
@@ -935,6 +966,7 @@ impl Recorder {
 mod tests {
     use reverie::syscalls::LocalMemory;
     use reverie::syscalls::PollFlags;
+    use reverie::syscalls::RemoteIoVec;
 
     use super::*;
 
@@ -989,14 +1021,32 @@ mod tests {
     }
 
     impl MemoryAccess for PagedMemory {
+        const NUMERIC_VECTORED: bool = true;
+
         fn read_vectored(
             &self,
             read_from: &[std::io::IoSlice],
             write_to: &mut [std::io::IoSliceMut],
         ) -> Result<usize, Errno> {
+            reverie::syscalls::read_vectored_by_number(self, read_from, write_to)
+        }
+
+        fn write_vectored(
+            &mut self,
+            read_from: &[std::io::IoSlice],
+            write_to: &mut [std::io::IoSliceMut],
+        ) -> Result<usize, Errno> {
+            reverie::syscalls::write_vectored_by_number(self, read_from, write_to)
+        }
+
+        fn read_remote_vectored(
+            &self,
+            read_from: &[RemoteIoVec],
+            write_to: &mut [std::io::IoSliceMut],
+        ) -> Result<usize, Errno> {
             let (remote, local) = (&read_from[0], &mut write_to[0]);
-            let address = remote.as_ptr() as usize;
-            let count = self.transfer(address, remote.len().min(local.len()), &self.readable);
+            let address = remote.address();
+            let count = self.transfer(address, remote.length().min(local.len()), &self.readable);
             if count == 0 && !local.is_empty() {
                 return Err(Errno::EFAULT);
             }
@@ -1004,10 +1054,10 @@ mod tests {
             Ok(count)
         }
 
-        fn write_vectored(
+        fn write_remote_vectored(
             &mut self,
             _read_from: &[std::io::IoSlice],
-            _write_to: &mut [std::io::IoSliceMut],
+            _write_to: &[RemoteIoVec],
         ) -> Result<usize, Errno> {
             panic!("the accept4 copy-out must use user-access writes only")
         }

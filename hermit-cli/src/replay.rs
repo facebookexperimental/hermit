@@ -64,11 +64,13 @@ fn qualified_host_facts(
     gdbserver: bool,
 ) -> Result<Option<detcore_model::cpu_profile::HostXstate>, Error> {
     if metadata.cpu_profile == detcore_model::cpu_profile::CpuProfile::X86_64V2LegacyBroadwell
-        && metadata.version >= crate::metadata::RECORD_VERSION
+        && metadata.version > crate::metadata::LAST_PRE_PSABI_RECORD_VERSION
     {
         // Renaming a psABI-era recording to the legacy profile must
         // not skip its table digest: legacy is only ever migrated
-        // to from pre-split versions at load.
+        // to from pre-split versions at load. The psABI era begins
+        // after the last pre-psABI version, not at whatever
+        // RECORD_VERSION is today.
         return Err(crate::cpu_profile_admission::CpuProfileRefusal::new(
             metadata.cpu_profile,
             "the recording names the legacy x86-64-v2 table at a psABI-era \
@@ -118,6 +120,11 @@ pub struct Replay {
     // Retires this replay root's physical-file trust entries on every exit
     // path, including cancellation or a spawn/wait error.
     _materialization_scope: hermit_replay::ReplayMaterializationScope,
+
+    // Tokenless descriptor-table exits before this replay, for
+    // the end-of-run check in an autonomous (exact) replay.
+    tokenless_baseline: usize,
+    exact: bool,
 }
 
 impl Replay {
@@ -128,13 +135,15 @@ impl Replay {
         capture_output: bool,
         gdbserver: Option<u16>,
         mounts: &[Mount],
+        write_output_files: bool,
     ) -> Result<Self, Error> {
         let metadata = Metadata::load(dir)?;
         crate::cpu_profile_admission::check_record_or_replay(metadata.cpu_profile)?;
         if let Some(reason) = &metadata.replay_refused {
-            return Err(anyhow::anyhow!(
+            // A policy refusal (exit 122), as the version gate below is.
+            return Err(crate::metadata::record_format_refusal(format!(
                 "This recording cannot be replayed faithfully: {reason}"
-            ));
+            )));
         }
 
         let recording_version = &metadata.version;
@@ -157,6 +166,19 @@ impl Replay {
 
         let mut config = record_or_replay_config(dir);
         config.replaying = true;
+        // Whether the recording served a guest's write to its own memory on a
+        // read-only `/proc`: the recording's decision, never re-made here (a
+        // recording without it served none). This host's policy cannot change
+        // the replay, whose forced writes go through `PTRACE_POKEDATA`, which
+        // forces under every policy; a host that would decide otherwise is
+        // named.
+        config.proc_mem_force = crate::metadata::replay_proc_mem_force(&metadata);
+        crate::proc_mount::report_proc_mem_mismatch(
+            metadata.proc_readonly,
+            &metadata.proc_mem_force,
+            &crate::proc_mem_probe::arm(),
+        );
+        config.replay_write_output_files = write_output_files;
         // The profile the recording ran, which `record` resolved before it
         // started (absent in an old recording: x86-64-v2). Never the profile
         // this invocation would choose, and never derived again from the
@@ -242,6 +264,8 @@ impl Replay {
         // because Detcore already does.
         let gdbserver = gdbserver.map(crate::gdbserver::connection).transpose()?;
         crate::install_fatal_core_register_reader();
+        let exact = gdbserver.is_none();
+        let tokenless_baseline = hermit_replay::descriptor_table_tokenless_exits();
         let tracer =
             hermit_replay::spawn_tracer(command, config, gdbserver, sequentialize_threads).await?;
         let proc_readonly = crate::proc_mount::guest_proc_readonly(tracer.guest_pid());
@@ -251,6 +275,8 @@ impl Replay {
             tracer,
             chroot,
             _materialization_scope: materialization_scope,
+            tokenless_baseline,
+            exact,
         })
     }
 
@@ -263,13 +289,24 @@ impl Replay {
             tracer,
             chroot,
             _materialization_scope,
+            tokenless_baseline,
+            exact,
         } = self;
         let (exit_status, global_state) = crate::ptrace_completion::wait(tracer, control).await?;
         let terminal_outcome = global_state.terminal_outcome();
         let finalized = global_state.clean_up(false, &None).await;
         finish_replay_chroot(finalized, chroot)?;
+        // Tokenless enforcement precedes the terminal outcome: a
+        // scheduler-ended conversion must not accept the run.
+        let terminal_present = exact_replay_outcome(
+            exact,
+            tokenless_baseline,
+            hermit_replay::descriptor_table_tokenless_exits(),
+            terminal_outcome.is_some(),
+        )?;
         // A recording of a deadlocked guest replays to the same deadlock.
-        if let Some(outcome) = terminal_outcome {
+        if terminal_present {
+            let outcome = terminal_outcome.expect("terminal outcome checked above");
             return Err(crate::Error::new(crate::SchedulerEndedRun::new(
                 outcome, None,
             )));
@@ -286,13 +323,24 @@ impl Replay {
             tracer,
             chroot,
             _materialization_scope,
+            tokenless_baseline,
+            exact,
         } = self;
         let (output, global_state) =
             crate::ptrace_completion::wait_with_output(tracer, control).await?;
         let terminal_outcome = global_state.terminal_outcome();
         let finalized = global_state.clean_up(false, &None).await;
         finish_replay_chroot(finalized, chroot)?;
-        if let Some(outcome) = terminal_outcome {
+        // As in wait(): the tokenless gate precedes the terminal
+        // outcome, whose conversion must not accept the run.
+        let terminal_present = exact_replay_outcome(
+            exact,
+            tokenless_baseline,
+            hermit_replay::descriptor_table_tokenless_exits(),
+            terminal_outcome.is_some(),
+        )?;
+        if terminal_present {
+            let outcome = terminal_outcome.expect("terminal outcome checked above");
             return Err(crate::Error::new(crate::SchedulerEndedRun::new(
                 outcome,
                 Some(output),
@@ -300,6 +348,25 @@ impl Replay {
         }
         Ok(output)
     }
+}
+
+/// The end-of-replay tokenless-exit gate and its ordering: in
+/// an exact (autonomous) replay the named tokenless failure is
+/// decided *before* a terminal outcome is honoured, so the
+/// scheduler-ended conversion in verify can never accept a run
+/// whose descriptor-table membership leaked. Returns whether a
+/// terminal outcome is present for the caller to honour next.
+fn exact_replay_outcome(
+    exact: bool,
+    tokenless_baseline: usize,
+    tokenless_now: usize,
+    terminal_present: bool,
+) -> Result<bool, Error> {
+    if exact {
+        hermit_replay::check_descriptor_table_tokens(tokenless_baseline, tokenless_now)
+            .map_err(Error::msg)?;
+    }
+    Ok(terminal_present)
 }
 
 // Explicit close still runs on finalization failure; retain its failure too.
@@ -658,29 +725,62 @@ fn stage_recorded_exec_image(
 mod tests {
     use super::*;
 
+    /// A planted tokenless anomaly alongside a terminal outcome
+    /// must fail by name (never be converted to an accepted
+    /// scheduler-ended run); a clean terminal outcome is kept.
+    #[test]
+    fn tokenless_gate_precedes_a_terminal_outcome() {
+        let failure = exact_replay_outcome(true, 3, 4, true)
+            .expect_err("a planted tokenless exit must fail before the terminal outcome");
+        assert!(
+            format!("{failure:#}").contains("replay descriptor-table token missing"),
+            "{failure:#}"
+        );
+        assert!(exact_replay_outcome(true, 3, 3, true).unwrap());
+        assert!(!exact_replay_outcome(true, 3, 3, false).unwrap());
+        assert!(exact_replay_outcome(false, 3, 4, true).unwrap());
+    }
+
     /// A psABI-era recording renamed to the legacy profile is
     /// refused by name: legacy is only ever migrated to from
     /// pre-split versions at load, never named by a new recording.
+    /// The era begins at 0x1a1, the version after the last pre-psABI
+    /// one, whatever RECORD_VERSION is now; the last pre-psABI version
+    /// itself is not refused here.
     #[test]
     fn replay_refuses_a_renamed_psabi_era_legacy_recording() {
-        let metadata: crate::metadata::Metadata = serde_json::from_value(serde_json::json!({
-            "exe": "/bin/true",
-            "program": "true",
-            "arg0": "true",
-            "args": [],
-            "current_dir": "/",
-            "hostname": null,
-            "domainname": null,
-            "envs": {},
-            "version": crate::metadata::RECORD_VERSION,
-            "cpu_profile": "x86-64-v2-legacy",
-        }))
-        .unwrap();
-        let refused = qualified_host_facts(&metadata, false).unwrap_err();
-        assert!(
-            format!("{refused:#}").contains("only a pre-split recording replays on it"),
-            "{refused:#}"
-        );
+        let legacy_at = |version: serde_json::Value| -> crate::metadata::Metadata {
+            serde_json::from_value(serde_json::json!({
+                "exe": "/bin/true",
+                "program": "true",
+                "arg0": "true",
+                "args": [],
+                "current_dir": "/",
+                "hostname": null,
+                "domainname": null,
+                "envs": {},
+                "version": version,
+                "cpu_profile": "x86-64-v2-legacy",
+            }))
+            .unwrap()
+        };
+        for version in [
+            serde_json::json!(0x1a1),
+            serde_json::to_value(crate::metadata::RECORD_VERSION).unwrap(),
+        ] {
+            let refused = qualified_host_facts(&legacy_at(version.clone()), false).unwrap_err();
+            assert!(
+                format!("{refused:#}").contains("only a pre-split recording replays on it"),
+                "version {version}: {refused:#}"
+            );
+        }
+        let last_pre_psabi =
+            serde_json::to_value(crate::metadata::LAST_PRE_PSABI_RECORD_VERSION).unwrap();
+        assert_eq!(last_pre_psabi, serde_json::json!(0x1a0));
+        assert!(matches!(
+            qualified_host_facts(&legacy_at(last_pre_psabi), false),
+            Ok(None)
+        ));
     }
 
     /// Replay refuses a recording from before the inode numbering change
@@ -706,7 +806,7 @@ mod tests {
             metadata.to_string(),
         )
         .unwrap();
-        let error = match Replay::spawn(dir.path(), false, None, &[]).await {
+        let error = match Replay::spawn(dir.path(), false, None, &[], false).await {
             Ok(_) => panic!("replay accepted a 0x122 recording"),
             Err(error) => error.to_string(),
         };
@@ -738,7 +838,7 @@ mod tests {
             metadata.to_string(),
         )
         .unwrap();
-        let error = match Replay::spawn(dir.path(), false, None, &[]).await {
+        let error = match Replay::spawn(dir.path(), false, None, &[], false).await {
             Ok(_) => panic!("replay accepted the pre-pairing 0x196 recording"),
             Err(error) => error,
         };
@@ -805,7 +905,7 @@ mod tests {
                 metadata.to_string(),
             )
             .unwrap();
-            let error = match Replay::spawn(dir.path(), false, None, &[]).await {
+            let error = match Replay::spawn(dir.path(), false, None, &[], false).await {
                 Ok(_) => panic!("replay accepted a recording without this run's RCB identity"),
                 Err(error) => error,
             };
@@ -822,32 +922,51 @@ mod tests {
     /// (https://github.com/rrnewton/hermit/issues/3994).
     #[tokio::test]
     async fn replay_refuses_a_recording_that_recorded_a_replay_refusal() {
-        let dir = tempfile::tempdir().unwrap();
-        let metadata = serde_json::json!({
-            "exe": "/bin/true",
-            "program": "true",
-            "arg0": "true",
-            "args": [],
-            "current_dir": "/",
-            "hostname": null,
-            "domainname": null,
-            "envs": {},
-            "version": serde_json::to_value(RECORD_VERSION).unwrap(),
-            "replay_refused": "a SIGKILL victim had a background operation outstanding",
-        });
-        fs::write(
-            dir.path().join(crate::consts::METADATA_NAME),
-            metadata.to_string(),
-        )
-        .unwrap();
-        let error = match Replay::spawn(dir.path(), false, None, &[]).await {
-            Ok(_) => panic!("replay accepted a recording that refuses replay"),
-            Err(error) => error.to_string(),
-        };
-        assert!(
-            error.contains("cannot be replayed faithfully: a SIGKILL victim had a background operation outstanding"),
-            "unexpected refusal: {error}"
-        );
+        for reason in [
+            "a SIGKILL victim had a background operation outstanding",
+            // The recorder's reason for a successful TIOCLINUX
+            // (https://github.com/facebookexperimental/hermit/issues/546).
+            "TIOCLINUX succeeded on a virtual console; its result depends on its subcommand, and \
+             this recording keeps only the value it returned, not the byte some subcommands \
+             write through the argument",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let metadata = serde_json::json!({
+                "exe": "/bin/true",
+                "program": "true",
+                "arg0": "true",
+                "args": [],
+                "current_dir": "/",
+                "hostname": null,
+                "domainname": null,
+                "envs": {},
+                "version": serde_json::to_value(RECORD_VERSION).unwrap(),
+                "replay_refused": reason,
+            });
+            fs::write(
+                dir.path().join(crate::consts::METADATA_NAME),
+                metadata.to_string(),
+            )
+            .unwrap();
+            let error = match Replay::spawn(dir.path(), false, None, &[], false).await {
+                Ok(_) => panic!("replay accepted a recording that refuses replay"),
+                Err(error) => error,
+            };
+            // A policy refusal (exit 122), typed as the version gate's is.
+            assert!(
+                error.is::<detcore::preemptions::RecordFormatRefusal>(),
+                "a refused replay is the policy refusal, not an internal failure: {error:#}"
+            );
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("cannot be replayed faithfully: {reason}")),
+                "unexpected refusal: {message}"
+            );
+            assert_eq!(
+                crate::SerializableError::from(error).kind(),
+                crate::FailureKind::PolicyRefusal
+            );
+        }
     }
 
     #[test]

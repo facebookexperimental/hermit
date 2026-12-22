@@ -26,6 +26,7 @@ use serde::Serialize;
 use crate::ThreadState;
 use crate::config::Config;
 use crate::scheduler::Priority;
+use crate::types::DetTid;
 
 /// Typed grant transport; the legacy logical-nanosecond scalar cannot carry
 /// a guest-RCB target. The live owner authenticates every lookahead.
@@ -61,16 +62,42 @@ pub struct Observations {
 /// not grant a turn or introduce a TraceReplay resource.
 #[derive(Debug)]
 pub struct ClosedSlice {
-    /// Evidence of the completed slice, not the newly selected one.
-    pub boundary: Boundary,
+    /// Evidence of the completed slice, not the newly selected one. Boxed by
+    /// the close that builds it, as the slice end's resource request holds
+    /// it, so that it is not copied on its way there.
+    pub boundary: Box<Boundary>,
     /// The unmodified priority choice returned by `next_timeslice`.
     pub next_priority: Option<Priority>,
+}
+
+/// What a close reads of its thread besides the observations, read before
+/// they are borrowed for the close ([`Observations::close_own_slice`]).
+#[derive(Clone, Copy)]
+struct ClosingThread {
+    dettid: DetTid,
+    mm: MmId,
+    holds_own_signal_turn: bool,
+    committed_rcbs: u64,
+}
+
+impl ClosingThread {
+    fn of<T: crate::RunMode>(thread: &ThreadState<T>) -> Self {
+        Self {
+            dettid: thread.dettid,
+            mm: thread.mm_id,
+            holds_own_signal_turn: thread.own_signal_turn_hold.is_some(),
+            committed_rcbs: thread.committed_clock_value,
+        }
+    }
 }
 
 impl Observations {
     /// Construct counters from an authenticated scheduler lifecycle identity.
     /// This path never consumes an expected boundary to choose an owner.
-    fn from_owner<T>(thread: &ThreadState<T>, owner: Owner) -> anyhow::Result<Self> {
+    fn from_owner<T: crate::RunMode>(
+        thread: &ThreadState<T>,
+        owner: Owner,
+    ) -> anyhow::Result<Self> {
         if owner.tid != thread.dettid
             || owner.birth_tid.as_raw() <= 0
             || owner.address_space_creator != thread.mm_id.creator()
@@ -86,7 +113,7 @@ impl Observations {
     /// Bind a fresh observation state to the actual thread and address-space
     /// generation. The thread-generation allocator remains a scheduler
     /// integration obligation; this API does not infer it from host timing.
-    pub fn new<T>(thread: &ThreadState<T>, thread_generation: u64) -> Self {
+    pub fn new<T: crate::RunMode>(thread: &ThreadState<T>, thread_generation: u64) -> Self {
         Self {
             owner: Owner {
                 tid: thread.dettid,
@@ -109,8 +136,13 @@ impl Observations {
         }
     }
 
-    fn require_owner<T>(&self, thread: &ThreadState<T>) -> anyhow::Result<()> {
-        if self.owner.tid != thread.dettid || self.mm != thread.mm_id {
+    fn require_owner<T: crate::RunMode>(&self, thread: &ThreadState<T>) -> anyhow::Result<()> {
+        self.require_owner_of(thread.dettid, thread.mm_id)
+    }
+
+    #[inline(always)]
+    fn require_owner_of(&self, dettid: DetTid, mm: MmId) -> anyhow::Result<()> {
+        if self.owner.tid != dettid || self.mm != mm {
             bail!(
                 "slice-boundary protocol refusal: stale observation owner {:?}",
                 self.owner
@@ -119,7 +151,7 @@ impl Observations {
         Ok(())
     }
 
-    fn publish<T>(
+    fn publish<T: crate::RunMode>(
         &mut self,
         thread: &ThreadState<T>,
         entry: Entry,
@@ -143,7 +175,7 @@ impl Observations {
     /// Observe an actual syscall check-in. The prehook allocates its own
     /// occurrence; its posthook must name that same syscall. Hidden backend
     /// stops and injected-call retries must not invoke this method.
-    pub fn syscall<T>(
+    pub fn syscall<T: crate::RunMode>(
         &mut self,
         thread: &ThreadState<T>,
         syscall: Sysno,
@@ -183,7 +215,7 @@ impl Observations {
     /// Observe a non-syscall callback delivered to Detcore. Timer mechanisms
     /// must be distinguished by the actual callback, not RIP or expectations.
     /// Signal delivery identity is the already selected logical delivery.
-    pub fn callback<T>(
+    pub fn callback<T: crate::RunMode>(
         &mut self,
         thread: &ThreadState<T>,
         entry: Entry,
@@ -205,14 +237,14 @@ impl Observations {
     /// Snapshot the completed identity and reset the actual thread exactly
     /// once. No replay expectation is accepted as an observation. Refusals
     /// precede any reset, RNG draw, clock change, or occurrence advancement.
-    pub fn close_slice<T>(
+    pub fn close_slice<T: crate::RunMode>(
         &mut self,
         thread: &mut ThreadState<T>,
         config: &Config,
         explicit_yield: bool,
         rip: Option<InstructionPointer>,
     ) -> anyhow::Result<ClosedSlice> {
-        let identity = self.current_identity(thread, explicit_yield)?;
+        let identity = self.current_identity(ClosingThread::of(thread), explicit_yield)?;
         let boundary = Boundary {
             identity,
             count: 1,
@@ -220,38 +252,94 @@ impl Observations {
             end_rip: rip,
             end_time: Some(thread.thread_logical_time.as_nanos()),
         };
-        if let Some(expected) = self.expected_budget
-            && expected.expected() != boundary.identity
-        {
-            bail!(
-                "slice-boundary protocol refusal at stored index {}: expected {:?}, observed {:?}",
-                expected.stored_index(),
-                expected.expected(),
-                boundary.identity
-            );
-        }
+        self.refuse_unexpected(&boundary.identity)?;
         let next_priority = thread.next_timeslice(config);
-        self.completed_slices = identity.slice;
-        self.expected_budget = None;
+        self.record_closed(boundary.identity.slice);
         Ok(ClosedSlice {
-            boundary,
+            boundary: Box::new(boundary),
             next_priority,
         })
     }
 
-    fn current_identity<T>(
+    /// [`Self::close_slice`] for the observations `thread` itself holds
+    /// (`ThreadState::slice_boundary`), closed where they are: the
+    /// observations are borrowed once, with what the close reads of the rest
+    /// of the thread read before, so closing moves nothing out of the thread
+    /// and back. The slice is counted before the reset
+    /// (`ThreadState::next_timeslice`), which reads none of the
+    /// observations. A thread that observes no slice boundaries is refused.
+    pub fn close_own_slice<T: crate::RunMode>(
+        thread: &mut ThreadState<T>,
+        config: &Config,
+        explicit_yield: bool,
+        rip: Option<InstructionPointer>,
+    ) -> anyhow::Result<ClosedSlice> {
+        let closing = ClosingThread::of(thread);
+        let end_time = thread.thread_logical_time.as_nanos();
+        let Some(observed) = thread.slice_boundary.as_mut() else {
+            bail!("slice-boundary protocol refusal: the thread observes no slice boundaries");
+        };
+        let identity = observed.current_identity(closing, explicit_yield)?;
+        let boundary = Boundary {
+            identity,
+            count: 1,
+            start_rip: None,
+            end_rip: rip,
+            end_time: Some(end_time),
+        };
+        observed.refuse_unexpected(&boundary.identity)?;
+        observed.record_closed(boundary.identity.slice);
+        let next_priority = thread.next_timeslice(config);
+        Ok(ClosedSlice {
+            boundary: Box::new(boundary),
+            next_priority,
+        })
+    }
+
+    /// Refuse a close whose identity is not the expected budget's, when one is
+    /// expected (a replay of recorded boundaries). Inlined, so that the
+    /// identity it reads stays where the close builds it, in the boundary the
+    /// close returns. The refusal formats its own copy of the identity, so
+    /// that the boundary is never lent out and can be moved to its box
+    /// directly.
+    #[inline(always)]
+    fn refuse_unexpected(&self, identity: &Identity) -> anyhow::Result<()> {
+        if let Some(expected) = self.expected_budget
+            && expected.expected() != *identity
+        {
+            let observed = *identity;
+            bail!(
+                "slice-boundary protocol refusal at stored index {}: expected {:?}, observed {:?}",
+                expected.stored_index(),
+                expected.expected(),
+                observed
+            );
+        }
+        Ok(())
+    }
+
+    /// Count the closed slice, the `slice`th, and drop its expected budget.
+    fn record_closed(&mut self, slice: u64) {
+        self.completed_slices = slice;
+        self.expected_budget = None;
+    }
+
+    /// Inlined, so that a close builds the identity in its own boundary, the
+    /// one it returns, and the thread's facts stay in registers.
+    #[inline(always)]
+    fn current_identity(
         &self,
-        thread: &ThreadState<T>,
+        thread: ClosingThread,
         explicit_yield: bool,
     ) -> anyhow::Result<Identity> {
-        self.require_owner(thread)?;
-        if thread.own_signal_turn_hold.is_some() {
+        self.require_owner_of(thread.dettid, thread.mm)?;
+        if thread.holds_own_signal_turn {
             bail!("slice-boundary protocol refusal: boundary conflicts with own-signal turn hold");
         }
         let Some((entry, phase, rcbs)) = self.current else {
             bail!("slice-boundary protocol refusal: slice end has no semantic check-in");
         };
-        if rcbs != thread.committed_clock_value {
+        if rcbs != thread.committed_rcbs {
             bail!("slice-boundary protocol refusal: guest progressed beyond the observed check-in");
         }
         let cause = if explicit_yield {
@@ -289,7 +377,10 @@ impl Observations {
     /// Whether the next expected boundary belongs at this actual check-in.
     /// Expected fields select a point, never fill the observed identity.
     /// Explicit yield and no-RCB maximum bodies keep their existing callers.
-    fn replay_expiration<T>(&self, thread: &ThreadState<T>) -> anyhow::Result<Option<bool>> {
+    fn replay_expiration<T: crate::RunMode>(
+        &self,
+        thread: &ThreadState<T>,
+    ) -> anyhow::Result<Option<bool>> {
         let Some(budget) = self.expected_budget else {
             return Ok(None);
         };
@@ -308,7 +399,7 @@ impl Observations {
         if self.checkin < expected.checkin {
             return Ok(Some(false));
         }
-        let observed = self.current_identity(thread, false)?;
+        let observed = self.current_identity(ClosingThread::of(thread), false)?;
         // This automatic hook cannot claim an explicit yield occurred. It
         // checks only its location; the sched_yield handler must later close
         // with its independently known explicit cause and the full identity.
@@ -328,14 +419,16 @@ impl Observations {
     }
 }
 
-pub(crate) fn replay_expiration<T>(thread: &ThreadState<T>) -> anyhow::Result<Option<bool>> {
+pub(crate) fn replay_expiration<T: crate::RunMode>(
+    thread: &ThreadState<T>,
+) -> anyhow::Result<Option<bool>> {
     match &thread.slice_boundary {
         Some(observed) => observed.replay_expiration(thread),
         None => Ok(None),
     }
 }
 
-pub(crate) fn no_rcb_maximum<T>(thread: &mut ThreadState<T>) -> anyhow::Result<()> {
+pub(crate) fn no_rcb_maximum<T: crate::RunMode>(thread: &mut ThreadState<T>) -> anyhow::Result<()> {
     if let Some(mut observed) = thread.slice_boundary.take() {
         let result = observed.publish(thread, Entry::NoRcbTimer, Phase::TimerMaximum);
         thread.slice_boundary = Some(observed);
@@ -348,7 +441,7 @@ pub(crate) fn no_rcb_maximum<T>(thread: &mut ThreadState<T>) -> anyhow::Result<(
 /// Repeated ordinary grants leave every counter and pending budget intact.
 /// Exec invalidates only observation state, never ThreadState's clocks,
 /// committed turns, reset statistics, PRNG or configured timer maximum.
-pub(crate) fn adopt_owner<T>(
+pub(crate) fn adopt_owner<T: crate::RunMode>(
     thread: &mut ThreadState<T>,
     owner: Owner,
     starts_thread: bool,
@@ -386,12 +479,12 @@ mod tests {
     use super::*;
     use crate::types::DetTid;
 
-    fn fixture() -> (Config, ThreadState<()>, Observations) {
+    fn fixture() -> (Config, ThreadState<crate::SeededMode>, Observations) {
         let cfg = Config {
             max_timeslice: NonZeroU64::new(200_000_000),
             ..Default::default()
         };
-        let mut thread = ThreadState::new(DetTid::from_raw(3), &cfg, ());
+        let mut thread = ThreadState::<crate::SeededMode>::new(DetTid::from_raw(3), &cfg, ());
         thread.next_timeslice(&cfg);
         let observations = Observations::new(&thread, 0);
         (cfg, thread, observations)
@@ -402,19 +495,19 @@ mod tests {
         let cfg = Config::default();
         let parent = DetTid::from_raw(3);
         let child = DetTid::from_raw(4);
-        let mut shared = ThreadState::new(child, &cfg, ());
+        let mut shared = ThreadState::<crate::SeededMode>::new(child, &cfg, ());
         shared.mm_id = MmId::for_clone(MmId::initial(parent), child, true);
-        let mut copied = ThreadState::new(child, &cfg, ());
+        let mut copied = ThreadState::<crate::SeededMode>::new(child, &cfg, ());
         copied.mm_id = MmId::for_clone(MmId::initial(parent), child, false);
         let mut a = Observations::new(&shared, 0);
         let mut b = Observations::new(&copied, 0);
         a.callback(&shared, Entry::Cpuid, Phase::Prehook).unwrap();
         b.callback(&copied, Entry::Cpuid, Phase::Prehook).unwrap();
-        let a = a
+        let a = *a
             .close_slice(&mut shared, &cfg, false, None)
             .unwrap()
             .boundary;
-        let b = b
+        let b = *b
             .close_slice(&mut copied, &cfg, false, None)
             .unwrap()
             .boundary;
@@ -461,11 +554,11 @@ mod tests {
         observed
             .syscall(&thread, Sysno::write, Phase::Prehook)
             .unwrap();
-        let first = observed
+        let first = *observed
             .close_slice(&mut thread, &cfg, false, None)
             .unwrap()
             .boundary;
-        let second = observed
+        let second = *observed
             .close_slice(&mut thread, &cfg, false, None)
             .unwrap()
             .boundary;
@@ -481,7 +574,7 @@ mod tests {
         observed
             .syscall(&thread, Sysno::write, Phase::Prehook)
             .unwrap();
-        let third = observed
+        let third = *observed
             .close_slice(&mut thread, &cfg, false, None)
             .unwrap()
             .boundary;
@@ -573,12 +666,12 @@ mod tests {
         #[cfg(not(target_arch = "x86_64"))]
         let sysno = Sysno::ppoll;
         observed.syscall(&thread, sysno, Phase::Prehook).unwrap();
-        let mut recorded_thread = ThreadState::new(thread.dettid, &config, ());
+        let mut recorded_thread = ThreadState::<crate::SeededMode>::new(thread.dettid, &config, ());
         let mut recorded = observed.clone();
         recorded
             .syscall(&recorded_thread, sysno, Phase::Posthook)
             .unwrap();
-        let marker = recorded
+        let marker = *recorded
             .close_slice(&mut recorded_thread, &config, false, None)
             .unwrap()
             .boundary;
@@ -629,8 +722,8 @@ mod tests {
             .syscall(&thread, Sysno::sched_yield, Phase::Prehook)
             .unwrap();
         let mut copy = observed.clone();
-        let mut record_thread = ThreadState::new(thread.dettid, &config, ());
-        let marker = copy
+        let mut record_thread = ThreadState::<crate::SeededMode>::new(thread.dettid, &config, ());
+        let marker = *copy
             .close_slice(&mut record_thread, &config, true, None)
             .unwrap()
             .boundary;
@@ -659,10 +752,10 @@ mod tests {
             .callback(&thread, Entry::NoRcbTimer, Phase::Prehook)
             .unwrap();
         let mut copy = observed.clone();
-        let mut record_thread = ThreadState::new(thread.dettid, &config, ());
+        let mut record_thread = ThreadState::<crate::SeededMode>::new(thread.dettid, &config, ());
         copy.publish(&record_thread, Entry::NoRcbTimer, Phase::TimerMaximum)
             .unwrap();
-        let marker = copy
+        let marker = *copy
             .close_slice(&mut record_thread, &config, false, None)
             .unwrap()
             .boundary;

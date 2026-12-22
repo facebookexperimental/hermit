@@ -1499,6 +1499,10 @@ mod tests {
             "chaos-timed-wait-spread",
             &["--chaos-timed-wait-spread=2.5"],
         ),
+        (
+            "chaos-passover-bound",
+            &["--chaos", "--chaos-passover-bound=8"],
+        ),
         ("record-preemptions", &["--record-preemptions"]),
         (
             "strict-schedule-boundaries",
@@ -1514,6 +1518,19 @@ mod tests {
         (
             "replay-preemptions-from",
             &["--replay-preemptions-from=/tmp/r.json"],
+        ),
+        ("choice-tape", &["--chaos", "--choice-tape=/tmp/t.bin"]),
+        (
+            "choice-controller",
+            &["--chaos", "--choice-controller=/tmp/c.sock"],
+        ),
+        (
+            "choice-record",
+            &[
+                "--chaos",
+                "--choice-tape=/tmp/t.bin",
+                "--choice-record=/tmp/c.jsonl",
+            ],
         ),
         (
             "replay-schedule-from",
@@ -1652,6 +1669,14 @@ mod tests {
         ("scheduler-turn-cost", &["--scheduler-turn-cost=10000"]),
         ("cap-preemption-charge", &["--cap-preemption-charge"]),
         ("virtual-timeout", &["--virtual-timeout=1000"]),
+        (
+            "release-barrier-sleep-limit",
+            &["--release-barrier-sleep-limit=1500ms"],
+        ),
+        (
+            "release-barrier-backstop",
+            &["--release-barrier-backstop=700s"],
+        ),
         ("sigint-instakill", &["--sigint-instakill"]),
         ("warn-non-zero-binds", &["--warn-non-zero-binds"]),
         ("sched-heuristic", &["--sched-heuristic=random"]),
@@ -1678,6 +1703,7 @@ mod tests {
         ("sysinfo-uptime-offset", &["--sysinfo-uptime-offset=60"]),
         ("memory", &["--memory=2GB"]),
         ("virtual-cpus", &["--virtual-cpus=4"]),
+        ("kernel-release", &["--kernel-release=6.8.0-31-generic"]),
         ("proc", &["--proc=standard"]),
         (
             "interrupt-at",
@@ -1714,11 +1740,21 @@ mod tests {
         ("replay-networking", &["--replay-networking=/tmp/old.trace"]),
         ("namespace-only", &["--lite"]),
         ("no-namespace", &["--core-only"]),
+        ("real-root-no-userns", &["--real-root-no-userns"]),
         ("pid-base", &["--no-namespace", "--pid-base=4000"]),
         ("strace-only", &["--strace-only"]),
         ("tmp", &["--tmp=/tmp/guest tmp"]),
         ("image", &["--image=docker.io/library/busybox@sha256:00"]),
         ("audit", &["--audit=/tmp/audit record"]),
+        // INTERNAL (`hermit reproduce`'s rerun): saved as given, like any
+        // option; a step record's `inputs` leave it out.
+        (
+            "audit-expect-image",
+            &[
+                "--audit=/tmp/audit record",
+                r#"--audit-expect-image={"source":"oci-dir","identity":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","manifest_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+            ],
+        ),
         ("seed-from", &["--seed-from=Args"]),
         (
             "chaos-seeded-timeslice",

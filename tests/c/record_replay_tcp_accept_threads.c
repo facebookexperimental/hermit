@@ -46,7 +46,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-enum { CONNECTIONS = 20, OPENS = 2000 };
+/* Score 2026-12-17: primary power 129/200 at 200 vs 126/200 at 2000, wider 95% interval to -8.5 points, only 1.5 above the sealed -10; weight 18/20 within 22 CPU-s, max 23.454 CPU-s, local debug, not a CI verdict. */
+enum { CONNECTIONS = 20, OPENS = 200 };
 
 static void* open_and_close(void* arg) {
   (void)arg;

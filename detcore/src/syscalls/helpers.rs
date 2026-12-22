@@ -31,11 +31,12 @@ use reverie::syscalls::WaitPidFlag;
 
 use crate::fd::FdType;
 use crate::fd::ReceiveTimeout;
-use crate::record_or_replay::RecordOrReplay;
 use crate::resources::ExternalOpId;
 use crate::resources::Permission;
 use crate::resources::ResourceID;
 use crate::resources::Resources;
+use crate::resources::SignalWakeContract;
+use crate::run_mode::RunMode;
 use crate::syscalls::entry_import::Displaced;
 use crate::syscalls::entry_import::EntryImport;
 use crate::syscalls::threads::BlockedWaitSignalError;
@@ -64,8 +65,9 @@ use crate::types::LogicalTime;
 use crate::types::OpenFileId;
 use crate::types::SchedEvent;
 use crate::types::SyscallPhase;
+use crate::r#unsafe::GuestCopies;
 
-impl<T: RecordOrReplay> Detcore<T> {
+impl<T: RunMode> Detcore<T> {
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(#2373)
     /// Apply the established unsupported-syscall refusal policy to a *supported*
@@ -455,6 +457,13 @@ impl<T: RecordOrReplay> Detcore<T> {
             Detcore::<T>::passes_descriptors_out_outside_the_turn(guest, call);
             resource_request(guest, rsrcs).await;
         }
+        // The grant took this thread out of the run's sequence: until its
+        // continuation's grant below it holds no turn, and a controlled run
+        // refuses a scheduling choice it asks for by name.
+        crate::choice::SchedulingChoices::leave_turn(
+            &mut guest.thread_state_mut().choices,
+            crate::choice::OffTurn::BackgroundedCall,
+        );
         after_grant(guest);
         // Race probes (docs/RACE_PROBES.md) may delay the call or its rejoin;
         // both are host timing this protocol already treats as nondeterministic.
@@ -499,6 +508,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
             resource_request(guest, rsrcs).await;
         }
+        crate::choice::SchedulingChoices::rejoin_turn(&mut guest.thread_state_mut().choices);
         if native_returned && let Some(access) = input_access {
             // Synchronous retirement, before any subsequent yield or RPC.
             access.readmitted()?;
@@ -774,18 +784,6 @@ impl<T: RecordOrReplay> Detcore<T> {
             // signal ends its wait with the restart errno as `n_tty_read`
             // ends it.
             let immediate_expiry = matches!(socket_timeout, Some(ReceiveTimeout::Immediate));
-            // While recording, this deadline is virtual but the guest's clock
-            // is the host's, so a wait that reaches it refuses the recording
-            // instead of failing at a time that could be early on the guest's
-            // clock (`refuses_reached_socket_timeouts`).
-            // An immediate timeout waits for nothing and keeps its result.
-            let at_deadline = if self.refuses_reached_socket_timeouts()
-                && matches!(socket_timeout, Some(ReceiveTimeout::After(_)))
-            {
-                AtDeadline::RefuseRecording
-            } else {
-                AtDeadline::Expire
-            };
             let maybe_timeout = match socket_timeout {
                 Some(ReceiveTimeout::After(duration)) => {
                     Some((thread_observe_time(guest).await + duration, Err(expiry)))
@@ -795,6 +793,38 @@ impl<T: RecordOrReplay> Detcore<T> {
                 }
                 _ => None,
             };
+            // Under `hermit record` with real time, a socket timeout also
+            // carries a host deadline on every attempt's request, made once
+            // here from one recorded read; an immediate timeout ends inline
+            // and files none. The sequence counts this thread's polling
+            // waits, on both sides alike, so replay checks the same wait. A
+            // signal that stops the read ends the call as an interrupted
+            // arming read maps the wait's own interrupt errno, Linux's
+            // `sock_intr_errno` of the timeout (`socket_timeout_interrupt_errno`).
+            if let Some(ReceiveTimeout::After(duration)) = socket_timeout
+                && self.timed_waits_on_host_clock()
+                && let Some((virtual_deadline, _)) = maybe_timeout
+            {
+                let thread_state = guest.thread_state_mut();
+                thread_state.host_poll_seq += 1;
+                let seq = thread_state.host_poll_seq;
+                let restart =
+                    socket_timeout_interrupt_errno(call.signal_interrupt_errno(), socket_timeout);
+                rsrc.host_deadline = Some(
+                    self.recorded_host_monotonic_ns_arming(
+                        guest,
+                        crate::scheduler::expiry_log::ExpiryKind::Socket,
+                        restart,
+                    )
+                    .await?
+                    .saturating_add(u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)),
+                );
+                rsrc.host_poll = Some(crate::resources::HostPollSpec {
+                    kind: crate::scheduler::expiry_log::ExpiryKind::Socket,
+                    seq,
+                    virtual_deadline,
+                });
+            }
             let result = retry_nonblocking_syscall_helper(
                 guest,
                 call,
@@ -803,7 +833,6 @@ impl<T: RecordOrReplay> Detcore<T> {
                 subtool,
                 entry_interrupt_errno,
                 immediate_expiry,
-                at_deadline,
             )
             .await;
             end_pty_read(guest).await;
@@ -969,7 +998,9 @@ impl<T: RecordOrReplay> Detcore<T> {
                 };
                 call.len()
             ];
-            guest.memory().read_values(iov_addr, &mut raw_iovecs)?;
+            guest
+                .memory()
+                .read_plain_values(iov_addr, &mut raw_iovecs)?;
             raw_iovecs
                 .into_iter()
                 .map(|iovec| (iovec.iov_base as usize, iovec.iov_len))
@@ -1643,8 +1674,11 @@ impl<T: RecordOrReplay> Detcore<T> {
             .unwrap_or_else(|error| panic!("failed to map atomic writev scratch: {error}"));
         let mapped = usize::try_from(mapped)
             .unwrap_or_else(|_| panic!("atomic writev scratch mmap returned {mapped}"));
-        let scratch_iov = Addr::<libc::iovec>::from_raw(mapped)
+        // The scratch page is this tool's own private anonymous mapping, writable from the
+        // start, so its address is built as `AddrMut` rather than converted with `into_mut`.
+        let scratch_iov_mut = AddrMut::<libc::iovec>::from_raw(mapped)
             .unwrap_or_else(|| panic!("atomic writev scratch mmap returned a null address"));
+        let scratch_iov: Addr<libc::iovec> = scratch_iov_mut.into();
         let mapping_addr: Addr<libc::c_void> = scratch_iov.cast();
         let write_result = {
             let raw_iovecs: Vec<libc::iovec> = iovecs
@@ -1654,10 +1688,9 @@ impl<T: RecordOrReplay> Detcore<T> {
                     iov_len: *length,
                 })
                 .collect();
-            // SAFETY: the injected anonymous mapping is exclusively owned scratch space.
             guest
                 .memory()
-                .write_values(unsafe { scratch_iov.into_mut() }, &raw_iovecs)
+                .write_plain_values(scratch_iov_mut, &raw_iovecs)
         };
         if let Err(write_error) = write_result {
             guest
@@ -1749,7 +1782,7 @@ pub enum IOAction {
 /// kernel's authority over the syscall result rather than exposing this advisory lookup error.
 pub fn ioaction_based_on_fd_status<
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
     C: NonblockableSyscall + Into<Syscall>,
 >(
     guest: &mut G,
@@ -1783,7 +1816,7 @@ pub fn ioaction_based_on_fd_status<
 /// [`ioaction_based_on_fd_status`] for the descriptor `fd` alone, before any
 /// flag of the call itself, for a caller whose call does not implement
 /// [`NonblockableSyscall`].
-pub(crate) fn ioaction_based_on_fd<G: Guest<Detcore<T>>, T: RecordOrReplay>(
+pub(crate) fn ioaction_based_on_fd<G: Guest<Detcore<T>>, T: RunMode>(
     guest: &mut G,
     fd: i32,
 ) -> Result<IOAction, Errno> {
@@ -1830,7 +1863,7 @@ fn ioaction_for_fd_status(fd: i32, virt: bool, phys: bool, flags_forbid_waiting:
 /// the read family waits for outside input this way; a positioned
 /// `preadv2` of a pty end still announces and then fails with the
 /// kernel's `ESPIPE` without waiting.
-pub(crate) fn inherited_read_must_announce_blocking<G: Guest<Detcore<T>>, T: RecordOrReplay>(
+pub(crate) fn inherited_read_must_announce_blocking<G: Guest<Detcore<T>>, T: RunMode>(
     guest: &G,
     call: Syscall,
 ) -> bool {
@@ -1881,7 +1914,7 @@ pub(crate) fn inherited_read_must_announce_blocking<G: Guest<Detcore<T>>, T: Rec
 ///
 /// Syscalls whose fd is not directly extractable (e.g. poll/ppoll, which carry a
 /// pointer to an fd array) return false and keep their existing handling.
-pub fn syscall_targets_internal_fd<G: Guest<Detcore<T>>, T: RecordOrReplay>(
+pub fn syscall_targets_internal_fd<G: Guest<Detcore<T>>, T: RunMode>(
     guest: &mut G,
     call: Syscall,
 ) -> bool {
@@ -1916,7 +1949,7 @@ pub fn syscall_targets_internal_fd<G: Guest<Detcore<T>>, T: RecordOrReplay>(
 /// It feeds only `Resources::polls_guest_state_only`, never the record/replay
 /// routing `syscall_targets_internal_fd` decides. An epoll wait's descriptor
 /// is its set, which this does not track.
-fn syscall_targets_guest_held_fd<G: Guest<Detcore<T>>, T: RecordOrReplay>(
+fn syscall_targets_guest_held_fd<G: Guest<Detcore<T>>, T: RunMode>(
     guest: &mut G,
     call: Syscall,
 ) -> bool {
@@ -1946,7 +1979,7 @@ fn syscall_targets_guest_held_fd<G: Guest<Detcore<T>>, T: RecordOrReplay>(
 /// Other internal descriptors retain their existing readiness classification.
 /// In particular, this does not repair guest-only claims for pipes exported
 /// through SCM_RIGHTS or received from outside the guest.
-fn single_fd_poll_readiness<G: Guest<Detcore<T>>, T: RecordOrReplay>(
+fn single_fd_poll_readiness<G: Guest<Detcore<T>>, T: RunMode>(
     guest: &mut G,
     call: Syscall,
     internal_fd: bool,
@@ -1975,7 +2008,7 @@ const GUEST_HELD_POLL_MAX_FDS: usize = 1024;
 /// not guest-held, which keeps the call's classification as it was. It feeds
 /// only `Resources::polls_guest_state_only`. Record/replay retains its prior
 /// classification and does not use these new guest-held marks.
-pub(crate) fn poll_targets_guest_held<G: Guest<Detcore<T>>, T: RecordOrReplay>(
+pub(crate) fn poll_targets_guest_held<G: Guest<Detcore<T>>, T: RunMode>(
     guest: &mut G,
     fds: Option<usize>,
     nfds: usize,
@@ -2000,6 +2033,55 @@ pub(crate) fn poll_targets_guest_held<G: Guest<Detcore<T>>, T: RecordOrReplay>(
         })
 }
 
+/// Whether `call` still names the zero-descriptor poll operands B0 may
+/// preserve on a refresh: a `poll` or unmasked `ppoll` whose normalized
+/// descriptor count is zero. This decides operands only; eligibility's
+/// timeout and record/replay terms belong to the dispatcher below.
+fn no_descriptor_poll_operands(call: Syscall) -> bool {
+    match call {
+        #[cfg(target_arch = "x86_64")]
+        Syscall::Poll(call) => poll_nfds(call.nfds()) == 0,
+        Syscall::Ppoll(call) => call.sigmask().is_none() && poll_nfds(call.nfds()) == 0,
+        _ => false,
+    }
+}
+
+/// B0 classification: whether `call` is a finite `poll` or unmasked
+/// `ppoll` whose normalized descriptor count is zero, so no descriptor
+/// readiness can change between its attempts and only its deadline or a
+/// signal can end the wait. The dispatcher
+/// (`retry_nonblocking_syscall_with_timeout`) is the single authority
+/// for the B0 tag (`poll_has_no_descriptors`, with
+/// `polls_guest_state_only` and never `relies_on_guest_held_marks`),
+/// from the handler's original absolute timeout. It revokes only
+/// authority an earlier B0 classification owned: a request whose tag is
+/// already false keeps any independently supplied guest-held authority
+/// when this call is ineligible. A later timerfd republication of the
+/// stamped `poll_deadline` is never an input, so an infinite or
+/// saturated syscall timeout cannot become eligible because a timerfd
+/// made the scheduling deadline finite.
+pub(crate) fn classify_no_descriptor_poll(
+    call: Syscall,
+    resources: &mut Resources,
+    maybe_timeout: Option<LogicalTime>,
+    recordreplay_modes: bool,
+) {
+    if resources.poll_has_no_descriptors {
+        resources.poll_has_no_descriptors = false;
+        resources.polls_guest_state_only = false;
+        resources.relies_on_guest_held_marks = false;
+    }
+    let eligible = !recordreplay_modes
+        && maybe_timeout.is_some_and(|deadline| !deadline.is_indefinite())
+        && resources.blocked_signal_mask.is_none()
+        && no_descriptor_poll_operands(call);
+    resources.poll_has_no_descriptors = eligible;
+    if eligible {
+        resources.polls_guest_state_only = true;
+        resources.relies_on_guest_held_marks = false;
+    }
+}
+
 /// Refresh only descriptor-based idle-poll authority, independently of the
 /// syscall's record/replay routing. In plain runs, pipes and socketpairs also
 /// rely on the guest-held mark: SCM export revokes that authority for queued
@@ -2008,11 +2090,37 @@ pub(crate) fn poll_targets_guest_held<G: Guest<Detcore<T>>, T: RecordOrReplay>(
 /// retry, for its existing FIFO-open decisions. It does not enable the new
 /// idle-poller jumps.
 /// Non-FD primitives retain the proof supplied by their own handlers.
-pub(crate) fn refresh_guest_poll_state<G: Guest<Detcore<T>>, T: RecordOrReplay>(
+pub(crate) fn refresh_guest_poll_state<G: Guest<Detcore<T>>, T: RunMode>(
     guest: &mut G,
     call: Syscall,
     resources: &mut Resources,
 ) {
+    // A no-descriptor poll's classification was decided once, by the
+    // dispatcher, from the call's original timeout
+    // (`classify_no_descriptor_poll`). Preserve it only while this call
+    // still names those operands, with the exact B0 triple and no
+    // blocked-mask staging: re-deriving from the stamped deadline here
+    // would let a timerfd republication create or revoke eligibility
+    // the dispatcher never granted. Any other tagged request is stale
+    // reuse, so its complete B0-derived authority is revoked before the
+    // descriptor classification below runs. Record/replay never grants
+    // the tag, so a tagged request there is stale in the same way.
+    if resources.poll_has_no_descriptors {
+        let still_classified = !guest.config().recordreplay_modes
+            && resources.polls_guest_state_only
+            && !resources.relies_on_guest_held_marks
+            && resources.blocked_signal_mask.is_none()
+            && no_descriptor_poll_operands(call);
+        if still_classified {
+            return;
+        }
+        resources.poll_has_no_descriptors = false;
+        resources.polls_guest_state_only = false;
+        resources.relies_on_guest_held_marks = false;
+        if guest.config().recordreplay_modes {
+            return;
+        }
+    }
     if guest.config().recordreplay_modes {
         resources.relies_on_guest_held_marks = false;
         return;
@@ -2085,7 +2193,7 @@ enum GuestHeldPollTargets {
 impl GuestHeldPollProof {
     pub(crate) fn capture<T, G>(guest: &mut G, call: Syscall, resources: &mut Resources) -> Self
     where
-        T: RecordOrReplay,
+        T: RunMode,
         G: Guest<Detcore<T>>,
     {
         let targets = resources
@@ -2107,7 +2215,7 @@ impl GuestHeldPollProof {
 
     pub(crate) fn revalidate<T, G>(&mut self, guest: &mut G, resources: &mut Resources)
     where
-        T: RecordOrReplay,
+        T: RunMode,
         G: Guest<Detcore<T>>,
     {
         if self.targets.is_some() && Self::read_targets(guest, self.call) != self.targets {
@@ -2127,11 +2235,12 @@ impl GuestHeldPollProof {
     fn clear(resources: &mut Resources) {
         resources.polls_guest_state_only = false;
         resources.relies_on_guest_held_marks = false;
+        resources.poll_has_no_descriptors = false;
     }
 
     fn identity<T, G>(guest: &mut G, fd: i32) -> Option<OpenFileId>
     where
-        T: RecordOrReplay,
+        T: RunMode,
         G: Guest<Detcore<T>>,
     {
         guest
@@ -2145,7 +2254,7 @@ impl GuestHeldPollProof {
 
     fn read_targets<T, G>(guest: &mut G, call: Syscall) -> Option<GuestHeldPollTargets>
     where
-        T: RecordOrReplay,
+        T: RunMode,
         G: Guest<Detcore<T>>,
     {
         let (address, nfds) = match call {
@@ -2193,7 +2302,7 @@ impl GuestHeldPollProof {
 
 /// Whether descriptor `fd` is a named FIFO that joined internal polling
 /// (`Resources::polls_a_named_fifo`).
-fn is_named_fifo<G: Guest<Detcore<T>>, T: RecordOrReplay>(guest: &mut G, fd: i32) -> bool {
+fn is_named_fifo<G: Guest<Detcore<T>>, T: RunMode>(guest: &mut G, fd: i32) -> bool {
     guest
         .thread_state()
         .with_detfd(fd, |detfd| detfd.is_named_fifo())
@@ -2206,7 +2315,7 @@ fn is_named_fifo<G: Guest<Detcore<T>>, T: RecordOrReplay>(guest: &mut G, fd: i32
 /// (`Resources::private_sigchld_decides`; R2b-2 stage 3,
 /// https://github.com/rrnewton/hermit/issues/4273). A socket read keeps
 /// holding it (rev4 1e).
-fn reads_a_pipe<G: Guest<Detcore<T>>, T: RecordOrReplay>(guest: &mut G, call: Syscall) -> bool {
+fn reads_a_pipe<G: Guest<Detcore<T>>, T: RunMode>(guest: &mut G, call: Syscall) -> bool {
     matches!(call, Syscall::Read(_) | Syscall::Readv(_))
         && get_fd(call).is_some_and(|fd| {
             guest
@@ -2219,10 +2328,7 @@ fn reads_a_pipe<G: Guest<Detcore<T>>, T: RecordOrReplay>(guest: &mut G, call: Sy
 /// Does `call` read a descriptor Detcore records as a signalfd
 /// (`Resources::reads_signalfd`)? Only `read`, `readv` and `preadv2` at the
 /// current offset can: a positioned read of a signalfd fails with ESPIPE.
-fn call_reads_signalfd<G: Guest<Detcore<T>>, T: RecordOrReplay>(
-    guest: &mut G,
-    call: Syscall,
-) -> bool {
+fn call_reads_signalfd<G: Guest<Detcore<T>>, T: RunMode>(guest: &mut G, call: Syscall) -> bool {
     let fd = match call {
         Syscall::Read(c) => c.fd(),
         Syscall::Readv(c) => c.fd(),
@@ -2258,7 +2364,7 @@ fn read_family_fd(call: Syscall) -> Option<i32> {
 /// descriptor is not assumed to be served from the log. `recvmmsg` and `sendmmsg` are
 /// recorded by neither recorder nor replayer (on an accepted connection record/replay
 /// refuses them, see `refuse_log_served_mmsg`).
-fn replay_serves_socket_call_from_log<G: Guest<Detcore<T>>, T: RecordOrReplay>(
+fn replay_serves_socket_call_from_log<G: Guest<Detcore<T>>, T: RunMode>(
     guest: &mut G,
     call: Syscall,
 ) -> bool {
@@ -2298,7 +2404,7 @@ fn replay_serves_blocking_call_from_log(call: Syscall) -> bool {
 /// That is a socket Detcore created with `socket(2)` or `accept(2)`, but not a
 /// socketpair endpoint: replay recreates a socketpair, and its operations run
 /// live.
-fn is_log_served_socket<G: Guest<Detcore<T>>, T: RecordOrReplay>(guest: &mut G, fd: i32) -> bool {
+fn is_log_served_socket<G: Guest<Detcore<T>>, T: RunMode>(guest: &mut G, fd: i32) -> bool {
     guest
         .thread_state()
         .with_detfd(fd, |detfd| {
@@ -2311,7 +2417,7 @@ fn is_log_served_socket<G: Guest<Detcore<T>>, T: RecordOrReplay>(guest: &mut G, 
 /// replay keep such a connection only in the log, and replay stands in an
 /// eventfd for it, so an operation that runs live during replay meets that
 /// eventfd rather than a connected socket.
-pub(crate) fn is_accepted_connection<G: Guest<Detcore<T>>, T: RecordOrReplay>(
+pub(crate) fn is_accepted_connection<G: Guest<Detcore<T>>, T: RunMode>(
     guest: &mut G,
     fd: i32,
 ) -> bool {
@@ -2460,7 +2566,7 @@ pub trait NonblockableSyscall: SyscallInfo {
     /// setting a zero timeout, and sometimes it means something else.
     ///
     /// This may need to stack allocate, so it returns a StackGuard.
-    async fn into_nonblocking<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    async fn into_nonblocking<T: RunMode, G: Guest<Detcore<T>>>(
         self,
         guest: &mut G,
     ) -> (Self, Option<<G::Stack as Stack>::StackGuard>);
@@ -2573,6 +2679,7 @@ fn pipe_writev_resources(
     resources.insert(ResourceID::InternalIOPolling, Permission::W);
     resources.fyi(call.name());
     resources.set_signal_interrupt_errno(call.signal_interrupt_errno());
+    resources.set_signal_wake_contract(SignalWakeContract::Restartable);
     // Polls with every ordinary signal blocked and checks the target's
     // disposition itself after a `Signaled` wake, so the scheduler's drain
     // must not filter by the kernel mask (`execute_blocking_pipe_writev`).
@@ -2585,7 +2692,7 @@ fn pipe_writev_resources(
 #[cfg(target_arch = "x86_64")]
 #[async_trait]
 impl NonblockableSyscall for reverie::syscalls::Poll {
-    async fn into_nonblocking<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    async fn into_nonblocking<T: RunMode, G: Guest<Detcore<T>>>(
         self,
         _guest: &mut G,
     ) -> (Self, Option<<G::Stack as Stack>::StackGuard>) {
@@ -2628,7 +2735,7 @@ impl TimeoutableSyscall for reverie::syscalls::Poll {
 
 #[async_trait]
 impl NonblockableSyscall for reverie::syscalls::Ppoll {
-    async fn into_nonblocking<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    async fn into_nonblocking<T: RunMode, G: Guest<Detcore<T>>>(
         self,
         guest: &mut G,
     ) -> (Self, Option<<G::Stack as Stack>::StackGuard>) {
@@ -2658,7 +2765,7 @@ impl TimeoutableSyscall for reverie::syscalls::Ppoll {
 #[cfg(target_arch = "x86_64")]
 #[async_trait]
 impl NonblockableSyscall for reverie::syscalls::EpollWait {
-    async fn into_nonblocking<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    async fn into_nonblocking<T: RunMode, G: Guest<Detcore<T>>>(
         self,
         _guest: &mut G,
     ) -> (Self, Option<<G::Stack as Stack>::StackGuard>) {
@@ -2689,7 +2796,7 @@ impl TimeoutableSyscall for reverie::syscalls::EpollWait {
 // return.
 #[async_trait]
 impl NonblockableSyscall for reverie::syscalls::EpollPwait {
-    async fn into_nonblocking<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    async fn into_nonblocking<T: RunMode, G: Guest<Detcore<T>>>(
         self,
         _guest: &mut G,
     ) -> (Self, Option<<G::Stack as Stack>::StackGuard>) {
@@ -2719,7 +2826,7 @@ pub(crate) async fn take_outcome<T, G>(
     after: Option<(u64, u64)>,
 ) -> crate::scheduler::posix_timer_coalesce::TakeOutcome
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     use crate::scheduler::discarded_at_send::DiscardedSignalAnswer;
@@ -2740,7 +2847,7 @@ where
     }
 }
 
-async fn zero_timespec<'stack, T: RecordOrReplay, G: Guest<Detcore<T>>>(
+async fn zero_timespec<'stack, T: RunMode, G: Guest<Detcore<T>>>(
     guest: &mut G,
 ) -> (Addr<'stack, Timespec>, <G::Stack as Stack>::StackGuard) {
     let mut stack = guest.stack().await;
@@ -2755,7 +2862,7 @@ async fn zero_timespec<'stack, T: RecordOrReplay, G: Guest<Detcore<T>>>(
 
 #[async_trait]
 impl NonblockableSyscall for reverie::syscalls::Wait4 {
-    async fn into_nonblocking<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    async fn into_nonblocking<T: RunMode, G: Guest<Detcore<T>>>(
         self,
         _guest: &mut G,
     ) -> (Self, Option<<G::Stack as Stack>::StackGuard>) {
@@ -2777,7 +2884,7 @@ impl NonblockableSyscall for reverie::syscalls::Wait4 {
 #[async_trait]
 /// Used only for FUTEX_WAIT
 impl NonblockableSyscall for reverie::syscalls::Futex {
-    async fn into_nonblocking<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    async fn into_nonblocking<T: RunMode, G: Guest<Detcore<T>>>(
         self,
         guest: &mut G,
     ) -> (Self, Option<<G::Stack as Stack>::StackGuard>) {
@@ -2842,7 +2949,7 @@ impl TimeoutableSyscall for reverie::syscalls::Futex {
 
 #[async_trait]
 impl NonblockableSyscall for reverie::syscalls::RtSigtimedwait {
-    async fn into_nonblocking<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    async fn into_nonblocking<T: RunMode, G: Guest<Detcore<T>>>(
         self,
         guest: &mut G,
     ) -> (Self, Option<<G::Stack as Stack>::StackGuard>) {
@@ -2882,7 +2989,7 @@ impl TimeoutableSyscall for reverie::syscalls::RtSigtimedwait {
 /// ONLY for sockets and pipes.
 #[async_trait]
 impl NonblockableSyscall for reverie::syscalls::Read {
-    async fn into_nonblocking<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    async fn into_nonblocking<T: RunMode, G: Guest<Detcore<T>>>(
         self,
         guest: &mut G,
     ) -> (Self, Option<<G::Stack as Stack>::StackGuard>) {
@@ -2904,7 +3011,7 @@ impl NonblockableSyscall for reverie::syscalls::Read {
 /// ONLY for sockets and pipes.
 #[async_trait]
 impl NonblockableSyscall for reverie::syscalls::Write {
-    async fn into_nonblocking<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    async fn into_nonblocking<T: RunMode, G: Guest<Detcore<T>>>(
         self,
         guest: &mut G,
     ) -> (Self, Option<<G::Stack as Stack>::StackGuard>) {
@@ -2923,7 +3030,7 @@ impl NonblockableSyscall for reverie::syscalls::Write {
 /// Vectored reads have the same blocking behavior as scalar reads on pipes and sockets.
 #[async_trait]
 impl NonblockableSyscall for reverie::syscalls::Readv {
-    async fn into_nonblocking<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    async fn into_nonblocking<T: RunMode, G: Guest<Detcore<T>>>(
         self,
         guest: &mut G,
     ) -> (Self, Option<<G::Stack as Stack>::StackGuard>) {
@@ -2944,7 +3051,7 @@ impl NonblockableSyscall for reverie::syscalls::Readv {
 /// waiting on a file the guest left blocking.
 #[async_trait]
 impl NonblockableSyscall for reverie::syscalls::Preadv2 {
-    async fn into_nonblocking<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    async fn into_nonblocking<T: RunMode, G: Guest<Detcore<T>>>(
         self,
         guest: &mut G,
     ) -> (Self, Option<<G::Stack as Stack>::StackGuard>) {
@@ -2965,7 +3072,7 @@ impl NonblockableSyscall for reverie::syscalls::Preadv2 {
 /// call itself from waiting on a file the guest left blocking.
 #[async_trait]
 impl NonblockableSyscall for reverie::syscalls::Pwritev2 {
-    async fn into_nonblocking<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    async fn into_nonblocking<T: RunMode, G: Guest<Detcore<T>>>(
         self,
         guest: &mut G,
     ) -> (Self, Option<<G::Stack as Stack>::StackGuard>) {
@@ -2986,7 +3093,7 @@ impl NonblockableSyscall for reverie::syscalls::Pwritev2 {
 /// Vectored writes have the same blocking behavior as scalar writes on pipes and sockets.
 #[async_trait]
 impl NonblockableSyscall for reverie::syscalls::Writev {
-    async fn into_nonblocking<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    async fn into_nonblocking<T: RunMode, G: Guest<Detcore<T>>>(
         self,
         guest: &mut G,
     ) -> (Self, Option<<G::Stack as Stack>::StackGuard>) {
@@ -3007,7 +3114,7 @@ fn has_msg_dontwait(flags: u32) -> bool {
 /// A common helper shared among several network syscalls.
 /// We can't actually CONVERT these syscalls into nonblocking, but we can assert that they are by
 /// checking the status of their file descriptor.
-fn network_comm_syscall<T: RecordOrReplay, G: Guest<Detcore<T>>, C: SyscallInfo + Into<Syscall>>(
+fn network_comm_syscall<T: RunMode, G: Guest<Detcore<T>>, C: SyscallInfo + Into<Syscall>>(
     call: C,
     guest: &mut G,
 ) -> (C, Option<<G::Stack as Stack>::StackGuard>) {
@@ -3032,7 +3139,7 @@ fn network_comm_syscall<T: RecordOrReplay, G: Guest<Detcore<T>>, C: SyscallInfo 
 
 #[async_trait]
 impl NonblockableSyscall for reverie::syscalls::Accept4 {
-    async fn into_nonblocking<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    async fn into_nonblocking<T: RunMode, G: Guest<Detcore<T>>>(
         self,
         guest: &mut G,
     ) -> (Self, Option<<G::Stack as Stack>::StackGuard>) {
@@ -3056,7 +3163,7 @@ impl TimeoutableSyscall for reverie::syscalls::Accept4 {
 
 #[async_trait]
 impl NonblockableSyscall for reverie::syscalls::Recvfrom {
-    async fn into_nonblocking<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    async fn into_nonblocking<T: RunMode, G: Guest<Detcore<T>>>(
         self,
         guest: &mut G,
     ) -> (Self, Option<<G::Stack as Stack>::StackGuard>) {
@@ -3082,7 +3189,7 @@ impl NonblockableSyscall for reverie::syscalls::Recvfrom {
 
 #[async_trait]
 impl NonblockableSyscall for reverie::syscalls::Recvmsg {
-    async fn into_nonblocking<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    async fn into_nonblocking<T: RunMode, G: Guest<Detcore<T>>>(
         self,
         guest: &mut G,
     ) -> (Self, Option<<G::Stack as Stack>::StackGuard>) {
@@ -3123,7 +3230,7 @@ impl NonblockableSyscall for reverie::syscalls::Recvmmsg {
     // writeback and partial-count differences predate the socket
     // deadlines and are tracked separately (see the diff that added
     // this comment).
-    async fn into_nonblocking<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    async fn into_nonblocking<T: RunMode, G: Guest<Detcore<T>>>(
         self,
         guest: &mut G,
     ) -> (Self, Option<<G::Stack as Stack>::StackGuard>) {
@@ -3152,7 +3259,7 @@ impl NonblockableSyscall for reverie::syscalls::Recvmmsg {
 
 #[async_trait]
 impl NonblockableSyscall for reverie::syscalls::Sendto {
-    async fn into_nonblocking<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    async fn into_nonblocking<T: RunMode, G: Guest<Detcore<T>>>(
         self,
         guest: &mut G,
     ) -> (Self, Option<<G::Stack as Stack>::StackGuard>) {
@@ -3170,7 +3277,7 @@ impl NonblockableSyscall for reverie::syscalls::Sendto {
 
 #[async_trait]
 impl NonblockableSyscall for reverie::syscalls::Sendmmsg {
-    async fn into_nonblocking<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    async fn into_nonblocking<T: RunMode, G: Guest<Detcore<T>>>(
         self,
         guest: &mut G,
     ) -> (Self, Option<<G::Stack as Stack>::StackGuard>) {
@@ -3188,7 +3295,7 @@ impl NonblockableSyscall for reverie::syscalls::Sendmmsg {
 
 #[async_trait]
 impl NonblockableSyscall for reverie::syscalls::Sendmsg {
-    async fn into_nonblocking<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    async fn into_nonblocking<T: RunMode, G: Guest<Detcore<T>>>(
         self,
         guest: &mut G,
     ) -> (Self, Option<<G::Stack as Stack>::StackGuard>) {
@@ -3206,7 +3313,7 @@ impl NonblockableSyscall for reverie::syscalls::Sendmsg {
 
 #[async_trait]
 impl NonblockableSyscall for reverie::syscalls::Connect {
-    async fn into_nonblocking<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    async fn into_nonblocking<T: RunMode, G: Guest<Detcore<T>>>(
         self,
         guest: &mut G,
     ) -> (Self, Option<<G::Stack as Stack>::StackGuard>) {
@@ -3251,21 +3358,11 @@ pub async fn retry_nonblocking_syscall<T, G, C>(
 ) -> Result<i64, Error>
 where
     C: NonblockableSyscall + Into<Syscall>,
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     // Bogus 99 return value is dead code below:
-    retry_nonblocking_syscall_helper(
-        guest,
-        call,
-        rsrc,
-        None,
-        subtool,
-        None,
-        false,
-        AtDeadline::Expire,
-    )
-    .await
+    retry_nonblocking_syscall_helper(guest, call, rsrc, None, subtool, None, false).await
 }
 
 /// What a wait that ended with `ERESTART_RESTARTBLOCK` keeps for the
@@ -3306,6 +3403,10 @@ pub(crate) struct RestartBlock {
     /// The wait's absolute deadline, or `None` for a wait without one and for a
     /// kernel-run poll, which keeps its own (`RestartCall::KernelPoll`).
     pub(crate) deadline: Option<LogicalTime>,
+    /// Under `hermit record` with real time, and its replay: the wait's host
+    /// deadline (`Resources::host_deadline`), so that the restart keeps the
+    /// original one rather than start a new wait. `None` otherwise.
+    pub(crate) host_deadline: Option<u64>,
     /// The interrupted call.
     pub(crate) call: RestartCall,
 }
@@ -3478,7 +3579,7 @@ pub(crate) async fn inject_keeping_kernel_restart<T, G, S>(
     call: S,
 ) -> Result<i64, Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
     S: SyscallInfo,
 {
@@ -3502,7 +3603,7 @@ pub(crate) async fn resume_kernel_wait<T, G>(
     sysno: Sysno,
 ) -> Result<i64, Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let result = resumed_kernel_wait_result(guest.inject(restart).await).map_err(Error::from);
@@ -3518,7 +3619,22 @@ pub(crate) async fn keep_restart_block<T, G>(
     call: RestartCall,
     deadline: Option<LogicalTime>,
 ) where
-    T: RecordOrReplay,
+    T: RunMode,
+    G: Guest<Detcore<T>>,
+{
+    keep_restart_block_with_host(guest, result, call, deadline, None).await
+}
+
+/// [`keep_restart_block`] for a wait that also has a host deadline
+/// (`RestartBlock::host_deadline`), which its restart keeps.
+pub(crate) async fn keep_restart_block_with_host<T, G>(
+    guest: &mut G,
+    result: &Result<i64, Error>,
+    call: RestartCall,
+    deadline: Option<LogicalTime>,
+    host_deadline: Option<u64>,
+) where
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     if matches!(result, Err(Error::Errno(errno)) if *errno == Errno::ERESTART_RESTARTBLOCK) {
@@ -3526,6 +3642,7 @@ pub(crate) async fn keep_restart_block<T, G>(
         let block = RestartBlock {
             rip,
             deadline,
+            host_deadline,
             call,
         };
         tracing::trace!(
@@ -3568,7 +3685,7 @@ pub(crate) fn poll_deadline_for<T, G>(
     deadline: Option<LogicalTime>,
 ) -> Option<LogicalTime>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     if guest.config().recordreplay_modes {
@@ -3584,15 +3701,24 @@ where
 pub async fn retry_nonblocking_syscall_with_timeout<T, G, C>(
     guest: &mut G,
     call: C,
-    rsrc: Resources,
+    mut rsrc: Resources,
     // Logical timeout:
     maybe_timeout: Option<LogicalTime>,
 ) -> Result<i64, Error>
 where
     C: NonblockableSyscall + TimeoutableSyscall + Into<Syscall>,
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
+    // The one place no-descriptor poll classification is decided, before
+    // either retry loop captures its guest-held proof, so a B0 poll never
+    // claims a mark on either branch (`classify_no_descriptor_poll`).
+    classify_no_descriptor_poll(
+        call.into(),
+        &mut rsrc,
+        maybe_timeout,
+        guest.config().recordreplay_modes,
+    );
     let maybe_tup = maybe_timeout.map(|t| (t, call.timeout_return_val()));
     // Under the in-guest delivery gate the private-mask machinery is never
     // taken (A5 step 3c.1c, D50): the helper below decides by the published
@@ -3608,17 +3734,7 @@ where
     // poll/epoll_wait/futex/rt_sigtimedwait keep their existing execution (raw
     // inject_with_retry): their record/replay handling is out of scope for the internal
     // pipe data-ordering fix, and their fds are not necessarily internal pipes.
-    retry_nonblocking_syscall_helper(
-        guest,
-        call,
-        rsrc,
-        maybe_tup,
-        None,
-        None,
-        false,
-        AtDeadline::Expire,
-    )
-    .await
+    retry_nonblocking_syscall_helper(guest, call, rsrc, maybe_tup, None, None, false).await
 }
 
 /// The task whose signal state the scheduler may read to decide which signal
@@ -3632,7 +3748,7 @@ where
 /// unrelated host task.
 pub(crate) fn guest_signal_state_task<T, G>(guest: &G) -> Option<(i32, i32)>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let config = guest.config();
@@ -3654,7 +3770,7 @@ async fn own_disposition_interrupts<T, G>(
     action_addr: AddrMut<'_, KernelSigaction>,
 ) -> Result<bool, Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let query = syscalls::RtSigprocmask::new()
@@ -3683,7 +3799,7 @@ async fn progress_signal_interrupts<T, G>(
     status: ResumeStatus,
 ) -> Result<bool, Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let mut stack = guest.stack().await;
@@ -3702,7 +3818,7 @@ where
 /// alias, so a later F_SETFL or FIONBIO through any of them shows here.
 fn inotify_description_of<T, G, C>(guest: &G, call: C) -> Option<crate::fd::DetFd>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
     C: NonblockableSyscall + Into<Syscall>,
 {
@@ -3802,7 +3918,7 @@ async fn carried_signal_ends<T, G>(
     gated: bool,
 ) -> Result<bool, Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let carried = guest
@@ -3847,7 +3963,7 @@ where
 fn interrupt_errno_at_entry<T, G, C>(guest: &G, call: &C, default: Errno) -> Errno
 where
     C: NonblockableSyscall + Into<Syscall>,
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let timeout = socket_timeout_fd((*call).into()).and_then(|(fd, direction)| {
@@ -3983,7 +4099,7 @@ fn pty_completion_total(completion: PtyReadCompletion, total: usize) -> usize {
 /// kernel's error.
 fn pty_read_pieces<T, G>(guest: &G, call: Syscall) -> Vec<crate::iovecs::ImportedIovec>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let vector = |address: usize, count: usize| {
@@ -4357,7 +4473,7 @@ fn pty_validate_before_wait<T, G>(
     call: Syscall,
 ) -> Result<usize, Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     if !crate::syscalls::files::can_read(status_flags) {
@@ -4426,7 +4542,7 @@ async fn pty_read_attempt<T, G>(
     waited: bool,
 ) -> Option<(Result<i64, Error>, Option<LogicalTime>)>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let mut read = guest.thread_state().pty_read.clone()?;
@@ -4545,7 +4661,7 @@ where
 /// Dropping a consumed `VEOF` would lose an end-of-file Linux never loses.
 async fn pty_drain<T, G>(guest: &mut G, read: &PtyRead, call: Syscall) -> (usize, PtyDrainEnd)
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let mut state = PtyDrainState {
@@ -4687,7 +4803,7 @@ impl PtyDrainState {
 /// answered is a lone `VEOF` the kernel consumed, not a hangup's 0.
 async fn pty_lone_veof<T, G>(guest: &mut G, read: &PtyRead) -> bool
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     matches!(read.completion, PtyReadCompletion::Extproc { .. })
@@ -4698,7 +4814,7 @@ where
 /// of the call's buffer; false where it cannot.
 fn pty_write_veof<T, G>(guest: &G, read: &PtyRead, position: usize) -> bool
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let PtyReadCompletion::Extproc { veof } = read.completion else {
@@ -4714,7 +4830,7 @@ where
 /// hung-up terminal) or the discipline is not `N_TTY`.
 async fn pty_termios<T, G>(guest: &mut G, fd: i32) -> Option<PtyTermios>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let (_, bytes) = crate::syscalls::scratch::inject_with_scratch(
@@ -4740,7 +4856,7 @@ const TIOCGPKT: usize = 0x8004_5438;
 /// injected `TIOCGPKT`; `false` where the query fails.
 async fn pty_packet_mode<T, G>(guest: &mut G, fd: i32) -> bool
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let probed = crate::syscalls::scratch::inject_with_scratch(guest, [0_u8; 4], |buffer| {
@@ -4759,7 +4875,7 @@ where
 /// (`hung_up_tty_ioctl`, drivers/tty/tty_io.c:436-439 in Linux v6.12).
 async fn pty_hung_up<T, G>(guest: &mut G, fd: i32) -> bool
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let probed = crate::syscalls::scratch::inject_with_scratch(
@@ -4781,7 +4897,7 @@ where
 /// read returns, and forgets the read (`ThreadState::pty_read`).
 async fn end_pty_read<T, G>(guest: &mut G)
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     if let Some(PtyRead {
@@ -4802,61 +4918,6 @@ enum SocketTimeoutDirection {
     Receive,
     /// `SO_SNDTIMEO`: a send's or a connect's wait.
     Send,
-}
-
-/// What a polled wait does when its deadline passes
-/// (`retry_nonblocking_syscall_helper`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AtDeadline {
-    /// The call fails with its timeout result.
-    Expire,
-    /// The recording is refused by name ([`refuse_reached_socket_timeout`]):
-    /// the deadline of a socket call's `SO_RCVTIMEO` or `SO_SNDTIMEO` wait
-    /// while recording (`Detcore::refuses_reached_socket_timeouts`).
-    RefuseRecording,
-}
-
-/// Record's refusal of a blocking socket call whose socket timeout is
-/// reached, as Detcore prints it; [`refuse_reached_socket_timeout`] adds the
-/// call and the reason.
-pub(crate) const SOCKET_TIMEOUT_REFUSAL: &str =
-    "hermit refused the recording: a blocking socket call reached its socket timeout";
-
-impl<T: RecordOrReplay> Detcore<T> {
-    /// Whether a socket call's wait that reaches its `SO_RCVTIMEO` or
-    /// `SO_SNDTIMEO` deadline refuses the recording instead of failing with
-    /// its timeout result: only while recording (`hermit record`, never its
-    /// replay), whose guest clock is the host's (time is not virtualized),
-    /// while that deadline is Hermit's virtual one. A virtual deadline could
-    /// pass before that much time had passed on the guest's clock, so the
-    /// timeout result could come early, which Linux never does
-    /// (https://github.com/facebookexperimental/hermit/issues/514). Replay
-    /// never meets such a wait: the recording stopped at it.
-    pub(crate) fn refuses_reached_socket_timeouts(&self) -> bool {
-        self.cfg.recordreplay_modes && !self.cfg.replaying && !self.cfg.virtualize_time
-    }
-}
-
-/// Refuse the recording by name at a reached socket timeout
-/// (`Detcore::refuses_reached_socket_timeouts`); `call` names the waiting
-/// call. The run ends here, so the guest never sees a timeout result that
-/// could have come early.
-pub(crate) async fn refuse_reached_socket_timeout<T, G>(guest: &mut G, call: &str) -> !
-where
-    T: RecordOrReplay,
-    G: Guest<Detcore<T>>,
-{
-    use std::io::Write as _;
-    let reason = format!(
-        "{SOCKET_TIMEOUT_REFUSAL} ({call}), which record would end on Hermit's virtual clock, \
-         which could come before that much time had passed on the guest's clock, the host's \
-         (https://github.com/facebookexperimental/hermit/issues/514)"
-    );
-    tracing::error!("[tid {}] {reason}", guest.tid());
-    let _ = writeln!(crate::util::RetryingStderr, "{reason}");
-    crate::tool_global::report_policy_refusal(guest, reason).await;
-    crate::tool_global::unrecoverable_shutdown(guest, detcore_model::HERMIT_POLICY_REFUSAL_EXIT)
-        .await
 }
 
 /// The descriptor whose socket timeout, if it is a socket, bounds
@@ -4939,7 +5000,7 @@ fn socket_timeout_interrupt_errno(default: Errno, socket_timeout: Option<Receive
 fn restarts_without_a_handler_through_erestartsys<T, G, C>(guest: &G, call: &C) -> bool
 where
     C: NonblockableSyscall,
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     woken_call_ends_through_erestartsys(
@@ -5017,7 +5078,7 @@ pub(crate) async fn woken_poll_errno<T, G>(
     status: ResumeStatus,
 ) -> Result<Errno, Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     if let Ok(sets) = guest.signal_sets(guest.tid()) {
@@ -5037,6 +5098,28 @@ where
     let mask: KernelSigset = guest.memory().read_value(mask_addr)?;
     let disposition = wait_signal_disposition(guest, status, &mask, action_addr, true).await?;
     Ok(woken_poll_errno_for(disposition))
+}
+
+/// Whether a copy already pending in the backend's sets must take a woken
+/// poll out of its retry loop to delivery/settlement, separate from whether
+/// that settlement finally returns `EINTR` ([`woken_poll_errno_from_sets`]):
+/// any pending signal Linux acts on at delivery — caught, or a default
+/// action that ends the wait — including one queued behind an ignored copy
+/// the return discards first. Ignored and default-ignored copies alone
+/// never qualify, and neither do blocked ones. No scheduler-held set is
+/// subtracted here: this read runs only on the backend-owns-delivery route
+/// (`restarts_without_a_handler_through_erestartsys`), whose audited rows
+/// are pinned by `only_the_audited_rows_restart_only_through_erestartsys`.
+/// On those rows the emulated signal queues are fed only through
+/// scheduler-controlled sends (no host-signal forwarding path into the
+/// KVM/LinuxEmu queues exists), and child-exit publication is ordered by
+/// the scheduler's child-exit barrier, so every copy in these sets arrived
+/// through a committed scheduler path, not at a host-timed moment. A
+/// future row making the predicate hold must be audited for the same two
+/// properties before it relies on this (dh-ng607m seat R1/N1/N3).
+fn entry_pending_interrupts(sets: reverie::SignalSets, defers_default_stops: bool) -> bool {
+    let state = KernelSignalState::from_backend_sets(&sets);
+    state.pending_interrupting(state.blocked, defers_default_stops) != 0
 }
 
 /// [`woken_poll_errno`]'s answer from the thread's signal sets: `EINTR` when the
@@ -5162,7 +5245,7 @@ pub(crate) fn settle_woken_wait_at_return<T, G>(
     res: Result<i64, Error>,
 ) -> Settlement
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let send = match std::mem::take(&mut guest.thread_state_mut().woken_wait) {
@@ -5281,7 +5364,7 @@ pub(crate) async fn check_woken_wait_delivery<T, G>(
     delivered: bool,
 ) -> Option<String>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let WokenWait::Settled(mut settled) = guest.thread_state().woken_wait else {
@@ -5478,9 +5561,7 @@ fn woken_poll_errno_for(disposition: Option<WaitSignalDisposition>) -> Errno {
 // `immediate_expiry` is a deadline already passed when the call began
 // (a socket timeout Linux stores as zero): the first would-block
 // attempt returns the timeout result without a signal check, as Linux
-// fails such a call before it ever waits. `at_deadline` is what a wait
-// that reaches `maybe_timeout`'s deadline does (`AtDeadline`).
-#[allow(clippy::too_many_arguments)]
+// fails such a call before it ever waits.
 async fn retry_nonblocking_syscall_helper<T, G, C>(
     guest: &mut G,
     call0: C,
@@ -5489,11 +5570,10 @@ async fn retry_nonblocking_syscall_helper<T, G, C>(
     subtool: Option<&Detcore<T>>,
     entry_interrupt_errno: Option<Errno>,
     immediate_expiry: bool,
-    at_deadline: AtDeadline,
 ) -> Result<i64, Error>
 where
     C: NonblockableSyscall + Into<Syscall>,
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     // Capture the same mark-dependent classification that the first retry
@@ -5535,6 +5615,7 @@ where
         && call.signal_interrupt_errno() == Errno::ERESTARTSYS
     {
         rsrc.set_signal_interrupt_errno(Errno::ERESTARTSYS);
+        rsrc.set_signal_wake_contract(SignalWakeContract::Restartable);
         // Where guest thread IDs are not host tasks (KVM) the scheduler keeps
         // every signal: the call has made no progress when it returns
         // ERESTARTSYS, and the backend restarts it unless a signal it would
@@ -5939,6 +6020,42 @@ where
                 false
             };
         let signaled = signaled || carried_ends;
+        // A signal pending before this attempt's request was published was
+        // admitted by no drain (`notify_signal_pending` records only against
+        // a filed request). On the route that settles a woken poll itself
+        // (`restarts_without_a_handler_through_erestartsys`), read the
+        // backend's authoritative sets here, after the readiness probe, at
+        // this committed retry boundary. Eligibility to leave the loop is
+        // separate from the final EINTR decision below: any pending copy
+        // Linux would act on at delivery (caught, or a default action that
+        // ends the wait) reaches the guarded settlement, which returns
+        // EINTR, restarts through ERESTARTSYS, or refuses by name.
+        // Unreadable sets never signal the wait: no EINTR is inferred from
+        // an absent state (dh-ng607m R2/R3, seat R1).
+        let entry_signaled = if restarts_without_a_handler_through_erestartsys(guest, &call) {
+            match guest.signal_sets(guest.tid()) {
+                Ok(mut sets) => {
+                    // A shared copy claimed for another thread of this
+                    // process is not this poller's to take: Linux wakes
+                    // the chosen receiver, and consuming its copy here
+                    // would run the handler on the wrong thread. Ask
+                    // the scheduler which shared bits remain eligible.
+                    // The guarded settlement re-reads the sets at the
+                    // return, so a copy taken meanwhile is not lost.
+                    sets.shared_pending =
+                        crate::tool_global::shared_pending_eligible(guest, sets.shared_pending)
+                            .await;
+                    // The original call, not its timeout=0 nonblocking
+                    // form: a finite poll's deadline-keeping restart
+                    // defers default stops (seat N3).
+                    entry_pending_interrupts(sets, call0.restart_keeps_deadline())
+                }
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+        let signaled = signaled || entry_signaled;
         if signaled && call.syscall_would_have_blocked(syscall_result) {
             let errno = interrupted_wait_errno(began_on.as_ref(), interrupt_errno);
             tracing::trace!(
@@ -5985,11 +6102,11 @@ where
             rsrc.poll_attempt += 1;
             if let Some((timeout, timeout_result)) = maybe_timeout {
                 let new_time = thread_observe_time(guest).await;
-                if new_time >= timeout {
-                    if at_deadline == AtDeadline::RefuseRecording {
-                        let shown = call.display(&guest.memory()).to_string();
-                        refuse_reached_socket_timeout(guest, &shown).await;
-                    }
+                // A host-clock wait ends by Expired (its final attempt runs
+                // on that grant), never by the virtual clock; anything else
+                // ends by virtual time as today.
+                let expired = matches!(resumed, ResumeStatus::Expired);
+                if expired || (rsrc.host_deadline.is_none() && new_time >= timeout) {
                     tracing::trace!(
                         "Timing out syscall after #{} retries: {}",
                         rsrc.poll_attempt - 1,
@@ -6086,7 +6203,7 @@ where
 async fn finish_after_read_shutdown<T, G, C>(guest: &mut G, call: C) -> Option<Result<i64, Error>>
 where
     C: NonblockableSyscall + Into<Syscall>,
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let fd = get_fd(call.into()).filter(|_| call.ends_at_read_shutdown())?;
@@ -6134,7 +6251,7 @@ where
 /// `RCV_SHUTDOWN` is set (`datagram_poll`, `unix_dgram_poll`, `tcp_poll`).
 async fn read_side_shut_down<T, G>(guest: &mut G, fd: i32) -> bool
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let mut stack = guest.stack().await;
@@ -6166,11 +6283,11 @@ where
         events: libc::POLLRDHUP,
         revents: 0,
     };
-    guest.memory().write_value(pollfd, &request).is_ok()
+    guest.memory().write_plain(pollfd, &request).is_ok()
         && guest.inject_with_retry(probe).await == Ok(1)
         && guest
             .memory()
-            .read_value(pollfd)
+            .read_plain(pollfd)
             .is_ok_and(|polled| polled.revents & libc::POLLRDHUP != 0)
 }
 
@@ -6186,7 +6303,7 @@ fn put_back_entry_import<T, G>(
     completed: bool,
 ) -> Result<(), Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let (Some(entry), Some(displaced)) = (entry_import, displaced) else {
@@ -6211,7 +6328,7 @@ where
 /// still the ones the call moved its bytes through.
 fn keep_entry_view<T, G>(guest: &mut G, entry_import: Option<Box<EntryImport>>)
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let view =
@@ -6306,7 +6423,7 @@ async fn read_turn_signals<T, G>(
     real_time: NamedRealTime,
 ) -> Result<TurnSignals, Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     Ok(
@@ -6325,7 +6442,7 @@ async fn read_turn_signals_and_state<T, G>(
     real_time: NamedRealTime,
 ) -> Result<(TurnSignals, KernelSignalState), Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let state = crate::syscalls::read_guest_group_wait_signal_state(guest)?;
@@ -6351,7 +6468,7 @@ async fn turn_signals_from_state<T, G>(
     private: KernelSigset,
 ) -> TurnSignals
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let before =
@@ -6399,7 +6516,7 @@ async fn turn_signals_with_block<T, G>(
     published: &mut PublishedWaitMask,
 ) -> Result<TurnSignals, Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let mask = wait.as_ref().and_then(KernelSignalWait::effective_mask);
@@ -6504,7 +6621,7 @@ enum NamedRealTime {
 /// waiter: `posix-sigwait` in `process_signal_target.c`).
 fn decides_interruption_at_turn<T, G>(guest: &G, task: Option<(i32, i32)>) -> bool
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     task.is_some() && turn_decides_interruption(guest.config())
@@ -6535,7 +6652,7 @@ async fn install_turn_mask<T, G>(
     cell: AddrMut<'_, KernelSigset>,
 ) -> Result<KernelSigset, Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     // A copy Linux discarded at send that the kernel still holds (a traced
@@ -6565,7 +6682,7 @@ where
 /// too.
 pub(crate) fn gated_own_mask<T, G>(guest: &G, fallback: KernelSigset) -> KernelSigset
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let own = Resources::new(guest.thread_state().dettid);
@@ -6585,7 +6702,7 @@ pub(crate) fn gated_wait_end<T, G>(
     fallback: Option<KernelSigset>,
 ) -> Result<Option<crate::wait_signal_end::WaitSignalEnd>, Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     gated_wait_end_with_virtual(guest, fallback, 0)
@@ -6601,7 +6718,7 @@ pub(crate) fn gated_wait_end_with_virtual<T, G>(
     virtual_caught: KernelSigset,
 ) -> Result<Option<crate::wait_signal_end::WaitSignalEnd>, Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     if !guest.config().in_guest_signal_delivery {
@@ -6625,7 +6742,7 @@ pub(crate) fn gated_wait_ends<T, G>(
     fallback: Option<KernelSigset>,
 ) -> Result<bool, Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let end = gated_wait_end(guest, fallback)?;
@@ -6662,7 +6779,7 @@ where
 /// (`None`): the call runs. With the gate off, `None`.
 pub(crate) fn kernel_run_entry_refusal<T, G>(guest: &mut G) -> Result<Option<Error>, Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     match gated_wait_end(guest, None)? {
@@ -6704,7 +6821,7 @@ const MAX_IGNORED_REMOVALS: usize = 1 << 16;
 /// errno the guest's call could see.
 pub(crate) async fn remove_ignored_signals<T, G>(guest: &mut G, set: u64) -> Result<(), Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     remove_pending_ignored(guest, set, IgnoredRemoval::NotHeldByLinux).await
@@ -6721,7 +6838,7 @@ pub(crate) async fn remove_signals_discarded_under_a_temporary_mask<T, G>(
     set: u64,
 ) -> Result<(), Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     remove_pending_ignored(guest, set, IgnoredRemoval::LetInByTemporaryMask).await
@@ -6738,7 +6855,7 @@ pub(crate) async fn remove_signals_discarded_under_a_temporary_mask_in<T, G>(
     timeout: AddrMut<'_, Timespec>,
 ) -> Result<(), Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     if set == 0 {
@@ -6785,7 +6902,7 @@ async fn remove_pending_ignored<T, G>(
     why: IgnoredRemoval,
 ) -> Result<(), Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     if set == 0 {
@@ -6822,7 +6939,7 @@ async fn remove_pending_ignored_in<T, G>(
     why: IgnoredRemoval,
 ) -> Result<(), Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     for _ in 0..MAX_IGNORED_REMOVALS {
@@ -6901,7 +7018,7 @@ pub(crate) async fn remove_ignored_from_queue<T, G>(
     queue: OneQueue,
 ) -> Result<(), Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let bit = crate::syscalls::kernel_sigset_bit(signal);
@@ -7057,7 +7174,7 @@ pub(crate) async fn temporary_mask_check<T, G>(
     epoll: bool,
 ) -> Result<TemporaryMaskCheck, Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     use crate::wait_signal_end::WaitSignalEnd;
@@ -7129,7 +7246,7 @@ where
 /// for the restart checkpoint's caught row (A5 design D40).
 pub(crate) async fn caught_action_flags<T, G>(guest: &mut G, signal: i32) -> Result<u64, Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     Ok(caught_action(guest, signal).await?.flags)
@@ -7146,7 +7263,7 @@ pub(crate) async fn caught_action<T, G>(
     signal: i32,
 ) -> Result<crate::wait_signal_end::CaughtAction, Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let mut stack = guest.stack().await;
@@ -7200,7 +7317,7 @@ pub(crate) async fn publish_wait_mask<T, G>(
     mask: Option<KernelSigset>,
     published: &mut PublishedWaitMask,
 ) where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     if mask == published.0 || !publishes_guest_masks(guest.config()) {
@@ -7227,7 +7344,7 @@ pub(crate) async fn finish_wait_mask<T, G>(
     interrupted: bool,
     published: &mut PublishedWaitMask,
 ) where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     if published.0.is_none() || !publishes_guest_masks(guest.config()) {
@@ -7249,7 +7366,7 @@ async fn retry_blocking_wait_with_kernel_signal_state<T, G, C>(
 ) -> Result<i64, Error>
 where
     C: NonblockableSyscall + Into<Syscall>,
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     retry_blocking_wait_under_mask(guest, call0, rsrc, maybe_timeout, None)
@@ -7275,7 +7392,7 @@ pub(crate) async fn retry_blocking_wait_under_mask<T, G, C>(
 ) -> (Result<i64, Error>, bool)
 where
     C: NonblockableSyscall + Into<Syscall>,
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let mut guest_held = GuestHeldPollProof::capture(guest, call0.into(), &mut rsrc);
@@ -7460,7 +7577,10 @@ where
         rsrc.poll_attempt += 1;
         if let Some((timeout, timeout_result)) = maybe_timeout {
             let new_time = thread_observe_time(guest).await;
-            if new_time >= timeout {
+            // A host-clock wait ends by Expired, never by the virtual
+            // clock, as in `retry_nonblocking_syscall_helper`.
+            let expired = matches!(resumed, ResumeStatus::Expired);
+            if expired || (rsrc.host_deadline.is_none() && new_time >= timeout) {
                 tracing::trace!(
                     "Timing out syscall after #{} retries: {}",
                     rsrc.poll_attempt - 1,
@@ -7577,7 +7697,7 @@ pub(crate) fn tool_decided_injection_failure(
 /// reaches the guest as the backend answered.
 pub(crate) fn fail_on_tool_decided_injection<T, G>(guest: &mut G, sysno: Sysno)
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let refusal = guest.take_unsupported_refusal();
@@ -7592,7 +7712,7 @@ pub(crate) fn judge_backend_refusal<T, G>(
     refusal: Option<reverie::UnsupportedRefusal>,
     sysno: Sysno,
 ) where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let dettid = guest.thread_state().dettid;
@@ -7616,6 +7736,21 @@ pub(crate) fn judge_backend_refusal<T, G>(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The message of every refusal this thread has reported through
+    /// [`report_refusal_reason`], in order. A test that asserts which reason a
+    /// refusal gave reads it here, where it is reported: the log carries the
+    /// same text, but a subscriber that a test sets for its own thread can miss
+    /// the event if another test's refusal is the first to reach the logging
+    /// callsite (tracing-core 0.1.36, `callsite.rs`: while one dispatcher is
+    /// registered, `DefaultCallsite::register` asks only the registering
+    /// thread's own subscriber and keeps its answer as the callsite's interest
+    /// for every thread).
+    pub(crate) static REFUSAL_MESSAGES: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Report a named refusal through tracing, and, when the run ends
 /// (`fail_closed`, the setting `panic_on_unsupported_syscalls`), directly on
 /// stderr as well, as the `flock` refusal does, so that neither `--log=off` nor
@@ -7625,6 +7760,8 @@ pub(crate) fn judge_backend_refusal<T, G>(
 /// backend whose tool runs inside the guest process, stderr is the guest's own
 /// descriptor 2, which the guest may have pointed anywhere.
 pub(crate) fn report_refusal_reason(fail_closed: bool, message: &str) {
+    #[cfg(test)]
+    REFUSAL_MESSAGES.with(|messages| messages.borrow_mut().push(message.to_owned()));
     tracing::error!("{message}");
     if fail_closed {
         let _ = std::io::Write::write_fmt(
@@ -7646,7 +7783,7 @@ pub(crate) async fn refuse_unserviceable_operation_with<T, G>(
     reason: Option<&str>,
 ) -> Result<i64, Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     crate::syscall_histogram::mark_refused::<T, G>(guest);
@@ -7673,11 +7810,38 @@ where
         .await;
     }
     if guest.config().exit_on_unsupported_syscall {
-        return Err(Error::Tool(anyhow::Error::new(
-            crate::UnsupportedSyscallError(sysno),
-        )));
+        return Err(match reason {
+            Some(reason) => unserviceable_operation_error(sysno, reason),
+            None => Error::Tool(anyhow::Error::new(crate::UnsupportedSyscallError(sysno))),
+        });
     }
     panic!("unserviceable operation on syscall: {sysno:?}");
+}
+
+/// The request Linux performs for the ioctl `call`. `ioctl(2)` takes its
+/// command as an `unsigned int` (fs/ioctl.c, `SYSCALL_DEFINE3(ioctl, ...)`),
+/// so a command whose high 32 bits are set names the same request as its low
+/// 32 bits; `ioctl::Request::from_raw` matches the whole register and decodes
+/// such a spelling as `Other`. For the record and replay policies that must
+/// not miss a request by its spelling (the TIOCGPTPEER stop, the TIOCLINUX
+/// mark and refusal). Decides only: the call forwarded, and every argument
+/// read, stay the guest's own.
+pub fn linux_ioctl_request<'a>(call: syscalls::Ioctl) -> syscalls::ioctl::Request<'a> {
+    let args = call.into_parts().1;
+    syscalls::ioctl::Request::from_raw(args.arg1 as u32 as usize, args.arg2)
+}
+
+/// The typed refusal of an operation Hermit will not serve, with `reason` as
+/// its context: what `refuse_unserviceable_operation_with` returns in a run
+/// that exits on an unsupported syscall, and what a record or replay tool
+/// returns for an event it must refuse. The context keeps the
+/// `UnsupportedSyscallError` reachable by a downcast, so the CLI reports it
+/// as a policy refusal (exit 122), with `reason` and then `unsupported
+/// syscall: <sysno>` in the error chain.
+pub fn unserviceable_operation_error(sysno: Sysno, reason: &str) -> Error {
+    Error::Tool(
+        anyhow::Error::new(crate::UnsupportedSyscallError(sysno)).context(reason.to_owned()),
+    )
 }
 
 /// The signals the guest ignores, blocked for one wait that Detcore runs in the
@@ -7720,7 +7884,7 @@ impl IgnoredSignalShield {
     /// (`MaskChangeRefused::Failed`).
     pub(crate) async fn raise<T, G>(guest: &mut G) -> Result<Self, Error>
     where
-        T: RecordOrReplay,
+        T: RunMode,
         G: Guest<Detcore<T>>,
     {
         let state = match crate::syscalls::read_guest_thread_signal_state(guest) {
@@ -7753,7 +7917,7 @@ impl IgnoredSignalShield {
     /// shield, so a mask that cannot be put back ends the run.
     pub(crate) async fn lower<T, G>(mut self, guest: &mut G) -> Result<(), Error>
     where
-        T: RecordOrReplay,
+        T: RunMode,
         G: Guest<Detcore<T>>,
     {
         let Some(guest_mask) = self.guest_mask.take() else {
@@ -7835,7 +7999,7 @@ pub(crate) async fn refuse_held_signal_loss<T, G>(
     result: Result<i64, Error>,
 ) -> Result<i64, Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     use std::io::Write as _;
@@ -7944,7 +8108,7 @@ pub(crate) fn unblocked_by_ignored(
 /// holds no real-time signal. Asked in the calling thread's turn.
 pub(crate) async fn pending_real_time_among<T, G>(guest: &mut G, candidates: KernelSigset) -> u64
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let candidates = candidates & REAL_TIME_SIGNALS;
@@ -7967,7 +8131,7 @@ pub(crate) async fn act_on_pending_real_time<T, G>(
     observable: KernelSigset,
     discarded: KernelSigset,
 ) where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let observed = pending & observable;
@@ -7992,7 +8156,7 @@ pub(crate) async fn act_on_pending_real_time<T, G>(
 /// only when one is pending.
 pub(crate) async fn observe_under_mask<T, G>(guest: &mut G, mask: KernelSigset) -> Result<(), Error>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let pending = pending_real_time_among(guest, !mask).await;
@@ -8239,7 +8403,7 @@ impl KernelSignalWait {
         restart_errno: Errno,
     ) -> Self
     where
-        T: RecordOrReplay,
+        T: RunMode,
         G: Guest<Detcore<T>>,
     {
         Self {
@@ -8288,7 +8452,7 @@ impl KernelSignalWait {
     /// commits it to the thread in that turn (`admit`).
     pub(crate) fn for_select<T, G>(guest: &G) -> Self
     where
-        T: RecordOrReplay,
+        T: RunMode,
         G: Guest<Detcore<T>>,
     {
         Self {
@@ -8395,7 +8559,7 @@ impl KernelSignalWait {
         published: &mut PublishedWaitMask,
     ) -> Result<KernelSigset, Error>
     where
-        T: RecordOrReplay,
+        T: RunMode,
         G: Guest<Detcore<T>>,
     {
         if (committed | recorded) & !host_timed == 0 {
@@ -8438,7 +8602,7 @@ impl KernelSignalWait {
     /// the wait mask when it has one (`could_interrupt`). Read from the kernel's state in this turn.
     pub(crate) fn observable_now<T, G>(&self, guest: &G) -> Result<KernelSigset, Error>
     where
-        T: RecordOrReplay,
+        T: RunMode,
         G: Guest<Detcore<T>>,
     {
         let state = crate::syscalls::read_guest_group_wait_signal_state(guest)?;
@@ -8481,7 +8645,7 @@ impl KernelSignalWait {
         guest: &G,
     ) -> Result<(bool, KernelSignalState), Error>
     where
-        T: RecordOrReplay,
+        T: RunMode,
         G: Guest<Detcore<T>>,
     {
         Ok(self.interrupted_in(crate::syscalls::read_guest_group_wait_signal_state(guest)?))
@@ -8591,7 +8755,7 @@ impl KernelSignalWait {
         call: S,
     ) -> Result<Result<i64, Errno>, Error>
     where
-        T: RecordOrReplay,
+        T: RunMode,
         G: Guest<Detcore<T>>,
         S: SyscallInfo,
     {
@@ -8629,7 +8793,7 @@ impl KernelSignalWait {
         call: S,
     ) -> Result<Result<i64, Errno>, Error>
     where
-        T: RecordOrReplay,
+        T: RunMode,
         G: Guest<Detcore<T>>,
         S: SyscallInfo,
     {
@@ -8670,7 +8834,7 @@ impl KernelSignalWait {
         state: KernelSignalState,
     ) -> Result<Result<i64, Errno>, Error>
     where
-        T: RecordOrReplay,
+        T: RunMode,
         G: Guest<Detcore<T>>,
         S: SyscallInfo,
     {
@@ -8690,7 +8854,7 @@ impl KernelSignalWait {
         first_probe: bool,
     ) -> Result<Result<i64, Errno>, Error>
     where
-        T: RecordOrReplay,
+        T: RunMode,
         G: Guest<Detcore<T>>,
         S: SyscallInfo,
     {
@@ -8968,7 +9132,7 @@ impl KernelSignalWait {
         scratch: Option<AddrMut<'a, KernelSigset>>,
     ) -> Result<(), Error>
     where
-        T: RecordOrReplay,
+        T: RunMode,
         G: Guest<Detcore<T>>,
     {
         let guest_mask = crate::syscalls::read_guest_group_wait_signal_state(guest)?.blocked;
@@ -9041,7 +9205,7 @@ impl KernelSignalWait {
         host_timed: KernelSigset,
     ) -> Result<bool, Error>
     where
-        T: RecordOrReplay,
+        T: RunMode,
         G: Guest<Detcore<T>>,
     {
         // As `install_turn_mask` does for `writev`: the signals a host-timed
@@ -9101,7 +9265,7 @@ impl KernelSignalWait {
     /// mask is fatal without any further speculative restoration.
     async fn release_probe_mask_in_place<T, G>(&mut self, guest: &mut G) -> Result<(), Error>
     where
-        T: RecordOrReplay,
+        T: RunMode,
         G: Guest<Detcore<T>>,
     {
         let Some(guest_mask) = self.saved_mask else {
@@ -9167,7 +9331,7 @@ impl KernelSignalWait {
         scratch: Option<AddrMut<'a, KernelSigset>>,
     ) -> Result<(), Error>
     where
-        T: RecordOrReplay,
+        T: RunMode,
         G: Guest<Detcore<T>>,
     {
         let Some(guest_mask) = self.saved_mask else {
@@ -9217,7 +9381,7 @@ impl KernelSignalWait {
         scratch: Option<AddrMut<'a, KernelSigset>>,
     ) -> Result<(), Error>
     where
-        T: RecordOrReplay,
+        T: RunMode,
         G: Guest<Detcore<T>>,
     {
         // Under the all-blocked mask only a signal that cannot be blocked (SIGKILL,
@@ -9373,7 +9537,7 @@ async fn inject_signal_mask<'a, T, G>(
     scratch: Option<AddrMut<'a, KernelSigset>>,
 ) -> Result<(), Errno>
 where
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     match scratch {
@@ -9442,7 +9606,7 @@ pub(crate) fn probe_was_interrupted_by_signal(errno: Errno) -> bool {
 pub(crate) async fn record_retry_event<G, C, T>(guest: &mut G, call: C)
 where
     C: SyscallInfo,
-    T: RecordOrReplay,
+    T: RunMode,
     G: Guest<Detcore<T>>,
 {
     let dettid = guest.thread_state().dettid;
@@ -9464,7 +9628,7 @@ where
 pub fn with_guest_time<G, T>(guest: &G, event: SchedEvent) -> SchedEvent
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let dettime = &guest.thread_state().thread_logical_time;
     event.with_dettime(dettime)
@@ -9474,7 +9638,7 @@ where
 pub async fn with_guest_rip<G, T>(guest: &mut G, mut event: SchedEvent) -> SchedEvent
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     assert!(event.end_rip.is_none());
 
@@ -9487,7 +9651,7 @@ where
 
 // Convert to absolute logical time point for the timeout.
 // 0 duration means no timeout, and this will return None.
-pub async fn millis_duration_to_absolute_timeout<G: Guest<Detcore<T>>, T: RecordOrReplay>(
+pub async fn millis_duration_to_absolute_timeout<G: Guest<Detcore<T>>, T: RunMode>(
     guest: &mut G,
     timeout_millis: i32,
 ) -> Option<LogicalTime> {
@@ -9512,7 +9676,7 @@ fn positive_millis_as_nanos(timeout_millis: i32) -> Option<u128> {
 
 // Convert to absolute logical time point for the timeout.
 // 0 duration means no timeout, and this will return None.
-pub async fn nanos_duration_to_absolute_timeout<G: Guest<Detcore<T>>, T: RecordOrReplay>(
+pub async fn nanos_duration_to_absolute_timeout<G: Guest<Detcore<T>>, T: RunMode>(
     guest: &mut G,
     timeout_nanos: u128,
 ) -> Option<LogicalTime> {
@@ -9544,7 +9708,7 @@ pub fn poll_nfds(nfds: libc::nfds_t) -> u32 {
 /// and replay, so a refusal it produces consumes no recording. Every
 /// reader of the limit goes through `ResourceLimits::nofile`, here or
 /// directly.
-pub(crate) fn nofile_limit<G: Guest<Detcore<T>>, T: RecordOrReplay>(guest: &G) -> u64 {
+pub(crate) fn nofile_limit<G: Guest<Detcore<T>>, T: RunMode>(guest: &G) -> u64 {
     guest
         .thread_state()
         .resource_limits
@@ -9583,6 +9747,322 @@ mod tests {
         drop(IgnoredSignalShield::none());
     }
 
+    /// B0's dispatcher predicate is total on a fresh request: only a
+    /// finite, non-indefinite `poll`/unmasked `ppoll` with a normalized
+    /// descriptor count of zero, outside record/replay and with no
+    /// blocked-mask staging, carries the triple; every other shape
+    /// leaves the bit clear and claims no mark. The stamped
+    /// `poll_deadline` is never consulted, so an infinite or saturated
+    /// original timeout stays ineligible beside an armed timerfd (its
+    /// finite hint lives only in that stamped field).
+    #[test]
+    fn no_descriptor_poll_classification_is_dispatcher_owned_and_total() {
+        let finite = Some(LogicalTime::from_nanos(1_000_000));
+        let classify_stamped = |call: Syscall,
+                                timeout: Option<LogicalTime>,
+                                recordreplay: bool,
+                                mask: Option<u64>,
+                                stamped: Option<LogicalTime>| {
+            let mut rsrc = Resources::new(DetTid::from_raw(1));
+            rsrc.blocked_signal_mask = mask;
+            rsrc.poll_deadline = stamped;
+            classify_no_descriptor_poll(call, &mut rsrc, timeout, recordreplay);
+            (
+                rsrc.poll_has_no_descriptors,
+                rsrc.polls_guest_state_only,
+                rsrc.relies_on_guest_held_marks,
+            )
+        };
+        let classify =
+            |call: Syscall, timeout: Option<LogicalTime>, recordreplay: bool, mask: Option<u64>| {
+                classify_stamped(call, timeout, recordreplay, mask, None)
+            };
+        let eligible = (true, true, false);
+        let ineligible = (false, false, false);
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let empty_poll: Syscall = reverie::syscalls::Poll::new().with_nfds(0).into();
+            assert_eq!(classify(empty_poll, finite, false, None), eligible);
+            assert_eq!(classify(empty_poll, None, false, None), ineligible);
+            let saturated = LogicalTime::from_nanos(u64::MAX - 1) + LogicalTime::from_nanos(2);
+            assert!(saturated.is_indefinite(), "start + duration saturates");
+            assert_eq!(
+                classify(empty_poll, Some(saturated), false, None),
+                ineligible,
+                "a saturated original timeout is never eligible"
+            );
+            assert_eq!(
+                classify(empty_poll, Some(LogicalTime::INDEFINITE), false, None),
+                ineligible,
+                "the indefinite sentinel is never eligible"
+            );
+            assert_eq!(classify(empty_poll, finite, true, None), ineligible);
+            assert_eq!(classify(empty_poll, finite, false, Some(1)), ineligible);
+            let one_fd: Syscall = reverie::syscalls::Poll::new().with_nfds(1).into();
+            assert_eq!(classify(one_fd, finite, false, None), ineligible);
+            let high_bits: Syscall = reverie::syscalls::Poll::new().with_nfds(1 << 32).into();
+            assert_eq!(
+                classify(high_bits, finite, false, None),
+                eligible,
+                "Linux nfds is unsigned int, so 1<<32 normalizes to 0"
+            );
+        }
+        let empty_ppoll: Syscall = reverie::syscalls::Ppoll::new()
+            .with_nfds(0)
+            .with_sigmask(None)
+            .into();
+        assert_eq!(classify(empty_ppoll, finite, false, None), eligible);
+        assert_eq!(
+            classify(empty_ppoll, Some(LogicalTime::INDEFINITE), false, None),
+            ineligible
+        );
+        assert_eq!(classify(empty_ppoll, finite, false, Some(1)), ineligible);
+        let masked_ppoll: Syscall = reverie::syscalls::Ppoll::new()
+            .with_nfds(0)
+            .with_sigmask(Addr::from_raw(0x1000))
+            .into();
+        assert_eq!(classify(masked_ppoll, finite, false, None), ineligible);
+        let one_fd_ppoll: Syscall = reverie::syscalls::Ppoll::new()
+            .with_nfds(1)
+            .with_sigmask(None)
+            .into();
+        assert_eq!(classify(one_fd_ppoll, finite, false, None), ineligible);
+        assert_eq!(
+            classify_stamped(empty_ppoll, None, false, None, finite),
+            ineligible,
+            "a finite stamped deadline cannot create eligibility"
+        );
+        assert_eq!(
+            classify_stamped(
+                empty_ppoll,
+                Some(LogicalTime::INDEFINITE),
+                false,
+                None,
+                finite,
+            ),
+            ineligible,
+            "a timerfd-stamped finite deadline cannot create eligibility"
+        );
+        #[cfg(target_arch = "x86_64")]
+        {
+            let epoll: Syscall = reverie::syscalls::EpollWait::new().into();
+            assert_eq!(classify(epoll, finite, false, None), ineligible);
+        }
+    }
+
+    /// One Resources value cannot carry a B0 classification into its next
+    /// classification: every rejected reuse clears all three fields.
+    #[test]
+    fn no_descriptor_classification_does_not_survive_reuse() {
+        let fin = Some(LogicalTime::from_nanos(1_000_000));
+        let mut rsrc = Resources::new(DetTid::from_raw(1));
+        #[cfg(target_arch = "x86_64")]
+        {
+            let empty_poll: Syscall = reverie::syscalls::Poll::new().with_nfds(0).into();
+            classify_no_descriptor_poll(empty_poll, &mut rsrc, fin, false);
+            assert!(rsrc.poll_has_no_descriptors);
+            assert!(rsrc.polls_guest_state_only);
+            assert!(!rsrc.relies_on_guest_held_marks);
+
+            let cases: Vec<Syscall> = vec![
+                reverie::syscalls::Poll::new().with_nfds(1).into(),
+                reverie::syscalls::Poll::new().with_nfds(0).into(),
+                reverie::syscalls::Read::new().into(),
+            ];
+            for (i, call) in cases.into_iter().enumerate() {
+                // Start from an eligible triple for every rejected reuse:
+                // a descriptor poll, then the same poll in record/replay
+                // mode, then an ordinary descriptor syscall.
+                rsrc.poll_has_no_descriptors = true;
+                rsrc.polls_guest_state_only = true;
+                rsrc.relies_on_guest_held_marks = true;
+                classify_no_descriptor_poll(call, &mut rsrc, fin, i == 1);
+                assert!(!rsrc.poll_has_no_descriptors, "case {i}");
+                assert!(!rsrc.polls_guest_state_only, "case {i}");
+                assert!(!rsrc.relies_on_guest_held_marks, "case {i}");
+            }
+
+            // Independently supplied guest-held authority is not B0-owned:
+            // a descriptor poll and an ordinary descriptor call retain it
+            // exactly, while an eligible zero-descriptor poll replaces it
+            // with the B0 triple.
+            let mut held = Resources::new(DetTid::from_raw(1));
+            held.polls_guest_state_only = true;
+            held.relies_on_guest_held_marks = true;
+            let one_fd: Syscall = reverie::syscalls::Poll::new().with_nfds(1).into();
+            classify_no_descriptor_poll(one_fd, &mut held, fin, false);
+            assert!(!held.poll_has_no_descriptors);
+            assert!(held.polls_guest_state_only);
+            assert!(held.relies_on_guest_held_marks);
+            let read: Syscall = reverie::syscalls::Read::new().with_fd(8).into();
+            classify_no_descriptor_poll(read, &mut held, fin, false);
+            assert!(!held.poll_has_no_descriptors);
+            assert!(held.polls_guest_state_only);
+            assert!(held.relies_on_guest_held_marks);
+            classify_no_descriptor_poll(empty_poll, &mut held, fin, false);
+            assert!(held.poll_has_no_descriptors);
+            assert!(held.polls_guest_state_only);
+            assert!(!held.relies_on_guest_held_marks);
+        }
+        let ppoll: Syscall = reverie::syscalls::Ppoll::new()
+            .with_nfds(0)
+            .with_sigmask(None)
+            .into();
+        classify_no_descriptor_poll(ppoll, &mut rsrc, fin, false);
+        assert!(rsrc.poll_has_no_descriptors && rsrc.polls_guest_state_only);
+        let masked: Syscall = reverie::syscalls::Ppoll::new()
+            .with_nfds(0)
+            .with_sigmask(Addr::from_raw(0x1000))
+            .into();
+        classify_no_descriptor_poll(masked, &mut rsrc, fin, false);
+        assert!(!rsrc.poll_has_no_descriptors);
+        assert!(!rsrc.polls_guest_state_only);
+        assert!(!rsrc.relies_on_guest_held_marks);
+    }
+
+    /// A handler-supplied guest-held poll keeps its mark-dependent
+    /// proof through classification on both retry mechanisms: the
+    /// generic path refreshes before capture, while the kernel-signal
+    /// path captures the dispatcher's request directly.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn guest_held_poll_authority_survives_classification_to_capture() {
+        use crate::syscall_hot_path_tests::InjectGuest;
+
+        let mut guest = InjectGuest::<crate::SeededMode>::new(Ok(0));
+        let detfd = crate::fd::DetFd::new(
+            8,
+            nix::fcntl::OFlag::O_RDWR,
+            crate::fd::FdType::Pipe,
+            crate::types::OpenFileId::new(crate::types::DetPid::from_raw(4242), 900),
+        );
+        detfd.set_guest_held();
+        guest
+            .thread_state()
+            .file_metadata
+            .lock()
+            .unwrap()
+            .file_handles
+            .insert(8, detfd);
+        let mut pollfd = libc::pollfd {
+            fd: 8,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let address = &mut pollfd as *mut libc::pollfd as usize;
+        let calls: [Syscall; 2] = [
+            reverie::syscalls::Poll::new()
+                .with_fds(AddrMut::from_raw(address))
+                .with_nfds(1)
+                .into(),
+            reverie::syscalls::Ppoll::new()
+                .with_fds(AddrMut::from_raw(address))
+                .with_nfds(1)
+                .with_sigmask(None)
+                .into(),
+        ];
+        let finite = Some(LogicalTime::from_nanos(1_000_000));
+        for generic in [false, true] {
+            for call in calls {
+                let mut rsrc = Resources::new(guest.thread_state().dettid);
+                rsrc.relies_on_guest_held_marks =
+                    poll_targets_guest_held(&mut guest, Some(address), 1);
+                rsrc.polls_guest_state_only = rsrc.relies_on_guest_held_marks;
+                assert!(rsrc.relies_on_guest_held_marks);
+                classify_no_descriptor_poll(call, &mut rsrc, finite, false);
+                if generic {
+                    refresh_guest_poll_state(&mut guest, call, &mut rsrc);
+                }
+                let _proof = GuestHeldPollProof::capture(&mut guest, call, &mut rsrc);
+                assert!(!rsrc.poll_has_no_descriptors, "generic={generic}");
+                assert!(rsrc.polls_guest_state_only, "generic={generic}");
+                assert!(rsrc.relies_on_guest_held_marks, "generic={generic}");
+            }
+        }
+    }
+
+    /// Refresh preserves a dispatcher-classified B0 request only while
+    /// its operands still name that same zero-descriptor poll. Changed
+    /// operands, a mask, another syscall, or record/replay revoke the
+    /// complete B0-derived triple before ordinary classification runs.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn refresh_revokes_stale_no_descriptor_authority() {
+        use crate::syscall_hot_path_tests::InjectGuest;
+
+        let mut guest = InjectGuest::<crate::SeededMode>::new(Ok(0));
+        let detfd = crate::fd::DetFd::new(
+            8,
+            nix::fcntl::OFlag::O_RDWR,
+            crate::fd::FdType::Pipe,
+            crate::types::OpenFileId::new(crate::types::DetPid::from_raw(4242), 901),
+        );
+        detfd.set_guest_held();
+        guest
+            .thread_state()
+            .file_metadata
+            .lock()
+            .unwrap()
+            .file_handles
+            .insert(8, detfd);
+        let mut pollfd = libc::pollfd {
+            fd: 8,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let address = &mut pollfd as *mut libc::pollfd as usize;
+        let stale = || {
+            let mut rsrc = Resources::new(DetTid::from_raw(1));
+            rsrc.poll_has_no_descriptors = true;
+            rsrc.polls_guest_state_only = true;
+            rsrc
+        };
+        let triple = |rsrc: &Resources| {
+            (
+                rsrc.poll_has_no_descriptors,
+                rsrc.polls_guest_state_only,
+                rsrc.relies_on_guest_held_marks,
+            )
+        };
+        let empty_poll: Syscall = reverie::syscalls::Poll::new().with_nfds(0).into();
+        let mut rsrc = stale();
+        refresh_guest_poll_state(&mut guest, empty_poll, &mut rsrc);
+        assert_eq!(triple(&rsrc), (true, true, false));
+
+        let one_fd: Syscall = reverie::syscalls::Poll::new()
+            .with_fds(AddrMut::from_raw(address))
+            .with_nfds(1)
+            .into();
+        let mut rsrc = stale();
+        refresh_guest_poll_state(&mut guest, one_fd, &mut rsrc);
+        assert_eq!(triple(&rsrc), (false, true, true));
+
+        let masked: Syscall = reverie::syscalls::Ppoll::new()
+            .with_fds(AddrMut::from_raw(address))
+            .with_nfds(0)
+            .with_sigmask(Addr::from_raw(0x1000))
+            .into();
+        let mut rsrc = stale();
+        refresh_guest_poll_state(&mut guest, masked, &mut rsrc);
+        assert_eq!(triple(&rsrc), (false, false, false));
+
+        let read: Syscall = reverie::syscalls::Read::new().with_fd(8).into();
+        let mut rsrc = stale();
+        refresh_guest_poll_state(&mut guest, read, &mut rsrc);
+        assert_eq!(triple(&rsrc), (false, true, true));
+
+        let flock: Syscall = reverie::syscalls::Flock::new().with_fd(8).into();
+        let mut rsrc = stale();
+        refresh_guest_poll_state(&mut guest, flock, &mut rsrc);
+        assert_eq!(triple(&rsrc), (false, false, false));
+
+        guest.config.recordreplay_modes = true;
+        let mut rsrc = stale();
+        refresh_guest_poll_state(&mut guest, empty_poll, &mut rsrc);
+        assert_eq!(triple(&rsrc), (false, false, false));
+    }
+
     /// The virtual `RLIMIT_NOFILE` comparisons Linux makes: a poll count
     /// binds only strictly above the limit (`do_sys_poll`), a descriptor
     /// number at it as well (`ksys_dup3`, `do_fcntl`), the kernel's
@@ -9603,10 +10083,7 @@ mod tests {
         assert!(!fd_at_or_above_nofile(-1, libc::RLIM64_INFINITY));
         assert!(fd_at_or_above_nofile(1_048_576, 1_048_576));
 
-        let guest =
-            crate::syscall_hot_path_tests::InjectGuest::<crate::record_or_replay::NoopTool>::new(
-                Ok(0),
-            );
+        let guest = crate::syscall_hot_path_tests::InjectGuest::<crate::SeededMode>::new(Ok(0));
         assert_eq!(nofile_limit(&guest), 1_048_576, "the virtual default");
         guest.thread_state().resource_limits.lock().unwrap().set(
             reverie::syscalls::linux_abi::RLIMIT_NOFILE,
@@ -11033,6 +11510,76 @@ mod tests {
         }
     }
 
+    /// dh-ng607m seat R1: eligibility to leave the retry loop for a copy
+    /// pending before publication is separate from the final EINTR
+    /// decision above. A default-action copy and a caught copy queued
+    /// behind an ignored one must both reach delivery/settlement; the
+    /// old caught-first-only predicate left both spinning in the loop.
+    #[test]
+    fn entry_pending_progress_is_not_the_final_eintr_decision() {
+        let bit = |signal: i32| 1u64 << (signal - 1);
+        let alrm = bit(libc::SIGALRM);
+        let usr1 = bit(libc::SIGUSR1);
+        let term = bit(libc::SIGTERM);
+        let chld = bit(libc::SIGCHLD);
+        let tstp = bit(libc::SIGTSTP);
+        let sets_of = reverie::SignalSets::new;
+        for (label, sets, defers_stops, expected) in [
+            // The two R1 counterexamples: progress, though the settlement
+            // above returns ERESTARTSYS for both shapes.
+            ("default SIGTERM", sets_of(0, term, 0, 0, usr1), false, true),
+            (
+                "ignored first, caught behind",
+                sets_of(0, alrm | usr1, 0, usr1, alrm),
+                false,
+                true,
+            ),
+            // Controls: no progress for copies Linux does not act on.
+            (
+                "ignored only",
+                sets_of(0, alrm, 0, alrm, usr1),
+                false,
+                false,
+            ),
+            (
+                "default-ignored SIGCHLD, no handler",
+                sets_of(0, chld, 0, 0, usr1),
+                false,
+                false,
+            ),
+            (
+                "blocked caught",
+                sets_of(0, alrm, alrm, 0, alrm),
+                false,
+                false,
+            ),
+            ("nothing pending", sets_of(0, 0, 0, 0, alrm), false, false),
+            // A caught SIGCHLD does progress on this route: child-exit
+            // publication there is scheduler-committed, not host-timed.
+            ("caught SIGCHLD", sets_of(0, chld, 0, 0, chld), false, true),
+            // Default job-control stops defer only where the wait's restart
+            // keeps its deadline.
+            (
+                "default stop, deferred",
+                sets_of(0, tstp, 0, 0, 0),
+                true,
+                false,
+            ),
+            (
+                "default stop, not deferred",
+                sets_of(0, tstp, 0, 0, 0),
+                false,
+                true,
+            ),
+        ] {
+            assert_eq!(
+                entry_pending_interrupts(sets, defers_stops),
+                expected,
+                "{label}"
+            );
+        }
+    }
+
     /// <https://github.com/rrnewton/hermit/issues/4929> (the Codex review of
     /// slice 2, round 2): a receive or an accept on a socket with a finite
     /// `SO_RCVTIMEO` ends with EINTR, whatever its handler's `SA_RESTART`, as
@@ -11372,6 +11919,7 @@ mod tests {
         let block = RestartBlock {
             rip: 0x4000_1234,
             deadline: Some(LogicalTime::from_nanos(300_000_000)),
+            host_deadline: None,
             call: RestartCall::Futex(reverie::syscalls::Futex::new().with_timeout(Some(timeout))),
         };
         // The kernel's restart runs restart_syscall at the interrupted call's address.
@@ -11400,6 +11948,7 @@ mod tests {
         let record = |call| RestartBlock {
             rip: 0x4000_1234,
             deadline,
+            host_deadline: None,
             call,
         };
         let rerun = record(RestartCall::PollRerun(poll));
@@ -11487,16 +12036,20 @@ mod accept_routing_tests {
     /// run in turn (`Detcore::accept_in_turn_enabled`), and a guest whose
     /// table holds `LISTENER`, a stream socket marked eligible, as
     /// `socket(2)` marks one the container creates.
-    fn replay_with_listener() -> (Detcore<NoopTool>, InjectGuest<NoopTool>) {
+    fn replay_with_listener() -> (
+        Detcore<crate::SeededMode<NoopTool>>,
+        InjectGuest<crate::SeededMode>,
+    ) {
         let config = Config {
             sequentialize_threads: true,
             ..Config::default()
         };
-        let mut tool = <Detcore<NoopTool> as Tool>::new(Pid::from_raw(4242), &config);
+        let mut tool =
+            <Detcore<crate::SeededMode<NoopTool>> as Tool>::new(Pid::from_raw(4242), &config);
         tool.cfg.recordreplay_modes = true;
         tool.cfg.replaying = true;
         assert!(tool.accept_in_turn_enabled());
-        let mut guest = InjectGuest::<NoopTool>::new(Ok(0));
+        let mut guest = InjectGuest::<crate::SeededMode>::new(Ok(0));
         guest.config = config;
         guest.config.recordreplay_modes = true;
         guest.config.replaying = true;
@@ -11552,7 +12105,7 @@ mod accept_routing_tests {
                 "descriptor {fd}"
             );
             assert!(
-                replay_serves_socket_call_from_log::<_, NoopTool>(
+                replay_serves_socket_call_from_log::<_, crate::SeededMode>(
                     &mut guest,
                     Syscall::from(accept_on(fd))
                 ),
@@ -11576,7 +12129,7 @@ mod accept_routing_tests {
             ("accept4", Syscall::from(accept_on(UNMODELLED))),
         ] {
             assert!(
-                replay_serves_socket_call_from_log::<_, NoopTool>(&mut guest, call),
+                replay_serves_socket_call_from_log::<_, crate::SeededMode>(&mut guest, call),
                 "{label}"
             );
         }
@@ -11758,7 +12311,7 @@ pub(crate) mod kernel_signal_wait_failures {
 
     struct WaitGuest {
         config: Config,
-        thread: ThreadState<()>,
+        thread: ThreadState<crate::SeededMode>,
         pid: Pid,
         tid: Pid,
         commit_fails: bool,
@@ -11767,6 +12320,8 @@ pub(crate) mod kernel_signal_wait_failures {
         proof_script: Option<Arc<Mutex<ProofScript>>>,
         /// The signal sets `Guest::signal_sets` reports, where it reports any.
         sets: Option<reverie::SignalSets>,
+        /// The eligible shared mask the scheduler answers, or identity.
+        eligible_shared: Option<u64>,
     }
 
     impl WaitGuest {
@@ -11774,7 +12329,7 @@ pub(crate) mod kernel_signal_wait_failures {
         /// installed.
         fn new(tid: Pid, mask: KernelSigset) -> (Self, Kernel) {
             let config = Config::default();
-            let thread = ThreadState::new(DetPid::from_raw(1), &config, ());
+            let thread = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &config, ());
             let kernel = Arc::new(Mutex::new(FakeKernel {
                 blocked: mask,
                 ..FakeKernel::default()
@@ -11789,6 +12344,7 @@ pub(crate) mod kernel_signal_wait_failures {
                 kernel: kernel.clone(),
                 proof_script: None,
                 sets: None,
+                eligible_shared: None,
             };
             (guest, kernel)
         }
@@ -12700,6 +13256,16 @@ pub(crate) mod kernel_signal_wait_failures {
                     GlobalRequest::PendingRealTimeExpirations(_) => {
                         return (None, GlobalResponse::PendingRealTimeExpirations(0));
                     }
+                    GlobalRequest::SharedPendingEligible(_, shared) => {
+                        // Identity unless the test scripts an eligible mask
+                        // (a copy claimed for another thread).
+                        return (
+                            None,
+                            GlobalResponse::SharedPendingEligible(
+                                self.eligible_shared.unwrap_or(*shared),
+                            ),
+                        );
+                    }
                     GlobalRequest::PtyReader(control) => {
                         script.lock().unwrap().pty_reader.push(*control);
                         return (None, GlobalResponse::PtyReader(false));
@@ -12768,10 +13334,10 @@ pub(crate) mod kernel_signal_wait_failures {
                 kernel.caught,
             ))
         }
-        fn thread_state_mut(&mut self) -> &mut ThreadState<()> {
+        fn thread_state_mut(&mut self) -> &mut ThreadState<crate::SeededMode> {
             &mut self.thread
         }
-        fn thread_state(&self) -> &ThreadState<()> {
+        fn thread_state(&self) -> &ThreadState<crate::SeededMode> {
             &self.thread
         }
         async fn regs(&mut self) -> libc::user_regs_struct {
@@ -13206,14 +13772,7 @@ pub(crate) mod kernel_signal_wait_failures {
                 .0
         } else if matches!(case, "operand" | "unknown") {
             retry_nonblocking_syscall_helper(
-                &mut guest,
-                poll_probe,
-                resources,
-                None,
-                None,
-                None,
-                false,
-                AtDeadline::Expire,
+                &mut guest, poll_probe, resources, None, None, None, false,
             )
             .await
         } else {
@@ -13225,7 +13784,6 @@ pub(crate) mod kernel_signal_wait_failures {
                 None,
                 None,
                 false,
-                AtDeadline::Expire,
             )
             .await
         };
@@ -13443,7 +14001,6 @@ pub(crate) mod kernel_signal_wait_failures {
                 None,
                 None,
                 false,
-                AtDeadline::Expire,
             )
             .await
             .map_err(|error| error.into_errno().expect("guest errno"));
@@ -13534,7 +14091,6 @@ pub(crate) mod kernel_signal_wait_failures {
             None,
             Some(Errno::EINTR),
             true,
-            AtDeadline::Expire,
         )
         .await
         .map_err(|error| error.into_errno().expect("guest errno"));
@@ -13544,6 +14100,183 @@ pub(crate) mod kernel_signal_wait_failures {
         assert_eq!(kernel.held_slot, None);
         assert_eq!(kernel.empty_read_probes, Some(1), "exactly one probe ran");
         assert_eq!(script.lock().unwrap().requests.len(), 1);
+    }
+
+    /// dh-ng607m (seat F2a): the retry loop itself, on KVM capabilities,
+    /// with a copy pending before the poll's first request is published.
+    /// The entry check takes it to the guarded settlement after exactly
+    /// one probe; with the check disabled (mutant C in the seat review)
+    /// every case instead runs to the scripted ready probe. Unreadable
+    /// sets never signal the wait.
+    #[cfg(target_arch = "x86_64")]
+    #[tokio::test]
+    async fn a_poll_pending_before_publication_reaches_settlement() {
+        let bit = |signal: i32| 1u64 << (signal - 1);
+        let alrm = bit(libc::SIGALRM);
+        let usr1 = bit(libc::SIGUSR1);
+        let term = bit(libc::SIGTERM);
+        let sets_of = reverie::SignalSets::new;
+        for (label, sets, unreadable, expected, probes) in [
+            (
+                "caught pending at entry ends with EINTR",
+                Some(sets_of(alrm, 0, 0, 0, alrm)),
+                false,
+                Err(Errno::EINTR),
+                1,
+            ),
+            (
+                "default SIGTERM pending at entry reaches delivery",
+                Some(sets_of(term, 0, 0, 0, 0)),
+                false,
+                Err(Errno::ERESTARTSYS),
+                1,
+            ),
+            (
+                "ignored first, caught behind reaches settlement",
+                Some(sets_of(0, alrm | usr1, 0, usr1, alrm)),
+                false,
+                Err(Errno::ERESTARTSYS),
+                1,
+            ),
+            (
+                "blocked caught copy keeps waiting",
+                Some(sets_of(alrm, 0, alrm, 0, alrm)),
+                false,
+                Ok(1),
+                4,
+            ),
+            ("unreadable sets never signal", None, true, Ok(1), 4),
+        ] {
+            let (mut guest, kernel) = WaitGuest::new(Pid::from_raw(3), guest_mask());
+            guest.config.backend.provides_process_signal_control = true;
+            guest
+                .config
+                .backend
+                .supports_blocked_wait_signal_interruption = false;
+            guest.config.sequentialize_threads = true;
+            guest.thread.dettid = DetTid::from_raw(3);
+            guest.thread.detpid = Some(DetPid::from_raw(3));
+            guest.sets = sets;
+            if unreadable {
+                kernel
+                    .lock()
+                    .unwrap()
+                    .read_failures
+                    .extend(std::iter::repeat_n(Errno::ENOSYS, 8));
+            }
+            let script = Arc::new(Mutex::new(ProofScript::default()));
+            guest.proof_script = Some(script.clone());
+            let mut resources = Resources::new(guest.thread.dettid);
+            resources.insert(ResourceID::InternalIOPolling, Permission::W);
+            resources.fyi("poll");
+            resources.set_signal_interrupt_errno(Errno::EINTR);
+            resources.set_signal_wake_contract(SignalWakeContract::Interruptible);
+            let result = retry_nonblocking_syscall_helper(
+                &mut guest,
+                syscalls::Poll::new().with_nfds(0).with_timeout(-1),
+                resources,
+                None,
+                None,
+                None,
+                false,
+            )
+            .await
+            .map_err(|error| error.into_errno().expect("guest errno"));
+            assert_eq!(result, expected, "{label}");
+            assert_eq!(script.lock().unwrap().probes, probes, "{label}");
+        }
+    }
+
+    /// dh-ng607m R1 (seat D1): a shared copy the scheduler claimed for
+    /// another thread does not end this poller's wait at entry. With the
+    /// eligibility answer scripted to exclude it, the same sets that
+    /// settle above keep waiting like the blocked case. Deleting the
+    /// poll loop's use of the eligibility answer makes this test settle
+    /// ERESTARTSYS and fail.
+    #[cfg(target_arch = "x86_64")]
+    #[tokio::test]
+    async fn a_poll_whose_shared_copy_is_claimed_for_another_keeps_waiting() {
+        let bit = |signal: i32| 1u64 << (signal - 1);
+        let alrm = bit(libc::SIGALRM);
+        let usr1 = bit(libc::SIGUSR1);
+        let (mut guest, _kernel) = WaitGuest::new(Pid::from_raw(3), guest_mask());
+        guest.config.backend.provides_process_signal_control = true;
+        guest
+            .config
+            .backend
+            .supports_blocked_wait_signal_interruption = false;
+        guest.config.sequentialize_threads = true;
+        guest.thread.dettid = DetTid::from_raw(3);
+        guest.thread.detpid = Some(DetPid::from_raw(3));
+        // The same shared shape that reaches settlement in the table above.
+        guest.sets = Some(reverie::SignalSets::new(0, alrm | usr1, 0, usr1, alrm));
+        guest.eligible_shared = Some(0);
+        let script = Arc::new(Mutex::new(ProofScript::default()));
+        guest.proof_script = Some(script.clone());
+        let mut resources = Resources::new(guest.thread.dettid);
+        resources.insert(ResourceID::InternalIOPolling, Permission::W);
+        resources.fyi("poll");
+        resources.set_signal_interrupt_errno(Errno::EINTR);
+        resources.set_signal_wake_contract(SignalWakeContract::Interruptible);
+        let result = retry_nonblocking_syscall_helper(
+            &mut guest,
+            syscalls::Poll::new().with_nfds(0).with_timeout(-1),
+            resources,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .map_err(|error| error.into_errno().expect("guest errno"));
+        assert_eq!(result, Ok(1), "claimed copy must not settle this poll");
+        assert_eq!(script.lock().unwrap().probes, 4);
+    }
+
+    /// Seat N8: a finite poll reads its deadline-keeping restart from the
+    /// ORIGINAL call. With a default SIGTSTP pending at entry, the stop is
+    /// deferred, so the wait keeps polling to its ready probe; reading the
+    /// flag from the converted timeout=0 call instead left the wait for
+    /// settlement on the first probe (the pre-fix behavior this pins).
+    #[cfg(target_arch = "x86_64")]
+    #[tokio::test]
+    async fn a_finite_poll_defers_a_pending_default_stop_at_entry() {
+        let (mut guest, _kernel) = WaitGuest::new(Pid::from_raw(3), guest_mask());
+        guest.config.backend.provides_process_signal_control = true;
+        guest
+            .config
+            .backend
+            .supports_blocked_wait_signal_interruption = false;
+        guest.config.sequentialize_threads = true;
+        guest.thread.dettid = DetTid::from_raw(3);
+        guest.thread.detpid = Some(DetPid::from_raw(3));
+        guest.sets = Some(reverie::SignalSets::new(
+            1u64 << (libc::SIGTSTP - 1),
+            0,
+            0,
+            0,
+            0,
+        ));
+        let script = Arc::new(Mutex::new(ProofScript::default()));
+        guest.proof_script = Some(script.clone());
+        let mut resources = Resources::new(guest.thread.dettid);
+        resources.insert(ResourceID::InternalIOPolling, Permission::W);
+        resources.fyi("poll");
+        resources.set_signal_interrupt_errno(Errno::EINTR);
+        resources.set_signal_wake_contract(SignalWakeContract::Interruptible);
+        let result = retry_nonblocking_syscall_helper(
+            &mut guest,
+            syscalls::Poll::new().with_nfds(0).with_timeout(5000),
+            resources,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .map_err(|error| error.into_errno().expect("guest errno"));
+        assert_eq!(result, Ok(1), "the finite poll keeps waiting");
+        assert_eq!(script.lock().unwrap().probes, 4);
     }
 
     /// Run the real generic read loop, including its retry TraceSchedEvent.
@@ -13606,7 +14339,6 @@ pub(crate) mod kernel_signal_wait_failures {
             None,
             None,
             false,
-            AtDeadline::Expire,
         )
         .await;
         (result, kernel, script)
@@ -13646,6 +14378,7 @@ pub(crate) mod kernel_signal_wait_failures {
             match guest.thread.restart_block {
                 Some(RestartBlock {
                     deadline: kept_deadline,
+                    host_deadline: None,
                     call: RestartCall::PollRerun(rerun),
                     ..
                 }) if kept => {
@@ -15791,6 +16524,7 @@ pub(crate) mod kernel_signal_wait_failures {
         let kept = || RestartBlock {
             rip: 0x1234,
             deadline: Some(LogicalTime::from_nanos(4567)),
+            host_deadline: None,
             call: RestartCall::PollRerun(reverie::syscalls::Poll::new().with_timeout(100)),
         };
         let erestartsys = || Err::<i64, Error>(Errno::ERESTARTSYS.into());
@@ -16459,15 +17193,18 @@ mod backend_refusal_tests {
     /// refused with `refusal`.
     fn fail_closed(
         refusal: Option<reverie::UnsupportedRefusal>,
-    ) -> (Detcore<NoopTool>, InjectGuest<NoopTool>) {
+    ) -> (
+        Detcore<crate::SeededMode>,
+        InjectGuest<crate::SeededMode<NoopTool>>,
+    ) {
         let config = Config {
             panic_on_unsupported_syscalls: true,
             exit_on_unsupported_syscall: true,
             shutdown_on_unsupported_syscall: false,
             ..Config::default()
         };
-        let tool = <Detcore<NoopTool> as Tool>::new(Pid::from_raw(4242), &config);
-        let mut guest = InjectGuest::<NoopTool>::new(Ok(0));
+        let tool = <Detcore<crate::SeededMode> as Tool>::new(Pid::from_raw(4242), &config);
+        let mut guest = InjectGuest::<crate::SeededMode>::new(Ok(0));
         guest.config = config;
         if let Some(refusal) = refusal {
             guest = guest.with_refusal(refusal);
@@ -16619,5 +17356,270 @@ mod turn_decision_tests {
             }
             assert_eq!(turn_decides_interruption(&cfg), expected, "{name}");
         }
+    }
+}
+
+/// What [`report_refusal_reason`] does with a refusal's text: an error event for a
+/// subscriber, and, where the run ends, one line on stderr. The tests of the
+/// refusals themselves assert the text handed to the reporter (`REFUSAL_MESSAGES`,
+/// which only the reporter writes), because a subscriber that a test sets for its
+/// own thread can miss the event if another test is the first to reach the
+/// logging callsite. What the reporter then does with that text is asserted here,
+/// apart, for each policy, in a process of its own, where no other test can be the
+/// first to reach the callsite.
+#[cfg(test)]
+mod refusal_reporter_tests {
+    use std::io::Write;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+
+    use super::REFUSAL_MESSAGES;
+    use super::report_refusal_reason;
+
+    /// The reason these tests report: one line, as every refusal's reason is.
+    const REASON: &str = "/proc/locks: the reporter's test refusal names its own reason";
+
+    /// Where a subscriber of these tests writes what it formats.
+    #[derive(Clone)]
+    struct Writer(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Writer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Writer {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self {
+            self.clone()
+        }
+    }
+
+    /// Whether `stdout` is what libtest prints for a run of the one test `test`
+    /// that passed, by complete lines: `running 1 test`, the test's own line
+    /// `test <name> ... ok`, and the summary of one passed test
+    /// ([`is_the_summary_of_one_passed_test`]). A run of other tests, of none, or
+    /// of more than one does not show it, and neither does a run of eleven, whose
+    /// summary holds the text `1 passed`.
+    fn shows_only_this_test_passed(test: &str, stdout: &str) -> bool {
+        let lines: Vec<&str> = stdout.lines().collect();
+        let own_line = format!("test {test} ... ok");
+        lines.contains(&"running 1 test")
+            && lines.contains(&own_line.as_str())
+            && lines
+                .iter()
+                .any(|line| is_the_summary_of_one_passed_test(line))
+    }
+
+    /// The summary line of a run of one test that passed, whole: `test result: ok.
+    /// 1 passed; 0 failed; 0 ignored; 0 measured; <n> filtered out; finished in
+    /// <t>s`, with a count for `<n>` and a time for `<t>`.
+    fn is_the_summary_of_one_passed_test(line: &str) -> bool {
+        let fields: Vec<&str> = line.split("; ").collect();
+        let &[passed, failed, ignored, measured, filtered, finished] = fields.as_slice() else {
+            return false;
+        };
+        passed == "test result: ok. 1 passed"
+            && failed == "0 failed"
+            && ignored == "0 ignored"
+            && measured == "0 measured"
+            && filtered
+                .strip_suffix(" filtered out")
+                .is_some_and(|count| count.parse::<u32>().is_ok())
+            && finished
+                .strip_prefix("finished in ")
+                .and_then(|seconds| seconds.strip_suffix('s'))
+                .is_some_and(|seconds| seconds.parse::<f64>().is_ok())
+    }
+
+    /// How many times `stderr` holds the reporter's line, `hermit: ` and
+    /// `reason`, as a complete line of its own: from its first byte to its
+    /// newline. A line that only ends with it, or only begins with it, is not it.
+    fn reporter_lines(stderr: &str, reason: &str) -> usize {
+        let line = format!("hermit: {reason}\n");
+        stderr
+            .split_inclusive('\n')
+            .filter(|candidate| *candidate == line)
+            .count()
+    }
+
+    /// Run test `name` of this module again in a process of its own, as the
+    /// repository's other process-isolated tests do
+    /// (`detlog::root_lifecycle_record_tests`). In that process this returns `None`
+    /// and the test goes on to its assertions; in the parent it returns the child's
+    /// output, after checking that the child's own report is that this one test ran
+    /// and passed ([`shows_only_this_test_passed`]). A child has one test thread
+    /// and no neighbour, so its subscriber is the first and only one that the
+    /// logging callsite meets.
+    fn in_a_process_of_its_own(name: &str) -> Option<std::process::Output> {
+        const CHILD: &str = "HERMIT_REFUSAL_REPORTER_CHILD";
+        let test = format!(
+            "{}::{name}",
+            module_path!()
+                .split_once("::")
+                .expect("a module below the crate")
+                .1
+        );
+        if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new(&test)) {
+            return None;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test.as_str(), "--nocapture", "--test-threads=1"])
+            .env(CHILD, &test)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && shows_only_this_test_passed(&test, &stdout),
+            "the child {test} did not pass alone: {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+        Some(output)
+    }
+
+    /// What a real subscriber of this thread formats when `REASON` is reported
+    /// under `fail_closed`, and what the reporter handed to the test-only list.
+    fn the_log_of_one_report(fail_closed: bool) -> (String, Vec<String>) {
+        REFUSAL_MESSAGES.with(|messages| messages.borrow_mut().clear());
+        let output = Writer(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(output.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            report_refusal_reason(fail_closed, REASON)
+        });
+        let log = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        let reported = REFUSAL_MESSAGES.with(|messages| messages.borrow().clone());
+        (log, reported)
+    }
+
+    /// The log holds one event, an error, carrying the reason whole.
+    fn assert_one_error_event(log: &str) {
+        assert_eq!(log.lines().count(), 1, "the log:\n{log}");
+        assert!(log.starts_with("ERROR "), "not an error event:\n{log}");
+        assert!(
+            log.trim_end().ends_with(REASON),
+            "the reason is not whole:\n{log}"
+        );
+    }
+
+    /// A refusal that ends the run (`fail_closed`, the setting
+    /// `panic_on_unsupported_syscalls`): the reporter logs it as an error event and
+    /// writes `hermit: ` and the reason as one line on stderr, once. The parent
+    /// reads the child's stderr, the stderr of a run that ends with a refusal,
+    /// and finds that line once, as a complete line, and the reason nowhere else.
+    #[test]
+    fn a_refusal_that_ends_the_run_is_logged_as_an_error_and_written_to_stderr() {
+        let Some(output) = in_a_process_of_its_own(
+            "a_refusal_that_ends_the_run_is_logged_as_an_error_and_written_to_stderr",
+        ) else {
+            let (log, reported) = the_log_of_one_report(true);
+            assert_one_error_event(&log);
+            assert_eq!(reported, [REASON]);
+            return;
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            reporter_lines(&stderr, REASON),
+            1,
+            "stderr of the run that ended:\n{stderr}"
+        );
+        assert_eq!(
+            stderr.matches(REASON).count(),
+            1,
+            "stderr of the run that ended:\n{stderr}"
+        );
+    }
+
+    /// A refusal that lets the run go on: the reporter logs it as an error event
+    /// and does not write the reason to stderr, which on a backend whose tool runs
+    /// inside the guest process is the guest's own descriptor 2. The parent checks
+    /// that the reason is nowhere on the child's stderr; it does not examine
+    /// anything else that stderr holds.
+    #[test]
+    fn a_refusal_that_lets_the_run_go_on_is_logged_as_an_error_and_not_written_to_stderr() {
+        let Some(output) = in_a_process_of_its_own(
+            "a_refusal_that_lets_the_run_go_on_is_logged_as_an_error_and_not_written_to_stderr",
+        ) else {
+            let (log, reported) = the_log_of_one_report(false);
+            assert_one_error_event(&log);
+            assert_eq!(reported, [REASON]);
+            return;
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains(REASON),
+            "stderr of the run that went on:\n{stderr}"
+        );
+    }
+
+    /// The check that a parent makes of its child's report, tried on output made
+    /// up for the purpose, so that it is seen to refuse what it is there to
+    /// refuse: the report must be that this one test ran and passed.
+    #[test]
+    fn the_parents_check_of_its_child_wants_the_complete_report_of_one_test() {
+        const NAME: &str = "syscalls::helpers::refusal_reporter_tests::the_test";
+        let alone = format!(
+            "\nrunning 1 test\ntest {NAME} ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 \
+             ignored; 0 measured; 4538 filtered out; finished in 0.01s\n\n"
+        );
+        assert!(shows_only_this_test_passed(NAME, &alone));
+        // Eleven tests that passed: their summary holds the text `1 passed`, so a
+        // search for that text would take the run for the one.
+        let eleven = alone
+            .replace("running 1 test", "running 11 tests")
+            .replace("ok. 1 passed", "ok. 11 passed");
+        assert!(eleven.contains("1 passed"));
+        assert!(!shows_only_this_test_passed(NAME, &eleven));
+        // One test passed, but another than the one named.
+        let other = alone.replace("::the_test ...", "::another_test ...");
+        assert!(other.contains("1 passed"));
+        assert!(!shows_only_this_test_passed(NAME, &other));
+        // No test ran.
+        let none = "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 \
+                    measured; 4539 filtered out; finished in 0.00s\n\n";
+        assert!(!shows_only_this_test_passed(NAME, none));
+        // The one test failed.
+        let failed = alone
+            .replace("... ok", "... FAILED")
+            .replace("ok. 1 passed; 0 failed", "FAILED. 0 passed; 1 failed");
+        assert!(!shows_only_this_test_passed(NAME, &failed));
+        // A summary that goes on after its last field is not the whole of one.
+        let longer = alone.replace("finished in 0.01s", "finished in 0.01s, and more");
+        assert!(!shows_only_this_test_passed(NAME, &longer));
+    }
+
+    /// The count of the reporter's line that the terminating parent makes, tried
+    /// on output made up for the purpose: a complete line counts, and a line that
+    /// only ends with it, only begins with it, or has no newline does not.
+    #[test]
+    fn the_parents_count_of_the_reporters_line_wants_a_complete_line() {
+        let line = format!("hermit: {REASON}\n");
+        assert_eq!(reporter_lines(&line, REASON), 1);
+        assert_eq!(reporter_lines(&format!("one\n{line}two\n"), REASON), 1);
+        assert_eq!(reporter_lines(&format!("{line}{line}"), REASON), 2);
+        // A line that ends with the reporter's, behind other bytes: a search for
+        // the text would count it.
+        let prefixed = format!("x{line}");
+        assert!(prefixed.contains(&line));
+        assert_eq!(reporter_lines(&prefixed, REASON), 0);
+        // A line that begins with it and goes on.
+        let longer = format!("hermit: {REASON} and more\n");
+        assert!(longer.contains(REASON));
+        assert_eq!(reporter_lines(&longer, REASON), 0);
+        // The same bytes without the newline that ends a line, and no bytes.
+        assert_eq!(reporter_lines(line.trim_end(), REASON), 0);
+        assert_eq!(reporter_lines("", REASON), 0);
     }
 }

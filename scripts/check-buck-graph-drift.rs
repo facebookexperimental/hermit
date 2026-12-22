@@ -236,9 +236,16 @@ fn run() -> Result<Pass, Outcome> {
     if shared_set.len() != shared.len() {
         violations.push(format!("{ALIASES}: duplicate entries"));
     }
-    let locked = lock_packages(&read(&root, "Cargo.lock")?)?;
+    let lock = classify_lock(&read(&root, "Cargo.lock")?)?;
     for entry in &shared {
-        if !locked.contains(entry.as_str()) {
+        if lock.path_only.contains(entry.as_str()) {
+            violations.push(format!(
+                "{ALIASES}: `{entry}` has only path packages in Cargo.lock, so \
+                 Reindeer walks them but emits no target and regeneration fails \
+                 on it after vendoring; the cell that holds them builds them, so \
+                 remove the entry"
+            ));
+        } else if !lock.names.contains(entry.as_str()) {
             violations.push(format!(
                 "{ALIASES}: `{entry}` is not a package in Cargo.lock (renamed or \
                  removed crate); regeneration would fail on it after vendoring"
@@ -268,7 +275,14 @@ fn run() -> Result<Pass, Outcome> {
             }
         }
     }
-    let direct = direct_deps(&root)?;
+    // A name whose every locked package is a path crate gets no generated
+    // target, however direct a dependency it is, so it covers no
+    // third-party reference. A sourced package of the same name can be
+    // emitted, so that name stays.
+    let direct: BTreeSet<String> = direct_deps(&root)?
+        .into_iter()
+        .filter(|name| !lock.path_only.contains(name))
+        .collect();
     for entry in already_aliased(&shared, &direct) {
         violations.push(format!(
             "{ALIASES}: `{entry}` is a dependency of a workspace member that \
@@ -641,23 +655,79 @@ fn shim_params(text: &str, def: &str) -> Option<BTreeSet<String>> {
     Some(params)
 }
 
-/// Package names recorded in Cargo.lock.
-fn lock_packages(text: &str) -> Result<BTreeSet<String>, String> {
+/// How Cargo.lock's packages classify each name for aliasing, from one
+/// pass over the parsed lock. A package's identity is its name, version and
+/// source together, and one name can hold several: a path crate beside a
+/// registry release of the same name, for one. Reindeer walks a path crate
+/// (no `source`) for its dependencies and emits no rules for it, since the
+/// Buck cell that holds it builds it, but it can emit the sourced package,
+/// so only a name whose every package is a path crate has no third-party
+/// target.
+#[derive(Debug, PartialEq, Eq)]
+struct LockClassification {
+    /// Every package name in the lock.
+    names: BTreeSet<String>,
+    /// Names with a sourced package, which Reindeer can emit.
+    sourced: BTreeSet<String>,
+    /// Names whose every package is a path crate.
+    path_only: BTreeSet<String>,
+}
+
+/// Classify Cargo.lock, refusing malformed evidence instead of skipping
+/// it: a package that isn't a table, a missing or mistyped name, version
+/// or source, and a repeated package identity all fail by name, because
+/// any of them could hide the sourced package an alias needs.
+fn classify_lock(text: &str) -> Result<LockClassification, String> {
     let lock: toml::Value = text
         .parse()
         .map_err(|error| format!("Cargo.lock: {error}"))?;
-    let mut names = BTreeSet::new();
-    if let Some(packages) = lock.get("package").and_then(toml::Value::as_array) {
-        for package in packages {
-            if let Some(name) = package.get("name").and_then(toml::Value::as_str) {
-                names.insert(name.to_string());
-            }
+    let packages = lock
+        .get("package")
+        .and_then(toml::Value::as_array)
+        .filter(|packages| !packages.is_empty())
+        .ok_or("Cargo.lock: no [[package]] entries read")?;
+    let mut identities = BTreeSet::new();
+    let mut sourced = BTreeSet::new();
+    let mut path = BTreeSet::new();
+    for (index, package) in packages.iter().enumerate() {
+        let at = format!("Cargo.lock: [[package]] {}", index + 1);
+        let package = package
+            .as_table()
+            .ok_or_else(|| format!("{at} is not a table"))?;
+        let field = |key: &str| -> Result<&str, String> {
+            package
+                .get(key)
+                .and_then(toml::Value::as_str)
+                .filter(|value| !value.is_empty() && !value.chars().any(char::is_whitespace))
+                .ok_or_else(|| format!("{at} has no usable {key}"))
+        };
+        let name = field("name")?;
+        let version = field("version")?;
+        let source = match package.get("source") {
+            None => None,
+            Some(_) => Some(field("source")?),
+        };
+        if !identities.insert((
+            name.to_string(),
+            version.to_string(),
+            source.map(str::to_string),
+        )) {
+            return Err(format!(
+                "{at} repeats the package identity {name} {version} ({})",
+                source.unwrap_or("path")
+            ));
+        }
+        if source.is_some() {
+            sourced.insert(name.to_string());
+        } else {
+            path.insert(name.to_string());
         }
     }
-    if names.is_empty() {
-        return Err("Cargo.lock: no [[package]] entries read".into());
-    }
-    Ok(names)
+    Ok(LockClassification {
+        names: sourced.union(&path).cloned().collect(),
+        path_only: path.difference(&sourced).cloned().collect(),
+        sourced,
+    })
 }
 
 /// The package names Reindeer emits unsuffixed aliases for, as far as
@@ -1168,12 +1238,67 @@ mod tests {
     }
 
     #[test]
-    fn lock_packages_reads_every_entry() {
+    fn a_sourced_package_survives_a_path_package_of_the_same_name() {
+        // One name, two identities: liteinst inside the Reverie tree beside
+        // a registry release Reindeer can emit. The path record alone must
+        // not reject the alias, while a name with only path records has no
+        // target however many versions it holds.
         let lock = "[[package]]\nname = \"liteinst\"\nversion = \"0.2.0\"\n\
-                    [[package]]\nname = \"sha2\"\nversion = \"0.10.9\"\n";
-        let names = lock_packages(lock).unwrap();
-        assert!(names.contains("liteinst"));
-        assert!(names.contains("sha2"));
-        assert!(!names.contains("liteinst2"));
+                    [[package]]\nname = \"liteinst\"\nversion = \"0.1.0\"\n\
+                    source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+                    [[package]]\nname = \"liteinst-x86\"\nversion = \"0.2.0\"\n\
+                    [[package]]\nname = \"liteinst-x86\"\nversion = \"0.3.0\"\n\
+                    [[package]]\nname = \"dagrun\"\nversion = \"0.15.0\"\n\
+                    source = \"git+https://github.com/example/agent-utils.git#abc\"\n";
+        let lock = classify_lock(lock).unwrap();
+        assert_eq!(
+            lock.names,
+            ["dagrun", "liteinst", "liteinst-x86"]
+                .map(String::from)
+                .into_iter()
+                .collect()
+        );
+        assert!(lock.sourced.contains("liteinst"));
+        assert_eq!(
+            lock.path_only,
+            ["liteinst-x86".to_string()].into_iter().collect()
+        );
+        assert!(!lock.names.contains("liteinst2"));
+    }
+
+    #[test]
+    fn malformed_lock_evidence_fails_closed() {
+        for (lock, why) in [
+            ("", "no [[package]]"),
+            ("package = []\n", "no [[package]]"),
+            ("package = [1]\n", "is not a table"),
+            ("[[package]]\nversion = \"1\"\n", "no usable name"),
+            ("[[package]]\nname = 1\nversion = \"1\"\n", "no usable name"),
+            (
+                "[[package]]\nname = \"a b\"\nversion = \"1\"\n",
+                "no usable name",
+            ),
+            ("[[package]]\nname = \"a\"\n", "no usable version"),
+            (
+                "[[package]]\nname = \"a\"\nversion = \"\"\n",
+                "no usable version",
+            ),
+            (
+                "[[package]]\nname = \"a\"\nversion = \"1\"\nsource = \"\"\n",
+                "no usable source",
+            ),
+            (
+                "[[package]]\nname = \"a\"\nversion = \"1\"\nsource = 1\n",
+                "no usable source",
+            ),
+            (
+                "[[package]]\nname = \"a\"\nversion = \"1\"\n\
+                 [[package]]\nname = \"a\"\nversion = \"1\"\n",
+                "repeats the package identity",
+            ),
+        ] {
+            let error = classify_lock(lock).unwrap_err();
+            assert!(error.contains(why), "{why}: {error}");
+        }
     }
 }

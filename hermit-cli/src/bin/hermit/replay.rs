@@ -60,6 +60,19 @@ pub struct ReplayOpts {
     // FIXME: This shouldn't exist. It'd be better to use a Unix domain socket.
     gdbserver_port: u16,
 
+    /// Re-apply regular-file writes and recorded opens in the replay
+    /// root, producing the guest's output files there. By default a
+    /// replay answers them from the recording and writes no output
+    /// files, as rr replay does; captured stdout and stderr are
+    /// emitted either way. Either way, inputs a replay needs (the
+    /// guest executable and its dependencies, the working directory)
+    /// and replay-root namespace state later live calls observe
+    /// (mkdir/rename/symlink results, confined creates, materialized
+    /// directories, relative removals) may still be created in the
+    /// disposable replay root.
+    #[clap(long)]
+    write_output_files: bool,
+
     /// Replay to the end without an attached debugger.
     #[clap(long, short)]
     autopilot: bool,
@@ -191,6 +204,19 @@ impl ReplayOpts {
         let port = gdbserver_port
             .as_ref()
             .map_or(self.gdbserver_port, |bound| bound.port());
+        // hermit-dap's managed replay names a socket here when it starts this
+        // replay on a port the system picks, and learns the port from this
+        // report, sent only once the bind above has succeeded.
+        if self.serve_only
+            && gdbserver_port.is_some()
+            && let Some(owner) = std::env::var_os(super::dap_adapter::REPLAY_REPORT_ENV)
+        {
+            super::dap_adapter::report_gdbserver_port(
+                super::dap_adapter::REPLAY_REPORT_ENV,
+                &owner,
+                port,
+            )?;
+        }
         // The executable gdb reads the symbols from.
         let exe = hermit.data_dir().join(format!("{}/exe", id));
         let real_exe = Shebang::new(&exe).map_or(exe, |s| s.interpreter().into());
@@ -377,9 +403,20 @@ impl ReplayOpts {
         };
         let exe = hermit.data_dir().join(format!("{}/exe", id));
         let program = Shebang::new(&exe).map_or(exe, |s| s.interpreter().into());
-        eprintln!(
-            "hermit replay: starting hermit-dap to serve recording {id} to one DAP client; {}",
+        let hint = if self.gdbserver_port == 0 {
+            // No replay exists yet, so neither does its port: hermit-dap's
+            // replay extension names the target once the first replay has
+            // reported the port the system picked.
+            format!(
+                "its attach request needs \"program\": {:?}; hermit-dap names its \"target\" once \
+                 the replay reports the port the system picked",
+                program.display().to_string()
+            )
+        } else {
             super::dap_adapter::attach_hint(&program, self.gdbserver_port)
+        };
+        eprintln!(
+            "hermit replay: starting hermit-dap to serve recording {id} to one DAP client; {hint}"
         );
         let error = self
             .dap_adapter_command(&adapter, hermit.data_dir(), &id.to_string(), address)
@@ -390,7 +427,9 @@ impl ReplayOpts {
     /// `hermit-dap --listen ADDRESS --replay ID`. hermit-dap starts its own
     /// `hermit replay --serve-only`, which is not given this replay's flags,
     /// so `--pinned-cpu-dir` and `--pinned-cpu-notice` reach it as their
-    /// environment fallbacks.
+    /// environment fallbacks. The output policy has no environment
+    /// fallback, so it is passed as hermit-dap's own flag, which its
+    /// replay command forwards to `hermit replay`.
     fn dap_adapter_command(
         &self,
         adapter: &Path,
@@ -409,6 +448,9 @@ impl ReplayOpts {
             .arg("--gdbserver-port")
             .arg(self.gdbserver_port.to_string())
             .envs(self.pinned_cpu_placement.to_env());
+        if self.write_output_files {
+            command.arg("--write-output-files");
+        }
         command
     }
 
@@ -425,9 +467,13 @@ impl ReplayOpts {
         // which returns `hermit::SchedulerEndedRun`: the deadlock under
         // Hermit's model the recording ended on.
         if autopilot {
-            hermit.replay(id)
+            hermit.replay_with_output_files(id, self.write_output_files)
         } else {
-            hermit.replay_with_gdbserver(id, self.gdbserver_port)
+            hermit.replay_with_gdbserver_and_output_files(
+                id,
+                self.gdbserver_port,
+                self.write_output_files,
+            )
         }
     }
 }
@@ -504,5 +550,39 @@ mod tests {
             )]
         );
         assert!(env_of(&["replay", "--dap-listen=127.0.0.1:4711"]).is_empty());
+    }
+
+    /// The output policy has no environment fallback, so the adapter
+    /// command carries it as hermit-dap's own flag exactly when this
+    /// replay was given it (6805 Astra B7: it was silently dropped).
+    #[test]
+    fn a_dap_replay_passes_the_output_policy_on() {
+        let args_of = |argv: &[&str]| {
+            let options = ReplayOpts::parse_from(argv);
+            let command = options.dap_adapter_command(
+                Path::new("/bin/hermit-dap"),
+                Path::new("/data"),
+                "0123456789ab",
+                "127.0.0.1:4711",
+            );
+            command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            args_of(&[
+                "replay",
+                "--dap-listen=127.0.0.1:4711",
+                "--write-output-files",
+            ])
+            .iter()
+            .any(|arg| arg == "--write-output-files")
+        );
+        assert!(
+            !args_of(&["replay", "--dap-listen=127.0.0.1:4711"])
+                .iter()
+                .any(|arg| arg == "--write-output-files")
+        );
     }
 }

@@ -163,8 +163,9 @@ pub struct AnalyzeOpts {
     #[clap(long, value_name = "NANOS|auto", default_value = "auto")]
     pub continuation_timeslice: ContinuationTimeslice,
 
-    /// Use `--imprecise-timers` during the (chaos) search phase. Only has an effect if search is
-    /// enabled.
+    /// Set `--imprecise-timers` during the (chaos) search phase. Search runs record
+    /// preemptions, so their recorded slice ends arm precisely regardless: this no longer
+    /// makes the search imprecise. Only has an effect if search is enabled.
     #[clap(long)]
     pub imprecise_search: bool,
 

@@ -20,6 +20,7 @@ mod analyze;
 mod audit;
 pub mod backend_hook;
 mod bisect;
+mod choice_internal_note;
 mod clean;
 mod cli_owned_lifecycle;
 mod container;
@@ -80,6 +81,7 @@ mod owned_container;
 mod pinned_cpu;
 mod podman_store;
 mod property_snapshot;
+mod quickstart;
 mod record;
 mod record_envelope;
 mod record_start;
@@ -97,7 +99,6 @@ mod run;
 mod run_config;
 mod run_timeout;
 mod schedule_search;
-mod strace;
 mod terminal_outcome_note;
 #[cfg(test)]
 mod test_isolation;
@@ -266,6 +267,7 @@ use self::analyze::AnalyzeOpts;
 use self::analyze::AnalyzeVerdict;
 use self::analyze::precondition_class;
 use self::bisect::BisectOpts;
+use self::container::ChoiceInternalFault;
 use self::container::ContainerChildExit;
 use self::container::ContainerChildPanic;
 use self::container::LogCapExceeded;
@@ -283,7 +285,6 @@ use self::replay::ReplayOpts;
 use self::rewrite_exclusives::RewriteExclusivesOpts;
 use self::run::GuestProgramFault;
 use self::run::RunOpts;
-use self::strace::StraceOpts;
 use self::verify::write_pending_verification_json;
 use self::version::Version;
 use self::version::VersionOpts;
@@ -381,7 +382,7 @@ fn args_from_matches_with_schema(
             // default (`detcore_model::config::DEFAULT_EPOCH_STR`), which the
             // option already holds, never at the host's time; its record
             // writes the epoch out.
-            Subcommand::Run(run) if run.audit_dir().is_some() => {}
+            Subcommand::Run(run) if run.audit_dir().is_some() => run.note_audit_default_epoch(),
             Subcommand::Run(run) => run.capture_default_epoch(capture_now),
             Subcommand::Oci(oci) => oci.capture_default_run_epoch(capture_now),
             _ => unreachable!("only run subcommands carry an epoch"),
@@ -557,6 +558,10 @@ enum Subcommand {
     #[clap(name = "version")]
     Version(VersionOpts),
 
+    /// Print short guides for applying Hermit, one topic at a time.
+    #[clap(name = "quickstart")]
+    Quickstart(quickstart::QuickstartOpts),
+
     /// Run a program sandboxed and fully deterministically (unless external networking is allowed).
     #[clap(name = "run", trailing_var_arg = true)]
     Run(Box<RunOpts>),
@@ -565,10 +570,6 @@ enum Subcommand {
     /// produces the output its record holds.
     #[clap(name = "reproduce")]
     Reproduce(audit::reproduce::ReproduceOpts),
-
-    /// Trace a program's syscalls through the selected backend.
-    #[clap(name = "strace")]
-    Strace(StraceOpts),
 
     /// Record the execution of a program (EXPERIMENTAL).
     #[clap(name = "record", trailing_var_arg = true)]
@@ -692,15 +693,13 @@ impl Subcommand {
         &self,
         name: &'static str,
         prepares_record: bool,
-        supports_strace: bool,
     ) -> Result<(), Error> {
         let record = prepares_record
             && matches!(self, Subcommand::Record(record) if record.starts_recording());
-        let strace = supports_strace && matches!(self, Subcommand::Strace(_));
         // Preserve every existing nonlaunch shared command, including Common
         // and Native named saved-log comparison. Only guest-starting commands
         // need a physical operation supplied by the executable's adapter.
-        if !self.starts_guest() || matches!(self, Subcommand::Run(_)) || record || strace {
+        if !self.starts_guest() || matches!(self, Subcommand::Run(_)) || record {
             return Ok(());
         }
         let mut forms = vec![
@@ -709,9 +708,6 @@ impl Subcommand {
         ];
         if prepares_record {
             forms.push(format!("{name} record"));
-        }
-        if supports_strace {
-            forms.push(format!("{name} strace"));
         }
         Err(Error::msg(format!(
             "this executable's physical backend is available only through {}; \
@@ -725,7 +721,6 @@ impl Subcommand {
     fn starts_guest(&self) -> bool {
         match self {
             Subcommand::Run(_)
-            | Subcommand::Strace(_)
             | Subcommand::Replay(_)
             | Subcommand::Analyze(_)
             | Subcommand::Bisect(_) => true,
@@ -738,6 +733,7 @@ impl Subcommand {
             | Subcommand::LogDiff(_)
             | Subcommand::InstructionMap(_)
             | Subcommand::RewriteExclusives(_)
+            | Subcommand::Quickstart(_)
             | Subcommand::VerifyInputs(_) => false,
             // The rerun is a child `hermit run`, which makes its own checks.
             Subcommand::Reproduce(_) => false,
@@ -847,26 +843,26 @@ impl Subcommand {
             _ => (),
         }
         if selected_by_executable {
-            self.validate_application_backend_scope(
-                A::NAME,
-                A::PREPARES_RECORD,
-                A::SUPPORTS_STRACE,
-            )?;
+            self.validate_application_backend_scope(A::NAME, A::PREPARES_RECORD)?;
         }
         self.validate_backend_scope(global.backend)?;
         // After the verdict stamp above, so a refused run leaves a no-result
         // verdict rather than a previous run's, and before anything starts a
-        // guest or reads its stdin.
+        // guest or reads its stdin. A race-probe gate set without a hold its
+        // test can release would hold a liveness bound off (the release
+        // barrier's limits), so it is refused by name first, from the
+        // environment alone, before the host is probed.
         if self.starts_guest() {
+            detcore::race_probe::refuse_unacknowledged_gates().map_err(Error::msg)?;
             admit_host(global.unsafe_ignore_host_seccomp)?;
         }
         match self {
-            Subcommand::HostCapabilities(x) => x.main(),
+            Subcommand::HostCapabilities(x) => x.main(global),
             Subcommand::Version(x) => x.main(),
+            Subcommand::Quickstart(x) => x.main(),
             Subcommand::Run(x) => {
                 x.main_with_backend_and_stdin(global, adapter, adapter_options, stdin)
             }
-            Subcommand::Strace(x) => x.main_with_backend(global, adapter),
             Subcommand::Record(x) => x.main_with_backend(global, adapter),
             Subcommand::Replay(x) => x.main(global),
             Subcommand::List(x) => x.main(),
@@ -1059,6 +1055,9 @@ fn main_application<A: backend_hook::BackendAdapter>(adapter: A, selected_by_exe
         .prepare_log_budget()
         .map(|()| self::tracing::register_invocation_log_budget(global.log_budget()))
         .and_then(|()| global.open_log_file())
+        // Hermit's notices are its own, not the guest's: with a host log
+        // file they go there, not to the stderr the guest inherits.
+        .map(|()| global.install_notice_sink())
         .and_then(|()| {
             command.main_with_backend_and_host_admission(
                 &global,
@@ -1398,7 +1397,10 @@ fn classify_failure(error: &Error) -> String {
     // defect this exists to remove.
     if is_outer_policy_refusal(error) {
         // NOT HERMIT_INTERNAL_FAILURE: hermit did not fail. It refused, on
-        // purpose, and printed why immediately above this line.
+        // purpose, and printed why immediately above this line. A run's choice
+        // session refuses a source or an answer here; its `internal:` faults
+        // are Hermit failing, exit 125 instead, and are classified with the
+        // container child's exit below (`cause=choice-internal`).
         return "HERMIT_POLICY_REFUSAL class=policy-refusal".to_string();
     }
     // ⚠️ THE MARKER IS WHAT MAKES 130 UNAMBIGUOUS, exactly as it is for 122. A
@@ -1442,6 +1444,15 @@ fn classify_failure(error: &Error) -> String {
     }
     // ONE discriminant, read once, covering all three flattenings.
     if let Some(ContainerChildExit(status)) = error.downcast_ref::<ContainerChildExit>() {
+        // A fault of Hermit's own in the run's choice protocol: the child
+        // chose 125 and named the cause in its note, and it printed the fault
+        // above. NOT HERMIT_POLICY_REFUSAL: nothing was refused, Hermit broke.
+        if error.downcast_ref::<ChoiceInternalFault>().is_some() {
+            return format!(
+                "HERMIT_INTERNAL_FAILURE class=container-child-exit status={status:?} \
+                 cause=choice-internal"
+            );
+        }
         // The child died with a status IT DID NOT CHOOSE: a kill, a fault, a
         // panic no handler caught. Nothing reported it; reverie observed it.
         return format!("HERMIT_INTERNAL_FAILURE class=container-child-exit status={status:?}");
@@ -3139,6 +3150,29 @@ mod tests {
         }
     }
 
+    /// A fault of Hermit's own in a run's choice protocol is Hermit failing:
+    /// the container child's 125 with its note exits 125 with the cause on the
+    /// class line, never as a refusal. The same status without the note keeps
+    /// the plain container-child line.
+    #[test]
+    fn a_choice_protocol_fault_is_an_internal_failure_with_its_cause() {
+        let status = reverie::process::ExitStatus::Exited(HERMIT_INTERNAL_FAILURE_EXIT);
+        let fault = super::container::choice_internal_exit(status);
+        assert_eq!(failure_exit_code(&fault), HERMIT_INTERNAL_FAILURE_EXIT);
+        assert_eq!(
+            classify_failure(&fault),
+            "HERMIT_INTERNAL_FAILURE class=container-child-exit status=Exited(125) \
+             cause=choice-internal"
+        );
+        assert!(!super::is_outer_policy_refusal(&fault));
+        let plain = Error::new(super::ContainerChildExit(status));
+        assert_eq!(failure_exit_code(&plain), HERMIT_INTERNAL_FAILURE_EXIT);
+        assert_eq!(
+            classify_failure(&plain),
+            "HERMIT_INTERNAL_FAILURE class=container-child-exit status=Exited(125)"
+        );
+    }
+
     #[test]
     fn skid_overshoot_uses_the_policy_refusal_exit_and_marker() {
         let error = Error::new(hermit::SkidOvershootError::new(2));
@@ -3927,11 +3961,8 @@ mod tests {
                         .unwrap_or_else(|error| panic!("{argv:?} should parse: {error}"))
                 };
                 let scope = if external {
-                    args.command.validate_application_backend_scope(
-                        backend,
-                        backend == "e9patch",
-                        backend == "sabre",
-                    )
+                    args.command
+                        .validate_application_backend_scope(backend, backend == "e9patch")
                 } else {
                     args.command.validate_backend_scope(args.global.backend)
                 };
@@ -3969,11 +4000,7 @@ mod tests {
                     // Static executables share this nonlaunch management command.
                     let args = application_args(backend, &argv);
                     args.command
-                        .validate_application_backend_scope(
-                            backend,
-                            backend == "e9patch",
-                            backend == "sabre",
-                        )
+                        .validate_application_backend_scope(backend, backend == "e9patch")
                         .expect("shared record list does not launch a physical backend");
                 }
             }
@@ -4145,7 +4172,7 @@ mod tests {
         ] {
             let args = application_args("e9patch", &command);
             args.command
-                .validate_application_backend_scope("e9patch", true, false)
+                .validate_application_backend_scope("e9patch", true)
                 .unwrap();
         }
 
@@ -4166,12 +4193,12 @@ mod tests {
                     .expect_err("foreign selectors require their static executable");
                 assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
                 args.command
-                    .validate_application_backend_scope("e9patch", true, false)
+                    .validate_application_backend_scope("e9patch", true)
                     .expect("shared record list does not launch a physical backend");
             } else {
                 let error = args
                     .command
-                    .validate_application_backend_scope("e9patch", true, false)
+                    .validate_application_backend_scope("e9patch", true)
                     .unwrap_err();
                 assert!(error.to_string().contains("only through"));
             }
@@ -4251,7 +4278,7 @@ mod tests {
             &["hermit", "--backend", "dbt", "run", "--", "/bin/true"],
         );
         run.command
-            .validate_application_backend_scope("dbt", false, false)
+            .validate_application_backend_scope("dbt", false)
             .expect("DBT run is the supported DBT execution path");
 
         let record = application_args(
@@ -4268,7 +4295,7 @@ mod tests {
         );
         let error = record
             .command
-            .validate_application_backend_scope("dbt", false, false)
+            .validate_application_backend_scope("dbt", false)
             .expect_err("DBT record must not silently execute through ptrace");
         assert!(error.to_string().contains("use the ptrace runtime"));
     }
@@ -4301,18 +4328,23 @@ mod tests {
     /// message-only test, and leaving the message alone would pass a
     /// predicate-only test.
     #[test]
-    fn sabre_scope_admits_exactly_run_and_strace() {
-        // POSITIVE: both admitted subcommands must pass the scope guard.
-        for sub in ["run", "strace"] {
-            let args = application_args(
+    fn sabre_scope_admits_exactly_run() {
+        let args = application_args(
+            "sabre",
+            &[
+                "hermit",
+                "--backend",
                 "sabre",
-                &["hermit", "--backend", "sabre", sub, "--", "/bin/echo", "hi"],
-            );
-            assert_eq!(args.global.backend, None);
-            args.command
-                .validate_application_backend_scope("sabre", false, true)
-                .unwrap_or_else(|e| panic!("`--backend sabre {sub}` must be in scope: {e}"));
-        }
+                "run",
+                "--",
+                "/bin/echo",
+                "hi",
+            ],
+        );
+        assert_eq!(args.global.backend, None);
+        args.command
+            .validate_application_backend_scope("sabre", false)
+            .unwrap_or_else(|e| panic!("`--backend sabre run` must be in scope: {e}"));
 
         // This original core-selector argv still refuses at its current parser owner.
         let command = [
@@ -4328,7 +4360,7 @@ mod tests {
         assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
         let args = application_args("sabre", &command);
         args.command
-            .validate_application_backend_scope("sabre", false, true)
+            .validate_application_backend_scope("sabre", false)
             .expect("shared log-diff does not launch a physical backend");
 
         // NEGATIVE: unsupported guest commands must still refuse; the guard
@@ -4354,66 +4386,24 @@ mod tests {
             let args = application_args("sabre", &command);
             let err = args
                 .command
-                .validate_application_backend_scope("sabre", false, true)
+                .validate_application_backend_scope("sabre", false)
                 .expect_err("unsupported SaBRe guest commands must be rejected");
 
-            // The refusal must NAME both supported forms. Omitting `run`
+            // The refusal must NAME the supported form. Omitting `run`
             // sends a user away from a working physical execution path.
             let text = err.to_string();
             assert!(text.contains("sabre run"), "message must name run: {text}");
-            assert!(
-                text.contains("sabre strace"),
-                "message must name strace: {text}"
-            );
         }
     }
 
     #[test]
-    fn sabre_strace_command_parses_in_requested_form() {
-        let args = application_args(
-            "sabre",
-            &[
-                "hermit",
-                "--backend",
-                "sabre",
-                "strace",
-                "--",
-                "/bin/echo",
-                "hello",
-            ],
-        );
-        assert_eq!(args.global.backend, None);
-        assert!(matches!(args.command, Subcommand::Strace(_)));
-    }
-
-    #[test]
-    fn sabre_strace_rejects_run_options_it_does_not_honor() {
-        for option in [
-            "--namespace-only",
-            "--verify",
-            "--strict",
-            "--env=SHOULD_NOT_BE_IGNORED=1",
-            "--workdir=/tmp",
-        ] {
-            let schema = Args::command();
-            let raw = [
-                "hermit",
-                "--backend",
-                "sabre",
-                "strace",
-                option,
-                "--",
-                "/bin/true",
-            ]
-            .map(std::ffi::OsString::from);
-            let (parsed, _) =
-                super::run_config::application_arguments(&schema, &raw, "sabre").unwrap();
-            let result = schema.try_get_matches_from(parsed);
-            assert!(
-                result.is_err(),
-                "SaBRe strace unexpectedly accepted unsupported option {option}"
-            );
-        }
+    fn top_level_strace_is_refused_by_name() {
+        let error = Args::try_parse_from(["hermit", "strace", "/bin/true"])
+            .expect_err("the removed subcommand must not parse");
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
+        assert!(error.to_string().contains("strace"));
+        Args::try_parse_from(["hermit", "run", "--strace-only", "/bin/true"])
+            .expect("run --strace-only remains");
     }
 
     #[test]

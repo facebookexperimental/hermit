@@ -204,6 +204,9 @@ impl ProcfsTaskAnswer {
 pub enum RenderedFileChange {
     /// Read the state.
     Read,
+    /// Set the access time to these seconds and nanoseconds
+    /// (`utimensat`, `utime`, `utimes`).
+    Atime(i64, i64),
     /// Set the modification time to these seconds and nanoseconds
     /// (`utimensat`, `utime`, `utimes`).
     Mtime(i64, i64),
@@ -223,6 +226,8 @@ pub enum RenderedFileChange {
     serde::Deserialize
 )]
 pub struct RenderedFileState {
+    /// The access time an owner set, if any; the epoch otherwise.
+    pub atime: Option<(i64, i64)>,
     /// The modification time an owner set, if any; the epoch otherwise.
     pub mtime: Option<(i64, i64)>,
     /// The write-life hint (`RWH_WRITE_LIFE_*`), 0 until set.

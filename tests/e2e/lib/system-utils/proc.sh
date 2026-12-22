@@ -49,11 +49,15 @@ assert_stdout_matches '^processors=[1-9][0-9]*$'
 assert_stdout_contains 'cpu_mhz=1000.000'
 # Detcore renders /proc/meminfo and /proc/uptime on every backend
 # (https://github.com/rrnewton/hermit/issues/4266); KVM no longer shows its
-# executor's own values.
+# executor's own values. /proc/uptime is the virtual uptime of awk's read, to
+# the centisecond as Linux prints it: the 120 seconds the virtual boot precedes
+# the epoch and the time since, under a second here, with no idle time. Its
+# exact centiseconds are the virtual time the probe used, which the strict
+# verified run above requires to repeat bit for bit.
 assert_stdout_contains 'mem_total_kb=976562'
 assert_stdout_contains 'mem_free_kb=976562'
 assert_stdout_contains 'mem_available_kb=976562'
-assert_stdout_contains 'uptime=120.00 0.00'
+assert_stdout_matches '^uptime=120\.[0-9][0-9] 0\.00$'
 assert_stdout_contains 'cached_kb=0'
 assert_stdout_contains 'swap_total_kb=0'
 pass_test

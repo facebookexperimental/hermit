@@ -1,5 +1,6 @@
 # x86-64-v2 baseline; collapse to one real file through the reverie cell once cross-cell loads work.
 load("@fbcode_macros//build_defs:export_files.bzl", "buck_export_file")
+load("@fbcode_macros//build_defs:native_rules.bzl", "buck_filegroup")
 load("@fbsource//tools/build_defs:rust_binary.bzl", "rust_binary")
 
 HERMIT_X86_64_V2_RUSTC_FLAGS = select({
@@ -38,4 +39,16 @@ rust_binary(
 buck_export_file(
     name = "Cargo.toml",
     visibility = ["//hermetic_infra/hermit:"],
+)
+
+# This package's Rust sources and Cargo manifests, at their paths, for the
+# pinned-rustfmt contract test (fb-only/contract_checks:check-rustfmt-roots-gate),
+# which assembles its tree from every Hermit package's :rustfmt-sources.
+buck_filegroup(
+    name = "rustfmt-sources",
+    srcs = glob([
+        "**/*.rs",
+        "**/Cargo.toml",
+    ]),
+    visibility = ["//hermetic_infra/hermit/fb-only/contract_checks:"],
 )

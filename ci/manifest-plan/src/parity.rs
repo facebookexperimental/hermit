@@ -6566,7 +6566,10 @@ mod tests {
         // c-programs/preempt-spin-flag (the pure-userspace spin cell that
         // requires preemption, D132130650, moved from bin-c in D132264917)
         // adds one row per candidate backend: 4690.
-        assert_eq!(parsed.cells.len(), 4690);
+        // c-programs/pty-gptpeer (TIOCGPTPEER peer registration,
+        // https://github.com/rrnewton/hermit/issues/555) adds one row per
+        // candidate backend: 4695.
+        assert_eq!(parsed.cells.len(), 4695);
         assert_eq!(parsed.schema, PARITY_CELLS_SCHEMA);
         // Per-shard size bound: the original single file asserted it must
         // stay well under 2 MiB (1,536 KiB in the assert; the 2 MiB figure

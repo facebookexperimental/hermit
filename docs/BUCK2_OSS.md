@@ -99,10 +99,18 @@ The feature-complete release target is shadow-only: Cargo remains the
 authoritative binary and install/resource producer. First build the Cargo
 release with first-party LiteInst and the revision stamped; the wrapper
 requires the Cargo binary to name the 12-character `HEAD` revision, and only a
-stamped build embeds one:
+stamped build embeds one. `scripts/release-path-remap.sh` maps `CARGO_HOME`
+and the toolchain's rust-src out of the source paths rustc embeds in the
+outputs of the cargo build it wraps, so the hermit binary does not depend on
+where either lives, and `check` refuses a binary that still carries one. It
+does not reach the LiteInst runtime that `stage-detcore-liteinst` builds next:
+that factory refuses caller path remapping by name, so the staged runtime
+keeps its build paths:
 
 ```sh
-HERMIT_STAMP_GIT_SHA=1 cargo build --release --workspace --features hermit-run/liteinst
+HERMIT_STAMP_GIT_SHA=1 scripts/release-path-remap.sh run \
+  cargo build --release --workspace --features hermit-run/liteinst
+scripts/release-path-remap.sh check target/release/hermit
 target/release/stage-detcore-liteinst --source-copy target
 ```
 
@@ -381,7 +389,10 @@ release flag list in `shim/BUCK`, no check-class setting in `hermit-cli/BUCK`
 or anywhere in the root `Cargo.toml`, no repository `.cargo/config`, and no
 `RUSTFLAGS` or `CARGO_PROFILE_` in the validate DAG). It cannot see `RUSTFLAGS`,
 `CARGO_ENCODED_RUSTFLAGS` or `CARGO_PROFILE_DEV_*` set in the environment, or
-a Cargo config in an ancestor directory or `CARGO_HOME`.
+a Cargo config in an ancestor directory or `CARGO_HOME`. The DAG's three
+release nodes do set `RUSTFLAGS`, inside `scripts/release-path-remap.sh`, so
+that scan proves nothing about them; they do not build `target/validate/hermit`,
+the e2e payload.
 
 A Buck row is supplemental evidence only:
 

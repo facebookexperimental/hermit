@@ -880,6 +880,11 @@ fn run_with_stdout_held_in_a_file(
             Ok(())
         });
     }
+    // Decided before the command is dropped: the bead a host-fact refusal
+    // of this launch would name, if the launch requests x86-64-v3 at all.
+    let v3_bead = hermit_test::v3_skip_enabled_for(&command)
+        .then(|| hermit_test::v3_skip_bead(&command))
+        .flatten();
     let mut child = command
         .spawn()
         .unwrap_or_else(|error| panic!("failed to start hermit: {error}"));
@@ -904,6 +909,18 @@ fn run_with_stdout_held_in_a_file(
     let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
     let status = status
         .unwrap_or_else(|| panic!("hermit had not exited after {deadline:?}\nstderr:\n{stderr}"));
+    if let Some(bead) = v3_bead {
+        let output = Output {
+            status,
+            stdout: appended.clone(),
+            stderr: stderr_bytes,
+        };
+        hermit_test::abort_on_host_fact_v3_refusal_with_bead(
+            "run_with_stdout_held_in_a_file",
+            bead,
+            &output,
+        );
+    }
     (status, appended, stderr)
 }
 
@@ -1073,6 +1090,11 @@ fn run_against_an_undrained_pipe(
     };
     // `--verify` reads stdin to its end before run 1.
     command.stdin(Stdio::null()).stdout(stdout).stderr(writer);
+    // Decided before the command is dropped: the bead a host-fact refusal
+    // of this launch would name, if the launch requests x86-64-v3 at all.
+    let v3_bead = hermit_test::v3_skip_enabled_for(&command)
+        .then(|| hermit_test::v3_skip_bead(&command))
+        .flatten();
     let started = Instant::now();
     let mut child = command
         .spawn()
@@ -1096,10 +1118,32 @@ fn run_against_an_undrained_pipe(
     reader
         .read_to_end(&mut delivered)
         .expect("failed to read the delivered output");
+    // What hermit wrote, for the refusal hook: nobody read the pipe before
+    // hermit exited, so it still starts with the bytes this test left
+    // waiting, which would join hermit's first line and hide that line from
+    // the classifier.
+    let hermit_stderr = v3_bead.map(|bead| {
+        let written = delivered
+            .strip_prefix(waiting.as_slice())
+            .unwrap_or(delivered.as_slice());
+        (bead, written.to_vec())
+    });
     let delivered = String::from_utf8_lossy(&delivered).into_owned();
     let status = status.unwrap_or_else(|| {
         panic!("hermit had not exited after {deadline:?}\ndelivered:\n{delivered}")
     });
+    if let Some((bead, stderr)) = hermit_stderr {
+        let output = Output {
+            status,
+            stdout: Vec::new(),
+            stderr,
+        };
+        hermit_test::abort_on_host_fact_v3_refusal_with_bead(
+            "run_against_an_undrained_pipe",
+            bead,
+            &output,
+        );
+    }
     Some((status, delivered))
 }
 

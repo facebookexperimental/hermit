@@ -41,7 +41,7 @@ const RIP: u64 = 0x401000;
 
 struct ClockGuest {
     config: Config,
-    thread: ThreadState<()>,
+    thread: ThreadState<crate::SeededMode>,
     raw: u64,
     reads: usize,
     records: Mutex<Vec<SchedEvent>>,
@@ -120,10 +120,10 @@ impl Guest<Detcore> for ClockGuest {
     fn memory(&self) -> Self::Memory {
         reverie::syscalls::LocalMemory::new()
     }
-    fn thread_state(&self) -> &ThreadState<()> {
+    fn thread_state(&self) -> &ThreadState<crate::SeededMode> {
         &self.thread
     }
-    fn thread_state_mut(&mut self) -> &mut ThreadState<()> {
+    fn thread_state_mut(&mut self) -> &mut ThreadState<crate::SeededMode> {
         &mut self.thread
     }
     async fn regs(&mut self) -> libc::user_regs_struct {
@@ -492,7 +492,7 @@ fn interleaved_clock_observations_preserve_deadlines_and_timer_capability() {
             boundary_config.target_timeslice = std::num::NonZeroU64::new(1_000);
             boundary_config.max_timeslice = std::num::NonZeroU64::new(20_000);
             boundary_config.target_timeslice_syscalls_only = true;
-            let mut boundary = ThreadState::new(TID, &boundary_config, ());
+            let mut boundary = ThreadState::<crate::SeededMode>::new(TID, &boundary_config, ());
             let initial = boundary.thread_logical_time.as_nanos();
             boundary.next_timeslice(&boundary_config);
             for (delta, total, target_expired, trap_ends) in [
@@ -534,59 +534,164 @@ fn interleaved_clock_observations_preserve_deadlines_and_timer_capability() {
 fn dropped_signal_rearms_only_an_available_timer_without_accounting() {
     for delivers_timer in [false, true] {
         for imprecise in [false, true] {
-            let mut config = Config::parse_from(["detcore"]);
-            config.sequentialize_threads = true;
-            config.backend.delivers_preemption_timer_events = delivers_timer;
-            config.imprecise_timers = imprecise;
-            let tool: Detcore = Detcore::new(Tid::from_raw(TID.as_raw()), &config);
-            let mut thread = tool.init_thread_state(Tid::from_raw(TID.as_raw()), None);
-            thread.detpid = Some(TID);
-            thread.next_timeslice(&config);
-            thread.committed_clock_value = 1_000;
-            // In the timerless row this is deliberately synthetic stale state:
-            // it makes the capability guard observable, not an actual arm.
-            thread.last_rcb_timer = Some(500);
-            let before = bincode::serde::encode_to_vec(&thread, bincode::config::legacy()).unwrap();
-            let cpu = Arc::clone(&thread.process_cpu_time);
-            let floor = Arc::clone(&thread.guest_clock);
-            let mut guest = ClockGuest {
-                config,
-                thread,
-                raw: 1_200,
-                reads: 0,
-                records: Mutex::new(Vec::new()),
-                precise_timers: Vec::new(),
-                imprecise_timers: Vec::new(),
-                rpc_state: None,
-            };
-            tool.keep_timer_across_dropped_signal(&mut guest);
-            assert_eq!(guest.reads, usize::from(delivers_timer));
-            assert_eq!(
-                guest.precise_timers,
-                if delivers_timer && !imprecise {
-                    vec![300]
-                } else {
-                    vec![]
-                }
-            );
-            assert_eq!(
-                guest.imprecise_timers,
-                if delivers_timer && imprecise {
-                    vec![300]
-                } else {
-                    vec![]
-                }
-            );
-            assert_eq!(
-                bincode::serde::encode_to_vec(&guest.thread, bincode::config::legacy()).unwrap(),
-                before,
-            );
-            assert!(Arc::ptr_eq(&cpu, &guest.thread.process_cpu_time));
-            assert!(Arc::ptr_eq(&floor, &guest.thread.guest_clock));
-            assert!(guest.thread.parent_cpu_publication.is_none());
-            assert!(guest.records.lock().unwrap().is_empty());
+            // Recording preemptions overrides imprecise arming: a recorded
+            // slice end forms a priority-history checkpoint, so the kept
+            // timer re-arms precisely there too.
+            for record_preemptions in [false, true] {
+                let mut config = Config::parse_from(["detcore"]);
+                config.sequentialize_threads = true;
+                config.backend.delivers_preemption_timer_events = delivers_timer;
+                config.imprecise_timers = imprecise;
+                config.record_preemptions = record_preemptions;
+                let tool: Detcore = Detcore::new(Tid::from_raw(TID.as_raw()), &config);
+                let mut thread = tool.init_thread_state(Tid::from_raw(TID.as_raw()), None);
+                thread.detpid = Some(TID);
+                thread.next_timeslice(&config);
+                thread.committed_clock_value = 1_000;
+                // In the timerless row this is deliberately synthetic stale state:
+                // it makes the capability guard observable, not an actual arm.
+                thread.last_rcb_timer = Some(500);
+                let before =
+                    bincode::serde::encode_to_vec(&thread, bincode::config::legacy()).unwrap();
+                let cpu = Arc::clone(&thread.process_cpu_time);
+                let floor = Arc::clone(&thread.guest_clock);
+                let mut guest = ClockGuest {
+                    config,
+                    thread,
+                    raw: 1_200,
+                    reads: 0,
+                    records: Mutex::new(Vec::new()),
+                    precise_timers: Vec::new(),
+                    imprecise_timers: Vec::new(),
+                    rpc_state: None,
+                };
+                tool.keep_timer_across_dropped_signal(&mut guest);
+                assert_eq!(guest.reads, usize::from(delivers_timer));
+                assert_eq!(
+                    guest.precise_timers,
+                    if delivers_timer && (!imprecise || record_preemptions) {
+                        vec![300]
+                    } else {
+                        vec![]
+                    }
+                );
+                assert_eq!(
+                    guest.imprecise_timers,
+                    if delivers_timer && imprecise && !record_preemptions {
+                        vec![300]
+                    } else {
+                        vec![]
+                    }
+                );
+                assert_eq!(
+                    bincode::serde::encode_to_vec(&guest.thread, bincode::config::legacy())
+                        .unwrap(),
+                    before,
+                );
+                assert!(Arc::ptr_eq(&cpu, &guest.thread.process_cpu_time));
+                assert!(Arc::ptr_eq(&floor, &guest.thread.guest_clock));
+                assert!(guest.thread.parent_cpu_publication.is_none());
+                assert!(guest.records.lock().unwrap().is_empty());
+            }
         }
     }
+}
+
+/// The post-hook slice-end arm itself, over the full matrix: a recording
+/// run arms precisely under `--imprecise-timers` (its slice ends form
+/// priority-history checkpoints), a non-recording run keeps the imprecise
+/// arm, and a backend that delivers no timer events arms nothing.
+#[test]
+fn post_hook_arms_precisely_when_recording_preemptions() {
+    futures::executor::block_on(async {
+        for delivers_timer in [false, true] {
+            for imprecise in [false, true] {
+                for record_preemptions in [false, true] {
+                    let mut config = Config::parse_from(["detcore"]);
+                    config.sequentialize_threads = true;
+                    config.backend.delivers_preemption_timer_events = delivers_timer;
+                    config.imprecise_timers = imprecise;
+                    config.record_preemptions = record_preemptions;
+                    let tool: Detcore = Detcore::new(Tid::from_raw(TID.as_raw()), &config);
+                    let mut thread = tool.init_thread_state(Tid::from_raw(TID.as_raw()), None);
+                    thread.detpid = Some(TID);
+                    thread.next_timeslice(&config);
+                    let mut guest = ClockGuest {
+                        config: config.clone(),
+                        thread,
+                        raw: 1,
+                        reads: 0,
+                        records: Mutex::new(Vec::new()),
+                        precise_timers: Vec::new(),
+                        imprecise_timers: Vec::new(),
+                        rpc_state: None,
+                    };
+                    tool.post_handler_hook(&mut guest, CheckIn::Event).await;
+                    let applies_imprecise = imprecise && !record_preemptions;
+                    assert_eq!(
+                        guest.precise_timers.len(),
+                        usize::from(delivers_timer && !applies_imprecise),
+                        "delivers={delivers_timer} imprecise={imprecise} record={record_preemptions}"
+                    );
+                    assert_eq!(
+                        guest.imprecise_timers.len(),
+                        usize::from(delivers_timer && applies_imprecise),
+                        "delivers={delivers_timer} imprecise={imprecise} record={record_preemptions}"
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// The overshoot-report gate follows the same effective precision over the
+/// full matrix: an overshot timer is reported where timers are precise and
+/// where a recording arms precisely under `--imprecise-timers`, and only
+/// the genuinely imprecise row (imprecise without recording) reports none.
+#[test]
+fn recorded_precise_overshoot_is_reported_under_imprecise_flag() {
+    let _lock = crate::skid_overshoots::tests::lock_global_skid_overshoots();
+    futures::executor::block_on(async {
+        for imprecise in [false, true] {
+            for record_preemptions in [false, true] {
+                let _ = crate::skid_overshoots::take_skid_overshoots();
+                let mut config = Config::parse_from(["detcore"]);
+                config.sequentialize_threads = true;
+                config.backend.delivers_preemption_timer_events = true;
+                config.imprecise_timers = imprecise;
+                config.record_preemptions = record_preemptions;
+                assert!(!config.panic_on_rcb_overshoot);
+                let tool: Detcore = Detcore::new(Tid::from_raw(TID.as_raw()), &config);
+                let mut thread = tool.init_thread_state(Tid::from_raw(TID.as_raw()), None);
+                thread.detpid = Some(TID);
+                thread.next_timeslice(&config);
+                // The last handler armed 500 branches past 1_000; this stop
+                // is 600 past it, an overshoot of the armed point.
+                thread.committed_clock_value = 1_000;
+                thread.last_rcb_timer = Some(500);
+                let mut guest = ClockGuest {
+                    config,
+                    thread,
+                    raw: 1_600,
+                    reads: 0,
+                    records: Mutex::new(Vec::new()),
+                    precise_timers: Vec::new(),
+                    imprecise_timers: Vec::new(),
+                    rpc_state: None,
+                };
+                tool.pre_handler_hook(&mut guest, false, CheckIn::Event)
+                    .await;
+                let (counts, details) = crate::skid_overshoots::take_skid_overshoots();
+                let expected = u64::from(!(imprecise && !record_preemptions));
+                assert!(details.is_empty());
+                assert_eq!(
+                    (counts.events, counts.reports),
+                    (expected, expected),
+                    "imprecise={imprecise} record={record_preemptions}"
+                );
+            }
+        }
+    });
 }
 
 /// A dropped signal's stop during the steps of a timer armed past its branch

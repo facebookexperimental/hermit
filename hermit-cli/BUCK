@@ -7,11 +7,12 @@
 load("@fbcode//hermetic_infra/hermit/fb-only:release.bzl", "HERMIT_REVERIE_PIN", "HERMIT_VERSION")
 # DELETED WITHOUT NOTICE - DO NOT DEPEND ON IT.
 load("@fbcode//hermetic_infra/hermit/fb-only/gated_tests:defs.bzl", "gated_test", "hermit_host_lit_test", "hermit_host_test", "run_gated_only")
+load("@fbcode//hermetic_infra/hermit/fb-only/integration_tests:policy.bzl", "PMU_CASES", "PMU_PREMISE_CASES")
 load("@fbcode//hermetic_infra/hermit/hermit-cli:integration_tests.bzl", "hermit_integration_tests")
 load("@fbcode_macros//build_defs:clippy_configuration.bzl", "clippy_configuration")
 load("@fbcode_macros//build_defs:cpp_binary.bzl", "cpp_binary")
 load("@fbcode_macros//build_defs:export_files.bzl", "buck_export_file")
-load("@fbcode_macros//build_defs:native_rules.bzl", "buck_filegroup", "buck_genrule")
+load("@fbcode_macros//build_defs:native_rules.bzl", "buck_filegroup", "buck_genrule", "buck_sh_test")
 # x86-64-v2 baseline; collapse to one real file through the reverie cell once cross-cell loads work.
 load("@fbcode_macros//build_defs/lib:third_party.bzl", "third_party")
 load("@fbsource//tools/build_defs:rust_binary.bzl", "rust_binary")
@@ -81,7 +82,6 @@ LIBHERMIT_DEPS = [
     "//hermetic_infra/hermit/hermit-run-kvm:hermit-run-kvm",
     "//hermetic_infra/hermit/hermit-run-ptrace:hermit-run-ptrace",
     "//hermetic_infra/reverie:reverie-kvm",
-    "//hermetic_infra/reverie:reverie-linuxemu-ext-procfs",
     "//hermetic_infra/reverie:reverie-liteinst",
     "//hermetic_infra/reverie:reverie-ptrace",
     "//hermetic_infra/reverie:reverie-rpc-transport",
@@ -159,7 +159,10 @@ LIBHERMIT_TEST_SRCS = {
         "tests/fixtures/dbt/*.json",
     ])
     + glob(
-        ["src/**/*.rs"],
+        [
+            "src/**/*.md",
+            "src/**/*.rs",
+        ],
         exclude = ["src/bin/*.rs"],
     )
 } | {
@@ -172,6 +175,8 @@ LIBHERMIT_SRCS = [
     "README.md",
 ] + glob(
     [
+        # The guides `hermit quickstart` embeds with include_str!.
+        "src/**/*.md",
         "src/**/*.rs",
     ],
     # src/lib.rs includes the application, src/bin/hermit/mod.rs, as `app`;
@@ -226,6 +231,7 @@ rust_library(
                 "kvm-native-test-support": [],
                 "liteinst": [],
                 "native-exec": [],
+                "rcb-overshoot-test-hook": [],
                 "sabre": [],
                 "third-party-backends": [
                     "dbt",
@@ -249,7 +255,7 @@ rust_library(
                 },
                 {
                     "name": "skid_refusal_ranking",
-                    "required-features": ["detcore/rcb-overshoot-test-hook"],
+                    "required-features": ["rcb-overshoot-test-hook"],
                 },
             ],
         },
@@ -628,6 +634,8 @@ buck_filegroup(
     # since buildifier refuses a constant glob pattern), and the target is
     # fbsource-only.
     srcs = [
+        # test_run_node's forced-refusal seam check reads this file.
+        "BUCK",
         "Cargo.toml",
         "build.rs",
         "build_support.rs",
@@ -761,54 +769,118 @@ rust_binary(
     ],
 )
 
-# The audited-run integration tests (tests/audit.rs): a libtest
-# harness built as integration_tests.bzl builds Cargo's, run on a
-# real host by hermit_host_test below. Hand-declared like
-# cpu-profile-v2-rootfs-test above: the OSS validate DAG has no
-# audit node yet, so generate.py does not own this entry.
-rust_binary(
-    name = "integration-audit",
-    autocargo = {"ignore_rule": True},
-    compile_env = {
-        # Cargo always sets this.
-        "CARGO": "cargo",
-        # Hermit isolates guest /tmp, so scratch space must not be under /tmp.
-        "CARGO_TARGET_TMPDIR": "/var/tmp/hermit-audit-test",
-    },
-    crate = "integration_audit",
-    crate_root = "hermit-cli/tests/audit.rs",
-    mapped_srcs = {
-        src.removeprefix("hermit-cli/"): src
-        for src in [
-            "hermit-cli/tests/audit.rs",
-            "hermit-cli/tests/common/hermit_binary.rs",
-            "hermit-cli/tests/common/host_fact_v3.rs",
-            "hermit-cli/tests/common/skid_overshoot.rs",
-            "hermit-cli/tests/common/test_skip.rs",
-        ]
-    },
-    rustc_flags = ["--test"] + HERMIT_X86_64_V2_RUSTC_FLAGS,
-    # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
-    target_compatible_with = ["ovr_config//cpu:x86_64"],
-    # The binary is already a libtest harness.
-    unittests = False,
-    deps = [
-        "fbsource//third-party/rust:serde_json",
-        "fbsource//third-party/rust:tar",
-        "fbsource//third-party/rust:tempfile",
-        "//hermetic_infra/hermit/detcore:detcore",
-        "//hermetic_infra/hermit/detcore-model:detcore-model",
+# test_audit and its groups run only the audit cases that need no exact
+# counter, at diff and land time on a real host. The DAG's
+# test.hermit_integration also selects them, but that node is
+# continuous-only today (integration_tests.bzl, CONTINUOUS_ONLY_NODES),
+# and a case whose recall a diff can break should not wait for a
+# continuous run to say so. The cases that need the counter run in
+# test.pmu_integration_cases instead, behind run_node.py's measured PMU
+# gate, which hermit_host_test does not have: its probe admits a v3
+# CPUID-faulting host, exact counter or not. generate.py owns the
+# binary (:integration-audit, from integration_tests_data.bzl) and
+# refuses any drift between the cases that need the counter and the
+# DAG's own selections, so this file derives its skips from the same
+# policy lists the generated nodes read, never from a hand copy. Both
+# lists count: a strict-only audit case is in PMU_CASES alone.
+#
+# AUDIT_CASE_GROUPS keeps the split that balanced the whole binary by
+# measured CPU time, while one target with all of them took 557-596 s
+# on CI hosts against the 600 s test timeout, and four sharing one
+# core were all cut at it. Filtering the groups to the cases left here
+# keeps a heavy case placed when the counter stops being its
+# prerequisite, and drops a group the PMU node took whole, rather
+# than leave a target that runs nothing. The targets keep the
+# heavyweight label (4 Tpx job slots) for the same reason: what a
+# group holds is decided by the policy, not by this file, and the
+# timeout is not raised.
+#
+# Two checks keep a target from passing by running nothing, both fed
+# from AUDIT_CASE_GROUPS: test_audit_partition lists the binary's cases
+# and refuses a group naming a case it does not have (renamed or
+# removed), a case two groups name, and an empty group; and every
+# target runs through tests/audit_count.sh, which requires libtest to
+# have run exactly its group's count (test_audit: at least the cases
+# no group and no PMU list names, so a new case runs there until it is
+# placed).
+AUDIT_PMU_CASES = sorted({case.removeprefix("audit::"): None for case in PMU_PREMISE_CASES + PMU_CASES if case.startswith("audit::")})
+
+_AUDIT_CASE_GROUPS_BALANCED = {
+    "test_audit_1": [
+        "a_traced_audited_run_keeps_the_untraced_step",
     ],
-)
+    "test_audit_2": [
+        "a_changed_kept_object_is_refused_before_any_rerun",
+        "an_edited_invocation_with_the_old_result_is_different",
+        "an_image_with_files_in_its_outbox_is_refused",
+        "reproduce_refuses_a_record_naming_an_output_option_and_writes_nothing",
+    ],
+    "test_audit_3": [
+        "a_timed_out_traced_run_leaves_no_record",
+        "a_traced_audited_runs_trace_names_its_own_events",
+        "a_traced_guest_sees_the_untraced_filesystem",
+        "an_audited_run_keeps_its_record_when_its_output_cannot_be_printed",
+        "an_audited_run_leaves_the_cached_trees_untouched",
+        "an_image_refused_before_arming_creates_no_sink_files",
+        "an_image_run_sink_under_host_tmp_lands_there_whatever_tmpdir_says",
+        "audited_trace_destinations_outside_the_fixed_names_refuse",
+    ],
+}
+
+AUDIT_CASE_GROUPS = {
+    name: [case for case in cases if case not in AUDIT_PMU_CASES]
+    for name, cases in _AUDIT_CASE_GROUPS_BALANCED.items()
+    if [case for case in cases if case not in AUDIT_PMU_CASES]
+}
+
+# Every case a group names.
+AUDIT_GROUPED_CASES = [case for cases in AUDIT_CASE_GROUPS.values() for case in cases]
+
+[
+    hermit_host_test(
+        name = name,
+        args = [
+            name,
+            "exactly",
+            str(len(cases)),
+            "$(location :integration-audit)",
+            "--test-threads=1",
+            "--exact",
+        ]
+        + cases,
+        env = {
+            "HERMIT_BIN": "$(exe_target :hermit)",
+        },
+        labels = ["heavyweight"],
+        test = "tests/audit_count.sh",
+    )
+    for name, cases in AUDIT_CASE_GROUPS.items()
+]
 
 hermit_host_test(
     name = "test_audit",
-    # The cases each start several Hermit guests; run them serially.
-    args = ["--test-threads=1"],
+    args = [
+        "test_audit",
+        "rest",
+        str(len(AUDIT_GROUPED_CASES) + len(AUDIT_PMU_CASES)),
+        "$(location :integration-audit)",
+        "--test-threads=1",
+        "--exact",
+    ]
+    + [arg for case in AUDIT_GROUPED_CASES + AUDIT_PMU_CASES for arg in ("--skip", case)],
     env = {
         "HERMIT_BIN": "$(exe_target :hermit)",
     },
-    test = ":integration-audit",
+    labels = ["heavyweight"],
+    test = "tests/audit_count.sh",
+)
+
+buck_sh_test(
+    name = "test_audit_partition",
+    args = ["$(location :integration-audit)"] + [arg for name, cases in AUDIT_CASE_GROUPS.items() for arg in ["@" + name] + cases],
+    # It only lists the binary's cases, which are x86-64 only.
+    target_compatible_with = ["ovr_config//cpu:x86_64"],
+    test = "tests/audit_partition.sh",
 )
 
 # The v2 guest run on a v3-class host (admitted by hermit_host_test's
@@ -849,4 +921,16 @@ hermit_host_test(
 buck_export_file(
     name = "Cargo.toml",
     visibility = ["//hermetic_infra/hermit:"],
+)
+
+# This package's Rust sources and Cargo manifests, at their paths, for the
+# pinned-rustfmt contract test (fb-only/contract_checks:check-rustfmt-roots-gate),
+# which assembles its tree from every Hermit package's :rustfmt-sources.
+buck_filegroup(
+    name = "rustfmt-sources",
+    srcs = glob([
+        "**/*.rs",
+        "**/Cargo.toml",
+    ]),
+    visibility = ["//hermetic_infra/hermit/fb-only/contract_checks:"],
 )

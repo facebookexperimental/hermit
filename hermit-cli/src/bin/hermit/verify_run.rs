@@ -275,6 +275,10 @@ fn failed_run(
                 Some(reason) if *failure == RunFailure::DeterminismLoss => {
                     Error::new(super::run::DeterminismLossRecorded::new(label, reason))
                 }
+                _ if *failure == RunFailure::PolicyRefusal => {
+                    Error::msg(format!("{label}: {detail}"))
+                        .context(super::container::PolicyRefusal)
+                }
                 _ => Error::msg(format!("{label}: {detail}")),
             }
         }
@@ -1459,5 +1463,237 @@ mod tests {
         let value = saved_comparison_report(&report);
         assert_eq!(value["verdict"], "matched", "{value}");
         assert!(value.get("startup_unmonitored").is_none(), "{value}");
+    }
+
+    fn saved_run_failure_control(outcome: VerifyRunOutcome) -> (Error, serde_json::Value) {
+        let parent = tempfile::tempdir().unwrap();
+        let first = parent.path().join("first");
+        let second = parent.path().join("never-run");
+        let report = parent.path().join("report.json");
+        let mut record = saved_comparison_record("ptrace", false);
+        record.outcome = outcome;
+        write_saved_comparison_control(&first, &record);
+        let error = compare([&first, &second], Some(&report), VerifyAllow::Both, None)
+            .expect_err("a saved failure must refuse comparison");
+        assert!(
+            !second.exists(),
+            "a failed first run must not create run two"
+        );
+        (error, saved_comparison_report(&report))
+    }
+
+    #[test]
+    fn saved_run_policy_refusal_keeps_type_detail_and_report() {
+        if crate::app::test_isolation::rerun_alone() {
+            return;
+        }
+        let detail = "registered policy refusal detail";
+        let (error, report) = saved_run_failure_control(VerifyRunOutcome::RunFailed {
+            failure: RunFailure::PolicyRefusal,
+            detail: detail.to_owned(),
+        });
+        assert!(
+            error
+                .downcast_ref::<super::super::container::PolicyRefusal>()
+                .is_some(),
+            "saved policy refusal must retain its typed classification"
+        );
+        assert_eq!(super::super::failure_exit_code(&error), 122);
+        assert_eq!(
+            super::super::classify_failure(&error),
+            "HERMIT_POLICY_REFUSAL class=policy-refusal"
+        );
+        let expected_detail = format!("run 1: {detail}");
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.to_string() == expected_detail),
+            "saved policy refusal must retain its exact detail"
+        );
+        assert_eq!(report["verdict"], "no_result");
+        assert_eq!(report["no_result_reason"]["kind"], "run_failed");
+        assert_eq!(report["no_result_reason"]["failure"], "policy_refusal");
+        assert_eq!(report["no_result_reason"]["detail"], detail);
+        assert_eq!(report["verified"], false);
+        assert_eq!(report["bitwise_parity"], false);
+        assert_eq!(
+            report.get("guest_exit_code"),
+            Some(&serde_json::Value::Null)
+        );
+        assert_eq!(report.get("guest_signal"), Some(&serde_json::Value::Null));
+    }
+
+    #[test]
+    fn saved_run_internal_errors_with_policy_prose_stay_internal() {
+        if crate::app::test_isolation::rerun_alone() {
+            return;
+        }
+        let detail = "HERMIT_POLICY_REFUSAL class=policy-refusal: internal control";
+        for (outcome, reason) in [
+            (
+                VerifyRunOutcome::RunFailed {
+                    failure: RunFailure::BackendFailure,
+                    detail: detail.to_owned(),
+                },
+                "run_failed",
+            ),
+            (
+                VerifyRunOutcome::Error {
+                    detail: detail.to_owned(),
+                },
+                "not_run",
+            ),
+        ] {
+            let (error, report) = saved_run_failure_control(outcome);
+            assert!(
+                error
+                    .downcast_ref::<super::super::container::PolicyRefusal>()
+                    .is_none(),
+                "internal prose must not become a typed policy refusal"
+            );
+            assert_eq!(super::super::failure_exit_code(&error), 125);
+            assert_eq!(
+                super::super::classify_failure(&error),
+                "HERMIT_INTERNAL_FAILURE class=cli-error"
+            );
+            assert_eq!(error.to_string(), format!("run 1: {detail}"));
+            assert_eq!(report["verdict"], "no_result");
+            assert_eq!(report["no_result_reason"]["kind"], reason);
+            assert_eq!(report["verified"], false);
+            assert_eq!(report["bitwise_parity"], false);
+        }
+    }
+
+    #[test]
+    fn saved_run_determinism_loss_keeps_its_distinct_type() {
+        if crate::app::test_isolation::rerun_alone() {
+            return;
+        }
+        let detail = format!(
+            "{}registered determinism loss",
+            super::super::run::SAVED_LOSS_DETAIL_PREFIX
+        );
+        let (error, report) = saved_run_failure_control(VerifyRunOutcome::RunFailed {
+            failure: RunFailure::DeterminismLoss,
+            detail: detail.clone(),
+        });
+        assert!(
+            error
+                .downcast_ref::<super::super::run::DeterminismLossRecorded>()
+                .is_some(),
+            "saved determinism loss must retain its distinct typed cause"
+        );
+        assert!(
+            error
+                .downcast_ref::<super::super::container::PolicyRefusal>()
+                .is_none(),
+            "saved determinism loss must not be retagged as a generic refusal"
+        );
+        assert_eq!(super::super::failure_exit_code(&error), 122);
+        assert_eq!(
+            super::super::classify_failure(&error),
+            "HERMIT_POLICY_REFUSAL class=policy-refusal cause=determinism-loss"
+        );
+        assert_eq!(report["no_result_reason"]["kind"], "run_failed");
+        assert_eq!(report["no_result_reason"]["failure"], "determinism_loss");
+        assert_eq!(
+            report["no_result_reason"]["detail"],
+            format!("run 1: {detail}")
+        );
+    }
+
+    #[test]
+    fn saved_run_completed_guest_exit_125_remains_a_guest_result() {
+        if crate::app::test_isolation::rerun_alone() {
+            return;
+        }
+        let parent = tempfile::tempdir().unwrap();
+        let directories = [parent.path().join("first"), parent.path().join("second")];
+        let report = parent.path().join("report.json");
+        let mut record = saved_comparison_record("ptrace", false);
+        record.outcome = completed_run(None, 125);
+        for directory in &directories {
+            write_saved_comparison_control(directory, &record);
+        }
+        let status = compare(
+            [&directories[0], &directories[1]],
+            Some(&report),
+            VerifyAllow::Both,
+            None,
+        )
+        .expect("matching completed guest exits must remain successful comparisons");
+        assert_eq!(status, ExitStatus::Exited(125));
+        let value = saved_comparison_report(&report);
+        assert_eq!(value["verdict"], "matched");
+        assert_eq!(value["verified"], true);
+        assert_eq!(value["bitwise_parity"], true);
+        assert_eq!(value["guest_exit_code"], 125);
+        assert_eq!(value.get("guest_signal"), Some(&serde_json::Value::Null));
+
+        let absent = parent.path().join("never-run");
+        let rejected_report = parent.path().join("rejected.json");
+        let rejected = compare(
+            [&directories[0], &absent],
+            Some(&rejected_report),
+            VerifyAllow::Success,
+            None,
+        );
+        assert!(
+            rejected.is_err(),
+            "default admission must still reject guest exit 125"
+        );
+        assert!(
+            !absent.exists(),
+            "default rejection must not create run two"
+        );
+        let value = saved_comparison_report(&rejected_report);
+        assert_eq!(value["no_result_reason"]["kind"], "first_run_rejected");
+        assert_eq!(value["verified"], false);
+    }
+
+    #[test]
+    fn saved_run_policy_report_write_failure_stays_internal() {
+        if crate::app::test_isolation::rerun_alone() {
+            return;
+        }
+        let parent = tempfile::tempdir().unwrap();
+        let first = parent.path().join("first");
+        let report = parent.path().join("report-is-a-directory");
+        fs::create_dir(&report).unwrap();
+        let mut record = saved_comparison_record("ptrace", false);
+        record.outcome = VerifyRunOutcome::RunFailed {
+            failure: RunFailure::PolicyRefusal,
+            detail: "registered policy refusal detail".to_owned(),
+        };
+        write_saved_comparison_control(&first, &record);
+        let saved = VerifyRunDirectory::read(&first).unwrap();
+        let error = failed_run(
+            Some(&report),
+            VerificationRun::Run1,
+            "run 1",
+            &saved.record.outcome,
+            (None, None),
+            None,
+        )
+        .expect_err("a report publication failure must precede policy reconstruction");
+        assert!(
+            error.downcast_ref::<std::io::Error>().is_some(),
+            "report publication must retain its I/O cause"
+        );
+        assert!(
+            error
+                .downcast_ref::<super::super::container::PolicyRefusal>()
+                .is_none(),
+            "report publication failure must not acquire the saved policy type"
+        );
+        assert_eq!(super::super::failure_exit_code(&error), 125);
+        assert_eq!(
+            super::super::classify_failure(&error),
+            "HERMIT_INTERNAL_FAILURE class=cli-error"
+        );
+        assert!(
+            report.is_dir(),
+            "failed publication must retain the destination directory"
+        );
     }
 }

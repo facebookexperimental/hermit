@@ -17,11 +17,11 @@ use std::fs as stdfs;
 use std::io;
 use std::io::Read;
 use std::io::Write;
+use std::marker::PhantomData;
 use std::os::fd::AsRawFd;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -65,7 +65,7 @@ use crate::event::ExecRequest;
 use crate::event::ExecTarget;
 use crate::event::InterruptedPoll;
 use crate::event::MkdirEvent;
-use crate::event::OpenEvent;
+use crate::event::OpenEventV2;
 use crate::event::OpenMaterialization;
 use crate::event::ReplayFdKind;
 use crate::event::SyscallEvent;
@@ -73,6 +73,10 @@ use crate::event_stream::ChildEventStreamIds;
 use crate::event_stream::DebugEvent;
 use crate::event_stream::EventStreamId;
 use crate::event_stream::EventWriter;
+use crate::host::DescriptorAccess;
+use crate::host::DescriptorKind;
+use crate::host::PtraceHost;
+use crate::host::RecordHost;
 
 const MAX_EXEC_DEPENDENCY_DEPTH: usize = 5;
 
@@ -87,6 +91,21 @@ pub struct RecorderThreadState {
     child_stream_ids: ChildEventStreamIds,
     pending_exec: Option<PreparedExec>,
     bootstrapped: bool,
+    /// Minted only for a fresh root state (init with no parent) and
+    /// consumed once at `handle_thread_start`: whether root output
+    /// capture is still owed for this state. Inherited and restored
+    /// states carry `false` (or an already-consumed `false`), so they
+    /// preserve the root endpoints they inherited and never recapture.
+    #[serde(default)]
+    fresh_root_capture: bool,
+    /// A construction-time root capture failure, stored by
+    /// `init_thread_state` (which cannot return an error) and
+    /// returned by `handle_thread_start` before execution, so an
+    /// eager host's provider error refuses the run instead of
+    /// panicking during state construction. Not serialized: a
+    /// restored state has already refused or captured.
+    #[serde(skip)]
+    capture_error: Option<io::Error>,
     /// The physical output endpoints the root guest inherited, which every
     /// thread inherits from the thread that created it (`ContainerOutputs`).
     outputs: ContainerOutputs,
@@ -94,6 +113,23 @@ pub struct RecorderThreadState {
     /// shares with the thread that created it (`OutputDescriptions`).
     #[serde(skip)]
     output_descriptions: std::sync::Arc<OutputDescriptions>,
+    /// The `HERMIT_TEST_TIOCLINUX_RESULT` test hook's setting: the recording's
+    /// root thread reads it as the recording starts, and every thread inherits
+    /// it from the thread that created it (`fs::tioclinux_hook_setting`).
+    #[serde(default)]
+    tioclinux_hook_setting: Option<String>,
+    /// Whether that hook has fired in this recording: the recording's root
+    /// thread starts the latch, and every thread shares it with the thread that
+    /// created it (`fs::tioclinux_hook_latch`), so the hook fires at most once
+    /// per recording.
+    #[serde(skip)]
+    tioclinux_hook_fired: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The identity detlog files this recording's test-hook notes under
+    /// (`detcore::detlog::Recording`): the recording's root thread looks it up
+    /// by the recording's data directory as the recording starts, and every
+    /// thread inherits it from the thread that created it.
+    #[serde(default)]
+    recording: Option<u64>,
 }
 
 /// Duplicates of the stdout and stderr open file descriptions the root guest
@@ -118,16 +154,30 @@ struct OutputDescriptions {
 }
 
 impl OutputDescriptions {
-    fn capture(pid: Pid) -> Self {
+    fn empty(pid: Pid) -> Self {
         Self {
-            stdout: Mutex::new(duplicate_regular_output(pid, libc::STDOUT_FILENO)),
-            stderr: Mutex::new(duplicate_regular_output(pid, libc::STDERR_FILENO)),
+            stdout: Mutex::new(None),
+            stderr: Mutex::new(None),
             threads: Mutex::new(std::collections::BTreeSet::from([pid.as_raw()])),
         }
     }
 
+    fn capture<H: RecordHost, G>(access: &DescriptorAccess<'_, H, G>) -> io::Result<Self> {
+        Ok(Self {
+            stdout: Mutex::new(duplicate_regular_output::<H, G>(
+                access,
+                libc::STDOUT_FILENO,
+            )?),
+            stderr: Mutex::new(duplicate_regular_output::<H, G>(
+                access,
+                libc::STDERR_FILENO,
+            )?),
+            threads: Mutex::new(std::collections::BTreeSet::from([access.pid().as_raw()])),
+        })
+    }
+
     /// Whether `candidate` is the root guest's `output_fd` description.
-    fn matches(&self, output_fd: libc::c_int, candidate: &OwnedFd) -> bool {
+    fn matches<H: RecordHost>(&self, output_fd: libc::c_int, candidate: &OwnedFd) -> bool {
         let output = match output_fd {
             libc::STDOUT_FILENO => &self.stdout,
             libc::STDERR_FILENO => &self.stderr,
@@ -137,17 +187,18 @@ impl OutputDescriptions {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         output.as_ref().is_some_and(|target| {
-            crate::fd::same_open_file_description(candidate.as_raw_fd(), target.as_raw_fd())
+            H::same_open_file_description(candidate.as_raw_fd(), target.as_raw_fd())
                 .unwrap_or(false)
         })
     }
 
     /// Drops a duplicate once no guest thread holds its description, so the
     /// recorder does not keep a description alive (a lock on it, say) after
-    /// the guest closed it. `caller` has just changed its descriptor table;
-    /// the description stays while `caller` or any other live guest thread
-    /// still holds it, as one process's table says nothing of another's.
-    fn release_unreferenced(&self, caller: Pid) {
+    /// the guest closed it. The access's process has just changed its
+    /// descriptor table; the description stays while it or any other live
+    /// guest thread still holds it, as one process's table says nothing of
+    /// another's.
+    fn release_unreferenced<H: RecordHost, G>(&self, access: &DescriptorAccess<'_, H, G>) {
         for output in [&self.stdout, &self.stderr] {
             let mut output = output
                 .lock()
@@ -155,18 +206,21 @@ impl OutputDescriptions {
             let Some(target) = output.as_ref() else {
                 continue;
             };
-            if guest_has_open_file_description(caller, target) {
+            if guest_has_open_file_description::<H, G>(access, target) {
                 continue;
             }
             let mut threads = self
                 .threads
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            threads.retain(|thread| Path::new(&format!("/proc/{thread}")).exists());
-            if !threads
-                .iter()
-                .any(|thread| guest_has_open_file_description(Pid::from_raw(*thread), target))
-            {
+            threads.retain(|thread| H::guest_task_exists(access, Pid::from_raw(*thread)));
+            if !threads.iter().any(|thread| {
+                let thread = Pid::from_raw(*thread);
+                guest_has_open_file_description::<H, ()>(
+                    &DescriptorAccess::task(access.storage(), thread, thread),
+                    target,
+                )
+            }) {
                 output.take();
             }
         }
@@ -191,7 +245,7 @@ struct ContainerOutputs {
 impl ContainerOutputs {
     /// Whether `metadata` names the root guest's stdout, and whether it names
     /// its stderr.
-    fn matching(&self, metadata: &std::fs::Metadata) -> (bool, bool) {
+    fn matching(&self, metadata: &reverie::DescriptorMetadata) -> (bool, bool) {
         (
             self.stdout
                 .is_some_and(|identity| identity.matches(metadata)),
@@ -323,27 +377,12 @@ fn exec_request_is_live_executable(request: &ExecRequest) -> bool {
     )
 }
 
-fn same_guest_open_file_description(
-    pid: Pid,
+fn same_guest_open_file_description<H: RecordHost, G>(
+    access: &DescriptorAccess<'_, H, G>,
     left: libc::c_int,
     right: libc::c_int,
 ) -> io::Result<bool> {
-    const KCMP_FILE: libc::c_int = 0;
-    let comparison = unsafe {
-        libc::syscall(
-            libc::SYS_kcmp,
-            pid.as_raw(),
-            pid.as_raw(),
-            KCMP_FILE,
-            left,
-            right,
-        )
-    };
-    if comparison == -1 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(comparison == 0)
-    }
+    H::guest_fds_share_description(access, left, right)
 }
 
 #[derive(
@@ -387,63 +426,80 @@ fn require_mkdir_probe_closed(result: Result<i64, Errno>) -> Result<(), Errno> {
 }
 
 impl OutputIdentity {
-    fn for_fd(pid: Pid, fd: i32) -> Option<Self> {
-        let metadata = std::fs::metadata(format!("/proc/{}/fd/{fd}", pid.as_raw())).ok()?;
-        Some(Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        })
+    fn for_fd<H: RecordHost, G>(
+        access: &DescriptorAccess<'_, H, G>,
+        fd: i32,
+    ) -> io::Result<Option<Self>> {
+        // `Ok(None)` is an absent endpoint; a provider error is
+        // preserved, never collapsed into absence.
+        Ok(H::fd_metadata(access, fd)?.map(|metadata| Self {
+            device: metadata.device,
+            inode: metadata.inode,
+        }))
     }
 
-    fn matches(&self, metadata: &std::fs::Metadata) -> bool {
-        self.device == metadata.dev() && self.inode == metadata.ino()
+    fn matches(&self, metadata: &reverie::DescriptorMetadata) -> bool {
+        self.device == metadata.device && self.inode == metadata.inode
     }
 }
 
-fn duplicate_regular_output(pid: Pid, fd: libc::c_int) -> Option<std::os::fd::OwnedFd> {
-    let metadata = std::fs::metadata(format!("/proc/{}/fd/{fd}", pid.as_raw())).ok()?;
-    metadata
-        .file_type()
-        .is_file()
-        .then(|| crate::fd::duplicate_guest_fd(pid, fd).ok())
-        .flatten()
-}
-fn guest_has_open_file_description(pid: Pid, target: &std::os::fd::OwnedFd) -> bool {
-    let entries = match std::fs::read_dir(format!("/proc/{}/fd", pid.as_raw())) {
-        Ok(entries) => entries,
-        Err(_) => return true,
+fn duplicate_regular_output<H: RecordHost, G>(
+    access: &DescriptorAccess<'_, H, G>,
+    fd: libc::c_int,
+) -> io::Result<Option<std::os::fd::OwnedFd>> {
+    let Some(metadata) = H::fd_metadata(access, fd)? else {
+        return Ok(None);
     };
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    Ok(Some(H::duplicate_guest_fd(access, access.pid(), fd)?))
+}
+fn guest_has_open_file_description<H: RecordHost, G>(
+    access: &DescriptorAccess<'_, H, G>,
+    target: &std::os::fd::OwnedFd,
+) -> bool {
     let mut compared = false;
     let mut saw_any = false;
-    for entry in entries.flatten() {
-        let Some(fd) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<libc::c_int>().ok())
-        else {
-            continue;
-        };
+    let mut found = false;
+    let listed = H::visit_descriptor_numbers(access, &mut |fd| {
         saw_any = true;
-        let Ok(candidate) = crate::fd::duplicate_guest_fd(pid, fd) else {
-            continue;
+        let Ok(candidate) = H::duplicate_guest_fd(access, access.pid(), fd) else {
+            return true;
         };
-        match crate::fd::same_open_file_description(candidate.as_raw_fd(), target.as_raw_fd()) {
-            Ok(true) => return true,
-            Ok(false) => compared = true,
-            Err(error) => tracing::debug!(
-                %error,
-                fd,
-                "could not compare guest fd while releasing captured output"
-            ),
+        match H::same_open_file_description(candidate.as_raw_fd(), target.as_raw_fd()) {
+            Ok(true) => {
+                found = true;
+                false
+            }
+            Ok(false) => {
+                compared = true;
+                true
+            }
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    fd,
+                    "could not compare guest fd while releasing captured output"
+                );
+                true
+            }
         }
+    });
+    if listed.is_err() {
+        return true;
     }
-    saw_any && !compared
+    found || (saw_any && !compared)
 }
 
 /// A Reverie tool that records syscalls. Note that only syscalls that cannot be
 /// made deterministic are forwarded to this tool.
 #[derive(Serialize, Deserialize)]
-pub struct Recorder {
+pub struct RecorderWithHost<H: RecordHost> {
+    /// The backend host this recorder queries for descriptor state and
+    /// descriptor duplication ([`RecordHost`]); stateless, never stored.
+    #[serde(skip)]
+    _host: PhantomData<H>,
     // TODO: We'll need to keep track of file descriptors here in order to
     // determine if a file descriptor should be fully recorded or simply cached
     // with a reflink. We can use `fstatfs` to figure out if the target file
@@ -453,25 +509,33 @@ pub struct Recorder {
     // Keep track of the data directory. Each thread uses this path to open its
     // event stream.
     data: PathBuf,
-    /// This process's descriptors 1 and 2 when it was created. Only the root
-    /// guest's are the container's output endpoints, so only the root thread
-    /// takes them (`RecorderThreadState::outputs`).
-    stdout: Option<OutputIdentity>,
-    stderr: Option<OutputIdentity>,
+    /// The host's installed descriptor provider for this run,
+    /// installed at `handle_thread_start` before output capture.
+    #[serde(skip)]
+    init: H::InitStorage,
+    /// This process's host pid from construction, naming the table
+    /// eager root capture reads (hosts with
+    /// `CAPTURE_AT_CONSTRUCTION`).
+    root_pid: libc::pid_t,
 }
 
-impl Default for Recorder {
+/// The recorder on the ptrace backend's host; what `hermit record`
+/// instantiates today.
+pub type Recorder = RecorderWithHost<PtraceHost>;
+
+impl<H: RecordHost> Default for RecorderWithHost<H> {
     fn default() -> Self {
         Self {
+            _host: PhantomData,
             data: PathBuf::new(),
-            stdout: None,
-            stderr: None,
+            init: H::InitStorage::default(),
+            root_pid: 0,
         }
     }
 }
 
 #[reverie::tool]
-impl Tool for Recorder {
+impl<H: RecordHost> Tool for RecorderWithHost<H> {
     type GlobalState = detcore::GlobalState;
     type ThreadState = RecorderThreadState;
 
@@ -481,10 +545,50 @@ impl Tool for Recorder {
 
     fn new(pid: Pid, cfg: &<Self::GlobalState as GlobalTool>::Config) -> Self {
         Self {
+            _host: PhantomData,
             data: cfg.replay_data.as_ref().unwrap().clone(),
-            stdout: OutputIdentity::for_fd(pid, libc::STDOUT_FILENO),
-            stderr: OutputIdentity::for_fd(pid, libc::STDERR_FILENO),
+            init: H::InitStorage::default(),
+            root_pid: pid.as_raw(),
         }
+    }
+
+    /// First pre-execution guest boundary: install the run's
+    /// descriptor provider, then capture the root endpoints only
+    /// into a fresh root state (consuming its one-use flag), before
+    /// any descriptor-mutating injection or recorded write.
+    /// Descendant and restored states keep the endpoints they
+    /// inherited and never recapture.
+    async fn handle_thread_start<G: Guest<Self>>(&self, guest: &mut G) -> Result<(), Error> {
+        // An eager root capture failure was stored at construction
+        // (which cannot return an error); refuse before execution,
+        // before installing or assigning anything.
+        if let Some(error) = guest.thread_state_mut().capture_error.take() {
+            return Err(error.into());
+        }
+        H::install(&self.init, guest.descriptor_provider());
+        if !H::CAPTURE_AT_CONSTRUCTION && guest.thread_state().fresh_root_capture {
+            let table = guest.tid();
+            // Required capture: a provider error refuses the run
+            // here (and leaves the one-use flag set), instead of
+            // silently recording with output tracking disabled. An
+            // absent endpoint (`Ok(None)`) is not an error.
+            let stdout = OutputIdentity::for_fd::<H, G>(
+                &DescriptorAccess::guest_bound(&self.init, &mut *guest, table),
+                libc::STDOUT_FILENO,
+            )?;
+            let stderr = OutputIdentity::for_fd::<H, G>(
+                &DescriptorAccess::guest_bound(&self.init, &mut *guest, table),
+                libc::STDERR_FILENO,
+            )?;
+            let descriptions = std::sync::Arc::new(OutputDescriptions::capture::<H, G>(
+                &DescriptorAccess::guest_bound(&self.init, &mut *guest, table),
+            )?);
+            let state = guest.thread_state_mut();
+            state.outputs = ContainerOutputs { stdout, stderr };
+            state.output_descriptions = descriptions;
+            state.fresh_root_capture = false;
+        }
+        Ok(())
     }
 
     fn init_thread_state(
@@ -496,7 +600,50 @@ impl Tool for Recorder {
             None => EventStreamId::root(),
             Some((_, state)) => state.child_stream_ids.next(&state.stream_id),
         };
-        // We have to unwrap because there is no way to handle errors here.
+        // Eager root capture runs here, where an error cannot be
+        // returned: store its first failure for `handle_thread_start`
+        // to refuse with, and leave outputs and descriptions at
+        // their empty defaults. EventWriter creation below still
+        // unwraps, as it has no error channel either.
+        let (outputs, output_descriptions, capture_error) = match parent {
+            None if H::CAPTURE_AT_CONSTRUCTION => {
+                let root = Pid::from_raw(self.root_pid);
+                let access = DescriptorAccess::<H, ()>::task(&self.init, root, root);
+                let eager = (|| -> io::Result<_> {
+                    let stdout = OutputIdentity::for_fd::<H, ()>(&access, libc::STDOUT_FILENO)?;
+                    let stderr = OutputIdentity::for_fd::<H, ()>(&access, libc::STDERR_FILENO)?;
+                    let descriptions = OutputDescriptions::capture::<H, ()>(&access)?;
+                    Ok((
+                        ContainerOutputs { stdout, stderr },
+                        std::sync::Arc::new(descriptions),
+                    ))
+                })();
+                match eager {
+                    Ok((outputs, descriptions)) => (outputs, descriptions, None),
+                    Err(error) => (
+                        ContainerOutputs::default(),
+                        std::sync::Arc::new(OutputDescriptions::empty(Pid::from_raw(
+                            child.as_raw(),
+                        ))),
+                        Some(error),
+                    ),
+                }
+            }
+            None => (
+                ContainerOutputs::default(),
+                std::sync::Arc::new(OutputDescriptions::empty(Pid::from_raw(child.as_raw()))),
+                None,
+            ),
+            Some((_, state)) => {
+                state
+                    .output_descriptions
+                    .threads
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(child.as_raw());
+                (state.outputs, state.output_descriptions.clone(), None)
+            }
+        };
         RecorderThreadState {
             events: EventWriter::create(&self.data, &stream_id).unwrap_or_else(|err| {
                 panic!(
@@ -509,26 +656,20 @@ impl Tool for Recorder {
             pending_exec: None,
             interrupted_poll: None,
             bootstrapped: parent.is_some_and(|(_, state)| state.bootstrapped),
-            outputs: match parent {
-                None => ContainerOutputs {
-                    stdout: self.stdout,
-                    stderr: self.stderr,
-                },
-                Some((_, state)) => state.outputs,
-            },
-            output_descriptions: match parent {
-                None => {
-                    std::sync::Arc::new(OutputDescriptions::capture(Pid::from_raw(child.as_raw())))
-                }
-                Some((_, state)) => {
-                    state
-                        .output_descriptions
-                        .threads
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .insert(child.as_raw());
-                    state.output_descriptions.clone()
-                }
+            fresh_root_capture: parent.is_none() && !H::CAPTURE_AT_CONSTRUCTION,
+            capture_error,
+            outputs,
+            output_descriptions,
+            tioclinux_hook_setting: fs::tioclinux_hook_setting(
+                parent.map(|(_, state)| &state.tioclinux_hook_setting),
+                fs::read_tioclinux_hook_setting,
+            ),
+            tioclinux_hook_fired: fs::tioclinux_hook_latch(
+                parent.map(|(_, state)| &state.tioclinux_hook_fired),
+            ),
+            recording: match parent {
+                None => detcore::detlog::recording_in(&self.data),
+                Some((_, state)) => state.recording,
             },
         }
     }
@@ -668,6 +809,9 @@ impl Tool for Recorder {
             | Syscall::Renameat2(_)
             | Syscall::Symlinkat(_)
             | Syscall::Fchmodat(_)
+            // AUTONOMOUS-BOT-IMPLEMENTED (6805 Astra B3, with fallocate
+            // and truncate below)
+            | Syscall::Fchmodat2(_)
             | Syscall::Utimensat(_) => self.handle_simple(guest, syscall).await,
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(#3598): legacy path mutations share the *at
@@ -717,6 +861,16 @@ impl Tool for Recorder {
             | Syscall::Flistxattr(_) => self.handle_xattr_query(guest, syscall).await,
             Syscall::Flock(_) => self.handle_simple(guest, syscall).await,
             Syscall::Ftruncate(syscall) => self.handle_ftruncate(guest, syscall).await,
+            // AUTONOMOUS-BOT-IMPLEMENTED
+            // TODO-HUMAN-REVIEW(6805): Detcore-passthrough filesystem
+            // effects, recorded so replay serves them instead of
+            // running them against a virtual descriptor or a path
+            // the replay root lacks.
+            Syscall::Readahead(_) | Syscall::SyncFileRange(_) | Syscall::Chroot(_) => {
+                self.handle_simple(guest, syscall).await
+            }
+            Syscall::Fallocate(syscall) => self.handle_fallocate(guest, syscall).await,
+            Syscall::Truncate(syscall) => self.handle_truncate(guest, syscall).await,
             Syscall::Dup(_) => self.handle_simple(guest, syscall).await,
             Syscall::Dup3(_) => self.handle_fd_table_mutation(guest, syscall).await,
             #[cfg(target_arch = "x86_64")]
@@ -781,6 +935,13 @@ impl Tool for Recorder {
             #[cfg(target_arch = "x86_64")]
             Syscall::Readlink(syscall) => self.handle_readlink(guest, syscall).await,
             // AUTONOMOUS-BOT-IMPLEMENTED
+            // TODO-HUMAN-REVIEW(6805): ordinary-path readlinkat and
+            // inotify watches, recorded like their subscribed kin.
+            Syscall::Readlinkat(syscall) => self.handle_readlinkat(guest, syscall).await,
+            Syscall::InotifyAddWatch(_) | Syscall::InotifyRmWatch(_) => {
+                self.handle_simple(guest, syscall).await
+            }
+            // AUTONOMOUS-BOT-IMPLEMENTED
             #[cfg(target_arch = "x86_64")]
             Syscall::Mkdir(_) => self.handle_mkdir(guest, syscall).await,
             #[cfg(target_arch = "x86_64")]
@@ -794,6 +955,11 @@ impl Tool for Recorder {
             Syscall::Other(Sysno::pidfd_getfd, _) => {
                 self.handle_fd_table_mutation(guest, syscall).await
             }
+            // Detcore also forwards syscalls outside the tools'
+            // subscription (e.g. set_tid_address at thread start):
+            // execute them live and record nothing, as before. The
+            // agreement test below guards the subscribed set, which
+            // is the set replay answers from the recording.
             unsupported => return Ok(guest.inject(unsupported).await?),
         }?)
     }
@@ -816,11 +982,13 @@ impl Tool for Recorder {
             None => Ok(()),
         };
         guest.thread_state_mut().bootstrapped = true;
-        guest
-            .thread_state()
-            .output_descriptions
-            .clone()
-            .release_unreferenced(guest.pid());
+        let table = guest.tid();
+        let descriptions = guest.thread_state().output_descriptions.clone();
+        descriptions.release_unreferenced::<H, G>(&DescriptorAccess::guest_bound(
+            &self.init,
+            &mut *guest,
+            table,
+        ));
         result
     }
 
@@ -836,7 +1004,7 @@ impl Tool for Recorder {
     }
 }
 
-impl Recorder {
+impl<H: RecordHost> RecorderWithHost<H> {
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(#662): Audit recorded physical-open classification.
     async fn handle_open<G: Guest<Self>>(
@@ -845,25 +1013,46 @@ impl Recorder {
         syscall: Syscall,
     ) -> Result<i64, Errno> {
         let result = guest.inject(syscall).await;
-        let materialize = result
-            .ok()
-            .and_then(|fd| {
-                std::fs::metadata(format!("/proc/{}/fd/{fd}", guest.tid().as_raw())).ok()
+        let table = guest.tid();
+        // A vanished descriptor (Ok(None)) may record as no facts;
+        // a failed facts read must not silently degrade the open
+        // to no materialization and no recorded identity.
+        let metadata = result.ok().and_then(|fd| {
+            H::fd_metadata(
+                &DescriptorAccess::guest_bound(&self.init, &mut *guest, table),
+                fd as libc::c_int,
+            )
+            .unwrap_or_else(|error| {
+                panic!(
+                    "could not classify the recorded open without changing its meaning: \
+                     descriptor facts failed: {error}"
+                )
             })
+        });
+        let materialize = metadata
+            .as_ref()
             .map_or(OpenMaterialization::None, |metadata| {
-                if metadata.file_type().is_dir() {
+                if metadata.is_dir() {
                     OpenMaterialization::Directory
-                } else if metadata.file_type().is_file() {
+                } else if metadata.is_file() {
                     OpenMaterialization::RegularFile
                 } else {
                     OpenMaterialization::None
                 }
             });
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(6805): recorded file identity for
+        // independent-open shared-backing coherence.
+        let file_id = metadata
+            .as_ref()
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| (metadata.device, metadata.inode));
         self.record_event(
             guest,
-            Ok(SyscallEvent::Open(OpenEvent {
+            Ok(SyscallEvent::OpenV2(OpenEventV2 {
                 result,
                 materialize,
+                file_id,
             })),
         );
         result
@@ -960,41 +1149,48 @@ impl Recorder {
 
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(#662): Audit guest FD replay classification.
-    fn fd_replay_kind(&self, pid: Pid, fd: libc::c_int) -> ReplayFdKind {
-        let path = format!("/proc/{}/fd/{fd}", pid.as_raw());
-        if std::fs::read_link(&path)
-            .ok()
-            .is_some_and(|target| target == std::path::Path::new("anon_inode:[eventfd]"))
+    async fn fd_replay_kind<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        pid: Pid,
+        fd: libc::c_int,
+    ) -> ReplayFdKind {
+        match H::classify_fd(
+            &mut DescriptorAccess::guest_bound(&self.init, &mut *guest, pid),
+            fd,
+        )
+        .await
         {
-            return ReplayFdKind::Eventfd;
-        }
-
-        if std::fs::metadata(path)
-            .ok()
-            .is_some_and(|metadata| metadata.file_type().is_file())
-        {
-            ReplayFdKind::RegularFile
-        } else {
-            ReplayFdKind::None
+            DescriptorKind::Eventfd => ReplayFdKind::Eventfd,
+            DescriptorKind::RegularFile => ReplayFdKind::RegularFile,
+            DescriptorKind::Signalfd | DescriptorKind::Other => ReplayFdKind::None,
         }
     }
 
-    fn epoll_requires_replay_kernel_side_effect(&self, pid: Pid, fd: libc::c_int) -> bool {
-        let Ok(fdinfo) = std::fs::read_to_string(format!("/proc/{}/fdinfo/{fd}", pid.as_raw()))
+    async fn epoll_requires_replay_kernel_side_effect<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        pid: Pid,
+        fd: libc::c_int,
+    ) -> bool {
+        let Ok(Some(fdinfo)) = H::fdinfo_text(
+            &mut DescriptorAccess::guest_bound(&self.init, &mut *guest, pid),
+            fd,
+        )
+        .await
         else {
             return false;
         };
-        let targets = fdinfo.lines().filter_map(|line| {
+        let mut saw_target = false;
+        for target in fdinfo.lines().filter_map(|line| {
             line.strip_prefix("tfd:")?
                 .split_whitespace()
                 .next()?
                 .parse::<libc::c_int>()
                 .ok()
-        });
-        let mut saw_target = false;
-        for target in targets {
+        }) {
             saw_target = true;
-            if self.fd_replay_kind(pid, target) == ReplayFdKind::None {
+            if self.fd_replay_kind(guest, pid, target).await == ReplayFdKind::None {
                 return false;
             }
         }
@@ -1011,7 +1207,7 @@ impl Recorder {
         guest
             .thread_state()
             .output_descriptions
-            .matches(output_fd, candidate)
+            .matches::<H>(output_fd, candidate)
     }
 
     async fn handle_fd_table_mutation<G: Guest<Self>>(
@@ -1020,11 +1216,13 @@ impl Recorder {
         syscall: Syscall,
     ) -> Result<i64, Errno> {
         let result = guest.inject(syscall).await;
-        guest
-            .thread_state()
-            .output_descriptions
-            .clone()
-            .release_unreferenced(guest.pid());
+        let table = guest.tid();
+        let descriptions = guest.thread_state().output_descriptions.clone();
+        descriptions.release_unreferenced::<H, G>(&DescriptorAccess::guest_bound(
+            &self.init,
+            &mut *guest,
+            table,
+        ));
         self.record_event(guest, result.map(SyscallEvent::Return));
         result
     }
@@ -1263,30 +1461,41 @@ impl Recorder {
             Err(error) => return Err(io::Error::from_raw_os_error(error.into_raw())),
         };
 
+        let pid = guest.pid();
         let mut candidate_fds = Vec::new();
-        for entry in std::fs::read_dir(format!("/proc/{}/fd", guest.pid().as_raw()))? {
-            let entry = entry?;
-            let Some(fd) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.parse::<libc::c_int>().ok())
-            else {
-                continue;
-            };
-            let metadata = match std::fs::metadata(entry.path()) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            if metadata.dev() == target_identity.device && metadata.ino() == target_identity.inode {
-                candidate_fds.push(fd);
-            }
+        let mut scan_error: Option<io::Error> = None;
+        let listed = {
+            let access = DescriptorAccess::guest_bound(&self.init, &mut *guest, pid);
+            H::visit_descriptor_numbers(&access, |fd| match H::fd_metadata(&access, fd) {
+                Ok(Some(metadata))
+                    if metadata.device == target_identity.device
+                        && metadata.inode == target_identity.inode =>
+                {
+                    candidate_fds.push(fd);
+                    true
+                }
+                Ok(_) => true,
+                Err(error) => {
+                    scan_error = Some(error);
+                    false
+                }
+            })
+        };
+        listed?;
+        if let Some(error) = scan_error {
+            return Err(error);
         }
         candidate_fds.sort_unstable();
 
         let mut aliases = Vec::new();
         for fd in candidate_fds {
-            if fd != target_fd && !same_guest_open_file_description(guest.pid(), target_fd, fd)? {
+            if fd != target_fd
+                && !same_guest_open_file_description::<H, G>(
+                    &DescriptorAccess::guest_bound(&self.init, &mut *guest, pid),
+                    target_fd,
+                    fd,
+                )?
+            {
                 continue;
             }
             let descriptor_flags = guest
@@ -1658,9 +1867,14 @@ mod finish_tests {
             child_stream_ids: ChildEventStreamIds::default(),
             pending_exec: None,
             bootstrapped: true,
+            fresh_root_capture: false,
+            capture_error: None,
             outputs: ContainerOutputs::default(),
             output_descriptions: Default::default(),
             interrupted_poll: None,
+            tioclinux_hook_setting: None,
+            tioclinux_hook_fired: Default::default(),
+            recording: None,
         };
         state
             .push_event(Event {
@@ -1687,3 +1901,288 @@ mod finish_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod capture_error_tests {
+    use reverie::GlobalRPC;
+    use reverie::Guest;
+    use reverie::Never;
+    use reverie::Stack;
+    use reverie::TimerSchedule;
+    use reverie::Tool;
+    use reverie::syscalls::Addr;
+    use reverie::syscalls::AddrMut;
+    use reverie::syscalls::LocalMemory;
+    use reverie::syscalls::SyscallInfo;
+
+    use super::*;
+
+    /// An eager (construction-time capture) host whose every
+    /// descriptor read fails: init must store the error, not panic.
+    struct EagerErroringCaptureHost;
+
+    impl RecordHost for EagerErroringCaptureHost {
+        type InitStorage = ();
+
+        const CAPTURE_AT_CONSTRUCTION: bool = true;
+
+        fn install(
+            _storage: &Self::InitStorage,
+            _provider: Option<std::sync::Arc<dyn reverie::DescriptorProvider>>,
+        ) {
+        }
+
+        fn installed(_storage: &Self::InitStorage) -> Option<&dyn reverie::DescriptorProvider> {
+            None
+        }
+
+        async fn classify_fd<G: Guest<T>, T: Tool>(
+            _access: &mut DescriptorAccess<'_, Self, G>,
+            _fd: i32,
+        ) -> DescriptorKind {
+            unreachable!("eager capture error test")
+        }
+
+        async fn fd_is_eventfd<G: Guest<T>, T: Tool>(
+            _access: &mut DescriptorAccess<'_, Self, G>,
+            _fd: i32,
+        ) -> bool {
+            unreachable!("eager capture error test")
+        }
+
+        async fn fdinfo_text<G: Guest<T>, T: Tool>(
+            _access: &mut DescriptorAccess<'_, Self, G>,
+            _fd: i32,
+        ) -> io::Result<Option<String>> {
+            unreachable!("eager capture error test")
+        }
+
+        fn fd_link<G>(_access: &DescriptorAccess<'_, Self, G>, _fd: i32) -> io::Result<PathBuf> {
+            unreachable!("eager capture error test")
+        }
+
+        fn fdinfo_text_at<G>(
+            _access: &DescriptorAccess<'_, Self, G>,
+            _fd: i32,
+        ) -> io::Result<Option<String>> {
+            unreachable!("eager capture error test")
+        }
+
+        fn fd_metadata<G>(
+            _access: &DescriptorAccess<'_, Self, G>,
+            _fd: i32,
+        ) -> io::Result<Option<reverie::DescriptorMetadata>> {
+            Err(io::Error::from_raw_os_error(libc::EACCES))
+        }
+
+        fn descriptor_snapshot<G>(
+            _access: &DescriptorAccess<'_, Self, G>,
+            _fd: i32,
+        ) -> io::Result<crate::host::DescriptorSnapshot> {
+            unreachable!("eager capture error test")
+        }
+
+        fn duplicate_guest_fd<G>(
+            _access: &DescriptorAccess<'_, Self, G>,
+            _pid: Pid,
+            _fd: i32,
+        ) -> io::Result<OwnedFd> {
+            unreachable!("eager capture error test")
+        }
+
+        fn duplicate_guest_thread_fd<G>(
+            _access: &DescriptorAccess<'_, Self, G>,
+            _pid: Pid,
+            _tid: Pid,
+            _fd: i32,
+        ) -> io::Result<OwnedFd> {
+            unreachable!("eager capture error test")
+        }
+
+        fn same_open_file_description(_left: i32, _right: i32) -> io::Result<bool> {
+            unreachable!("eager capture error test")
+        }
+
+        fn guest_fds_share_description<G>(
+            _access: &DescriptorAccess<'_, Self, G>,
+            _left: i32,
+            _right: i32,
+        ) -> io::Result<bool> {
+            unreachable!("eager capture error test")
+        }
+
+        fn visit_descriptor_numbers<G, F: FnMut(i32) -> bool>(
+            _access: &DescriptorAccess<'_, Self, G>,
+            _visit: F,
+        ) -> io::Result<()> {
+            unreachable!("eager capture error test")
+        }
+
+        fn guest_task_exists<G>(_access: &DescriptorAccess<'_, Self, G>, _pid: Pid) -> bool {
+            unreachable!("eager capture error test")
+        }
+    }
+
+    #[derive(Default)]
+    struct CaptureTestStack;
+
+    #[derive(Default)]
+    struct CaptureTestStackGuard;
+
+    impl Drop for CaptureTestStackGuard {
+        fn drop(&mut self) {}
+    }
+
+    impl Stack for CaptureTestStack {
+        type StackGuard = CaptureTestStackGuard;
+
+        fn size(&self) -> usize {
+            0
+        }
+
+        fn capacity(&self) -> usize {
+            0
+        }
+
+        fn push<'stack, T>(&mut self, _value: T) -> Addr<'stack, T> {
+            panic!("test stack is never used")
+        }
+
+        fn reserve<'stack, T>(&mut self) -> AddrMut<'stack, T> {
+            panic!("test stack is never used")
+        }
+
+        fn commit(self) -> Result<Self::StackGuard, Errno> {
+            Ok(CaptureTestStackGuard)
+        }
+    }
+
+    struct CaptureGuest {
+        state: RecorderThreadState,
+        config: detcore::Config,
+    }
+
+    #[reverie::tool]
+    impl GlobalRPC<detcore::GlobalState> for CaptureGuest {
+        async fn send_rpc(
+            &self,
+            _message: <detcore::GlobalState as reverie::GlobalTool>::Request,
+        ) -> <detcore::GlobalState as reverie::GlobalTool>::Response {
+            unreachable!("thread start refusal sends no RPC")
+        }
+
+        fn config(&self) -> &detcore::Config {
+            &self.config
+        }
+    }
+
+    #[reverie::tool]
+    impl Guest<RecorderWithHost<EagerErroringCaptureHost>> for CaptureGuest {
+        type Memory = LocalMemory;
+        type Stack = CaptureTestStack;
+
+        fn tid(&self) -> Pid {
+            Pid::from_raw(std::process::id() as i32)
+        }
+
+        fn pid(&self) -> Pid {
+            Pid::from_raw(std::process::id() as i32)
+        }
+
+        fn ppid(&self) -> Option<Pid> {
+            None
+        }
+
+        fn is_backend_runtime_bootstrap(&self) -> bool {
+            false
+        }
+
+        fn memory(&self) -> Self::Memory {
+            LocalMemory::new()
+        }
+
+        fn thread_state_mut(&mut self) -> &mut RecorderThreadState {
+            &mut self.state
+        }
+
+        fn thread_state(&self) -> &RecorderThreadState {
+            &self.state
+        }
+
+        async fn regs(&mut self) -> libc::user_regs_struct {
+            // SAFETY: all-zero general registers suffice; no register
+            // is read before the refusal under test.
+            unsafe { std::mem::zeroed() }
+        }
+
+        async fn stack(&mut self) -> Self::Stack {
+            CaptureTestStack
+        }
+
+        async fn daemonize(&mut self) {}
+
+        async fn inject<S: SyscallInfo>(&mut self, _syscall: S) -> Result<i64, Errno> {
+            Err(Errno::ENOSYS)
+        }
+
+        async fn tail_inject<S: SyscallInfo>(&mut self, _syscall: S) -> Never {
+            panic!("test guest cannot tail-inject")
+        }
+
+        fn set_timer(&mut self, _sched: TimerSchedule) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn set_timer_precise(&mut self, _sched: TimerSchedule) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn read_clock(&mut self) -> Result<u64, Error> {
+            Ok(0)
+        }
+    }
+
+    /// On an eager host, a root capture failure is stored at init
+    /// (no panic, nothing assigned) and returned by
+    /// `handle_thread_start` before execution. On the previous
+    /// behaviour init panicked, which is this test's red form.
+    #[test]
+    fn eager_capture_error_is_stored_and_refused_at_thread_start() {
+        let data = std::env::temp_dir().join(format!(
+            "hermit-record-capture-error-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&data).unwrap();
+        let recorder = RecorderWithHost::<EagerErroringCaptureHost> {
+            _host: PhantomData,
+            data: data.clone(),
+            init: (),
+            root_pid: std::process::id() as i32,
+        };
+        let state = recorder.init_thread_state(Tid::from_raw(std::process::id() as i32), None);
+        assert_eq!(state.outputs.stdout, None);
+        assert_eq!(state.outputs.stderr, None);
+        assert!(state.output_descriptions.stdout.lock().unwrap().is_none());
+        assert!(state.output_descriptions.stderr.lock().unwrap().is_none());
+
+        let mut guest = CaptureGuest {
+            state,
+            config: detcore::Config::default(),
+        };
+        let started = recorder.handle_thread_start(&mut guest);
+        let mut started = std::pin::pin!(started);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let std::task::Poll::Ready(result) = started.as_mut().poll(&mut context) else {
+            panic!("thread start waited");
+        };
+        let error = result.expect_err("stored capture error must refuse thread start");
+        assert_eq!(
+            error.to_string(),
+            io::Error::from_raw_os_error(libc::EACCES).to_string()
+        );
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod dispatch_agreement_tests;

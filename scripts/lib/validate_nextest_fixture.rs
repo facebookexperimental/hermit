@@ -1016,7 +1016,7 @@ fn actual_nextest_results_and_publication_failures() {
         )
         .unwrap();
     }
-    // validate --tests (dh-71wz9z). Each step below is the counted runner
+    // validate --tests. Each step below is the counted runner
     // command a nextest node runs, with its case selection injected by
     // validate's own parse_case_ids and inject_case_filters, exactly as a
     // --tests run injects it; real nextest then runs it on the fixture crate

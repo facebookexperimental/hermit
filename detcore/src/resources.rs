@@ -502,7 +502,7 @@ impl ResourceID {
     ///   before.)
     ///
     /// The scheduler grants exactly these resources in its background arm
-    /// (`Scheduler::block_for_one_resource`, which asserts it). The work-span
+    /// (`Scheduler::block_for_one_resource_with`, which asserts it). The work-span
     /// report also counts the continuation (`BlockedExternalContinue`) as a
     /// wait outside the schedule, though the kernel call has returned by then.
     ///
@@ -585,6 +585,28 @@ pub enum Device {
 /// host-derived value one carries) and its insertion and removal history. That
 /// order is not sorted or canonical, and it is not promised across toolchains.
 pub type ResourceMap = HashMap<ResourceID, Permission, BuildHasherDefault<DefaultHasher>>;
+
+/// How a cross-task signal may end an `InternalIOPolling` wait, recorded on
+/// the request apart from the Linux errno the call returns
+/// (`Resources::signal_interrupt_errno`): the errno alone cannot say whether
+/// the scheduler may wake the wait, because an `EINTR`-class call on a route
+/// whose probes already observe deliverable signals must not also take the
+/// scheduler's hint, while the same call on a Detcore-owned retry route that
+/// cannot observe them needs it (dh-ng607m). Registration sites name the
+/// contract for their exact operation and route; no other request carries one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum SignalWakeContract {
+    /// The existing restartable contract: the scheduler wakes the poll and
+    /// the call returns its restart errno (`ERESTARTSYS`), which the
+    /// backend/kernel resolves at delivery under `SA_RESTART`.
+    Restartable,
+    /// An `EINTR`-class poll (`poll`, unmasked `ppoll`) on the Detcore-owned
+    /// retry route: the scheduler wakes the poll with the signal identity,
+    /// and the call's guarded return settlement (`woken_poll_errno`) decides
+    /// `EINTR` versus rerun. Never registered for epoll or masked forms in
+    /// the first slice; those keep their existing routes and refusals.
+    Interruptible,
+}
 
 /// `Resources` is a request to lock zero or more resources so that the thread can perform an action.
 ///
@@ -748,6 +770,10 @@ pub struct Resources {
     /// `public_record_*` tests).
     #[serde(default)]
     pub(crate) polls_channel: Option<Box<(crate::pipe_wake::ChannelId, crate::pipe_wake::Wants)>>,
+    /// The scheduler-facing mutable scheduling hint (not the syscall's
+    /// timeout: `classify_no_descriptor_poll` reads that immutably at the
+    /// dispatcher, and a timerfd republication may overwrite this hint
+    /// without touching the classification).
     /// The absolute virtual deadline of the timed wait that a polling request
     /// (`poll_attempt > 0`) retries: `ppoll`, `poll`, `epoll_wait`,
     /// `epoll_pwait`, `rt_sigtimedwait`, `select`, `pselect6` or a polling
@@ -769,6 +795,16 @@ pub struct Resources {
     /// (`Scheduler::only_idle_guest_pollers_remain`).
     #[serde(default)]
     pub(crate) poll_expires: bool,
+    /// Under `hermit record` with real time, and its replay: the host
+    /// `CLOCK_MONOTONIC` deadline, in nanoseconds, of this request's timed
+    /// wait, made from one recorded clock read taken when the wait was armed
+    /// plus its duration. The scheduler files the wait on the host clock
+    /// (`Scheduler::file_host_wait`), so it lasts its duration on the guest's
+    /// clock, which under record is the host's. `None` for every other
+    /// request, and always outside record/replay; `poll_deadline` stays on
+    /// virtual time and is never mixed with it.
+    #[serde(default)]
+    pub(crate) host_deadline: Option<u64>,
     /// The action and guest mask read in this exact emulated sleep's own turn.
     /// Only its singleton SleepUntil request may use this snapshot.
     #[serde(default)]
@@ -891,6 +927,53 @@ pub struct Resources {
     /// the configuration fingerprint (revision 8 appended this field).
     #[serde(default)]
     pub(crate) zero_length_sleep: bool,
+    /// The wake contract an `InternalIOPolling` registration names for its
+    /// exact operation (`SignalWakeContract`), beside
+    /// `signal_interrupt_errno`. `None` for every request that named none:
+    /// such a poll is never woken by the scheduler's cross-task hint.
+    /// Appended last because `Resources` travels in bincode RPCs, which
+    /// decode by position; the global RPC revision in the configuration
+    /// fingerprint names this layout.
+    #[serde(default)]
+    pub(crate) signal_wake_contract: Option<SignalWakeContract>,
+    /// Set only by the dispatcher (never with
+    /// `relies_on_guest_held_marks`) on a retry of a finite `poll` or
+    /// unmasked `ppoll` whose normalized descriptor count is zero: Linux
+    /// polls no descriptor, so no readiness can change between attempts
+    /// and the wait can end only at its deadline or by signal
+    /// interruption. The classification is owned by the retry dispatcher
+    /// from the call's original timeout
+    /// (`helpers::classify_no_descriptor_poll`); a later timerfd
+    /// republication of `poll_deadline` neither creates nor revokes it.
+    /// Appended last, like the fields above, because `Resources` travels
+    /// in positional bincode RPCs; the global RPC revision bump that
+    /// accompanies this field makes either side of it refuse the other.
+    #[serde(default)]
+    pub(crate) poll_has_no_descriptors: bool,
+    /// A host-clock polling wait's identity for the scheduler, set beside
+    /// `host_deadline` by socket, accept and sigtimedwait waits: step2b
+    /// scans live requests for due ones (poller waits are never filed, so
+    /// no unfiling exists to forget) and answers Expired with it logged.
+    /// `None` for every other request. Appended last, with no
+    /// skip_serializing_if, because `Resources` crosses positional RPCs
+    /// (global RPC revision 66 appended this field).
+    #[serde(default)]
+    pub(crate) host_poll: Option<HostPollSpec>,
+}
+
+/// One polling wait's host-clock identity, carried on every attempt's
+/// request under `hermit record` with real time (and its replay).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HostPollSpec {
+    /// The expiry-log kind: `socket`, `accept` or `sigtimedwait`.
+    pub(crate) kind: crate::scheduler::expiry_log::ExpiryKind,
+    /// The thread's count of host-clock polling waits when it started this
+    /// one (`ThreadState::host_poll_seq`), bumped at its entry on both
+    /// sides, so replay checks the same wait record ended.
+    pub(crate) seq: u64,
+    /// The wait's virtual deadline, the twin of `host_deadline`: virtual
+    /// time advances to it when the wait expires.
+    pub(crate) virtual_deadline: LogicalTime,
 }
 
 impl fmt::Debug for Resources {
@@ -903,6 +986,9 @@ impl fmt::Debug for Resources {
             .field("fyi", &self.fyi);
         if let Some(errno) = self.signal_interrupt_errno {
             debug.field("signal_interrupt_errno", &errno);
+        }
+        if let Some(contract) = self.signal_wake_contract {
+            debug.field("signal_wake_contract", &contract);
         }
         if self.backend_runtime_bootstrap {
             debug.field("backend_runtime_bootstrap", &true);
@@ -918,6 +1004,9 @@ impl fmt::Debug for Resources {
         }
         if self.polls_guest_state_only {
             debug.field("polls_guest_state_only", &true);
+        }
+        if self.poll_has_no_descriptors {
+            debug.field("poll_has_no_descriptors", &true);
         }
         if self.polls_a_named_fifo {
             debug.field("polls_a_named_fifo", &true);
@@ -945,6 +1034,9 @@ impl fmt::Debug for Resources {
         }
         if let Some(deadline) = self.poll_deadline {
             debug.field("poll_deadline", &deadline);
+        }
+        if let Some(poll) = self.host_poll {
+            debug.field("host_poll", &poll);
         }
         if let Some(snapshot) = self.in_guest_sleep_sigalrm {
             debug.field("in_guest_sleep_sigalrm", &snapshot);
@@ -1013,6 +1105,7 @@ impl Resources {
             polls_channel: None,
             poll_deadline: None,
             poll_expires: false,
+            host_deadline: None,
             in_guest_sleep_sigalrm: None,
             signal_state_task: None,
             decides_signal_interruption_itself: false,
@@ -1024,6 +1117,9 @@ impl Resources {
             priority_row: None,
             slice_expired: false,
             zero_length_sleep: false,
+            signal_wake_contract: None,
+            poll_has_no_descriptors: false,
+            host_poll: None,
         }
     }
 
@@ -1055,6 +1151,11 @@ impl Resources {
             (Some(left), Some(right)) => assert_eq!(left, right),
             (Some(_), None) => {}
         }
+        match (self.signal_wake_contract, other.signal_wake_contract) {
+            (None, contract) => self.signal_wake_contract = contract,
+            (Some(left), Some(right)) => assert_eq!(left, right),
+            (Some(_), None) => {}
+        }
         self.backend_runtime_bootstrap |= other.backend_runtime_bootstrap;
         match (self.blocked_signal_mask, other.blocked_signal_mask) {
             (None, mask) => self.blocked_signal_mask = mask,
@@ -1076,13 +1177,33 @@ impl Resources {
         self.continues_sigreturn &= other.continues_sigreturn;
         self.private_sigchld_decides |= other.private_sigchld_decides;
         self.replay_served_from_log |= other.replay_served_from_log;
-        self.polls_guest_state_only |= other.polls_guest_state_only;
+        // Guest-only authority is conjunctive for a merged operation:
+        // a side whose exact B0 triple (guest-only, no descriptors, no
+        // guest-held marks) supplied its guest-only bit cannot lend that
+        // authority to a merge the other side can satisfy only through a
+        // descriptor wait. A non-B0 side's own guest-only basis stands.
+        let self_b0 = self.polls_guest_state_only
+            && self.poll_has_no_descriptors
+            && !self.relies_on_guest_held_marks;
+        let other_b0 = other.polls_guest_state_only
+            && other.poll_has_no_descriptors
+            && !other.relies_on_guest_held_marks;
+        self.polls_guest_state_only = match (self_b0, other_b0) {
+            (true, false) => other.polls_guest_state_only,
+            (false, true) => self.polls_guest_state_only,
+            _ => self.polls_guest_state_only || other.polls_guest_state_only,
+        };
         self.polls_a_named_fifo |= other.polls_a_named_fifo;
         self.relies_on_guest_held_marks |= other.relies_on_guest_held_marks;
         self.passes_descriptors_out |= other.passes_descriptors_out;
         self.waits_until_nothing_else_can_run |= other.waits_until_nothing_else_can_run;
         // A combined operation is a zero-length sleep only if both parts are.
         self.zero_length_sleep &= other.zero_length_sleep;
+        // A combined operation polls no descriptors only if both parts do.
+        self.poll_has_no_descriptors &= other.poll_has_no_descriptors;
+        if self.relies_on_guest_held_marks {
+            self.poll_has_no_descriptors = false;
+        }
         self.previous_attempt_made_progress |= other.previous_attempt_made_progress;
         self.upgraded_from_attempt = self.upgraded_from_attempt.max(other.upgraded_from_attempt);
         // A merged request waits for the earlier of two deadlines.
@@ -1126,6 +1247,7 @@ impl Resources {
         if self.resources.len() != 1
             || self.poll_attempt != 0
             || self.signal_interrupt_errno.is_some()
+            || self.signal_wake_contract.is_some()
             || self.blocked_signal_mask.is_some()
             || self.replay_served_from_log
             || self.backend_runtime_bootstrap
@@ -1149,6 +1271,14 @@ impl Resources {
 
     pub fn signal_interrupt_errno(&self) -> Option<i32> {
         self.signal_interrupt_errno
+    }
+
+    pub(crate) fn set_signal_wake_contract(&mut self, contract: SignalWakeContract) {
+        self.signal_wake_contract = Some(contract);
+    }
+
+    pub(crate) fn signal_wake_contract(&self) -> Option<SignalWakeContract> {
+        self.signal_wake_contract
     }
 
     /// Insert a new individual resource into a set of resources.
@@ -1463,6 +1593,44 @@ mod tests {
             }
             assert_eq!(request.in_guest_sigalrm_sleep(), None, "case {case}");
         }
+    }
+
+    #[test]
+    fn merged_b0_authority_does_not_survive_a_descriptor_side() {
+        fn b0(tid: DetTid) -> Resources {
+            let mut r = Resources::new(tid);
+            r.polls_guest_state_only = true;
+            r.poll_has_no_descriptors = true;
+            r
+        }
+        let tid = DetTid::from_raw(1);
+        for b0_first in [false, true] {
+            let mut left = if b0_first {
+                b0(tid)
+            } else {
+                Resources::new(tid)
+            };
+            let right = if b0_first {
+                Resources::new(tid)
+            } else {
+                b0(tid)
+            };
+            left.union(&right);
+            assert!(!left.polls_guest_state_only, "b0_first={b0_first}");
+            assert!(!left.poll_has_no_descriptors, "b0_first={b0_first}");
+        }
+        let mut both = b0(tid);
+        both.union(&b0(tid));
+        assert!(both.polls_guest_state_only && both.poll_has_no_descriptors);
+        assert!(!both.relies_on_guest_held_marks);
+        let mut marked = b0(tid);
+        let mut other = Resources::new(tid);
+        other.polls_guest_state_only = true;
+        other.relies_on_guest_held_marks = true;
+        marked.union(&other);
+        assert!(marked.polls_guest_state_only);
+        assert!(!marked.poll_has_no_descriptors);
+        assert!(marked.relies_on_guest_held_marks);
     }
 
     #[test]

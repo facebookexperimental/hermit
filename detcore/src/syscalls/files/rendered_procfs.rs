@@ -87,7 +87,7 @@ use crate::procfs::RenderedFiles;
 use crate::procfs::placeholder_link_path;
 use crate::procfs::placeholder_name;
 use crate::procfs_inode;
-use crate::record_or_replay::RecordOrReplay;
+use crate::run_mode::RunMode;
 use crate::stat::DetStat;
 use crate::stat::StatxAttributes;
 use crate::syscalls::namespace::proc_fd_target;
@@ -126,18 +126,20 @@ const PLACEHOLDER_NAME_CAPACITY: usize = 250;
 /// as `utimensat` requires.
 const CARRIED_UPTIME_NSEC_BITS: u32 = 29;
 
-/// The modification time that makes a placeholder carry `uptime_seconds`, the
-/// uptime of the first read of a file whose snapshot that read takes
+/// The modification time that makes a placeholder carry `uptime_ticks`, the
+/// uptime, in clock ticks since the epoch
+/// (`syscalls::sysinfo::VirtualUptime::elapsed_ticks`), of the first read of
+/// a file whose snapshot that read takes
 /// (`ProcfsFile::snapshot_at_first_read`): a time before 1970, the uptime's
 /// high bits counting down from -1 seconds and its low bits in the
 /// nanoseconds. Every `u64` has one. A memfd's own modification time is the
 /// host's time at its creation, which Linux never lets be before 1970
 /// (`settimeofday` refuses a negative time), so no placeholder carries an
 /// uptime it was not given.
-fn carried_uptime_mtime(uptime_seconds: u64) -> Timespec {
+fn carried_uptime_mtime(uptime_ticks: u64) -> Timespec {
     Timespec {
-        tv_sec: -1 - (uptime_seconds >> CARRIED_UPTIME_NSEC_BITS) as i64,
-        tv_nsec: (uptime_seconds & ((1 << CARRIED_UPTIME_NSEC_BITS) - 1)) as i64,
+        tv_sec: -1 - (uptime_ticks >> CARRIED_UPTIME_NSEC_BITS) as i64,
+        tv_nsec: (uptime_ticks & ((1 << CARRIED_UPTIME_NSEC_BITS) - 1)) as i64,
     }
 }
 
@@ -1349,6 +1351,23 @@ fn rendered_stat(path: &Path, epoch: Timespec, owner: (u32, u32)) -> DetStat {
         ctime: epoch,
         mtime: epoch,
     }
+}
+
+/// Report the times a guest set on a rendered file (`RenderedFileState`)
+/// in its stat, symmetrically for atime and mtime: each set field replaces
+/// the epoch `rendered_stat` starts from, and an unset field keeps it.
+/// The change time stays at the epoch, as for every virtualized file.
+fn apply_rendered_file_state(
+    mut stat: DetStat,
+    state: crate::procfs::listing::RenderedFileState,
+) -> DetStat {
+    if let Some((tv_sec, tv_nsec)) = state.atime {
+        stat.atime = Timespec { tv_sec, tv_nsec };
+    }
+    if let Some((tv_sec, tv_nsec)) = state.mtime {
+        stat.mtime = Timespec { tv_sec, tv_nsec };
+    }
+    stat
 }
 
 /// Whether the rendered file `path` is readable by its owner only (0400): a
@@ -2619,7 +2638,7 @@ pub(super) struct RenderedTarget {
     pub(super) via_link: bool,
 }
 
-impl<T: RecordOrReplay> Detcore<T> {
+impl<T: RunMode> Detcore<T> {
     /// Whether Detcore renders procfs files for this guest thread now.
     pub(crate) fn renders_procfs<G: Guest<Self>>(&self, guest: &G) -> bool {
         !self.cfg.recordreplay_modes
@@ -2727,8 +2746,8 @@ impl<T: RecordOrReplay> Detcore<T> {
 
     /// The metadata of the rendered file `path` ([`rendered_stat`]), with its
     /// owner ([`Self::rendered_file_owner`]) and, for a per-process file, the
-    /// modification time its owner set, which Detcore keeps in its global
-    /// tool for every alias of the file (`RenderedFileState`).
+    /// access and modification times its owner set, which Detcore keeps in
+    /// its global tool for every alias of the file (`RenderedFileState`).
     pub(super) async fn rendered_metadata<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -2736,7 +2755,7 @@ impl<T: RecordOrReplay> Detcore<T> {
     ) -> Result<DetStat, Error> {
         let owner = self.rendered_file_owner(guest, path).await?;
         let epoch = epoch_time(guest.config().epoch);
-        let mut stat = rendered_stat(path, epoch, owner);
+        let stat = rendered_stat(path, epoch, owner);
         if crate::procfs::per_process_name(path).is_some() {
             let state = crate::tool_global::rendered_file_state(
                 guest,
@@ -2744,9 +2763,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 crate::procfs::listing::RenderedFileChange::Read,
             )
             .await;
-            if let Some((tv_sec, tv_nsec)) = state.mtime {
-                stat.mtime = Timespec { tv_sec, tv_nsec };
-            }
+            return Ok(apply_rendered_file_state(stat, state));
         }
         Ok(stat)
     }
@@ -3233,6 +3250,23 @@ impl<T: RecordOrReplay> Detcore<T> {
         Ok(FileAccess::owned_with(capabilities))
     }
 
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(D133876930): capget of another task for pidfd_getfd.
+    /// The capability sets of the task the kernel numbers `pid` in the
+    /// caller's PID namespace (`inject_capget_of`), for the
+    /// `pidfd_getfd` access decision: `Some(Err(ESRCH))` where no such
+    /// task lives, `None` where no scratch can be borrowed (a stack
+    /// pointer just above a guard page). `ESRCH` for a `pidfd_getfd`
+    /// target is decided from Detcore's exit record/incarnation
+    /// ledger, never from this probe: the probe only supplies
+    /// capability sets for a target already known to live.
+    pub(super) async fn inject_capget_sets_of<G: Guest<Self>>(
+        guest: &mut G,
+        pid: i32,
+    ) -> Result<Option<Result<CapabilitySets, Errno>>, Error> {
+        Self::inject_capget_of(guest, pid).await
+    }
+
     /// The caller's capability set `set` (its low 64 bits), as `capget`
     /// reports it for the calling thread. `Ok(None)` where it cannot be read
     /// with nothing changed: no stack scratch to borrow, or `capget` refused.
@@ -3260,6 +3294,20 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
     ) -> Result<Option<u64>, Error> {
         Self::inject_capget(guest, CapabilitySet::Permitted).await
+    }
+
+    /// The calling thread's effective capability set (its low 64 bits),
+    /// as an injected `capget` reports it ([`Self::inject_capget`]), for
+    /// decisions Linux makes on the effective set (`cap_capable` on
+    /// `cred->cap_effective`: a `PR_CAPBSET_DROP` caller's `CAP_SETPCAP`,
+    /// and, in the companion gate change, the clone/chroot capability
+    /// gates).
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(D133765134): effective-capability decisions.
+    pub(crate) async fn inject_effective_capabilities<G: Guest<Self>>(
+        guest: &mut G,
+    ) -> Result<Option<u64>, Error> {
+        Self::inject_capget(guest, CapabilitySet::Effective).await
     }
 
     /// The effective and permitted capability sets (their low 64 bits) of
@@ -3969,7 +4017,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         /// `PIDFD_GET_USER_NAMESPACE`, `_IO(PIDFS_IOCTL_MAGIC, 9)`
         /// (include/uapi/linux/pidfd.h).
         const PIDFD_GET_USER_NAMESPACE: usize = 0xff09;
-        async fn retried<G: Guest<Detcore<T>>, T: RecordOrReplay>(
+        async fn retried<G: Guest<Detcore<T>>, T: RunMode>(
             guest: &mut G,
             call: Syscall,
         ) -> Result<i64, Errno> {
@@ -3980,7 +4028,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 }
             }
         }
-        async fn close<G: Guest<Detcore<T>>, T: RecordOrReplay>(
+        async fn close<G: Guest<Detcore<T>>, T: RunMode>(
             guest: &mut G,
             fd: RawFd,
             what: &str,
@@ -4392,11 +4440,15 @@ impl<T: RecordOrReplay> Detcore<T> {
             .to_vec()
     }
 
-    /// The uptime, in seconds, that the first read in this process of the
-    /// rendered file `path` behind `fd`, one whose snapshot its first read
-    /// takes (`ProcfsFile::snapshot_at_first_read`), renders: `uptime_seconds`,
-    /// the uptime now, unless an earlier read of the same open file already
-    /// took the snapshot and carried its uptime on the placeholder.
+    /// The uptime, to the clock tick, that the first read in this process of
+    /// the rendered file `path` behind `fd`, one whose snapshot its first read
+    /// takes (`ProcfsFile::snapshot_at_first_read`), renders: `uptime`, the
+    /// uptime now, unless an earlier read of the same open file already took
+    /// the snapshot and carried its uptime on the placeholder. The carry is
+    /// the uptime's ticks since the epoch
+    /// (`syscalls::sysinfo::VirtualUptime::elapsed_ticks`); the offset before
+    /// the epoch is the run's, so a carried snapshot shows the same seconds
+    /// and centiseconds it showed at its first read.
     ///
     /// Linux keeps that snapshot in the open file, for every process sharing
     /// it and across `exec`. Detcore keeps it in its state of the open file,
@@ -4431,30 +4483,33 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         fd: RawFd,
         path: &'static Path,
-        uptime_seconds: u64,
-    ) -> u64 {
+        uptime: crate::syscalls::sysinfo::VirtualUptime,
+    ) -> crate::syscalls::sysinfo::VirtualUptime {
         let stable = descriptor_stable_across_injections(
             guest.config().sequentialize_threads,
             guest.config().backend.runs_guest_code_between_injections,
         );
         if !stable {
-            return uptime_seconds;
+            return uptime;
         }
         let Ok(stat) = self.inject_fstat(guest, fd).await else {
-            return uptime_seconds;
+            return uptime;
         };
         if !may_carry_uptime(stable, placeholder_identity(stat.st_dev, stat.st_ino), path) {
-            return uptime_seconds;
+            return uptime;
         }
         if let Some(carried) = carried_uptime(stat.st_mtime, stat.st_mtime_nsec) {
-            return carried;
+            return crate::syscalls::sysinfo::VirtualUptime {
+                elapsed_ticks: carried,
+                ..uptime
+            };
         }
         let times = [
             Timespec {
                 tv_sec: 0,
                 tv_nsec: libc::UTIME_OMIT,
             },
-            carried_uptime_mtime(uptime_seconds),
+            carried_uptime_mtime(uptime.elapsed_ticks),
         ];
         if let Err(errno) = Self::inject_futimens(guest, fd, times).await {
             warn!(
@@ -4464,7 +4519,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 path.display()
             );
         }
-        uptime_seconds
+        uptime
     }
 
     /// `utimensat(fd, NULL, times, 0)`, its times in guest stack scratch, or in
@@ -5187,6 +5242,11 @@ impl<T: RecordOrReplay> Detcore<T> {
     ///   accounting ([`Self::stat_cpu_times`]); for another process's, what
     ///   that process last published (`procfs::task_stat::TaskStatFacts::cpu`,
     ///   package K item 2b slice 2b-1).
+    /// - The start time: the task's recorded start
+    ///   (`procfs::task_stat::TaskStatFacts::start`) in clock ticks since the
+    ///   virtual boot ([`Self::stat_start_ticks`]), whoever reads it; for a
+    ///   `stat` only, which a start beyond field 22's range refuses with
+    ///   `EOVERFLOW` (0 for a `comm` or a `status`, which show none).
     /// - Whether the reader may trace the task, which `do_task_stat` asks
     ///   (`procfs::task_stat::TaskStat::permitted`): always within its own
     ///   thread group, and for another, Detcore's model of
@@ -5263,6 +5323,14 @@ impl<T: RecordOrReplay> Detcore<T> {
             || file.is_task_comm()
             || file.is_task_status()
             || Self::io_read_allowed(guest, task).await?.is_ok();
+        // Only a `stat` shows the start (field 22): a `comm` or a `status`
+        // shows none, so a start beyond field 22's range refuses the `stat`
+        // alone (`EOVERFLOW`, [`Self::stat_start_ticks`]).
+        let start_ticks = if file.is_task_stat() {
+            self.stat_start_ticks(facts.start)?
+        } else {
+            0
+        };
         Ok(Some(crate::procfs::task_stat::TaskStat {
             pid: described,
             comm,
@@ -5273,6 +5341,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             processor: facts.cpus.current(guest.config().virtual_cpu_count()),
             cpu,
             permitted,
+            start_ticks,
         }))
     }
 
@@ -5480,7 +5549,7 @@ impl<T: RecordOrReplay> Detcore<T> {
     async fn inject_reader_bounding_and_ambient<G: Guest<Self>>(
         guest: &mut G,
     ) -> (Option<u64>, Option<u64>) {
-        async fn set<G: Guest<Detcore<T>>, T: RecordOrReplay>(
+        async fn set<G: Guest<Detcore<T>>, T: RunMode>(
             guest: &mut G,
             args: impl Fn(usize) -> [usize; 6],
         ) -> Option<u64> {
@@ -6160,9 +6229,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         buffer: Option<AddrMut<'_, libc::statfs>>,
     ) -> Result<(), Error> {
-        let (statfs, _) = GuestProcfs::statfs()?;
+        let (statfs, flags) = GuestProcfs::statfs()?;
         let buffer = buffer.ok_or(Errno::EFAULT)?;
-        guest.memory().write_value(buffer, &statfs)?;
+        // `canonicalize_statfs_buf` zeroes `f_fsid` next in any case.
+        guest.memory().write_value(
+            buffer.cast::<crate::guest_abi::GuestStatfs>(),
+            &crate::guest_abi::GuestStatfs::from_libc_without_fsid(&statfs, flags.cast_signed()),
+        )?;
         self.canonicalize_statfs_buf(guest, Some(buffer))
     }
 
@@ -6324,6 +6397,31 @@ impl<T: RecordOrReplay> Detcore<T> {
             crate::procfs::rendered_path_is_seq_file(path)
                 && !crate::procfs::rendered_path_is_per_process(path)
         });
+        Some(
+            self.answer_procfs_mapping_checks(guest, c, status_flags, seq_file)
+                .await,
+        )
+    }
+
+    /// The ordered `do_mmap` validation of a mapping of a procfs file with
+    /// no usable `mmap` method behind Detcore's answer, from the arguments
+    /// and the address (`rendered_mmap_address_checks`), through the
+    /// `MAP_FIXED_NOREPLACE` overlap probe, to the file's checks
+    /// (`rendered_mmap_file_checks`), whose last answer for a per-process
+    /// file (`seq_file` false) is ENODEV. Shared by a rendered file
+    /// ([`Self::answer_rendered_procfs_mapping`]) and by a kernel-opened
+    /// process's `maps` at the `handle_mmap` guard, so the two origins of
+    /// one file refuse a mapping in the same order. The caller has looked
+    /// the descriptor up (an unknown descriptor is the kernel's EBADF,
+    /// never this answer) and decided it is such a file; `status_flags`
+    /// is that descriptor's.
+    pub(crate) async fn answer_procfs_mapping_checks<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        c: &syscalls::Mmap,
+        status_flags: i32,
+        seq_file: bool,
+    ) -> Result<i64, Error> {
         let access_mode = status_flags & libc::O_ACCMODE;
         // Exactly: access mode 3 can neither read nor write.
         let mode = (
@@ -6332,13 +6430,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         );
         let noexec = match GuestProcfs::statfs() {
             Ok((_, flags)) => flags & libc::ST_NOEXEC != 0,
-            Err(errno) => return Some(Err(errno.into())),
+            Err(errno) => return Err(errno.into()),
         };
         let addr = c.addr().map_or(0, |addr| addr.as_raw());
         let flags = c.flags();
         let len = match rendered_mmap_address_checks(addr, c.len(), c.offset(), flags) {
             Ok(len) => len,
-            Err(errno) => return Some(Err(errno.into())),
+            Err(errno) => return Err(errno.into()),
         };
         let sequentialized = guest.config().sequentialize_threads;
         if sequentialized && flags.contains(MapFlags::MAP_FIXED_NOREPLACE) {
@@ -6364,7 +6462,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 // PROT_NONE probe meets no other EPERM, the address having
                 // passed `security_mmap_addr` above). That is its answer for
                 // this range too.
-                Err(errno @ (Errno::EEXIST | Errno::EPERM)) => return Some(Err(errno.into())),
+                Err(errno @ (Errno::EEXIST | Errno::EPERM)) => return Err(errno.into()),
                 // A probe refused for another reason says nothing of an
                 // overlap: its limits (`map_count` before the overlap check,
                 // `RLIMIT_AS` after the file's) are not this mapping's order.
@@ -6386,10 +6484,10 @@ impl<T: RecordOrReplay> Detcore<T> {
                         ))
                         .await
                     {
-                        return Some(Err(errno.into()));
+                        return Err(errno.into());
                     }
                     if placed as usize != addr {
-                        return Some(Err(Errno::EEXIST.into()));
+                        return Err(Errno::EEXIST.into());
                     }
                 }
             }
@@ -6409,14 +6507,14 @@ impl<T: RecordOrReplay> Detcore<T> {
                 ))
                 .await
         {
-            return Some(Err(unmapped.into()));
+            return Err(unmapped.into());
         }
         if unmaps {
             // As `handle_munmap` does, so Detcore's record of shared
             // mappings (futex keys, the heap) forgets the range.
             guest.thread_state().unmap_memory(addr, len);
         }
-        Some(Err(errno.into()))
+        Err(errno.into())
     }
 
     /// Linux's answer to a call that writes through the descriptor it names
@@ -7804,7 +7902,7 @@ fn access_arguments_invalid(mode: u64, flags: u64) -> bool {
         || mode & !7 != 0
 }
 
-impl<T: RecordOrReplay> Detcore<T> {
+impl<T: RunMode> Detcore<T> {
     /// Answer a path call (or an `AT_EMPTY_PATH`/NULL-path call on a
     /// descriptor) if it names a procfs file Detcore renders, as Linux
     /// answers for the procfs file: the backend has no such file, and the
@@ -7911,7 +8009,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             PathCall::Truncate => (at, a0, 0, PathRequest::Truncate { length: a1 as i64 }, 0),
             PathCall::Utimensat => {
                 // Unreadable times are the kernel's EFAULT to report.
-                let Ok(times) = read_pair::<libc::timespec, _>(&guest.memory(), a2) else {
+                let Ok(times) = read_timespec_pair(&guest.memory(), a2) else {
                     return Ok(None);
                 };
                 // Both times omitted is success before anything is looked at;
@@ -8143,66 +8241,91 @@ impl<T: RecordOrReplay> Detcore<T> {
         let answer = path_request_answer(request, name.as_deref(), value.as_deref(), access);
         // A time set on a per-process file stays on its inode (`proc_setattr`
         // keeps what `setattr_copy` copies), which every alias of the file
-        // shows: Detcore keeps the modification time in its global tool. The
-        // access and change times are the epoch for every rendered file, as
-        // Detcore's metadata shows them for every file it virtualizes.
+        // shows: Detcore keeps the access and modification times in its
+        // global tool, symmetrically with the virtual atime and mtime a
+        // regular file's stat reports. The change time is the epoch for
+        // every rendered file, as for every file Detcore virtualizes.
         if answer == Ok(0)
             && matches!(request, PathRequest::Times { .. })
             && access.owner
             && crate::procfs::per_process_name(rendered).is_some()
-            && let Some((seconds, nanoseconds)) =
-                self.requested_mtime(guest, sysno, [a0, a1, a2]).await
+            && let Some((atime, mtime)) = self.requested_times(guest, sysno, [a0, a1, a2]).await
         {
-            crate::tool_global::rendered_file_state(
-                guest,
-                procfs_inode::rendered_inode(rendered),
-                crate::procfs::listing::RenderedFileChange::Mtime(seconds, nanoseconds),
-            )
-            .await;
+            let inode = procfs_inode::rendered_inode(rendered);
+            if let Some((seconds, nanoseconds)) = atime {
+                crate::tool_global::rendered_file_state(
+                    guest,
+                    inode,
+                    crate::procfs::listing::RenderedFileChange::Atime(seconds, nanoseconds),
+                )
+                .await;
+            }
+            if let Some((seconds, nanoseconds)) = mtime {
+                crate::tool_global::rendered_file_state(
+                    guest,
+                    inode,
+                    crate::procfs::listing::RenderedFileChange::Mtime(seconds, nanoseconds),
+                )
+                .await;
+            }
         }
         answer.map(Some).map_err(Into::into)
     }
 
-    /// The modification time a successful `utimensat`, `utime` or `utimes`
-    /// with arguments `args` sets: the given time, or the virtual time now for
-    /// a NULL `times` or `UTIME_NOW`; `None` where it leaves it alone
-    /// (`UTIME_OMIT`) or its times cannot be read.
-    async fn requested_mtime<G: Guest<Self>>(
+    /// The access and modification times a successful `utimensat`, `utime`
+    /// or `utimes` with arguments `args` sets, in Linux order: each is the
+    /// given time, or the virtual time now for a NULL `times` or
+    /// `UTIME_NOW`; `None` for a field it leaves alone (`UTIME_OMIT`), and
+    /// `None` for the pair where its times cannot be read.
+    async fn requested_times<G: Guest<Self>>(
         &self,
         guest: &mut G,
         sysno: Sysno,
         [_, a1, a2]: [u64; 3],
-    ) -> Option<(i64, i64)> {
-        let times = if sysno == Sysno::utimensat { a2 } else { a1 };
-        let explicit = if times == 0 {
-            None
-        } else if sysno == Sysno::utimensat {
-            let [_, mtime] = read_pair::<libc::timespec, _>(&guest.memory(), times)
-                .ok()
-                .flatten()?;
-            match mtime.tv_nsec {
-                libc::UTIME_OMIT => return None,
-                libc::UTIME_NOW => None,
-                _ => Some((mtime.tv_sec, mtime.tv_nsec)),
-            }
-        } else if is_utime(sysno) {
-            let [_, modtime] = read_pair::<libc::time_t, _>(&guest.memory(), times)
-                .ok()
-                .flatten()?;
-            Some((modtime, 0))
-        } else {
-            let [_, mtime] = read_pair::<libc::timeval, _>(&guest.memory(), times)
-                .ok()
-                .flatten()?;
-            Some((mtime.tv_sec, mtime.tv_usec * 1000))
-        };
-        match explicit {
-            Some(time) => Some(time),
-            None => {
-                let now: Timespec = crate::tool_global::thread_observe_time(guest).await.into();
-                Some((now.tv_sec, now.tv_nsec))
-            }
+    ) -> Option<(Option<(i64, i64)>, Option<(i64, i64)>)> {
+        #[derive(Clone, Copy)]
+        enum Field {
+            Omit,
+            Now,
+            Explicit((i64, i64)),
         }
+        let times = if sysno == Sysno::utimensat { a2 } else { a1 };
+        let fields: (Field, Field) = if times == 0 {
+            (Field::Now, Field::Now)
+        } else if sysno == Sysno::utimensat {
+            let pair = read_timespec_pair(&guest.memory(), times).ok().flatten()?;
+            let field = |time: libc::timespec| match time.tv_nsec {
+                libc::UTIME_OMIT => Field::Omit,
+                libc::UTIME_NOW => Field::Now,
+                _ => Field::Explicit((time.tv_sec, time.tv_nsec)),
+            };
+            (field(pair[0]), field(pair[1]))
+        } else if is_utime(sysno) {
+            let [actime, modtime] = read_pair::<libc::time_t, _>(&guest.memory(), times)
+                .ok()
+                .flatten()?;
+            (Field::Explicit((actime, 0)), Field::Explicit((modtime, 0)))
+        } else {
+            let pair = read_timeval_pair(&guest.memory(), times).ok().flatten()?;
+            let field = |time: libc::timeval| Field::Explicit((time.tv_sec, time.tv_usec * 1000));
+            (field(pair[0]), field(pair[1]))
+        };
+        if !matches!(fields, (Field::Now, _) | (_, Field::Now)) {
+            let resolve = |field: Field| match field {
+                Field::Omit => None,
+                Field::Explicit(time) => Some(time),
+                Field::Now => None,
+            };
+            return Some((resolve(fields.0), resolve(fields.1)));
+        }
+        let now: Timespec = crate::tool_global::thread_observe_time(guest).await.into();
+        let now = (now.tv_sec, now.tv_nsec);
+        let resolve = |field: Field| match field {
+            Field::Omit => None,
+            Field::Now => Some(now),
+            Field::Explicit(time) => Some(time),
+        };
+        Some((resolve(fields.0), resolve(fields.1)))
     }
 }
 
@@ -8694,7 +8817,7 @@ fn legacy_times_request<M: MemoryAccess>(memory: &M, times: u64, timevals: bool)
             },
         };
     }
-    match read_pair::<libc::timeval, M>(memory, times) {
+    match read_timeval_pair(memory, times) {
         Err(_) => PathRequest::Fault,
         Ok(Some(values))
             if values
@@ -8736,7 +8859,32 @@ fn valid_utime_nsec(time: &libc::timespec) -> bool {
 }
 
 /// Two values of `U` at guest address `address`, or `None` for NULL.
-fn read_pair<U: Copy, M: MemoryAccess>(memory: &M, address: u64) -> Result<Option<[U; 2]>, Error> {
+/// [`read_pair`] of two `timespec`s, read as the derived mirror.
+fn read_timespec_pair<M: MemoryAccess>(
+    memory: &M,
+    address: u64,
+) -> Result<Option<[libc::timespec; 2]>, Error> {
+    Ok(
+        read_pair::<crate::guest_abi::GuestTimespec, M>(memory, address)?
+            .map(|pair| pair.map(libc::timespec::from)),
+    )
+}
+
+/// [`read_pair`] of two `timeval`s, read as the derived mirror.
+fn read_timeval_pair<M: MemoryAccess>(
+    memory: &M,
+    address: u64,
+) -> Result<Option<[libc::timeval; 2]>, Error> {
+    Ok(
+        read_pair::<crate::guest_abi::GuestTimeval, M>(memory, address)?
+            .map(|pair| pair.map(libc::timeval::from)),
+    )
+}
+
+fn read_pair<U: Copy + zerocopy::FromBytes + zerocopy::IntoBytes, M: MemoryAccess>(
+    memory: &M,
+    address: u64,
+) -> Result<Option<[U; 2]>, Error> {
     match reverie::syscalls::Addr::<[U; 2]>::from_raw(address as usize) {
         Some(address) => Ok(Some(memory.read_value(address)?)),
         None => Ok(None),
@@ -8841,7 +8989,7 @@ mod tests {
         use crate::record_or_replay::NoopTool;
         use crate::syscall_hot_path_tests::InjectGuest;
         futures::executor::block_on(async {
-            let mut tool = crate::syscall_hot_path_tests::detcore::<NoopTool>();
+            let mut tool = crate::syscall_hot_path_tests::detcore::<crate::SeededMode<NoopTool>>();
             tool.cfg.backend = reverie::BackendCapabilities::PTRACE;
             assert!(crate::syscalls::timerfd::detcore_runs_outside_the_guest(
                 &tool.cfg.backend
@@ -8849,7 +8997,7 @@ mod tests {
             assert!(!crate::syscalls::timerfd::detcore_runs_outside_the_guest(
                 &reverie::BackendCapabilities::LITEINST_IN_GUEST
             ));
-            let mut guest = InjectGuest::<NoopTool>::new(Ok(0));
+            let mut guest = InjectGuest::<crate::SeededMode>::new(Ok(0));
             // SAFETY: plain integers; zero is a valid value for each.
             let mut stat: libc::stat = unsafe { std::mem::zeroed() };
             stat.st_mode = libc::S_IFREG;
@@ -8875,7 +9023,7 @@ mod tests {
     #[test]
     fn the_kernel_serves_every_address_space_file_where_procfs_is_its() {
         use crate::record_or_replay::NoopTool;
-        let mut tool = crate::syscall_hot_path_tests::detcore::<NoopTool>();
+        let mut tool = crate::syscall_hot_path_tests::detcore::<crate::SeededMode<NoopTool>>();
         for (backend, kernels) in [
             (reverie::BackendCapabilities::PTRACE, true),
             (reverie::BackendCapabilities::DBT, true),
@@ -9056,10 +9204,11 @@ mod tests {
                     "map given {} overlap {overlap:?} at {at:#x}",
                     given.is_some()
                 );
-                let mut tool = crate::syscall_hot_path_tests::detcore::<NoopTool>();
+                let mut tool =
+                    crate::syscall_hot_path_tests::detcore::<crate::SeededMode<NoopTool>>();
                 tool.cfg.recordreplay_modes = false;
                 tool.cfg.backend = reverie::BackendCapabilities::KVM;
-                let mut guest = InjectGuest::<NoopTool>::new(Ok(0));
+                let mut guest = InjectGuest::<crate::SeededMode>::new(Ok(0));
                 if let Some(map) = given.clone() {
                     guest = guest.with_memory_map(map);
                 }
@@ -9184,7 +9333,7 @@ mod tests {
     /// call being answered (`openat`), and nothing else is used.
     struct RefusalGuest<'a> {
         config: &'a crate::config::Config,
-        thread: crate::ThreadState<()>,
+        thread: crate::ThreadState<crate::SeededMode>,
     }
 
     struct RefusalStack;
@@ -9244,10 +9393,10 @@ mod tests {
         fn memory(&self) -> Self::Memory {
             panic!("binding a task identity reads no guest memory")
         }
-        fn thread_state(&self) -> &crate::ThreadState<()> {
+        fn thread_state(&self) -> &crate::ThreadState<crate::SeededMode> {
             &self.thread
         }
-        fn thread_state_mut(&mut self) -> &mut crate::ThreadState<()> {
+        fn thread_state_mut(&mut self) -> &mut crate::ThreadState<crate::SeededMode> {
             &mut self.thread
         }
         async fn regs(&mut self) -> libc::user_regs_struct {
@@ -9310,7 +9459,11 @@ mod tests {
             let tool = Detcore::new(reverie::Tid::from_raw(3), &config);
             let mut guest = RefusalGuest {
                 config: &config,
-                thread: crate::ThreadState::new(crate::types::DetTid::from_raw(3), &config, ()),
+                thread: crate::ThreadState::<crate::SeededMode>::new(
+                    crate::types::DetTid::from_raw(3),
+                    &config,
+                    (),
+                ),
             };
             let mut file = ProcfsFile::from_path(Path::new("/proc/stat")).unwrap();
             let result = tool
@@ -9540,6 +9693,43 @@ mod tests {
         assert!(!comm_file_is_on_procfs(&file));
         drop(file);
         std::fs::remove_file(&forged).unwrap();
+    }
+
+    #[test]
+    fn rendered_stat_reports_the_times_a_guest_set() {
+        let epoch = Timespec {
+            tv_sec: 1_767_225_600,
+            tv_nsec: 0,
+        };
+        let path = Path::new("/proc/self/status");
+        let stat = rendered_stat(path, epoch, (0, 0));
+        let state = crate::procfs::listing::RenderedFileState {
+            atime: Some((10, 5)),
+            mtime: Some((20, 6)),
+            write_hint: 0,
+        };
+        let stat = apply_rendered_file_state(stat, state);
+        assert_eq!(
+            stat.atime,
+            Timespec {
+                tv_sec: 10,
+                tv_nsec: 5
+            }
+        );
+        assert_eq!(
+            stat.mtime,
+            Timespec {
+                tv_sec: 20,
+                tv_nsec: 6
+            }
+        );
+        assert_eq!(stat.ctime, epoch);
+        // No set: both times stay at the epoch.
+        let stat = apply_rendered_file_state(
+            rendered_stat(path, epoch, (0, 0)),
+            crate::procfs::listing::RenderedFileState::default(),
+        );
+        assert_eq!((stat.atime, stat.mtime), (epoch, epoch));
     }
 
     #[test]
@@ -9875,6 +10065,10 @@ mod tests {
         };
         assert_eq!(answer(0, 0, read, private), Err(Errno::EINVAL));
         assert_eq!(answer(4096, 1, read, private), Err(Errno::EINVAL));
+        assert_eq!(
+            answer(4096, 0, read, private | MapFlags::MAP_HUGETLB),
+            Err(Errno::EINVAL)
+        );
         assert_eq!(answer(4096, 0, write, shared), Err(Errno::EACCES));
         assert_eq!(answer(4096, 0, exec, private), Err(Errno::EPERM));
         assert_eq!(answer(4096, 0, write, private), Err(Errno::ENODEV));
@@ -10975,7 +11169,7 @@ mod tests {
         use crate::syscall_hot_path_tests::InjectGuest;
         use crate::syscall_hot_path_tests::detcore;
         futures::executor::block_on(async {
-            let tool = detcore::<NoopTool>();
+            let tool = detcore::<crate::SeededMode<NoopTool>>();
             for spelling in ["/proc/self/comm", "/proc/thread-self/comm", "/proc/3/comm"] {
                 for via_link in [false, true] {
                     for flags in [
@@ -10989,7 +11183,7 @@ mod tests {
                         let mut procfs = ProcfsFile::from_path(Path::new(spelling)).unwrap();
                         procfs.bind_task(3, 5);
                         let target = RenderedTarget { procfs, via_link };
-                        let mut guest = InjectGuest::<NoopTool>::new(Ok(0));
+                        let mut guest = InjectGuest::<crate::SeededMode>::new(Ok(0));
                         let answer = tool
                             .open_rendered_procfs(&mut guest, flags, target)
                             .await

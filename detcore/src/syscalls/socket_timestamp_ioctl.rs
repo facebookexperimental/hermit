@@ -13,13 +13,13 @@ use reverie::Guest;
 use reverie::syscalls;
 use reverie::syscalls::AddrMut;
 use reverie::syscalls::Errno;
-use reverie::syscalls::MemoryAccess;
 use reverie::syscalls::ioctl::Request;
 
 use crate::fd::FdType;
-use crate::record_or_replay::RecordOrReplay;
+use crate::run_mode::RunMode;
 use crate::tool_local::Detcore;
 use crate::types::LogicalTime;
+use crate::r#unsafe::GuestCopies;
 
 const SIOCGSTAMPNS_OLD: usize = 0x8907;
 const SIOCGSTAMP_NEW: usize = 0x8010_8906;
@@ -67,7 +67,7 @@ fn logical_timespec(now: LogicalTime) -> libc::timespec {
     }
 }
 
-impl<T: RecordOrReplay> Detcore<T> {
+impl<T: RunMode> Detcore<T> {
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(PR-912)
     /// Return the logical timestamp stored by the last successful socket receive.
@@ -103,13 +103,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         match output {
             TimestampOutput::Timeval(address) => {
                 let address = AddrMut::from_raw(address).ok_or(Errno::EFAULT)?;
-                guest.memory().write_value(address, &logical_timeval(now))?;
+                guest.memory().write_plain(address, &logical_timeval(now))?;
             }
             TimestampOutput::Timespec(address) => {
                 let address = AddrMut::from_raw(address).ok_or(Errno::EFAULT)?;
                 guest
                     .memory()
-                    .write_value(address, &logical_timespec(now))?;
+                    .write_plain(address, &logical_timespec(now))?;
             }
         }
         Ok(0)

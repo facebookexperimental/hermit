@@ -230,31 +230,32 @@ impl PruneOpts {
             .iter()
             .map(|image| image.id.clone())
             .collect();
-        let live = crate::app::image::live_cache_keys(&live_refs)?;
-        let Some(base) = crate::app::image::cache_base()? else {
+        let store_base = crate::app::image::cache_base()?;
+        let local_base = crate::app::image::local_cache_base();
+        if store_base.is_none() && local_base.is_none() {
             println!("No OCI rootfs cache to prune.");
             return Ok(ExitStatus::SUCCESS);
-        };
-        let mut removed = 0usize;
-        for entry in std::fs::read_dir(&base)? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if live.contains(&name) {
-                continue;
-            }
-            // An in-progress local materialization staging directory is
-            // not an unreferenced cache; its owner cleans it up.
-            if name.contains(".staging-") {
-                continue;
-            }
-            if self.dry_run {
-                println!("would remove {}", entry.path().display());
-            } else {
-                std::fs::remove_dir_all(entry.path())?;
-                println!("removed {}", entry.path().display());
-            }
-            removed += 1;
         }
+        // The store images' trees, kept live by the store's references, and
+        // the local images' trees, kept live by their readiness markers; planned
+        // together, so a failed scan of either removes nothing from both.
+        let no_refs: &[String] = &[];
+        let dirs: Vec<(&std::path::Path, &[String])> = [
+            (store_base.as_deref(), &live_refs[..]),
+            (local_base.as_deref(), no_refs),
+        ]
+        .into_iter()
+        .filter_map(|(base, refs)| base.map(|base| (base, refs)))
+        .collect();
+        let (removed, live) = crate::app::image::prune_cache_dirs(&dirs, |path| {
+            if self.dry_run {
+                println!("would remove {}", path.display());
+            } else {
+                std::fs::remove_dir_all(path)?;
+                println!("removed {}", path.display());
+            }
+            Ok(())
+        })?;
         println!(
             "{} {} unreferenced rootfs cache(s); {} kept.",
             if self.dry_run {
@@ -263,7 +264,7 @@ impl PruneOpts {
                 "Removed"
             },
             removed,
-            live.len()
+            live
         );
         Ok(ExitStatus::SUCCESS)
     }

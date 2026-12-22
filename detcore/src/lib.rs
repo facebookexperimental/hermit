@@ -39,6 +39,7 @@
 pub mod aarch64_lse;
 pub mod access_trace;
 mod arch;
+pub mod choice;
 pub mod clock_identity;
 mod commit_creds;
 mod config;
@@ -61,8 +62,10 @@ mod fatal_core;
 mod fd;
 mod fifo_peer;
 mod finalization;
+pub mod guest_abi;
 pub mod guest_log;
 mod host_inputs;
+pub mod host_notice;
 pub mod host_timed_producers;
 mod ignored_signals;
 pub mod in_guest_launch;
@@ -72,6 +75,8 @@ mod iovecs;
 #[allow(unused)]
 mod ivar;
 // Its refusal runs only where CPU profiles do (x86-64).
+#[cfg(test)]
+mod chroot_gate_tests;
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 mod loader_cpu_abort;
 pub mod logdiff;
@@ -100,6 +105,7 @@ mod record_or_replay;
 pub mod refused_signal_controls;
 mod reserved_input;
 mod resources;
+pub mod run_mode;
 mod scheduler;
 mod secure_exec;
 mod shared_open_files;
@@ -122,6 +128,12 @@ mod syscalls;
 #[cfg(test)]
 mod test_pages;
 mod tool_global;
+/// Typed copies of Linux ABI records between Detcore and guest memory, behind
+/// a safe API: reverie-memory's unchecked typed copies (`read_value_unchecked`
+/// and its three siblings) are called only here. The siginfo fallback in
+/// `syscalls/signal.rs` keeps its own `ptr::read_unaligned` of bytes read
+/// from `/proc/<pid>/mem`.
+mod r#unsafe;
 #[cfg(feature = "rcb-overshoot-test-hook")]
 pub use rcb_overshoot_test_hook::RCB_OVERSHOOT_TEST_MARKER;
 #[cfg(feature = "physical-mm-test-support")]
@@ -530,9 +542,12 @@ use raw_cpuid::CpuIdResult;
 #[cfg(target_arch = "x86_64")]
 use raw_cpuid::cpuid;
 pub use record_or_replay::ChosenBinaryInputRefusal;
+pub use record_or_replay::NoopTool;
 pub use record_or_replay::RecordOrReplay;
+pub use record_or_replay::ReplayConfigurationRefusal;
 pub use record_or_replay::admit_chosen_input_stream;
 pub use record_or_replay::require_chosen_input_stream;
+pub use record_or_replay::require_replay_configuration;
 use reverie::Error;
 use reverie::ExitStatus;
 use reverie::GlobalRPC;
@@ -561,6 +576,13 @@ use reverie::syscalls::MemoryAccess;
 use reverie::syscalls::Syscall;
 use reverie::syscalls::SyscallInfo;
 use reverie::syscalls::Sysno;
+pub use run_mode::ChoiceBoundary;
+pub use run_mode::ControlledMode;
+pub use run_mode::Mode;
+pub use run_mode::NoBoundary;
+pub use run_mode::RecordReplayState;
+pub use run_mode::RunMode;
+pub use run_mode::SeededMode;
 pub use scheduler::Priority;
 pub use scheduler::ReplayRefusalExitHook;
 pub use scheduler::TerminalDeadlockHook;
@@ -576,6 +598,8 @@ pub use scheduler::set_terminal_deadlock_hook;
 pub use scheduler::set_virtual_timeout_exit_hook;
 pub use syscalls::binder::capture_binder_host_view;
 pub use syscalls::chosen_ids::holder_of as chosen_id_holder;
+pub use syscalls::helpers::linux_ioctl_request;
+pub use syscalls::helpers::unserviceable_operation_error;
 pub use tool_global::BackendFailureCleanup;
 pub use tool_global::GlobalState;
 pub use tool_global::SyscallObservationGap;
@@ -924,7 +948,7 @@ const LONE_BACKSTOP_RCBS: u64 = 2_000_000;
 fn arm_lone_backstop<G, T>(guest: &mut G, rcbs_to_end: u64)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     guest
         .set_timer(TimerSchedule::Rcbs(LONE_BACKSTOP_RCBS.max(rcbs_to_end)))
@@ -939,7 +963,7 @@ where
 pub(crate) fn stop_skipping_lone_slice_end<G, T>(guest: &mut G)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let Some(end) = guest.thread_state_mut().lone_slice_end.take() else {
         return;
@@ -1003,7 +1027,11 @@ fn kept_timer_schedule(
 /// ends records none (`update_logical_time_rcbs`); its point is one branch
 /// past `now`, so the next handler's overshoot check measures against it and
 /// does not report again the overshoot this stop has reported.
-fn rearm_kept_timer<T>(thread: &mut ThreadState<T>, kept: KeptTimer, now: u64) -> TimerSchedule {
+fn rearm_kept_timer<T: RunMode>(
+    thread: &mut ThreadState<T>,
+    kept: KeptTimer,
+    now: u64,
+) -> TimerSchedule {
     match kept {
         KeptTimer::Rearm(schedule) => schedule,
         KeptTimer::InsideOffset { .. } => {
@@ -1102,7 +1130,7 @@ pub fn two_phase_refusal(cfg: &Config) -> Option<&'static str> {
 fn delivery_takes_default_action<G, T>(guest: &G, signal: i32) -> bool
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     // SIGKILL and SIGSTOP always take their default action: Linux refuses any
     // other action for them (`do_sigaction`), so nothing is read.
@@ -1129,7 +1157,7 @@ where
 fn delivery_runs_handler<G, T>(guest: &G, signal: i32) -> bool
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     // SIGKILL and SIGSTOP never run a handler (`do_sigaction` refuses one), so
     // nothing is read: on a backend whose callbacks see a SIGKILL (a
@@ -1156,7 +1184,7 @@ fn traced_disposition<G, T>(
 ) -> detcore_model::access_trace::ObservedSignalDisposition
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let dispositions = match crate::syscalls::signal_shadow::copied_dispositions_for(guest, signal)
     {
@@ -1262,7 +1290,7 @@ pub fn observes_sigreturns(cfg: &Config) -> bool {
     syscalls::signal_shadow::observes_sigreturns(cfg)
 }
 
-impl<T: RecordOrReplay> Detcore<T> {
+impl<T: RunMode> Detcore<T> {
     /// A5 step 3c.1e A, IR-15 (Detcore's half): whether the calling thread's
     /// process is the init of a PID namespace it created with `CLONE_NEWPID`
     /// (`Scheduler`'s `pid_namespace_inits`, through
@@ -1929,6 +1957,34 @@ impl<T: RecordOrReplay> Detcore<T> {
         unrecoverable_shutdown(guest, detcore_model::HERMIT_POLICY_REFUSAL_EXIT).await
     }
 
+    /// The delivery check of `scheduler::outside_signal_refusal`, as the line
+    /// to refuse with: under record only, at every signal-delivery stop.
+    fn outside_signal_at_delivery<G: Guest<Self>>(guest: &G, signal: i32) -> Option<String> {
+        let config = guest.config();
+        if !config.recordreplay_modes || config.replaying {
+            return None;
+        }
+        let thread = guest.thread_state();
+        let wait = thread.in_host_clock_wait;
+        let info = guest.signal_info();
+        if info.is_none() {
+            tracing::debug!(
+                "[dtid {}] no siginfo for signal {} at a delivery stop under record: its sender \
+                 is not checked",
+                thread.dettid,
+                signal
+            );
+        }
+        scheduler::outside_signal_refusal::refusal_at_delivery(
+            thread.dettid,
+            wait,
+            thread.nested_pid_namespace,
+            signal,
+            info.as_ref(),
+        )
+        .map(|refusal| refusal.to_string())
+    }
+
     /// The completion of a syscall that can resume the guest (a result or an
     /// errno, not a backend failure): in a process that handles SIGALRM, a due
     /// entry is delivered here, where Linux would deliver a signal that became
@@ -2057,6 +2113,111 @@ impl<T: RecordOrReplay> Detcore<T> {
     ) -> Result<i64, Error> {
         self.record_or_replay_preserving_tool_errors(guest, call)
             .await
+    }
+
+    /// An injected `faccessat2(AT_FDCWD, path, X_OK, AT_EACCESS)`:
+    /// faccessat2 is untyped in the pinned Reverie revision, so it is
+    /// injected from raw arguments. AT_EACCESS makes the kernel check
+    /// the caller's own filesystem/effective credentials instead of
+    /// the real-ID override legacy faccessat applies (Linux v6.17
+    /// fs/open.c:395-442,539-548).
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(D133765135): virtual-capability chroot gate.
+    async fn inject_faccessat2_eaccess<G: Guest<Self>>(
+        guest: &mut G,
+        path: reverie::syscalls::PathPtr<'_>,
+    ) -> Result<i64, Errno> {
+        guest
+            .inject(Syscall::from_raw(
+                Sysno::faccessat2,
+                reverie::syscalls::SyscallArgs::new(
+                    libc::AT_FDCWD as usize,
+                    <Option<reverie::syscalls::PathPtr<'_>> as reverie::syscalls::FromToRaw>::into_raw(
+                        Some(path),
+                    ),
+                    libc::X_OK as usize,
+                    libc::AT_EACCESS as usize,
+                    0,
+                    0,
+                ),
+            ))
+            .await
+    }
+
+    /// The error Linux reports for `chroot(path)` before its
+    /// CAP_SYS_CHROOT check (user_path_at/path_permission,
+    /// fs/open.c:604-614 at v6.17), or None where the path resolves
+    /// to a searchable directory and only the capability check
+    /// remains. The O_PATH probe reproduces the lookup errors; on
+    /// descriptor exhaustion (EMFILE/ENFILE, which chroot itself
+    /// cannot produce because it allocates no descriptor) the path
+    /// is resolved without a descriptor through an injected stat,
+    /// so ENOENT/ENOTDIR keep precedence over EPERM.
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(D133765135): virtual-capability chroot gate.
+    pub(crate) async fn chroot_earlier_error<G: Guest<Self>>(
+        guest: &mut G,
+        path_ptr: reverie::syscalls::PathPtr<'_>,
+    ) -> Result<Option<Errno>, Error> {
+        let probe = guest
+            .inject(
+                reverie::syscalls::Openat::new()
+                    .with_dirfd(libc::AT_FDCWD)
+                    .with_path(Some(path_ptr))
+                    .with_flags(
+                        reverie::syscalls::OFlag::O_PATH
+                            | reverie::syscalls::OFlag::O_DIRECTORY
+                            | reverie::syscalls::OFlag::O_CLOEXEC,
+                    ),
+            )
+            .await;
+        match probe {
+            Ok(fd) => {
+                // O_PATH omits the final directory's search-permission
+                // check; ask for it with the caller's own credentials.
+                let search = Self::inject_faccessat2_eaccess(guest, path_ptr).await;
+                if let Ok(fd) = i32::try_from(fd) {
+                    let _ = guest
+                        .inject(reverie::syscalls::Close::new().with_fd(fd))
+                        .await;
+                }
+                Ok(match search {
+                    Err(Errno::EACCES) => Some(Errno::EACCES),
+                    _ => None,
+                })
+            }
+            Err(Errno::EMFILE) | Err(Errno::ENFILE) => {
+                // Descriptor-less resolution: an injected stat on the
+                // path yields the lookup errors (ENOENT, ENOTDIR from
+                // an intermediate component, EFAULT, ELOOP), a
+                // non-directory target is ENOTDIR (LOOKUP_DIRECTORY),
+                // and the final directory's search permission is the
+                // faccessat2 check above.
+                match Self::inject_statat(
+                    guest,
+                    libc::AT_FDCWD,
+                    path_ptr,
+                    [Some(path_ptr), None],
+                    reverie::syscalls::AtFlags::empty(),
+                )
+                .await
+                {
+                    Err(errno) => Ok(Some(errno)),
+                    Ok(stat) => {
+                        if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
+                            return Ok(Some(Errno::ENOTDIR));
+                        }
+                        Ok(
+                            match Self::inject_faccessat2_eaccess(guest, path_ptr).await {
+                                Err(Errno::EACCES) => Some(Errno::EACCES),
+                                _ => None,
+                            },
+                        )
+                    }
+                }
+            }
+            Err(errno) => Ok(Some(errno)),
+        }
     }
 
     /// pkey_alloc, pkey_mprotect and pkey_free, passed through.
@@ -2338,7 +2499,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 self.handle_futex_from(
                     guest,
                     futex,
-                    syscalls::FutexDeadline::Restart(block.deadline),
+                    syscalls::FutexDeadline::Restart(block.deadline, block.host_deadline),
                 )
                 .await
             }
@@ -2346,7 +2507,8 @@ impl<T: RecordOrReplay> Detcore<T> {
                 let deadline = block
                     .deadline
                     .expect("a claimed nanosleep keeps its absolute deadline");
-                self.resume_nanosleep(guest, call, deadline).await
+                self.resume_nanosleep(guest, call, deadline, block.host_deadline)
+                    .await
             }
             // A wait Detcore ran in the kernel as the guest made it resumes in
             // the kernel, from the restart block that wait left.
@@ -2588,7 +2750,11 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// (`--chaos-instruction-offset`): the offset is stepped from a stop at
     /// its branch target, which a record of the option always has
     /// (`Config::slice_ends_need_a_stop`), whatever this run's flags say.
-    fn replay_allows_stopless_end<U>(&self, thread_state: &ThreadState<U>, end: u64) -> bool {
+    fn replay_allows_stopless_end<U: RunMode>(
+        &self,
+        thread_state: &ThreadState<U>,
+        end: u64,
+    ) -> bool {
         stopless_end_allowed(self.cfg.replay_schedule_from.is_some(), thread_state, end)
     }
 
@@ -2605,7 +2771,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         timer_event: bool,
     ) -> Option<Vec<SchedEvent>> {
         if self.cfg.max_timeslice.is_some() {
-            let precise_timers = !guest.config().imprecise_timers;
+            let precise_timers = !guest.config().imprecise_timers_apply();
             // TODO(T86591083): we might need to not always increment as a hack fix
             // for deterministic virtual time without sequentialize threads.
             // A skipped slice end of a lone thread is processed at its own
@@ -3467,7 +3633,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             );
         }
         let schedule = rearm_kept_timer(guest.thread_state_mut(), kept, now);
-        let armed = if guest.config().imprecise_timers {
+        let armed = if guest.config().imprecise_timers_apply() {
             guest.set_timer(schedule)
         } else {
             guest.set_timer_precise(schedule)
@@ -4315,7 +4481,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                         thread_state.armed_instruction_offset = armed_offset;
                     }
 
-                    if guest.config().imprecise_timers {
+                    if guest.config().imprecise_timers_apply() {
                         guest
                             .set_timer(TimerSchedule::Rcbs(rcbs_remaining))
                             .expect("Failed to set timer");
@@ -4427,47 +4593,45 @@ impl<T: RecordOrReplay> Detcore<T> {
             } else {
                 None
             };
-            // Where the timer of the timeslice this ends was armed, for one
-            // armed with `--chaos-instruction-offset`: taken only where the
-            // slice really ends, and published for the change point that
+            // Closing the slice draws the next one (`tool_local::SliceClose`),
+            // except in a schedule replay's administrative pass. It also
+            // yields where the timer of the timeslice this ends was armed, for
+            // one armed with `--chaos-instruction-offset`: taken only where
+            // the slice really ends, and published for the change point that
             // ends it, which records it. A later pass of this loop ends no
             // armed slice.
-            let mut ended_offset = None;
-            let (maybe_prio, boundary) = {
+            let mut ended_offset = tool_local::EndedSliceOffset::NONE;
+            let (maybe_prio, boundary) = if replay_checkpoint && !expiry_due {
+                // The event cursor may just have installed a future deadline,
+                // including through a TraceReplay resume. This administrative
+                // pass does not draw a slice end or close the slice; it only
+                // restarts the backstop, as the recorded run's new slice
+                // had it. Later real grants may update that authority
+                // normally; do not snapshot it here.
+                // Recording began a slice here, including its slowdown
+                // epoch. The cursor's future deadline is not this boundary.
+                // With no logical slice, recording skipped that refresh too.
                 let thread = guest.thread_state_mut();
-                if replay_checkpoint && !expiry_due {
-                    // The event cursor may just have installed a future deadline,
-                    // including through a TraceReplay resume. This administrative
-                    // pass does not draw a slice end or close the slice; it only
-                    // restarts the backstop, as the recorded run's new slice
-                    // had it. Later real grants may update that authority
-                    // normally; do not snapshot it here.
-                    // Recording began a slice here, including its slowdown
-                    // epoch. The cursor's future deadline is not this boundary.
-                    // With no logical slice, recording skipped that refresh too.
-                    if self
-                        .cfg
-                        .target_timeslice
-                        .or(self.cfg.max_timeslice)
-                        .is_some()
-                    {
-                        thread.refresh_chaos_epoch(&self.cfg, end_time);
-                    }
-                    thread.restart_replay_backstop(&self.cfg);
-                    (None, None)
-                } else if let Some(mut observed) = thread.slice_boundary.take() {
-                    ended_offset = thread.take_ended_slice_offset();
-                    let result =
-                        observed.close_slice(thread, &self.cfg, explicit_sched_yield, None);
-                    thread.slice_boundary = Some(observed);
-                    let closed = result.unwrap_or_else(|error| {
-                        crate::scheduler::exit_on_scheduler_refusal(&error)
-                    });
-                    (closed.next_priority, Some(Box::new(closed.boundary)))
-                } else {
-                    ended_offset = thread.take_ended_slice_offset();
-                    (thread.next_timeslice(&self.cfg), None)
+                if self
+                    .cfg
+                    .target_timeslice
+                    .or(self.cfg.max_timeslice)
+                    .is_some()
+                {
+                    thread.refresh_chaos_epoch(&self.cfg, end_time);
                 }
+                thread.restart_replay_backstop(&self.cfg);
+                (None, None)
+            } else {
+                let (maybe_prio, boundary, offset) = run_mode::choose!(
+                    T,
+                    G,
+                    guest,
+                    choice::ChoiceSite::ChaosSlice,
+                    tool_local::SliceClose::new(&self, &explicit_sched_yield),
+                );
+                ended_offset = offset;
+                (maybe_prio, boundary)
             };
 
             // A preemption replay's change point at or before the thread's
@@ -4496,7 +4660,7 @@ impl<T: RecordOrReplay> Detcore<T> {
 
             // Only a change point records an offset; nothing is sent for a
             // timeslice armed without one.
-            if let Some(offset) = ended_offset
+            if let Some(offset) = ended_offset.get()
                 && !replay_checkpoint
                 && (maybe_prio.is_some() || chaos)
             {
@@ -4515,7 +4679,14 @@ impl<T: RecordOrReplay> Detcore<T> {
             } else if let Some(prio) = maybe_prio {
                 Self::priority_changepoint_request(guest, end_time, prio)
             } else if chaos {
-                Self::random_priority_changepoint_request(guest, end_time)
+                let priority = run_mode::choose!(
+                    T,
+                    G,
+                    guest,
+                    choice::ChoiceSite::Priority,
+                    tool_local::PriorityDraw(choice::ChoiceSite::Priority),
+                );
+                Self::priority_changepoint_request(guest, end_time, priority)
             } else if explicit_sched_yield && self.cfg.replay_schedule_from.is_none() {
                 Self::sched_yield_request(guest)
             } else {
@@ -5091,12 +5262,12 @@ fn posthook_checkpoint(
 }
 
 #[reverie::tool]
-impl<T: RecordOrReplay> Tool for Detcore<T> {
+impl<T: RunMode> Tool for Detcore<T> {
     type GlobalState = GlobalState;
-    type ThreadState = ThreadState<T::ThreadState>;
+    type ThreadState = ThreadState<T>;
 
     fn stream_role() -> reverie::ToolStreamRole {
-        T::stream_role()
+        T::RecordReplay::stream_role()
     }
 
     fn observes_native_syscalls(config: &Config) -> bool {
@@ -5126,9 +5297,10 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         // passes, and not only by `hermit run`'s validation.
         untrap_passthrough_admission(config)
             .map_err(|refusal| reverie::Error::Tool(anyhow::Error::new(refusal)))?;
-        if let Err(refusal) =
-            crate::record_or_replay::require_chosen_input_stream(config, T::stream_role())
-        {
+        if let Err(refusal) = crate::record_or_replay::require_chosen_input_stream(
+            config,
+            T::RecordReplay::stream_role(),
+        ) {
             crate::scheduler::exit_on_scheduler_refusal(&refusal);
         }
         // Rewriting exclusive loops in the guest's memory needs a host
@@ -5148,7 +5320,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         if let Some(refusal) = crate::syscalls::binder::kvm_strict_binder_admission(config) {
             crate::scheduler::exit_on_scheduler_refusal(&refusal);
         }
-        T::facility_admission(config)
+        T::RecordReplay::facility_admission(config)
     }
 
     fn reserved_input_requirement(
@@ -5168,7 +5340,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         // io_uring remains intercepted and refused, including passthru_opt.
         // This guarantee must also be supplied by the inner Tool: recording,
         // replay, and arbitrary extensions do not inherit it implicitly.
-        T::native_mm_ownership(config)
+        T::RecordReplay::native_mm_ownership(config)
     }
 
     /// Only a sequentialized run on a backend with process signal control
@@ -5250,7 +5422,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         Self {
             detpid,
             cfg: cfg.clone(),
-            record_or_replay: T::new(pid, cfg),
+            record_or_replay: T::RecordReplay::new(pid, cfg),
         }
     }
 
@@ -5636,7 +5808,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
 
             // Make sure we also intercept everything that the record-or-replay tool
             // wants.
-            subscription | T::subscriptions(config)
+            subscription | T::RecordReplay::subscriptions(config)
         }
     }
 
@@ -5797,6 +5969,10 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         guest: &mut G,
         signal: Signal,
     ) -> Result<Option<Signal>, Errno> {
+        // Before anything, so that a copy from outside the run takes no turn.
+        if let Some(refusal) = Self::outside_signal_at_delivery(guest, signal as i32) {
+            Self::refuse_at_woken_return(guest, &refusal).await
+        }
         self.catch_up_lone_slice_ends(guest).await;
         let delivered = self
             .handle_inbound_signal(guest, SigWrapper::from(signal))
@@ -5838,6 +6014,10 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         guest: &mut G,
         signal: i32,
     ) -> Result<Option<i32>, Errno> {
+        // As for the standard signals (`handle_signal_event`).
+        if let Some(refusal) = Self::outside_signal_at_delivery(guest, signal) {
+            Self::refuse_at_woken_return(guest, &refusal).await
+        }
         self.catch_up_lone_slice_ends(guest).await;
         let delivered = self
             .handle_inbound_signal(guest, SigWrapper(signal))
@@ -6262,6 +6442,28 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
     ) -> Self::ThreadState {
         trace!("[tid {}] detcore init new thread state", tid);
 
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(6805): normalized descriptor-table
+        // relation, delivered before the inner state exists.
+        let table_init = match parent {
+            None => reverie::DescriptorTableInit::Fresh,
+            Some((_, parent_state)) => {
+                let clone_flags = parent_state
+                    .clone_flags
+                    .expect("clone_flags must be set by parent");
+                if clone_flags.contains(CloneFlags::CLONE_FILES) {
+                    reverie::DescriptorTableInit::SharedWithParent
+                } else {
+                    reverie::DescriptorTableInit::CopiedFromParent
+                }
+            }
+        };
+        self.record_or_replay.on_descriptor_table_init(
+            tid,
+            parent.map(|(ptid, _)| ptid),
+            table_init,
+        );
+
         let record_or_replay = self
             .record_or_replay
             .init_thread_state(tid, parent.map(|(ptid, ts)| (ptid, ts.as_ref())));
@@ -6345,6 +6547,33 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     copy.hold_alone(holder);
                     Arc::new(Mutex::new(copy))
                 };
+                // AUTONOMOUS-BOT-IMPLEMENTED
+                // TODO-HUMAN-REVIEW(D133876930): clone-time table registration for foreign pidfd_getfd.
+                // Name the child's table in this process now, in the
+                // creator's clone handling that makes the child, not in
+                // the child's own start callback: a parent that calls
+                // `pidfd_getfd` in its very next turn then finds the
+                // table whichever host thread runs next, so the answer
+                // does not depend on host timing. The child's start
+                // naming (`Detcore::name_table_for_death`) re-registers
+                // the same table and, only where the transport carries
+                // live tables, also hands it to the global state.
+                if crate::syscalls::scm_rights::releases_tables_at_exits(&self.cfg) {
+                    crate::tool_global::register_table_in_process(
+                        DetTid::from_raw(dettid.as_raw()),
+                        &file_metadata,
+                    );
+                }
+                // AUTONOMOUS-BOT-IMPLEMENTED
+                // TODO-HUMAN-REVIEW(D133876930): clone-time access-facts inheritance.
+                if !clone_flags.contains(CloneFlags::CLONE_THREAD) {
+                    let parent_process = pts.1.detpid.unwrap_or(pts.1.dettid);
+                    crate::tool_global::note_task_clone_access_facts(
+                        DetPid::from_raw(dettid.as_raw()),
+                        DetPid::from_raw(parent_process.as_raw()),
+                        clone_flags.contains(CloneFlags::CLONE_NEWUSER),
+                    );
+                }
                 // A thread is of its creator's process. A new process leads a
                 // thread group of its own, whose table is the one it starts
                 // with: its creator's under CLONE_FILES, a copy otherwise.
@@ -6443,6 +6672,11 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     } else {
                         Arc::new(Mutex::new(PosixTimers::default()))
                     },
+                    // Each thread counts its own host-clock polling waits
+                    // from its birth, on both sides alike.
+                    host_poll_seq: 0,
+                    // A new task is in no call yet.
+                    in_host_clock_wait: None,
                     // Resource limits are process state: threads share them,
                     // while a forked process inherits a snapshot.
                     resource_limits: if clone_flags.contains(CloneFlags::CLONE_THREAD) {
@@ -6532,6 +6766,14 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     thread_cpu_start_system_time: last_accounted_system_time,
                     clone_flags: None,
                     pending_vfork: pts.1.pending_vfork.clone(),
+                    // A child with a private copy of its creator's memory holds
+                    // the creator's staged `clone3` copies where the guest's own
+                    // bytes were, and puts them back before it runs.
+                    staged_clone3_under: if clone_flags.contains(CloneFlags::CLONE_VM) {
+                        None
+                    } else {
+                        pts.1.staged_clone3_under.clone()
+                    },
                     restarted_clone_id: None,
                     procfs_sequence_taken: None,
 
@@ -6618,6 +6860,9 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     replay_backstop: None,
 
                     record_or_replay,
+                    // Attached to the run's choice session, if any, when
+                    // the child starts (`thread_start_request`).
+                    choices: T::Choices::default(),
                     preemption_points: None,
 
                     // We only get to the point of creating child threads if we're past the first execve.
@@ -6652,6 +6897,10 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
 
     async fn handle_thread_start<G: Guest<Self>>(&self, guest: &mut G) -> Result<(), Error> {
         guest.thread_state_mut().thread_start_entered = true;
+        // Before the child runs a guest instruction: its private copy of its
+        // creator's memory holds the creator's staged `clone3` copies where the
+        // guest's own bytes were.
+        self.restore_under_staged_clone3(guest).await;
         self.decide_cpuinfo_placeholders(guest)?;
         let new_dettid = DetTid::from_raw(guest.tid().into()); // TODO(T78538674): virtualize pid/tid:
         assert_eq!(new_dettid, guest.thread_state().dettid);
@@ -6732,6 +6981,10 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
             } else {
                 None
             };
+            // The registration below draws this thread's own starting
+            // priority, before its start grant: the run mode's policy first
+            // takes from the run what it needs to draw.
+            <T::Choices as choice::SchedulingChoices>::init_thread::<T, G>(guest).await;
             if let Some(post_exec_mm) =
                 create_child_thread(guest, new_dettid, 0, None, libc::SIGCHLD, physical_ids).await
             {
@@ -6751,9 +7004,19 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         Box::pin(self.name_table_for_death(guest)).await;
 
         // Except for the root task, let's block until it's our turn to go:
-        let (th, first_slice) = tool_global::thread_start_request(&self.cfg, guest, detpid).await;
+        let first_slice = tool_global::thread_start_request(&self.cfg, guest, detpid).await;
 
-        tool_global::finish_thread_start(&self.cfg, guest, th, first_slice);
+        // The startup reset draws the thread's first slice, unless the
+        // preemption history the start grant installed replays one. The
+        // reset owns the grant's first slice from here, so no part of the
+        // grant waits in this future while the boundary runs.
+        run_mode::choose!(
+            T,
+            G,
+            guest,
+            choice::ChoiceSite::ChaosSlice,
+            tool_global::StartupReset::new(&self.cfg, first_slice),
+        );
 
         // The prehook is a noop for a thread just starting.  Can't end the timeslice.  There's no
         // RCB progress to record.  However, we call it for consistency with all the other handlers.
@@ -7132,6 +7395,9 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         // The table the exec gave this thread, in place of the one it named
         // at its start (`Detcore::name_table_for_death`). Boxed, as below.
         Box::pin(self.name_table_for_death(guest)).await;
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(D133876930): exec-time dumpability refresh.
+        crate::tool_global::reset_task_dumpable_for_exec(detpid);
         // The new image's auxiliary vector, as it finds it on its initial
         // stack, for its `/proc/<pid>/auxv` (package K slice K2 of
         // https://github.com/rrnewton/hermit/issues/4213). Not under record
@@ -7205,6 +7471,26 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
             )?;
         }
 
+        // Detcore owns the descriptor-table model: its exec path
+        // has already installed `FileMetadata::for_exec`'s private
+        // survivor table and rebound a non-leader survivor above.
+        // Deliver that exact transition to a replay tool before
+        // its post-exec callback, so it moves only its own rows
+        // and never re-derives close-on-exec or identity rebinding.
+        // Ordinary runs take no survivor snapshot for this.
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(6805): descriptor-table lifecycle bridge.
+        if self.cfg.replaying {
+            let (surviving_fds, _, unaccounted_receipts) = guest.thread_state().descriptor_table();
+            self.record_or_replay
+                .on_descriptor_table_exec(reverie::DescriptorTableExec {
+                    former: Tid::from_raw(dettid.as_raw()),
+                    current: guest.tid(),
+                    surviving_fds: &surviving_fds,
+                    unaccounted_receipts,
+                });
+        }
+
         // Successful exec never returns through handle_syscall_event, so the
         // nested recorder/replayer needs this callback to commit or retire its
         // pending exec state before the replacement image issues another exec.
@@ -7245,6 +7531,8 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         guest: &mut G,
         call: Syscall,
     ) -> Result<i64, Error> {
+        // First: the previous call's delivery stops are over.
+        Self::clear_host_clock_wait_mark(guest);
         // Before anything this callback changes: the slice ends a lone thread
         // ran past came first (`catch_up_lone_slice_ends`).
         self.catch_up_lone_slice_ends(guest).await;
@@ -7279,6 +7567,12 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 ],
             });
         }
+        // From here on the call is the kernel's view of it: an `ioctl`
+        // request's high 32 bits, which Linux never reads, are dropped once,
+        // so every decision below sees the request the kernel acts on
+        // (`syscalls::kernel_view_of_call`). The observer above saw
+        // the genuine incoming registers.
+        let call = crate::syscalls::kernel_view_of_call(call);
         // A FIFO open's path page that a killed task of this address space
         // left mapped goes before this call runs (and, below, before a call
         // that was waiting returns). The flag is the load the cleanup tests
@@ -7715,18 +8009,65 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     Err(sigalrm_refusal.expect("checked").into())
                 }
                 _ if rendered_procfs_answer.is_some() => rendered_procfs_answer.expect("checked"),
+                // AUTONOMOUS-BOT-IMPLEMENTED
+                // TODO-HUMAN-REVIEW(D133765135): virtual-capability chroot gate.
+                // chroot proceeds to the backend as before (with its
+                // root-change bookkeeping) whenever the caller's effective
+                // set has CAP_SYS_CHROOT, read back through the injected
+                // capget (a guest-created user namespace reports the full
+                // set there, so such callers proceed too). Only an
+                // effective set lacking the bit is refused with EPERM,
+                // after the pathname errors Linux reports first (fs/open.c
+                // user_path_at/path_permission before the capability
+                // check): a null pointer is EFAULT, an O_PATH|O_DIRECTORY
+                // probe on the guest's own pointer reports the lookup
+                // errors, an injected faccessat2 X_OK with AT_EACCESS
+                // reports a final directory the caller may not search
+                // as EACCES, and a probe that fails only because the
+                // descriptor table is full (EMFILE/ENFILE, which chroot
+                // itself cannot produce) resolves the path without a
+                // descriptor instead of leaking the probe errno or
+                // fabricating EPERM for a missing/non-directory path.
+                // A failed capability read returns its error as it is;
+                // Ok(None) (nothing could be read) defers to the backend.
+                // Linux v6.17: chroot resolves the path and checks
+                // MAY_EXEC|MAY_CHDIR before CAP_SYS_CHROOT
+                // (SYSCALL_DEFINE1(chroot), fs/open.c:604-614);
+                // faccessat2 with AT_EACCESS skips the real-ID
+                // credential override legacy faccessat applies
+                // (do_faccessat/access_override_creds, fs/open.c:395-442
+                // and faccessat2 at fs/open.c:539-548), so it checks
+                // the caller's own filesystem/effective credentials,
+                // matching path_permission at fs/open.c:608.
                 SyscallClassification::PassThrough if call.number() == Sysno::chroot => {
-                    let result = self.passthrough(guest, call).await;
-                    if result.is_ok() {
-                        guest
-                            .thread_state()
-                            .changed_root
-                            .store(true, std::sync::atomic::Ordering::SeqCst);
-                        // Another process's view of this one's mount table
-                        // follows its root (`Detcore::rendered_procfs_at`).
-                        crate::tool_global::mark_changed_root(guest).await;
+                    let virtual_set = Self::inject_effective_capabilities(guest)
+                        .await?
+                        .unwrap_or(u64::MAX);
+                    if crate::syscall_classification::chroot_refused(virtual_set) {
+                        let path_arg = call.into_parts().1.arg0;
+                        let Some(path_ptr) =
+                            reverie::syscalls::PathPtr::from_ptr(path_arg as *const libc::c_char)
+                        else {
+                            return Err(Errno::EFAULT.into());
+                        };
+                        if let Some(errno) = Self::chroot_earlier_error(guest, path_ptr).await? {
+                            return Err(errno.into());
+                        }
+                        syscall_histogram::mark_refused::<T, _>(guest);
+                        Err(Errno::EPERM.into())
+                    } else {
+                        let result = self.passthrough(guest, call).await;
+                        if result.is_ok() {
+                            guest
+                                .thread_state()
+                                .changed_root
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                            // Another process's view of this one's mount table
+                            // follows its root (`Detcore::rendered_procfs_at`).
+                            crate::tool_global::mark_changed_root(guest).await;
+                        }
+                        result
                     }
-                    result
                 }
                 // Outbound TCP channels under a network trace mode; never with no
                 // mode. In its own box, allocated only under a network trace
@@ -8503,7 +8844,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     Syscall::ExitGroup(s) => self.handle_exit_group(guest, s).await,
                     Syscall::Exit(s) => self.handle_exit(guest, s).await,
 
-                    Syscall::Dup(w) => self.handle_dup(guest, w).await.map_err(Into::into),
+                    Syscall::Dup(w) => self.handle_dup(guest, w).await,
                     #[cfg(target_arch = "x86_64")]
                     Syscall::Dup2(w) => self.handle_dup2(guest, w).await,
                     Syscall::Dup3(w) => self.handle_dup3(guest, w).await,
@@ -8512,13 +8853,11 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     Syscall::Pipe2(w) => self.handle_pipe2(guest, w).await,
                     Syscall::Getrandom(s) => self.handle_getrandom(guest, s).await,
                     #[cfg(target_arch = "x86_64")]
-                    Syscall::Utime(s) => self.handle_utime(guest, s).await.map_err(Into::into),
+                    Syscall::Utime(s) => self.handle_utime(guest, s).await,
                     #[cfg(target_arch = "x86_64")]
-                    Syscall::Utimes(s) => self.handle_utimes(guest, s).await.map_err(Into::into),
+                    Syscall::Utimes(s) => self.handle_utimes(guest, s).await,
                     // NB: lutimes is a libc function not a syscall
-                    Syscall::Utimensat(s) => {
-                        self.handle_utimensat(guest, s).await.map_err(Into::into)
-                    }
+                    Syscall::Utimensat(s) => self.handle_utimensat(guest, s).await,
                     // NB: futimes/futimens are libc functions not a syscall,
                     // futimesat is obsolete, return -ENOSYS for simplicity.
                     #[cfg(target_arch = "x86_64")]
@@ -9690,7 +10029,7 @@ mod group_signal_tests {
 /// The memory `call` copied when it began, if its handler kept it because
 /// another thread has rewritten it since (`ThreadState::entry_import`), for a
 /// reader of the call's arguments after it returns.
-fn entry_view<T: crate::record_or_replay::RecordOrReplay, G: Guest<Detcore<T>>>(
+fn entry_view<T: crate::run_mode::RunMode, G: Guest<Detcore<T>>>(
     guest: &G,
     call: &Syscall,
 ) -> Option<Box<crate::syscalls::entry_import::EntryImport>> {
@@ -10881,7 +11220,8 @@ mod rcb_overshoot_tests {
             instructions: 3,
         };
         let config = Config::default();
-        let mut thread = ThreadState::new(crate::types::DetPid::from_raw(3), &config, ());
+        let mut thread =
+            ThreadState::<crate::SeededMode>::new(crate::types::DetPid::from_raw(3), &config, ());
         thread.committed_clock_value = 100;
         thread.last_rcb_timer = Some(50);
         thread.armed_instruction_offset = Some(offset);
@@ -11011,7 +11351,11 @@ mod timeslice_timer_tests {
 /// arms an end, and the catch-up after a skipped end asks again for the end
 /// it leaves armed (`Detcore::catch_up_lone_slice_ends`'s last step), so both
 /// refuse alike.
-fn stopless_end_allowed<U>(schedule_replay: bool, thread_state: &ThreadState<U>, end: u64) -> bool {
+fn stopless_end_allowed<U: RunMode>(
+    schedule_replay: bool,
+    thread_state: &ThreadState<U>,
+    end: u64,
+) -> bool {
     if thread_state
         .preemption_points
         .as_ref()
@@ -11045,7 +11389,7 @@ mod stopless_end_permission_tests {
     #[test]
     fn a_replay_allows_a_stopless_end_only_where_its_record_does() {
         let config = Config::default();
-        let mut thread = ThreadState::new(DetPid::from_raw(5), &config, ());
+        let mut thread = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(5), &config, ());
         assert!(stopless_end_allowed(false, &thread, 100), "past the record");
         assert!(!stopless_end_allowed(true, &thread, 100), "no marked end");
 
@@ -11080,7 +11424,7 @@ mod stopless_end_permission_tests {
     fn a_replay_of_instruction_offset_rows_takes_no_stopless_end() {
         use crate::preemptions::InstructionOffset;
         let config = Config::default();
-        let mut thread = ThreadState::new(DetPid::from_raw(5), &config, ());
+        let mut thread = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(5), &config, ());
         thread.replay_rcb_end = Some(100);
         let rows = |offset: Option<InstructionOffset>| {
             Some(
@@ -11110,7 +11454,7 @@ mod process_tree_guest_clock_tests {
     fn forked_process_shares_guest_clock_domain() {
         let config = Config::default();
         let tool = <Detcore as Tool>::new(Pid::from_raw(1), &config);
-        let mut parent = ThreadState::new(DetPid::from_raw(1), &config, ());
+        let mut parent = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &config, ());
         parent.clone_flags = Some(CloneFlags::empty());
 
         let child = <Detcore as Tool>::init_thread_state(
@@ -11121,6 +11465,45 @@ mod process_tree_guest_clock_tests {
 
         assert!(Arc::ptr_eq(&parent.guest_clock, &child.guest_clock));
     }
+
+    /// A forked child's table is registered in this process by the
+    /// creator's clone handling (`init_thread_state`), before the
+    /// child's own start callback: a foreign capture of an inherited
+    /// descriptor immediately after the fork finds it, whichever host
+    /// thread runs next.
+    #[test]
+    fn forked_child_table_is_registered_at_clone_time() {
+        // Table naming follows sequentialized runs
+        // (`releases_tables_at_exits`); the default config is not one.
+        let config = Config {
+            sequentialize_threads: true,
+            ..Config::default()
+        };
+        let tool = <Detcore as Tool>::new(Pid::from_raw(9101), &config);
+        let mut parent = ThreadState::new(DetPid::from_raw(9101), &config, ());
+        parent
+            .add_fd(
+                3,
+                nix::fcntl::OFlag::empty(),
+                crate::fd::FdType::Regular,
+                None,
+            )
+            .expect("parent descriptor should be inserted");
+        parent.clone_flags = Some(CloneFlags::empty());
+
+        let _child = <Detcore as Tool>::init_thread_state(
+            &tool,
+            Tid::from_raw(9102),
+            Some((Tid::from_raw(9101), &parent)),
+        );
+
+        let captured = crate::tool_global::capture_in_process_table(DetPid::from_raw(9102), 3);
+        crate::tool_global::deregister_table_in_process(DetTid::from_raw(9102));
+        assert!(
+            matches!(captured, Some(Ok(_))),
+            "the clone-time registration should answer for the child: {captured:?}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -11129,10 +11512,10 @@ mod process_files_tests {
 
     fn child(
         tool: &Detcore,
-        parent: &mut ThreadState<()>,
+        parent: &mut ThreadState<crate::SeededMode>,
         tid: i32,
         clone_flags: CloneFlags,
-    ) -> ThreadState<()> {
+    ) -> ThreadState<crate::SeededMode> {
         parent.clone_flags = Some(clone_flags);
         let mut child = <Detcore as Tool>::init_thread_state(
             tool,
@@ -11162,7 +11545,7 @@ mod process_files_tests {
             | CloneFlags::CLONE_FILES
             | CloneFlags::CLONE_SIGHAND
             | CloneFlags::CLONE_THREAD;
-        let mut root = ThreadState::new(DetPid::from_raw(3), &config, ());
+        let mut root = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(3), &config, ());
         root.detpid = Some(DetPid::from_raw(3));
         assert!(root.holds_process_files());
 
@@ -11221,10 +11604,10 @@ mod child_rng_identity_tests {
 
     fn child_state(
         tool: &Detcore,
-        parent: &mut ThreadState<()>,
+        parent: &mut ThreadState<crate::SeededMode>,
         host_tid: i32,
         clone_flags: CloneFlags,
-    ) -> ThreadState<()> {
+    ) -> ThreadState<crate::SeededMode> {
         parent.clone_flags = Some(clone_flags);
         <Detcore as Tool>::init_thread_state(
             tool,
@@ -11233,12 +11616,12 @@ mod child_rng_identity_tests {
         )
     }
 
-    fn rng_sample(child: &ThreadState<()>) -> [u64; 4] {
+    fn rng_sample(child: &ThreadState<crate::SeededMode>) -> [u64; 4] {
         let mut rng = child.prng.clone();
         std::array::from_fn(|_| rng.random())
     }
 
-    fn chaos_rng_sample(child: &ThreadState<()>) -> [u64; 4] {
+    fn chaos_rng_sample(child: &ThreadState<crate::SeededMode>) -> [u64; 4] {
         let mut rng = child.chaos_prng.clone();
         std::array::from_fn(|_| rng.random())
     }
@@ -11256,8 +11639,10 @@ mod child_rng_identity_tests {
                 CloneFlags::CLONE_VM | CloneFlags::CLONE_THREAD,
             ),
         ] {
-            let mut low_tid_parent = ThreadState::new(DetPid::from_raw(1), &config, ());
-            let mut high_tid_parent = ThreadState::new(DetPid::from_raw(1), &config, ());
+            let mut low_tid_parent =
+                ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &config, ());
+            let mut high_tid_parent =
+                ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &config, ());
             let low_tid_child = child_state(&tool, &mut low_tid_parent, 2, clone_flags);
             let high_tid_child = child_state(&tool, &mut high_tid_parent, 42_002, clone_flags);
 
@@ -11286,7 +11671,7 @@ mod child_rng_identity_tests {
     fn serialized_siblings_receive_distinct_child_rng_streams() {
         let config = Config::default();
         let tool = <Detcore as Tool>::new(Pid::from_raw(1), &config);
-        let mut parent = ThreadState::new(DetPid::from_raw(1), &config, ());
+        let mut parent = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &config, ());
 
         let first = child_state(&tool, &mut parent, 2, CloneFlags::empty());
         let first_pedigree = parent.pedigree.fork_mut();
@@ -11386,7 +11771,8 @@ mod thread_cpu_time_tests {
         ] {
             let config = Config::default();
             let tool = <Detcore as Tool>::new(Pid::from_raw(1), &config);
-            let mut parent = ThreadState::new(DetPid::from_raw(1), &config, ());
+            let mut parent =
+                ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &config, ());
             parent.thread_logical_time.add_rcbs(7);
             parent.thread_logical_time.add_syscall_with_cost(101);
             parent.clone_flags = Some(clone_flags);
@@ -11421,7 +11807,8 @@ mod thread_cpu_time_tests {
         for clone_flags in [CloneFlags::CLONE_THREAD, CloneFlags::empty()] {
             let config = Config::default();
             let tool = <Detcore as Tool>::new(Pid::from_raw(1), &config);
-            let mut parent = ThreadState::new(DetPid::from_raw(1), &config, ());
+            let mut parent =
+                ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &config, ());
 
             // Give the parent nonzero CPU before the child exists. The child's
             // absolute logical clock inherits this position for scheduler
@@ -11459,20 +11846,21 @@ mod thread_cpu_time_tests {
     fn the_per_thread_table_follows_each_threads_accounting() {
         let config = Config::default();
         let tool = <Detcore as Tool>::new(Pid::from_raw(1), &config);
-        let mut parent = ThreadState::new(DetPid::from_raw(1), &config, ());
+        let mut parent = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &config, ());
         parent.thread_logical_time.add_rcbs(30);
         parent.thread_logical_time.add_syscall_with_cost(700);
         let zero = (LogicalTime::ZERO, LogicalTime::ZERO);
-        let new_child = |parent: &mut ThreadState<()>, tid: i32, flags: CloneFlags| {
-            parent.clone_flags = Some(flags);
-            let child = <Detcore as Tool>::init_thread_state(
-                &tool,
-                Tid::from_raw(tid),
-                Some((Tid::from_raw(1), &*parent)),
-            );
-            parent.clone_flags = None;
-            child
-        };
+        let new_child =
+            |parent: &mut ThreadState<crate::SeededMode>, tid: i32, flags: CloneFlags| {
+                parent.clone_flags = Some(flags);
+                let child = <Detcore as Tool>::init_thread_state(
+                    &tool,
+                    Tid::from_raw(tid),
+                    Some((Tid::from_raw(1), &*parent)),
+                );
+                parent.clone_flags = None;
+                child
+            };
         let mut thread = new_child(&mut parent, 2, CloneFlags::CLONE_THREAD);
         let mut fork = new_child(&mut parent, 3, CloneFlags::empty());
         let thread_id = DetPid::from_raw(2);
@@ -11518,7 +11906,7 @@ mod thread_cpu_time_tests {
     fn an_exited_leaders_clock_keeps_its_final_time() {
         let config = Config::default();
         let tool = <Detcore as Tool>::new(Pid::from_raw(1), &config);
-        let mut leader = ThreadState::new(DetPid::from_raw(1), &config, ());
+        let mut leader = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &config, ());
         leader.detpid = Some(DetPid::from_raw(1));
         leader.clone_flags = Some(CloneFlags::CLONE_THREAD);
         let sibling = <Detcore as Tool>::init_thread_state(

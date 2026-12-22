@@ -34,6 +34,7 @@ use reverie::syscalls::Addr;
 use reverie::syscalls::AddrMut;
 use reverie::syscalls::LocalMemory;
 use reverie::syscalls::MemoryAccess;
+use reverie::syscalls::RemoteIoVec;
 use reverie::syscalls::Syscall;
 use reverie::syscalls::SyscallInfo;
 use reverie::syscalls::Sysno;
@@ -43,6 +44,17 @@ use crate::ThreadState;
 use crate::syscalls::KernelSignalState;
 use crate::syscalls::signal_state_read_seam;
 use crate::wait_signal_end::WaitSignalEnd;
+
+/// A row of an arming-read test: its name, what the injected clock read
+/// returns, and what the call then returns.
+type ArmingReadRow = (&'static str, Result<u64, Errno>, Result<i64, Errno>);
+
+/// A clock, its name, and the reads served for it, in order.
+type ServedClockReads = (
+    reverie::syscalls::ClockId,
+    &'static str,
+    Vec<Result<u64, Errno>>,
+);
 
 /// Run the test named `case` in an isolated child process, returning true
 /// when this invocation is the parent and the caller must return at once.
@@ -175,23 +187,41 @@ struct RecordingMemory {
 }
 
 impl MemoryAccess for RecordingMemory {
+    const NUMERIC_VECTORED: bool = true;
+
     fn read_vectored(
         &self,
         read_from: &[std::io::IoSlice],
         write_to: &mut [std::io::IoSliceMut],
     ) -> Result<usize, Errno> {
-        self.reads
-            .lock()
-            .unwrap()
-            .extend(read_from.iter().map(|slice| slice.as_ptr() as usize));
-        LocalMemory::new().read_vectored(read_from, write_to)
+        reverie::syscalls::read_vectored_by_number(self, read_from, write_to)
     }
+
     fn write_vectored(
         &mut self,
         read_from: &[std::io::IoSlice],
         write_to: &mut [std::io::IoSliceMut],
     ) -> Result<usize, Errno> {
-        LocalMemory::new().write_vectored(read_from, write_to)
+        reverie::syscalls::write_vectored_by_number(self, read_from, write_to)
+    }
+
+    fn read_remote_vectored(
+        &self,
+        read_from: &[RemoteIoVec],
+        write_to: &mut [std::io::IoSliceMut],
+    ) -> Result<usize, Errno> {
+        self.reads
+            .lock()
+            .unwrap()
+            .extend(read_from.iter().map(|range| range.address()));
+        LocalMemory::new().read_remote_vectored(read_from, write_to)
+    }
+    fn write_remote_vectored(
+        &mut self,
+        read_from: &[std::io::IoSlice],
+        write_to: &[RemoteIoVec],
+    ) -> Result<usize, Errno> {
+        LocalMemory::new().write_remote_vectored(read_from, write_to)
     }
     fn read<'a, A>(&self, addr: A, buf: &mut [u8]) -> Result<usize, Errno>
     where
@@ -216,7 +246,7 @@ type Answers = VecDeque<ResumeStatus>;
 /// A guest thread whose scheduler RPCs the harness answers and logs.
 struct TurnGuest {
     config: Config,
-    thread: ThreadState<()>,
+    thread: ThreadState<crate::SeededMode>,
     /// The guest's own mask as the backend records it.
     own_mask: Option<u64>,
     /// Every RPC, in order.
@@ -334,6 +364,21 @@ struct TurnGuest {
     /// How many `rt_sigtimedwait` calls have been injected, shared with a
     /// `/proc` script that answers by it.
     dequeues: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// What each injected `clock_gettime` answers, in order: a reading in
+    /// nanoseconds, which the harness writes out as the kernel does, or an
+    /// error. One with nothing left panics, so a test that expects no host
+    /// clock read fails loudly at one.
+    clock_results: VecDeque<Result<u64, Errno>>,
+    /// The siginfo `Guest::signal_info` reports, as at a signal-delivery
+    /// stop (`None`: the backend could not read one).
+    signal_info: Option<[u8; reverie::SIGNAL_INFO_SIZE]>,
+    /// What `GlobalRequest::AlarmRemaining` answers: the process's
+    /// `ITIMER_REAL` as the scheduler reads it, with its host-clock reading
+    /// when it is armed on the host clock. `None`: the RPC is unexpected.
+    alarm_remaining: Option<(
+        crate::scheduler::real_timer::ItimerSnapshot,
+        Option<crate::scheduler::timed_waiters::HostTimerReading>,
+    )>,
 }
 
 impl TurnGuest {
@@ -505,11 +550,38 @@ impl GlobalRPC<GlobalState> for TurnGuest {
             GlobalRequest::EndWaitMask => GlobalResponse::EndWaitMask(()),
             GlobalRequest::WithdrawWaitMask => GlobalResponse::WithdrawWaitMask(()),
             GlobalRequest::PopDeliveryMask => GlobalResponse::PopDeliveryMask(()),
+            // The ptrace kernel-signal wait asks the scheduler which
+            // signals are host-timed or privately recorded; this fixture
+            // has none.
+            GlobalRequest::HostTimedAndPrivateSigchld(_)
+                if self
+                    .config
+                    .backend
+                    .supports_blocked_wait_signal_interruption
+                    && !self.config.in_guest_signal_delivery =>
+            {
+                GlobalResponse::HostTimedAndPrivateSigchld(0, 0)
+            }
             // A masked `ppoll` that would block, refused by name: a run that
             // allows unsupported operations reports it and goes on
             // (`Detcore::refuse_masked_ppoll_wait`).
             GlobalRequest::ReportUnsupportedSyscall(name) if name == "ppoll" => {
                 GlobalResponse::ReportUnsupportedSyscall(())
+            }
+            // A woken sleep's timed interruption: none, so its time left is
+            // read from its wake (`Scheduler::take_sleep_interruption`).
+            GlobalRequest::TakeSleepInterruption => GlobalResponse::TakeSleepInterruption(None),
+            // A POSIX timer arming the scheduler registers; read back from
+            // `rpcs`.
+            GlobalRequest::RegisterPosixTimer(..) => GlobalResponse::RegisterPosixTimer(()),
+            GlobalRequest::AlarmRemaining(_) if self.alarm_remaining.is_some() => {
+                let (snapshot, host) = self.alarm_remaining.expect("checked");
+                GlobalResponse::AlarmRemaining(snapshot, host)
+            }
+            // A re-arming answers with the timer it replaced, the same one.
+            GlobalRequest::RegisterAlarm(..) if self.alarm_remaining.is_some() => {
+                let (snapshot, host) = self.alarm_remaining.expect("checked");
+                GlobalResponse::RegisterAlarm((snapshot.remaining, snapshot.interval), host)
             }
             request => panic!("an unexpected RPC: {request:?}"),
         };
@@ -538,14 +610,17 @@ impl Guest<Detcore> for TurnGuest {
             reads: self.memory_reads.clone(),
         }
     }
-    fn thread_state(&self) -> &ThreadState<()> {
+    fn thread_state(&self) -> &ThreadState<crate::SeededMode> {
         &self.thread
     }
-    fn thread_state_mut(&mut self) -> &mut ThreadState<()> {
+    fn thread_state_mut(&mut self) -> &mut ThreadState<crate::SeededMode> {
         &mut self.thread
     }
     fn resume_signal_mask(&self) -> Option<u64> {
         self.own_mask
+    }
+    fn signal_info(&self) -> Option<[u8; reverie::SIGNAL_INFO_SIZE]> {
+        self.signal_info
     }
     async fn regs(&mut self) -> libc::user_regs_struct {
         // SAFETY: a plain register record.
@@ -777,6 +852,23 @@ impl Guest<Detcore> for TurnGuest {
                 }
                 Ok(0)
             }
+            // A recorded host clock read (`Detcore::recorded_host_clock_ns`),
+            // answered from `clock_results`.
+            Syscall::ClockGettime(clock_read) => match self.clock_results.pop_front() {
+                Some(Ok(ns)) => {
+                    let output = clock_read.tp().expect("a host clock read names its output");
+                    LocalMemory::new().write_value(
+                        output,
+                        &reverie::syscalls::Timespec {
+                            tv_sec: (ns / 1_000_000_000) as i64,
+                            tv_nsec: (ns % 1_000_000_000) as libc::c_long,
+                        },
+                    )?;
+                    Ok(0)
+                }
+                Some(Err(errno)) => Err(errno),
+                None => panic!("an unscripted host clock read"),
+            },
             other => panic!("an unexpected injection: {other:?}"),
         }
     }
@@ -833,7 +925,7 @@ fn turn_guest(gate: bool, own_mask: Option<u64>) -> TurnGuest {
     };
     config.backend = reverie::BackendCapabilities::LITEINST_IN_GUEST;
     let detpid = DetPid::from_raw(THREAD.as_raw());
-    let mut thread = ThreadState::new(detpid, &config, ());
+    let mut thread = ThreadState::<crate::SeededMode>::new(detpid, &config, ());
     thread.dettid = THREAD;
     thread.detpid = Some(detpid);
     let stack = Box::leak(Box::new([0_u64; 512])).as_mut_ptr() as usize;
@@ -886,6 +978,9 @@ fn turn_guest(gate: bool, own_mask: Option<u64>) -> TurnGuest {
         requeued: Vec::new(),
         sigtimedwait_after_rpcs: Vec::new(),
         dequeues: Default::default(),
+        clock_results: VecDeque::new(),
+        signal_info: None,
+        alarm_remaining: None,
     }
 }
 
@@ -1200,7 +1295,7 @@ async fn under_the_gate_a_futex_wait_ends_at_its_park_or_publishes_its_mask_befo
         let wait = rpcs
             .iter()
             .position(|rpc| {
-                matches!(rpc, GlobalRequest::FutexAction(_, FutexAction::WaitRequest(_, Some(watch)), ..)
+                matches!(rpc, GlobalRequest::FutexAction(_, FutexAction::WaitRequest(_, Some(watch), _), ..)
                     if watch.unblocked & bit(libc::SIGTERM) == !row.own & bit(libc::SIGTERM))
             })
             .unwrap_or_else(|| panic!("{}: no wait request in {rpcs:?}", row.name));
@@ -1241,9 +1336,1037 @@ async fn with_the_gate_off_a_futex_wait_publishes_nothing() {
     );
     assert!(rpcs.iter().any(|rpc| matches!(
         rpc,
-        GlobalRequest::FutexAction(_, FutexAction::WaitRequest(_, None), ..)
+        GlobalRequest::FutexAction(_, FutexAction::WaitRequest(_, None, _), ..)
     )));
     assert_eq!(guest.thread.wait_signal_end, None);
+}
+
+/// The harness thread, gate off, under `hermit record` with real time: timed
+/// waits carry host deadlines (`Detcore::timed_waits_on_host_clock`).
+fn host_clock_turn_guest() -> (TurnGuest, Detcore) {
+    let mut guest = turn_guest(false, Some(0));
+    guest.config.recordreplay_modes = true;
+    guest.config.virtualize_time = false;
+    let tool = tool(&guest);
+    assert!(tool.timed_waits_on_host_clock());
+    (guest, tool)
+}
+
+/// Under `hermit record` with real time, a timed futex wait that a signal
+/// ended with `ERESTART_RESTARTBLOCK` keeps its virtual and host deadlines in
+/// its restart block (`keep_restart_block_with_host`), and the kernel's
+/// `restart_syscall` resumes it with them as `Detcore::handle_restart_syscall`
+/// does (`FutexDeadline::Restart`): the resumed wait asks the scheduler to
+/// park until the kept host deadline. It reads no host clock (the harness
+/// answers no `clock_gettime`, so a fresh read would panic here) and does not
+/// read the call's timeout again, as Linux's `futex_wait_restart` does not.
+/// The scheduler's side is
+/// `a_restarted_timed_futex_wait_keeps_its_original_host_deadline`.
+#[tokio::test]
+async fn a_restarted_timed_futex_wait_sends_its_kept_host_deadline() {
+    let word: &'static mut u32 = Box::leak(Box::new(7));
+    let timeout: &'static mut reverie::syscalls::Timespec =
+        Box::leak(Box::new(reverie::syscalls::Timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        }));
+    let timeout_address = timeout as *mut reverie::syscalls::Timespec as usize;
+    let call = reverie::syscalls::Futex::new()
+        .with_uaddr(AddrMut::from_raw(word as *mut u32 as usize))
+        .with_futex_op(libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG)
+        .with_val(7)
+        .with_timeout(Addr::from_raw(timeout_address));
+    let virtual_deadline = crate::types::LogicalTime::from_nanos(300_000_000);
+    let host_deadline: u64 = 123_456_789_000;
+    let (mut guest, tool) = host_clock_turn_guest();
+    // The wait a signal ended keeps its deadlines for the kernel's restart.
+    crate::syscalls::helpers::keep_restart_block_with_host(
+        &mut guest,
+        &Err(Error::Errno(Errno::ERESTART_RESTARTBLOCK)),
+        crate::syscalls::helpers::RestartCall::Futex(call),
+        Some(virtual_deadline),
+        Some(host_deadline),
+    )
+    .await;
+    let block = guest
+        .thread
+        .restart_block
+        .take()
+        .expect("the interrupted wait keeps its restart block");
+    assert_eq!(
+        (block.deadline, block.host_deadline),
+        (Some(virtual_deadline), Some(host_deadline))
+    );
+    // The kernel's restart resumes it with what the block kept.
+    let result = tool
+        .handle_futex_blocking(
+            &mut guest,
+            call,
+            7,
+            crate::syscalls::FutexDeadline::Restart(block.deadline, block.host_deadline),
+        )
+        .await;
+    assert_eq!(result.unwrap(), 0);
+    let rpcs = guest.rpcs();
+    assert!(
+        rpcs.iter().any(|rpc| matches!(
+            rpc,
+            GlobalRequest::FutexAction(
+                _,
+                FutexAction::WaitRequest(Some(deadline), None, Some(host)),
+                ..
+            ) if *deadline == virtual_deadline && *host == host_deadline
+        )),
+        "the resumed wait parks until the kept deadlines: {rpcs:?}"
+    );
+    assert!(
+        !guest.injected.contains(&Sysno::clock_gettime),
+        "the restart read a host clock: {:?}",
+        guest.injected
+    );
+    assert!(
+        !guest.memory_reads().contains(&timeout_address),
+        "the restart read the call's timeout again"
+    );
+}
+
+/// Under `hermit record` with real time, a relative `nanosleep` that ended
+/// for a claimed `SIGCHLD` keeps its virtual and host deadlines in its
+/// restart block, and the kernel's `restart_syscall` sleeps again with them
+/// (`Detcore::resume_nanosleep`, as `Detcore::handle_restart_syscall` calls
+/// it): the resumed sleep's request carries the kept host deadline. It
+/// reads no host clock (the harness answers no `clock_gettime`) and does
+/// not read the call's request again, which another thread may have
+/// changed. The scheduler's side is
+/// `a_restarted_host_clock_sleep_keeps_its_original_host_deadline`.
+#[tokio::test]
+async fn a_restarted_nanosleep_requests_its_kept_host_deadline() {
+    let sleep_request: &'static mut reverie::syscalls::Timespec =
+        Box::leak(Box::new(reverie::syscalls::Timespec {
+            tv_sec: 5,
+            tv_nsec: 0,
+        }));
+    let request_address = sleep_request as *mut reverie::syscalls::Timespec as usize;
+    let call = reverie::syscalls::family::NanosleepFamily::Nanosleep(
+        reverie::syscalls::Nanosleep::new().with_req(Addr::from_raw(request_address)),
+    );
+    let target = crate::types::LogicalTime::from_nanos(5_000_000_000);
+    let host_deadline: u64 = 123_456_789_000;
+    let (mut guest, tool) = host_clock_turn_guest();
+    // The sleep a claimed SIGCHLD ended keeps its deadlines for the
+    // kernel's restart.
+    crate::syscalls::helpers::keep_restart_block_with_host(
+        &mut guest,
+        &Err(Error::Errno(Errno::ERESTART_RESTARTBLOCK)),
+        crate::syscalls::helpers::RestartCall::Nanosleep(call),
+        Some(target),
+        Some(host_deadline),
+    )
+    .await;
+    let block = guest
+        .thread
+        .restart_block
+        .take()
+        .expect("the interrupted sleep keeps its restart block");
+    // The kernel's restart sleeps again with what the block kept.
+    let result = tool
+        .resume_nanosleep(
+            &mut guest,
+            call,
+            block
+                .deadline
+                .expect("a claimed nanosleep keeps its absolute deadline"),
+            block.host_deadline,
+        )
+        .await;
+    assert_eq!(result.unwrap(), 0);
+    let sleeps: Vec<Resources> = guest
+        .requests()
+        .into_iter()
+        .filter(|request| {
+            request
+                .resources
+                .contains_key(&ResourceID::SleepUntil(target))
+        })
+        .collect();
+    assert_eq!(sleeps.len(), 1, "one resumed sleep: {sleeps:?}");
+    assert_eq!(
+        sleeps[0].host_deadline,
+        Some(host_deadline),
+        "the resumed sleep waits until the kept host deadline"
+    );
+    assert!(
+        !guest.injected.contains(&Sysno::clock_gettime),
+        "the restart read a host clock: {:?}",
+        guest.injected
+    );
+    assert!(
+        !guest.memory_reads().contains(&request_address),
+        "the restart read the call's request again"
+    );
+}
+
+/// An `itimerval` the handler under test must overwrite, leaked so that it
+/// outlives the call, and its address.
+fn leaked_itimerval(seconds: libc::time_t, micros: libc::suseconds_t) -> usize {
+    let tv = libc::timeval {
+        tv_sec: seconds,
+        tv_usec: micros,
+    };
+    let value: &'static mut libc::itimerval = Box::leak(Box::new(libc::itimerval {
+        it_interval: tv,
+        it_value: tv,
+    }));
+    value as *mut libc::itimerval as usize
+}
+
+/// Under `hermit record` with real time, an `ITIMER_REAL` armed on the host
+/// clock whose host deadline has come, at or before a recorded host read, but
+/// whose expiry a scheduler pass has not popped yet, is still armed, and
+/// `getitimer` and `setitimer`'s old value read it as Linux's
+/// `itimer_get_remtime` reads an active timer with nothing left: 1 us, never
+/// `{0, 0}`, which means a disarmed timer. The host reading's remaining time
+/// is floored at 1 ns (`HostTimerReading::remaining_at`), which an `itimerval`
+/// in microseconds truncates to 0. The scheduler's own answer, on the virtual
+/// clock, is 7 s here, so a reading taken from it instead shows too. The
+/// `setitimer` disarms the timer, which reads no host clock to arm. Guard:
+/// the 1 ns floor itself stays, for `timer_gettime`, whose `itimerspec`
+/// carries nanoseconds and which Linux's `common_timer_get` floors at 1 ns
+/// (`posix_timer_remaining_ns` reads `remaining_at`).
+#[tokio::test]
+async fn an_overdue_host_clock_itimer_real_reads_as_armed() {
+    let reading = crate::scheduler::timed_waiters::HostTimerReading {
+        host_deadline: 10_000_000_000,
+        interval_ns: 0,
+        active: true,
+    };
+    let virtual_answer = crate::scheduler::real_timer::ItimerSnapshot {
+        remaining: crate::types::LogicalTime::from_nanos(7_000_000_000),
+        interval: crate::types::LogicalTime::ZERO,
+    };
+    // At its host deadline, and 5 us past it.
+    for overdue_ns in [0, 5_000] {
+        for reader in ["getitimer", "setitimer's old value"] {
+            let case = format!("{reader}, {overdue_ns} ns overdue");
+            let (mut guest, tool) = host_clock_turn_guest();
+            guest.alarm_remaining = Some((virtual_answer, Some(reading)));
+            guest
+                .clock_results
+                .push_back(Ok(reading.host_deadline + overdue_ns));
+            let read_back = leaked_itimerval(9, 9);
+            let result = if reader == "getitimer" {
+                let call = reverie::syscalls::Getitimer::new()
+                    .with_which(libc::ITIMER_REAL)
+                    .with_value(AddrMut::from_raw(read_back));
+                tool.handle_getitimer(&mut guest, call).await
+            } else {
+                let call = reverie::syscalls::Setitimer::new()
+                    .with_which(libc::ITIMER_REAL)
+                    .with_value(AddrMut::from_raw(leaked_itimerval(0, 0)))
+                    .with_ovalue(AddrMut::from_raw(read_back));
+                tool.handle_setitimer(&mut guest, call).await
+            };
+            assert_eq!(result.unwrap(), 0, "{case}");
+            // SAFETY: the handler wrote the leaked value through guest memory,
+            // which is this process's own (`RecordingMemory`).
+            let read = unsafe { std::ptr::read_volatile(read_back as *const libc::itimerval) };
+            assert_eq!(
+                (read.it_value.tv_sec, read.it_value.tv_usec),
+                (0, 1),
+                "{case}: an armed timer with nothing left reads 1 us"
+            );
+            assert_eq!(
+                (read.it_interval.tv_sec, read.it_interval.tv_usec),
+                (0, 0),
+                "{case}: a one-shot"
+            );
+            assert!(
+                guest.clock_results.is_empty(),
+                "{case}: one recorded host clock read"
+            );
+        }
+        // Guard: the floor `timer_gettime` reads stays 1 ns.
+        assert_eq!(
+            reading.remaining_at(reading.host_deadline + overdue_ns),
+            1,
+            "{overdue_ns} ns overdue"
+        );
+    }
+}
+
+/// Under `hermit record` with real time, a relative `nanosleep` with a
+/// non-null `rem` that a signal interrupts reports its time left from a
+/// recorded host clock read after the wake. That read runs while the signal
+/// that ended the sleep is still pending for the thread, which stops the
+/// injected `clock_gettime` before it runs: the backend answers `ERESTARTSYS`
+/// and holds the signal for delivery as the call returns. The shared recorded
+/// read (`Detcore::recorded_host_clock_ns`) reads once more, so the sleep
+/// returns `EINTR` with its host time left in `rem`, as Linux's does. A read
+/// that is not stopped gives the same answer; a remainder already gone
+/// completes the sleep with 0 and leaves `rem` alone (`do_nanosleep`); and a
+/// retry that is stopped too is refused by name, which under this harness's
+/// permissive policy gives the guest `ERESTARTSYS`, the answer before the
+/// retry, and marks the call refused.
+/// Every row arms the 10 s sleep at a host read of 100 s. Before the retry,
+/// the first row returned `ERESTARTSYS` with `rem` unwritten.
+#[tokio::test]
+async fn an_interrupted_relative_nanosleep_under_record_reports_its_host_time_left() {
+    const ARMED_NS: u64 = 100_000_000_000;
+    struct Row {
+        name: &'static str,
+        /// The post-wake read's answers, after the arming read.
+        after_wake: Vec<Result<u64, Errno>>,
+        result: Result<i64, Errno>,
+        rem: (i64, i64),
+        reads: usize,
+        refused: bool,
+    }
+    let rows = [
+        Row {
+            name: "the read stopped once, then read again",
+            after_wake: vec![Err(Errno::ERESTARTSYS), Ok(ARMED_NS + 2_000_000_000)],
+            result: Err(Errno::EINTR),
+            rem: (8, 0),
+            reads: 3,
+            refused: false,
+        },
+        Row {
+            name: "the read not stopped",
+            after_wake: vec![Ok(ARMED_NS + 2_000_000_000)],
+            result: Err(Errno::EINTR),
+            rem: (8, 0),
+            reads: 2,
+            refused: false,
+        },
+        Row {
+            name: "the deadline passed by the read",
+            after_wake: vec![Ok(ARMED_NS + 10_000_000_001)],
+            result: Ok(0),
+            rem: (0, 0),
+            reads: 2,
+            refused: false,
+        },
+        Row {
+            name: "the retry stopped too",
+            after_wake: vec![Err(Errno::ERESTARTSYS), Err(Errno::ERESTARTSYS)],
+            result: Err(Errno::ERESTARTSYS),
+            rem: (0, 0),
+            reads: 3,
+            refused: true,
+        },
+    ];
+    for row in rows {
+        let name = row.name;
+        let request_address = Box::leak(Box::new(reverie::syscalls::Timespec {
+            tv_sec: 10,
+            tv_nsec: 0,
+        })) as *mut reverie::syscalls::Timespec as usize;
+        let left_address = Box::leak(Box::new(reverie::syscalls::Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        })) as *mut reverie::syscalls::Timespec as usize;
+        let call = reverie::syscalls::family::NanosleepFamily::Nanosleep(
+            reverie::syscalls::Nanosleep::new()
+                .with_req(Addr::from_raw(request_address))
+                .with_rem(AddrMut::from_raw(left_address)),
+        );
+        let (mut guest, tool) = host_clock_turn_guest();
+        guest.clock_results = std::iter::once(Ok(ARMED_NS))
+            .chain(row.after_wake)
+            .collect();
+        guest
+            .answers
+            .lock()
+            .unwrap()
+            .push_back(ResumeStatus::Signaled(Some(vec![
+                crate::types::SigWrapper::from(Signal::SIGUSR1),
+            ])));
+        let result = match tool.handle_nanosleep_family(&mut guest, call).await {
+            Ok(value) => Ok(value),
+            Err(Error::Errno(errno)) => Err(errno),
+            Err(other) => panic!("{name}: {other:?}"),
+        };
+        assert_eq!(result, row.result, "{name}");
+        let left: reverie::syscalls::Timespec = LocalMemory::new()
+            .read_value(Addr::<reverie::syscalls::Timespec>::from_raw(left_address).unwrap())
+            .unwrap();
+        assert_eq!((left.tv_sec, left.tv_nsec), row.rem, "{name}");
+        assert_eq!(
+            guest
+                .injected
+                .iter()
+                .filter(|sysno| **sysno == Sysno::clock_gettime)
+                .count(),
+            row.reads,
+            "{name}"
+        );
+        assert!(
+            guest.clock_results.is_empty(),
+            "{name}: every scripted answer was read"
+        );
+        assert_eq!(guest.thread.stats.syscall_refused, row.refused, "{name}");
+    }
+}
+
+/// Under `hermit record` with real time, a signal pending for the thread can
+/// stop the host clock read that arms a sleep before its `clock_gettime`
+/// runs: the backend answers `ERESTARTSYS` and holds the signal for delivery
+/// as the call returns. The sleep then ends before it parks, with a code the
+/// kernel resolves as it resolves Linux's own for a signal pending as the
+/// sleep starts (`time::interrupted_arming_errno`): `ERESTARTNOHAND`, which a
+/// handler turns into `EINTR` whatever `SA_RESTART` says, and which reruns
+/// the call when no handler runs. Linux's relative sleep returns
+/// `ERESTART_RESTARTBLOCK` and writes all of its time left to a non-null
+/// `rem`, so the relative rows write the whole 10 s request there; an
+/// absolute sleep returns `ERESTARTNOHAND` itself and leaves `rem` alone,
+/// whichever of its realtime and monotonic reads is stopped. No stopped row
+/// files a sleep, keeps a restart block or reads past the stopped read. The
+/// control row's read is not stopped, and it sleeps until that read plus its
+/// request. Before the mapping every stopped row returned `ERESTARTSYS`,
+/// which a handler with `SA_RESTART` restarts where Linux returns `EINTR`,
+/// and the relative rows left `rem` unwritten.
+#[tokio::test]
+async fn a_signal_that_stops_a_sleeps_arming_read_ends_it_with_linuxs_restart_code() {
+    use reverie::syscalls::ClockId;
+    use reverie::syscalls::family::NanosleepFamily;
+    const ARMED_NS: u64 = 100_000_000_000;
+    const UNTOUCHED: (i64, i64) = (7, 7);
+    let request = |tv_sec: i64| {
+        Box::leak(Box::new(reverie::syscalls::Timespec { tv_sec, tv_nsec: 0 }))
+            as *mut reverie::syscalls::Timespec as usize
+    };
+    let left = || {
+        Box::leak(Box::new(reverie::syscalls::Timespec {
+            tv_sec: 7,
+            tv_nsec: 7,
+        })) as *mut reverie::syscalls::Timespec as usize
+    };
+    let nanosleep = |rem: Option<usize>| {
+        let call = reverie::syscalls::Nanosleep::new().with_req(Addr::from_raw(request(10)));
+        NanosleepFamily::Nanosleep(match rem {
+            Some(rem) => call.with_rem(AddrMut::from_raw(rem)),
+            None => call,
+        })
+    };
+    let clock_nanosleep = |clock: ClockId, flags: i32, tv_sec: i64, rem: usize| {
+        NanosleepFamily::ClockNanosleep(
+            reverie::syscalls::ClockNanosleep::new()
+                .with_clockid(clock)
+                .with_flags(flags)
+                .with_req(Addr::from_raw(request(tv_sec)))
+                .with_rem(AddrMut::from_raw(rem)),
+        )
+    };
+    struct Row {
+        name: &'static str,
+        call: NanosleepFamily,
+        answers: Vec<Result<u64, Errno>>,
+        result: Result<i64, Errno>,
+        /// `rem`'s address, if the call has one, and what it holds after.
+        rem: Option<(usize, (i64, i64))>,
+        /// The host deadline of each sleep filed.
+        sleeps: Vec<Option<u64>>,
+    }
+    // Each call's own `rem` cell.
+    let relative = left();
+    let clock_relative = left();
+    let absolute = left();
+    let realtime_first = left();
+    let realtime_second = left();
+    let served = left();
+    let rows = [
+        Row {
+            name: "relative nanosleep",
+            call: nanosleep(Some(relative)),
+            answers: vec![Err(Errno::ERESTARTSYS)],
+            result: Err(Errno::ERESTARTNOHAND),
+            rem: Some((relative, (10, 0))),
+            sleeps: Vec::new(),
+        },
+        Row {
+            name: "relative nanosleep with a null rem",
+            call: nanosleep(None),
+            answers: vec![Err(Errno::ERESTARTSYS)],
+            result: Err(Errno::ERESTARTNOHAND),
+            rem: None,
+            sleeps: Vec::new(),
+        },
+        Row {
+            name: "relative CLOCK_MONOTONIC clock_nanosleep",
+            call: clock_nanosleep(ClockId::CLOCK_MONOTONIC, 0, 10, clock_relative),
+            answers: vec![Err(Errno::ERESTARTSYS)],
+            result: Err(Errno::ERESTARTNOHAND),
+            rem: Some((clock_relative, (10, 0))),
+            sleeps: Vec::new(),
+        },
+        Row {
+            name: "absolute CLOCK_MONOTONIC clock_nanosleep",
+            call: clock_nanosleep(ClockId::CLOCK_MONOTONIC, libc::TIMER_ABSTIME, 5, absolute),
+            answers: vec![Err(Errno::ERESTARTSYS)],
+            result: Err(Errno::ERESTARTNOHAND),
+            rem: Some((absolute, UNTOUCHED)),
+            sleeps: Vec::new(),
+        },
+        Row {
+            name: "absolute CLOCK_REALTIME clock_nanosleep, its realtime read stopped",
+            call: clock_nanosleep(
+                ClockId::CLOCK_REALTIME,
+                libc::TIMER_ABSTIME,
+                5,
+                realtime_first,
+            ),
+            answers: vec![Err(Errno::ERESTARTSYS)],
+            result: Err(Errno::ERESTARTNOHAND),
+            rem: Some((realtime_first, UNTOUCHED)),
+            sleeps: Vec::new(),
+        },
+        Row {
+            name: "absolute CLOCK_REALTIME clock_nanosleep, its monotonic read stopped",
+            call: clock_nanosleep(
+                ClockId::CLOCK_REALTIME,
+                libc::TIMER_ABSTIME,
+                5,
+                realtime_second,
+            ),
+            answers: vec![Ok(1_700_000_000_000_000_000), Err(Errno::ERESTARTSYS)],
+            result: Err(Errno::ERESTARTNOHAND),
+            rem: Some((realtime_second, UNTOUCHED)),
+            sleeps: Vec::new(),
+        },
+        Row {
+            name: "relative nanosleep, its read not stopped",
+            call: nanosleep(Some(served)),
+            answers: vec![Ok(ARMED_NS)],
+            result: Ok(0),
+            rem: Some((served, UNTOUCHED)),
+            sleeps: vec![Some(ARMED_NS + 10_000_000_000)],
+        },
+    ];
+    for row in rows {
+        let name = row.name;
+        let (mut guest, tool) = host_clock_turn_guest();
+        let reads = row.answers.len();
+        guest.clock_results = row.answers.into_iter().collect();
+        let result = match tool.handle_nanosleep_family(&mut guest, row.call).await {
+            Ok(value) => Ok(value),
+            Err(Error::Errno(errno)) => Err(errno),
+            Err(other) => panic!("{name}: {other:?}"),
+        };
+        assert_eq!(result, row.result, "{name}");
+        if let Some((address, expected)) = row.rem {
+            let rem: reverie::syscalls::Timespec = LocalMemory::new()
+                .read_value(Addr::<reverie::syscalls::Timespec>::from_raw(address).unwrap())
+                .unwrap();
+            assert_eq!((rem.tv_sec, rem.tv_nsec), expected, "{name}");
+        }
+        assert!(
+            guest.clock_results.is_empty(),
+            "{name}: every scripted answer was read"
+        );
+        assert_eq!(
+            guest
+                .injected
+                .iter()
+                .filter(|sysno| **sysno == Sysno::clock_gettime)
+                .count(),
+            reads,
+            "{name}"
+        );
+        let sleeps: Vec<Option<u64>> = guest
+            .requests()
+            .into_iter()
+            .map(|filed| filed.host_deadline)
+            .collect();
+        assert_eq!(sleeps, row.sleeps, "{name}");
+        assert_eq!(guest.thread.restart_block, None, "{name}");
+        assert!(!guest.thread.stats.syscall_refused, "{name}");
+    }
+}
+
+/// Under `hermit record` with real time, a signal pending for the thread can
+/// stop the host clock read that arms a timed futex wait
+/// (`Detcore::futex_host_deadline`): the backend answers `ERESTARTSYS` and
+/// holds the signal. The wait ends before it parks with `ERESTARTNOHAND`,
+/// which the kernel resolves as it resolves Linux's `ERESTART_RESTARTBLOCK`
+/// for a timed wait: `EINTR` for a handler whatever `SA_RESTART` says, and a
+/// restart with none. It keeps no restart block, whose host deadline is what
+/// the read was to give, so that restart reruns the call; and it sends the
+/// scheduler no wait. The control row's read is not stopped, and the wait
+/// parks until that read plus its 1 s timeout. Before the mapping the
+/// stopped row returned `ERESTARTSYS`, which a handler with `SA_RESTART`
+/// restarts where Linux returns `EINTR`.
+#[tokio::test]
+async fn a_signal_that_stops_a_timed_futex_waits_arming_read_ends_it_with_erestartnohand() {
+    const ARMED_NS: u64 = 100_000_000_000;
+    let rows: [ArmingReadRow; 2] = [
+        (
+            "the read stopped",
+            Err(Errno::ERESTARTSYS),
+            Err(Errno::ERESTARTNOHAND),
+        ),
+        ("the read not stopped", Ok(ARMED_NS), Ok(0)),
+    ];
+    for (name, answer, expected) in rows {
+        let word: &'static mut u32 = Box::leak(Box::new(7));
+        let timeout_address = Box::leak(Box::new(reverie::syscalls::Timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        })) as *mut reverie::syscalls::Timespec as usize;
+        let call = reverie::syscalls::Futex::new()
+            .with_uaddr(AddrMut::from_raw(word as *mut u32 as usize))
+            .with_futex_op(libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG)
+            .with_val(7)
+            .with_timeout(Addr::from_raw(timeout_address));
+        let (mut guest, tool) = host_clock_turn_guest();
+        guest.clock_results = VecDeque::from([answer]);
+        let result = match tool
+            .handle_futex_blocking(
+                &mut guest,
+                call,
+                7,
+                crate::syscalls::FutexDeadline::FromCall,
+            )
+            .await
+        {
+            Ok(value) => Ok(value),
+            Err(Error::Errno(errno)) => Err(errno),
+            Err(other) => panic!("{name}: {other:?}"),
+        };
+        assert_eq!(result, expected, "{name}");
+        assert!(
+            guest.clock_results.is_empty(),
+            "{name}: one host clock read"
+        );
+        let waits: Vec<Option<u64>> = guest
+            .rpcs()
+            .into_iter()
+            .filter_map(|rpc| match rpc {
+                GlobalRequest::FutexAction(_, FutexAction::WaitRequest(_, _, host), ..) => {
+                    Some(host)
+                }
+                _ => None,
+            })
+            .collect();
+        let parked: Vec<Option<u64>> = match answer {
+            Ok(now) => vec![Some(now + 1_000_000_000)],
+            Err(_) => Vec::new(),
+        };
+        assert_eq!(waits, parked, "{name}");
+        assert_eq!(guest.thread.restart_block, None, "{name}");
+        assert!(!guest.thread.stats.syscall_refused, "{name}");
+    }
+}
+
+/// Under `hermit record` with real time, a signal pending for the thread can
+/// stop the host clock read that arms a timed `rt_sigtimedwait`: the backend
+/// answers `ERESTARTSYS` and holds the signal. The call ends before it waits
+/// with `ERESTARTNOHAND`, which a handler turns into the `EINTR` Linux's
+/// `do_sigtimedwait` returns for a signal outside its set, and which reruns
+/// the call when no handler runs, as Linux's wait goes on past a signal it
+/// ignores, where a plain `EINTR` would end the call for that signal too. It
+/// injects no `rt_sigtimedwait` and files no wait. Before the mapping it
+/// returned `ERESTARTSYS`, which a handler with `SA_RESTART` restarts.
+#[tokio::test]
+async fn a_signal_that_stops_a_timed_sigtimedwaits_arming_read_ends_it_with_erestartnohand() {
+    use reverie::syscalls::RtSigtimedwait;
+    let set = Box::leak(Box::new(bit(libc::SIGUSR2))) as *mut u64 as usize;
+    let timeout = Box::leak(Box::new(reverie::syscalls::Timespec {
+        tv_sec: 1,
+        tv_nsec: 0,
+    })) as *mut reverie::syscalls::Timespec as usize;
+    let (mut guest, tool) = host_clock_turn_guest();
+    guest.clock_results = VecDeque::from([Err(Errno::ERESTARTSYS)]);
+    let result = tool
+        .handle_rt_sigtimedwait(
+            &mut guest,
+            RtSigtimedwait::new()
+                .with_set(Some(AddrMut::from_raw(set).unwrap()))
+                .with_info(None)
+                .with_timeout(Some(Addr::from_raw(timeout).unwrap()))
+                .with_sigsetsize(8),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(Error::Errno(Errno::ERESTARTNOHAND))),
+        "{result:?}"
+    );
+    assert_eq!(
+        guest.injected,
+        [Sysno::rt_sigprocmask, Sysno::clock_gettime],
+        "the set's probe and the stopped read only"
+    );
+    assert!(guest.clock_results.is_empty());
+    assert!(guest.requests().is_empty(), "no wait is filed");
+    assert!(!guest.thread.stats.syscall_refused);
+}
+
+/// Under `hermit record` with real time, an absolute `clock_nanosleep` waits
+/// on the host clock only on `CLOCK_MONOTONIC` and `CLOCK_REALTIME`, which
+/// have a host deadline. On any other clock it is refused by name, before it
+/// reads a clock or files a sleep (`host_clock_absolute_sleep_refusal`):
+/// here a CPU clock (`CLOCK_PROCESS_CPUTIME_ID`, not Detcore's own under
+/// record), `CLOCK_TAI` and `CLOCK_BOOTTIME`. The reason names the clock, and
+/// this harness's permissive policy gives the guest `ENOSYS` and marks the
+/// call refused. The two clocks with a host deadline still sleep, each here
+/// until a deadline already past, so the filed sleep is granted at once.
+/// Before the refusal, every other clock's absolute value was taken as a
+/// `CLOCK_MONOTONIC` deadline.
+#[tokio::test]
+async fn an_absolute_sleep_under_record_on_a_clock_without_a_host_deadline_is_refused_by_name() {
+    use reverie::syscalls::ClockId;
+    use reverie::syscalls::FromToRaw;
+    let absolute_sleep = |clock: ClockId| {
+        let request_address = Box::leak(Box::new(reverie::syscalls::Timespec {
+            tv_sec: 5,
+            tv_nsec: 0,
+        })) as *mut reverie::syscalls::Timespec as usize;
+        reverie::syscalls::family::NanosleepFamily::ClockNanosleep(
+            reverie::syscalls::ClockNanosleep::new()
+                .with_clockid(clock)
+                .with_flags(libc::TIMER_ABSTIME)
+                .with_req(Addr::from_raw(request_address)),
+        )
+    };
+    let refused = [
+        (
+            ClockId::CLOCK_PROCESS_CPUTIME_ID,
+            "CLOCK_PROCESS_CPUTIME_ID",
+        ),
+        (ClockId::from_raw(libc::CLOCK_TAI as usize), "CLOCK_TAI"),
+        (ClockId::CLOCK_BOOTTIME, "CLOCK_BOOTTIME"),
+    ];
+    for (clock, name) in refused {
+        let reason = crate::syscalls::time::host_clock_absolute_sleep_refusal(clock)
+            .unwrap_or_else(|| panic!("{name}: an absolute sleep is refused"));
+        assert!(reason.contains(name), "{name}: {reason}");
+        let (mut guest, tool) = host_clock_turn_guest();
+        let result = tool
+            .handle_nanosleep_family(&mut guest, absolute_sleep(clock))
+            .await;
+        assert!(
+            matches!(result, Err(Error::Errno(Errno::ENOSYS))),
+            "{name}: {result:?}"
+        );
+        assert!(guest.thread.stats.syscall_refused, "{name}");
+        assert!(
+            !guest.injected.contains(&Sysno::clock_gettime),
+            "{name}: {:?}",
+            guest.injected
+        );
+        assert!(guest.requests().is_empty(), "{name}: no sleep is filed");
+    }
+    let served: [ServedClockReads; 2] = [
+        (
+            ClockId::CLOCK_MONOTONIC,
+            "CLOCK_MONOTONIC",
+            vec![Ok(100_000_000_000)],
+        ),
+        (
+            ClockId::CLOCK_REALTIME,
+            "CLOCK_REALTIME",
+            vec![Ok(1_700_000_000_000_000_000), Ok(100_000_000_000)],
+        ),
+    ];
+    for (clock, name, answers) in served {
+        assert_eq!(
+            crate::syscalls::time::host_clock_absolute_sleep_refusal(clock),
+            None,
+            "{name}"
+        );
+        let (mut guest, tool) = host_clock_turn_guest();
+        guest.clock_results = answers.into_iter().collect();
+        let result = tool
+            .handle_nanosleep_family(&mut guest, absolute_sleep(clock))
+            .await;
+        assert_eq!(result.unwrap(), 0, "{name}");
+        assert!(!guest.thread.stats.syscall_refused, "{name}");
+        assert!(
+            guest.clock_results.is_empty(),
+            "{name}: its clocks were read"
+        );
+        assert_eq!(guest.requests().len(), 1, "{name}: one sleep is filed");
+    }
+}
+
+/// Under `hermit record` with real time, a call that arms a host-clock wait
+/// marks itself with the wait's kind (`ThreadState::in_host_clock_wait`), for
+/// the delivery check of `scheduler::outside_signal_refusal`: a sleep at its
+/// arming read, and a restarted sleep or timed futex wait at the kept host
+/// deadline it resumes with, which takes no read. A restarted sleep with no
+/// host deadline marks nothing, and neither does replay.
+#[tokio::test]
+async fn a_call_that_arms_a_host_clock_wait_is_marked_with_its_kind() {
+    use reverie::syscalls::ClockId;
+
+    use crate::scheduler::expiry_log::ExpiryKind;
+    let request_address = Box::leak(Box::new(reverie::syscalls::Timespec {
+        tv_sec: 5,
+        tv_nsec: 0,
+    })) as *mut reverie::syscalls::Timespec as usize;
+    {
+        let absolute = reverie::syscalls::family::NanosleepFamily::ClockNanosleep(
+            reverie::syscalls::ClockNanosleep::new()
+                .with_clockid(ClockId::CLOCK_MONOTONIC)
+                .with_flags(libc::TIMER_ABSTIME)
+                .with_req(Addr::from_raw(request_address)),
+        );
+        let (mut guest, tool) = host_clock_turn_guest();
+        guest.clock_results = VecDeque::from([Ok(100_000_000_000)]);
+        assert_eq!(guest.thread.in_host_clock_wait, None);
+        let result = tool.handle_nanosleep_family(&mut guest, absolute).await;
+        assert_eq!(result.unwrap(), 0);
+        assert!(guest.clock_results.is_empty(), "the arming read was made");
+        assert_eq!(guest.thread.in_host_clock_wait, Some(ExpiryKind::Sleep));
+    }
+    let relative = reverie::syscalls::family::NanosleepFamily::Nanosleep(
+        reverie::syscalls::Nanosleep::new().with_req(Addr::from_raw(request_address)),
+    );
+    let target = crate::types::LogicalTime::from_nanos(5_000_000_000);
+    for (host_deadline, marked) in [
+        (Some(123_456_789_000), Some(ExpiryKind::Sleep)),
+        (None, None),
+    ] {
+        let (mut guest, tool) = host_clock_turn_guest();
+        let result = tool
+            .resume_nanosleep(&mut guest, relative, target, host_deadline)
+            .await;
+        assert_eq!(result.unwrap(), 0, "{host_deadline:?}");
+        assert_eq!(guest.thread.in_host_clock_wait, marked, "{host_deadline:?}");
+    }
+    {
+        let word: &'static mut u32 = Box::leak(Box::new(7));
+        let timeout_address = Box::leak(Box::new(reverie::syscalls::Timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        })) as *mut reverie::syscalls::Timespec as usize;
+        let call = reverie::syscalls::Futex::new()
+            .with_uaddr(AddrMut::from_raw(word as *mut u32 as usize))
+            .with_futex_op(libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG)
+            .with_val(7)
+            .with_timeout(Addr::from_raw(timeout_address));
+        let (mut guest, tool) = host_clock_turn_guest();
+        let result = tool
+            .handle_futex_blocking(
+                &mut guest,
+                call,
+                7,
+                crate::syscalls::FutexDeadline::Restart(
+                    Some(crate::types::LogicalTime::from_nanos(300_000_000)),
+                    Some(123_456_789_000),
+                ),
+            )
+            .await;
+        assert_eq!(result.unwrap(), 0);
+        assert_eq!(guest.thread.in_host_clock_wait, Some(ExpiryKind::Futex));
+    }
+    {
+        let (mut guest, _) = host_clock_turn_guest();
+        guest.config.replaying = true;
+        let replay = tool(&guest);
+        replay.mark_host_clock_wait(&mut guest, ExpiryKind::Sleep);
+        assert_eq!(
+            guest.thread.in_host_clock_wait, None,
+            "replay marks nothing"
+        );
+    }
+}
+
+/// Under `hermit record`, the delivery check of
+/// `scheduler::outside_signal_refusal` (`Detcore::outside_signal_at_delivery`,
+/// which both signal hooks call first) refuses a copy whose siginfo names a
+/// sender outside the run and passes a copy from inside the run. While the
+/// thread's call is marked as one that armed a host-clock wait, the refusal
+/// names the wait. The next syscall entry clears the mark
+/// (`Detcore::clear_host_clock_wait_mark`, the first thing
+/// `handle_syscall_event` does), so the same outside copy delivered after it
+/// is refused as a delivery outside any wait. Replay and plain runs check
+/// nothing.
+#[tokio::test]
+async fn a_host_clock_wait_mark_ends_at_the_next_syscall_entry() {
+    use reverie::syscalls::ClockId;
+
+    use crate::scheduler::expiry_log::ExpiryKind;
+    use crate::scheduler::outside_signal_refusal::OUTSIDE_DELIVERY_REFUSAL_CODE;
+    use crate::scheduler::outside_signal_refusal::OUTSIDE_SIGNAL_REFUSAL_CODE;
+    // A SIGUSR1 siginfo with this `si_code` and `si_pid`.
+    let siginfo = |code: i32, pid: i32| {
+        let mut info = [0u8; reverie::SIGNAL_INFO_SIZE];
+        info[0..4].copy_from_slice(&libc::SIGUSR1.to_ne_bytes());
+        info[8..12].copy_from_slice(&code.to_ne_bytes());
+        info[16..20].copy_from_slice(&pid.to_ne_bytes());
+        info
+    };
+    let request_address = Box::leak(Box::new(reverie::syscalls::Timespec {
+        tv_sec: 5,
+        tv_nsec: 0,
+    })) as *mut reverie::syscalls::Timespec as usize;
+    let absolute = reverie::syscalls::family::NanosleepFamily::ClockNanosleep(
+        reverie::syscalls::ClockNanosleep::new()
+            .with_clockid(ClockId::CLOCK_MONOTONIC)
+            .with_flags(libc::TIMER_ABSTIME)
+            .with_req(Addr::from_raw(request_address)),
+    );
+    let (mut guest, tool) = host_clock_turn_guest();
+    guest.clock_results = VecDeque::from([Ok(100_000_000_000)]);
+    let result = tool.handle_nanosleep_family(&mut guest, absolute).await;
+    assert_eq!(result.unwrap(), 0);
+    assert_eq!(guest.thread.in_host_clock_wait, Some(ExpiryKind::Sleep));
+    // From the tracer, the container namespace's init: inside the run.
+    guest.signal_info = Some(siginfo(libc::SI_TKILL, 1));
+    assert_eq!(
+        <Detcore>::outside_signal_at_delivery(&guest, libc::SIGUSR1),
+        None,
+        "a copy from inside the run"
+    );
+    // A `kill` from outside the run's PID namespace.
+    guest.signal_info = Some(siginfo(libc::SI_USER, 0));
+    let refusal = <Detcore>::outside_signal_at_delivery(&guest, libc::SIGUSR1)
+        .expect("an outside copy at the return of the marked call is refused");
+    for part in [OUTSIDE_SIGNAL_REFUSAL_CODE, "SIGUSR1 (10)", "Sleep wait"] {
+        assert!(refusal.contains(part), "{part:?} in {refusal}");
+    }
+    <Detcore>::clear_host_clock_wait_mark(&mut guest);
+    assert_eq!(guest.thread.in_host_clock_wait, None);
+    let anywhere = <Detcore>::outside_signal_at_delivery(&guest, libc::SIGUSR1)
+        .expect("an outside copy outside any host-clock wait is refused too");
+    assert!(
+        anywhere.contains(OUTSIDE_DELIVERY_REFUSAL_CODE)
+            && anywhere.contains("outside any recorded host-clock wait")
+            && !anywhere.contains("Sleep wait"),
+        "after the next syscall entry no host-clock wait is named: {anywhere}"
+    );
+    guest.signal_info = Some(siginfo(libc::SI_TKILL, 1));
+    assert_eq!(
+        <Detcore>::outside_signal_at_delivery(&guest, libc::SIGUSR1),
+        None,
+        "a copy from inside the run, outside any wait"
+    );
+    // Replay, and a plain run, check nothing.
+    guest.signal_info = Some(siginfo(libc::SI_USER, 0));
+    guest.config.replaying = true;
+    assert_eq!(
+        <Detcore>::outside_signal_at_delivery(&guest, libc::SIGUSR1),
+        None,
+        "replay"
+    );
+    guest.config.replaying = false;
+    guest.config.recordreplay_modes = false;
+    assert_eq!(
+        <Detcore>::outside_signal_at_delivery(&guest, libc::SIGUSR1),
+        None,
+        "a plain run"
+    );
+}
+
+/// Under `hermit record` with real time, a POSIX timer created on `CLOCK_TAI`
+/// or `CLOCK_REALTIME_ALARM` keeps that clock (`posix_timer_clock`), and an
+/// absolute arming of it is refused by name, before it reads a clock or arms
+/// anything (`host_clock_absolute_arming_refusal`): its expiration has no
+/// conversion to the host's `CLOCK_MONOTONIC`. The reason names the clock,
+/// and this harness's permissive policy gives the guest `ENOSYS` and marks
+/// the call refused. A relative arming of the same timer is served: one
+/// recorded monotonic read, and a host deadline that read plus the value.
+/// Before the refusal, such a timer counted down as a `CLOCK_MONOTONIC` one,
+/// and an absolute arming took a realtime-sized value as a monotonic
+/// deadline, so it never fired.
+#[tokio::test]
+async fn an_absolute_arming_under_record_of_a_tai_or_alarm_timer_is_refused_by_name() {
+    use reverie::syscalls::ClockId;
+    use reverie::syscalls::FromToRaw;
+
+    use crate::tool_local::PosixTimerClock;
+    let arming = |id: i32, flags: i32, seconds: libc::time_t| {
+        let value = Box::leak(Box::new(libc::itimerspec {
+            it_interval: libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+            it_value: libc::timespec {
+                tv_sec: seconds,
+                tv_nsec: 0,
+            },
+        })) as *mut libc::itimerspec as usize;
+        reverie::syscalls::TimerSettime::new()
+            .with_timerid(id)
+            .with_flags(flags)
+            .with_new_value(Addr::from_raw(value))
+    };
+    for (raw, name) in [
+        (libc::CLOCK_TAI, "CLOCK_TAI"),
+        (libc::CLOCK_REALTIME_ALARM, "CLOCK_REALTIME_ALARM"),
+    ] {
+        let clock = crate::syscalls::time::posix_timer_clock(ClockId::from_raw(raw as usize));
+        assert_eq!(
+            clock,
+            PosixTimerClock::NoAbsoluteHostDeadline(raw),
+            "{name}"
+        );
+        let reason = crate::syscalls::time::host_clock_absolute_arming_refusal(true, clock)
+            .unwrap_or_else(|| panic!("{name}: an absolute arming is refused"));
+        assert!(reason.contains(name), "{name}: {reason}");
+        assert_eq!(
+            crate::syscalls::time::host_clock_absolute_arming_refusal(false, clock),
+            None,
+            "{name}: a relative arming is served"
+        );
+
+        let (mut guest, tool) = host_clock_turn_guest();
+        let id = guest.thread.posix_timers.lock().unwrap().create(
+            Some(libc::SIGUSR1),
+            None,
+            None,
+            None,
+            clock,
+        );
+        let result = tool
+            .handle_timer_settime(&mut guest, arming(id, libc::TIMER_ABSTIME, 2_000_000_000))
+            .await;
+        assert!(
+            matches!(result, Err(Error::Errno(Errno::ENOSYS))),
+            "{name}: {result:?}"
+        );
+        assert!(guest.thread.stats.syscall_refused, "{name}");
+        assert!(
+            !guest.injected.contains(&Sysno::clock_gettime),
+            "{name}: {:?}",
+            guest.injected
+        );
+        assert!(
+            !guest
+                .rpcs()
+                .iter()
+                .any(|rpc| matches!(rpc, GlobalRequest::RegisterPosixTimer(..))),
+            "{name}: nothing is armed"
+        );
+
+        let (mut guest, tool) = host_clock_turn_guest();
+        let id = guest.thread.posix_timers.lock().unwrap().create(
+            Some(libc::SIGUSR1),
+            None,
+            None,
+            None,
+            clock,
+        );
+        guest.clock_results = VecDeque::from([Ok(100_000_000_000)]);
+        let result = tool
+            .handle_timer_settime(&mut guest, arming(id, 0, 5))
+            .await;
+        assert_eq!(result.unwrap(), 0, "{name}");
+        assert!(!guest.thread.stats.syscall_refused, "{name}");
+        assert!(
+            guest.clock_results.is_empty(),
+            "{name}: one host clock read"
+        );
+        let rpcs = guest.rpcs();
+        assert!(
+            rpcs.iter().any(|rpc| matches!(
+                rpc,
+                GlobalRequest::RegisterPosixTimer(_, _, timer, _, _, _, Some(host))
+                    if *timer == id && *host == 105_000_000_000
+            )),
+            "{name}: armed on the host clock: {rpcs:?}"
+        );
+    }
 }
 
 /// D50 reader 2, the retry loop under `retry_nonblocking_syscall_with_timeout`
@@ -1283,12 +2406,11 @@ async fn under_the_gate_a_restartable_poll_ends_where_it_would_block_only_for_a_
             .with_fd(3)
             .with_buf(AddrMut::from_raw(guest.stack))
             .with_len(8);
-        let result = crate::syscalls::helpers::retry_nonblocking_syscall::<
-            crate::record_or_replay::NoopTool,
-            _,
-            _,
-        >(&mut guest, read, poll, None)
-        .await;
+        let result =
+            crate::syscalls::helpers::retry_nonblocking_syscall::<crate::SeededMode, _, _>(
+                &mut guest, read, poll, None,
+            )
+            .await;
         assert_eq!(guest.thread.wait_signal_end, row.end, "{}", row.name);
         if row.end.is_some() {
             assert!(
@@ -2031,11 +3153,9 @@ async fn with_the_gate_off_a_restartable_poll_keeps_today_s_path() {
         .with_fd(3)
         .with_buf(AddrMut::from_raw(guest.stack))
         .with_len(8);
-    let result = crate::syscalls::helpers::retry_nonblocking_syscall::<
-        crate::record_or_replay::NoopTool,
-        _,
-        _,
-    >(&mut guest, read, poll, None)
+    let result = crate::syscalls::helpers::retry_nonblocking_syscall::<crate::SeededMode, _, _>(
+        &mut guest, read, poll, None,
+    )
     .await;
     assert_eq!(result.unwrap(), 4);
     assert_eq!(guest.thread.wait_signal_end, None);

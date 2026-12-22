@@ -32,6 +32,9 @@ mod first_instruction_cpuid;
 #[path = "common/chosen_input_memory.rs"]
 mod chosen_input_memory;
 
+#[path = "common/relaxed_threads.rs"]
+mod relaxed_threads;
+
 #[path = "common/chosen_terminal.rs"]
 mod chosen_terminal;
 
@@ -191,6 +194,8 @@ static MINIMAL_ENV_IDENTITY_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static LITEINST_INERT_RUNTIME: OnceLock<PathBuf> = OnceLock::new();
 static EXEC_CLOCK_CONTINUITY_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PRCTL_SET_PTRACER_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static PROC_SELF_MEM_WRITE_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static PROC_MEM_EXEC_IMAGE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static TIMED_WAIT_SPREAD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static HB_TWO_THREADS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static FIFO_PEER_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -267,6 +272,7 @@ static KILL_MULTITHREADED_PROCESS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PROCESS_SIGNAL_RECEIVER_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static REALTIME_SIGNALS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SIGSUSPEND_SIGNAL_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static RELEASE_BARRIER_HOLD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PIPE_READ_SIGNAL_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static BACKEND_SIGNAL_WAITS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHILD_EXIT_SIGCHLD_WAKE_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -321,11 +327,14 @@ static BIND_EPHEMERAL_AFTER_LOOPBACK_CLOSE_GUEST: OnceLock<PathBuf> = OnceLock::
 static BIND_EPHEMERAL_RETRY_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SCM_RIGHTS_EXITED_RECEIVER_PORT_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SCM_RIGHTS_OVERLAPPING_RECEIPT_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static RECEIVED_PREQUEUED_NO_ROOM_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static RECEIVED_PREQUEUED_NO_RECEIVE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CPUINFO_MATCHES_CPUID_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLOCK_ID_VALIDATION_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CPU_TIME_CLOCKS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static YIELD_BESIDE_COMPUTE_NOLIBC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PROC_CPU_TIMES_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static PROC_STAT_STARTTIME_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CPUID_TABLE_DUMP_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static DATAGRAM_READ_SHUTDOWN_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PRIVATE_DEV_SHM_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -1004,6 +1013,58 @@ fn prctl_set_ptracer_guest() -> &'static Path {
     })
 }
 
+fn proc_self_mem_write_guest() -> &'static Path {
+    PROC_SELF_MEM_WRITE_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("proc-self-mem-write");
+        fs::create_dir_all(&build_root)
+            .expect("failed to create proc-self-mem-write guest directory");
+        let guest = build_root.join("proc_self_mem_write");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror"])
+            .arg(repository.join("tests/c/proc_self_mem_write.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile proc-self-mem-write guest");
+        assert!(
+            output.status.success(),
+            "proc-self-mem-write guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+fn proc_mem_exec_image_guest() -> &'static Path {
+    PROC_MEM_EXEC_IMAGE_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("proc-mem-exec-image");
+        fs::create_dir_all(&build_root)
+            .expect("failed to create proc-mem-exec-image guest directory");
+        let guest = build_root.join("proc_mem_exec_image");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror", "-pthread"])
+            .arg(repository.join("tests/c/proc_mem_exec_image.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile proc-mem-exec-image guest");
+        assert!(
+            output.status.success(),
+            "proc-mem-exec-image guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
 fn binder_fd_passing_guest() -> &'static Path {
     BINDER_FD_PASSING_GUEST.get_or_init(|| {
         let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1387,7 +1448,34 @@ fn poll_timeout_vs_spinner_guest() -> &'static Path {
 }
 
 static SIGKILL_CROSS_PROCESS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static PAUSE_CROSS_TASK_SIGNAL_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static KILL_CHILD_AND_WAIT_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+fn pause_cross_task_signal_guest() -> &'static Path {
+    PAUSE_CROSS_TASK_SIGNAL_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("pause-cross-task-signal");
+        fs::create_dir_all(&build_root)
+            .expect("failed to create pause-cross-task-signal guest directory");
+        let guest = build_root.join("pause_cross_task_signal");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror", "-pthread"])
+            .arg(repository.join("tests/c/pause_cross_task_signal.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile pause-cross-task-signal guest");
+        assert!(
+            output.status.success(),
+            "pause-cross-task-signal guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
 
 fn kill_child_and_wait_guest() -> &'static Path {
     KILL_CHILD_AND_WAIT_GUEST.get_or_init(|| {
@@ -1464,6 +1552,34 @@ fn cross_process_signal_admission_guest() -> &'static Path {
         assert!(
             output.status.success(),
             "cross-process-signal-admission guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+static NANOSLEEP_GUEST_SEND_DUE_TIME_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+fn nanosleep_guest_send_due_time_guest() -> &'static Path {
+    NANOSLEEP_GUEST_SEND_DUE_TIME_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("nanosleep-guest-send-due-time");
+        fs::create_dir_all(&build_root)
+            .expect("failed to create nanosleep-guest-send-due-time guest directory");
+        let guest = build_root.join("nanosleep_guest_send_due_time");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror", "-pthread"])
+            .arg(repository.join("tests/c/nanosleep_guest_send_due_time.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile nanosleep-guest-send-due-time guest");
+        assert!(
+            output.status.success(),
+            "nanosleep-guest-send-due-time guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -1787,6 +1903,32 @@ fn realtime_signals_guest() -> &'static Path {
         assert!(
             output.status.success(),
             "realtime-signals guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+fn release_barrier_hold_guest() -> &'static Path {
+    RELEASE_BARRIER_HOLD_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("release-barrier-hold");
+        fs::create_dir_all(&build_root)
+            .expect("failed to create release-barrier-hold guest directory");
+        let guest = build_root.join("release_barrier_hold");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror", "-pthread"])
+            .arg(repository.join("tests/c/release_barrier_hold.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile release-barrier-hold guest");
+        assert!(
+            output.status.success(),
+            "release-barrier-hold guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -2564,7 +2706,7 @@ fn cpu_profile_v3_qualification() -> Result<(), String> {
     }
 }
 
-/// The JSON form of the same verdict: one schema-1 object whose
+/// The JSON form of the same verdict: one schema-2 object whose
 /// `qualified` field and refusal agree with the text form's exit status
 /// on every profile, so a consumer need not parse prose.
 #[test]
@@ -2589,7 +2731,8 @@ fn host_capabilities_cpu_profile_json_verdict_matches_exit_status() {
                     String::from_utf8_lossy(&output.stdout)
                 )
             });
-        assert_eq!(verdict["schema"], 1, "{profile}: {verdict}");
+        assert_eq!(verdict["schema"], 2, "{profile}: {verdict}");
+        assert!(verdict["hypervisor"].is_boolean(), "{profile}: {verdict}");
         assert_eq!(verdict["profile"], profile, "{profile}: {verdict}");
         let mut keys: Vec<&str> = verdict
             .as_object()
@@ -2600,7 +2743,14 @@ fn host_capabilities_cpu_profile_json_verdict_matches_exit_status() {
         keys.sort_unstable();
         assert_eq!(
             keys,
-            ["probe", "profile", "qualified", "refusal", "schema"],
+            [
+                "hypervisor",
+                "probe",
+                "profile",
+                "qualified",
+                "refusal",
+                "schema"
+            ],
             "{profile}: {verdict}"
         );
         match output.status.code() {
@@ -2694,10 +2844,18 @@ fn host_capabilities_cpu_profile_json_refusal_exits_122_under_xcr0_seam() {
     keys.sort_unstable();
     assert_eq!(
         keys,
-        ["probe", "profile", "qualified", "refusal", "schema"],
+        [
+            "hypervisor",
+            "probe",
+            "profile",
+            "qualified",
+            "refusal",
+            "schema"
+        ],
         "{verdict}"
     );
-    assert_eq!(verdict["schema"], 1, "{verdict}");
+    assert_eq!(verdict["schema"], 2, "{verdict}");
+    assert!(verdict["hypervisor"].is_boolean(), "{verdict}");
     assert_eq!(verdict["profile"], "x86-64-v3", "{verdict}");
     assert_eq!(verdict["qualified"], false, "{verdict}");
     assert_eq!(verdict["probe"], serde_json::Value::Null, "{verdict}");
@@ -2824,19 +2982,34 @@ fn v3_run_or_refusal_with<T>(
                     log.contains("--cpu-profile x86-64-v3 refused:"),
                     "exit 122 without the profile's refusal:\nstdout:\n{stdout}\nstderr:\n{log}"
                 );
+                // The skip decision classifies THIS attempt's refusal,
+                // through the same actual-attempt parser the harness
+                // skip paths use - never a later recheck's reason. A
+                // non-host-fact attempt (a calibration that did not
+                // finish) must not become a skip because a separate
+                // qualification() call happens to return a host fact
+                // (the attempt-vs-recheck case).
+                let attempt_refusal = hermit_test::host_fact_v3::host_fact_refusal(status, &log);
+                let attempt_reason = log
+                    .split_once("--cpu-profile x86-64-v3 refused: ")
+                    .map_or("", |(_, reason)| reason.trim_end());
                 match qualification() {
                     Err(reason) if refusals.required => panic!(
                         "HERMIT_TEST_REQUIRE_CPU_PROFILE_V3=1 but the host does not qualify: \
                          {reason}\nstderr:\n{log}"
                     ),
-                    Err(reason) => {
+                    Err(_recheck) if attempt_refusal.is_some() => {
                         record_test_skip_to(
                             refusals.skip_file.as_deref(),
                             test,
-                            &v3_skip_reason(&reason),
+                            &v3_skip_reason(attempt_refusal.expect("checked above")),
                         );
                         return None;
                     }
+                    Err(recheck) => panic!(
+                        "the attempt's v3 refusal is not a host fact, so it is \
+                         never a skip: {attempt_reason} (recheck: {recheck})\nstderr:\n{log}"
+                    ),
                     Ok(()) if !retry => continue,
                     Ok(()) => panic!(
                         "a qualifying host refused v3 twice:\nstdout:\n{stdout}\nstderr:\n{log}"
@@ -4774,8 +4947,14 @@ fn kvm_getppid_loop_guest() -> &'static Path {
 
 /// Runs Hermit with `args` under ptrace, following every thread and child,
 /// and counts the host system calls they enter, as `strace -f -c` does.
-/// Returns the count and Hermit's exit status. The test process must have no
-/// other children while this runs: it waits for any traced task.
+/// Returns the count and Hermit's exit status. It waits for any traced task of
+/// its own thread only (`__WNOTHREAD`): a wait for any child without that flag
+/// also reaps the children of the test process's other threads, which run
+/// other tests, and one such reap ended this loop before its root exited. The
+/// calling thread must have no other child while it runs: a wait for any child
+/// with `__WNOTHREAD` still reaps any child of the calling thread, a zombie an
+/// earlier test left on that thread included, and the loop counts every exit
+/// it sees as one of its own tasks.
 fn count_hermit_host_syscalls(args: &[&str]) -> (u64, i32) {
     use std::collections::HashMap;
     use std::collections::HashSet;
@@ -4807,7 +4986,9 @@ fn count_hermit_host_syscalls(args: &[&str]) -> (u64, i32) {
     let child = command.spawn().expect("failed to start traced hermit");
     let root = Pid::from_raw(child.id() as i32);
     // The exec reports a SIGTRAP stop; set the options from there.
-    match waitpid(root, Some(WaitPidFlag::__WALL)).expect("wait for traced exec") {
+    match waitpid(root, Some(WaitPidFlag::__WALL | WaitPidFlag::__WNOTHREAD))
+        .expect("wait for traced exec")
+    {
         WaitStatus::Stopped(_, Signal::SIGTRAP) => {}
         other => panic!("traced hermit did not stop at exec: {other:?}"),
     }
@@ -4832,7 +5013,10 @@ fn count_hermit_host_syscalls(args: &[&str]) -> (u64, i32) {
     let mut root_status = None;
     let mut live = 1usize;
     while live > 0 {
-        let status = match waitpid(Pid::from_raw(-1), Some(WaitPidFlag::__WALL)) {
+        let status = match waitpid(
+            Pid::from_raw(-1),
+            Some(WaitPidFlag::__WALL | WaitPidFlag::__WNOTHREAD),
+        ) {
             Ok(status) => status,
             Err(nix::errno::Errno::ECHILD) => break,
             Err(error) => panic!("wait for traced task: {error}"),
@@ -5282,21 +5466,21 @@ fn kvm_pinned_root_arguments_are_exact_and_fail_closed() {
         parser_args.map(OsStr::new)
     );
 
-    let strace_args = [
+    let mut non_run = Command::new(env!("CARGO_BIN_EXE_hermit"));
+    let non_run_args = [
         "--backend",
         "sabre",
         "--log",
         "info",
-        "strace",
-        "--",
-        "/bin/true",
+        "log-diff",
+        "/dev/null",
+        "/dev/null",
     ];
-    let mut strace = Command::new(env!("CARGO_BIN_EXE_hermit"));
-    append_hermit_args_with_execution_root(&mut strace, &strace_args, Some(OsStr::new("/test")))
-        .expect("strace does not accept the run execution-root options");
+    append_hermit_args_with_execution_root(&mut non_run, &non_run_args, Some(OsStr::new("/test")))
+        .expect("a non-run command behind global options should stay untouched");
     assert_eq!(
-        strace.get_args().collect::<Vec<_>>(),
-        strace_args.map(OsStr::new)
+        non_run.get_args().collect::<Vec<_>>(),
+        non_run_args.map(OsStr::new)
     );
 
     for args in [
@@ -6062,6 +6246,486 @@ fn run_uses_readonly_proc_after_permission_denial() {
     assert_readonly_proc_run(false);
 }
 
+/// The guest's run of tests/c/proc_self_mem_write.c under the ptrace backend,
+/// on the read-only /proc fallback (`readonly`, the shape of hosts whose
+/// visible procfs is read-only) or on a writable /proc.
+fn proc_self_mem_write_run(readonly: bool) -> (Output, Vec<String>) {
+    let program = proc_self_mem_write_guest()
+        .to_str()
+        .expect("proc-self-mem-write guest path should be UTF-8")
+        .to_owned();
+    // On Linux the guest succeeds: checked natively first, so a failure
+    // under Hermit is Hermit's.
+    let native = Command::new(&program)
+        .output()
+        .expect("failed to run the proc-self-mem-write guest natively");
+    assert!(
+        native.status.success() && stdout(&native).starts_with("proc-self-mem: ok"),
+        "native run failed: {native:?}"
+    );
+    let args: Vec<String> = [
+        "--backend=ptrace",
+        "run",
+        // Local networking would require another flags-zero mount for sysfs.
+        "--network=host",
+        "--max-timeslice=disabled",
+        // x86-64-v2 beside --no-virtualize-cpuid: see assert_readonly_proc_run.
+        "--no-virtualize-cpuid",
+        "--cpu-profile=x86-64-v2",
+        "--",
+        program.as_str(),
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut command = if readonly {
+        readonly_proc_command(&argv)
+    } else {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hermit"));
+        append_hermit_args_using_outer_mount(&mut command, &argv);
+        command
+    };
+    (hermit_test::hermit_output("hermit run", &mut command), args)
+}
+
+/// rr's syscall_bp on the read-only /proc fallback: a guest opens its own
+/// /proc/self/mem read-write and writes through a read-only page. Linux allows
+/// both (fs/proc/base.c: mem_open asks PTRACE_MODE_ATTACH of the caller over
+/// itself; mem_rw writes with FOLL_FORCE), so Hermit must too, without making
+/// /proc writable. The read-only warning is required exactly once, so the test
+/// cannot pass on a writable /proc by accident.
+#[test]
+fn readonly_proc_lets_a_guest_write_its_own_memory_through_proc_self_mem() {
+    if let Some(reason) = readonly_proc::proc_mem_writes_unforced() {
+        record_test_skip(
+            "readonly_proc_lets_a_guest_write_its_own_memory_through_proc_self_mem",
+            &reason,
+        );
+        return;
+    }
+    let _guard = hermit_run_guard();
+    let (output, args) = proc_self_mem_write_run(true);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    assert_eq!(
+        stderr(&output)
+            .matches(hermit::proc_mount::READONLY_WARNING.trim())
+            .count(),
+        1,
+        "the run must be on the read-only /proc fallback: {output:?}"
+    );
+    assert_success(&output, &argv);
+    assert!(
+        stdout(&output).starts_with("proc-self-mem: ok"),
+        "the guest's own-memory write failed under Hermit: {output:?}"
+    );
+}
+
+/// The same guest on a writable /proc: the control that shows the guest and
+/// the harness are right, so the read-only test's failure is the fallback's.
+#[test]
+fn writable_proc_lets_a_guest_write_its_own_memory_through_proc_self_mem() {
+    if let Some(reason) = readonly_proc::proc_mem_writes_unforced() {
+        record_test_skip(
+            "writable_proc_lets_a_guest_write_its_own_memory_through_proc_self_mem",
+            &reason,
+        );
+        return;
+    }
+    let _guard = hermit_run_guard();
+    let (output, args) = proc_self_mem_write_run(false);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    assert_eq!(
+        stderr(&output)
+            .matches(hermit::proc_mount::READONLY_WARNING.trim())
+            .count(),
+        0,
+        "the control must run on a writable /proc: {output:?}"
+    );
+    assert_success(&output, &argv);
+    assert!(
+        stdout(&output).starts_with("proc-self-mem: ok"),
+        "the guest's own-memory write failed under Hermit on a writable /proc: {output:?}"
+    );
+}
+
+/// The same guest recorded and replayed on the read-only /proc fallback, with
+/// the strict log comparison: the recording serves the guest's writes to its
+/// own memory, and the replay performs each again from the replay's own guest
+/// state (they are effects inside the guest, not recorded results), so the
+/// replay matches the recording. A replay that skipped them would not: the
+/// guest checks every byte it wrote, and prints where it stops.
+#[test]
+fn readonly_proc_record_replay_serves_a_guests_writes_to_its_own_memory() {
+    if let Some(reason) = readonly_proc::proc_mem_writes_unforced() {
+        record_test_skip(
+            "readonly_proc_record_replay_serves_a_guests_writes_to_its_own_memory",
+            &reason,
+        );
+        return;
+    }
+    let _guard = hermit_run_guard();
+    let program = proc_self_mem_write_guest()
+        .to_str()
+        .expect("proc-self-mem-write guest path should be UTF-8");
+    // Local networking would require another flags-zero mount for sysfs.
+    let args = [
+        "record",
+        "--network=host",
+        "--verify",
+        "--verify-strict",
+        "--",
+        program,
+    ];
+    let output = hermit_test::hermit_output("hermit record", &mut readonly_proc_command(&args));
+    assert_success(&output, &args);
+    let stderr = stderr(&output);
+    assert!(
+        stderr.contains("Success: replay matched recording."),
+        "replay must match the recording: {output:?}"
+    );
+    let (recording, replay) = stderr
+        .split_once(":: Replaying...")
+        .expect("replay started");
+    for (stage, diagnostic) in [("recording", recording), ("replay", replay)] {
+        assert_eq!(
+            diagnostic
+                .matches(hermit::proc_mount::READONLY_WARNING.trim())
+                .count(),
+            1,
+            "the {stage} must run on the read-only /proc fallback: {stderr}"
+        );
+    }
+    assert!(
+        !stderr.contains("/proc mem writes on a read-only /proc"),
+        "a recording and its replay on one host decide alike: {stderr}"
+    );
+    assert!(
+        stdout(&output).starts_with("proc-self-mem: ok"),
+        "the guest's own-memory writes failed under record and replay: {output:?}"
+    );
+}
+
+/// The one result line tests/c/proc_mem_exec_image.c prints for `scenario`:
+/// the new image's write through a /proc mem file of its opener's old image.
+fn proc_mem_exec_image_line<'a>(output: &'a str, scenario: &str) -> Option<&'a str> {
+    let prefix = format!("proc-mem-exec: {scenario} rc=");
+    let mut lines = output.lines().filter(|line| line.starts_with(&prefix));
+    let line = lines.next();
+    assert!(
+        lines.next().is_none(),
+        "scenario {scenario} printed more than one result: {output}"
+    );
+    line
+}
+
+/// tests/c/proc_mem_exec_image.c's `scenario` (s1 to s5), natively first and
+/// then under ptrace on the read-only /proc fallback, with `extra` run flags.
+/// In s1 to s3 and s5, natively the write moves nothing and returns 0: the file
+/// names its opener's old image, which nothing uses after the exec (fs/proc/base.c:
+/// proc_mem_open pins the mm struct, and mem_rw's mmget_not_zero fails). In s4,
+/// which makes no exec, the opener's forked child writes zero bytes through the
+/// inherited file, and mem_rw's loop never runs, so it returns 0. So a failure
+/// under Hermit is Hermit's.
+fn proc_mem_exec_image_run(scenario: &str, extra: &[&str]) -> (Output, Vec<String>) {
+    let program = proc_mem_exec_image_native(scenario);
+    let mut args: Vec<String> = [
+        "--backend=ptrace",
+        "run",
+        // Local networking would require another flags-zero mount for sysfs.
+        "--network=host",
+        "--max-timeslice=disabled",
+        // x86-64-v2 beside --no-virtualize-cpuid: see assert_readonly_proc_run.
+        "--no-virtualize-cpuid",
+        "--cpu-profile=x86-64-v2",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    args.extend(extra.iter().map(|s| s.to_string()));
+    args.extend(["--".to_string(), program, scenario.to_string()]);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut command = readonly_proc_command(&argv);
+    (hermit_test::hermit_output("hermit run", &mut command), args)
+}
+
+/// The native leg of a tests/c/proc_mem_exec_image.c `scenario`
+/// (`proc_mem_exec_image_run`): the guest must print Linux's result, a return
+/// of 0 with its array unchanged. Returns the guest's path for the Hermit legs.
+fn proc_mem_exec_image_native(scenario: &str) -> String {
+    let program = proc_mem_exec_image_guest()
+        .to_str()
+        .expect("proc-mem-exec-image guest path should be UTF-8")
+        .to_owned();
+    let native = Command::new(&program)
+        .arg(scenario)
+        .output()
+        .expect("failed to run the proc-mem-exec-image guest natively");
+    let native_stdout = stdout(&native);
+    let native_want = format!("proc-mem-exec: {scenario} rc=0 errno=0 unchanged=1");
+    assert!(
+        native.status.success()
+            && proc_mem_exec_image_line(&native_stdout, scenario) == Some(native_want.as_str()),
+        "native run failed: {native:?}"
+    );
+    program
+}
+
+/// The two Hermit legs of a tests/c/proc_mem_exec_image.c scenario, after its
+/// native leg: the new image's write through a /proc mem file of its opener's
+/// old image is refused by name, before anything is written. Fail-closed, the
+/// run ends at the write as a policy refusal and the guest prints no result;
+/// with unsupported operations allowed, the write fails with EIO and the new
+/// image is unchanged. Linux instead moves nothing and returns 0; a refusal is
+/// what Detcore can promise, because it cannot tell whether another process
+/// still shares that old memory.
+fn assert_proc_mem_exec_image_refused(scenario: &str) {
+    let (output, _) = proc_mem_exec_image_run(scenario, &[]);
+    assert_eq!(
+        stderr(&output)
+            .matches(hermit::proc_mount::READONLY_WARNING.trim())
+            .count(),
+        1,
+        "the run must be on the read-only /proc fallback: {output:?}"
+    );
+    assert!(
+        !output.status.success()
+            && stderr(&output).contains("HERMIT_POLICY_REFUSAL class=policy-refusal"),
+        "the refused write must end a fail-closed run as a policy refusal: {output:?}"
+    );
+    assert!(
+        proc_mem_exec_image_line(&stdout(&output), scenario).is_none(),
+        "the refused write must not return to the guest: {output:?}"
+    );
+    let (output, args) = proc_mem_exec_image_run(scenario, &["--allow-unsupported-syscalls"]);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    assert_eq!(
+        stderr(&output)
+            .matches(hermit::proc_mount::READONLY_WARNING.trim())
+            .count(),
+        1,
+        "the run must be on the read-only /proc fallback: {output:?}"
+    );
+    assert_success(&output, &argv);
+    let want = format!("proc-mem-exec: {scenario} rc=-1 errno=EIO unchanged=1");
+    assert_eq!(
+        proc_mem_exec_image_line(&stdout(&output), scenario),
+        Some(want.as_str()),
+        "with unsupported operations allowed the refusal is EIO and moves nothing: {output:?}"
+    );
+}
+
+/// A write through /proc/self/mem that the opener kept across its own exec, on
+/// the read-only /proc fallback: refused by name
+/// (`assert_proc_mem_exec_image_refused`).
+#[test]
+fn readonly_proc_refuses_a_proc_mem_write_kept_across_the_openers_exec() {
+    if let Some(reason) = readonly_proc::proc_mem_writes_unforced() {
+        record_test_skip(
+            "readonly_proc_refuses_a_proc_mem_write_kept_across_the_openers_exec",
+            &reason,
+        );
+        return;
+    }
+    let _guard = hermit_run_guard();
+    assert_proc_mem_exec_image_refused("s1");
+}
+
+/// A write through a /proc/self/mem file that a forked child kept while the
+/// opener exec'd with its own descriptor closed, returned to the new image over
+/// SCM_RIGHTS, on the read-only /proc fallback. The opener's table held no
+/// alias of the file at the exec, and the received descriptor is the same open
+/// file the child sent: refused by name all the same
+/// (`assert_proc_mem_exec_image_refused`).
+#[test]
+fn readonly_proc_refuses_a_proc_mem_write_through_a_file_returned_after_the_openers_exec() {
+    if let Some(reason) = readonly_proc::proc_mem_writes_unforced() {
+        record_test_skip(
+            "readonly_proc_refuses_a_proc_mem_write_through_a_file_returned_after_the_openers_exec",
+            &reason,
+        );
+        return;
+    }
+    let _guard = hermit_run_guard();
+    assert_proc_mem_exec_image_refused("s2");
+}
+
+/// A write through /proc/self/mem that the leader opened and kept while a
+/// second thread of its process, not the leader, exec'd, on the read-only
+/// /proc fallback: the exec gives the process a new image all the same, and
+/// the write is refused by name (`assert_proc_mem_exec_image_refused`).
+#[test]
+fn readonly_proc_refuses_a_proc_mem_write_kept_across_a_threads_exec() {
+    if let Some(reason) = readonly_proc::proc_mem_writes_unforced() {
+        record_test_skip(
+            "readonly_proc_refuses_a_proc_mem_write_kept_across_a_threads_exec",
+            &reason,
+        );
+        return;
+    }
+    let _guard = hermit_run_guard();
+    assert_proc_mem_exec_image_refused("s3");
+}
+
+/// A write through /proc/self/mem that the image a first exec started opened,
+/// and kept across a second exec, on the read-only /proc fallback: the second
+/// exec gives the process a new image too, so the write is refused by name
+/// (`assert_proc_mem_exec_image_refused`). An image serial bumped at a
+/// process's first exec only would serve it into the third image.
+#[test]
+fn readonly_proc_refuses_a_proc_mem_write_opened_after_one_exec_and_kept_across_a_second() {
+    if let Some(reason) = readonly_proc::proc_mem_writes_unforced() {
+        record_test_skip(
+            "readonly_proc_refuses_a_proc_mem_write_opened_after_one_exec_and_kept_across_a_second",
+            &reason,
+        );
+        return;
+    }
+    let _guard = hermit_run_guard();
+    assert_proc_mem_exec_image_refused("s5");
+}
+
+/// The new image's write of s1 to s3 under `hermit record --verify`, on the
+/// read-only /proc fallback. Each scenario's native leg runs first
+/// (`proc_mem_exec_image_native`), so a failure here is Hermit's.
+/// - s1 and s3: a recording always runs fail-closed
+///   (`hermit_cli::metadata::record_or_replay_config` sets
+///   `panic_on_unsupported_syscalls`), so the recording itself ends at the
+///   write as a policy refusal of its pwrite64, the guest prints no result,
+///   and nothing is replayed.
+/// - s2: under record and replay a received descriptor joins only an open
+///   file the receiving table already names (`join_sent_open_file`), and the
+///   opener closed its own before the exec. So the received descriptor is the
+///   kernel's read-only description: the write gets EBADF and moves nothing,
+///   and the recording completes and replays as recorded.
+#[test]
+fn readonly_proc_record_refuses_a_proc_mem_write_into_a_replaced_image() {
+    if let Some(reason) = readonly_proc::proc_mem_writes_unforced() {
+        record_test_skip(
+            "readonly_proc_record_refuses_a_proc_mem_write_into_a_replaced_image",
+            &reason,
+        );
+        return;
+    }
+    let _guard = hermit_run_guard();
+    for scenario in ["s1", "s2", "s3"] {
+        let program = proc_mem_exec_image_native(scenario);
+        // Local networking would require another flags-zero mount for sysfs.
+        let args = [
+            "record",
+            "--network=host",
+            "--verify",
+            "--verify-strict",
+            "--",
+            program.as_str(),
+            scenario,
+        ];
+        let output = hermit_test::hermit_output("hermit record", &mut readonly_proc_command(&args));
+        let stderr = stderr(&output);
+        let readonly_launches = stderr
+            .matches(hermit::proc_mount::READONLY_WARNING.trim())
+            .count();
+        if scenario == "s2" {
+            assert_success(&output, &args);
+            assert!(
+                stderr.contains("Success: replay matched recording."),
+                "{scenario}: the recording must replay as recorded: {output:?}"
+            );
+            assert_eq!(
+                readonly_launches, 2,
+                "{scenario}: the recording and its replay must each run on the read-only /proc \
+                 fallback: {output:?}"
+            );
+            assert_eq!(
+                proc_mem_exec_image_line(&stdout(&output), scenario),
+                Some("proc-mem-exec: s2 rc=-1 errno=EBADF unchanged=1"),
+                "{scenario}: the unjoined received descriptor must refuse the write with EBADF \
+                 and move nothing: {output:?}"
+            );
+            continue;
+        }
+        // The ptrace fail-closed path names the refused call, not the refusal's
+        // reason; the guest's one pwrite64 is the new image's write.
+        assert!(
+            output.status.code() == Some(HERMIT_POLICY_REFUSAL_EXIT)
+                && stderr.contains("HERMIT_POLICY_REFUSAL class=policy-refusal")
+                && stderr.contains("unsupported syscall: pwrite64"),
+            "{scenario}: the recording must end at the write as a policy refusal of its \
+             pwrite64: {output:?}"
+        );
+        assert!(
+            !stderr.contains(":: Replaying..."),
+            "{scenario}: a recording that ended at a refusal is not replayed: {output:?}"
+        );
+        assert_eq!(
+            readonly_launches, 1,
+            "{scenario}: the recording must run on the read-only /proc fallback: {output:?}"
+        );
+        assert!(
+            proc_mem_exec_image_line(&stdout(&output), scenario).is_none(),
+            "{scenario}: the refused write must not return to the guest: {output:?}"
+        );
+    }
+}
+
+/// A zero-length write through a /proc/self/mem file a forked child inherited,
+/// on the read-only /proc fallback. Linux returns 0 before it touches any
+/// memory, and so does Detcore: the zero-length, offset and flag checks come
+/// before the refusal of another process's write. In both Hermit legs the
+/// child's result is exactly its native one.
+#[test]
+fn readonly_proc_returns_zero_for_another_processs_zero_length_proc_mem_write() {
+    if let Some(reason) = readonly_proc::proc_mem_writes_unforced() {
+        record_test_skip(
+            "readonly_proc_returns_zero_for_another_processs_zero_length_proc_mem_write",
+            &reason,
+        );
+        return;
+    }
+    let _guard = hermit_run_guard();
+    let want = "proc-mem-exec: s4 rc=0 errno=0 unchanged=1";
+    for extra in [&[][..], &["--allow-unsupported-syscalls"][..]] {
+        let (output, args) = proc_mem_exec_image_run("s4", extra);
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert_eq!(
+            stderr(&output)
+                .matches(hermit::proc_mount::READONLY_WARNING.trim())
+                .count(),
+            1,
+            "the run must be on the read-only /proc fallback: {output:?}"
+        );
+        assert_success(&output, &argv);
+        assert_eq!(
+            proc_mem_exec_image_line(&stdout(&output), "s4"),
+            Some(want),
+            "a zero-length write returns 0 as natively ({extra:?}): {output:?}"
+        );
+    }
+}
+
+/// The skip these tests take: only a host that does not force a process's
+/// writes to its own /proc/<pid>/mem skips them. A probe that failed fails
+/// them, by the probe's own description, so a broken probe cannot turn them
+/// into skips on every host.
+#[test]
+fn a_failed_proc_mem_probe_fails_by_name_and_only_an_unforced_host_skips() {
+    use detcore_model::proc_mem::ProcMemForce;
+    assert_eq!(readonly_proc::unforced_skip(ProcMemForce::Always), None);
+    assert!(readonly_proc::unforced_skip(ProcMemForce::NotForced).is_some());
+    for force in [
+        ProcMemForce::ProbeFailed("the open of /proc/self/mem failed: EROFS".to_owned()),
+        ProcMemForce::NotProbed,
+    ] {
+        let label = force.describe();
+        let outcome = std::panic::catch_unwind(|| readonly_proc::unforced_skip(force));
+        assert!(
+            outcome.is_err(),
+            "a probe that did not decide ({label}) must fail the test by name, not skip it: \
+             {outcome:?}"
+        );
+    }
+}
+
 #[test]
 fn run_verify_uses_readonly_proc_after_permission_denial() {
     let _guard = hermit_run_guard();
@@ -6128,6 +6792,126 @@ fn record_replay_reads_procfs_files_through_a_symbolic_link() {
     );
     assert!(text.contains("pty_slave            /dev/pts"), "{text}");
     assert!(!text.contains("usbserial"), "{text}");
+}
+
+/// `tests/c/record_periodic_host_timer.c`, built once per test process.
+fn record_periodic_host_timer_guest() -> &'static Path {
+    static GUEST: OnceLock<PathBuf> = OnceLock::new();
+    GUEST.get_or_init(|| compile_c_guest("record_periodic_host_timer"))
+}
+
+/// A periodic POSIX timer's expirations replay as they were recorded: under
+/// record the timer fires on the host clock, and replay takes each logged
+/// expiration with the step count record logged, so the timer's state after
+/// each one, and every value the guest reads from it (`timer_gettime`'s
+/// remaining time, `timer_getoverrun`), is the recorded one. `--verify`
+/// compares the replay's output and log with the recording's.
+///
+/// Firing k (from 0) must also print an `elapsed_ms` of at least 10 (k + 1):
+/// the guest reads its start before `timer_settime`, firing k comes no
+/// earlier than the timer's (k + 1)th expiry 10 ms apart, and the guest's
+/// truncation never prints less than the whole milliseconds that passed, so
+/// the bound holds on Linux and on record's host clock. A timer fired on
+/// virtual time instead, which the scheduler reaches at once when nothing
+/// can run, prints about 0 and fails it.
+#[test]
+fn record_verify_replays_a_periodic_host_timer_as_recorded() {
+    let _guard = hermit_run_guard();
+    let guest = record_periodic_host_timer_guest()
+        .to_str()
+        .expect("the guest's path is UTF-8");
+    let args = ["record", "--verify", "--", guest];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert!(
+        stderr(&output).contains("Success: replay matched recording."),
+        "replay must match the recording: {output:?}"
+    );
+    let text = stdout(&output);
+    for firing in 0..5 {
+        assert!(
+            text.contains(&format!("firing {firing}: signal=14 ")),
+            "missing firing {firing}: {text}"
+        );
+        let prefix = format!("firing {firing}: ");
+        let elapsed_ms: i64 = text
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix.as_str()))
+            .and_then(|rest| {
+                rest.split(' ')
+                    .find_map(|word| word.strip_prefix("elapsed_ms="))
+            })
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| panic!("firing {firing} printed no elapsed_ms: {text}"));
+        assert!(
+            elapsed_ms >= 10 * (firing + 1),
+            "firing {firing} came {elapsed_ms} ms after the start, before its expiry: {text}"
+        );
+    }
+}
+
+/// `tests/c/record_late_dequeue_overrun.c`, built once per test process.
+fn record_late_dequeue_overrun_guest() -> &'static Path {
+    static GUEST: OnceLock<PathBuf> = OnceLock::new();
+    GUEST.get_or_init(|| compile_c_guest("record_late_dequeue_overrun"))
+}
+
+/// The first overrun the late-dequeue guest printed, and whether its second
+/// signal came no earlier than the re-armed expiry.
+fn late_dequeue_overrun(text: &str) -> (i64, bool) {
+    let overrun = text
+        .lines()
+        .find_map(|line| line.strip_prefix("overrun1="))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("no overrun1 line: {text}"));
+    let ordered = text
+        .lines()
+        .any(|line| line == "second_not_before_forwarded=1");
+    (overrun, ordered)
+}
+
+/// A periodic host-clock timer whose signal is dequeued late reports the
+/// overrun Linux reports: at the dequeue (`posixtimer_deliver_signal`), the
+/// timer re-arms past the dequeue time (`common_hrtimer_rearm`,
+/// `hrtimer_forward`), and the overrun is the whole periods from the expiry
+/// that queued the signal to the dequeue (counted from the -1 the last
+/// delivery left), clamped to `INT_MAX`; the second signal comes no earlier
+/// than the re-armed expiry. Natively the guest's 55 ms wait gives 4; only
+/// lower bounds are asserted, since load only makes the dequeue later. Under
+/// record the timer must stop at the expiry that queued its signal and count
+/// at the dequeue, and `--verify` requires replay to equal the recording.
+///
+/// Ignored: record does not yet model Linux's dequeue-time overrun for
+/// host-clock POSIX timers. Record keeps no model of the queued signal (the
+/// signal-coalescing model runs only outside record and replay), so every
+/// expiry sends the signal and the overrun is counted at each expiry, where
+/// this guest reads 0 and Linux reads 4.
+#[test]
+#[ignore = "record does not model Linux's dequeue-time overrun for host-clock POSIX timers; overrun is counted at each expiry instead"]
+fn record_verify_reports_a_late_dequeues_overrun_as_linux_does() {
+    let _guard = hermit_run_guard();
+    let guest = record_late_dequeue_overrun_guest();
+    let native = Command::new(guest)
+        .output()
+        .expect("failed to run the late-dequeue guest natively");
+    let native_text = String::from_utf8_lossy(&native.stdout).into_owned();
+    assert!(native.status.success(), "native: {native_text}");
+    let (native_overrun, native_ordered) = late_dequeue_overrun(&native_text);
+    assert!(native_overrun >= 3, "native: {native_text}");
+    assert!(native_ordered, "native: {native_text}");
+    let guest = guest.to_str().expect("the guest's path is UTF-8");
+    let args = ["record", "--verify", "--", guest];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert!(
+        stderr(&output).contains("Success: replay matched recording."),
+        "replay must match the recording: {output:?}"
+    );
+    let text = stdout(&output);
+    let (overrun, ordered) = late_dequeue_overrun(&text);
+    assert!(overrun >= 3, "record reported overrun {overrun}: {text}");
+    assert!(ordered, "record: {text}");
 }
 
 #[test]
@@ -6923,10 +7707,19 @@ const V3_FAKE_REFUSAL: &str =
 /// A v3 run that the profile refuses by name, as `v3_run_or_refusal`'s
 /// `attempt` returns it.
 fn v3_refused_attempt() -> (Option<i32>, String, String, ()) {
+    v3_refused_attempt_with(V3_FAKE_REFUSAL)
+}
+
+/// A refused v3 attempt carrying `reason`, worded as a real Hermit
+/// run prints it: the classification line, then the profile refusal.
+fn v3_refused_attempt_with(reason: &str) -> (Option<i32>, String, String, ()) {
     (
         Some(HERMIT_POLICY_REFUSAL_EXIT),
         String::new(),
-        format!("--cpu-profile x86-64-v3 refused: {V3_FAKE_REFUSAL}\n"),
+        format!(
+            "HERMIT_POLICY_REFUSAL class=policy-refusal\n\
+             --cpu-profile x86-64-v3 refused: {reason}\n"
+        ),
         (),
     )
 }
@@ -6987,6 +7780,84 @@ fn v3_refusal_on_a_refusing_host_records_a_named_skip() {
              {V3_FAKE_REFUSAL}\n"
         )
     );
+}
+
+/// A refusal that is not a host fact - a calibration that did not
+/// finish - fails by name and records no skip: counting it a skip
+/// would label a load-dependent no-verdict a fact of the host.
+#[test]
+fn v3_did_not_finish_fails_by_name_and_records_no_skip() {
+    let dnf = "the interrupt-counter calibration on CPU 2 did not finish in \
+               20 windows: 0 used windows expected 0 local-timer interrupts";
+    let (panic, skips) = v3_skip_sidecar_after(false, |refusals| {
+        v3_run_or_refusal_with(
+            "v3_did_not_finish_fails_by_name_and_records_no_skip",
+            refusals,
+            || Err(dnf.to_owned()),
+            || v3_refused_attempt_with(dnf),
+        );
+    });
+    let panic = panic.expect("a did-not-finish refused without failing the test");
+    assert!(
+        panic.contains("not a host fact") && panic.contains("did not finish"),
+        "{panic}"
+    );
+    assert_eq!(skips, "");
+}
+
+/// The failing direction of the attempt-vs-recheck case: the attempt itself
+/// did not finish (not a host fact), and only the later recheck
+/// returns a host fact. Deciding the skip on the recheck - the
+/// pre-fix shape - recorded a skip here; the attempt's own
+/// classification must fail by name and record nothing.
+#[test]
+fn v3_non_host_fact_attempt_with_host_fact_recheck_fails_and_records_no_skip() {
+    let dnf = "the interrupts-taken counter failed calibration: \
+               calibration did not finish within 30 seconds";
+    let (panic, skips) = v3_skip_sidecar_after(false, |refusals| {
+        v3_run_or_refusal_with(
+            "v3_non_host_fact_attempt_with_host_fact_recheck",
+            refusals,
+            || Err(V3_FAKE_REFUSAL.to_owned()),
+            || v3_refused_attempt_with(dnf),
+        );
+    });
+    let panic = panic.expect("a non-host-fact attempt refused without failing the test");
+    assert!(
+        panic.contains("not a host fact") && panic.contains("did not finish"),
+        "{panic}"
+    );
+    assert_eq!(skips, "");
+}
+
+/// The other direction of the attempt-vs-recheck case, restored with its
+/// original input: the attempt itself is a host fact and only the
+/// later recheck did not finish. The attempt's own classification
+/// records the counted skip; the recheck's reason never decides.
+#[test]
+fn v3_host_fact_attempt_with_dnf_recheck_records_the_skip() {
+    let (panic, skips) = v3_skip_sidecar_after(false, |refusals| {
+        let outcome = v3_run_or_refusal_with(
+            "v3_host_fact_attempt_with_dnf_recheck",
+            refusals,
+            || {
+                Err("the interrupts-taken counter failed calibration: \
+                     calibration did not finish within 30 seconds"
+                    .to_owned())
+            },
+            v3_refused_attempt,
+        );
+        assert!(outcome.is_none(), "a host-fact attempt skips");
+    });
+    assert_eq!(panic, None);
+    assert!(
+        skips.contains("v3_host_fact_attempt_with_dnf_recheck"),
+        "skips: {skips}"
+    );
+    // The recorded reason is the attempt's own, never the
+    // recheck's did-not-finish.
+    assert!(skips.contains("XCR0 0x802ff"), "skips: {skips}");
+    assert!(!skips.contains("did not finish"), "skips: {skips}");
 }
 
 /// Under HERMIT_TEST_REQUIRE_CPU_PROFILE_V3=1 a refusing host fails the test
@@ -8290,6 +9161,51 @@ fn run_host_network_abstract_unix_bind_prints_one_notice() {
     );
 }
 
+/// With `--log-file`, the abstract-bind notice goes to the log file as one
+/// controller record, and the guest's stderr is exactly its own (empty here):
+/// Hermit's stderr is also the guest's. Without `--log-file` the notice stays
+/// on stderr (`run_host_network_abstract_unix_bind_prints_one_notice`).
+#[test]
+fn run_host_network_abstract_unix_bind_notice_goes_to_the_log_file() {
+    let guest = abstract_unix_bind_guest()
+        .to_str()
+        .expect("abstract-unix-bind guest path should be UTF-8");
+    let name = format!("hermit-cli-abstract-{}-log", std::process::id());
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("hermit.log");
+    let log_arg = log.to_str().expect("log path should be UTF-8");
+    let args = [
+        "--log-file",
+        log_arg,
+        "run",
+        "--base-env=minimal",
+        "--network=host",
+        "--pinned-cpu-notice=off",
+        "--",
+        guest,
+        &name,
+    ];
+    let output = hermit(&args);
+
+    assert_success(&output, &args);
+    assert_eq!(stdout(&output), format!("bound {name}\n"));
+    assert_eq!(stderr(&output), "", "the guest writes nothing to stderr");
+    let text = fs::read_to_string(&log).expect("read the log file");
+    let notices: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("hermit: NOTICE: the guest"))
+        .collect();
+    assert_eq!(notices.len(), 1, "log:\n{text}");
+    assert!(
+        notices[0].contains(&format!(
+            " DEBUG hermit::controller: hermit: NOTICE: the guest bound the abstract unix \
+             socket \"@{name}\" under --network=host."
+        )),
+        "{}",
+        notices[0]
+    );
+}
+
 /// The collision itself: with the name already held in the host's network
 /// namespace (here by this test), the guest's bind fails with `EADDRINUSE`, as
 /// it would against a concurrent Hermit run, and the notice says so.
@@ -8627,6 +9543,241 @@ fn run_dbt_verifies_simple_env_shebang() {
     );
 }
 
+/// Every process at or below `root`, found by each process's parent in
+/// `/proc/PID/stat`, as `process_tree_snapshot` finds them.
+fn processes_at_or_below(root: u32) -> Vec<u32> {
+    let parents: Vec<(u32, u32)> = fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+            let stat = fs::read_to_string(entry.path().join("stat")).ok()?;
+            // The fields after the parenthesized command name: the state,
+            // then the parent's PID.
+            let parent = stat.rsplit_once(") ")?.1.split(' ').nth(1)?;
+            Some((pid, parent.parse().ok()?))
+        })
+        .collect();
+    let mut found = vec![root];
+    let mut index = 0;
+    while let Some(&parent) = found.get(index) {
+        found.extend(
+            parents
+                .iter()
+                .filter(|(_, of)| *of == parent)
+                .map(|(pid, _)| *pid),
+        );
+        index += 1;
+    }
+    found
+}
+
+/// What this test process sees, natively, of a process: its user namespace
+/// (the `/proc/PID/ns/user` link) and its `uid_map`, both read here, outside
+/// any run, so that no Detcore view enters either
+/// (https://github.com/facebookexperimental/hermit/issues/439: inside a
+/// run, the container's own map reads `0 0 1` whoever runs Hermit).
+#[derive(Debug)]
+struct NativeUserNamespace {
+    namespace: PathBuf,
+    uid_map: String,
+}
+
+/// Runs `command`, whose program holds `marker` open on a descriptor, prints
+/// `held` and then waits for a line on its standard input. While it waits,
+/// this finds the process at or below the one `command` started that holds
+/// the marker, by the marker's device and inode, and reads its user
+/// namespace natively ([`NativeUserNamespace`]), and that of the process
+/// `command` started. Returns the lines the program printed before `held`,
+/// that process's namespace, and the holder's.
+fn held_user_namespace(
+    command: &mut Command,
+    marker: &Path,
+) -> (String, PathBuf, NativeUserNamespace) {
+    use std::os::unix::fs::MetadataExt;
+    let wanted = fs::metadata(marker).unwrap();
+    let wanted = (wanted.dev(), wanted.ino());
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let rendered = format!("{command:?}");
+    let mut child = command
+        .spawn()
+        .unwrap_or_else(|error| panic!("{rendered}: {error}"));
+    // Drained while the program runs, so a full pipe cannot stall it.
+    let mut stderr = child.stderr.take().unwrap();
+    let stderr = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text);
+        text
+    });
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut printed = String::new();
+    loop {
+        match lines.next() {
+            Some(Ok(line)) if line == "held" => break,
+            Some(Ok(line)) => {
+                printed.push_str(&line);
+                printed.push('\n');
+            }
+            _ => {
+                let status = child.wait().unwrap();
+                panic!(
+                    "{rendered} ended before it held the marker: {status}\nprinted:\n{printed}\
+                     \nstderr:\n{}",
+                    stderr.join().unwrap()
+                );
+            }
+        }
+    }
+    let holds = |pid: u32| {
+        fs::read_dir(format!("/proc/{pid}/fd"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                fs::metadata(entry.path()).is_ok_and(|held| (held.dev(), held.ino()) == wanted)
+            })
+    };
+    let holder = processes_at_or_below(child.id())
+        .into_iter()
+        .find(|pid| holds(*pid))
+        .unwrap_or_else(|| panic!("no process of {rendered} holds {}", marker.display()));
+    let observed = NativeUserNamespace {
+        namespace: fs::read_link(format!("/proc/{holder}/ns/user")).unwrap(),
+        uid_map: fs::read_to_string(format!("/proc/{holder}/uid_map")).unwrap(),
+    };
+    let started = fs::read_link(format!("/proc/{}/ns/user", child.id())).unwrap();
+    child.stdin.take().unwrap().write_all(b"\n").unwrap();
+    let status = child.wait().unwrap();
+    let stderr = stderr.join().unwrap();
+    assert!(status.success(), "{rendered}: {status}\nstderr:\n{stderr}");
+    (printed, started, observed)
+}
+
+/// Make `command`'s process root of a user namespace of its own that maps
+/// root, and only root, to this test's effective user and group IDs: a
+/// caller whose own map is `0 X 1`, the one map shape that prints alike from
+/// a namespace below it and from itself.
+fn as_root_of_a_user_namespace_of_its_own(command: &mut Command) {
+    in_a_user_namespace_of_its_own_as(command, 0);
+}
+
+/// Make `command`'s process user and group `id` of a user namespace of its
+/// own that maps `id`, and only `id`, to this test's effective user and group
+/// IDs, whoever runs the test (`id` 0:
+/// [`as_root_of_a_user_namespace_of_its_own`]). Unprivileged Linux allows a
+/// process to map its own IDs into a namespace it creates, with `setgroups`
+/// denied first.
+fn in_a_user_namespace_of_its_own_as(command: &mut Command, id: u32) {
+    let euid = unsafe { libc::geteuid() };
+    let egid = unsafe { libc::getegid() };
+    // Everything the child writes is made before the fork: pre_exec runs
+    // between fork and exec, where allocating is not safe.
+    let writes: [(&'static [u8], Vec<u8>); 3] = [
+        (b"/proc/self/setgroups\0", b"deny".to_vec()),
+        (
+            b"/proc/self/uid_map\0",
+            format!("{id} {euid} 1").into_bytes(),
+        ),
+        (
+            b"/proc/self/gid_map\0",
+            format!("{id} {egid} 1").into_bytes(),
+        ),
+    ];
+    // SAFETY: the hook calls only unshare, open, write and close, on buffers
+    // made before the fork, and touches only the child.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::unshare(libc::CLONE_NEWUSER) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            for (path, contents) in &writes {
+                let fd = libc::open(path.as_ptr().cast(), libc::O_WRONLY);
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let written = libc::write(fd, contents.as_ptr().cast(), contents.len());
+                let error = std::io::Error::last_os_error();
+                libc::close(fd);
+                if written != contents.len() as isize {
+                    return Err(error);
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+/// A ptrace guest lives in a user namespace of its own, which this test sees
+/// natively ([`held_user_namespace`]), apart from what the guest reads
+/// through Detcore. Hermit's caller is root of a namespace whose own map is
+/// `0 X 1` ([`as_root_of_a_user_namespace_of_its_own`]): there the guest's
+/// map reads `0 0 1` (the container maps root to its caller's root), and a
+/// map read alone could not tell a guest left in its caller's namespace from
+/// one in a namespace of its own once Detcore drops a host id from the
+/// container's map (https://github.com/facebookexperimental/hermit/issues/439).
+/// The control, `--no-namespace`, leaves the guest in its caller's namespace,
+/// which the same observation tells apart; with no container, the guest reads
+/// its caller's map as the kernel prints it.
+#[test]
+fn run_guest_lives_in_a_user_namespace_of_its_own_seen_natively() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let marker = directory.path().join("marker");
+    fs::write(&marker, "marker\n").unwrap();
+    let script = format!(
+        "exec 3<{}; cat /proc/self/uid_map; echo held; read line",
+        marker.display()
+    );
+    let observe = |no_namespace: bool| {
+        // Namespaces, not CPUID, are what this observes, so the host's CPUID
+        // serves (no CPUID faulting needed), with x86-64-v2 named: the one
+        // profile admitted without CPUID virtualization.
+        let mut args = vec![
+            "--log=error",
+            "run",
+            "--base-env=minimal",
+            "--no-virtualize-cpuid",
+            "--cpu-profile=x86-64-v2",
+            "--max-timeslice=disabled",
+        ];
+        if no_namespace {
+            args.push("--no-namespace");
+        }
+        args.extend(["--", "/bin/sh", "-c", &script]);
+        let mut command = hermit_command(&args);
+        hermit_test::pin_canonical_epoch(&mut command);
+        as_root_of_a_user_namespace_of_its_own(&mut command);
+        held_user_namespace(&mut command, &marker)
+    };
+    let euid = unsafe { libc::geteuid() }.to_string();
+    let (printed, caller, guest) = observe(false);
+    assert_eq!(printed, "         0          0          1\n", "{guest:?}");
+    assert_ne!(
+        guest.namespace, caller,
+        "the guest shares its caller's user namespace: {guest:?}"
+    );
+    // Read from this test's namespace, the guest's map sends its root to
+    // this test's ID alone: a namespace below the caller's, which Hermit made.
+    assert_eq!(
+        guest.uid_map.split_whitespace().collect::<Vec<_>>(),
+        ["0", euid.as_str(), "1"],
+        "{guest:?}"
+    );
+    let (printed, caller, control) = observe(true);
+    assert_eq!(
+        control.namespace, caller,
+        "--no-namespace left the guest in a namespace of its own: {control:?}"
+    );
+    assert_eq!(
+        printed.split_whitespace().collect::<Vec<_>>(),
+        ["0", euid.as_str(), "1"],
+        "with no container, the guest reads its caller's map as the kernel prints it"
+    );
+}
+
 #[test]
 #[ignore = "requires the pinned-root isolation validation node"]
 fn run_dbt_binds_in_a_user_namespace_of_its_own() {
@@ -8645,7 +9796,7 @@ fn run_dbt_binds_in_a_user_namespace_of_its_own() {
         "--",
         "/bin/sh",
         "-c",
-        "cat /tmp/e2e/bound/input; cat /proc/self/uid_map",
+        "exec 3</tmp/e2e/bound/input; cat <&3; cat /proc/self/uid_map; echo held; read line",
     ]);
     // Hermit must work without CAP_SYS_ADMIN, the case its user namespace is
     // for: drop it from the bounding set, so even a root caller (the pinned
@@ -8659,27 +9810,47 @@ fn run_dbt_binds_in_a_user_namespace_of_its_own() {
             Ok(())
         });
     }
-    let output = hermit_test::hermit_output(&format!("{command:?}"), &mut command);
-    assert!(output.status.success(), "{}", stderr(&output));
-    let text = stdout(&output);
+    let input = directory.path().join("input");
+    // As `hermit_test::hermit_output` launched it before: the canonical epoch,
+    // an isolated cache home and the test CPU profile.
+    hermit_test::pin_canonical_epoch(&mut command);
+    let (text, _, guest) = held_user_namespace(&mut command, &input);
     let mut lines = text.lines();
     assert_eq!(lines.next(), Some("bound input"), "{text}");
-    // The mounts --bind needs come from a user namespace of the DBT adapter's
-    // own, which maps root to the caller alone (as reverie's Container::map_root
-    // does for every other backend), not from a privileged host. A guest left in
-    // the caller's namespace would show the caller's own map instead, whether
-    // that is the host's full range or a container's map.
+    // Detcore shows the container namespace's own map without the caller's
+    // id, `0 0 1`, for every caller
+    // (https://github.com/facebookexperimental/hermit/issues/439).
     let guest_map = lines.next().unwrap_or_default();
     let map = guest_map.split_whitespace().collect::<Vec<_>>();
-    let euid = unsafe { libc::geteuid() }.to_string();
-    assert_eq!(map, ["0", euid.as_str(), "1"], "{text}");
-    let caller_map = fs::read_to_string("/proc/self/uid_map").unwrap();
-    assert_ne!(
-        caller_map.split_whitespace().collect::<Vec<_>>(),
-        map,
-        "the guest shares the caller's user namespace: {text}"
-    );
+    assert_eq!(map, ["0", "0", "1"], "{text}");
     assert_eq!(lines.next(), None, "{text}");
+    // The mounts --bind needs come from a user namespace of the DBT adapter's
+    // own, which maps root to the caller alone (as reverie's Container::map_root
+    // does for every other backend), not from a privileged host. That map, as
+    // the guest reads it, no longer tells a guest left in the caller's
+    // namespace apart, so isolation is seen natively, from this test, which
+    // runs Hermit: the guest holding the bound input lives in another user
+    // namespace, whose map sends its root to this test's ID alone.
+    let own = fs::read_link("/proc/self/ns/user").unwrap();
+    assert_ne!(
+        guest.namespace, own,
+        "the guest shares the caller's user namespace: {guest:?}"
+    );
+    let euid = unsafe { libc::geteuid() }.to_string();
+    assert_eq!(
+        guest.uid_map.split_whitespace().collect::<Vec<_>>(),
+        ["0", euid.as_str(), "1"],
+        "{guest:?}"
+    );
+    // The control: a process left in the caller's namespace, holding the same
+    // input, which the same observation must place there.
+    let mut control = Command::new("/bin/sh");
+    control.args([
+        "-c",
+        &format!("exec 3<{}; echo held; read line", input.display()),
+    ]);
+    let (_, _, shared) = held_user_namespace(&mut control, &input);
+    assert_eq!(shared.namespace, own, "{shared:?}");
 }
 
 /// The files of `tests/c/virtual_kernel_files.c`, in its order: those that
@@ -8837,6 +10008,9 @@ fn detcore_fixes_the_virtual_kernel_files_on(test: &str, backend: &'static str) 
             backend,
             "run",
             "--strict",
+            // The fixed kernel files, not preemption (the guest forks and waits):
+            // a disabled timeslice keeps the strict run off the branch counter.
+            "--max-timeslice=disabled",
             "--proc=standard",
             "--epoch=2026-01-01T00:00:00Z",
             "--verify",
@@ -8964,6 +10138,113 @@ fn detcore_fixes_the_virtual_kernel_files_on_e9patch() {
     detcore_fixes_the_virtual_kernel_files_on(
         "detcore_fixes_the_virtual_kernel_files_on_e9patch",
         "e9patch",
+    );
+}
+
+/// `--kernel-release` moves `uname` and every procfs file that names the
+/// kernel together, under two releases, while the version string's date
+/// stays at the epoch. The whole output is written out, so a reader that
+/// kept the fixed release, or one that took the host's, fails by name.
+/// Ptrace only, which is where the option is admitted, and at bitwise
+/// parity, since a configured release is a fixed value like any other.
+/// Both releases are newer than the fixed one: a genuinely old release
+/// may make glibc's ABI-tag check refuse the guest's own libraries, and
+/// that refusal is its own test to write.
+#[test]
+fn a_kernel_release_moves_uname_and_procfs_together() {
+    let _guard = hermit_run_guard();
+    let script = "set -e; uname -s; uname -r; uname -v; \
+        cat /proc/version /proc/cmdline /proc/sys/kernel/osrelease \
+        /proc/sys/kernel/ostype /proc/sys/kernel/version";
+    let version = "#1 SMP Thu Jan 01 00:00:00 UTC 2026";
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    for release in ["6.8.0-31-generic", "5.15.0"] {
+        let report = directory.path().join(format!("{release}.json"));
+        let report_arg = report.to_str().expect("report path is UTF-8").to_owned();
+        let flag = format!("--kernel-release={release}");
+        let args = [
+            "run",
+            "--strict",
+            "--proc=standard",
+            "--epoch=2026-01-01T00:00:00Z",
+            flag.as_str(),
+            "--verify",
+            "--verify-strict",
+            "--verify-json",
+            report_arg.as_str(),
+            "--base-env=minimal",
+            "--",
+            "/bin/sh",
+            "-c",
+            script,
+        ];
+        let output = hermit(&args);
+        assert_success(&output, &args);
+        assert_eq!(
+            stdout(&output),
+            format!(
+                "Linux\n{release}\n{version}\n\
+                 Linux version {release} {version}\n\
+                 BOOT_IMAGE=/vmlinuz-{release} quiet\n\
+                 {release}\nLinux\n{version}\n"
+            ),
+            "{release}"
+        );
+        let verdict: serde_json::Value =
+            serde_json::from_slice(&fs::read(&report).expect("read the verification report"))
+                .expect("parse the verification report");
+        assert_eq!(verdict["bitwise_parity"], true, "{release}: {verdict}");
+        let compared = &verdict["compared_log_messages"];
+        assert!(
+            compared["left"].as_u64().is_some_and(|count| count > 0)
+                && compared["left"] == compared["right"],
+            "{release} compared no INFO messages: {verdict}"
+        );
+    }
+}
+
+/// `--strace-only` runs Detcore and keeps procfs rendered, so a configured
+/// release stays coherent there too. Admission follows what a guest test
+/// exercised, and this is that test.
+#[test]
+fn a_kernel_release_stays_coherent_under_strace_only() {
+    let _guard = hermit_run_guard();
+    let args = [
+        "run",
+        "--strace-only",
+        "--kernel-release=6.8.0-31-generic",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--base-env=minimal",
+        "--",
+        "/bin/sh",
+        "-c",
+        "uname -r; cat /proc/version",
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_eq!(
+        stdout(&output),
+        "6.8.0-31-generic\nLinux version 6.8.0-31-generic #1 SMP Thu Jan 01 00:00:00 UTC 2026\n"
+    );
+}
+
+/// A release `uname` would truncate is refused before the guest starts,
+/// and the refusal says why rather than leaving the caller to guess at a
+/// number. 64 bytes is the field, so 65 is the first refused length.
+#[test]
+fn a_kernel_release_uname_would_truncate_is_refused() {
+    for release in ["6".repeat(65), "6.8.0 build".to_owned(), String::new()] {
+        let flag = format!("--kernel-release={release}");
+        let args = ["run", flag.as_str(), "--", "/bin/true"];
+        let output = hermit(&args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+    }
+    let flag = format!("--kernel-release={}", "6".repeat(65));
+    let output = hermit(&["run", flag.as_str(), "--", "/bin/true"]);
+    let message = stderr(&output);
+    assert!(
+        message.contains("at most 64 bytes") && message.contains("uname and procfs disagree"),
+        "{message}"
     );
 }
 
@@ -9191,6 +10472,9 @@ fn detcore_omits_the_procfs_names_outside_the_level_on(test: &str, among: &[&str
                 backend,
                 "run",
                 "--strict",
+                // The omitted names, not preemption: no strict arm here needs an
+                // exact counter. The recorded arm takes no --strict.
+                "--max-timeslice=disabled",
                 &level_arg,
                 "--verify",
                 "--verify-strict",
@@ -9203,6 +10487,7 @@ fn detcore_omits_the_procfs_names_outside_the_level_on(test: &str, among: &[&str
                 backend,
                 "run",
                 "--strict",
+                "--max-timeslice=disabled",
                 &level_arg,
                 "--base-env=minimal",
             ],
@@ -9211,6 +10496,7 @@ fn detcore_omits_the_procfs_names_outside_the_level_on(test: &str, among: &[&str
                 backend,
                 "run",
                 "--strict",
+                "--max-timeslice=disabled",
                 &level_arg,
                 "--no-virtualize-metadata",
                 "--base-env=minimal",
@@ -9297,6 +10583,9 @@ fn check_omitted_procfs_removals(
                 backend,
                 "run",
                 "--strict",
+                // The removals, not preemption; the recorded arm takes no --strict:
+                // a disabled timeslice keeps the strict run off the branch counter.
+                "--max-timeslice=disabled",
                 &level_arg,
                 "--verify",
                 "--verify-strict",
@@ -9309,6 +10598,7 @@ fn check_omitted_procfs_removals(
                 backend,
                 "run",
                 "--strict",
+                "--max-timeslice=disabled",
                 &level_arg,
                 "--no-virtualize-metadata",
                 "--base-env=minimal",
@@ -11428,6 +12718,302 @@ fn run_kvm_scm_rights_receipt_is_the_same_whichever_finishes_first() {
     receive_from_an_exited_sender_in_both_orders("kvm", SCM_RIGHTS_RECEIVED_ANON_INODES_KVM);
 }
 
+/// Fresh-prequeue harness (Received Diff 1 baseline, design §7): for
+/// this one execution, queue one rights-carrying datagram from the
+/// harness side, close the sender end, and exec `guest` with the
+/// receiver as its stdin. Hermit's CLI entry closes every inherited
+/// descriptor from 3 up (retire_inherited_descriptors) but never 0-2,
+/// and a plain ptrace `hermit run` hands its own fd 0 to the guest
+/// unchanged, so the guest's descriptor 0 is this receiver's open
+/// file description. --audit, adapter backends, --verify and KVM
+/// instead take Hermit's stdin reservation (snapshot or transfer),
+/// and the route does not hold there. The guest performs no send.
+/// Its `MSG_DONTWAIT` receive and the harness's nonblocking receiver
+/// only make the native call return at once; they select no Detcore
+/// path. Detcore models fd 0 as FF container stdin, so the receive
+/// takes the designed `BlockingExternalIO` release:
+/// `grant_present=Some(false)` in the host `received-fallthrough`
+/// diagnostic records that the scheduler-admission grant was
+/// invalidated before native execution and had not yet been
+/// readmitted at the result stop. The refusal is attributed to the
+/// receive by that fallthrough line and the admitted no-receive
+/// control, with no foreground-selection claim.
+fn prequeued_received_run(guest: &str) -> Output {
+    use std::os::fd::AsRawFd;
+    let mut pair = [-1i32; 2];
+    // SAFETY: socketpair writes both descriptors on success.
+    assert_eq!(
+        unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+                0,
+                pair.as_mut_ptr(),
+            )
+        },
+        0,
+        "prequeue socketpair: {}",
+        std::io::Error::last_os_error()
+    );
+    let donor = std::fs::File::open("/dev/null").expect("open donor");
+    let donor_fd = donor.as_raw_fd();
+    // SAFETY: single rights cmsg in a correctly sized stack buffer.
+    unsafe {
+        let payload = b"wxyz";
+        let mut iov = libc::iovec {
+            iov_base: payload.as_ptr() as *mut libc::c_void,
+            iov_len: payload.len(),
+        };
+        let mut control = [0u8; 32];
+        let header = control.as_mut_ptr().cast::<libc::cmsghdr>();
+        (*header).cmsg_len = (size_of::<libc::cmsghdr>() + size_of::<i32>()) as _;
+        (*header).cmsg_level = libc::SOL_SOCKET;
+        (*header).cmsg_type = libc::SCM_RIGHTS;
+        std::ptr::copy_nonoverlapping(
+            &donor_fd,
+            control[size_of::<libc::cmsghdr>()..].as_mut_ptr().cast(),
+            1,
+        );
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = control.len() as _;
+        assert_eq!(libc::sendmsg(pair[0], &msg, 0), 4, "prequeue send");
+        let flags = libc::fcntl(pair[1], libc::F_GETFL);
+        assert!(flags >= 0);
+        assert_eq!(
+            libc::fcntl(pair[1], libc::F_SETFL, flags | libc::O_NONBLOCK),
+            0
+        );
+        // Receiver must survive exec into hermit at its own number
+        // until pre_exec dups it onto stdin (0); sender end is not inherited.
+        assert_eq!(libc::fcntl(pair[1], libc::F_SETFD, 0), 0);
+        libc::close(pair[0]);
+    }
+    drop(donor);
+    let receiver = pair[1];
+    // The Chosen form the other no-namespace tests use: hermit runs as
+    // the init of the test's own PID namespace. A direct
+    // `--strict --no-namespace` run is refused by Hermit itself
+    // (strict cannot combine with host networking), so Chosen comes
+    // from `--pid-base` alone here.
+    let mut command = Command::new("unshare");
+    command.args(own_pid_namespace()).args([
+        env!("CARGO_BIN_EXE_hermit"),
+        "--log=debug",
+        "--backend",
+        "ptrace",
+        "run",
+        "--no-namespace",
+        "--base-env=minimal",
+        "--pid-base=5000",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--",
+        guest,
+        "0",
+    ]);
+    // SAFETY: pre_exec only dups the receiver onto stdin in the child.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::dup2(receiver, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let label = format!("{command:?}");
+    // One attempt only: the prequeued datagram is one-shot, so a
+    // skid retry would find the receiver drained and misname it.
+    let output = hermit_test::hermit_output_attempts(&label, 1, &mut command);
+    // SAFETY: receiver was created by socketpair above, closed once.
+    unsafe { libc::close(receiver) };
+    output
+}
+
+/// Assertion message for the prequeued tests: the full stdout and
+/// stderr, then a short diagnostic block repeating the decisive lines
+/// so they stay inside the runner's retained tail. The assertion
+/// conditions stay at the call sites; this builds only their messages.
+fn prequeued_assertion_message(context: &str, output: &Output) -> String {
+    let guest_stdout = stdout(output);
+    let hermit_stderr = stderr(output);
+    let guest_line = guest_stdout.trim_end();
+    let guest_line_truncated = guest_line.chars().count() > 512;
+    let guest_line: String = guest_line.chars().take(512).collect();
+    let mut diagnostic = String::from("prequeued diagnostic:\n");
+    diagnostic.push_str(&format!(
+        "guest stdout: {}{}\n",
+        if guest_line.is_empty() {
+            "(empty)"
+        } else {
+            &guest_line
+        },
+        if guest_line_truncated {
+            " [truncated]"
+        } else {
+            ""
+        }
+    ));
+    diagnostic.push_str(&format!("exit status code: {:?}\n", output.status.code()));
+    for needle in ["received-fallthrough", "cannot create its task"] {
+        let lines: Vec<&str> = hermit_stderr
+            .lines()
+            .filter(|line| line.contains(needle))
+            .collect();
+        diagnostic.push_str(&format!("{needle} lines ({}):\n", lines.len()));
+        if lines.is_empty() {
+            diagnostic.push_str("none\n");
+        } else {
+            for line in lines {
+                diagnostic.push_str(line);
+                diagnostic.push('\n');
+            }
+        }
+    }
+    if diagnostic.chars().count() > 4096 {
+        diagnostic = diagnostic.chars().take(4096).collect();
+    }
+    if context.is_empty() {
+        format!("stdout:\n{guest_stdout}\nstderr:\n{hermit_stderr}\n{diagnostic}")
+    } else {
+        format!("{context}\nstdout:\n{guest_stdout}\nstderr:\n{hermit_stderr}\n{diagnostic}")
+    }
+}
+
+/// Diff 1 baseline: a prequeued Tier N receive still refuses the
+/// later Chosen clone (admission arrives only in Diff 4).
+#[test]
+fn chosen_prequeued_no_room_receive_refuses_later_clone_in_diff1() {
+    if own_pid_namespace_unavailable(
+        "chosen_prequeued_no_room_receive_refuses_later_clone_in_diff1",
+    ) {
+        return;
+    }
+    let _guard = hermit_run_guard();
+    let guest = compiled_c_guest(
+        &RECEIVED_PREQUEUED_NO_ROOM_GUEST,
+        "received_prequeued_no_room",
+    )
+    .to_str()
+    .expect("guest path is UTF-8");
+    let output = prequeued_received_run(guest);
+    assert!(
+        stdout(&output)
+            .contains("prequeued no-room ret=4 errno=0 ctrunc=1 fds-before=3 fds-after=3"),
+        "{}",
+        prequeued_assertion_message(
+            "the prequeued receiver never reached the guest, its receive \
+             failed, or the Tier N line differs (guest line names \
+             ret/errno/ctrunc/fd counts):",
+            &output
+        )
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "{}",
+        prequeued_assertion_message("", &output)
+    );
+    assert!(
+        stderr(&output)
+            .contains("its reserved input is unavailable: native-description-proof-unavailable"),
+        "{}",
+        prequeued_assertion_message("", &output)
+    );
+    let hermit_stderr = stderr(&output);
+    let fallthrough: Vec<&str> = hermit_stderr
+        .lines()
+        .filter(|line| line.contains("received-fallthrough"))
+        .collect();
+    assert!(
+        fallthrough.len() == 1
+            && fallthrough[0].contains("number=47 ")
+            && fallthrough[0].contains("result=Ok(4)")
+            && fallthrough[0].contains("files_proven_unshared=Some(true)")
+            && fallthrough[0].contains("grant_present=Some(false)"),
+        "{}",
+        prequeued_assertion_message("received fallthrough not shown:", &output)
+    );
+    // Exactly one geometry line on this route: ptrace records received
+    // descriptors (not Discovered), so the entry read is wanted and
+    // logs entry 0; the guest's null control returns through
+    // handle_socket_receive before receive_one_message's second read;
+    // and fd 0's ContainerStdin (FF) model takes the background
+    // Blocking path, never the in-turn polling refresh.
+    let geometry: Vec<&str> = hermit_stderr
+        .lines()
+        .filter(|line| line.contains("received-geometry"))
+        .collect();
+    assert!(
+        geometry.len() == 1
+            && geometry[0].contains("batch=false")
+            && geometry[0].contains("entry=0")
+            && geometry[0].contains("control=0x0")
+            && geometry[0].contains("capacity=128 ")
+            && geometry[0].contains("initial_capacity_bound=false"),
+        "{}",
+        prequeued_assertion_message("received geometry not shown:", &output)
+    );
+}
+
+// No room-geometry twin in Diff 1. On this stdin route the receive
+// runs on the background path, where a received descriptor is not
+// recorded at the base, so the guest's usability check cannot hold:
+// the r7 room run is recorded as a reading (its fallthrough fields
+// matched), not a pass. The room case moves to an in-turn follow-up
+// with its own design note and pre-registration. Product finding:
+// <https://github.com/facebookexperimental/hermit/issues/571>.
+
+/// Diff 1 attribution control for
+/// `chosen_prequeued_no_room_receive_refuses_later_clone_in_diff1`: the same
+/// queued receiver and Chosen form, in a separate guest that performs
+/// no receive by construction, so an admitted clone here attributes
+/// the no-room test's refusal to the receive rather than to this harness form.
+#[test]
+fn chosen_prequeued_no_receive_clone_is_admitted_in_diff1() {
+    if own_pid_namespace_unavailable("chosen_prequeued_no_receive_clone_is_admitted_in_diff1") {
+        return;
+    }
+    let _guard = hermit_run_guard();
+    let guest = compiled_c_guest(
+        &RECEIVED_PREQUEUED_NO_RECEIVE_GUEST,
+        "received_prequeued_no_receive",
+    )
+    .to_str()
+    .expect("guest path is UTF-8");
+    let output = prequeued_received_run(guest);
+    assert!(
+        stdout(&output)
+            .contains("prequeued no-receive fd=0 type=2 errno=0 fds-before=3 fds-after=3"),
+        "{}",
+        prequeued_assertion_message(
+            "the prequeued receiver never reached the guest as its datagram \
+             socket, or the descriptor table changed (guest line names \
+             fd/type/errno/fd counts):",
+            &output
+        )
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        prequeued_assertion_message("", &output)
+    );
+    assert!(
+        stdout(&output).contains("clone child=5001 self=5000\ndone\n"),
+        "{}",
+        prequeued_assertion_message("", &output)
+    );
+    assert!(
+        !stderr(&output).contains("its reserved input is unavailable")
+            && !stderr(&output).contains("native-description-proof-unavailable")
+            && !stderr(&output).contains("HERMIT_POLICY_REFUSAL"),
+        "{}",
+        prequeued_assertion_message("", &output)
+    );
+}
+
 /// The port-allocator guests below take a loopback address argument: a
 /// private 127.192.0.0/10 address for IPv4 (as
 /// [`exited_receiver_loopback`]) so a neighbour port is uncontended on
@@ -12384,6 +13970,9 @@ fn refuse_calls_below_served_procfs_directories(test: &str, backend: &str) {
         backend,
         "run",
         "--strict",
+        // The served directories, not preemption (each sibling blocks on a
+        // send, a sleep or a join): every strict run here disables it.
+        "--max-timeslice=disabled",
         "--epoch=2026-01-01T00:00:00Z",
         "--base-env=minimal",
         "--",
@@ -12436,6 +14025,7 @@ fn refuse_calls_below_served_procfs_directories(test: &str, backend: &str) {
         backend,
         "run",
         "--strict",
+        "--max-timeslice=disabled",
         "--epoch=2026-01-01T00:00:00Z",
         "--base-env=minimal",
         "--",
@@ -12456,6 +14046,7 @@ fn refuse_calls_below_served_procfs_directories(test: &str, backend: &str) {
         backend,
         "run",
         "--strict",
+        "--max-timeslice=disabled",
         "--epoch=2026-01-01T00:00:00Z",
         "--base-env=minimal",
         "--",
@@ -12486,6 +14077,7 @@ fn refuse_procfs_directory_mode(backend: &str, guest: &Path, mode: &str, reason:
         backend,
         "run",
         "--strict",
+        "--max-timeslice=disabled",
         "--epoch=2026-01-01T00:00:00Z",
         "--base-env=minimal",
         "--",
@@ -12647,6 +14239,9 @@ fn kept_procfs_directories_are_served_after_a_chroot() {
         "ptrace",
         "run",
         "--strict",
+        // The kept directories, not preemption:
+        // a disabled timeslice keeps the strict run off the branch counter.
+        "--max-timeslice=disabled",
         "--epoch=2026-01-01T00:00:00Z",
         "--base-env=minimal",
         "--",
@@ -12803,6 +14398,9 @@ fn check_forged_cpuinfo_placeholder(backend: &str) {
         backend,
         "run",
         "--strict",
+        // As the main legs below, no preemption:
+        // a disabled timeslice keeps the strict run off the branch counter.
+        "--max-timeslice=disabled",
         // x86-64-v2 beside --no-virtualize-cpuid: see assert_readonly_proc_run.
         "--no-virtualize-cpuid",
         "--cpu-profile=x86-64-v2",
@@ -12854,6 +14452,9 @@ fn detcore_renders_its_procfs_files_on(test: &str, among: &[&str]) -> Vec<&'stat
             backend,
             "run",
             "--strict",
+            // The rendered files, not preemption (siblings block on pipes,
+            // sleeps and joins): a disabled timeslice needs no branch counter.
+            "--max-timeslice=disabled",
             "--cpu-profile=x86-64-v2",
             "--proc=standard",
             "--verify",
@@ -13044,14 +14645,31 @@ fn detcore_renders_its_procfs_files_on(test: &str, among: &[&str]) -> Vec<&'stat
     assert!(uuid_shape(&execed), "{first}");
     assert_eq!(execed, line(15, "exec whole: "), "{first}");
     // /proc/stat read in part before exec and in the rest a second after it
-    // continues from the snapshot its first read took, in the same second as
-    // the read above: a new snapshot would show 100 more ticks.
+    // continues from the snapshot its first read took. The two reads need
+    // not share a virtual second with the read above: with no timeslice
+    // Detcore charges syscalls far more virtual time, and a cpuinfo
+    // between them is enough to cross a second. What proves the snapshot
+    // is that the parts still render one instant -- the aggregate line's
+    // head and the cpu0 line in the rest agree -- where a new snapshot
+    // taken after the sleep would put cpu0 at least 100 ticks later.
     let stat_execed = format!(
         "{}{}",
         line(4, "stat before exec: "),
         line(16, "stat after exec: ")
+    )
+    .replace("\\n", "\n");
+    let continued = stat_execed
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("cpu  "))
+        .and_then(|line| line.strip_suffix(" 0 0 0 0 0 0 0 0 0"))
+        .and_then(|ticks| ticks.parse::<u64>().ok())
+        .unwrap_or_else(|| panic!("no aggregate CPU line: {stat_execed}"));
+    assert!(
+        continued >= user && continued % 100 == 0,
+        "{continued} against {user}: {first}"
     );
-    assert_eq!(stat_execed, line(2, "/proc/stat: "), "{first}");
+    assert_eq!(stat_execed, rendering(continued), "{first}");
     for (backend, identity) in &identities {
         assert_eq!(
             identity, first,
@@ -13404,6 +15022,9 @@ fn detcore_renders_process_cgroup_on_every_backend() {
             backend,
             "run",
             "--strict",
+            // The cgroup file, not preemption:
+            // a disabled timeslice keeps the strict run off the branch counter.
+            "--max-timeslice=disabled",
             "--verify",
             "--verify-strict",
             "--verify-json",
@@ -13600,7 +15221,7 @@ fn a_recording_from_before_rendered_io_and_arch_status_is_refused_by_version() {
     let mut metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
     assert_eq!(
-        metadata["version"], 0x1aa,
+        metadata["version"], 0x1bc,
         "RECORD_VERSION moved; point this test at the current version and the one before"
     );
     metadata["version"] = serde_json::json!(0x197);
@@ -14356,10 +15977,15 @@ fn positioned_reads_of_another_processs_files_show_as_linux_on_every_backend() {
         for backend in procfs_backends(&part) {
             let report = directory.path().join(format!("{backend}-{mode}.json"));
             let report_arg = report.to_str().expect("report path is UTF-8").to_owned();
-            let mut args = vec!["--backend", backend, "run", "--strict"];
-            if backend == "liteinst" || backend == "in-guest-trap" {
-                args.push("--max-timeslice=disabled");
-            }
+            // Positioned reads, not preemption: every backend, not
+            // only the in-guest ones, runs with no timeslice.
+            let mut args = vec![
+                "--backend",
+                backend,
+                "run",
+                "--strict",
+                "--max-timeslice=disabled",
+            ];
             args.extend([
                 "--verify",
                 "--verify-strict",
@@ -14960,6 +16586,9 @@ fn detcore_renders_process_auxv_on_every_backend() {
             backend,
             "run",
             "--strict",
+            // The auxv file, not preemption (targets and helpers block on pipes):
+            // a disabled timeslice keeps the strict run off the branch counter.
+            "--max-timeslice=disabled",
             "--verify",
             "--verify-strict",
             "--verify-json",
@@ -15062,10 +16691,14 @@ fn detcore_renders_process_auxv_on_every_backend() {
         // At Hermit's default log level: the in-guest Tool's warnings reach
         // the run's output through the coordinator on DBT, LiteInst and
         // in-guest-trap.
-        let mut args = vec!["--backend", backend, "run", "--strict"];
-        if backend == "liteinst" || backend == "in-guest-trap" {
-            args.push("--max-timeslice=disabled");
-        }
+        // The kernel's file, not preemption, as above.
+        let mut args = vec![
+            "--backend",
+            backend,
+            "run",
+            "--strict",
+            "--max-timeslice=disabled",
+        ];
         args.extend([
             "--epoch=2026-01-01T00:00:00Z",
             "--base-env=minimal",
@@ -16920,32 +18553,29 @@ fn no_namespace_refuses_before_the_task_a_call_that_cannot_carry_a_chosen_id() {
         }
     }
     // A set_tid array on such a page (a CLONE_NEWPID one, naming no ID in
-    // Hermit's namespace) cannot carry a chosen ID: refused by an explicit
-    // base, issued as made with its host ID reported by default, also after
-    // the leader exited.
+    // Hermit's namespace) is one that the kernel reads and Detcore cannot, so
+    // its IDs cannot be checked against the run's earlier tasks: refused by
+    // name in every kind of run, as the struct above, also after the leader
+    // exited. (A run without an explicit base used to issue such a call as
+    // made and report its host ID, which left the array live: the backend
+    // read it a second time.)
     for call in [&["wronly-tid"][..], &["leader-gone", "wronly-tid"]] {
-        let refused =
-            no_namespace_in_own_pid_namespace(own_pid_namespace(), &["--pid-base=5000"], call);
-        assert_eq!(
-            refused.status.code(),
-            Some(HERMIT_POLICY_REFUSAL_EXIT),
-            "{call:?}: stdout:\n{}\nstderr:\n{}",
-            stdout(&refused),
-            stderr(&refused)
-        );
-        assert!(
-            stderr(&refused).contains("Detcore could not read its set_tid array"),
-            "{call:?}: {}",
-            stderr(&refused)
-        );
-        let tolerant = no_namespace_in_own_pid_namespace(own_pid_namespace(), &["--summary"], call);
-        assert_success(&tolerant, call);
-        assert!(
-            stderr(&tolerant).contains("1 host-ID report(s) accepted"),
-            "{call:?}: stdout:\n{}\nstderr:\n{}",
-            stdout(&tolerant),
-            stderr(&tolerant)
-        );
+        for base in ["--pid-base=5000", "--summary"] {
+            let refused = no_namespace_in_own_pid_namespace(own_pid_namespace(), &[base], call);
+            assert_eq!(
+                refused.status.code(),
+                Some(HERMIT_POLICY_REFUSAL_EXIT),
+                "{base} {call:?}: stdout:\n{}\nstderr:\n{}",
+                stdout(&refused),
+                stderr(&refused)
+            );
+            assert!(
+                stderr(&refused)
+                    .contains("clone3 set_tid's array cannot be read with the guest's own access"),
+                "{base} {call:?}: {}",
+                stderr(&refused)
+            );
+        }
     }
     for base in ["--pid-base=5000", "--summary"] {
         let output =
@@ -16968,6 +18598,8 @@ fn no_namespace_refuses_before_the_task_a_call_that_cannot_carry_a_chosen_id() {
     ] {
         let output =
             no_namespace_in_own_pid_namespace(own_pid_namespace(), &["--pid-base=5000"], &[call]);
+        // EXIT-CLASS: guest. chosen_guest_ids returns 1 itself when the
+        // unshare or seccomp call is refused; Hermit forwards its status.
         assert_eq!(output.status.code(), Some(1), "{call}: {}", stderr(&output));
         assert_eq!(stdout(&output), expected, "{call}: {}", stderr(&output));
     }
@@ -23262,6 +24894,7 @@ fn run_kvm_preserves_closed_standard_input() {
     // So this is a deliberate bare literal, like the guest arm of
     // `a_guest_side_fault_is_not_reported_as_a_hermit_internal_failure`: it must
     // NOT track a hermit constant, because it is not hermit's number.
+    // EXIT-CLASS: guest (cat's own status on a closed stdin, above)
     assert_eq!(
         output.status.code(),
         Some(1),
@@ -26541,6 +28174,48 @@ const SENDS_KVM_ADMITS: [(&str, &str); 12] = [
 ];
 
 /// The sends of tests/c/cross_process_signal_admission.c, by `kill` and by
+/// `tgkill`, to a child parked in an emulated `pause`, a polled `read` of a
+/// pipe, a long `nanosleep`, or a child wait (with no child ready, and with
+/// one already a zombie).
+const SENDS_TO_A_PARKED_RECEIVER: [(&str, &str); 10] = [
+    ("pause", "kill"),
+    ("pause", "tgkill"),
+    ("read", "kill"),
+    ("read", "tgkill"),
+    ("sleep", "kill"),
+    ("sleep", "tgkill"),
+    ("waitchild", "kill"),
+    ("waitchild", "tgkill"),
+    ("waitchild-ready", "kill"),
+    ("waitchild-ready", "tgkill"),
+];
+
+/// The default-fatal sends of tests/c/cross_process_signal_admission.c, by
+/// `kill` and by `tgkill`, to a one-thread child: runnable, parked in
+/// `pause` or a long `nanosleep`.
+const SENDS_FATAL_TO_A_ONE_THREAD_TARGET: [(&str, &str); 6] = [
+    ("fatal", "kill"),
+    ("fatal", "tgkill"),
+    ("pause-fatal", "kill"),
+    ("pause-fatal", "tgkill"),
+    ("sleep-fatal", "kill"),
+    ("sleep-fatal", "tgkill"),
+];
+
+/// The default-fatal sends by `kill` whose death the parent then observes
+/// through an exit store or the wait status: a child in `pause` holding a
+/// robust mutex, with a `set_tid_address` word registered, or killed by a
+/// core-dumping SIGQUIT, whose wait status (killed by QUIT, core dumped)
+/// must match. Split from `SENDS_FATAL_TO_A_ONE_THREAD_TARGET` so each
+/// test stays well inside nextest's per-test CPU budget: every KVM case
+/// runs the guest natively, on KVM and twice more under `--verify`.
+const SENDS_FATAL_DEATH_STORES_TO_A_ONE_THREAD_TARGET: [(&str, &str); 3] = [
+    ("robust-fatal", "kill"),
+    ("cleartid-fatal", "kill"),
+    ("pause-core", "kill"),
+];
+
+/// The sends of tests/c/cross_process_signal_admission.c, by `kill` and by
 /// `tgkill`, across a wait, a new thread or an exec.
 const SENDS_ACROSS_A_WAIT_A_THREAD_OR_AN_EXEC: [(&str, &str); 8] = [
     ("waitfatal", "kill"),
@@ -26666,6 +28341,186 @@ fn run_kvm_guest_signals_to_another_process_that_kvm_admits_match_linux() {
     );
 }
 
+/// tests/c/cross_process_signal_admission.c, by `kill` and by `tgkill`, as
+/// in `guest_signals_to_another_process_by_kill_tgkill_or_tkill_match_linux`
+/// (`SENDS_TO_A_PARKED_RECEIVER`), on ptrace: a caught SIGUSR1 ends the
+/// child's `pause`, polled `read` and long `nanosleep` with EINTR, the
+/// handler running once, as on Linux.
+#[test]
+fn guest_signals_to_a_parked_receiver_match_linux() {
+    assert_admitted_sends_match_linux(
+        "guest_signals_to_a_parked_receiver_match_linux",
+        AdmittedOn::Ptrace,
+        &SENDS_TO_A_PARKED_RECEIVER,
+    );
+}
+
+/// `guest_signals_to_a_parked_receiver_match_linux` on KVM, where stage X1
+/// slice D1 of the KVM cross-process signal design
+/// (https://github.com/rrnewton/hermit/issues/4485) admits a caught copy
+/// for a receiver parked in an emulated wait and the observation pass
+/// begins its observation, each case also verified bitwise. Before D1
+/// these sends were the `pause` and `read` named refusals of
+/// `run_kvm_guest_signals_kvm_cannot_yet_deliver_are_named_refusals`.
+#[test]
+fn run_kvm_guest_signals_to_a_parked_receiver_match_linux() {
+    assert_admitted_sends_match_linux(
+        "run_kvm_guest_signals_to_a_parked_receiver_match_linux",
+        AdmittedOn::Kvm,
+        &SENDS_TO_A_PARKED_RECEIVER,
+    );
+}
+
+/// tests/c/nanosleep_guest_send_due_time.c: a parent sends a caught
+/// SIGUSR1 to its child in a 150 ms nanosleep and then computes in the same
+/// turn, so the pass that can wake the child comes after its deadline
+/// (the 100/150 ms deadlines fall before the first pass after the kill,
+/// which the default 200 ms `--max-timeslice` bounds).
+/// Natively the sleep is interrupted at the send, before the deadline, and
+/// returns EINTR with time left. On KVM the guest-sent step likewise judges
+/// the sleep by the send's due time, and its remaining time is reported
+/// from there, so KVM matches the native lines and verifies bitwise. On
+/// ptrace the drain judges the sleep at its own committed time, by then
+/// past the deadline, so the sleep instead completes and the handler runs
+/// as the call returns — the one case where the backends' permitted Linux
+/// outcomes differ, pinned here so neither silently becomes the other's.
+#[test]
+fn run_kvm_guest_sent_signal_ends_nanosleep_at_its_due_time() {
+    if kvm_unavailable("run_kvm_guest_sent_signal_ends_nanosleep_at_its_due_time") {
+        return;
+    }
+    let _guard = hermit_run_guard();
+    let guest = nanosleep_guest_send_due_time_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let at_due = "B: nanosleep returned 0, rem positive no, handler ran 0\n\
+                  C: nanosleep EINTR, rem positive yes, handler ran 1\n\
+                  parent: done\n";
+    let native = Command::new(guest)
+        .output()
+        .expect("run the nanosleep-guest-send-due-time guest natively");
+    assert!(native.status.success(), "native: {native:?}");
+    assert_eq!(stdout(&native), at_due, "native");
+
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--",
+        guest,
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_eq!(
+        stdout(&output),
+        "B: nanosleep returned 0, rem positive no, handler ran 0\n\
+         C: nanosleep returned 0, rem positive no, handler ran 1\n\
+         parent: done\n",
+        "ptrace"
+    );
+
+    let args = [
+        "--backend=kvm",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--",
+        guest,
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_eq!(stdout(&output), at_due, "kvm");
+
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report = report.to_str().expect("report path should be UTF-8");
+    let args = [
+        "--backend=kvm",
+        "run",
+        "--strict",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report,
+        "--base-env=minimal",
+        "--",
+        guest,
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_eq!(stdout(&output), at_due, "--verify on kvm");
+    let log = stderr(&output);
+    assert!(
+        log.contains(":: comparison=BitwiseInfoV1 relaxations=none"),
+        "--verify on kvm: comparison was not canonical:\n{log}"
+    );
+    assert!(
+        log.contains(":: Success: deterministic. Determinism verified."),
+        "--verify on kvm: verification failed:\n{log}"
+    );
+    assert_bitwise_parity(report, "--verify on kvm");
+}
+
+/// tests/c/cross_process_signal_admission.c's default-fatal SIGTERM sends
+/// (`SENDS_FATAL_TO_A_ONE_THREAD_TARGET`), on ptrace: the one-thread child
+/// dies by the signal — runnable, parked in `pause` or a long `nanosleep`.
+#[test]
+fn guest_fatal_signals_to_a_one_thread_target_match_linux() {
+    assert_admitted_sends_match_linux(
+        "guest_fatal_signals_to_a_one_thread_target_match_linux",
+        AdmittedOn::Ptrace,
+        &SENDS_FATAL_TO_A_ONE_THREAD_TARGET,
+    );
+}
+
+/// `guest_fatal_signals_to_a_one_thread_target_match_linux` on KVM, where
+/// stage X1 slice F-minimal of the KVM cross-process signal design
+/// (https://github.com/rrnewton/hermit/issues/4485) admits a default-fatal
+/// copy only for this shape — one live thread, no vfork barrier, no live
+/// vfork child — and the receiver dies at its own boundary through the
+/// ordinary fatal receipt, exit stores and robust-list walk included,
+/// each case also verified bitwise. A two-thread child stays refused by
+/// name (`run_kvm_guest_signals_kvm_cannot_yet_deliver_are_named_refusals`,
+/// its `fatal-two` case).
+#[test]
+fn run_kvm_guest_fatal_signals_to_a_one_thread_target_match_linux() {
+    assert_admitted_sends_match_linux(
+        "run_kvm_guest_fatal_signals_to_a_one_thread_target_match_linux",
+        AdmittedOn::Kvm,
+        &SENDS_FATAL_TO_A_ONE_THREAD_TARGET,
+    );
+}
+
+/// The death-store fatal sends (`SENDS_FATAL_DEATH_STORES_TO_A_ONE_THREAD_TARGET`),
+/// on ptrace: the one-thread child in `pause` dies by the signal — holding
+/// a process-shared robust mutex (the parent's next lock answers
+/// EOWNERDEAD), with a `set_tid_address` word in shared memory (the kernel
+/// clears such a word only while another thread uses the address space, so
+/// for this child it keeps its tid and no futex wake comes), or killed by
+/// a core-dumping SIGQUIT whose wait status carries the core flag.
+#[test]
+fn guest_fatal_death_stores_to_a_one_thread_target_match_linux() {
+    assert_admitted_sends_match_linux(
+        "guest_fatal_death_stores_to_a_one_thread_target_match_linux",
+        AdmittedOn::Ptrace,
+        &SENDS_FATAL_DEATH_STORES_TO_A_ONE_THREAD_TARGET,
+    );
+}
+
+/// `guest_fatal_death_stores_to_a_one_thread_target_match_linux` on KVM,
+/// where the same slice F-minimal admission applies and the receiver dies
+/// through the ordinary fatal receipt, exit stores and robust-list walk
+/// included, each case also verified bitwise.
+#[test]
+fn run_kvm_guest_fatal_death_stores_to_a_one_thread_target_match_linux() {
+    assert_admitted_sends_match_linux(
+        "run_kvm_guest_fatal_death_stores_to_a_one_thread_target_match_linux",
+        AdmittedOn::Kvm,
+        &SENDS_FATAL_DEATH_STORES_TO_A_ONE_THREAD_TARGET,
+    );
+}
+
 /// tests/c/cross_process_signal_admission.c, by `kill` and by `tgkill`, as in
 /// `guest_signals_to_another_process_by_kill_tgkill_or_tkill_match_linux`
 /// (`SENDS_ACROSS_A_WAIT_A_THREAD_OR_AN_EXEC`), on ptrace:
@@ -26699,21 +28554,39 @@ fn run_kvm_guest_signals_to_another_process_across_a_wait_a_thread_or_an_exec_ma
 /// The modes of tests/c/cross_process_signal_admission.c whose admitted
 /// delivery on KVM is also run under `--verify --verify-strict`: the runnable
 /// receiver, which takes its copy at a boundary of its own
-/// (`CatchReach::Boundary`), and the receivers whose next probe takes it
+/// (`CatchReach::Boundary`), the receivers whose next probe takes it
 /// (`CatchReach::Probe`: `select`, `pselect6`, `rt_sigtimedwait`, including
-/// the wait for a blocked default-fatal SIGTERM), and the first of two
-/// threads in a backend-served `sigsuspend` (`CatchReach::BackendSuspend`),
-/// whose sibling must not take the copy. Native equality alone does
-/// not show that two runs commit the same schedule, so these rows need the
-/// bitwise comparison too (condition C1 of the deterministic-scheduling
-/// review of https://github.com/rrnewton/hermit/pull/5415).
-const STRICT_VERIFY_ADMITTED_MODES: [&str; 6] = [
+/// the wait for a blocked default-fatal SIGTERM), the receivers the
+/// observation pass serves (`CatchReach::Parked`: `pause`, a polled `read`,
+/// a long `nanosleep`, a child wait with no child ready or with one already
+/// a zombie), the first of two threads in a backend-served
+/// `sigsuspend` (`CatchReach::BackendSuspend`), whose sibling must not take
+/// the copy, and the one-thread receivers a default-fatal copy ends
+/// (`SendAdmission::Die`: runnable, parked in `pause` or a long `nanosleep`,
+/// holding a robust mutex, with a `set_tid_address` word registered, or
+/// killed by a core-dumping SIGQUIT in `pause`). Native equality alone
+/// does not show that two runs commit the same schedule, so these rows
+/// need the bitwise comparison too (condition C1 of the
+/// deterministic-scheduling review of
+/// https://github.com/rrnewton/hermit/pull/5415).
+const STRICT_VERIFY_ADMITTED_MODES: [&str; 17] = [
     "runnable",
     "select",
     "pselect",
     "sigtimedwait",
     "waitfatal",
     "sigsuspend-two",
+    "pause",
+    "read",
+    "sleep",
+    "waitchild",
+    "waitchild-ready",
+    "fatal",
+    "pause-fatal",
+    "sleep-fatal",
+    "robust-fatal",
+    "cleartid-fatal",
+    "pause-core",
 ];
 
 /// The modes of `SENDS_KVM_ADMITS` that ptrace refuses by name. With both of
@@ -26880,12 +28753,20 @@ const RAW_SELECT_MODES: [&str; 4] = [
 ];
 
 /// tests/c/cross_process_signal_admission.c on KVM: the sends to another
-/// process that stage X1 slice C refuses by name, before any effect
+/// process that stage X1 still refuses by name, before any effect
 /// (https://github.com/rrnewton/hermit/issues/4485): a caught signal to a
-/// child parked in `pause` or in a polled `read` of a pipe (slice D), to one
-/// in a `poll` whose probe never takes a pending signal (slice D), and to one
-/// waiting on a futex (N8a); a default-fatal SIGTERM (slice F); SIGKILL
-/// (slice G); and a default stop (stage X2). A fail-closed run ends with the policy-refusal status naming
+/// child in a `poll` whose probe never takes a pending signal (slice D) or
+/// waiting on a futex (N8a); a default-fatal SIGTERM to a two-thread
+/// child or to a one-thread child polling in `rt_sigtimedwait` — for
+/// another signal (`waitother-*`) or for SIGTERM itself unblocked
+/// (`waitunblocked`), whose probe takes only wait-set copies and would
+/// not end the wait where Linux kills it at once (slice F; the native
+/// runs below show that behaviour); SIGKILL (slice G); and a default
+/// stop (stage X2). The
+/// `pause`, polled `read` and `nanosleep` receivers slice D1 admits are
+/// `run_kvm_guest_signals_to_a_parked_receiver_match_linux`, and the
+/// one-thread fatal shapes slice F-minimal admits are
+/// `run_kvm_guest_fatal_signals_to_a_one_thread_target_match_linux`. A fail-closed run ends with the policy-refusal status naming
 /// the refusal, and the sender prints nothing after its call. With
 /// `--allow-unsupported-syscalls` the call returns ENOSYS and the child sees
 /// nothing: it reports as if no signal had been sent.
@@ -26905,22 +28786,26 @@ fn run_kvm_guest_signals_kvm_cannot_yet_deliver_are_named_refusals() {
     let guest = cross_process_signal_admission_guest()
         .to_str()
         .expect("guest path should be UTF-8");
-    let parked = "is parked in an emulated pause, nanosleep, polled read or child wait, which \
-                  KVM does not yet end for a signal another process sends (stage X1 slice D)";
+    // The native behaviour the three sigtimedwait refusals name: SIGTERM
+    // kills a child waiting for another signal (forever or with a timeout)
+    // and a child waiting for SIGTERM itself unblocked.
+    for mode in ["waitother-forever", "waitother", "waitunblocked"] {
+        let native = Command::new(guest)
+            .args([mode, "kill"])
+            .output()
+            .expect("run the cross-process-signal-admission guest natively");
+        assert!(native.status.success(), "{mode} native: {native:?}");
+        assert_eq!(
+            stdout(&native),
+            "kill of TERM: 0\nchild killed by TERM\n",
+            "{mode} native"
+        );
+    }
+    let die_reason = "its default action ends the process, which KVM cannot yet carry out for a signal \
+                      another process sends to a target with more than one live thread, \
+                      a vfork parent, a live vfork child, a receiver polling in rt_sigtimedwait, \
+                      or no chosen receiver (stage X1 slice F)";
     let cases: [(&str, &str, &str); 7] = [
-        (
-            "pause",
-            parked,
-            "kill of USR1: -1 ENOSYS\nchild: pause returned -1 EINTR\nchild: alarm 1\n\
-             child: handler ran 0 time(s)\nchild exited 0\n",
-        ),
-        // Its own alarm ends the read, which reports the timeout (exit 41).
-        (
-            "read",
-            parked,
-            "kill of USR1: -1 ENOSYS\nchild: read returned -1 EINTR\n\
-             child: handler ran 0 time(s)\nchild exited 41\n",
-        ),
         (
             "poll",
             "polls in a call whose probe never takes a pending signal (poll, epoll_wait, an \
@@ -26936,10 +28821,21 @@ fn run_kvm_guest_signals_kvm_cannot_yet_deliver_are_named_refusals() {
              child: handler ran 0 time(s)\nchild exited 0\n",
         ),
         (
-            "fatal",
-            "its default action ends the process, which KVM cannot yet carry out for a signal \
-             another process sends (stage X1 slice F)",
-            "kill of TERM: -1 ENOSYS\nchild: handler ran 0 time(s)\nchild exited 0\n",
+            "fatal-two",
+            die_reason,
+            "kill of TERM: -1 ENOSYS\nchild exited 0\n",
+        ),
+        (
+            "waitother",
+            die_reason,
+            "kill of TERM: -1 ENOSYS\nchild: sigtimedwait returned -1 EAGAIN\n\
+             child exited 0\n",
+        ),
+        (
+            "waitunblocked",
+            die_reason,
+            "kill of TERM: -1 ENOSYS\nchild: sigtimedwait returned -1 EAGAIN\n\
+             child exited 0\n",
         ),
         (
             "sigkill",
@@ -26988,6 +28884,9 @@ fn run_kvm_guest_signals_kvm_cannot_yet_deliver_are_named_refusals() {
             "waits in select, and select has no signal mask the backend can check; use pselect6",
         );
     }
+    // The same fail-closed-only shape as a raw `select` with no timeout:
+    // allowed, the wait nothing ends has no transcript to compare.
+    assert_refused("waitother-forever", die_reason);
     for (mode, reason, allowed) in cases {
         assert_refused(mode, reason);
         let args = [
@@ -27009,6 +28908,79 @@ fn run_kvm_guest_signals_kvm_cannot_yet_deliver_are_named_refusals() {
             stderr(&output)
         );
     }
+}
+
+/// tests/c/pause_cross_task_signal.c whole, the KVM verify cell
+/// `c-programs/pause-cross-task-signal`: a parent signals its child parked
+/// in `pause` or a long `nanosleep`. Natively and on ptrace every case
+/// passes. On KVM, stage X1 slices D1 (caught copies to a parked receiver)
+/// and F-minimal (a default-fatal copy to a one-thread target) admit
+/// pause-fatal, pause-caught and pause-ignored, whose lines print exactly
+/// as natively; the next case, pause-stop's SIGTSTP, then stops the run
+/// with the named stage-X2 refusal, so sleep-fatal and sleep-caught do
+/// not run in this program on KVM (they are
+/// `run_kvm_guest_fatal_signals_to_a_one_thread_target_match_linux` and
+/// `run_kvm_guest_signals_to_a_parked_receiver_match_linux`).
+#[test]
+fn run_kvm_pause_cross_task_signal_stops_at_the_x2_case() {
+    if kvm_unavailable("run_kvm_pause_cross_task_signal_stops_at_the_x2_case") {
+        return;
+    }
+    let _guard = hermit_run_guard();
+    let guest = pause_cross_task_signal_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let native = Command::new(guest)
+        .output()
+        .expect("run the pause-cross-task-signal guest natively");
+    assert!(native.status.success(), "native: {native:?}");
+    let native = stdout(&native);
+    assert!(
+        native.ends_with("PAUSE_CROSS_TASK_SIGNAL_OK\n"),
+        "the native run is the oracle:\n{native}"
+    );
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--",
+        guest,
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_eq!(stdout(&output), native, "ptrace");
+
+    let args = [
+        "--backend=kvm",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--",
+        guest,
+    ];
+    let output = hermit(&args);
+    let (out, err) = (stdout(&output), stderr(&output));
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "the KVM run must stop at pause-stop as a policy refusal\nstdout:\n{out}\nstderr:\n{err}"
+    );
+    assert_eq!(
+        out,
+        "pause-fatal: killed by signal 15\n\
+         pause-caught: exit 10\n\
+         pause-ignored: killed by signal 15\n",
+        "KVM completes exactly the fatal, caught and ignored cases first"
+    );
+    assert!(
+        err.contains("HERMIT_POLICY_REFUSAL class=policy-refusal")
+            && err.contains("kill refused: KVM cannot deliver signal 20")
+            && err.contains(
+                "its default action stops the process, which KVM does not support (stage X2)"
+            ),
+        "the KVM run did not name the stage-X2 stop refusal\nstderr:\n{err}"
+    );
 }
 
 /// tests/c/kill_child_and_wait.c: a parent kills its own pausing child with
@@ -31756,6 +33728,549 @@ fn run_rejects_a_missing_mount_target_outside_tmp_by_name() {
             "does not exist on this host",
         ],
     );
+}
+
+/// Every mount at `/` is refused by name before any guest runs, on each
+/// launch path that takes caller mounts: the container, `--namespace-only`,
+/// and `record start`. The container makes such a mount over the root but
+/// never enters it, so the guest would keep the current root; a bind of `/`
+/// itself is refused too. Refused, the guest never runs to print its marker.
+#[test]
+fn a_mount_at_the_root_the_guest_would_not_enter_is_refused_before_launch() {
+    let source = tempfile::tempdir().unwrap();
+    let bind = format!("--bind={}:/", source.path().display());
+    let tmpfs = "--mount=type=tmpfs,target=/";
+    let root_bind = "--bind=/:/";
+    let guest = ["--", "/bin/echo", "GUEST_RAN"];
+    for flags in [
+        vec!["run", bind.as_str()],
+        vec!["run", "--namespace-only", bind.as_str()],
+        vec!["run", tmpfs],
+        vec!["record", "start", tmpfs],
+        vec!["run", root_bind],
+        vec!["run", "--namespace-only", root_bind],
+    ] {
+        let args = [flags.as_slice(), &guest].concat();
+        let output = hermit(&args);
+        assert_hermit_refusal_contains(
+            &output,
+            Refusal::Hermit,
+            &[
+                "would not become the guest's root: Hermit refuses every mount at /",
+                "HERMIT_INTERNAL_FAILURE class=cli-error",
+            ],
+        );
+        assert!(
+            !stdout(&output).contains("GUEST_RAN"),
+            "{args:?}: the guest must not run: {output:?}"
+        );
+    }
+}
+
+/// A host autofs mountpoint for the autofs rows, with the directory that
+/// holds it, from this process's mount table: the first in path order that
+/// lies under neither `/proc` nor `/sys`, has nothing else mounted at its own
+/// path, and whose parent is not `/` (which the root rule would judge first)
+/// and lies at or below no autofs mountpoint. `None` on a host with none (the
+/// hermetic image may have none).
+fn host_autofs_below_a_directory() -> Option<(PathBuf, PathBuf)> {
+    let table = std::fs::read("/proc/self/mountinfo").expect("read /proc/self/mountinfo");
+    autofs_below_a_directory_in(&table)
+}
+
+/// [`host_autofs_below_a_directory`]'s choice from the mount table text `table`, each mountpoint's
+/// raw bytes unescaped as the autofs check reads them (mountinfo's `\ooo` octal escapes); a row
+/// whose mountpoint does not unescape is no candidate.
+fn autofs_below_a_directory_in(table: &[u8]) -> Option<(PathBuf, PathBuf)> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let unescape = |field: &[u8]| -> Option<PathBuf> {
+        let mut out = Vec::new();
+        let mut rest = field;
+        while let Some((&byte, tail)) = rest.split_first() {
+            if byte == b'\\' {
+                let digits = std::str::from_utf8(tail.get(..3)?).ok()?;
+                out.push(u8::from_str_radix(digits, 8).ok()?);
+                rest = &tail[3..];
+            } else {
+                out.push(byte);
+                rest = tail;
+            }
+        }
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(&out)))
+    };
+    let rows: Vec<(PathBuf, Vec<u8>)> = table
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| {
+            let fields: Vec<&[u8]> = line.split(|&byte| byte == b' ').collect();
+            let separator = fields.iter().position(|field| *field == b"-")?;
+            Some((
+                unescape(fields.get(4).copied()?)?,
+                fields.get(separator + 1)?.to_vec(),
+            ))
+        })
+        .collect();
+    let autofs: Vec<PathBuf> = rows
+        .iter()
+        .filter(|(_, fstype)| fstype == b"autofs")
+        .map(|(mountpoint, _)| mountpoint.clone())
+        .collect();
+    let mut candidates: Vec<&PathBuf> = autofs
+        .iter()
+        .filter(|mountpoint| {
+            let parent = mountpoint.parent().unwrap_or(Path::new("/"));
+            !mountpoint.starts_with("/proc")
+                && !mountpoint.starts_with("/sys")
+                && rows.iter().filter(|(row, _)| row == *mountpoint).count() == 1
+                && parent != Path::new("/")
+                && !autofs.iter().any(|other| parent.starts_with(other))
+        })
+        .collect();
+    candidates.sort();
+    let mountpoint = (*candidates.first()?).clone();
+    let parent = mountpoint.parent()?.to_path_buf();
+    Some((mountpoint, parent))
+}
+
+/// The autofs rows' helper reads mountpoints as the autofs check does: an autofs mountpoint whose
+/// name the kernel escapes in mountinfo (here a space, as `\040`) is chosen by its real path.
+#[test]
+fn the_autofs_rows_helper_reads_mountpoints_as_the_check_does() {
+    let root = "1 0 0:1 / / rw - xfs xfs rw\n";
+    let autofs = "2 1 0:2 / /srv/a\\040b/key rw - autofs autofs rw\n";
+    let table = format!("{root}{autofs}");
+    assert_eq!(
+        autofs_below_a_directory_in(table.as_bytes()),
+        Some((PathBuf::from("/srv/a b/key"), PathBuf::from("/srv/a b")))
+    );
+}
+
+/// In Hermit's container a bind whose source holds a host autofs mount, or
+/// lies on one, is refused by name before launch, on `hermit run` and on
+/// `hermit record start`: the container makes the host's autofs mounts
+/// unbindable, and Linux will not bind such a tree there, so the setup failed
+/// with only `EPERM` or `EINVAL` from a mount, naming neither the autofs
+/// mount nor the bind. Each of the three legs runs even when an earlier one
+/// fails, and the test then names every leg that failed, so a red shows each
+/// leg's own result. Skipped by name on a host with no such autofs mount.
+#[test]
+fn a_bind_of_a_tree_holding_an_autofs_mount_is_refused_by_name_in_the_container() {
+    let Some((autofs, parent)) = host_autofs_below_a_directory() else {
+        record_test_skip(
+            "a_bind_of_a_tree_holding_an_autofs_mount_is_refused_by_name_in_the_container",
+            "this host has no autofs mount below a plain directory",
+        );
+        return;
+    };
+    let target = tempfile::tempdir().unwrap();
+    let holds = format!("--bind={}:/tmp/p", parent.display());
+    let on = format!("--bind={}:/tmp/v", autofs.display());
+    let record_holds = format!(
+        "--mount=type=bind,source={},target={}",
+        parent.display(),
+        target.path().display()
+    );
+    let holds_text = format!("holds the autofs mount at {}/", parent.display());
+    let on_text = format!("lies on the autofs mount at {},", autofs.display());
+    let guest = ["--", "/bin/echo", "GUEST_RAN"];
+    let legs = [
+        (vec!["run", holds.as_str()], holds_text.as_str()),
+        (vec!["run", on.as_str()], on_text.as_str()),
+        (
+            vec!["record", "start", record_holds.as_str()],
+            holds_text.as_str(),
+        ),
+    ];
+    let total = legs.len();
+    let mut failed = Vec::new();
+    for (flags, want) in legs {
+        let args = [flags.as_slice(), &guest].concat();
+        // A leg's failed assertion is caught here, its full message printed
+        // by the panic hook, so the later legs still run.
+        let leg = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let output = hermit(&args);
+            assert_hermit_refusal_contains(
+                &output,
+                Refusal::Hermit,
+                &[want, "HERMIT_INTERNAL_FAILURE class=cli-error"],
+            );
+            assert!(
+                !stdout(&output).contains("GUEST_RAN"),
+                "{args:?}: the guest must not run: {output:?}"
+            );
+        }));
+        if let Err(payload) = leg {
+            let message = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("a panic with no message");
+            failed.push(format!(
+                "{flags:?}: {}",
+                message.lines().next().unwrap_or_default()
+            ));
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "{} of {total} legs failed:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
+
+/// Guards that the autofs refusal is the container's alone: under
+/// `--namespace-only`, which marks no autofs mount unbindable, a bind of a
+/// tree that holds a host autofs mount, and of the autofs mount itself, still
+/// runs. Skipped by name on a host with no such autofs mount.
+#[test]
+fn a_bind_of_a_tree_holding_an_autofs_mount_still_runs_under_namespace_only() {
+    let Some((autofs, parent)) = host_autofs_below_a_directory() else {
+        record_test_skip(
+            "a_bind_of_a_tree_holding_an_autofs_mount_still_runs_under_namespace_only",
+            "this host has no autofs mount below a plain directory",
+        );
+        return;
+    };
+    for bind in [
+        format!("--bind={}:/tmp/p", parent.display()),
+        format!("--bind={}:/tmp/v", autofs.display()),
+    ] {
+        let output = hermit(&[
+            "run",
+            "--namespace-only",
+            bind.as_str(),
+            "--",
+            "/bin/echo",
+            "GUEST_RAN",
+        ]);
+        assert!(output.status.success(), "{bind}: {output:?}");
+        assert!(
+            stdout(&output).contains("GUEST_RAN"),
+            "{bind}: the guest must run: {output:?}"
+        );
+    }
+}
+
+/// The text a guest prints when a bind climbing out of the private `/tmp`
+/// lands on `/` and `/..` steps onto it.
+const CLIMB_MARKER: &str = "CLIMB-MARKER";
+
+/// The number of components below `/` of `dir`'s real path: symlinks are
+/// resolved, as the kernel walks them, whose `..` is physical.
+fn real_depth(dir: &Path) -> usize {
+    std::fs::canonicalize(dir)
+        .unwrap_or_else(|error| panic!("canonicalize {}: {error}", dir.display()))
+        .components()
+        .filter(|component| matches!(component, std::path::Component::Normal(_)))
+        .count()
+}
+
+/// A source directory holding [`CLIMB_MARKER`] in its file `MARKER`.
+fn climb_marker_source() -> tempfile::TempDir {
+    let source = tempfile::tempdir().expect("source tempdir");
+    std::fs::write(source.path().join("MARKER"), CLIMB_MARKER).expect("write the marker");
+    source
+}
+
+/// Run `hermit run FLAGS --bind=SOURCE:/tmp/..(CLIMBS times) -- /bin/cat
+/// /../MARKER` with `TMPDIR` set to `tmpdir`, and assert that the root rule
+/// refuses it before any guest runs, and that the refused launch leaves
+/// `tmpdir` holding exactly the names in `kept`: a staging directory it made
+/// there is gone.
+fn assert_climb_out_of_tmp_refused(
+    label: &str,
+    tmpdir: &Path,
+    kept: &[&str],
+    flags: &[&str],
+    source: &Path,
+    climbs: usize,
+) {
+    let bind = format!("--bind={}:/tmp{}", source.display(), "/..".repeat(climbs));
+    let mut args = vec!["run"];
+    args.extend_from_slice(flags);
+    args.extend([bind.as_str(), "--", "/bin/cat", "/../MARKER"]);
+    let mut command = hermit_command(&args);
+    command.env("TMPDIR", tmpdir);
+    let output = hermit_test::hermit_output(label, &mut command);
+    assert_hermit_refusal_contains(
+        &output,
+        Refusal::Hermit,
+        &["would not become the guest's root: Hermit refuses every mount at /"],
+    );
+    assert!(
+        !stdout(&output).contains(CLIMB_MARKER),
+        "{label}: the guest must not run: {output:?}"
+    );
+    let mut left: Vec<String> = std::fs::read_dir(tmpdir)
+        .expect("read TMPDIR")
+        .map(|entry| {
+            entry
+                .expect("a TMPDIR entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    left.sort();
+    let mut want: Vec<String> = kept.iter().map(|name| name.to_string()).collect();
+    want.sort();
+    assert_eq!(
+        left, want,
+        "{label}: the refused launch must leave nothing behind in TMPDIR"
+    );
+}
+
+/// A bind into `/tmp` is staged into the directory the launch makes for the
+/// private `/tmp`, one component below `TMPDIR`, so a `..` in its target
+/// climbs from that directory's real depth. The root check judges that same
+/// directory: a name planted in `TMPDIR` that the launch never uses (the
+/// name an earlier revision's check stood in for the directory, here a link
+/// to a deeper directory) changes nothing, and a target that climbs exactly
+/// to `/` from the real directory is refused, on the launch route `flags`
+/// selects.
+fn assert_a_planted_name_changes_nothing(label: &str, flags: &[&str]) {
+    let source = climb_marker_source();
+    let tmpdir = tempfile::tempdir().expect("TMPDIR");
+    let deep = tmpdir.path().join("deep/a/b");
+    std::fs::create_dir_all(&deep).expect("the deeper directory");
+    std::os::unix::fs::symlink(&deep, tmpdir.path().join(".hermit-private-tmp"))
+        .expect("the planted link");
+    let climbs = real_depth(tmpdir.path()) + 1;
+    assert_climb_out_of_tmp_refused(
+        label,
+        tmpdir.path(),
+        &["deep", ".hermit-private-tmp"],
+        flags,
+        source.path(),
+        climbs,
+    );
+}
+
+/// [`assert_a_planted_name_changes_nothing`] on the container route.
+#[test]
+fn a_bind_climbing_out_of_the_private_tmp_is_judged_against_the_real_staging_directory() {
+    assert_a_planted_name_changes_nothing("container", &[]);
+}
+
+/// [`assert_a_planted_name_changes_nothing`] under `--namespace-only`.
+#[test]
+fn a_bind_climbing_out_of_the_private_tmp_is_judged_against_the_real_staging_directory_under_namespace_only()
+ {
+    assert_a_planted_name_changes_nothing("--namespace-only", &["--namespace-only"]);
+}
+
+/// Guards the depth the root check counts for the private `/tmp`: with
+/// `TMPDIR` three directories deeper than usual, and with `TMPDIR` reached
+/// through a link to a deeper directory (whose real depth, not the link's,
+/// is what `..` climbs), a bind into `/tmp` that climbs exactly to `/` from
+/// the launch's staging directory is refused.
+#[test]
+fn a_bind_climbing_out_of_the_private_tmp_is_refused_at_the_real_depth_of_tmpdir() {
+    let source = climb_marker_source();
+    let base = tempfile::tempdir().expect("base");
+    let deeper = base.path().join("x/y/z");
+    std::fs::create_dir_all(&deeper).expect("the deeper TMPDIR");
+    let linked = base.path().join("p/q/r");
+    std::fs::create_dir_all(&linked).expect("the link's target");
+    let link = base.path().join("link");
+    std::os::unix::fs::symlink(&linked, &link).expect("the TMPDIR link");
+    for (label, tmpdir) in [
+        ("a deeper TMPDIR", &deeper),
+        ("a TMPDIR through a link", &link),
+    ] {
+        let climbs = real_depth(tmpdir) + 1;
+        assert_climb_out_of_tmp_refused(label, tmpdir, &[], &[], source.path(), climbs);
+    }
+}
+
+/// Guards `--tmp`: its directory is the staging directory itself, so a bind
+/// into `/tmp` that climbs exactly to `/` from that directory's real depth is
+/// refused, both for a directory that does not exist yet, which the refused
+/// launch must not create, and for one reached through a link to a deeper
+/// directory.
+#[test]
+fn a_bind_climbing_out_of_a_chosen_tmp_is_refused_and_creates_nothing() {
+    let source = climb_marker_source();
+    let base = tempfile::tempdir().expect("base");
+    let tmpdir = tempfile::tempdir().expect("TMPDIR");
+    let unmade = base.path().join("unmade/inner");
+    // Not there yet: its depth is its parent's real depth plus two.
+    let unmade_climbs = real_depth(base.path()) + 2;
+    let linked = base.path().join("m/n/o");
+    std::fs::create_dir_all(&linked).expect("the link's target");
+    let link = base.path().join("tmplink");
+    std::os::unix::fs::symlink(&linked, &link).expect("the --tmp link");
+    let link_climbs = real_depth(&link);
+    for (label, chosen, climbs) in [
+        ("an unmade --tmp", &unmade, unmade_climbs),
+        ("a --tmp through a link", &link, link_climbs),
+    ] {
+        let tmp = format!("--tmp={}", chosen.display());
+        assert_climb_out_of_tmp_refused(
+            label,
+            tmpdir.path(),
+            &[],
+            &[tmp.as_str()],
+            source.path(),
+            climbs,
+        );
+    }
+    assert!(
+        !base.path().join("unmade").exists(),
+        "the refused launch created --tmp's directory"
+    );
+}
+
+/// A relative `--tmp` names a directory below the working directory: Hermit
+/// makes it absolute once, so the root check, the directory made and the
+/// setup all use the same path, and a bind staged into `/tmp` is read through
+/// it.
+#[test]
+fn a_relative_tmp_is_made_absolute_and_a_staged_bind_reads_through_it() {
+    let cwd = tempfile::tempdir().expect("working directory");
+    let source = climb_marker_source();
+    let bind = format!("--bind={}:/tmp/x", source.path().display());
+    let mut command = hermit_command(&[
+        "run",
+        "--tmp=rel/t",
+        bind.as_str(),
+        "--",
+        "/bin/cat",
+        "/tmp/x/MARKER",
+    ]);
+    command.current_dir(cwd.path());
+    let output = hermit_test::hermit_output("a relative --tmp", &mut command);
+    assert!(output.status.success(), "{output:?}");
+    assert!(stdout(&output).contains(CLIMB_MARKER), "{output:?}");
+    assert!(
+        cwd.path().join("rel/t").is_dir(),
+        "the relative --tmp is made below the working directory"
+    );
+}
+
+/// A relative `TMPDIR` is made absolute once too: the fresh staging directory
+/// is made in it, below the working directory, a bind staged into `/tmp` is
+/// read through it, and the directory is gone after the run.
+#[test]
+fn a_relative_tmpdir_is_made_absolute_and_a_staged_bind_reads_through_it() {
+    let cwd = tempfile::tempdir().expect("working directory");
+    std::fs::create_dir(cwd.path().join("rel")).expect("the relative TMPDIR");
+    let source = climb_marker_source();
+    let bind = format!("--bind={}:/tmp/x", source.path().display());
+    let mut command = hermit_command(&["run", bind.as_str(), "--", "/bin/cat", "/tmp/x/MARKER"]);
+    command.current_dir(cwd.path()).env("TMPDIR", "rel");
+    let output = hermit_test::hermit_output("a relative TMPDIR", &mut command);
+    assert!(output.status.success(), "{output:?}");
+    assert!(stdout(&output).contains(CLIMB_MARKER), "{output:?}");
+    let left = std::fs::read_dir(cwd.path().join("rel"))
+        .expect("read the relative TMPDIR")
+        .count();
+    assert_eq!(left, 0, "the run's staging directory must be gone");
+}
+
+/// The root check walks a relative `--tmp` at its absolute depth: two climbs
+/// out of `rel/t` end at the working directory, which is accepted, and one
+/// climb more than the absolute depth of `rel/t` ends at `/`, which is refused.
+/// The bind's source is the working directory itself, so that the bind keeps
+/// `rel/t`, the private `/tmp`'s own directory, in place for the setup.
+#[test]
+fn a_bind_climbing_out_of_a_relative_tmp_is_judged_at_its_absolute_depth() {
+    let cwd = tempfile::tempdir().expect("working directory");
+    let launch = |climbs: usize, label: &str| {
+        let bind = format!(
+            "--bind={}:/tmp{}",
+            cwd.path().display(),
+            "/..".repeat(climbs)
+        );
+        let mut command = hermit_command(&["run", "--tmp=rel/t", bind.as_str(), "--", "/bin/true"]);
+        command.current_dir(cwd.path());
+        hermit_test::hermit_output(label, &mut command)
+    };
+    let output = launch(2, "two climbs out of a relative --tmp");
+    assert!(output.status.success(), "{output:?}");
+    let climbs = real_depth(&cwd.path().join("rel/t")) + 1;
+    let output = launch(climbs, "a climb to / out of a relative --tmp");
+    assert_hermit_refusal_contains(
+        &output,
+        Refusal::Hermit,
+        &["would not become the guest's root: Hermit refuses every mount at /"],
+    );
+}
+
+/// A bind at `/` beside a target under `/tmp` (and no `--tmp`) is refused by
+/// the root rule in option validation, before standard input is read or the
+/// program is looked up: validation judges every step of such a plan but the
+/// staged one, which only the launch can place. The guest never runs.
+#[test]
+fn a_root_bind_beside_a_staged_target_is_refused_before_launch() {
+    let source = tempfile::tempdir().expect("source");
+    let empty = tempfile::tempdir().expect("empty source");
+    let staged = format!("--bind={}:/tmp/x", source.path().display());
+    let root = format!("--bind={}:/", empty.path().display());
+    let routes: [&[&str]; 2] = [&[], &["--namespace-only"]];
+    for flags in routes {
+        let mut args = vec!["run"];
+        args.extend_from_slice(flags);
+        args.extend([
+            staged.as_str(),
+            root.as_str(),
+            "--",
+            "/bin/echo",
+            "GUEST_RAN",
+        ]);
+        let output = hermit(&args);
+        assert_hermit_refusal_contains(
+            &output,
+            Refusal::Hermit,
+            &["would not become the guest's root: Hermit refuses every mount at /"],
+        );
+        assert!(
+            !stdout(&output).contains("GUEST_RAN"),
+            "{args:?}: the guest must not run: {output:?}"
+        );
+    }
+}
+
+/// Pins what `hermit run` does today with a plan that has both a target
+/// under `/tmp` holding a `..` (and no `--tmp`) and a bind at `/` that hides
+/// the guest program. Option validation leaves all of such a plan to the
+/// launch, since the staged target can climb out of the private `/tmp`
+/// staging directory the launch makes, so the program is looked up through
+/// the mounts first and reported as not found, before the root check, which
+/// would refuse the bind, runs at the launch. The guest never runs. A change
+/// in that order shows here.
+#[test]
+fn a_root_bind_hiding_the_program_beside_a_staged_target_is_reported_as_a_missing_program() {
+    let source = tempfile::tempdir().expect("source");
+    let empty = tempfile::tempdir().expect("empty source");
+    let staged = format!("--bind={}:/tmp/../x", source.path().display());
+    let root = format!("--bind={}:/", empty.path().display());
+    let routes: [&[&str]; 2] = [&[], &["--namespace-only"]];
+    for flags in routes {
+        let mut args = vec!["run"];
+        args.extend_from_slice(flags);
+        args.extend([
+            staged.as_str(),
+            root.as_str(),
+            "--",
+            "/bin/echo",
+            "GUEST_RAN",
+        ]);
+        let output = hermit(&args);
+        assert_hermit_refusal_contains(
+            &output,
+            Refusal::GuestNotFound,
+            &["guest program not found"],
+        );
+        assert!(
+            !stderr(&output).contains("would not become the guest's root"),
+            "{args:?}: {output:?}"
+        );
+        assert!(
+            !stdout(&output).contains("GUEST_RAN"),
+            "{args:?}: the guest must not run: {output:?}"
+        );
+    }
 }
 
 #[test]
@@ -39167,28 +41682,180 @@ fn capped_run_exits_promptly_on_a_full_terminal_with_the_terminal_query_denied(e
     assert_eq!(status.code(), Some(HERMIT_LOG_CAP_EXIT), "{status:?}");
 }
 
+/// The gdbserver port a plain `hermit run --gdbserver` names in its attach
+/// line on stderr, once it has written that line.
+fn gdbserver_port_from_attach_line(stderr: &str) -> Option<u16> {
+    stderr
+        .split("hermit run: the guest waits for one gdb client on 127.0.0.1:")
+        .nth(1)?
+        .split(' ')
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// The gdbserver port a `hermit run --dap-listen` names in its attach hint
+/// (`"target": "127.0.0.1:PORT"`) on stderr, once it has written the hint.
+fn gdbserver_port_from_attach_hint(stderr: &str) -> Option<u16> {
+    stderr
+        .split("\"target\": \"127.0.0.1:")
+        .nth(1)?
+        .split('"')
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// The ports of the LISTEN rows of a `/proc/PID/net/tcp` table whose socket
+/// inode is one of `inodes`. After a header line, each row reads `sl
+/// local_address rem_address st tx_queue:rx_queue tr:tm->when retrnsmt uid
+/// timeout inode ...`: the local port is the hexadecimal after the address's
+/// ':', and LISTEN is state `0A`.
+fn proc_net_tcp_listening_ports(table: &str, inodes: &[u64]) -> Vec<u16> {
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|row| {
+            let fields: Vec<&str> = row.split_whitespace().collect();
+            let port = u16::from_str_radix(fields.get(1)?.rsplit(':').next()?, 16).ok()?;
+            let inode: u64 = fields.get(9)?.parse().ok()?;
+            (fields.get(3) == Some(&"0A") && inodes.contains(&inode)).then_some(port)
+        })
+        .collect()
+}
+
+/// The TCP port that the `hermit run --gdbserver` process `pid` listens on,
+/// read from that process's own descriptors and network view, for a run
+/// whose stderr, and so its attach line, cannot be read.
+///
+/// `pid`, the hermit process a test spawns, holds the listening socket for
+/// the whole run: it binds the port before the container exists
+/// (`bind_gdbserver_port` in run.rs), hands it, with the rest of the
+/// container's state, to `owned_container::run` (in `launch_armed`), where
+/// only the container child takes it to serve gdb
+/// (`GdbPort::serve_next_gdbserver`), and gets its own copy back, with that
+/// state, only once that child exits. The tracer's relay listens on that same
+/// socket (`GdbPort::relay` in gdbserver.rs). The socket is IPv4
+/// (`GdbPort::bind`), so only `/proc/PID/net/tcp` is read. `Err` says what
+/// this saw.
+fn gdbserver_listening_port_of(pid: u32) -> Result<u16, String> {
+    let inodes: Vec<u64> = fs::read_dir(format!("/proc/{pid}/fd"))
+        .map_err(|error| format!("gdbserver_listening_port_of({pid}): /proc/{pid}/fd: {error}"))?
+        .filter_map(|entry| {
+            let target = fs::read_link(entry.ok()?.path()).ok()?;
+            let inode = target
+                .to_str()?
+                .strip_prefix("socket:[")?
+                .strip_suffix(']')?;
+            inode.parse().ok()
+        })
+        .collect();
+    let table = fs::read_to_string(format!("/proc/{pid}/net/tcp")).map_err(|error| {
+        format!("gdbserver_listening_port_of({pid}): /proc/{pid}/net/tcp: {error}")
+    })?;
+    match proc_net_tcp_listening_ports(&table, &inodes)[..] {
+        [port] => Ok(port),
+        ref ports => Err(format!(
+            "gdbserver_listening_port_of({pid}): {} LISTEN rows of /proc/{pid}/net/tcp hold one \
+             of the socket inodes {inodes:?} of /proc/{pid}/fd, not 1: ports {ports:?}",
+            ports.len()
+        )),
+    }
+}
+
+/// [`proc_net_tcp_listening_ports`] on rows in `/proc/net/tcp`'s layout
+/// (the kernel's Documentation/networking/proc_net_tcp.rst), and on this
+/// process's own live table for a listener it holds.
+#[test]
+fn proc_net_tcp_listening_ports_parse_a_real_layout() {
+    let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  \
+                 timeout inode\n   \
+                 0: 0100007F:A3F5 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        \
+                 0 40001 1 0000000000000000 100 0 0 10 0\n   \
+                 1: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        \
+                 0 40002 1 0000000000000000 100 0 0 10 0\n   \
+                 2: 0100007F:A3F5 0100007F:C350 01 00000000:00000000 00:00000000 00000000     0        \
+                 0 40003 1 0000000000000000 20 4 30 10 -1\n   \
+                 3: 0100007F:1F91 0100007F:C351 06 00000000:00000000 03:00000F9A 00000000     0        \
+                 0 0 3 0000000000000000\n";
+    assert_eq!(proc_net_tcp_listening_ports(table, &[40001]), vec![0xA3F5]);
+    assert_eq!(
+        proc_net_tcp_listening_ports(table, &[40001, 40002]),
+        vec![0xA3F5, 0x1F90]
+    );
+    // A connection on the listener's port, and a TIME_WAIT row, are no listeners.
+    assert!(proc_net_tcp_listening_ports(table, &[40003, 0]).is_empty());
+    assert!(proc_net_tcp_listening_ports(table, &[]).is_empty());
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let inode = std::os::unix::fs::MetadataExt::ino(
+        &fs::metadata(format!(
+            "/proc/self/fd/{}",
+            std::os::fd::AsRawFd::as_raw_fd(&listener)
+        ))
+        .unwrap(),
+    );
+    let live = fs::read_to_string("/proc/self/net/tcp").unwrap();
+    assert_eq!(
+        proc_net_tcp_listening_ports(&live, &[inode]),
+        vec![port],
+        "{live}"
+    );
+}
+
+/// Where [`gdbserver_listens_promptly`] learns the port the system picked
+/// for a run's gdbserver (`--gdbserver-port=0`).
+#[derive(Clone, Copy, Debug)]
+enum GdbserverPortFrom {
+    /// The run's attach line on its stderr, which must be [`Stdio::piped`].
+    AttachLine,
+    /// The run's own listening socket ([`gdbserver_listening_port_of`]), for
+    /// a run whose stderr cannot be read.
+    RunListener,
+}
+
 /// Spawn `command`, whose stderr is already set, and wait at most
-/// [`LOG_CAP_RUN_WAIT_BOUND`] for something to listen on TCP `port`; then kill
-/// and reap hermit. Returns whether it listened, the time waited and, when
-/// stderr is [`Stdio::piped`], everything hermit wrote there, which a thread
-/// reads throughout. Fails if hermit exits first.
-fn gdbserver_listens_promptly(command: &mut Command, port: u16) -> (bool, Duration, String) {
+/// [`LOG_CAP_RUN_WAIT_BOUND`] for its gdbserver to listen on the port the
+/// system picked, learned `from` the run; then kill and reap hermit. Returns
+/// whether it listened, the time waited, the port or what was seen instead
+/// and, when stderr is [`Stdio::piped`], everything hermit wrote there, which
+/// a thread reads throughout. Fails if hermit exits first.
+fn gdbserver_listens_promptly(
+    command: &mut Command,
+    from: GdbserverPortFrom,
+) -> (bool, Duration, Result<u16, String>, String) {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
+    let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let reader = child.stderr.take().map(|mut pipe| {
+        let written = std::sync::Arc::clone(&written);
         thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut pipe, &mut bytes);
-            bytes
+            let mut chunk = [0u8; 4096];
+            while let Ok(read) = std::io::Read::read(&mut pipe, &mut chunk) {
+                if read == 0 {
+                    break;
+                }
+                written.lock().unwrap().extend_from_slice(&chunk[..read]);
+            }
         })
     });
+    let stderr = || String::from_utf8_lossy(&written.lock().unwrap()).into_owned();
     let bound = LOG_CAP_RUN_WAIT_BOUND.mul_f64(dap_wall_timeout_multiplier());
     let start = Instant::now();
+    let mut port = Err(format!("no port learned from the run's {from:?} yet"));
     let (listened, exited) = loop {
-        if tcp_port_is_listening(port) {
+        if port.is_err() {
+            port = match from {
+                GdbserverPortFrom::AttachLine => gdbserver_port_from_attach_line(&stderr())
+                    .ok_or_else(|| "the run has written no attach line".to_owned()),
+                GdbserverPortFrom::RunListener => gdbserver_listening_port_of(child.id()),
+            };
+        }
+        if port.as_ref().is_ok_and(|port| tcp_port_is_listening(*port)) {
             break (true, None);
         }
         if let Some(status) = child.try_wait().unwrap() {
@@ -39202,16 +41869,17 @@ fn gdbserver_listens_promptly(command: &mut Command, port: u16) -> (bool, Durati
     let elapsed = start.elapsed();
     let _ = child.kill();
     let _ = child.wait();
-    let stderr = reader
-        .map(|reader| String::from_utf8_lossy(&reader.join().unwrap()).into_owned())
-        .unwrap_or_default();
+    if let Some(reader) = reader {
+        reader.join().unwrap();
+    }
+    let stderr = stderr();
     if let Some(status) = exited {
         panic!(
-            "hermit run --gdbserver exited {status:?} before it listened on port {port}; \
+            "hermit run --gdbserver exited {status:?} before it listened ({port:?}); \
              stderr:\n{stderr}"
         );
     }
-    (listened, elapsed, stderr)
+    (listened, elapsed, port, stderr)
 }
 
 /// `--gdbserver` says on stderr where to attach while the outer process
@@ -39245,30 +41913,31 @@ fn max_log_bytes_gdbserver_listens_promptly_when_stderr_is_a_full_pipe() {
     // A pipe that is read, not a file: under the cap a diagnostic to a
     // regular file on btrfs or tmpfs is omitted (see
     // `hermit::nonwaiting_write::write_without_waiting`).
-    let port = unused_local_port();
-    let (listened, elapsed, stderr) =
-        gdbserver_listens_promptly(command(&port.to_string()).stderr(Stdio::piped()), port);
-    assert!(
-        listened
-            && stderr.contains(&format!(
-                "hermit run: the guest waits for one gdb client on 127.0.0.1:{port}"
-            )),
-        "the premise does not hold: with stderr read, listened={listened} after {elapsed:?}; \
-         stderr:\n{stderr}"
-    );
-
-    let (reader, writer) = full_unread_stderr_pipe();
-    let port = unused_local_port();
-    let (listened, elapsed, _) =
-        gdbserver_listens_promptly(command(&port.to_string()).stderr(writer), port);
-    drop(reader);
-    eprintln!(
-        "capped gdbserver run, stderr a full unread pipe: listened={listened} after {elapsed:?}"
+    // Each run's gdbserver port is one the system picks: the first run names
+    // it in its attach line, which the listening check reads; the second
+    // run's stderr cannot be read, so the check reads its listening socket.
+    let (listened, elapsed, port, stderr) = gdbserver_listens_promptly(
+        command("0").stderr(Stdio::piped()),
+        GdbserverPortFrom::AttachLine,
     );
     assert!(
         listened,
-        "hermit run --gdbserver did not listen on port {port} within {elapsed:?} and was \
-         killed: a diagnostic waited on the full stderr pipe"
+        "the premise does not hold: with stderr read, listened={listened} after {elapsed:?} \
+         ({port:?}); stderr:\n{stderr}"
+    );
+
+    let (reader, writer) = full_unread_stderr_pipe();
+    let (listened, elapsed, port, _) =
+        gdbserver_listens_promptly(command("0").stderr(writer), GdbserverPortFrom::RunListener);
+    drop(reader);
+    eprintln!(
+        "capped gdbserver run, stderr a full unread pipe: listened={listened} after {elapsed:?} \
+         ({port:?})"
+    );
+    assert!(
+        listened,
+        "hermit run --gdbserver did not listen within {elapsed:?} and was killed: a diagnostic \
+         waited on the full stderr pipe ({port:?})"
     );
 }
 
@@ -39341,11 +42010,9 @@ fn strict_gdbserver_session_that_only_continues_matches_the_run_without_gdb() {
         stderr(&plain)
     );
 
-    let port = unused_local_port();
-    let port_arg = format!("--gdbserver-port={port}");
     let mut args = vec!["run"];
     args.extend(strict);
-    args.extend(["--gdbserver", &port_arg, "--", program]);
+    args.extend(["--gdbserver", "--gdbserver-port=0", "--", program]);
     let run_stdout = work.path().join("hermit-run.stdout");
     let run_stderr = work.path().join("hermit-run.stderr");
     let mut command = hermit_command(&args);
@@ -39359,16 +42026,23 @@ fn strict_gdbserver_session_that_only_continues_matches_the_run_without_gdb() {
             .expect("failed to spawn hermit run --strict --gdbserver"),
     );
     let deadline = Instant::now() + Duration::from_secs(30);
-    while !tcp_port_is_listening(port) {
+    // The port the system picked, which the run's attach line names, once
+    // the run's gdbserver listens on it.
+    let port = loop {
+        let stderr = fs::read_to_string(&run_stderr).unwrap_or_default();
+        if let Some(port) =
+            gdbserver_port_from_attach_line(&stderr).filter(|port| tcp_port_is_listening(*port))
+        {
+            break port;
+        }
         let exited = run.0.try_wait().expect("failed to poll hermit run");
         assert!(
             exited.is_none() && Instant::now() < deadline,
-            "hermit run --strict --gdbserver never listened on port {port} (exit: {exited:?})\n\
-             stderr:\n{}",
-            fs::read_to_string(&run_stderr).unwrap_or_default()
+            "hermit run --strict --gdbserver never listened on the port its attach line names \
+             (exit: {exited:?})\nstderr:\n{stderr}"
         );
         thread::sleep(Duration::from_millis(20));
-    }
+    };
     let session = Command::new(&gdb)
         .args(["-batch", "-nx", "-iex", "set debuginfod enabled off"])
         .args([
@@ -39933,55 +42607,6 @@ fn max_log_bytes_is_refused_under_no_namespace_on_the_ptrace_runtime() {
     }
 }
 
-/// The core executable has no syscall tracer: `strace` is a command of an
-/// executable-selected backend whose adapter supplies one, and only there can
-/// `--max-log-bytes` be unenforceable (the SaBRe case left core with that
-/// backend). So strace on a core backend is not refused for the cap: it fails
-/// exactly as it does without the flag, with the same status and the same
-/// stderr, by saying that this executable does not support syscall tracing.
-#[test]
-fn max_log_bytes_leaves_core_strace_alone() {
-    let strace = |args: &[&str]| {
-        hermit_test::hermit_output(
-            "hermit run",
-            hermit_command(args)
-                .env_remove("HERMIT_LOG")
-                .env_remove("HERMIT_LOG_FILE")
-                .stdin(Stdio::null()),
-        )
-    };
-    for backend in [None, Some("--backend=ptrace")] {
-        let plain: Vec<&str> = backend.into_iter().chain(["strace", "/bin/true"]).collect();
-        let capped: Vec<&str> = ["--max-log-bytes=1M"]
-            .into_iter()
-            .chain(plain.iter().copied())
-            .collect();
-        let without = strace(&plain);
-        let with = strace(&capped);
-        assert_eq!(
-            (with.status.code(), stderr(&with)),
-            (without.status.code(), stderr(&without)),
-            "{capped:?} must fail exactly as {plain:?} does"
-        );
-        assert_eq!(
-            with.status.code(),
-            Some(HERMIT_POLICY_REFUSAL_EXIT),
-            "{capped:?}: {with:?}"
-        );
-        assert!(
-            !stderr(&with).contains("--max-log-bytes"),
-            "{capped:?}: the cap was refused: {}",
-            stderr(&with)
-        );
-        assert!(
-            stderr(&with)
-                .contains("executable-selected backend `core` does not support syscall tracing"),
-            "{capped:?}: {}",
-            stderr(&with)
-        );
-    }
-}
-
 /// The happy path: a run under its cap is unaffected, and a refused value
 /// tells the user what to pass instead.
 #[test]
@@ -40455,6 +43080,128 @@ fn log_file_that_cannot_be_opened_is_refused_by_path() {
             "cannot open --log-file",
             "/nonexistent-root-dir-for-hermit-test/guest.log",
         ],
+    );
+}
+
+/// The guest of `log_file_at_debug_leaves_stdout_and_stderr_to_the_guest`:
+/// known bytes on stdout and on stderr, interleaved, then `tail`.
+fn log_file_guest(tail: &str) -> String {
+    format!(
+        "printf 'guest-out-1\\n'; printf 'guest-err-1\\n' >&2; \
+         printf 'guest-out-2\\n'; printf 'guest-err-2\\n' >&2; {tail}"
+    )
+}
+
+/// What `log_file_guest` writes to stdout.
+const LOG_FILE_GUEST_STDOUT: &[u8] = b"guest-out-1\nguest-out-2\n";
+
+/// What `log_file_guest` writes to stderr.
+const LOG_FILE_GUEST_STDERR: &[u8] = b"guest-err-1\nguest-err-2\n";
+
+/// `hermit --log=debug --log-file=FILE run` leaves the run's stdout and stderr
+/// to its guest, byte for byte: for a guest that exits 0, one that exits 3,
+/// and one run with every run option at its default (no fixed epoch, the
+/// preemption timer and the CPU-placement notice as the host gives them).
+/// FILE holds hermit's tracing records and none of the guest's bytes. The same
+/// run without --log-file is checked first: there, tracing records share the
+/// guest's stderr, which is what --log-file removes.
+///
+/// A guest killed by a signal keeps its own bytes first on stderr; whatever
+/// hermit writes after them must not be a tracing record. Hermit's own direct
+/// writes to stderr (its final report, panics) are not tracing and stay on
+/// stderr; this test prints what follows the guest's bytes in that case.
+///
+/// Every case runs before the one assertion that names every leak found.
+#[test]
+fn log_file_at_debug_leaves_stdout_and_stderr_to_the_guest() {
+    let directory = tempfile::tempdir().unwrap();
+    let record = regex::Regex::new(
+        r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+Z\s+(TRACE|DEBUG|INFO|WARN|ERROR)\s",
+    )
+    .unwrap();
+    let quiet = [
+        "--max-timeslice=disabled",
+        "--pinned-cpu-notice=off",
+        "--epoch=2026-01-01T00:00:00Z",
+    ];
+    let launch = |log: Option<&Path>, options: &[&str], tail: &str| {
+        let mut args = vec!["--log=debug".to_owned()];
+        if let Some(log) = log {
+            args.push(format!("--log-file={}", log.display()));
+        }
+        args.push("run".to_owned());
+        args.extend(options.iter().map(|option| option.to_string()));
+        args.extend([
+            "--".to_owned(),
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            log_file_guest(tail),
+        ]);
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        hermit(&args)
+    };
+
+    let control = launch(None, &quiet, "exit 0");
+    assert_eq!(control.status.code(), Some(0), "{control:?}");
+    assert_eq!(control.stdout, LOG_FILE_GUEST_STDOUT, "{control:?}");
+    assert!(
+        record.is_match(&stderr(&control)),
+        "without --log-file, no tracing record reached stderr: {control:?}"
+    );
+
+    let mut leaks = Vec::new();
+    for (case, options, tail, status) in [
+        ("exit-0", &quiet[..], "exit 0", 0),
+        ("exit-3", &quiet[..], "exit 3", 3),
+        ("exit-0-default-run-options", &[][..], "exit 0", 0),
+    ] {
+        let log = directory.path().join(format!("{case}.log"));
+        let output = launch(Some(&log), options, tail);
+        if output.status.code() != Some(status)
+            || output.stdout != LOG_FILE_GUEST_STDOUT
+            || output.stderr != LOG_FILE_GUEST_STDERR
+        {
+            leaks.push(format!(
+                "{case}: status {:?} (guest's {status})\nstdout {:?}\nstderr {:?}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        let tracing = fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            record.is_match(&tracing),
+            "{case}: the log file holds no tracing record: {tracing:?}"
+        );
+        assert!(
+            !tracing.contains("guest-out-") && !tracing.contains("guest-err-"),
+            "{case}: guest bytes in the log file: {tracing:?}"
+        );
+    }
+
+    let log = directory.path().join("signal.log");
+    let output = launch(Some(&log), &quiet, "kill -s SEGV $$");
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, LOG_FILE_GUEST_STDOUT, "{output:?}");
+    let after_guest = output
+        .stderr
+        .strip_prefix(LOG_FILE_GUEST_STDERR)
+        .unwrap_or_else(|| panic!("the guest's stderr bytes do not come first: {output:?}"));
+    let after_guest = String::from_utf8_lossy(after_guest);
+    println!(
+        "signal case: status {:?}; hermit's bytes after the guest's on stderr: {after_guest:?}",
+        output.status.code()
+    );
+    if record.is_match(&after_guest) {
+        leaks.push(format!(
+            "signal: a tracing record after the guest's stderr: {after_guest:?}"
+        ));
+    }
+
+    assert!(
+        leaks.is_empty(),
+        "hermit bytes on the guest's streams under --log-file:\n{}",
+        leaks.join("\n\n")
     );
 }
 /// Staging the LiteInst runtime works in a source tree with no git metadata
@@ -40952,83 +43699,54 @@ fn dap_replay_adapter(
     adapter
 }
 
-/// A loopback port nothing is listening on right now.
-fn unused_local_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("failed to find an unused loopback port")
-        .port()
-}
-
-/// What a run's stderr says when the gdbserver port it was given is taken:
-/// "failed to start GDB server ... Address already in use (os error 98)".
-const GDBSERVER_PORT_TAKEN: &str = "Address already in use (os error 98)";
-
-/// How many ports [`spawn_gdbserver_run`] tries before a taken port fails the
-/// test like any other exit.
-const GDBSERVER_PORT_ATTEMPTS: usize = 5;
-
-/// A background `hermit run` with its own gdbserver port, started by
+/// A background `hermit run` on a gdbserver port the system picks, started by
 /// [`spawn_gdbserver_run`] and ready by the caller's measure.
 struct GdbserverRun {
     run: KillOnDrop,
+    /// The port the run named in its attach hint or attach line.
     port: u16,
     stderr: String,
 }
 
-/// Starts the `hermit run` that `command` builds for a gdbserver port, and
-/// waits until `deadline` for its stderr (written to `stderr_path`) to satisfy
-/// `ready`.
-///
-/// [`unused_local_port`] names a port that was free when it looked, and then
-/// releases it, because Hermit binds the port itself. `--gdbserver` gives the
-/// run host networking, so any process on the host can bind that port first;
-/// the run then exits naming [`GDBSERVER_PORT_TAKEN`]. Only that exit, before
-/// `ready`, is retried, on a fresh port, at most [`GDBSERVER_PORT_ATTEMPTS`]
-/// times. Every other exit, and the deadline, fails with `context` and the
-/// run's stderr, exactly as a single attempt would.
+/// Starts `command`, a `hermit run` with `--gdbserver-port=0`, and waits until
+/// `deadline` for its stderr (written to `stderr_path`) to satisfy `ready` and
+/// to name the port the system picked for its gdbserver: in the attach hint
+/// of a `--dap-listen` run, or in the attach line of a plain `--gdbserver`
+/// run. No port is looked up and released first, so none can be taken before
+/// the run binds it. An exit, or the deadline, fails with `context` and the
+/// run's stderr.
 fn spawn_gdbserver_run(
     stderr_path: &Path,
     deadline: Instant,
-    mut command: impl FnMut(u16) -> Command,
+    mut command: Command,
     ready: impl Fn(&str) -> bool,
     context: &str,
 ) -> GdbserverRun {
-    for attempt in 1..=GDBSERVER_PORT_ATTEMPTS {
-        let port = unused_local_port();
-        let mut run = KillOnDrop(
-            command(port)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(fs::File::create(stderr_path).expect("failed to create stderr file"))
-                .spawn()
-                .expect("failed to run hermit"),
-        );
-        loop {
-            let stderr = fs::read_to_string(stderr_path).unwrap_or_default();
-            if ready(&stderr) {
-                return GdbserverRun { run, port, stderr };
-            }
-            let exited = run.0.try_wait().ok().flatten().is_some();
-            // Read again once the run has exited: everything it wrote is there.
-            let stderr = if exited {
-                fs::read_to_string(stderr_path).unwrap_or_default()
-            } else {
-                stderr
-            };
-            if exited && attempt < GDBSERVER_PORT_ATTEMPTS && stderr.contains(GDBSERVER_PORT_TAKEN)
-            {
-                eprintln!(
-                    "gdbserver port {port} was taken before hermit bound it \
-                     (attempt {attempt} of {GDBSERVER_PORT_ATTEMPTS}); trying another"
-                );
-                break;
-            }
-            assert!(Instant::now() < deadline && !exited, "{context}:\n{stderr}");
-            thread::sleep(Duration::from_millis(20));
+    let mut run = KillOnDrop(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(stderr_path).expect("failed to create stderr file"))
+            .spawn()
+            .expect("failed to run hermit"),
+    );
+    loop {
+        let stderr = fs::read_to_string(stderr_path).unwrap_or_default();
+        let port = gdbserver_port_from_attach_hint(&stderr)
+            .or_else(|| gdbserver_port_from_attach_line(&stderr));
+        if let Some(port) = port.filter(|_| ready(&stderr)) {
+            return GdbserverRun { run, port, stderr };
         }
+        let exited = run.0.try_wait().ok().flatten().is_some();
+        // Read again once the run has exited: everything it wrote is there.
+        let stderr = if exited {
+            fs::read_to_string(stderr_path).unwrap_or_default()
+        } else {
+            stderr
+        };
+        assert!(Instant::now() < deadline && !exited, "{context}:\n{stderr}");
+        thread::sleep(Duration::from_millis(20));
     }
-    unreachable!("the last attempt either returns or fails its assertion")
 }
 
 /// Whether anything in this network namespace listens on TCP `port`.
@@ -41636,15 +44354,12 @@ fn hermit_dap_attach_keeps_the_thread_across_continue_and_stack_trace() {
         .expect("failed to create the hermit-dap work dir");
     let (source, program) = dap_guest(work.path());
     let program_arg = program.to_str().expect("guest path should be UTF-8");
-    let port = unused_local_port();
-    let port_arg = port.to_string();
     let guest_stdout = work.path().join("hermit-run.stdout");
     let guest_stderr = work.path().join("hermit-run.stderr");
     let mut command = hermit_command(&[
         "run",
         "--gdbserver",
-        "--gdbserver-port",
-        &port_arg,
+        "--gdbserver-port=0",
         "--",
         program_arg,
     ]);
@@ -41658,15 +44373,23 @@ fn hermit_dap_attach_keeps_the_thread_across_continue_and_stack_trace() {
     );
 
     let deadline = Instant::now() + DAP_TIMEOUT;
-    while !tcp_port_is_listening(port) {
+    // The port the system picked, which the run's attach line names, once
+    // the run's gdbserver listens on it.
+    let port = loop {
+        let stderr = fs::read_to_string(&guest_stderr).unwrap_or_default();
+        if let Some(port) =
+            gdbserver_port_from_attach_line(&stderr).filter(|port| tcp_port_is_listening(*port))
+        {
+            break port;
+        }
         let exited = run.0.try_wait().expect("failed to poll hermit run");
         assert!(
             exited.is_none() && Instant::now() < deadline,
-            "hermit run --gdbserver never listened on port {port} (exit: {exited:?})\nstderr:\n{}",
-            fs::read_to_string(&guest_stderr).unwrap_or_default()
+            "hermit run --gdbserver never listened on the port its attach line names \
+             (exit: {exited:?})\nstderr:\n{stderr}"
         );
         thread::sleep(Duration::from_millis(50));
-    }
+    };
 
     let mut adapter = Command::new(hermit_dap);
     adapter.arg("--gdb").arg(&gdb);
@@ -41774,9 +44497,9 @@ fn hermit_dap_replay_steps_back_and_reverse_continues_through_a_recording() {
     let data_dir = work.path().join("recordings");
     let recording = dap_record(&program, &data_dir, "total=5");
 
-    let port = unused_local_port();
-    let adapter = dap_replay_adapter(hermit_dap, &gdb, &recording, &data_dir, port);
-    let mut dap = DapClient::spawn(adapter, work.path().join("hermit-dap.stderr"));
+    let stderr_path = work.path().join("hermit-dap.stderr");
+    let adapter = dap_replay_adapter(hermit_dap, &gdb, &recording, &data_dir, 0);
+    let mut dap = DapClient::spawn(adapter, stderr_path.clone());
     let initialized = match dap.initialize() {
         Ok(response) => response,
         Err(refusal) => {
@@ -41789,6 +44512,7 @@ fn hermit_dap_replay_steps_back_and_reverse_continues_through_a_recording() {
             "managed replay must advertise supportsStepBack: {initialized}"
         ));
     }
+    let port = dap_replay_reported_port(&dap, &stderr_path);
     let thread = dap.attach_and_break(
         &program,
         &format!("127.0.0.1:{port}"),
@@ -41923,12 +44647,11 @@ fn hermit_run_dap_listen_serves_one_tcp_client() {
     let work = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))
         .expect("failed to create the hermit-dap work dir");
     let (source, program) = dap_guest(work.path());
-    let port = unused_local_port();
     let program_arg = program.to_str().expect("guest path should be UTF-8");
     let run = hermit_command(&[
         "run",
         "--epoch=2026-01-01T00:00:00Z",
-        &format!("--gdbserver-port={port}"),
+        "--gdbserver-port=0",
         "--dap-listen",
         "127.0.0.1:0",
         "--",
@@ -41937,17 +44660,18 @@ fn hermit_run_dap_listen_serves_one_tcp_client() {
     let stderr_path = work.path().join("hermit-run.stderr");
     let mut dap = DapClient::connect(run, stderr_path.clone());
 
-    let target = format!("127.0.0.1:{port}");
     let told = fs::read_to_string(&stderr_path).unwrap_or_default();
-    for expected in [
-        format!("\"program\": {:?}", program.display().to_string()),
-        format!("\"target\": \"{target}\""),
-    ] {
-        if !told.contains(&expected) {
-            dap.fail(&format!(
-                "hermit run --dap-listen must tell the user {expected}"
-            ));
-        }
+    // The port the system picked for the run's gdbserver, as the hint names it.
+    let port = gdbserver_port_from_attach_hint(&told)
+        .unwrap_or_else(|| dap.fail("the attach hint must name the run's gdbserver port"));
+    // The attach below, on this target, is what checks that the hint names the
+    // run's gdbserver port: the target is read from the hint itself.
+    let target = format!("127.0.0.1:{port}");
+    let expected = format!("\"program\": {:?}", program.display().to_string());
+    if !told.contains(&expected) {
+        dap.fail(&format!(
+            "hermit run --dap-listen must tell the user {expected}"
+        ));
     }
     let listen_port: u16 = told
         .lines()
@@ -42068,8 +44792,7 @@ fn tcp_listener_commands(port: u16) -> Vec<String> {
 /// `hermit run --dap-listen` refuses, before any adapter starts, every run it
 /// could not serve: one that runs the program twice (`--verify`) or without a
 /// GDB server
-/// (`--namespace-only`), one whose gdbserver port the system would pick
-/// (`--gdbserver-port=0`), an address that does not parse or is already
+/// (`--namespace-only`), an address that does not parse or is already
 /// taken, and a run that the internal mark of a supervised run claims, from
 /// the environment, without that supervisor being its parent: a value that
 /// names no parent, and a shell that names itself as the parent. Each fails,
@@ -42092,11 +44815,6 @@ fn hermit_run_dap_listen_refusals_start_no_adapter() {
             vec!["--namespace-only", "--dap-listen", "127.0.0.1:0"],
             None,
             &["--namespace-only"][..],
-        ),
-        (
-            vec!["--gdbserver-port=0", "--dap-listen", "127.0.0.1:0"],
-            None,
-            &["needs a fixed --gdbserver-port"][..],
         ),
         (
             vec!["--dap-listen", "70000"],
@@ -42230,7 +44948,7 @@ fn hermit_run_dap_listen_names_the_program_the_guest_runs() {
     let run = hermit_command(&[
         "run",
         &format!("--env=PATH={guest_path}"),
-        &format!("--gdbserver-port={}", unused_local_port()),
+        "--gdbserver-port=0",
         "--dap-listen",
         "127.0.0.1:0",
         "--",
@@ -42265,7 +44983,10 @@ fn dap_listen_address(text: &str) -> Option<String> {
 /// gdbserver is ended, in bounded time, with the reason, instead of waiting
 /// for a debugger that can never come: when GDB cannot be executed, when it
 /// starts and fails at once, when the DAP client leaves before attaching (the
-/// adapter serves one client), and when the adapter itself is killed.
+/// adapter serves one client), and when the adapter itself is killed. Each
+/// run's gdbserver port is one the system picks (`--gdbserver-port=0`), never a
+/// port looked up and released first, which another process could take before
+/// the run binds it.
 #[test]
 fn hermit_run_dap_listen_ends_the_run_when_its_debugger_cannot_attach() {
     const TEST: &str = "hermit_run_dap_listen_ends_the_run_when_its_debugger_cannot_attach";
@@ -42285,10 +45006,9 @@ fn hermit_run_dap_listen_ends_the_run_when_its_debugger_cannot_attach() {
         ("the client leaves before attaching", None, false),
         ("the adapter is killed", None, true),
     ] {
-        let gdbserver_port = unused_local_port().to_string();
         let mut args = vec![
             "run".to_owned(),
-            format!("--gdbserver-port={gdbserver_port}"),
+            "--gdbserver-port=0".to_owned(),
             "--dap-listen".to_owned(),
             "127.0.0.1:0".to_owned(),
         ];
@@ -42391,16 +45111,14 @@ fn hermit_run_dap_listen_killed_supervisor_leaves_no_run_or_adapter() {
     } = spawn_gdbserver_run(
         &stderr_path,
         deadline,
-        |port| {
-            hermit_command(&[
-                "run",
-                &format!("--gdbserver-port={port}"),
-                "--dap-listen",
-                "127.0.0.1:0",
-                "--",
-                program_arg,
-            ])
-        },
+        hermit_command(&[
+            "run",
+            "--gdbserver-port=0",
+            "--dap-listen",
+            "127.0.0.1:0",
+            "--",
+            program_arg,
+        ]),
         |stderr| stderr.contains("hermit-dap: listening on "),
         "hermit-dap never listened",
     );
@@ -42494,11 +45212,11 @@ fn hermit_run_dap_listen_refuses_a_script() {
         ),
     ] {
         let program_arg = program.to_str().expect("script path should be UTF-8");
-        // Its own port: the refusal comes once the run's gdbserver listens.
-        let gdbserver_arg = format!("--gdbserver-port={}", unused_local_port());
+        // A port the system picks: the refusal comes once the run's gdbserver
+        // listens.
         let output = hermit(&[
             "run",
-            &gdbserver_arg,
+            "--gdbserver-port=0",
             "--dap-listen",
             "127.0.0.1:0",
             "--",
@@ -42593,9 +45311,8 @@ fn hermit_run_dap_listen_names_the_file_a_guest_symlink_reaches() {
         } = spawn_gdbserver_run(
             &stderr_path,
             deadline,
-            |port| {
-                let gdbserver_arg = format!("--gdbserver-port={port}");
-                let mut argv = vec!["run", gdbserver_arg.as_str()];
+            {
+                let mut argv = vec!["run", "--gdbserver-port=0"];
                 argv.extend(&options);
                 argv.extend(["--dap-listen", "127.0.0.1:0", "--", program_arg]);
                 hermit_command(&argv)
@@ -42637,21 +45354,19 @@ fn hermit_run_dap_listen_serves_a_run_config() {
     let stderr_path = work.path().join("hermit-run.stderr");
     let expected = format!("\"program\": {:?}", program.display().to_string());
     let deadline = Instant::now() + Duration::from_secs(40);
+    fs::write(
+        &config,
+        format!(
+            "schema: hermit-run-config/v1\nrun:\n  gdbserver-port: 0\n  dap-listen: \
+             127.0.0.1:0\nprogram: {}\n",
+            program.display()
+        ),
+    )
+    .expect("failed to write the run config");
     let GdbserverRun { run, .. } = spawn_gdbserver_run(
         &stderr_path,
         deadline,
-        |port| {
-            fs::write(
-                &config,
-                format!(
-                    "schema: hermit-run-config/v1\nrun:\n  gdbserver-port: {port}\n  dap-listen: \
-                     127.0.0.1:0\nprogram: {}\n",
-                    program.display()
-                ),
-            )
-            .expect("failed to write the run config");
-            hermit_command(&["run", "--config", config_arg])
-        },
+        hermit_command(&["run", "--config", config_arg]),
         |text| {
             text.lines()
                 .any(|line| line.contains("starting hermit-dap") && line.contains(&expected))
@@ -42681,6 +45396,101 @@ fn hermit_run_dap_listen_keeps_the_not_found_status() {
     );
 }
 
+/// `hermit run --dap-listen` with `--gdbserver-port=0` serves a gdbserver port
+/// the system picks: the supervised run binds port 0 and reports the port it
+/// got to its supervisor, whose attach hint names that port, on which the run's
+/// gdbserver then listens. No port is looked up and released first, so no
+/// other process can take it between the choice and the bind.
+#[test]
+fn hermit_run_dap_listen_serves_a_gdbserver_port_the_system_picks() {
+    const TEST: &str = "hermit_run_dap_listen_serves_a_gdbserver_port_the_system_picks";
+    let Some(_hermit_dap) = hermit_dap_binary(TEST) else {
+        return;
+    };
+    let work = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("failed to create the hermit-dap work dir");
+    let (_source, program) = dap_guest(work.path());
+    let program_arg = program.to_str().expect("guest path should be UTF-8");
+    let run = hermit_command(&[
+        "run",
+        "--gdbserver-port=0",
+        "--dap-listen",
+        "127.0.0.1:0",
+        "--",
+        program_arg,
+    ]);
+    let stderr_path = work.path().join("hermit-run.stderr");
+    let dap = DapClient::connect(run, stderr_path.clone());
+    let told = fs::read_to_string(&stderr_path).unwrap_or_default();
+    let port: u16 = told
+        .split("\"target\": \"127.0.0.1:")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .and_then(|port| port.parse().ok())
+        .unwrap_or_else(|| dap.fail("the attach hint must name the run's gdbserver port"));
+    if port == 0 {
+        dap.fail("the attach hint must name the port the system picked, not 0");
+    }
+    if !tcp_port_is_listening(port) {
+        dap.fail(&format!(
+            "the run's gdbserver must listen on the port the attach hint names, {port}"
+        ));
+    }
+}
+
+/// A `hermit run --dap-listen --gdbserver-port=0` whose run ends before it
+/// reports its gdbserver port ends too, with the run's status: here the
+/// program is not found, so the run exits (127) before it binds any port.
+/// The supervisor never waits for a report that cannot come, and starts no
+/// adapter.
+#[test]
+fn hermit_run_dap_listen_ends_when_its_run_ends_before_reporting_its_port() {
+    let program = "hermit-no-such-program-for-dap-listen";
+    let stderr_file = tempfile::NamedTempFile::new_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("failed to create a stderr file");
+    let mut command = hermit_command(&[
+        "run",
+        "--gdbserver-port=0",
+        "--dap-listen",
+        "127.0.0.1:0",
+        "--",
+        program,
+    ]);
+    let mut child = KillOnDrop(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(
+                stderr_file
+                    .reopen()
+                    .expect("failed to reopen the stderr file"),
+            )
+            .spawn()
+            .expect("failed to run hermit"),
+    );
+    // Bounded, as a wall backstop scaled like the runner's own: a supervisor
+    // that waited for a report that cannot come would never end.
+    let bound = Duration::from_secs(30).mul_f64(dap_wall_timeout_multiplier());
+    let deadline = Instant::now() + bound;
+    let status = loop {
+        if let Some(status) = child.0.try_wait().expect("failed to poll hermit") {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let stderr = fs::read_to_string(stderr_file.path()).unwrap_or_default();
+    assert!(
+        status.is_some_and(|status| status.code() == Some(GUEST_PROGRAM_NOT_FOUND_EXIT))
+            && !stderr.contains("starting hermit-dap"),
+        "a supervised run that ends before it reports its gdbserver port must end the \
+         supervisor within {bound:?} with the run's status ({GUEST_PROGRAM_NOT_FOUND_EXIT}) and \
+         start no adapter; got {status:?}\nstderr:\n{stderr}"
+    );
+}
+
 /// Without a `hermit-dap` beside `hermit`, `--dap-listen` fails and says how
 /// to build it. A run that fails before it needs the adapter fails as it
 /// would with one: a program that is not found exits 127.
@@ -42697,12 +45507,12 @@ fn hermit_dap_listen_without_an_adapter_names_the_build_command() {
     // hashing /src/target/validate/hermit: ... nlink 2 -> 3").
     fs::copy(env!("CARGO_BIN_EXE_hermit"), &lonely)
         .expect("failed to put a hermit without hermit-dap beside it");
-    // Its own port: the adapter is looked for once the run's gdbserver listens.
-    let gdbserver_arg = format!("--gdbserver-port={}", unused_local_port());
+    // A port the system picks: the adapter is looked for once the run's
+    // gdbserver listens.
     for args in [
         &[
             "run",
-            &gdbserver_arg,
+            "--gdbserver-port=0",
             "--dap-listen",
             "127.0.0.1:0",
             "--",
@@ -42788,34 +45598,18 @@ fn hermit_replay_dap_listen_serves_one_tcp_client_with_step_back() {
     let data_dir = work.path().join("recordings");
     let recording = dap_record(&program, &data_dir, "total=5");
 
-    let port = unused_local_port();
     let data_dir_arg = data_dir.to_str().expect("data dir should be UTF-8");
     let replay = hermit_command(&[
         "replay",
         &recording,
         "--data-dir",
         data_dir_arg,
-        &format!("--gdbserver-port={port}"),
+        "--gdbserver-port=0",
         "--dap-listen",
         "127.0.0.1:0",
     ]);
     let stderr_path = work.path().join("hermit-replay.stderr");
     let mut dap = DapClient::connect(replay, stderr_path.clone());
-
-    // What the user is told to put in the attach request.
-    let recorded_program = data_dir.join(&recording).join("exe");
-    let target = format!("127.0.0.1:{port}");
-    let told = fs::read_to_string(&stderr_path).unwrap_or_default();
-    for expected in [
-        format!("\"program\": {:?}", recorded_program.display().to_string()),
-        format!("\"target\": \"{target}\""),
-    ] {
-        if !told.contains(&expected) {
-            dap.fail(&format!(
-                "hermit replay --dap-listen must tell the user {expected}"
-            ));
-        }
-    }
 
     let initialized = match dap.initialize() {
         Ok(response) => response,
@@ -42824,6 +45618,27 @@ fn hermit_replay_dap_listen_serves_one_tcp_client_with_step_back() {
             return;
         }
     };
+    // What the user is told to put in the attach request: the program, by
+    // hermit replay, and the target, a port the system picked, by hermit-dap
+    // once the first replay has reported it, before initialize is answered.
+    // No line ever shows port 0.
+    // The target is read from hermit-dap's hint itself, so the attach below,
+    // on that target, is what checks that the hint names the replay's port.
+    let recorded_program = data_dir.join(&recording).join("exe");
+    let port = dap_replay_reported_port(&dap, &stderr_path);
+    let target = format!("127.0.0.1:{port}");
+    let told = fs::read_to_string(&stderr_path).unwrap_or_default();
+    let expected = format!("\"program\": {:?}", recorded_program.display().to_string());
+    if !told.contains(&expected) {
+        dap.fail(&format!(
+            "hermit replay --dap-listen must tell the user {expected}"
+        ));
+    }
+    if told.contains("127.0.0.1:0\"") {
+        dap.fail(&format!(
+            "no hint may name port 0, the port the system was asked to pick: {told}"
+        ));
+    }
     if initialized["body"]["supportsStepBack"] != true {
         dap.fail(&format!(
             "managed replay must advertise supportsStepBack: {initialized}"
@@ -42950,7 +45765,7 @@ fn hermit_dap_replay_startup_failure_carries_the_replays_reason() {
         &gdb,
         "0123456789abcdef0123456789abcdef",
         &data_dir,
-        unused_local_port(),
+        0,
     );
     let mut dap = DapClient::spawn(adapter, work.path().join("hermit-dap.stderr"));
     let response = dap.initialize_response();
@@ -42976,8 +45791,9 @@ fn hermit_dap_replay_startup_failure_carries_the_replays_reason() {
 /// refused".
 ///
 /// hermit-dap runs the `hermit` beside itself, so a copy of hermit-dap sits
-/// beside a stand-in `hermit` that writes a reason and exits 125 after 1.5 s,
-/// past the 0.5 s check that the test above covers.
+/// beside a stand-in `hermit` ([`dap_stand_in_replay`], mode `late`) that
+/// reports a port it holds bound but never serves, then writes a reason and
+/// exits 125 after 1.5 s, past the 0.5 s check that the test above covers.
 #[test]
 fn hermit_dap_replay_late_startup_failure_reaches_attach_with_its_reason() {
     const TEST: &str = "hermit_dap_replay_late_startup_failure_reaches_attach_with_its_reason";
@@ -42990,33 +45806,26 @@ fn hermit_dap_replay_late_startup_failure_reaches_attach_with_its_reason() {
     };
     let work = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))
         .expect("failed to create the hermit-dap work dir");
-    let bin = work.path().join("bin");
-    fs::create_dir(&bin).expect("failed to create the stand-in bin dir");
-    let adapter_copy = bin.join("hermit-dap");
-    fs::copy(hermit_dap, &adapter_copy).expect("failed to copy hermit-dap");
-    let stand_in = bin.join("hermit");
-    fs::write(
-        &stand_in,
-        format!("#!/bin/sh\nsleep 1.5\necho '{REASON}' >&2\nexit 125\n"),
-    )
-    .expect("failed to write the stand-in hermit");
-    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755))
-        .expect("failed to make the stand-in hermit executable");
+    let adapter_copy = dap_stand_in_replay(work.path(), hermit_dap);
 
-    let port = unused_local_port();
     let data_dir = work.path().join("recordings");
-    let adapter = dap_replay_adapter(
+    let mut adapter = dap_replay_adapter(
         &adapter_copy,
         &gdb,
         "0123456789abcdef0123456789abcdef",
         &data_dir,
-        port,
+        0,
     );
-    let mut dap = DapClient::spawn(adapter, work.path().join("hermit-dap.stderr"));
+    adapter
+        .env(DAP_STAND_IN_REPLAY_MODE, "late")
+        .env(DAP_STAND_IN_REPLAY_REASON, REASON);
+    let stderr_path = work.path().join("hermit-dap.stderr");
+    let mut dap = DapClient::spawn(adapter, stderr_path.clone());
     if let Err(refusal) = dap.initialize() {
         dap_gdb_skip(TEST, &refusal);
         return;
     }
+    let port = dap_replay_reported_port(&dap, &stderr_path);
     let attach = dap.request(
         "attach",
         serde_json::json!({"program": "/bin/true", "target": format!("127.0.0.1:{port}")}),
@@ -43033,6 +45842,167 @@ fn hermit_dap_replay_late_startup_failure_reaches_attach_with_its_reason() {
             "attach must fail with the late-exiting replay's status and reason: {response}"
         ));
     }
+}
+
+/// What [`DAP_STAND_IN_REPLAY_SOURCE`] does: `late`, `malformed` or `child`.
+const DAP_STAND_IN_REPLAY_MODE: &str = "HERMIT_TEST_STAND_IN_REPLAY";
+
+/// The reason the `late` stand-in writes before it exits 125.
+const DAP_STAND_IN_REPLAY_REASON: &str = "HERMIT_TEST_STAND_IN_REPLAY_REASON";
+
+/// A stand-in for `hermit replay --serve-only` on `--gdbserver-port=0`, which
+/// hermit-dap's managed replay starts in its place ([`dap_stand_in_replay`]).
+/// It reports to the socket `HERMIT_DAP_REPLAY_REPORT` names as the real
+/// replay does (`report_gdbserver_port`): `late` reports a real port it holds
+/// bound and never serves, then writes its reason and exits 125 after 1.5 s;
+/// `malformed` reports text that is no port; `child` has a child process, not
+/// itself, report a port.
+const DAP_STAND_IN_REPLAY_SOURCE: &str = r#"#include <netinet/in.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+static void report(const char *text) {
+  const char *owner = getenv("HERMIT_DAP_REPLAY_REPORT");
+  const char *colon = owner ? strchr(owner, ':') : NULL;
+  if (!colon) {
+    fprintf(stderr, "stand-in: no HERMIT_DAP_REPLAY_REPORT\n");
+    exit(2);
+  }
+  struct sockaddr_un address;
+  memset(&address, 0, sizeof address);
+  address.sun_family = AF_UNIX;
+  int length = snprintf(address.sun_path + 1, sizeof address.sun_path - 1,
+                        "hermit-dap-listen/%.*s/%s", (int)(colon - owner), owner,
+                        colon + 1);
+  int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  socklen_t size = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + length);
+  if (fd < 0 || connect(fd, (struct sockaddr *)&address, size) != 0 ||
+      write(fd, text, strlen(text)) < 0) {
+    perror("stand-in: report");
+    exit(2);
+  }
+  close(fd);
+}
+
+int main(void) {
+  const char *mode = getenv("HERMIT_TEST_STAND_IN_REPLAY");
+  if (mode && strcmp(mode, "late") == 0) {
+    int held = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in address;
+    memset(&address, 0, sizeof address);
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t size = sizeof address;
+    if (held < 0 || bind(held, (struct sockaddr *)&address, sizeof address) != 0 ||
+        getsockname(held, (struct sockaddr *)&address, &size) != 0) {
+      perror("stand-in: bind");
+      return 2;
+    }
+    char port[8];
+    snprintf(port, sizeof port, "%u", (unsigned)ntohs(address.sin_port));
+    report(port);
+    usleep(1500000);
+    const char *reason = getenv("HERMIT_TEST_STAND_IN_REPLAY_REASON");
+    fprintf(stderr, "%s\n", reason ? reason : "");
+    return 125;
+  }
+  if (mode && strcmp(mode, "malformed") == 0) {
+    report("not-a-port");
+    sleep(30);
+    return 0;
+  }
+  if (mode && strcmp(mode, "child") == 0) {
+    if (fork() == 0) {
+      report("4242");
+      return 0;
+    }
+    sleep(30);
+    return 0;
+  }
+  fprintf(stderr, "stand-in: unknown mode\n");
+  return 2;
+}
+"#;
+
+/// A copy of `hermit_dap` in `work/bin`, beside a `hermit` built from
+/// [`DAP_STAND_IN_REPLAY_SOURCE`]: hermit-dap runs the `hermit` beside
+/// itself, so its managed replay starts the stand-in. Returns the copy.
+fn dap_stand_in_replay(work: &Path, hermit_dap: &Path) -> PathBuf {
+    let bin = work.join("bin");
+    fs::create_dir(&bin).expect("failed to create the stand-in bin dir");
+    let adapter_copy = bin.join("hermit-dap");
+    fs::copy(hermit_dap, &adapter_copy).expect("failed to copy hermit-dap");
+    let (_source, stand_in) = dap_compile(work, "stand_in_replay", DAP_STAND_IN_REPLAY_SOURCE);
+    fs::copy(&stand_in, bin.join("hermit")).expect("failed to place the stand-in hermit");
+    adapter_copy
+}
+
+/// A managed replay on `--gdbserver-port=0` whose report is refused: the
+/// stand-in replay ([`dap_stand_in_replay`]) in `mode` makes the report, and
+/// the client's failed `initialize` response must name the refusal with
+/// `expected`. GDB is aimed nowhere: the session never starts.
+fn dap_replay_report_is_refused(test: &str, mode: &str, expected: &str) {
+    let Some(hermit_dap) = hermit_dap_binary(test) else {
+        return;
+    };
+    let Some(gdb) = dap_capable_gdb(test) else {
+        return;
+    };
+    let work = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("failed to create the hermit-dap work dir");
+    let adapter_copy = dap_stand_in_replay(work.path(), hermit_dap);
+    let data_dir = work.path().join("recordings");
+    let mut adapter = dap_replay_adapter(
+        &adapter_copy,
+        &gdb,
+        "0123456789abcdef0123456789abcdef",
+        &data_dir,
+        0,
+    );
+    adapter.env(DAP_STAND_IN_REPLAY_MODE, mode);
+    let mut dap = DapClient::spawn(adapter, work.path().join("hermit-dap.stderr"));
+    let response = dap.initialize_response();
+    let message = response["message"].as_str().unwrap_or_default().to_owned();
+    if message.contains(DAP_GDB_REFUSAL) {
+        dap_gdb_skip(test, &message);
+        return;
+    }
+    if response["success"] != false
+        || !message.contains("failed to start replay")
+        || !message.contains(expected)
+    {
+        dap.fail(&format!(
+            "initialize must fail naming the refused port report ({expected}): {response}"
+        ));
+    }
+}
+
+/// A gdbserver port report from any process but the replay hermit-dap
+/// started is refused by name, and GDB is aimed nowhere: anyone in the
+/// network namespace can see the report socket's name in /proc/net/unix.
+#[test]
+fn hermit_dap_replay_refuses_a_port_report_from_another_process() {
+    dap_replay_report_is_refused(
+        "hermit_dap_replay_refuses_a_port_report_from_another_process",
+        "child",
+        "not from the replay",
+    );
+}
+
+/// A gdbserver port report that names no port is refused by name, and GDB is
+/// aimed nowhere.
+#[test]
+fn hermit_dap_replay_refuses_a_malformed_port_report() {
+    dap_replay_report_is_refused(
+        "hermit_dap_replay_refuses_a_malformed_port_report",
+        "malformed",
+        "which is not a gdbserver port",
+    );
 }
 
 /// A managed-replay startup refusal must reach the DAP client as a failed
@@ -43072,13 +46042,7 @@ fn hermit_dap_replay_refusal_reaches_the_client() {
 
     let empty_path = work.path().join("empty-path");
     fs::create_dir(&empty_path).expect("failed to create an empty PATH directory");
-    let mut adapter = dap_replay_adapter(
-        hermit_dap,
-        &gdb,
-        "no-such-recording",
-        &data_dir,
-        unused_local_port(),
-    );
+    let mut adapter = dap_replay_adapter(hermit_dap, &gdb, "no-such-recording", &data_dir, 0);
     adapter.env("PATH", &empty_path);
     let mut dap = DapClient::spawn(adapter, work.path().join("no-readelf.stderr"));
     let response = dap.initialize_response();
@@ -43117,13 +46081,7 @@ fn hermit_dap_replay_refusal_reaches_the_client() {
     .expect("failed to write the GDB wrapper");
     fs::set_permissions(&hookless_gdb, fs::Permissions::from_mode(0o755))
         .expect("failed to make the GDB wrapper executable");
-    let adapter = dap_replay_adapter(
-        hermit_dap,
-        &hookless_gdb,
-        "no-such-recording",
-        &data_dir,
-        unused_local_port(),
-    );
+    let adapter = dap_replay_adapter(hermit_dap, &hookless_gdb, "no-such-recording", &data_dir, 0);
     let mut dap = DapClient::spawn(adapter, work.path().join("hookless.stderr"));
     let refusal = match dap.initialize() {
         Err(refusal) => refusal,
@@ -43144,13 +46102,7 @@ fn hermit_dap_replay_refusal_reaches_the_client() {
     }
 
     let no_readelf = |stderr: &str| {
-        let mut adapter = dap_replay_adapter(
-            hermit_dap,
-            &gdb,
-            "no-such-recording",
-            &data_dir,
-            unused_local_port(),
-        );
+        let mut adapter = dap_replay_adapter(hermit_dap, &gdb, "no-such-recording", &data_dir, 0);
         adapter.env("PATH", &empty_path);
         DapClient::spawn(adapter, work.path().join(stderr))
     };
@@ -43244,13 +46196,14 @@ fn hermit_dap_replay_steps_back_through_stops_off_line_breakpoints() {
     let data_dir = work.path().join("recordings");
     let recording = dap_record(&program, &data_dir, "total=5");
 
-    let port = unused_local_port();
-    let adapter = dap_replay_adapter(hermit_dap, &gdb, &recording, &data_dir, port);
-    let mut dap = DapClient::spawn(adapter, work.path().join("hermit-dap.stderr"));
+    let stderr_path = work.path().join("hermit-dap.stderr");
+    let adapter = dap_replay_adapter(hermit_dap, &gdb, &recording, &data_dir, 0);
+    let mut dap = DapClient::spawn(adapter, stderr_path.clone());
     if let Err(refusal) = dap.initialize() {
         dap_gdb_skip(TEST, &refusal);
         return;
     }
+    let port = dap_replay_reported_port(&dap, &stderr_path);
     let thread = dap.attach_and_break(
         &program,
         &format!("127.0.0.1:{port}"),
@@ -43377,13 +46330,14 @@ fn hermit_dap_replay_steps_back_through_repeated_and_shared_addresses() {
     let data_dir = work.path().join("recordings");
     let recording = dap_record(&program, &data_dir, "left=0 sum=6");
 
-    let port = unused_local_port();
-    let adapter = dap_replay_adapter(hermit_dap, &gdb, &recording, &data_dir, port);
-    let mut dap = DapClient::spawn(adapter, work.path().join("hermit-dap.stderr"));
+    let stderr_path = work.path().join("hermit-dap.stderr");
+    let adapter = dap_replay_adapter(hermit_dap, &gdb, &recording, &data_dir, 0);
+    let mut dap = DapClient::spawn(adapter, stderr_path.clone());
     if let Err(refusal) = dap.initialize() {
         dap_gdb_skip(TEST, &refusal);
         return;
     }
+    let port = dap_replay_reported_port(&dap, &stderr_path);
     let thread = dap.attach_and_break(
         &program,
         &format!("127.0.0.1:{port}"),
@@ -43634,18 +46588,36 @@ fn dap_replay_session(
     let (source, program) = dap_compile(work.path(), name, text);
     let data_dir = work.path().join("recordings");
     let recording = dap_record(&program, &data_dir, expected);
-    let port = unused_local_port();
-    let mut adapter = dap_replay_adapter(hermit_dap, &gdb, &recording, &data_dir, port);
+    let mut adapter = dap_replay_adapter(hermit_dap, &gdb, &recording, &data_dir, 0);
     adapter.env_remove(DAP_TEST_ONLY_DROP_LINE_ARRIVAL);
     if let Some(drop) = drop_line_arrival {
         adapter.env(DAP_TEST_ONLY_DROP_LINE_ARRIVAL, drop);
     }
-    let mut dap = DapClient::spawn(adapter, work.path().join("hermit-dap.stderr"));
+    let stderr_path = work.path().join("hermit-dap.stderr");
+    let mut dap = DapClient::spawn(adapter, stderr_path.clone());
     if let Err(refusal) = dap.initialize() {
         dap_gdb_skip(test, &refusal);
         return None;
     }
+    let port = dap_replay_reported_port(&dap, &stderr_path);
     Some((dap, work, source, program, port))
+}
+
+/// The gdbserver port that hermit-dap's managed replay on
+/// `--gdbserver-port=0` names on hermit-dap's stderr (written to
+/// `stderr_path`) once its first replay has reported the port the system
+/// picked, which it does before it answers `initialize`. Fails `dap` if the
+/// line is missing or names port 0.
+fn dap_replay_reported_port(dap: &DapClient, stderr_path: &Path) -> u16 {
+    let told = fs::read_to_string(stderr_path).unwrap_or_default();
+    gdbserver_port_from_attach_hint(&told)
+        .filter(|port| *port != 0)
+        .unwrap_or_else(|| {
+            dap.fail(&format!(
+                "hermit-dap must name the replay's gdbserver port, one the system picked, \
+                 before it answers initialize; it said:\n{told}"
+            ))
+        })
 }
 
 /// The replay extension's test-only fault injection. `LINE:K` makes its line
@@ -44573,13 +47545,14 @@ fn hermit_dap_replay_step_back_skips_later_passes_of_a_one_line_loop() {
     let data_dir = work.path().join("recordings");
     let recording = dap_record(&program, &data_dir, "total=5");
 
-    let port = unused_local_port();
-    let adapter = dap_replay_adapter(hermit_dap, &gdb, &recording, &data_dir, port);
-    let mut dap = DapClient::spawn(adapter, work.path().join("hermit-dap.stderr"));
+    let stderr_path = work.path().join("hermit-dap.stderr");
+    let adapter = dap_replay_adapter(hermit_dap, &gdb, &recording, &data_dir, 0);
+    let mut dap = DapClient::spawn(adapter, stderr_path.clone());
     if let Err(refusal) = dap.initialize() {
         dap_gdb_skip(TEST, &refusal);
         return;
     }
+    let port = dap_replay_reported_port(&dap, &stderr_path);
     let thread = dap.attach_and_break(
         &program,
         &format!("127.0.0.1:{port}"),
@@ -44732,6 +47705,7 @@ fn skid_overshoot_and_guest_failure_have_different_exit_codes() {
     // `HERMIT_INTERNAL_FAILURE_EXIT`. If that constant ever became 1 this
     // assertion pair should start failing, and substituting the constant here
     // would hide exactly that.
+    // EXIT-CLASS: guest (`/bin/sh -c "exit 1"`, above)
     assert_eq!(
         guest_code,
         Some(1),
@@ -45270,6 +48244,7 @@ stderr:
         "hermit run",
         &mut hermit_command(&["run", "--strict", "--", "/bin/false"]),
     );
+    // EXIT-CLASS: guest (`/bin/false`'s own status)
     assert_eq!(
         guest_exit.status.code(),
         Some(1),
@@ -45888,7 +48863,7 @@ fn a_guest_side_fault_is_not_reported_as_a_hermit_internal_failure() {
     let missing_stderr = String::from_utf8_lossy(&missing.stderr).into_owned();
     assert_eq!(
         missing.status.code(),
-        Some(127),
+        Some(GUEST_PROGRAM_NOT_FOUND_EXIT),
         "a missing program is command-not-found, the GNU convention 125 came from\nstderr:\n{missing_stderr}"
     );
     assert!(
@@ -45910,7 +48885,7 @@ fn a_guest_side_fault_is_not_reported_as_a_hermit_internal_failure() {
     let denied_stderr = String::from_utf8_lossy(&denied.stderr).into_owned();
     assert_eq!(
         denied.status.code(),
-        Some(126),
+        Some(GUEST_PROGRAM_NOT_EXECUTABLE_EXIT),
         "found-but-not-executable is 126, not 127\nstderr:\n{denied_stderr}"
     );
 
@@ -45935,7 +48910,7 @@ fn a_guest_side_fault_is_not_reported_as_a_hermit_internal_failure() {
     let internal_stderr = String::from_utf8_lossy(&internal.stderr).into_owned();
     assert_eq!(
         internal.status.code(),
-        Some(125),
+        Some(HERMIT_INTERNAL_FAILURE_EXIT),
         "a hermit-internal failure must stay 125\nstderr:\n{internal_stderr}"
     );
     assert!(
@@ -45966,7 +48941,7 @@ fn a_guest_side_fault_is_not_reported_as_a_hermit_internal_failure() {
     let pre_dispatch_stderr = String::from_utf8_lossy(&pre_dispatch.stderr).into_owned();
     assert_eq!(
         pre_dispatch.status.code(),
-        Some(125),
+        Some(HERMIT_INTERNAL_FAILURE_EXIT),
         "a failure before dispatch must still be 125\nstderr:\n{pre_dispatch_stderr}"
     );
     // ⚠️ THE NEGATIVE CLASS ASSERTION BELONGS ON THIS PATH TOO, NOT ONLY ON THE
@@ -45985,6 +48960,7 @@ fn a_guest_side_fault_is_not_reported_as_a_hermit_internal_failure() {
         "hermit run",
         &mut hermit_command(&["run", "--strict", "--", "/bin/false"]),
     );
+    // EXIT-CLASS: guest (`/bin/false`'s own status)
     assert_eq!(
         guest.status.code(),
         Some(1),
@@ -47572,7 +50548,7 @@ fn wait_bounded(child: &mut std::process::Child, what: &str) -> std::process::Ex
     }
 }
 
-/// Read a child's stderr without the possibility of blocking forever.
+/// Read a child's stderr (or stdout) without the possibility of blocking forever.
 ///
 /// ⚠️ `read_to_string` RETURNS ON EOF, NOT ON THE CHILD EXITING, and those are
 /// different events. EOF needs every holder of the write end to close it, so one
@@ -47581,13 +50557,12 @@ fn wait_bounded(child: &mut std::process::Child, what: &str) -> std::process::Ex
 /// it is finished. Bounding the WAIT and leaving the DRAIN unbounded moves the
 /// hang one line down rather than removing it. Found by agent(hermit-005)'s codex
 /// lane.
-fn drain_bounded(pipe: Option<std::process::ChildStderr>) -> String {
+fn drain_bounded(pipe: Option<impl Read + Send + 'static>) -> String {
     let Some(mut pipe) = pipe else {
         return String::new();
     };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        use std::io::Read;
         let mut buf = String::new();
         let _ = pipe.read_to_string(&mut buf);
         let _ = tx.send(buf);
@@ -48353,6 +51328,8 @@ fn run_with_post_publication_stall(stall_ms: u64, budget_ms: Option<&str>) -> (O
             stall_ms.to_string(),
         )
         .env_remove("HERMIT_FINALIZE_BUDGET_MS")
+        .env_remove("HERMIT_FINALIZE_CPU_BUDGET_MS")
+        .env_remove("HERMIT_INTERNAL_SPIN_AFTER_PUBLICATION_MS")
         .stdin(Stdio::null());
     if let Some(budget) = budget_ms {
         command.env("HERMIT_FINALIZE_BUDGET_MS", budget);
@@ -48363,10 +51340,12 @@ fn run_with_post_publication_stall(stall_ms: u64, budget_ms: Option<&str>) -> (O
 }
 
 /// https://github.com/rrnewton/hermit/issues/3414: after the container child
-/// publishes its result, the parent waits a bounded time for it to exit. That
-/// teardown was measured at up to 1.52 s on a saturated 316-CPU host, and the
-/// old 2 s bound cancelled completed runs under a parallel Buck run. The
-/// default is now 20 s, so a 3 s post-publication stall completes normally.
+/// publishes its result, the parent waits for it to exit. That teardown was
+/// measured at up to 1.52 s on a saturated 316-CPU host, the old 2 s bound
+/// cancelled completed runs under a parallel Buck run, and a 20 s bound
+/// cancelled a run whose container init waited in the kernel's teardown.
+/// A stall that consumes no CPU is now waited for up to the
+/// generous wall backstop, so a 3 s post-publication stall completes normally.
 #[test]
 fn a_teardown_stall_after_publication_completes_within_the_default_budget() {
     let _lock = HERMIT_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -48384,12 +51363,30 @@ fn a_teardown_stall_after_publication_completes_within_the_default_budget() {
 
 /// A child that does not exit within the finalize budget is cancelled, and the
 /// error says so and names the budget, so it cannot be mistaken for a guest
-/// killed by SIGKILL. The override bounds the wait: a 10 s stall under a
-/// 500 ms budget ends long before the stall would.
+/// killed by SIGKILL. The override bounds the wait: a 30 s stall under a
+/// 500 ms budget is cancelled while the child is still in the stall.
+///
+/// No assertion depends on how long anything took. That the backstop fired
+/// during the stall is read from what it observed: the error is the
+/// cancellation's, and its report shows the child had not begun its exit
+/// ("not in exit"), sampled before the SIGKILL. The 30 s stall is 60 times the
+/// budget, so a failure here because the stall ended first means a host that
+/// starved the parent for 30 s. When the backstop fires, and that it cancels
+/// once, is checked without wall time by owned_container's unit tests
+/// (`the_wall_tier_stops_at_the_backstop_and_cancels_once`). The child's
+/// observation after the SIGKILL is not asserted: the post-cancel wait is the
+/// same 500 ms, so a slow kernel teardown leaves it Pending rather than
+/// Reaped.
+///
+/// Two more runs bracket the override by outcome alone, since the scripted
+/// tests can't see its parsing or wiring. A 3 s stall under 60 s completes
+/// where a fiftyfold shortening wouldn't, and a 30 s stall under 1 s is
+/// cancelled where a fiftyfold lengthening would let it end. Exact deadlines
+/// stay in the fake-clock tests; no elapsed-wall upper bound comes back.
 #[test]
 fn a_child_that_outlives_the_finalize_budget_is_cancelled_with_the_budget_named() {
     let _lock = HERMIT_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (output, elapsed) = run_with_post_publication_stall(10_000, Some("500"));
+    let (output, _) = run_with_post_publication_stall(30_000, Some("500"));
     let stderr = stderr(&output);
     // EXIT-CLASS: hermit
     assert_eq!(output.status.code(), Some(125), "{stderr}");
@@ -48401,14 +51398,75 @@ fn a_child_that_outlives_the_finalize_budget_is_cancelled_with_the_budget_named(
         stderr.contains("this error reports a teardown stall"),
         "{stderr}"
     );
+    // The wall backstop reports what the child's threads were doing, so a
+    // stall in the kernel's teardown names its wait. This child
+    // was still sleeping in its stall, in user code.
     assert!(
-        elapsed < Duration::from_secs(8),
-        "cancellation waited for the stall instead of the budget: {elapsed:?}"
+        stderr.contains("child threads before the cancellation: thread "),
+        "{stderr}"
+    );
+    assert!(stderr.contains(" not in exit"), "{stderr}");
+
+    // The bracket above. The positive run also restores what this test used
+    // to check before the two tiers -- a stall well inside an explicit
+    // override completes -- with margins a hot host can't eat.
+    let (output, elapsed) = run_with_post_publication_stall(3_000, Some("60000"));
+    assert!(
+        output.status.success(),
+        "a 3 s stall must fit an explicit 60 s finalize budget: {}",
+        self::stderr(&output)
+    );
+    assert!(
+        elapsed >= Duration::from_secs(3),
+        "the stall hook did not fire: {elapsed:?}"
     );
 
-    // Within the overridden budget, the same kind of stall completes.
-    let (output, _) = run_with_post_publication_stall(200, Some("5000"));
-    assert!(output.status.success(), "{}", self::stderr(&output));
+    let (output, _) = run_with_post_publication_stall(30_000, Some("1000"));
+    let stderr = self::stderr(&output);
+    // EXIT-CLASS: hermit
+    assert_eq!(output.status.code(), Some(125), "{stderr}");
+    assert!(
+        stderr.contains("did not exit within the 1s finalize budget"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(" not in exit"), "{stderr}");
+}
+
+/// The inner tier of the finalize wait is CPU time, which load
+/// does not stretch. A child that keeps executing after publishing its result
+/// is cancelled once it has consumed the CPU budget, long before the wall
+/// backstop, and the error names the CPU budget. The child here would spin for
+/// 20 CPU-seconds and then exit normally, so a run that succeeds means the
+/// inner tier did not fire. No assertion here depends on wall time.
+#[test]
+fn a_child_that_spins_after_publication_is_cancelled_by_the_cpu_budget() {
+    let _lock = HERMIT_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let args = [
+        "run",
+        "--base-env=minimal",
+        "--max-timeslice=disabled",
+        "--",
+        "/bin/true",
+    ];
+    let mut command = hermit_command(&args);
+    command
+        .env("HERMIT_INTERNAL_SPIN_AFTER_PUBLICATION_MS", "20000")
+        .env("HERMIT_FINALIZE_CPU_BUDGET_MS", "300")
+        .env_remove("HERMIT_INTERNAL_STALL_AFTER_PUBLICATION_MS")
+        .env_remove("HERMIT_FINALIZE_BUDGET_MS")
+        .stdin(Stdio::null());
+    let output = hermit_test::hermit_output(&format!("{command:?}"), &mut command);
+    let stderr = stderr(&output);
+    // EXIT-CLASS: hermit
+    assert_eq!(output.status.code(), Some(125), "{stderr}");
+    assert!(
+        stderr.contains("more than the 300ms finalize CPU budget"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("this error is a resource-budget refusal (suspected teardown livelock)"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -48421,6 +51479,22 @@ fn a_malformed_finalize_budget_is_refused() {
         assert!(
             stderr.contains(&format!(
                 "HERMIT_FINALIZE_BUDGET_MS={budget} is not a positive number of milliseconds"
+            )),
+            "{budget}: {stderr}"
+        );
+        let mut command = hermit_command(&["run", "--base-env=minimal", "--", "/bin/true"]);
+        command
+            .env("HERMIT_FINALIZE_CPU_BUDGET_MS", budget)
+            .env_remove("HERMIT_FINALIZE_BUDGET_MS")
+            .env_remove("HERMIT_INTERNAL_STALL_AFTER_PUBLICATION_MS")
+            .env_remove("HERMIT_INTERNAL_SPIN_AFTER_PUBLICATION_MS")
+            .stdin(Stdio::null());
+        let output = hermit_test::hermit_output(&format!("{command:?}"), &mut command);
+        let stderr = self::stderr(&output);
+        assert!(!output.status.success(), "{budget}: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "HERMIT_FINALIZE_CPU_BUDGET_MS={budget} is not a positive number of milliseconds"
             )),
             "{budget}: {stderr}"
         );
@@ -49437,92 +52511,113 @@ fn run_kvm_blocking_socket_calls_end_with_eagain_when_their_timeout_passes() {
     assert_eq!(socket_timeout_at_l2(&["--backend=kvm"]), expected);
 }
 
-/// Record's refusal of a blocking socket call whose socket timeout is
-/// reached, as Detcore prints it (detcore/src/syscalls/helpers.rs).
-const SOCKET_TIMEOUT_REFUSAL: &str = "hermit refused the recording: a blocking socket call \
-    reached its socket timeout";
+/// Under record and replay a socketpair call is polled through the
+/// recorder; under record its timeout is a host-clock deadline, so the
+/// recording's wait lasts its timeout on the guest's clock, and the
+/// replay must reproduce it. Only the socketpair sections run here,
+/// without the batched calls record does not take.
+#[test]
+fn timed_socketpair_calls_record_and_replay_as_on_linux() {
+    let _guard = hermit_run_guard();
+    let guest = futex_c_guest(&SOCKET_TIMEOUT_GUEST, "socket_timeout")
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let eagain = "-1 (Resource temporarily unavailable)";
+    let expected = format!(
+        "receive timeout setsockopt SO_SNDTIMEO: 0\n\
+         receive timeout setsockopt SO_RCVTIMEO: 0\n\
+         timed recvfrom empty: {eagain}\n\
+         waited >= timeout: yes\n\
+         timed recvmsg empty: {eagain}\n\
+         dontwait recv empty: {eagain}\n\
+         timed recv queued: 4\n\
+         timed recv queued data: here\n\
+         mid-wait setsockopt SO_SNDTIMEO: 0\n\
+         mid-wait setsockopt SO_RCVTIMEO: 0\n\
+         mid-wait recv: 4\n\
+         mid-wait data: late\n\
+         no timeout setsockopt SO_SNDTIMEO: 0\n\
+         no timeout setsockopt SO_RCVTIMEO: 0\n\
+         untimed recv waits: 4\n\
+         untimed recv data: late\n\
+         send fill ends after some sends: Resource temporarily unavailable\n\
+         send timeout setsockopt SO_SNDTIMEO: 0\n\
+         send timeout setsockopt SO_RCVTIMEO: 0\n\
+         timed sendto full: {eagain}\n\
+         timed sendmsg full: {eagain}\n\
+         dontwait send full: {eagain}\n\
+         mid-wait send setsockopt SO_SNDTIMEO: 0\n\
+         mid-wait send setsockopt SO_RCVTIMEO: 0\n\
+         mid-wait send: 1\n\
+         send no timeout setsockopt SO_SNDTIMEO: 0\n\
+         send no timeout setsockopt SO_RCVTIMEO: 0\n\
+         untimed send waits: 1\n"
+    );
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = format!("--verify-json={}", report.display());
+    let data_arg = format!("--data-dir={}", directory.path().join("data").display());
+    let args = [
+        "record",
+        "start",
+        "--strict",
+        "--base-env=minimal",
+        "--verify",
+        "--verify-strict",
+        report_arg.as_str(),
+        data_arg.as_str(),
+        "--",
+        guest,
+        "unbatched",
+        "receive_timeout",
+        "send_timeout",
+    ];
+    let mut command = hermit_command(&args);
+    command.env("HERMIT_EPOCH", detcore_model::config::CANONICAL_TEST_EPOCH);
+    let output = hermit_test::hermit_output(&format!("hermit {args:?}"), &mut command);
+    assert_success(&output, &args);
+    assert_eq!(stdout(&output), expected, "{args:?}");
+    assert!(
+        stderr(&output).contains("Success: replay matched recording."),
+        "the replay must match the recording: {output:?}"
+    );
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("record --verify wrote no verdict"))
+            .expect("record --verify verdict is valid JSON");
+    assert_eq!(verdict["bitwise_parity"], true, "{verdict}");
+    for side in ["left", "right"] {
+        assert!(
+            verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+            "no INFO messages compared: {verdict}"
+        );
+    }
+}
 
-/// Under `hermit record` the guest's clock is the host's, but Detcore ends a
-/// blocking socket call's `SO_RCVTIMEO` or `SO_SNDTIMEO` wait on its own
-/// virtual clock, so the timeout result could come before that much time had
-/// passed on the guest's clock, which Linux never does
-/// (https://github.com/facebookexperimental/hermit/issues/514). Until record
-/// keeps such a deadline on the host clock, it refuses by name a socket wait
-/// that reaches its timeout. This test replaces
-/// `timed_socketpair_calls_record_and_replay_as_on_linux`, which was ignored
-/// because its claim, that these calls record and replay as on Linux, did not
-/// hold under record. Its rows, every one checked so a failure reports all:
-/// - a socketpair receive, a socketpair send and an accept (sections of
-///   `tests/c/socket_timeout.c`) whose timeouts expire, waits Detcore polls
-///   against its virtual deadline: the recording stops with the
-///   policy-refusal status and the refusal on stderr, having printed exactly
-///   the lines before that wait;
+/// Socket waits under record that end before their timeout, and a connect
+/// whose timeout the kernel ends, record and replay as on Linux, and every
+/// section runs as on Linux under `hermit run`. Rows, every one checked so a
+/// failure reports all:
+/// - a receive that data ends, a send that room ends, an accept that a client
+///   ends, and a read that a signal ends, each with seconds of its timeout
+///   left (sections of `tests/c/socket_timeout.c`): record prints the native
+///   lines, the replay matches it bitwise, and the comparison saw INFO
+///   messages on both sides;
 /// - a TCP and an AF_UNIX connect whose timeouts expire: record runs a call
 ///   on such a socket as blocking host I/O, so the kernel's own timeout ends
-///   it on the host clock, as on Linux; record prints the native lines, the
-///   replay matches it bitwise and the comparison saw INFO messages;
-/// - a receive that data ends, a send that room ends, an accept that a client
-///   ends and a read that a signal ends, each with seconds of its timeout
-///   left: record prints the native lines, the replay matches it bitwise and
-///   the comparison saw INFO messages;
-/// - all eight sections under `hermit run`, whose clock is virtual: the
-///   native lines, the expired waits failing with their timeout result as
-///   before.
+///   it on the host clock; record prints the native lines, the replay matches
+///   it bitwise, and the comparison saw INFO messages;
+/// - all eight sections under `hermit run --strict`, whose clock is virtual:
+///   the native lines.
+///
+/// The expiring socketpair receive and send waits under record are
+/// `timed_socketpair_calls_record_and_replay_as_on_linux`'s rows, and the
+/// expiring accept is record_replay's accept-in-turn parity row.
 #[test]
-fn record_refuses_timed_socket_waits_that_reach_their_deadline() {
+fn timed_socket_waits_that_end_first_record_and_replay_as_on_linux() {
     let _guard = hermit_run_guard();
     let guest_path = futex_c_guest(&SOCKET_TIMEOUT_GUEST, "socket_timeout");
     let guest = guest_path.to_str().expect("guest path should be UTF-8");
     let mut failures = Vec::new();
-    let expiring = [
-        (
-            "receive_timeout",
-            "receive timeout setsockopt SO_SNDTIMEO: 0\n\
-             receive timeout setsockopt SO_RCVTIMEO: 0\n",
-        ),
-        (
-            "send_timeout",
-            "send fill ends after some sends: Resource temporarily unavailable\n\
-             send timeout setsockopt SO_SNDTIMEO: 0\n\
-             send timeout setsockopt SO_RCVTIMEO: 0\n",
-        ),
-        (
-            "accept_timeout",
-            "accept timeout setsockopt SO_SNDTIMEO: 0\n\
-             accept timeout setsockopt SO_RCVTIMEO: 0\n",
-        ),
-    ];
-    for (section, before) in expiring {
-        let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-        let data_arg = format!("--data-dir={}", directory.path().join("data").display());
-        let args = [
-            "record",
-            "start",
-            "--strict",
-            "--base-env=minimal",
-            data_arg.as_str(),
-            "--",
-            guest,
-            "unbatched",
-            section,
-        ];
-        let mut command = hermit_command(&args);
-        command.env("HERMIT_EPOCH", detcore_model::config::CANONICAL_TEST_EPOCH);
-        let output = hermit_test::hermit_output(&format!("hermit {args:?}"), &mut command);
-        if output.status.code() != Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT)
-            || stdout(&output) != before
-            || !stderr(&output).contains(SOCKET_TIMEOUT_REFUSAL)
-        {
-            failures.push(format!(
-                "{section}: expected the policy-refusal status {} with {SOCKET_TIMEOUT_REFUSAL:?} \
-                 on stderr after stdout {before:?}; got {:?}, stdout {:?}, stderr {:?}",
-                detcore_model::HERMIT_POLICY_REFUSAL_EXIT,
-                output.status.code(),
-                stdout(&output),
-                stderr(&output)
-            ));
-        }
-    }
     let ending_first = [
         (
             "data_before_timeout",
@@ -49623,9 +52718,8 @@ fn record_refuses_timed_socket_waits_that_reach_their_deadline() {
             ));
         }
     }
-    let sections: Vec<&str> = expiring
-        .iter()
-        .map(|(section, _)| *section)
+    let sections: Vec<&str> = ["receive_timeout", "send_timeout", "accept_timeout"]
+        .into_iter()
         .chain(["connect_timeout"])
         .chain(ending_first.iter().map(|(section, _)| *section))
         .collect();
@@ -49652,6 +52746,3489 @@ fn record_refuses_timed_socket_waits_that_reach_their_deadline() {
         ));
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+static RECORD_TIMER_ORDER_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+/// `tests/c/record_timer_order.c`, built once per test process: the
+/// near-case guest of record's host-clock timed waits (a timed wait racing a
+/// child exit near its deadline).
+fn record_timer_order_guest() -> &'static str {
+    futex_c_guest(&RECORD_TIMER_ORDER_GUEST, "record_timer_order")
+        .to_str()
+        .expect("guest path should be UTF-8")
+}
+
+/// A near-case wait's outcome line: its absolute deadline (ns), result and
+/// errno, with the waiter's index for the multi mode.
+struct NearOutcome {
+    waiter: usize,
+    deadline: u64,
+    result: i64,
+    errno: i64,
+}
+
+/// Parse the near-case oracle inputs from guest stdout: every child
+/// clock read with its target, and each wait's outcome line.
+fn parse_near_oracle(stdout: &str) -> (Vec<(u64, u64)>, Vec<NearOutcome>) {
+    let mut reads = Vec::new();
+    let mut outcomes = Vec::new();
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("child_read=") {
+            let (read, target) = rest.split_once(' ').expect("read and deadline");
+            let read: u64 = read.parse().expect("a child clock read");
+            let target: u64 = target
+                .strip_prefix("deadline=")
+                .expect("a deadline")
+                .parse()
+                .expect("a deadline");
+            reads.push((read, target));
+        } else if line.starts_with("mode=") {
+            let mut waiter = 0;
+            let mut deadline = None;
+            let mut result = None;
+            let mut errno = None;
+            for word in line.split(' ') {
+                if let Some(value) = word.strip_prefix("waiter=") {
+                    waiter = value.parse().expect("a waiter index");
+                } else if let Some(value) = word.strip_prefix("deadline=") {
+                    deadline = Some(value.parse().expect("a deadline"));
+                } else if let Some(value) = word.strip_prefix("result=") {
+                    result = Some(value.parse().expect("a result"));
+                } else if let Some(value) = word.strip_prefix("errno=") {
+                    errno = Some(value.parse().expect("an errno"));
+                }
+            }
+            outcomes.push(NearOutcome {
+                waiter,
+                deadline: deadline.expect("a deadline"),
+                result: result.expect("a result"),
+                errno: errno.expect("an errno"),
+            });
+        }
+    }
+    assert!(!reads.is_empty(), "the child printed its read: {stdout}");
+    assert!(
+        !outcomes.is_empty(),
+        "the parent printed its outcome: {stdout}"
+    );
+    // The spin guarantees every read reaches its target, in every mode.
+    for (read, target) in &reads {
+        assert!(
+            read >= target,
+            "the child spins until a read reaches its target: {stdout}"
+        );
+    }
+    (reads, outcomes)
+}
+
+/// The near-case oracle: for every (child, waiter) pair whose child read
+/// is at or after the waiter's deadline, the waiter must show its timeout
+/// result. `expect_timeout` names that result per waiter index (nanosleep
+/// 0, futex ETIMEDOUT); rt_sigtimedwait accepts either outcome always, so
+/// its waiters pass no expectation.
+fn assert_near_oracle(stdout: &str, context: &str, expect_timeout: &[(usize, i64, i64)]) {
+    let (reads, outcomes) = parse_near_oracle(stdout);
+    for outcome in &outcomes {
+        let expect = expect_timeout.iter().find(|(w, _, _)| *w == outcome.waiter);
+        for (read, _) in &reads {
+            if *read >= outcome.deadline
+                && let Some((_, result, errno)) = expect
+            {
+                assert_eq!(
+                    (outcome.result, outcome.errno),
+                    (*result, *errno),
+                    "{context}: the exit landed after the deadline, so waiter {} must time out: {stdout}",
+                    outcome.waiter
+                );
+            }
+        }
+    }
+}
+
+/// Native legality for a near-case wait: 0 or EINTR for clock_nanosleep,
+/// ETIMEDOUT or EINTR for the futex, the signal or EAGAIN for
+/// rt_sigtimedwait. Which one Linux gives is a scheduling race, so the
+/// test reports it without asserting it.
+fn assert_near_legal(stdout: &str, context: &str, kinds: &[(usize, &str)]) {
+    let (_, outcomes) = parse_near_oracle(stdout);
+    for outcome in &outcomes {
+        let kind = kinds
+            .iter()
+            .find(|(w, _)| *w == outcome.waiter)
+            .map(|(_, kind)| *kind)
+            .expect("a kind");
+        let legal = match kind {
+            "sleep" => {
+                (outcome.result, outcome.errno) == (0, 0)
+                    || (outcome.result, outcome.errno) == (-1, libc::EINTR as i64)
+            }
+            "futex" => {
+                (outcome.result, outcome.errno) == (-1, libc::ETIMEDOUT as i64)
+                    || (outcome.result, outcome.errno) == (-1, libc::EINTR as i64)
+            }
+            "sig" => {
+                (outcome.result, outcome.errno) == (libc::SIGCHLD as i64, 0)
+                    || (outcome.result, outcome.errno) == (-1, libc::EAGAIN as i64)
+            }
+            _ => unreachable!("a known kind"),
+        };
+        assert!(legal, "{context}: a Linux-legal outcome: {stdout}");
+        eprintln!(
+            "{context}: waiter {} saw result={} errno={}",
+            outcome.waiter, outcome.result, outcome.errno
+        );
+    }
+}
+
+/// Run the timer-order guest's `mode` to completion natively, under `run
+/// --strict --verify --verify-strict`, and under `record start --strict
+/// --verify --verify-strict`, returning the three stdouts. Both hermit
+/// runs must replay at canonical bitwise parity.
+fn timer_order_native_run_and_record(mode: &str) -> (String, String, String) {
+    let _guard = hermit_run_guard();
+    let guest = record_timer_order_guest();
+    let native = Command::new(guest)
+        .arg(mode)
+        .output()
+        .expect("run the timer-order guest natively");
+    assert_success(&native, &[guest, mode]);
+    let native_stdout = stdout(&native);
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let run_report = directory.path().join("run-verify.json");
+    let run_report_arg = run_report.to_str().expect("report path should be UTF-8");
+    let run_args = [
+        "run",
+        "--strict",
+        "--timeout",
+        "120",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        run_report_arg,
+        "--",
+        guest,
+        mode,
+    ];
+    let mut run_command = hermit_command(&run_args);
+    let run_output = hermit_test::hermit_output(&format!("hermit {run_args:?}"), &mut run_command);
+    assert_success(&run_output, &run_args);
+    let run_verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&run_report).expect("run --verify wrote no verdict"))
+            .expect("run --verify verdict is valid JSON");
+    assert_eq!(run_verdict["bitwise_parity"], true, "{run_verdict}");
+    let report = directory.path().join("verify.json");
+    let report_arg = format!("--verify-json={}", report.display());
+    let data_arg = format!("--data-dir={}", directory.path().join("data").display());
+    let args = [
+        "record",
+        "start",
+        "--strict",
+        "--base-env=minimal",
+        "--verify",
+        "--verify-strict",
+        report_arg.as_str(),
+        data_arg.as_str(),
+        "--",
+        guest,
+        mode,
+    ];
+    let mut command = hermit_command(&args);
+    command.env("HERMIT_EPOCH", detcore_model::config::CANONICAL_TEST_EPOCH);
+    let output = hermit_test::hermit_output(&format!("hermit {args:?}"), &mut command);
+    assert_success(&output, &args);
+    assert!(
+        stderr(&output).contains("Success: replay matched recording."),
+        "the replay must match the recording: {output:?}"
+    );
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("record --verify wrote no verdict"))
+            .expect("record --verify verdict is valid JSON");
+    assert_eq!(verdict["bitwise_parity"], true, "{verdict}");
+    for side in ["left", "right"] {
+        assert!(
+            verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+            "no INFO messages compared: {verdict}"
+        );
+    }
+    (native_stdout, stdout(&run_output), stdout(&output))
+}
+
+/// The deterministic SIGCHLD cases: a child that exits at once is taken
+/// by a 5 s rt_sigtimedwait for SIGCHLD, natively, under `run --strict`
+/// and under record; a child that sleeps 10 s (killed after the verdict)
+/// lets the same wait time out with EAGAIN. Replay must equal record
+/// exactly.
+#[test]
+fn record_timer_order_sigchld_immediate_and_late() {
+    let (native, run, recorded) = timer_order_native_run_and_record("sig-immediate");
+    for (side, stdout) in [
+        ("native", native.as_str()),
+        ("run", run.as_str()),
+        ("record", recorded.as_str()),
+    ] {
+        let line = stdout
+            .lines()
+            .find(|line| line.starts_with("mode="))
+            .expect("one outcome line");
+        assert!(
+            line.starts_with("mode=sig-immediate result=") && line.contains(" errno=0"),
+            "{side}: the wait takes the child's signal: {stdout}"
+        );
+        let result: i64 = line
+            .split(' ')
+            .find_map(|word| word.strip_prefix("result="))
+            .expect("a result")
+            .parse()
+            .expect("a signo");
+        assert_eq!(result, libc::SIGCHLD as i64, "{side}: {stdout}");
+    }
+    let (native, run, recorded) = timer_order_native_run_and_record("sig-late");
+    for (side, stdout) in [
+        ("native", native.as_str()),
+        ("run", run.as_str()),
+        ("record", recorded.as_str()),
+    ] {
+        let line = stdout
+            .lines()
+            .find(|line| line.starts_with("mode="))
+            .expect("one outcome line");
+        assert_eq!(
+            line,
+            format!("mode=sig-late result=-1 errno={}", libc::EAGAIN),
+            "{side}: {stdout}"
+        );
+    }
+}
+
+/// The near cases: an absolute clock_nanosleep with a SIGCHLD handler,
+/// and an absolute FUTEX_WAIT_BITSET wait with one, race a child that
+/// spins until its read reaches D. In record the result is deterministic
+/// with no margin (0, ETIMEDOUT); `run --strict` gives its own result on
+/// virtual time (the virtual deadline pops before the exit's SIGCHLD, so
+/// the same timeouts); natively only legality is asserted, reporting
+/// which outcome Linux gave. Replay equals record exactly.
+#[test]
+fn record_timer_order_near_nanosleep_and_futex() {
+    for (mode, kind, result, errno) in [
+        ("sleep-near", "sleep", 0, 0),
+        ("futex-near", "futex", -1, libc::ETIMEDOUT as i64),
+    ] {
+        let (native, run, recorded) = timer_order_native_run_and_record(mode);
+        assert_near_legal(&native, &format!("native {mode}"), &[(0, kind)]);
+        assert_near_oracle(&run, &format!("run {mode}"), &[(0, result, errno)]);
+        assert_near_oracle(&recorded, &format!("record {mode}"), &[(0, result, errno)]);
+    }
+}
+
+/// The near case for rt_sigtimedwait accepts either Linux-legal outcome
+/// in every mode (the final dequeue returns the signal only if it is
+/// pending by then); replay must equal record exactly (checked by
+/// --verify above). Each leg reports which outcome it saw.
+#[test]
+fn record_timer_order_near_sigtimedwait_accepts_either() {
+    let (native, run, recorded) = timer_order_native_run_and_record("sig-near");
+    for (side, stdout) in [
+        ("native", native.as_str()),
+        ("run", run.as_str()),
+        ("record", recorded.as_str()),
+    ] {
+        let (_, outcomes) = parse_near_oracle(stdout);
+        assert_eq!(outcomes.len(), 1, "{side}: {stdout}");
+        let outcome = &outcomes[0];
+        let signaled = outcome.result == libc::SIGCHLD as i64 && outcome.errno == 0;
+        let timed_out = outcome.result == -1 && outcome.errno == libc::EAGAIN as i64;
+        assert!(
+            signaled || timed_out,
+            "{side}: either the signal or the timeout: {stdout}"
+        );
+        eprintln!(
+            "{side} sig-near: result={} errno={}",
+            outcome.result, outcome.errno
+        );
+    }
+}
+
+/// The multi variant: three waiter threads (absolute nanosleep, absolute
+/// futex, relative sigtimedwait) with nearby deadlines race three
+/// children spinning past a shared target past them all. On every side
+/// (native, `run --strict`, record) each of the waiters 0, 1 and 2 reports
+/// exactly one outcome, and each outcome is one Linux gives for its wait
+/// (`assert_near_legal`): for the sigtimedwait waiter, SIGCHLD with errno 0
+/// or -1 with EAGAIN. Under `run --strict` and under record, in addition,
+/// for every (child, waiter) pair whose read is at or after the waiter's
+/// deadline, the absolute waiters must time out. Natively only legality is
+/// asserted, reporting what each waiter saw; replay equals record exactly.
+#[test]
+fn record_timer_order_multi_waiters_and_children() {
+    let (native, run, recorded) = timer_order_native_run_and_record("multi");
+    assert_one_outcome_per_waiter(&native, "native multi", &MULTI_WAITERS);
+    assert_near_legal(&native, "native multi", &MULTI_WAITER_KINDS);
+    assert_multi_waiters_side(&run, "run multi");
+    assert_multi_waiters_side(&recorded, "record multi");
+}
+
+/// The multi mode's waiter identities (`tests/c/record_timer_order.c`).
+const MULTI_WAITERS: [usize; 3] = [0, 1, 2];
+
+/// The kind of wait each multi-mode waiter makes, as `assert_near_legal`
+/// names it: an absolute clock_nanosleep, an absolute futex wait and a
+/// relative rt_sigtimedwait for SIGCHLD.
+const MULTI_WAITER_KINDS: [(usize, &str); 3] = [(0, "sleep"), (1, "futex"), (2, "sig")];
+
+/// Each of `waiters` reports exactly one outcome line, and no other waiter
+/// reports one: none is missing, none is reported twice.
+fn assert_one_outcome_per_waiter(stdout: &str, context: &str, waiters: &[usize]) {
+    let (_, outcomes) = parse_near_oracle(stdout);
+    let mut reported: Vec<usize> = outcomes.iter().map(|outcome| outcome.waiter).collect();
+    reported.sort_unstable();
+    let mut expected = waiters.to_vec();
+    expected.sort_unstable();
+    assert_eq!(
+        reported, expected,
+        "{context}: exactly one outcome for each waiter: {stdout}"
+    );
+}
+
+/// The checks `record_timer_order_multi_waiters_and_children` makes of the
+/// stdout of its `run --strict` side and of its record side (`context` names
+/// the side): one function, so that
+/// `multi_waiter_checks_reject_an_illegal_or_missing_signal_waiter` checks
+/// exactly what the multi test checks. Each waiter reports exactly one
+/// outcome; every outcome, the sigtimedwait waiter's included, is
+/// Linux-legal; and the absolute waiters time out once a child's read is
+/// past their deadlines.
+fn assert_multi_waiters_side(stdout: &str, context: &str) {
+    assert_one_outcome_per_waiter(stdout, context, &MULTI_WAITERS);
+    assert_near_legal(stdout, context, &MULTI_WAITER_KINDS);
+    let expect = [(0, 0, 0), (1, -1, libc::ETIMEDOUT as i64)];
+    assert_near_oracle(stdout, context, &expect);
+}
+
+/// The multi test's checks of its `run --strict` and record sides
+/// (`assert_multi_waiters_side`) must reject an outcome Linux never gives, for
+/// every waiter, and an outcome set that does not name each waiter exactly
+/// once. Strict record/replay equality cannot catch either: replay faithfully
+/// repeats an illegal recorded result. No Hermit run: each case is a synthetic
+/// stdout in the guest's format (`tests/c/record_timer_order.c`, multi mode),
+/// with every child read past every waiter's deadline.
+///
+/// - Waiter 2, the relative `rt_sigtimedwait` for SIGCHLD, reports result 0
+///   with errno 0. Linux returns the signal's number with errno 0, or -1 with
+///   EAGAIN; 0 is neither. Waiters 0 and 1 show their timeouts.
+/// - The outcome lines name waiters 0, 1 and 1: waiter 2 is missing and
+///   waiter 1 is reported twice, yet there are three lines.
+///
+/// And a guard, which must pass before and after: the same stdout with each
+/// Linux-legal outcome of waiter 2 (SIGCHLD, or a timeout with EAGAIN) is
+/// accepted.
+#[test]
+fn multi_waiter_checks_reject_an_illegal_or_missing_signal_waiter() {
+    // Every waiter's nominal deadline is `DEADLINE` plus its index in
+    // milliseconds; the child's read is past them all.
+    const DEADLINE: u64 = 1_000_000_000_000;
+
+    // The multi mode's stdout with these (waiter, result, errno) outcome
+    // lines, in order.
+    fn multi(outcomes: &[(usize, i64, i64)]) -> String {
+        let mut stdout = format!(
+            "child_read={} deadline={}\n",
+            DEADLINE + 50_000_000,
+            DEADLINE + 10_000_000
+        );
+        for &(waiter, result, errno) in outcomes {
+            stdout.push_str(&format!(
+                "mode=multi waiter={waiter} deadline={} result={result} errno={errno}\n",
+                DEADLINE + waiter as u64 * 1_000_000
+            ));
+        }
+        stdout
+    }
+
+    // Whether the run side's checks and the record side's checks each
+    // accept `stdout`.
+    fn accepted(stdout: &str) -> [bool; 2] {
+        ["run multi", "record multi"].map(|context| {
+            std::panic::catch_unwind(|| assert_multi_waiters_side(stdout, context)).is_ok()
+        })
+    }
+
+    let etimedout = libc::ETIMEDOUT as i64;
+    let rejected = [
+        (
+            "waiter 2 reports result 0, errno 0",
+            vec![(0, 0, 0), (1, -1, etimedout), (2, 0, 0)],
+        ),
+        (
+            "waiters 0, 1 and 1: waiter 2 missing, waiter 1 twice",
+            vec![(0, 0, 0), (1, -1, etimedout), (1, -1, etimedout)],
+        ),
+    ];
+    for (name, outcomes) in rejected {
+        let stdout = multi(&outcomes);
+        assert_eq!(
+            accepted(&stdout),
+            [false, false],
+            "{name}: the run and record checks must both reject it: {stdout}"
+        );
+    }
+    let legal: [(&str, (usize, i64, i64)); 2] = [
+        ("waiter 2 takes SIGCHLD", (2, libc::SIGCHLD as i64, 0)),
+        ("waiter 2 times out", (2, -1, libc::EAGAIN as i64)),
+    ];
+    for (name, waiter2) in legal {
+        let stdout = multi(&[(0, 0, 0), (1, -1, etimedout), waiter2]);
+        assert_eq!(
+            accepted(&stdout),
+            [true, true],
+            "{name}: a Linux-legal outcome set must pass: {stdout}"
+        );
+    }
+}
+
+/// The SIGCHLD-first twin of the near cases (the outcome with the exit's
+/// commit before the deadline): a child exits 2 s into its parent's
+/// absolute CLOCK_MONOTONIC clock_nanosleep, whose deadline is 20 s out,
+/// with a SIGCHLD handler installed without SA_RESTART. Linux runs the
+/// handler and returns EINTR. The guest's line names no clock value, so
+/// native, `run --strict` and record must each print the same EINTR line,
+/// with the handler run once, and replay must equal the recording at
+/// canonical bitwise parity. The margins are load margins only: the parent
+/// is asleep within the child's 2 s, and the child exits within the
+/// parent's 20 s.
+///
+/// Under record the sleep waits on the host clock (`handle_nanosleep_family`);
+/// when record's absolute sleep only yielded, it returned 0 at once, before
+/// the child exited, and the record line differs. No host expiry is due
+/// for 18 s after the exit, so the SIGCHLD pops in a step2b pass that is no
+/// expiry pass (`pop_if_before_skipping_host`) or at step2d's empty-queue
+/// jump (`pop_host_jump_target`), never in `pop_merged_expiry_pass`: this
+/// test does not reach the merge by host time, and a revert of the exit's
+/// commit time (`commit_child_exit`) leaves it green.
+#[test]
+fn record_timer_order_sigchld_before_an_absolute_sleeps_deadline() {
+    let (native, run, recorded) = timer_order_native_run_and_record("sleep-early");
+    let expected = format!(
+        "mode=sleep-early result=-1 errno={} handled=1\n",
+        libc::EINTR
+    );
+    for (side, stdout) in [
+        ("native", native.as_str()),
+        ("run", run.as_str()),
+        ("record", recorded.as_str()),
+    ] {
+        assert_eq!(stdout, expected, "{side}");
+    }
+}
+
+static RECORD_TIMER_COHERENCE_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+/// `tests/c/record_timer_coherence.c`, built once per test process: the
+/// coherence pins (timer/wait compositions an earlier version refused by
+/// name, served as Linux does, never refused).
+fn record_timer_coherence_guest() -> &'static str {
+    futex_c_guest(&RECORD_TIMER_COHERENCE_GUEST, "record_timer_coherence")
+        .to_str()
+        .expect("guest path should be UTF-8")
+}
+
+/// A coherence outcome line's fields. The accept pin asserts its result and
+/// errno exactly and its waited time against a lower bound only (valid on a
+/// loaded host); the two timer pins judge their lines with
+/// `timer_vs_wait_verdict` and `poll_alarm_verdict`.
+struct CoherenceOutcome {
+    fields: std::collections::HashMap<String, String>,
+}
+
+fn parse_coherence(stdout: &str) -> CoherenceOutcome {
+    let fields = coherence_fields(stdout).unwrap_or_else(|reason| panic!("{reason}: {stdout:?}"));
+    CoherenceOutcome { fields }
+}
+
+/// The `key=value` fields of the coherence guest's one outcome line, or why
+/// `stdout` is not exactly one such line (no line, more than one, a word
+/// that is not `key=value`, or a key given twice).
+fn coherence_fields(stdout: &str) -> Result<std::collections::HashMap<String, String>, String> {
+    let mut lines = stdout.lines();
+    let line = lines.next().ok_or("no outcome line")?;
+    if lines.next().is_some() {
+        return Err("more than one outcome line".to_string());
+    }
+    let mut fields = std::collections::HashMap::new();
+    for word in line.split(' ') {
+        let (key, value) = word
+            .split_once('=')
+            .ok_or_else(|| format!("{word:?} is not a key=value field"))?;
+        if fields.insert(key.to_string(), value.to_string()).is_some() {
+            return Err(format!("the field {key} appears twice"));
+        }
+    }
+    Ok(fields)
+}
+
+/// The integer field `key` of a coherence outcome line.
+fn coherence_int(
+    fields: &std::collections::HashMap<String, String>,
+    key: &str,
+) -> Result<i64, String> {
+    let value = fields.get(key).ok_or_else(|| format!("no {key} field"))?;
+    value
+        .parse()
+        .map_err(|_| format!("{key}={value} is not an integer"))
+}
+
+/// The 0-or-1 field `key` of a coherence outcome line.
+fn coherence_flag(
+    fields: &std::collections::HashMap<String, String>,
+    key: &str,
+) -> Result<bool, String> {
+    match coherence_int(fields, key)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        value => Err(format!("{key}={value} is neither 0 nor 1")),
+    }
+}
+
+/// The `key=value` fields of exactly one outcome line whose keys are exactly
+/// `keys`, each once, after the leading word `label` if one is given; or why
+/// `stdout` is not such a line (as `coherence_fields` says, or a missing
+/// label, an unknown field or a missing one).
+fn exact_fields(
+    stdout: &str,
+    label: Option<&str>,
+    keys: &[&str],
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let body = match label {
+        None => stdout,
+        Some(label) => stdout
+            .strip_prefix(label)
+            .and_then(|rest| rest.strip_prefix(' '))
+            .ok_or_else(|| format!("the line does not begin with {label:?}"))?,
+    };
+    let fields = coherence_fields(body)?;
+    if let Some(unknown) = fields.keys().find(|key| !keys.contains(&key.as_str())) {
+        return Err(format!("unknown field {unknown}"));
+    }
+    if let Some(missing) = keys.iter().find(|key| !fields.contains_key(**key)) {
+        return Err(format!("no {missing} field"));
+    }
+    Ok(fields)
+}
+
+/// The poll-alarm mode's ITIMER_REAL, in microseconds
+/// (`tests/c/record_timer_coherence.c`).
+const POLL_ALARM_TIMER_US: i64 = 100_000;
+
+/// The poll-alarm mode's poll timeout, in microseconds.
+const POLL_ALARM_TIMEOUT_US: i64 = 200_000;
+
+/// Whether a timer-vs-wait line (SIGALRM blocked, a `timer_ms` ITIMER_REAL,
+/// then a `wait_ms` sigtimedwait on SIGALRM) is an outcome Linux gives:
+/// `Ok` names the outcome, `Err` names the rule the line breaks. Times are
+/// the guest's microseconds after its read just before arming: A just after
+/// setitimer returns, N just before the wait, T just after it returns.
+/// `pending_before` says whether sigpending held SIGALRM right before the
+/// wait, and `later_taken` whether, after a timeout, a sigwaitinfo with no
+/// timeout then took SIGALRM.
+///
+/// Linux's `do_sigtimedwait` (kernel/signal.c) takes a pending SIGALRM at
+/// entry; otherwise it sleeps for the timeout, measured from its own entry,
+/// and checks once more when woken. Linux bounds neither when an expired
+/// timer's SIGALRM is sent nor when a woken waiter runs, so the oracle
+/// assumes no bound on either and draws only causal conclusions. Accepted,
+/// and only these:
+///
+/// - `alarm`, errno 0, with T >= `timer_ms` (the timer is armed after the
+///   origin read, and its signal cannot come before it expires) and
+///   `later_taken=0`.
+/// - `timeout`, errno EAGAIN, with T - N >= `wait_ms` (the wait cannot end
+///   early), `pending_before=0` (a SIGALRM pending before the wait is
+///   returned at its entry, and this one-thread guest has nobody else to
+///   take it), and `later_taken=1` (the timer's signal did come, later).
+///
+/// Rejected: an alarm before its timer could expire; a timeout short of the
+/// wait; a timeout with SIGALRM pending before the wait; a timeout whose
+/// SIGALRM the guest never took; EINTR (no other signal is sent); any other
+/// winner or errno; clock reads out of order; a missing or malformed field.
+fn timer_vs_wait_verdict(
+    stdout: &str,
+    timer_ms: i64,
+    wait_ms: i64,
+) -> Result<&'static str, String> {
+    let fields = coherence_fields(stdout)?;
+    let winner = fields.get("winner").ok_or("no winner field")?.as_str();
+    let errno = coherence_int(&fields, "errno")?;
+    let armed = coherence_int(&fields, "armed_us")?;
+    let enter = coherence_int(&fields, "enter_us")?;
+    let returned = coherence_int(&fields, "return_us")?;
+    let pending_before = coherence_flag(&fields, "pending_before")?;
+    let later_taken = coherence_flag(&fields, "later_taken")?;
+    let in_order = (0..=enter).contains(&armed) && enter <= returned;
+    if !in_order {
+        return Err(format!(
+            "the clock reads are out of order: armed {armed} us, enter {enter} us, \
+             return {returned} us"
+        ));
+    }
+    let timer_us = timer_ms * 1000;
+    let wait_us = wait_ms * 1000;
+    match winner {
+        "alarm" if errno == 0 => {
+            if returned < timer_us {
+                Err(format!(
+                    "SIGALRM won {returned} us after arming, before its {timer_ms} ms timer \
+                     could expire"
+                ))
+            } else if later_taken {
+                Err("SIGALRM won the wait, yet the guest reports taking it again later".to_string())
+            } else {
+                Ok("alarm")
+            }
+        }
+        "timeout" if errno == libc::EAGAIN as i64 => {
+            if returned - enter < wait_us {
+                Err(format!(
+                    "the wait timed out {} us after it began, short of its {wait_ms} ms",
+                    returned - enter
+                ))
+            } else if pending_before {
+                Err("SIGALRM was pending before the wait began; Linux returns it".to_string())
+            } else if !later_taken {
+                Err(
+                    "the wait timed out and the guest never took SIGALRM afterwards: the \
+                     timer's signal was lost"
+                        .to_string(),
+                )
+            } else {
+                Ok("timeout")
+            }
+        }
+        _ => Err(format!(
+            "winner={winner} errno={errno} is neither SIGALRM with errno 0 nor a timeout with \
+             EAGAIN"
+        )),
+    }
+}
+
+/// Whether a poll-alarm line (a caught SIGALRM without SA_RESTART, a 100 ms
+/// ITIMER_REAL, then a 200 ms raw poll on an empty pipe) is an outcome Linux
+/// gives: `Ok` names the outcome, `Err` names the rule the line breaks.
+/// Times are the guest's microseconds after its read just before arming: S
+/// when the handler first ran (read inside it), N just before the poll, T
+/// just after it returns. `where` says where the alarm landed, from the
+/// handler's interrupted context: `interrupted-poll` (it interrupted the
+/// poll), `completed-poll-exit` (it was delivered at the poll's exit, after
+/// the poll completed) or `elsewhere` (outside the poll). The guest waits
+/// for the handler before it prints, so a lost alarm hangs it instead.
+///
+/// Linux's `do_poll` (fs/select.c) fixes its deadline at entry, 200 ms on,
+/// and returns EINTR if a signal is pending on any pass, the pass after the
+/// deadline included; with none it returns 0 after the whole 200 ms. Linux
+/// bounds neither when the expired timer's SIGALRM is sent nor when the
+/// handler then runs, so the oracle assumes no bound on either and draws
+/// only causal conclusions. Accepted, and only these:
+///
+/// - `interrupted`: ret -1, EINTR, `where=interrupted-poll`, N <= S <= T (an
+///   alarm that interrupts the poll runs its handler on the poll's way back
+///   to user mode, after the read before the poll and before the read after
+///   it), T >= 100 ms and S >= 100 ms (nothing before the timer can expire).
+/// - `timeout`: ret 0, errno 0, `where` `completed-poll-exit` or
+///   `elsewhere`, T - N >= 200 ms (no early timeout) and S >= 100 ms.
+///
+/// In both, the handler ran exactly once (a one-shot ITIMER_REAL sends one
+/// SIGALRM). Rejected: everything else, among it EINTR or a handler before
+/// the timer could expire, EINTR with the alarm landed anywhere but in the
+/// poll, an interrupting alarm whose handler ran outside the poll, a 0 with the alarm landed in the poll, a timeout short of 200 ms,
+/// clock reads out of order and a missing or malformed field.
+fn poll_alarm_verdict(stdout: &str) -> Result<&'static str, String> {
+    let fields = coherence_fields(stdout)?;
+    let ret = coherence_int(&fields, "ret")?;
+    let errno = coherence_int(&fields, "errno")?;
+    let handled = coherence_int(&fields, "handled")?;
+    let handler = coherence_int(&fields, "handler_us")?;
+    let enter = coherence_int(&fields, "enter_us")?;
+    let returned = coherence_int(&fields, "return_us")?;
+    let place = fields.get("where").ok_or("no where field")?.as_str();
+    if !(0..=returned).contains(&enter) {
+        return Err(format!(
+            "the clock reads are out of order: enter {enter} us, return {returned} us"
+        ));
+    }
+    if handled != 1 {
+        return Err(format!(
+            "the handler ran {handled} times, not once: a one-shot ITIMER_REAL sends one \
+             SIGALRM, and the guest waits for it before printing"
+        ));
+    }
+    let handler_too_early = || {
+        format!(
+            "the handler ran {handler} us after arming: the handler ran before the 100 ms \
+             timer could expire"
+        )
+    };
+    if (ret, errno) == (-1, libc::EINTR as i64) {
+        if place != "interrupted-poll" {
+            return Err(format!(
+                "poll returned EINTR, but the alarm landed at where={place}: only a SIGALRM \
+                 that interrupts the poll returns EINTR"
+            ));
+        }
+        if !(enter..=returned).contains(&handler) {
+            return Err(format!(
+                "the handler ran at {handler} us, outside the poll ({enter} us to {returned} \
+                 us): an alarm that interrupts the poll runs its handler as the poll returns"
+            ));
+        }
+        if returned < POLL_ALARM_TIMER_US {
+            return Err(format!(
+                "poll returned EINTR {returned} us after arming: EINTR came before the 100 ms \
+                 timer could expire"
+            ));
+        }
+        if handler < POLL_ALARM_TIMER_US {
+            return Err(handler_too_early());
+        }
+        Ok("interrupted")
+    } else if (ret, errno) == (0, 0) {
+        match place {
+            "completed-poll-exit" | "elsewhere" => {}
+            "interrupted-poll" => {
+                return Err(
+                    "poll returned 0, yet the alarm interrupted it: an interrupted poll returns \
+                     EINTR"
+                        .to_string(),
+                );
+            }
+            other => {
+                return Err(format!(
+                    "where={other} is neither interrupted-poll, completed-poll-exit nor \
+                     elsewhere"
+                ));
+            }
+        }
+        if returned - enter < POLL_ALARM_TIMEOUT_US {
+            return Err(format!(
+                "poll timed out {} us after it began, short of its 200 ms",
+                returned - enter
+            ));
+        }
+        if handler < POLL_ALARM_TIMER_US {
+            return Err(handler_too_early());
+        }
+        Ok("timeout")
+    } else {
+        Err(format!(
+            "ret={ret} errno={errno} is neither EINTR nor a timeout (0 with errno 0)"
+        ))
+    }
+}
+
+/// Prints, as an observation only, how long after the timer's earliest
+/// expiry (`deadline_us` after the guest's arming read) each of `keys` came,
+/// for every key whose value is a time. Linux bounds none of these, so no
+/// check uses them.
+fn print_coherence_latencies(
+    side: &str,
+    mode: &str,
+    stdout: &str,
+    deadline_us: i64,
+    keys: &[&str],
+) {
+    let Ok(fields) = coherence_fields(stdout) else {
+        return;
+    };
+    let latencies: Vec<String> = keys
+        .iter()
+        .filter_map(|key| {
+            coherence_int(&fields, key)
+                .ok()
+                .filter(|value| *value >= 0)
+                .map(|value| format!("{key} {} us after", value - deadline_us))
+        })
+        .collect();
+    eprintln!(
+        "observation, not checked: {side} {mode}: {} the timer's earliest expiry",
+        latencies.join(", ")
+    );
+}
+
+/// Run the coherence guest's `mode` natively, under `run --strict
+/// --verify --verify-strict`, and under `record start --strict --verify
+/// --verify-strict`, returning the three stdouts. Both hermit runs must
+/// replay at canonical bitwise parity.
+fn coherence_native_run_and_record(mode: &str) -> (String, String, String) {
+    let _guard = hermit_run_guard();
+    let guest = record_timer_coherence_guest();
+    let native = Command::new(guest)
+        .arg(mode)
+        .output()
+        .expect("run the coherence guest natively");
+    assert_success(&native, &[guest, mode]);
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let run_report = directory.path().join("run-verify.json");
+    let run_report_arg = run_report.to_str().expect("report path should be UTF-8");
+    let run_args = [
+        "run",
+        "--strict",
+        "--timeout",
+        "120",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        run_report_arg,
+        "--",
+        guest,
+        mode,
+    ];
+    let mut run_command = hermit_command(&run_args);
+    let run_output = hermit_test::hermit_output(&format!("hermit {run_args:?}"), &mut run_command);
+    assert_success(&run_output, &run_args);
+    let run_verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&run_report).expect("run --verify wrote no verdict"))
+            .expect("run --verify verdict is valid JSON");
+    assert_eq!(run_verdict["bitwise_parity"], true, "{run_verdict}");
+    let record_report = directory.path().join("record-verify.json");
+    let record_report_arg = format!("--verify-json={}", record_report.display());
+    let data_arg = format!("--data-dir={}", directory.path().join("data").display());
+    let record_args = [
+        "record",
+        "start",
+        "--strict",
+        "--base-env=minimal",
+        "--verify",
+        "--verify-strict",
+        record_report_arg.as_str(),
+        data_arg.as_str(),
+        "--",
+        guest,
+        mode,
+    ];
+    let mut record_command = hermit_command(&record_args);
+    record_command.env("HERMIT_EPOCH", detcore_model::config::CANONICAL_TEST_EPOCH);
+    let record_output =
+        hermit_test::hermit_output(&format!("hermit {record_args:?}"), &mut record_command);
+    assert_success(&record_output, &record_args);
+    assert!(
+        stderr(&record_output).contains("Success: replay matched recording."),
+        "the replay must match the recording: {record_output:?}"
+    );
+    let record_verdict: serde_json::Value = serde_json::from_slice(
+        &fs::read(&record_report).expect("record --verify wrote no verdict"),
+    )
+    .expect("record --verify verdict is valid JSON");
+    assert_eq!(record_verdict["bitwise_parity"], true, "{record_verdict}");
+    (stdout(&native), stdout(&run_output), stdout(&record_output))
+}
+
+/// The timer-vs-wait pins as coherence tests: SIGALRM blocked, a 200 ms
+/// (resp. 300 ms) ITIMER_REAL, then a 100 ms (resp. 200 ms) sigtimedwait
+/// on SIGALRM, natively, under `run --strict` and under record (never
+/// refused), every leg's line judged by `timer_vs_wait_verdict`, whose
+/// comment derives the accepted set from Linux. Undelayed, the wait times
+/// out. But the two durations start at different times, the guest can be
+/// preempted between arming and the wait, and Linux sends an expired timer's
+/// signal late without bound: SIGALRM can be pending when the wait begins,
+/// sent while it waits, or sent only after it timed out. So the guest reads
+/// the clock around the wait, reads sigpending right before it, and after a
+/// timeout waits for SIGALRM with no timeout, and the test decides from those
+/// observations alone, without assuming a bound on signal or scheduling
+/// latency. Accepted: SIGALRM with errno 0,
+/// no earlier than the timer after arming; a timeout with EAGAIN after the
+/// wait's whole duration, with SIGALRM not pending before the wait and taken
+/// later. Rejected: everything else, among it an alarm before its timer
+/// could expire, a timeout short of the wait, a timeout with SIGALRM pending
+/// before the wait, and a timeout whose SIGALRM never came. How late each
+/// leg's return came after the timer's earliest expiry is printed as an
+/// observation only. Both Hermit runs must replay at canonical bitwise
+/// parity.
+#[test]
+fn record_timer_coherence_timer_vs_wait() {
+    let mut failures = Vec::new();
+    for (mode, timer_ms, wait_ms) in [
+        ("timer-vs-wait-200v100", 200, 100),
+        ("timer-vs-wait-300v200", 300, 200),
+    ] {
+        let (native, run, record) = coherence_native_run_and_record(mode);
+        for (side, stdout) in [
+            ("native", native.as_str()),
+            ("run", run.as_str()),
+            ("record", record.as_str()),
+        ] {
+            print_coherence_latencies(side, mode, stdout, timer_ms * 1000, &["return_us"]);
+            match timer_vs_wait_verdict(stdout, timer_ms, wait_ms) {
+                Ok(outcome) => eprintln!("{side} {mode}: {outcome}: {stdout}"),
+                Err(reason) => failures.push(format!(
+                    "{side} {mode}: not an outcome Linux gives: {reason}: {stdout:?}"
+                )),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The poll-EINTR pin: a caught SIGALRM, a 100 ms ITIMER_REAL, then a
+/// 200 ms poll on an empty pipe, natively, under `run --strict` and under
+/// record (never refused), every leg's line judged by `poll_alarm_verdict`,
+/// whose comment derives the accepted set from Linux. Undelayed, the alarm
+/// interrupts the poll (EINTR at about 100 ms). But the guest can be
+/// preempted between arming and the poll, and Linux sends an expired timer's
+/// signal late without bound: the alarm can land before the poll begins,
+/// interrupt it, or come only after the poll's last pass, at its exit or
+/// after it returned. So the guest makes the poll as a raw system call, its
+/// handler reads the clock and the interrupted context (where the alarm
+/// landed), and it waits for the handler if the poll returned first; the
+/// test decides from those observations alone, without assuming a bound on
+/// signal or scheduling latency. Accepted: EINTR with the alarm landed in the
+/// poll, its handler between the reads before and after the poll, no earlier
+/// than 100 ms after arming; or 0 after the whole 200 ms with the alarm landed
+/// at the poll's exit or outside it, no earlier than 100 ms after arming;
+/// the handler run once in both. Rejected: everything else, among it an
+/// EINTR or a handler before the timer could expire, EINTR with the alarm
+/// landed outside the poll, and 0 with the alarm landed in it. How late each
+/// leg's handler and return came after the timer's earliest expiry is
+/// printed as an observation only. Both Hermit runs must replay at canonical
+/// bitwise parity.
+///
+/// x86_64 only: the guest reads where the signal landed from the x86_64
+/// register context.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn record_timer_coherence_poll_alarm() {
+    let (native, run, record) = coherence_native_run_and_record("poll-alarm");
+    let mut failures = Vec::new();
+    for (side, stdout) in [
+        ("native", native.as_str()),
+        ("run", run.as_str()),
+        ("record", record.as_str()),
+    ] {
+        print_coherence_latencies(
+            side,
+            "poll-alarm",
+            stdout,
+            POLL_ALARM_TIMER_US,
+            &["handler_us", "return_us"],
+        );
+        match poll_alarm_verdict(stdout) {
+            Ok(outcome) => eprintln!("{side} poll-alarm: {outcome}: {stdout}"),
+            Err(reason) => failures.push(format!(
+                "{side} poll-alarm: not an outcome Linux gives: {reason}: {stdout:?}"
+            )),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The coherence oracles (`timer_vs_wait_verdict`, `poll_alarm_verdict`,
+/// the functions the two timer pins apply to every leg) accept the Linux
+/// outcomes that a delay between arming and the wait, or a late signal,
+/// produces, and reject what Linux cannot print. No Hermit run: each case is
+/// a synthetic line in the guest's format (`tests/c/record_timer_coherence.c`).
+///
+/// Accepted, among them the lines Linux printed natively when the guest
+/// slept after arming its timer (their fields before `armed_us` or
+/// `handled` verbatim), with the clock reads that delay implies:
+///
+/// - poll-alarm undelayed: the alarm interrupts the poll at about 100 ms.
+/// - poll-alarm, 50 ms delay: `ret=-1 errno=4 waited_ms=50`; the alarm
+///   interrupts the poll 50 ms after it began, 100 ms after arming.
+/// - poll-alarm, 150 ms delay: `ret=0 errno=0 waited_ms=200`; the alarm
+///   interrupts the delay's sleep at 100 ms, its handler runs before the
+///   poll (`where=elsewhere`), and the poll then waits its whole 200 ms.
+/// - poll-alarm, the alarm sent after the poll's last pass: 0 after 200 ms,
+///   the handler at the poll's exit (`where=completed-poll-exit`), or after
+///   the poll returned (`where=elsewhere`, the guest waiting for it).
+/// - timer-vs-wait undelayed: each wait times out, SIGALRM taken later.
+/// - timer-vs-wait-200v100, 250 ms delay: `winner=alarm errno=0
+///   waited_ms=0`; SIGALRM is pending when the wait begins and is returned
+///   at once.
+/// - timer-vs-wait-200v100, 250 ms delay and a late SIGALRM: not pending
+///   before the wait (`pending_before=0`), so the wait times out, and the
+///   signal is taken later (`later_taken=1`).
+///
+/// Rejected, each by the rule its reason names: EINTR before the timer's
+/// deadline; a handler before it; an alarm winning the wait before it; a
+/// timeout with `pending_before=1`; a timeout whose SIGALRM never came; a
+/// poll 0 with `where=interrupted-poll`; EINTR with the alarm landed
+/// elsewhere; a wait or a poll that timed out short of its duration; a
+/// handler run twice; and a line without `later_taken`, `pending_before` or
+/// `where`.
+#[test]
+fn coherence_oracles_accept_legal_races_and_reject_lost_interrupts() {
+    let eintr = libc::EINTR;
+    let eagain = libc::EAGAIN;
+
+    // (case, the native fields, the causal fields, the accepted outcome)
+    let poll_accepted = [
+        (
+            "undelayed: the alarm interrupts the poll",
+            format!("ret=-1 errno={eintr} waited_ms=100"),
+            "handled=1 handler_us=100070 enter_us=20 return_us=100090 where=interrupted-poll",
+            "interrupted",
+        ),
+        (
+            "50 ms delay after arming",
+            format!("ret=-1 errno={eintr} waited_ms=50"),
+            "handled=1 handler_us=100090 enter_us=50080 return_us=100110 where=interrupted-poll",
+            "interrupted",
+        ),
+        (
+            "150 ms delay after arming",
+            "ret=0 errno=0 waited_ms=200".to_string(),
+            "handled=1 handler_us=100060 enter_us=100100 return_us=300180 where=elsewhere",
+            "timeout",
+        ),
+        (
+            "the alarm sent after the poll's last pass, its handler at the poll's exit",
+            "ret=0 errno=0 waited_ms=200".to_string(),
+            "handled=1 handler_us=200075 enter_us=20 return_us=200080 \
+             where=completed-poll-exit",
+            "timeout",
+        ),
+        (
+            "the alarm sent after the poll returned, the guest waiting for it",
+            "ret=0 errno=0 waited_ms=200".to_string(),
+            "handled=1 handler_us=450000 enter_us=20 return_us=200080 where=elsewhere",
+            "timeout",
+        ),
+    ];
+    for (case, native, causal, expected) in &poll_accepted {
+        let line = format!("{native} {causal}\n");
+        assert_eq!(
+            poll_alarm_verdict(&line).as_deref(),
+            Ok(*expected),
+            "poll-alarm, {case}: a Linux outcome must be accepted: {line:?}"
+        );
+    }
+
+    // (case, timer ms, wait ms, the native fields, the causal fields, the
+    // accepted outcome)
+    let wait_accepted = [
+        (
+            "200v100 undelayed: the wait times out",
+            200,
+            100,
+            format!("winner=timeout errno={eagain} waited_ms=100"),
+            "armed_us=10 enter_us=20 return_us=100090 pending_before=0 later_taken=1",
+            "timeout",
+        ),
+        (
+            "300v200 undelayed: the wait times out",
+            300,
+            200,
+            format!("winner=timeout errno={eagain} waited_ms=200"),
+            "armed_us=10 enter_us=20 return_us=200090 pending_before=0 later_taken=1",
+            "timeout",
+        ),
+        (
+            "200v100, 250 ms delay after arming",
+            200,
+            100,
+            "winner=alarm errno=0 waited_ms=0".to_string(),
+            "armed_us=10 enter_us=250080 return_us=250095 pending_before=1 later_taken=0",
+            "alarm",
+        ),
+        (
+            "200v100, 250 ms delay after arming and a late SIGALRM",
+            200,
+            100,
+            format!("winner=timeout errno={eagain} waited_ms=100"),
+            "armed_us=10 enter_us=250080 return_us=350100 pending_before=0 later_taken=1",
+            "timeout",
+        ),
+    ];
+    for (case, timer_ms, wait_ms, native, causal, expected) in &wait_accepted {
+        let line = format!("{native} {causal}\n");
+        assert_eq!(
+            timer_vs_wait_verdict(&line, *timer_ms, *wait_ms).as_deref(),
+            Ok(*expected),
+            "timer-vs-wait, {case}: a Linux outcome must be accepted: {line:?}"
+        );
+    }
+
+    // (case, line, a phrase of the reason it must be rejected for)
+    let poll_rejected = [
+        (
+            "returns EINTR 60 ms after arming",
+            format!(
+                "ret=-1 errno={eintr} waited_ms=60 handled=1 handler_us=60010 enter_us=20 \
+                 return_us=60030 where=interrupted-poll"
+            ),
+            "EINTR came before the 100 ms timer could expire",
+        ),
+        (
+            "returns EINTR with the handler run 50 ms after arming",
+            format!(
+                "ret=-1 errno={eintr} waited_ms=100 handled=1 handler_us=50000 enter_us=20 \
+                 return_us=100040 where=interrupted-poll"
+            ),
+            "the handler ran before the 100 ms timer could expire",
+        ),
+        (
+            "times out with the handler run 50 ms after arming",
+            "ret=0 errno=0 waited_ms=200 handled=1 handler_us=50000 enter_us=50020 \
+             return_us=250040 where=elsewhere"
+                .to_string(),
+            "the handler ran before the 100 ms timer could expire",
+        ),
+        (
+            "returns 0 with the alarm landed in the poll",
+            "ret=0 errno=0 waited_ms=200 handled=1 handler_us=200070 enter_us=20 \
+             return_us=200080 where=interrupted-poll"
+                .to_string(),
+            "poll returned 0, yet the alarm interrupted it",
+        ),
+        (
+            "returns EINTR with the alarm landed before the poll began",
+            format!(
+                "ret=-1 errno={eintr} waited_ms=49 handled=1 handler_us=100050 \
+                 enter_us=100100 return_us=150000 where=elsewhere"
+            ),
+            "only a SIGALRM that interrupts the poll returns EINTR",
+        ),
+        (
+            "returns EINTR, the alarm interrupting the poll, with its handler before the poll \
+             began",
+            format!(
+                "ret=-1 errno={eintr} waited_ms=49 handled=1 handler_us=100050 \
+                 enter_us=100100 return_us=150000 where=interrupted-poll"
+            ),
+            "outside the poll",
+        ),
+        (
+            "returns EINTR with the alarm landed at a completed poll's exit",
+            format!(
+                "ret=-1 errno={eintr} waited_ms=100 handled=1 handler_us=100070 enter_us=20 \
+                 return_us=100090 where=completed-poll-exit"
+            ),
+            "only a SIGALRM that interrupts the poll returns EINTR",
+        ),
+        (
+            "times out 150 ms after the poll began",
+            "ret=0 errno=0 waited_ms=150 handled=1 handler_us=150060 enter_us=20 \
+             return_us=150070 where=completed-poll-exit"
+                .to_string(),
+            "short of its 200 ms",
+        ),
+        (
+            "the handler run twice",
+            format!(
+                "ret=-1 errno={eintr} waited_ms=100 handled=2 handler_us=100070 enter_us=20 \
+                 return_us=100090 where=interrupted-poll"
+            ),
+            "the handler ran 2 times, not once",
+        ),
+        (
+            "an unknown landing",
+            "ret=0 errno=0 waited_ms=200 handled=1 handler_us=200075 enter_us=20 \
+             return_us=200080 where=unexpected-result-register"
+                .to_string(),
+            "where=unexpected-result-register is neither",
+        ),
+        (
+            "no where field",
+            "ret=0 errno=0 waited_ms=200 handled=1 handler_us=200075 enter_us=20 \
+             return_us=200080"
+                .to_string(),
+            "no where field",
+        ),
+    ];
+    for (case, line, phrase) in &poll_rejected {
+        let line = format!("{line}\n");
+        match poll_alarm_verdict(&line) {
+            Ok(outcome) => panic!(
+                "poll-alarm, {case}: must be rejected, but was accepted as {outcome}: {line:?}"
+            ),
+            Err(reason) => assert!(
+                reason.contains(phrase),
+                "poll-alarm, {case}: must be rejected because {phrase:?}, but the reason \
+                 was {reason:?}: {line:?}"
+            ),
+        }
+    }
+
+    // (case, timer ms, wait ms, line, a phrase of the reason it must be
+    // rejected for)
+    let wait_rejected = [
+        (
+            "200v100: SIGALRM wins 100 ms after arming",
+            200,
+            100,
+            "winner=alarm errno=0 waited_ms=100 armed_us=10 enter_us=20 return_us=100090 \
+             pending_before=0 later_taken=0"
+                .to_string(),
+            "before its 200 ms timer could expire",
+        ),
+        (
+            "300v200: SIGALRM wins 250 ms after arming",
+            300,
+            200,
+            "winner=alarm errno=0 waited_ms=200 armed_us=10 enter_us=50020 return_us=250040 \
+             pending_before=0 later_taken=0"
+                .to_string(),
+            "before its 300 ms timer could expire",
+        ),
+        (
+            "200v100: the wait times out 60 ms after it began",
+            200,
+            100,
+            format!(
+                "winner=timeout errno={eagain} waited_ms=60 armed_us=10 enter_us=20 \
+                 return_us=60030 pending_before=0 later_taken=1"
+            ),
+            "short of its 100 ms",
+        ),
+        (
+            "200v100, 250 ms delay: the wait times out with SIGALRM pending before it",
+            200,
+            100,
+            format!(
+                "winner=timeout errno={eagain} waited_ms=100 armed_us=10 enter_us=250080 \
+                 return_us=350100 pending_before=1 later_taken=1"
+            ),
+            "SIGALRM was pending before the wait began; Linux returns it",
+        ),
+        (
+            "200v100: the wait times out and SIGALRM never comes",
+            200,
+            100,
+            format!(
+                "winner=timeout errno={eagain} waited_ms=100 armed_us=10 enter_us=20 \
+                 return_us=100090 pending_before=0 later_taken=0"
+            ),
+            "the timer's signal was lost",
+        ),
+        (
+            "200v100: SIGALRM wins and is reported taken again",
+            200,
+            100,
+            "winner=alarm errno=0 waited_ms=0 armed_us=10 enter_us=250080 return_us=250095 \
+             pending_before=1 later_taken=1"
+                .to_string(),
+            "taking it again later",
+        ),
+        (
+            "200v100: EINTR",
+            200,
+            100,
+            format!(
+                "winner=other errno={eintr} waited_ms=50 armed_us=10 enter_us=20 \
+                 return_us=50030 pending_before=0 later_taken=0"
+            ),
+            "is neither SIGALRM with errno 0 nor a timeout",
+        ),
+        (
+            "no later_taken field",
+            200,
+            100,
+            format!(
+                "winner=timeout errno={eagain} waited_ms=100 armed_us=10 enter_us=20 \
+                 return_us=100090 pending_before=0"
+            ),
+            "no later_taken field",
+        ),
+        (
+            "no pending_before field",
+            200,
+            100,
+            format!(
+                "winner=timeout errno={eagain} waited_ms=100 armed_us=10 enter_us=20 \
+                 return_us=100090 later_taken=1"
+            ),
+            "no pending_before field",
+        ),
+        (
+            "a pending_before that is no flag",
+            200,
+            100,
+            format!(
+                "winner=timeout errno={eagain} waited_ms=100 armed_us=10 enter_us=20 \
+                 return_us=100090 pending_before=2 later_taken=1"
+            ),
+            "pending_before=2 is neither 0 nor 1",
+        ),
+    ];
+    for (case, timer_ms, wait_ms, line, phrase) in &wait_rejected {
+        let line = format!("{line}\n");
+        match timer_vs_wait_verdict(&line, *timer_ms, *wait_ms) {
+            Ok(outcome) => panic!(
+                "timer-vs-wait, {case}: must be rejected, but was accepted as {outcome}: \
+                 {line:?}"
+            ),
+            Err(reason) => assert!(
+                reason.contains(phrase),
+                "timer-vs-wait, {case}: must be rejected because {phrase:?}, but the reason \
+                 was {reason:?}: {line:?}"
+            ),
+        }
+    }
+}
+
+/// The coherence oracles accept a SIGALRM that Linux sends late. Linux
+/// promises no bound on when an expired timer's signal is sent: the timer
+/// interrupt that sends it can be held off, and the CPU that holds the timer
+/// can be descheduled, for any length of time. No Hermit run: each case is a
+/// synthetic line in the guest's format (`tests/c/record_timer_coherence.c`),
+/// with the keys that let an oracle decide without a latency bound
+/// (`where`, `pending_before`, `later_taken`):
+///
+/// - poll-alarm: SIGALRM is sent after the poll's last pass, so the poll
+///   times out after its whole 200 ms, and the handler runs at the poll's
+///   exit (`where=completed-poll-exit`), 10 us before the return read.
+/// - timer-vs-wait-200v100, 250 ms delay after arming: SIGALRM is not yet
+///   pending when the wait begins (`pending_before=0`) and is not sent
+///   before the wait's final check, so the wait times out after its whole
+///   100 ms; a later `sigwaitinfo` takes the signal (`later_taken=1`).
+///
+/// Each must be accepted, with the outcome named.
+#[test]
+fn coherence_checks_accept_late_signals() {
+    let eagain = libc::EAGAIN;
+    let mut failures = Vec::new();
+
+    let poll_line = "ret=0 errno=0 waited_ms=200 handled=1 handler_us=200070 enter_us=20 \
+                     return_us=200080 where=completed-poll-exit\n";
+    match poll_alarm_verdict(poll_line) {
+        Ok("timeout") => {}
+        Ok(outcome) => failures.push(format!(
+            "poll-alarm, SIGALRM sent after the poll's last pass: accepted as {outcome}, \
+             not as a timeout: {poll_line:?}"
+        )),
+        Err(reason) => failures.push(format!(
+            "poll-alarm, SIGALRM sent after the poll's last pass: a Linux outcome was \
+             rejected: {reason}: {poll_line:?}"
+        )),
+    }
+
+    let wait_line = format!(
+        "winner=timeout errno={eagain} waited_ms=100 armed_us=10 enter_us=250080 \
+         return_us=350100 pending_before=0 later_taken=1\n"
+    );
+    match timer_vs_wait_verdict(&wait_line, 200, 100) {
+        Ok("timeout") => {}
+        Ok(outcome) => failures.push(format!(
+            "timer-vs-wait-200v100, SIGALRM not pending at the wait's start and sent after \
+             its end: accepted as {outcome}, not as a timeout: {wait_line:?}"
+        )),
+        Err(reason) => failures.push(format!(
+            "timer-vs-wait-200v100, SIGALRM not pending at the wait's start and sent after \
+             its end: a Linux outcome was rejected: {reason}: {wait_line:?}"
+        )),
+    }
+
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The accept-timeout pin: accept on a quiet listener with
+/// SO_RCVTIMEO 100 ms.
+/// Native: EAGAIN at about 100 ms. Same errno, and at least 100 ms,
+/// under `run --strict` and under record; never refused.
+#[test]
+fn record_timer_coherence_accept_timeout() {
+    let (native, run, record) = coherence_native_run_and_record("accept-timeout");
+    for (side, stdout) in [
+        ("native", native.as_str()),
+        ("run", run.as_str()),
+        ("record", record.as_str()),
+    ] {
+        let outcome = parse_coherence(stdout);
+        assert_eq!(
+            outcome.fields.get("ret").map(String::as_str),
+            Some("-1"),
+            "{side}: {stdout}"
+        );
+        assert_eq!(
+            outcome.fields.get("errno").map(String::as_str),
+            Some(libc::EAGAIN.to_string()).as_deref(),
+            "{side}: {stdout}"
+        );
+        let waited: u64 = outcome.fields["waited_ms"].parse().expect("ms");
+        assert!(
+            waited >= 100,
+            "{side}: the accept lasts its timeout: {stdout}"
+        );
+    }
+}
+
+static RECORD_TIMED_WAITS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+/// `tests/c/record_timed_waits.c`, built once per test process.
+fn record_timed_waits_guest() -> &'static str {
+    futex_c_guest(&RECORD_TIMED_WAITS_GUEST, "record_timed_waits")
+        .to_str()
+        .expect("guest path should be UTF-8")
+}
+
+/// Under `hermit record`, time is real, so a timed wait must last its
+/// duration on the guest's CLOCK_MONOTONIC, which is the host's: Detcore ends
+/// each sleep and timed futex wait on the host clock and logs where, and the
+/// replay ends it at the same point without a clock. Before, it ended each on
+/// its virtual deadline, which the scheduler jumps to when nothing can run,
+/// so a recorded 300 ms sleep lasted almost nothing on the guest's clock. The
+/// guest prints only whether each wait lasted long enough and how it ended,
+/// so native Linux, the recording and its replay print the same lines, and
+/// the replay must match at canonical bitwise parity.
+#[test]
+fn record_timed_waits_last_their_duration_and_replay_bitwise() {
+    let _guard = hermit_run_guard();
+    let guest = record_timed_waits_guest();
+    let sections = [
+        "sleep",
+        "clock_nanosleep",
+        "futex_relative",
+        "futex_absolute",
+        "futex_woken",
+        "cond_timedwait",
+        "virtual_clocks",
+        "sigkill_sleeper",
+        "child_exit",
+    ];
+    let expected = "nanosleep: 0, lasted at least its duration: yes\n\
+        clock_nanosleep: 0, lasted at least its duration: yes\n\
+        futex relative: -1 Connection timed out, lasted at least its timeout: yes\n\
+        futex absolute: -1 Connection timed out, lasted until its deadline: yes\n\
+        futex woken: 0 before its timeout: yes, waker woke 1\n\
+        cond_timedwait: ETIMEDOUT, lasted until its deadline: yes\n\
+        times() advanced at least the sleep: yes\n\
+        /proc/uptime advanced at least a second: yes\n\
+        sleeper killed by SIGKILL: yes\n\
+        child exit SIGCHLD: yes, status 7\n";
+    let native = Command::new(guest)
+        .args(sections)
+        .output()
+        .expect("run the timed-waits guest natively");
+    assert_eq!(stdout(&native), expected, "native: {native:?}");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = format!("--verify-json={}", report.display());
+    let data_arg = format!("--data-dir={}", directory.path().join("data").display());
+    let mut args = vec![
+        "record",
+        "start",
+        "--strict",
+        "--base-env=minimal",
+        "--verify",
+        "--verify-strict",
+        report_arg.as_str(),
+        data_arg.as_str(),
+        "--",
+        guest,
+    ];
+    args.extend(sections);
+    let mut command = hermit_command(&args);
+    command.env("HERMIT_EPOCH", detcore_model::config::CANONICAL_TEST_EPOCH);
+    let output = hermit_test::hermit_output(&format!("hermit {args:?}"), &mut command);
+    assert_success(&output, &args);
+    assert_eq!(stdout(&output), expected, "{args:?}");
+    assert!(
+        stderr(&output).contains("Success: replay matched recording."),
+        "the replay must match the recording: {output:?}"
+    );
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("record --verify wrote no verdict"))
+            .expect("record --verify verdict is valid JSON");
+    assert_eq!(verdict["bitwise_parity"], true, "{verdict}");
+    for side in ["left", "right"] {
+        assert!(
+            verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+            "no INFO messages compared: {verdict}"
+        );
+    }
+}
+
+/// Records `sections` of the timed-waits guest into `data` (no verify) and
+/// returns the recording's directory and the run's stderr.
+fn record_timed_waits_into(data: &Path, sections: &[&str]) -> (PathBuf, String) {
+    let data_arg = format!("--data-dir={}", data.display());
+    let mut args = vec![
+        "--log=debug",
+        "record",
+        "start",
+        "--strict",
+        "--base-env=minimal",
+        data_arg.as_str(),
+        "--",
+        record_timed_waits_guest(),
+    ];
+    args.extend(sections);
+    let mut command = hermit_command(&args);
+    command.env("HERMIT_EPOCH", detcore_model::config::CANONICAL_TEST_EPOCH);
+    let output = hermit_test::hermit_output(&format!("hermit {args:?}"), &mut command);
+    assert_success(&output, &args);
+    let id = fs::read_to_string(data.join("last")).expect("the recording names itself in last");
+    (data.join(id.trim()), stderr(&output))
+}
+
+/// Replays the recording in `data` with `--log=debug`, returning its status
+/// and stderr.
+fn replay_timed_waits(data: &Path) -> (std::process::ExitStatus, String) {
+    let data_arg = format!("--data-dir={}", data.display());
+    let args = ["--log=debug", "replay", "--autopilot", data_arg.as_str()];
+    let mut command = hermit_command(&args);
+    command.env("HERMIT_EPOCH", detcore_model::config::CANONICAL_TEST_EPOCH);
+    let output = hermit_test::hermit_output(&format!("hermit {args:?}"), &mut command);
+    (output.status, stderr(&output))
+}
+
+/// The structural check of the host-clock waits, not one by wall time: the
+/// recording's expiry log holds one line per host-clock wait the record
+/// ended (a sleep, a timed futex wait), each at its (turn, wakes, rejoins)
+/// point and pass number and under its pass's `expiry-pass` mark, and none
+/// for a child's exit SIGCHLD, which the scheduler delivers on virtual time;
+/// the record read the host clock to decide them, and its replay consumed
+/// every line once with zero host-clock reads and zero capped sleeps (its
+/// end-of-run counters, logged at DEBUG, outside the INFO stream `--verify`
+/// compares).
+#[test]
+fn record_logs_host_clock_expiries_and_replay_reads_no_clock() {
+    let _guard = hermit_run_guard();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let data = directory.path().join("data");
+    let (recording, record_log) =
+        record_timed_waits_into(&data, &["sleep", "futex_relative", "child_exit"]);
+    let log = fs::read_to_string(recording.join("expiries")).expect("the expiry log");
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.first(), Some(&"hermit-expiries 1"), "{log}");
+    let (marks, pops): (Vec<&&str>, Vec<&&str>) = lines[1..]
+        .iter()
+        .partition(|line| line.ends_with("expiry-pass"));
+    assert!(
+        !marks.is_empty(),
+        "every expiry pass writes its mark: {log}"
+    );
+    let kinds: Vec<&str> = pops
+        .iter()
+        .map(|line| line.split(' ').nth(4).expect("a kind"))
+        .collect();
+    assert_eq!(kinds, ["sleep", "futex"], "{log}");
+    assert!(
+        record_log.contains("host-clock waits: role=record")
+            && !record_log.contains("role=record host_clock_reads=0 "),
+        "record reads the host clock to end its waits:\n{record_log}"
+    );
+    let (status, replay_log) = replay_timed_waits(&data);
+    assert!(status.success(), "{replay_log}");
+    assert!(
+        replay_log.contains(
+            "host-clock waits: role=replay host_clock_reads=0 capped_sleeps=0 waits_filed=2 \
+             expiries_replayed=2"
+        ),
+        "replay reads no clock and consumes every expiry once:\n{replay_log}"
+    );
+}
+
+/// A recording whose expiry log is missing, cut mid-line, or one line short
+/// (a crash after a wait's end, before its line) is refused by name at
+/// replay, never followed to another point and never left to hang.
+#[test]
+fn replay_refuses_a_recording_whose_expiry_log_is_cut_short() {
+    let _guard = hermit_run_guard();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let data = directory.path().join("data");
+    let (recording, _) = record_timed_waits_into(&data, &["sleep"]);
+    let log_path = recording.join("expiries");
+    let full = fs::read_to_string(&log_path).expect("the expiry log");
+    assert_eq!(full.lines().count(), 3, "{full}");
+    let header = format!("{}\n", full.lines().next().unwrap());
+    for (case, text, reason) in [
+        ("missing", None, "the recording's expiry log cannot be read"),
+        (
+            "cut mid-line",
+            Some(full.trim_end_matches('\n').to_string()),
+            "is incomplete",
+        ),
+        (
+            "one line short",
+            Some(header.clone()),
+            "the recording ended before those waits did",
+        ),
+    ] {
+        match &text {
+            Some(text) => fs::write(&log_path, text).unwrap(),
+            None => fs::remove_file(&log_path).unwrap(),
+        }
+        let (status, replay_log) = replay_timed_waits(&data);
+        assert!(!status.success(), "{case}: {replay_log}");
+        assert!(
+            replay_log.contains("hermit replay refused to continue") && replay_log.contains(reason),
+            "{case}: {replay_log}"
+        );
+    }
+    fs::write(&log_path, &full).unwrap();
+    let (status, replay_log) = replay_timed_waits(&data);
+    assert!(status.success(), "the intact log replays: {replay_log}");
+}
+
+/// Runs `sections` of the timed-waits guest natively.
+fn run_timed_waits_natively(sections: &[&str]) -> Output {
+    Command::new(record_timed_waits_guest())
+        .args(sections)
+        .output()
+        .expect("run the timed-waits guest natively")
+}
+
+/// Runs `sections` of the timed-waits guest under `record start --strict
+/// --verify --verify-strict`, whose replay must match the recording at
+/// canonical bitwise parity, with INFO messages compared on both sides, and
+/// returns the recording's stdout.
+fn record_timed_waits_bitwise(sections: &[&str]) -> String {
+    let guest = record_timed_waits_guest();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = format!("--verify-json={}", report.display());
+    let data_arg = format!("--data-dir={}", directory.path().join("data").display());
+    let mut args = vec![
+        "record",
+        "start",
+        "--strict",
+        "--base-env=minimal",
+        "--verify",
+        "--verify-strict",
+        report_arg.as_str(),
+        data_arg.as_str(),
+        "--",
+        guest,
+    ];
+    args.extend(sections);
+    let mut command = hermit_command(&args);
+    command.env("HERMIT_EPOCH", detcore_model::config::CANONICAL_TEST_EPOCH);
+    let output = hermit_test::hermit_output(&format!("hermit {args:?}"), &mut command);
+    assert_success(&output, &args);
+    assert!(
+        stderr(&output).contains("Success: replay matched recording."),
+        "the replay must match the recording: {output:?}"
+    );
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("record --verify wrote no verdict"))
+            .expect("record --verify verdict is valid JSON");
+    assert_eq!(verdict["bitwise_parity"], true, "{verdict}");
+    for side in ["left", "right"] {
+        assert!(
+            verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+            "no INFO messages compared: {verdict}"
+        );
+    }
+    stdout(&output)
+}
+
+/// Runs `sections` of the timed-waits guest natively, where it must print
+/// `expected`, and under `record start --strict --verify --verify-strict`,
+/// where the recording must print the same lines and its replay must match
+/// the recording at canonical bitwise parity, with INFO messages compared on
+/// both sides.
+fn record_timed_waits_as_native_and_replay_bitwise(sections: &[&str], expected: &str) {
+    let native = run_timed_waits_natively(sections);
+    assert_eq!(stdout(&native), expected, "native: {native:?}");
+    assert_eq!(
+        record_timed_waits_bitwise(sections),
+        expected,
+        "record {sections:?}"
+    );
+}
+
+/// Runs `sections` of the timed-waits guest natively, where the guest must
+/// succeed, and under `record start --strict --verify --verify-strict` as
+/// `record_timed_waits_bitwise` does, and returns the native and recorded
+/// stdouts: for the sections that print clock reads, which differ from run
+/// to run and which a test judges rather than compares.
+fn record_timed_waits_native_and_record(sections: &[&str]) -> (String, String) {
+    let native = run_timed_waits_natively(sections);
+    let mut native_args = vec![record_timed_waits_guest()];
+    native_args.extend(sections);
+    assert_success(&native, &native_args);
+    (stdout(&native), record_timed_waits_bitwise(sections))
+}
+
+/// Under `hermit record`, time is real, so the time an ITIMER_REAL or a POSIX
+/// timer has left is measured on the host clock it fires by: `getitimer`,
+/// `setitimer`'s old value and `alarm`'s return (`itimer_real_remaining`), and
+/// `timer_gettime` and `timer_settime`'s old value (`posix_timer_remaining_ns`)
+/// each take it from a recorded host-clock read against the timer's host
+/// deadline, which the replay serves from the recording. The guest's
+/// `timer_remaining` section arms a 10 s ITIMER_REAL and a 10 s one-shot POSIX
+/// timer, busy-works 1 s on CLOCK_MONOTONIC and reads the first four; then it
+/// calls `alarm(10)`, busy-works another second and calls `alarm(0)`. It prints
+/// only whether each reading is above 0 and at most 9 s, an upper bound Linux
+/// guarantees, since a second of CLOCK_MONOTONIC passed between each arming and
+/// its reading, and a loaded host only makes easier to meet.
+///
+/// The busy work retires one conditional branch per 64 integer divisions, so
+/// Hermit's virtual clock, which counts 10 ns per retired branch and 10
+/// microseconds per clock read, moves about a tenth of a second across that
+/// second on the fastest current cores, and under a third of one even if every
+/// clock read also cost a whole 500-microsecond scheduler turn. A remaining
+/// time taken on the virtual clock, as all five were before the host-clock
+/// readings and as any of them is again if it reverts to the scheduler's
+/// answer, is therefore above 9.6 s and prints NO (for `alarm`, 10 s after
+/// rounding up). Native Linux, the recording and its replay print the same
+/// lines, and the replay must match at canonical bitwise parity.
+#[test]
+fn record_reads_timer_remaining_times_on_the_host_clock() {
+    let _guard = hermit_run_guard();
+    record_timed_waits_as_native_and_replay_bitwise(
+        &["timer_remaining"],
+        "getitimer: left above 0: yes, at most 9000 ms: yes\n\
+         timer_gettime: left above 0: yes, at most 9000 ms: yes\n\
+         timer_settime old value: left above 0: yes, at most 9000 ms: yes\n\
+         setitimer old value: left above 0: yes, at most 9000 ms: yes\n\
+         alarm(0): left above 0: yes, at most 9000 ms: yes\n",
+    );
+}
+
+/// The same for POSIX timers that notify nobody (`SIGEV_NONE`): under `hermit
+/// record` a wall-clock arming of one carries a host deadline like any other,
+/// and `timer_gettime` and `timer_settime`'s old value take its remaining time
+/// from a recorded host-clock read against that deadline, which the replay
+/// serves from the recording. Linux reads such a timer's remaining time on the
+/// timer's clock too (`common_timer_get`), forwarding a periodic one against
+/// that reading, though no expiry ever sends a signal. The guest's
+/// `sigev_none_remaining` section arms a 10 s one-shot and a 10 s periodic
+/// SIGEV_NONE timer on CLOCK_MONOTONIC, busy-works 1 s on CLOCK_MONOTONIC, and
+/// reads each with `timer_gettime` and then with the `timer_settime` that
+/// disarms it. It prints each reading with the CLOCK_MONOTONIC reads around
+/// the timer's arming and around the reading call, and `sigev_none_verdict`
+/// decides from those brackets alone whether Linux could read that value,
+/// assuming no bound on how long anything took: natively, and in the
+/// recording, whose replay must match at canonical bitwise parity with INFO
+/// messages compared.
+///
+/// The busy work moves Hermit's virtual clock far less than the host clock
+/// (see `record_reads_timer_remaining_times_on_the_host_clock`), so a
+/// remaining time counted down on the virtual clock, as a recording that keeps
+/// the host deadline only for a timer with a notification signal counts it,
+/// is above 9.6 s where the brackets allow about 9 s, and is rejected.
+///
+/// No `hermit run` leg: there CLOCK_MONOTONIC is the virtual clock, which the
+/// busy work moves about a tenth as fast as the host clock, so the 1 s of busy
+/// work would compute for about ten host seconds or more.
+#[test]
+fn record_reads_sigev_none_timer_remaining_times_on_the_host_clock() {
+    let _guard = hermit_run_guard();
+    let (native, recorded) = record_timed_waits_native_and_record(&["sigev_none_remaining"]);
+    let mut failures = Vec::new();
+    for (leg, stdout) in [("native", native.as_str()), ("record", recorded.as_str())] {
+        failures.extend(sigev_none_readings_failures(leg, stdout));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Why one leg's `sigev_none_remaining` output is not the guest's four
+/// readings, in order, each a value Linux reads: one entry per fault, none if
+/// it is.
+fn sigev_none_readings_failures(leg: &str, stdout: &str) -> Vec<String> {
+    let lines: Vec<&str> = stdout.lines().collect();
+    if lines.len() != SIGEV_NONE_READINGS.len() {
+        return vec![format!(
+            "{leg}: {} lines, not the {} readings {:?}: {stdout:?}",
+            lines.len(),
+            SIGEV_NONE_READINGS.len(),
+            SIGEV_NONE_READINGS.map(|(name, _)| name)
+        )];
+    }
+    let mut failures = Vec::new();
+    for ((name, _), line) in SIGEV_NONE_READINGS.iter().zip(lines) {
+        if !line.starts_with(&format!("name={name} ")) {
+            failures.push(format!("{leg}: expected the {name} reading here: {line:?}"));
+        } else if let Err(reason) = sigev_none_verdict(line) {
+            failures.push(format!(
+                "{leg}: not a value Linux reads: {reason}: {line:?}"
+            ));
+        } else {
+            eprintln!("{leg}: {line}");
+        }
+    }
+    failures
+}
+
+/// The `sigev_none_remaining` timers' value and period, in nanoseconds
+/// (`TIMER_MS` in `tests/c/record_timed_waits.c`).
+const SIGEV_NONE_PERIOD_NS: i64 = 10_000_000_000;
+
+/// The guest's readings, in its order, and whether each reads the periodic
+/// timer.
+const SIGEV_NONE_READINGS: [(&str, bool); 4] = [
+    ("one-shot-gettime", false),
+    ("one-shot-disarm", false),
+    ("periodic-gettime", true),
+    ("periodic-disarm", true),
+];
+
+/// The fields of a SIGEV_NONE reading line.
+const SIGEV_NONE_KEYS: [&str; 6] = [
+    "name",
+    "arm_lo_ns",
+    "arm_hi_ns",
+    "read_lo_ns",
+    "read_hi_ns",
+    "left_ns",
+];
+
+/// Whether one `sigev_none_remaining` reading is a value Linux gives: `Ok`,
+/// or `Err` naming the rule it breaks. A reading is one line of exactly
+/// these `key=value` fields: `name` (the timer and the call that read it),
+/// `arm_lo_ns` and `arm_hi_ns` (CLOCK_MONOTONIC reads just before and just
+/// after the arming `timer_settime`), `read_lo_ns` and `read_hi_ns` (just
+/// before and just after the reading call: `timer_gettime`, or for a
+/// disarm the disarming `timer_settime`), and `left_ns` (the time left it
+/// read), every clock read in nanoseconds after one base read.
+///
+/// Linux (`common_timer_get` in kernel/time/posix-timers.c) reads a
+/// SIGEV_NONE timer on its clock. The arming read the clock at some t_a
+/// inside the arming bracket and set the deadline t_a + P (P is 10 s); the
+/// reading reads the clock at some t_r inside its bracket. A one-shot timer
+/// reads t_a + P - t_r, or 0 once that is not positive; a periodic one is
+/// first forwarded by whole periods until its deadline is past t_r, so it
+/// reads t_a + (k + 1) P - t_r for the k >= 0 that puts the value in
+/// (0, P]. With lo = arm_lo + P - read_hi and hi = arm_hi + P - read_lo,
+/// the bounds of t_a + P - t_r:
+///
+/// - one-shot: the value lies in [max(0, lo), max(0, hi)], and is 0 only if
+///   lo <= 0;
+/// - periodic: 0 < value <= P, and lo + kP <= value <= hi + kP for some
+///   integer k >= 0.
+///
+/// The bounds are exact, with no allowance. In Linux v7.1 the arming adds the
+/// value to one clock read, `hrtimer_cb_get_time`, and stores the sum as the
+/// expiry (`common_hrtimer_arm` in kernel/time/posix-timers.c,
+/// `hrtimer_set_expires` in include/linux/hrtimer.h); a SIGEV_NONE timer is
+/// never started, so no slack is added. The reading takes one clock read,
+/// forwards a periodic timer by whole periods, and returns the expiry minus
+/// that read (`common_timer_get`, `common_hrtimer_remaining`,
+/// `__hrtimer_expires_remaining_adjusted`, which subtracts a resolution only
+/// under CONFIG_TIME_LOW_RES, a configuration the high-resolution x86_64
+/// kernels these rows run on do not set), converted to a timespec without
+/// rounding. Every clock read is CLOCK_MONOTONIC in whole nanoseconds, the
+/// kernel's inside the call and the guest's on either side of it, and the
+/// guest prints the time left in nanoseconds as read. So the exact time
+/// left lies within the bounds above.
+///
+/// No rule assumes how long anything took, so a loaded host cannot break
+/// one. Rejected besides: a negative or malformed value, an unknown name, a
+/// missing or unknown field, and clock reads out of order.
+fn sigev_none_verdict(line: &str) -> Result<(), String> {
+    let fields = exact_fields(line, None, &SIGEV_NONE_KEYS)?;
+    let name = fields["name"].as_str();
+    let periodic = SIGEV_NONE_READINGS
+        .iter()
+        .find(|(reading, _)| *reading == name)
+        .map(|(_, periodic)| *periodic)
+        .ok_or_else(|| format!("name={name} is not one of the guest's readings"))?;
+    let arm_lo = coherence_int(&fields, "arm_lo_ns")?;
+    let arm_hi = coherence_int(&fields, "arm_hi_ns")?;
+    let read_lo = coherence_int(&fields, "read_lo_ns")?;
+    let read_hi = coherence_int(&fields, "read_hi_ns")?;
+    let left = coherence_int(&fields, "left_ns")?;
+    if ![arm_lo, arm_hi, read_lo, read_hi].is_sorted() {
+        return Err(format!(
+            "the clock reads are out of order: arming {arm_lo}..={arm_hi} ns, reading \
+             {read_lo}..={read_hi} ns"
+        ));
+    }
+    if left < 0 {
+        return Err(format!("{name} read a negative time left, {left} ns"));
+    }
+    let period = SIGEV_NONE_PERIOD_NS;
+    let lo = arm_lo + period - read_hi;
+    let hi = arm_hi + period - read_lo;
+    if periodic {
+        if left == 0 {
+            return Err(format!(
+                "{name} read 0: a periodic timer is forwarded past the reading's clock, so it \
+                 always has time left"
+            ));
+        }
+        if left > period {
+            return Err(format!(
+                "{name} read {left} ns, above the timer's period of {period} ns"
+            ));
+        }
+        // The fewest whole periods that bring the brackets' upper bound up
+        // to the value; more only raise the lower bound further.
+        let short = left - hi;
+        let periods = if short <= 0 {
+            0
+        } else {
+            short / period + i64::from(short % period != 0)
+        };
+        if left < lo + periods * period {
+            return Err(format!(
+                "{name} read {left} ns, which matches no deadline a whole number of periods \
+                 after the arming: by the brackets the timer has {lo}..={hi} ns left, plus a \
+                 whole number of {period} ns periods"
+            ));
+        }
+    } else {
+        if left == 0 && lo > 0 {
+            return Err(format!(
+                "{name} read 0, although by the brackets the timer cannot have expired: it \
+                 has at least {lo} ns left"
+            ));
+        }
+        let (least, most) = (lo.max(0), hi.max(0));
+        if left > most {
+            return Err(format!(
+                "{name} read {left} ns, more than the at most {most} ns the timer can have \
+                 left by the brackets"
+            ));
+        }
+        if left < least {
+            return Err(format!(
+                "{name} read {left} ns, less than the at least {least} ns the timer must \
+                 have left by the brackets"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A periodic SIGEV_NONE timer read after its first period has ended reads
+/// the time to its next expiry: Linux forwards it past the reading's clock
+/// value (`common_timer_get` in kernel/time/posix-timers.c), so a 10 s
+/// periodic timer read 10.001 s after its arming reads 9.999 s. A host that
+/// holds the guest off the CPU for 9 s after its busy work gives that
+/// reading, and Linux bounds no such delay, so the check must accept it. No
+/// Hermit run: the line is synthetic, armed within 50 us of the base read
+/// and read 10.001 s after it.
+#[test]
+fn sigev_none_check_accepts_a_reading_across_a_period_boundary() {
+    let line = "name=periodic-gettime arm_lo_ns=0 arm_hi_ns=50000 read_lo_ns=10001000000 \
+                read_hi_ns=10001020000 left_ns=9999000000\n";
+    assert_eq!(
+        sigev_none_verdict(line),
+        Ok(()),
+        "a periodic reading across a period boundary is a Linux outcome: {line:?}"
+    );
+}
+
+/// `sigev_none_verdict`, the rule the SIGEV_NONE row applies to every
+/// reading, accepts the values Linux reads and rejects the rest, each by the
+/// rule its reason names. No Hermit run: each case is a synthetic line in
+/// the guest's format, the timer armed within 50 us of the base read.
+///
+/// Accepted: a one-shot and a periodic reading 1 s after arming; a disarm's
+/// old value; a periodic reading 10.001 s after arming, across the period
+/// boundary (9.999 s); a one-shot reading after expiry (0).
+///
+/// Rejected: the virtual countdown a recording would read if it counted the
+/// timer down on its virtual clock (about 9.6 s where the brackets show more
+/// than 1 s elapsed), for each timer; a one-shot 0 before expiry; a value
+/// above the period; a periodic 0; a negative value; a malformed value; an
+/// unknown name; a missing or unknown field; clock reads out of order.
+#[test]
+fn sigev_none_verdict_accepts_linux_readings_and_rejects_a_virtual_countdown() {
+    let arm = "arm_lo_ns=0 arm_hi_ns=50000";
+    let one_second = "read_lo_ns=1000100000 read_hi_ns=1000120000";
+    let accepted = [
+        (
+            "a one-shot read 1 s after arming",
+            format!("name=one-shot-gettime {arm} {one_second} left_ns=8999900000"),
+        ),
+        (
+            "a periodic read 1 s after arming",
+            format!("name=periodic-gettime {arm} {one_second} left_ns=8999900000"),
+        ),
+        (
+            "a one-shot disarmed 1.0002 s after arming",
+            format!(
+                "name=one-shot-disarm {arm} read_lo_ns=1000200000 read_hi_ns=1000210000 \
+                 left_ns=8999800000"
+            ),
+        ),
+        (
+            "a periodic read 10.001 s after arming, across the period boundary",
+            format!(
+                "name=periodic-gettime {arm} read_lo_ns=10001000000 read_hi_ns=10001020000 \
+                 left_ns=9999000000"
+            ),
+        ),
+        (
+            "a periodic disarmed 20.5 s after arming, two periods on",
+            format!(
+                "name=periodic-disarm {arm} read_lo_ns=20500000000 read_hi_ns=20500020000 \
+                 left_ns=9499990000"
+            ),
+        ),
+        (
+            "a one-shot read 10.5 s after arming, after it expired",
+            format!(
+                "name=one-shot-gettime {arm} read_lo_ns=10500000000 read_hi_ns=10500020000 \
+                 left_ns=0"
+            ),
+        ),
+        (
+            "a one-shot reading exactly at the brackets' upper bound",
+            format!("name=one-shot-gettime {arm} {one_second} left_ns=8999950000"),
+        ),
+        (
+            "a one-shot reading exactly at the brackets' lower bound",
+            format!("name=one-shot-gettime {arm} {one_second} left_ns=8999880000"),
+        ),
+    ];
+    for (case, line) in &accepted {
+        assert_eq!(
+            sigev_none_verdict(line),
+            Ok(()),
+            "{case}: a value Linux reads must be accepted: {line:?}"
+        );
+    }
+
+    // (case, line, a phrase of the reason it must be rejected for)
+    let rejected = [
+        (
+            "a one-shot counted down on the virtual clock",
+            format!("name=one-shot-gettime {arm} {one_second} left_ns=9600000000"),
+            "more than the at most 8999950000 ns the timer can have left",
+        ),
+        (
+            "a periodic counted down on the virtual clock",
+            format!("name=periodic-gettime {arm} {one_second} left_ns=9600000000"),
+            "matches no deadline a whole number of periods after the arming",
+        ),
+        (
+            "a one-shot reading less than the brackets allow",
+            format!("name=one-shot-gettime {arm} {one_second} left_ns=8000000000"),
+            "less than the at least 8999880000 ns the timer must have left",
+        ),
+        (
+            "a one-shot reading 500 ns above the brackets' upper bound",
+            format!("name=one-shot-gettime {arm} {one_second} left_ns=8999950500"),
+            "more than the at most 8999950000 ns the timer can have left",
+        ),
+        (
+            "a one-shot reading 500 ns below the brackets' lower bound",
+            format!("name=one-shot-gettime {arm} {one_second} left_ns=8999879500"),
+            "less than the at least 8999880000 ns the timer must have left",
+        ),
+        (
+            "a one-shot read 0 before it can have expired",
+            format!("name=one-shot-gettime {arm} {one_second} left_ns=0"),
+            "the timer cannot have expired",
+        ),
+        (
+            "a periodic reading above the period",
+            format!("name=periodic-gettime {arm} {one_second} left_ns=10000000001"),
+            "above the timer's period",
+        ),
+        (
+            "a periodic read 0",
+            format!(
+                "name=periodic-gettime {arm} read_lo_ns=10000000000 read_hi_ns=10000020000 \
+                 left_ns=0"
+            ),
+            "a periodic timer is forwarded past the reading's clock",
+        ),
+        (
+            "a negative value",
+            format!("name=one-shot-gettime {arm} {one_second} left_ns=-5"),
+            "a negative time left",
+        ),
+        (
+            "a malformed value",
+            format!("name=one-shot-gettime {arm} {one_second} left_ns=9s"),
+            "left_ns=9s is not an integer",
+        ),
+        (
+            "an unknown name",
+            format!("name=one-shot-read {arm} {one_second} left_ns=8999900000"),
+            "name=one-shot-read is not one of the guest's readings",
+        ),
+        (
+            "no left_ns field",
+            format!("name=one-shot-gettime {arm} {one_second}"),
+            "no left_ns field",
+        ),
+        (
+            "an unknown field",
+            format!("name=one-shot-gettime {arm} {one_second} left_ns=8999900000 extra=1"),
+            "unknown field extra",
+        ),
+        (
+            "a reading before the arming",
+            "name=one-shot-gettime arm_lo_ns=1000000 arm_hi_ns=1050000 read_lo_ns=10 \
+             read_hi_ns=20 left_ns=8999900000"
+                .to_string(),
+            "the clock reads are out of order",
+        ),
+    ];
+    for (case, line, phrase) in &rejected {
+        match sigev_none_verdict(line) {
+            Ok(()) => panic!("{case}: must be rejected, but was accepted: {line:?}"),
+            Err(reason) => assert!(
+                reason.contains(phrase),
+                "{case}: must be rejected because {phrase:?}, but the reason was {reason:?}: \
+                 {line:?}"
+            ),
+        }
+    }
+}
+
+/// Under `hermit record`, the time left that an interrupted relative
+/// `nanosleep` writes to `rem` is measured on the host clock: `wait_and_return`
+/// takes a recorded host-clock read against the sleep's host deadline, which
+/// the replay serves from the recording, rather than the virtual clock's
+/// distance to the sleep's virtual deadline. In the guest's
+/// `interrupted_sleep_remaining` section a sibling thread sleeps 100 ms (which,
+/// where threads take turns, hands the sleeper the turn its `nanosleep` waits
+/// for), then busy-works until CLOCK_MONOTONIC is 2 s past the sleeper's read
+/// just before its 10 s `nanosleep`, then interrupts it with a caught SIGUSR1.
+/// The guest prints only that the sleep returned EINTR, that the handler ran,
+/// and whether `rem` is above 0 and at most 9 s: 8 s, plus a second for the
+/// sleeper's step from its read to the sleep. That is an upper bound Linux
+/// guarantees and a loaded host only makes easier to meet.
+///
+/// Across the busy work (see
+/// `record_reads_timer_remaining_times_on_the_host_clock`) Hermit's virtual
+/// clock moves about a fifth of a second, and under 0.6 s even if every clock
+/// read also cost a whole scheduler turn; the sibling's 100 ms sleep moves it
+/// 100 ms more. A remainder taken on the virtual clock, as it was before the
+/// host-clock reading and as it is again if that reverts, is therefore above
+/// 9.3 s and prints NO. Native Linux, the recording and its replay print the
+/// same line, and the replay must match at canonical bitwise parity.
+#[test]
+fn record_reads_an_interrupted_sleeps_time_left_on_the_host_clock() {
+    let _guard = hermit_run_guard();
+    record_timed_waits_as_native_and_replay_bitwise(
+        &["interrupted_sleep_remaining"],
+        "interrupted nanosleep: EINTR, handler ran: yes, left above 0: yes, \
+         at most 9000 ms: yes\n",
+    );
+}
+
+/// Under `hermit record`, a signal another guest process sends into a
+/// host-clock sleep ends the sleep as Linux does. In the guest's
+/// `guest_usr1_sleep` section the parent catches SIGUSR1 and sleeps 10 s, and a
+/// child it forked sleeps 100 ms and then sends the parent SIGUSR1 with `kill`:
+/// the sleep returns EINTR with more than half its request left, and the
+/// handler runs, natively, in the recording and in its replay, which must match
+/// the recording at canonical bitwise parity with INFO messages compared. The
+/// time left shows the signal ended the sleep near the child's send, as on
+/// Linux, rather than being held to the deadline. This is the control for
+/// `record_refuses_an_outside_signal_during_a_host_clock_wait`: a send the
+/// schedule made is not an outside signal, and the recording must complete.
+#[test]
+fn record_delivers_a_guest_signal_into_a_host_clock_sleep() {
+    let _guard = hermit_run_guard();
+    record_timed_waits_as_native_and_replay_bitwise(
+        &["guest_usr1_sleep"],
+        "sleep rc=-1 errno=EINTR handler_ran=1\nleft more than half: yes\n",
+    );
+}
+
+/// How a sleep row's line reads, when it is one Linux gives.
+#[derive(Debug, PartialEq, Eq)]
+enum SleepOutcome {
+    /// The signal interrupted the sleep: the case the row is about.
+    Interrupted,
+    /// A Linux outcome from which the case under test cannot be read, and
+    /// why.
+    NotReached(&'static str),
+}
+
+/// Where a sleep line's signal landed, once its result agrees.
+#[derive(Debug, PartialEq, Eq)]
+enum SleepLanding {
+    Interrupted,
+    CompletedExit,
+    Elsewhere,
+    NotRun,
+}
+
+/// The fields of a busy-sender line (`tests/c/record_timed_waits.c`).
+const BUSY_SENDER_KEYS: [&str; 9] = [
+    "ret",
+    "errno",
+    "left_us",
+    "where",
+    "sleep_us",
+    "sent_before_us",
+    "sent_after_us",
+    "return_us",
+    "handler_us",
+];
+
+/// The fields of an alarm-sleep line (`tests/c/record_timed_waits.c`).
+const ALARM_SLEEP_KEYS: [&str; 8] = [
+    "ret",
+    "errno",
+    "left_us",
+    "where",
+    "sleep_us",
+    "alarm_armed_us",
+    "return_us",
+    "handler_us",
+];
+
+/// The alarm-sleep section's alarm, `alarm(2)`, in microseconds.
+const ALARM_SLEEP_ALARM_US: i64 = 2_000_000;
+
+/// A signal the handler's interrupted context places outside the sleep,
+/// before its entry or after its return.
+const DELIVERED_OUTSIDE_THE_SLEEP: &str = "delivered outside the sleep";
+
+/// A busy-sender line whose signal came at the completed sleep's exit,
+/// though the send completed before the sleep could end.
+const SENT_BEFORE_THE_SLEEP_COULD_END: &str = "the signal was sent before the sleep could end, \
+     yet the sleep completed: Linux does that only if the woken sleeper gets no CPU until the \
+     sleep's deadline";
+
+/// Where a sleep line (busy-sender or alarm-sleep) says its signal landed,
+/// checked against the sleep's result and time left; `Err` names the rule
+/// a combination Linux cannot give breaks. Times are microseconds after N,
+/// the guest's read just before the sleep, and T (`return_us`) is its read
+/// just after the sleep returned.
+///
+/// - `interrupted-sleep`: nanosleep returned -1 with EINTR; time is left
+///   (`do_nanosleep` in kernel/time/hrtimer.c returns 0 instead when none
+///   is); and the time left is at least the request less T. Linux measures
+///   the time left to the sleep's timer, which expires the request after a
+///   start later than N, plus the thread's timer slack, from a read before
+///   T (`do_nanosleep` and `hrtimer_nanosleep` in kernel/time/hrtimer.c), so
+///   the exact time left plus the exact T - N is at least the request. The
+///   guest prints the time left rounded up and T rounded down to whole
+///   microseconds, which keeps that inequality for the printed integers,
+///   so the check needs no allowance.
+/// - `completed-sleep-exit`: nanosleep returned 0.
+/// - `elsewhere`: nanosleep returned 0; EINTR with the signal delivered
+///   outside the sleep is impossible, as no other signal is sent.
+/// - `not-run`: the handler never ran; each verdict says what that means.
+///
+/// There is no upper bound on the time left: Linux measures it to the
+/// sleep's timer with the thread's timer slack added, so a sleep interrupted
+/// just after its entry leaves a little more than it asked.
+fn sleep_landing(
+    fields: &std::collections::HashMap<String, String>,
+) -> Result<SleepLanding, String> {
+    let ret = coherence_int(fields, "ret")?;
+    let errno = coherence_int(fields, "errno")?;
+    let left = coherence_int(fields, "left_us")?;
+    let sleep = coherence_int(fields, "sleep_us")?;
+    let returned = coherence_int(fields, "return_us")?;
+    // Every verdict refuses a malformed handler read, though only some use it.
+    coherence_int(fields, "handler_us")?;
+    let place = fields["where"].as_str();
+    let eintr = (ret, errno) == (-1, libc::EINTR as i64);
+    let completed = (ret, errno) == (0, 0);
+    match place {
+        "interrupted-sleep" => {
+            if !eintr {
+                return Err(format!(
+                    "the signal interrupted the sleep, yet nanosleep returned ret={ret} \
+                     errno={errno}, not EINTR"
+                ));
+            }
+            if left <= 0 {
+                return Err(format!(
+                    "nanosleep returned EINTR with left_us={left}: Linux returns 0 instead \
+                     when no time is left"
+                ));
+            }
+            if left < sleep - returned {
+                return Err(format!(
+                    "only {left} us left of a {sleep} us sleep that ran at most {returned} us: \
+                     the remaining time is inconsistent with the clock reads around the sleep"
+                ));
+            }
+            Ok(SleepLanding::Interrupted)
+        }
+        "completed-sleep-exit" if completed => Ok(SleepLanding::CompletedExit),
+        "completed-sleep-exit" => Err(format!(
+            "the signal came at the completed sleep's exit, yet nanosleep returned ret={ret} \
+             errno={errno}, not 0"
+        )),
+        "elsewhere" if completed => Ok(SleepLanding::Elsewhere),
+        "elsewhere" if eintr => Err(
+            "nanosleep returned EINTR, yet the signal was delivered outside the sleep: no \
+             other signal is sent"
+                .to_string(),
+        ),
+        "elsewhere" => Err(format!(
+            "nanosleep returned ret={ret} errno={errno}, neither 0 nor EINTR"
+        )),
+        "not-run" => Ok(SleepLanding::NotRun),
+        other => Err(format!(
+            "where={other} is not one of interrupted-sleep, completed-sleep-exit, elsewhere, \
+             not-run"
+        )),
+    }
+}
+
+/// Whether a busy-sender line (`tests/c/record_timed_waits.c`) is one Linux
+/// gives, and if so whether it shows the case under test, the sender's
+/// signal interrupting the sleep. `Err` names the rule a line breaks. Times
+/// are microseconds after N, main's read just before the sleep: X0
+/// (`sent_before_us`) and X1 (`sent_after_us`) the sender's reads just
+/// before and just after its `pthread_kill`, T (`return_us`) main's read
+/// just after the sleep returned.
+///
+/// - `interrupted-sleep`: `sleep_landing`'s rules, and X0 <= T (the send
+///   that interrupted the sleep began before it returned):
+///   `Ok(Interrupted)`.
+/// - `completed-sleep-exit`: the signal was delivered at the sleep's exit
+///   after it completed. If X1 is at least the request, the send may have
+///   come after the sleep could end: `NotReached`. If X1 is below it, the
+///   signal was pending before the sleep's deadline; Linux then completes the
+///   sleep only if the woken sleeper gets no CPU until that deadline
+///   (`do_nanosleep` returns 0 once its timer has fired), which Linux does
+///   not bound, so this too is `NotReached`, with a reason that names it. A
+///   recording that holds the signal until the sleep's host deadline prints
+///   this line.
+/// - `elsewhere`: delivered before the sleep's entry or after its return:
+///   `NotReached`.
+/// - `not-run`: the sender's signal was never delivered, though main joined
+///   the sender and made a system call before printing: `Err`.
+///
+/// Any other combination, a missing, duplicate or unknown field, or a
+/// malformed number: `Err`.
+fn busy_sender_verdict(line: &str) -> Result<SleepOutcome, String> {
+    let fields = exact_fields(line, Some("busy-sender"), &BUSY_SENDER_KEYS)?;
+    let landing = sleep_landing(&fields)?;
+    let sleep = coherence_int(&fields, "sleep_us")?;
+    let sent_before = coherence_int(&fields, "sent_before_us")?;
+    let sent_after = coherence_int(&fields, "sent_after_us")?;
+    let returned = coherence_int(&fields, "return_us")?;
+    match landing {
+        SleepLanding::Interrupted if sent_before > returned => Err(format!(
+            "the sleep returned EINTR at {returned} us, before the send began at \
+             {sent_before} us: the sender's signal cannot have interrupted it"
+        )),
+        SleepLanding::Interrupted => Ok(SleepOutcome::Interrupted),
+        SleepLanding::CompletedExit if sent_after < sleep => {
+            Ok(SleepOutcome::NotReached(SENT_BEFORE_THE_SLEEP_COULD_END))
+        }
+        SleepLanding::CompletedExit => Ok(SleepOutcome::NotReached(
+            "sent after the sleep could have ended",
+        )),
+        SleepLanding::Elsewhere => Ok(SleepOutcome::NotReached(DELIVERED_OUTSIDE_THE_SLEEP)),
+        SleepLanding::NotRun => Err("the sender's signal was never delivered".to_string()),
+    }
+}
+
+/// Whether an alarm-sleep line (`tests/c/record_timed_waits.c`) is one Linux
+/// gives, and if so whether it shows the case under test, the alarm
+/// interrupting the sleep. `Err` names the rule a line breaks. Times are
+/// microseconds after N, the read just before the sleep: A0
+/// (`alarm_armed_us`, negative) the read just before `alarm(2)`, S
+/// (`handler_us`) the handler's, T (`return_us`) the read just after the
+/// sleep returned. `alarm(2)` arms ITIMER_REAL after A0, so SIGALRM cannot
+/// come before A0 + 2 s, its deadline.
+///
+/// - Wherever the alarm landed, S >= the deadline.
+/// - `interrupted-sleep`: `sleep_landing`'s rules, and T >= the deadline:
+///   `Ok(Interrupted)`.
+/// - `completed-sleep-exit` or `elsewhere`: a late SIGALRM is legal Linux,
+///   and lands there: `NotReached`. So this verdict cannot tell a recording
+///   that holds the alarm from a host that sent it late.
+/// - `not-run`: the guest waits for the handler before printing, so the
+///   line cannot say so: `Err`.
+///
+/// Any other combination, a missing, duplicate or unknown field, or a
+/// malformed number: `Err`.
+fn alarm_sleep_verdict(line: &str) -> Result<SleepOutcome, String> {
+    let fields = exact_fields(line, Some("alarm-sleep"), &ALARM_SLEEP_KEYS)?;
+    let landing = sleep_landing(&fields)?;
+    let armed = coherence_int(&fields, "alarm_armed_us")?;
+    let returned = coherence_int(&fields, "return_us")?;
+    let handler = coherence_int(&fields, "handler_us")?;
+    let deadline = armed + ALARM_SLEEP_ALARM_US;
+    match landing {
+        SleepLanding::NotRun => Err(
+            "the alarm was never delivered, though the guest waits for it before printing"
+                .to_string(),
+        ),
+        _ if handler < deadline => Err(format!(
+            "the handler ran at {handler} us, before the alarm's deadline at {deadline} us: \
+             alarm(2), armed after {armed} us, cannot fire earlier"
+        )),
+        SleepLanding::Interrupted if returned < deadline => Err(format!(
+            "the sleep returned EINTR at {returned} us, before the alarm's deadline at \
+             {deadline} us"
+        )),
+        SleepLanding::Interrupted => Ok(SleepOutcome::Interrupted),
+        SleepLanding::CompletedExit => Ok(SleepOutcome::NotReached(
+            "the alarm came at the completed sleep's exit",
+        )),
+        SleepLanding::Elsewhere => Ok(SleepOutcome::NotReached(DELIVERED_OUTSIDE_THE_SLEEP)),
+    }
+}
+
+/// Why a sleep row's leg fails, or `None` when its line shows the signal
+/// interrupting the sleep: `scenario not reached: ` for a Linux outcome
+/// from which that cannot be read, `Linux violation: ` for an outcome Linux
+/// cannot give, each naming the leg and the reason.
+#[cfg(target_arch = "x86_64")]
+fn interrupted_sleep_failure(
+    leg: &str,
+    stdout: &str,
+    verdict: Result<SleepOutcome, String>,
+) -> Option<String> {
+    match verdict {
+        Ok(SleepOutcome::Interrupted) => None,
+        Ok(SleepOutcome::NotReached(reason)) => {
+            Some(format!("scenario not reached: {leg}: {reason}: {stdout:?}"))
+        }
+        Err(reason) => Some(format!("Linux violation: {leg}: {reason}: {stdout:?}")),
+    }
+}
+
+/// Under `hermit record`, a signal a sibling thread sends into a host-clock
+/// sleep after computing ends the sleep at once, as on Linux, even though the
+/// sleep's virtual deadline has already passed. In the guest's
+/// `busy_sender_usr1_sleep` section the main thread catches SIGUSR1 and makes
+/// a raw 5 s nanosleep, and a sibling thread runs a fixed loop of pure
+/// arithmetic with 600 million retired conditional branches and no system
+/// call, then sends main SIGUSR1 with `pthread_kill`. The guest prints one
+/// busy-sender line: the sleep's result and time left, where the signal
+/// landed (read from the handler's interrupted context: in the sleep, at its
+/// completed exit, or outside it), and the clock reads around the sleep, the
+/// send and the handler. `busy_sender_verdict` judges the native leg and the
+/// recording, whose replay must match it at canonical bitwise parity with
+/// INFO messages compared, and the row requires on both that the signal
+/// interrupted the sleep.
+///
+/// Hermit's virtual clock advances 10 ns per retired conditional branch, so
+/// the loop moves it about 6 s: the sleep's virtual twin, 5 s after the
+/// call, has passed when the signal is sent, whatever the host's speed. A
+/// recording computes more slowly than Linux on the host clock, but sends
+/// well inside the 5 s host-clock sleep; the guest's comment gives the sizes
+/// and why they fit the per-test CPU base. A recording that decides whether
+/// the sleep is over from its virtual twin leaves the signal pending and
+/// completes the sleep at its host deadline, so the signal lands at the
+/// completed sleep's exit, although it was sent seconds before the sleep
+/// could end.
+///
+/// Linux bounds no scheduling or signal latency, so a line from which the
+/// case under test cannot be read is no Linux violation: a send after the
+/// sleep could have ended, a signal delivered outside the sleep, or a sleep
+/// completed although the signal was sent before it could end (which Linux
+/// gives only if the woken sleeper gets no CPU until the sleep's deadline,
+/// and which is what such a recording prints). The row fails such a leg as
+/// `scenario not reached: ` with the leg and the reason, and fails as
+/// `Linux violation: ` only for an outcome Linux cannot give. Each leg's line
+/// is printed as an observation.
+///
+/// x86_64 only: the guest reads where the signal landed from the x86_64
+/// register context.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn record_ends_a_host_clock_sleep_at_a_computing_siblings_signal() {
+    let _guard = hermit_run_guard();
+    let (native, recorded) = record_timed_waits_native_and_record(&["busy_sender_usr1_sleep"]);
+    let mut failures = Vec::new();
+    for (leg, stdout) in [("native", native.as_str()), ("record", recorded.as_str())] {
+        eprintln!("observation: {leg}: {stdout}");
+        failures.extend(interrupted_sleep_failure(
+            leg,
+            stdout,
+            busy_sender_verdict(stdout),
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The busy-sender row's classification of sends it must not count as
+/// interrupting the sleep. In the guest's `busy_sender_pre_entry` section the
+/// sibling sends at once, and main spins until the send is done and 10 ms
+/// more, then sleeps 1 s; in `busy_sender_post_return` main sleeps 100 ms and
+/// then says so, the sibling spins until it has, then sends, and main spins
+/// until the send is done. Natively and under `record start --strict
+/// --verify --verify-strict`, whose replay must match at canonical bitwise
+/// parity with INFO messages compared, `busy_sender_verdict` must read both
+/// lines as delivered outside the sleep: the handler's interrupted context
+/// places the signal outside the raw nanosleep. So a send before the sleep's
+/// entry or after its return cannot pass the busy-sender row. Cheap: the two
+/// sections sleep 1.1 s and spin about 0.1 s.
+///
+/// x86_64 only: the guest reads where the signal landed from the x86_64
+/// register context.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn busy_sender_checks_classify_sends_before_entry_and_after_return() {
+    let _guard = hermit_run_guard();
+    let (native, recorded) =
+        record_timed_waits_native_and_record(&["busy_sender_pre_entry", "busy_sender_post_return"]);
+    let mut failures = Vec::new();
+    for (leg, stdout) in [("native", native.as_str()), ("record", recorded.as_str())] {
+        let lines: Vec<&str> = stdout.lines().collect();
+        if lines.len() != 2 {
+            failures.push(format!(
+                "{leg}: {} lines, not a pre-entry line and a post-return line: {stdout:?}",
+                lines.len()
+            ));
+            continue;
+        }
+        for (case, line) in ["pre-entry", "post-return"].into_iter().zip(lines) {
+            let verdict = busy_sender_verdict(line);
+            if verdict != Ok(SleepOutcome::NotReached(DELIVERED_OUTSIDE_THE_SLEEP)) {
+                failures.push(format!(
+                    "{leg} {case}: must read as {DELIVERED_OUTSIDE_THE_SLEEP}, but read as \
+                     {verdict:?}: {line:?}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Under `hermit record`, an alarm ends a host-clock sleep when it fires on
+/// the host clock, though its virtual deadline comes after the sleep's. In
+/// the guest's `alarm_after_host_blocking_into_sleep` section the process
+/// catches SIGALRM and calls `alarm(2)`, then blocks in `waitpid` while a child
+/// busy-works 1.5 s of CLOCK_MONOTONIC, then makes a raw 1.6 s nanosleep, and
+/// waits for the handler if it has not run. It prints one alarm-sleep line:
+/// the sleep's result and time left, where the alarm landed (read from the
+/// handler's interrupted context), and the clock reads around the arming, the
+/// sleep and the handler. `alarm_sleep_verdict` judges the native leg and the
+/// recording, whose replay must match it at canonical bitwise parity with
+/// INFO messages compared, and the row requires on both that the alarm
+/// interrupted the sleep, as it does about 0.5 s in on an unloaded host.
+///
+/// The child's busy work retires one conditional branch per 64 divisions, so
+/// Hermit's virtual clock, at 10 ns per branch, moves about a tenth of the
+/// 1.5 s the host clock moves across the wait. A recording takes each host
+/// wait's and host timer's virtual deadline (its twin) at its own arming, so
+/// the alarm's twin is 2 s past the alarm's arming, and the sleep's 1.6 s
+/// past a virtual time only about 0.15 s later: the sleep's twin comes first,
+/// while on the host clock the alarm comes first. A recording that judges the
+/// alarm against the sleep by those twins finds the sleep over when the alarm
+/// fires, leaves the signal pending, completes the sleep at its host deadline
+/// and runs the handler only then, at the completed sleep's exit. The host
+/// wait says whether the sleep is over: still running, the alarm ends it, and
+/// replay, which files the same wait and ends it only at its logged line,
+/// decides alike.
+///
+/// Non-regression only: this row does not tell such a recording from a host
+/// that sent the alarm late, because a late SIGALRM is legal Linux. Both
+/// print the alarm at the completed sleep's exit (or outside the sleep),
+/// which the row fails as `scenario not reached: `, never as a Linux
+/// violation; only an alarm before its deadline, or a combination Linux
+/// cannot give, fails as `Linux violation: `. Each leg's line is printed as
+/// an observation.
+///
+/// x86_64 only: the guest reads where the signal landed from the x86_64
+/// register context.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn record_ends_a_host_clock_sleep_at_its_alarm_after_host_blocking_work() {
+    let _guard = hermit_run_guard();
+    let (native, recorded) =
+        record_timed_waits_native_and_record(&["alarm_after_host_blocking_into_sleep"]);
+    let mut failures = Vec::new();
+    for (leg, stdout) in [("native", native.as_str()), ("record", recorded.as_str())] {
+        eprintln!("observation: {leg}: {stdout}");
+        failures.extend(interrupted_sleep_failure(
+            leg,
+            stdout,
+            alarm_sleep_verdict(stdout),
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The two sleep verdicts, `busy_sender_verdict` and `alarm_sleep_verdict`,
+/// accept the Linux outcomes and reject the rest, each case asserting the
+/// exact verdict and, for a rejection, a phrase of its reason. No Hermit
+/// run: each case is a synthetic line in the guest's format.
+///
+/// Busy-sender: the signal interrupting the sleep (`Interrupted`); a
+/// completed sleep whose signal was sent before it could end, the shape a
+/// recording that holds the signal prints (`NotReached`, naming the
+/// unbounded wait for a CPU it would need on Linux); a completed sleep sent
+/// after its earliest end, and a send before the sleep's entry or after its
+/// return (`NotReached`); and rejected: EINTR with the handler elsewhere, a
+/// remaining time inconsistent with the brackets, EINTR with no time left,
+/// EINTR before the send began, a result that disagrees with the landing,
+/// the signal never delivered, an unknown landing, and malformed lines.
+///
+/// Alarm-sleep: the alarm interrupting the sleep (`Interrupted`); a late
+/// alarm at the completed sleep's exit or outside the sleep (`NotReached`);
+/// and rejected: a handler or an EINTR before the alarm's deadline, a
+/// remaining time inconsistent with the brackets, EINTR with the alarm
+/// elsewhere, the alarm never delivered, and malformed lines.
+#[test]
+fn busy_sender_verdict_accepts_linux_outcomes_and_rejects_violations() {
+    let eintr = libc::EINTR;
+    let busy = |fields: &str| format!("busy-sender {fields}\n");
+    let alarm = |fields: &str| format!("alarm-sleep {fields}\n");
+    let interrupted_busy = format!(
+        "ret=-1 errno={eintr} left_us=4099900 where=interrupted-sleep sleep_us=10000000 \
+         sent_before_us=5900000 sent_after_us=5900050 return_us=5900200 handler_us=5900150"
+    );
+    let interrupted_alarm = format!(
+        "ret=-1 errno={eintr} left_us=1099900 where=interrupted-sleep sleep_us=1600000 \
+         alarm_armed_us=-1500000 return_us=500150 handler_us=500100"
+    );
+
+    // (case, line, the exact verdict)
+    let busy_accepted = [
+        (
+            "the signal interrupts the sleep",
+            busy(&interrupted_busy),
+            SleepOutcome::Interrupted,
+        ),
+        (
+            "a remaining time exactly at the brackets' bound",
+            busy(&format!(
+                "ret=-1 errno={eintr} left_us=2399800 where=interrupted-sleep \
+                 sleep_us=5000000 sent_before_us=2600000 sent_after_us=2600050 \
+                 return_us=2600200 handler_us=2600150"
+            )),
+            SleepOutcome::Interrupted,
+        ),
+        (
+            "a completed sleep whose signal was sent 4 s before it could end",
+            busy(
+                "ret=0 errno=0 left_us=0 where=completed-sleep-exit sleep_us=10000000 \
+                 sent_before_us=5900000 sent_after_us=5900050 return_us=10000300 \
+                 handler_us=10000250",
+            ),
+            SleepOutcome::NotReached(SENT_BEFORE_THE_SLEEP_COULD_END),
+        ),
+        (
+            "a completed sleep whose signal was sent after its earliest end",
+            busy(
+                "ret=0 errno=0 left_us=0 where=completed-sleep-exit sleep_us=10000000 \
+                 sent_before_us=10000100 sent_after_us=10000150 return_us=10000300 \
+                 handler_us=10000250",
+            ),
+            SleepOutcome::NotReached("sent after the sleep could have ended"),
+        ),
+        (
+            "a send before the sleep's entry",
+            busy(
+                "ret=0 errno=0 left_us=0 where=elsewhere sleep_us=1000000 sent_before_us=30 \
+                 sent_after_us=60 return_us=1010400 handler_us=80",
+            ),
+            SleepOutcome::NotReached(DELIVERED_OUTSIDE_THE_SLEEP),
+        ),
+        (
+            "a send after the sleep's return",
+            busy(
+                "ret=0 errno=0 left_us=0 where=elsewhere sleep_us=100000 \
+                 sent_before_us=100300 sent_after_us=100340 return_us=100150 \
+                 handler_us=100360",
+            ),
+            SleepOutcome::NotReached(DELIVERED_OUTSIDE_THE_SLEEP),
+        ),
+    ];
+    for (case, line, expected) in busy_accepted {
+        assert_eq!(
+            busy_sender_verdict(&line),
+            Ok(expected),
+            "busy-sender, {case}: {line:?}"
+        );
+    }
+
+    let alarm_accepted = [
+        (
+            "the alarm interrupts the sleep",
+            alarm(&interrupted_alarm),
+            SleepOutcome::Interrupted,
+        ),
+        (
+            "a late alarm at the completed sleep's exit",
+            alarm(
+                "ret=0 errno=0 left_us=0 where=completed-sleep-exit sleep_us=1600000 \
+                 alarm_armed_us=-1500000 return_us=1600250 handler_us=1600200",
+            ),
+            SleepOutcome::NotReached("the alarm came at the completed sleep's exit"),
+        ),
+        (
+            "a late alarm after the sleep returned",
+            alarm(
+                "ret=0 errno=0 left_us=0 where=elsewhere sleep_us=1600000 \
+                 alarm_armed_us=-1500000 return_us=1600250 handler_us=2100000",
+            ),
+            SleepOutcome::NotReached(DELIVERED_OUTSIDE_THE_SLEEP),
+        ),
+        (
+            "an alarm before the sleep, after 2.5 s of host blocking work",
+            alarm(
+                "ret=0 errno=0 left_us=0 where=elsewhere sleep_us=1600000 \
+                 alarm_armed_us=-2500000 return_us=1600250 handler_us=-400000",
+            ),
+            SleepOutcome::NotReached(DELIVERED_OUTSIDE_THE_SLEEP),
+        ),
+    ];
+    for (case, line, expected) in alarm_accepted {
+        assert_eq!(
+            alarm_sleep_verdict(&line),
+            Ok(expected),
+            "alarm-sleep, {case}: {line:?}"
+        );
+    }
+
+    // (case, line, a phrase of the reason it must be rejected for)
+    let busy_rejected = [
+        (
+            "EINTR with the handler elsewhere",
+            busy(&format!(
+                "ret=-1 errno={eintr} left_us=4099900 where=elsewhere sleep_us=10000000 \
+                 sent_before_us=5900000 sent_after_us=5900050 return_us=5900200 \
+                 handler_us=5900150"
+            )),
+            "nanosleep returned EINTR, yet the signal was delivered outside the sleep",
+        ),
+        (
+            "a remaining time inconsistent with the brackets",
+            busy(&format!(
+                "ret=-1 errno={eintr} left_us=1000000 where=interrupted-sleep \
+                 sleep_us=10000000 sent_before_us=5900000 sent_after_us=5900050 \
+                 return_us=5900200 handler_us=5900150"
+            )),
+            "the remaining time is inconsistent with the clock reads around the sleep",
+        ),
+        (
+            "a remaining time just below the brackets' bound",
+            busy(&format!(
+                "ret=-1 errno={eintr} left_us=2399000 where=interrupted-sleep \
+                 sleep_us=5000000 sent_before_us=2600000 sent_after_us=2600050 \
+                 return_us=2600200 handler_us=2600150"
+            )),
+            "the remaining time is inconsistent with the clock reads around the sleep",
+        ),
+        (
+            "EINTR with no time left",
+            busy(&format!(
+                "ret=-1 errno={eintr} left_us=0 where=interrupted-sleep sleep_us=10000000 \
+                 sent_before_us=9999000 sent_after_us=9999050 return_us=10000200 \
+                 handler_us=10000150"
+            )),
+            "Linux returns 0 instead when no time is left",
+        ),
+        (
+            "EINTR before the send began",
+            busy(&format!(
+                "ret=-1 errno={eintr} left_us=4099900 where=interrupted-sleep \
+                 sleep_us=10000000 sent_before_us=5900300 sent_after_us=5900350 \
+                 return_us=5900200 handler_us=5900150"
+            )),
+            "the sender's signal cannot have interrupted it",
+        ),
+        (
+            "an interrupted landing with the sleep returning 0",
+            busy(
+                "ret=0 errno=0 left_us=4099900 where=interrupted-sleep sleep_us=10000000 \
+                 sent_before_us=5900000 sent_after_us=5900050 return_us=5900200 \
+                 handler_us=5900150",
+            ),
+            "not EINTR",
+        ),
+        (
+            "a completed landing with the sleep returning EINTR",
+            busy(&format!(
+                "ret=-1 errno={eintr} left_us=4099900 where=completed-sleep-exit \
+                 sleep_us=10000000 sent_before_us=5900000 sent_after_us=5900050 \
+                 return_us=5900200 handler_us=5900150"
+            )),
+            "not 0",
+        ),
+        (
+            "the signal never delivered",
+            busy(
+                "ret=0 errno=0 left_us=0 where=not-run sleep_us=10000000 \
+                 sent_before_us=5900000 sent_after_us=5900050 return_us=10000300 \
+                 handler_us=-1",
+            ),
+            "the sender's signal was never delivered",
+        ),
+        (
+            "an unknown landing",
+            busy(
+                "ret=0 errno=0 left_us=0 where=unexpected-result-register sleep_us=10000000 \
+                 sent_before_us=5900000 sent_after_us=5900050 return_us=10000300 \
+                 handler_us=10000250",
+            ),
+            "where=unexpected-result-register is not one of",
+        ),
+        (
+            "no handler_us field",
+            busy(&format!(
+                "ret=-1 errno={eintr} left_us=4099900 where=interrupted-sleep \
+                 sleep_us=10000000 sent_before_us=5900000 sent_after_us=5900050 \
+                 return_us=5900200"
+            )),
+            "no handler_us field",
+        ),
+        (
+            "a duplicate field",
+            busy(&format!("{interrupted_busy} ret=-1")),
+            "the field ret appears twice",
+        ),
+        (
+            "an unknown field",
+            busy(&format!("{interrupted_busy} rax=-4")),
+            "unknown field rax",
+        ),
+        (
+            "a malformed number",
+            busy(&interrupted_busy.replace("left_us=4099900", "left_us=4.0s")),
+            "left_us=4.0s is not an integer",
+        ),
+        (
+            "the wrong label",
+            alarm(&interrupted_busy),
+            "the line does not begin with \"busy-sender\"",
+        ),
+        (
+            "two lines",
+            format!("{}{}", busy(&interrupted_busy), busy(&interrupted_busy)),
+            "more than one outcome line",
+        ),
+    ];
+    for (case, line, phrase) in &busy_rejected {
+        match busy_sender_verdict(line) {
+            Ok(outcome) => {
+                panic!("busy-sender, {case}: must be rejected, but read as {outcome:?}: {line:?}")
+            }
+            Err(reason) => assert!(
+                reason.contains(phrase),
+                "busy-sender, {case}: must be rejected because {phrase:?}, but the reason was \
+                 {reason:?}: {line:?}"
+            ),
+        }
+    }
+
+    let alarm_rejected = [
+        (
+            "the handler before the alarm's deadline",
+            alarm(&format!(
+                "ret=-1 errno={eintr} left_us=1199960 where=interrupted-sleep sleep_us=1600000 \
+                 alarm_armed_us=-1500000 return_us=400050 handler_us=400000"
+            )),
+            "the handler ran at 400000 us, before the alarm's deadline at 500000 us",
+        ),
+        (
+            "a late landing with the handler before the deadline",
+            alarm(
+                "ret=0 errno=0 left_us=0 where=completed-sleep-exit sleep_us=1600000 \
+                 alarm_armed_us=-1500000 return_us=1600250 handler_us=300000",
+            ),
+            "the handler ran at 300000 us, before the alarm's deadline",
+        ),
+        (
+            "EINTR before the alarm's deadline",
+            alarm(&format!(
+                "ret=-1 errno={eintr} left_us=1199900 where=interrupted-sleep sleep_us=1600000 \
+                 alarm_armed_us=-1500000 return_us=499000 handler_us=500100"
+            )),
+            "the sleep returned EINTR at 499000 us, before the alarm's deadline",
+        ),
+        (
+            "a remaining time inconsistent with the brackets",
+            alarm(&format!(
+                "ret=-1 errno={eintr} left_us=200000 where=interrupted-sleep sleep_us=1600000 \
+                 alarm_armed_us=-1500000 return_us=500150 handler_us=500100"
+            )),
+            "the remaining time is inconsistent with the clock reads around the sleep",
+        ),
+        (
+            "EINTR with the alarm elsewhere",
+            alarm(&format!(
+                "ret=-1 errno={eintr} left_us=1099900 where=elsewhere sleep_us=1600000 \
+                 alarm_armed_us=-1500000 return_us=500150 handler_us=500100"
+            )),
+            "nanosleep returned EINTR, yet the signal was delivered outside the sleep",
+        ),
+        (
+            "the alarm never delivered",
+            alarm(
+                "ret=0 errno=0 left_us=0 where=not-run sleep_us=1600000 \
+                 alarm_armed_us=-1500000 return_us=1600250 handler_us=-1",
+            ),
+            "the alarm was never delivered",
+        ),
+        (
+            "no alarm_armed_us field",
+            alarm(&format!(
+                "ret=-1 errno={eintr} left_us=1099900 where=interrupted-sleep sleep_us=1600000 \
+                 return_us=500150 handler_us=500100"
+            )),
+            "no alarm_armed_us field",
+        ),
+        (
+            "a busy-sender line",
+            busy(&interrupted_alarm),
+            "the line does not begin with \"alarm-sleep\"",
+        ),
+    ];
+    for (case, line, phrase) in &alarm_rejected {
+        match alarm_sleep_verdict(line) {
+            Ok(outcome) => {
+                panic!("alarm-sleep, {case}: must be rejected, but read as {outcome:?}: {line:?}")
+            }
+            Err(reason) => assert!(
+                reason.contains(phrase),
+                "alarm-sleep, {case}: must be rejected because {phrase:?}, but the reason was \
+                 {reason:?}: {line:?}"
+            ),
+        }
+    }
+}
+
+/// Under `hermit record`, a FIFO's blocking open beside another process's
+/// host-clock sleep completes as on Linux. The guest's
+/// `fifo_open_beside_host_sleep` section makes a FIFO in a directory this test
+/// gives it and forks a child that sleeps 1 s, then opens the FIFO for writing
+/// and writes one byte; the parent opens it for reading, which waits for that
+/// writer, and reads the byte. Native Linux, the recording and its replay print
+/// `fifo read=1 byte=x child_status=0`, and the replay must match the
+/// recording at canonical bitwise parity with INFO messages compared.
+///
+/// Only the sleeper can open the other end, so the open must keep polling
+/// while the sleep runs. A recording ends the sleep on the host clock, at a
+/// later scheduler pass; an open answered that nothing else can run waits in
+/// the kernel while it holds the turn, so no such pass comes and the run
+/// hangs. A recording of this shape hung before. The run is bounded by
+/// `timeout`, so a hang fails this test by name instead of wedging the run;
+/// the bound is generous, since the guest needs about 1 s of host time per
+/// run and the verification runs it twice.
+#[test]
+#[ignore = "a recording of a blocking FIFO open beside a host-clock sleep hangs; the same recording hung before the host-clock change too, and the cause is not yet found; https://github.com/facebookexperimental/hermit/issues/602"]
+fn record_completes_a_fifo_open_beside_a_host_clock_sleep() {
+    let _guard = hermit_run_guard();
+    let guest = record_timed_waits_guest();
+    let expected = "fifo read=1 byte=x child_status=0\n";
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let fifo_directory = directory.path().join("fifo");
+    fs::create_dir(&fifo_directory).expect("create the FIFO directory");
+    let fifo_directory = fifo_directory
+        .to_str()
+        .expect("the FIFO directory path should be UTF-8");
+    let section = ["fifo_open_beside_host_sleep", fifo_directory];
+    let native = Command::new(guest)
+        .args(section)
+        .output()
+        .expect("run the timed-waits guest natively");
+    assert_eq!(stdout(&native), expected, "native: {native:?}");
+    let report = directory.path().join("verify.json");
+    let report_arg = format!("--verify-json={}", report.display());
+    let data_arg = format!("--data-dir={}", directory.path().join("data").display());
+    let mut args = vec![
+        "record",
+        "start",
+        "--strict",
+        "--base-env=minimal",
+        "--verify",
+        "--verify-strict",
+        report_arg.as_str(),
+        data_arg.as_str(),
+        "--",
+        guest,
+    ];
+    args.extend(section);
+    let mut command = Command::new("timeout");
+    command
+        .args(["--kill-after", "5s", "120s"])
+        .arg(env!("CARGO_BIN_EXE_hermit"));
+    append_hermit_args(&mut command, &args);
+    command.env("HERMIT_EPOCH", detcore_model::config::CANONICAL_TEST_EPOCH);
+    let output = hermit_test::hermit_output(&format!("{command:?}"), &mut command);
+    // `timeout` exits 124 when its bound ends the run, and 137 when the run
+    // outlived the bound's SIGTERM by the 5 s grace and took its SIGKILL.
+    assert!(
+        !matches!(output.status.code(), Some(124 | 137)),
+        "the recording of a FIFO open beside a host-clock sleep hung: {output:?}"
+    );
+    assert_success(&output, &args);
+    assert_eq!(stdout(&output), expected, "{args:?}");
+    assert!(
+        stderr(&output).contains("Success: replay matched recording."),
+        "the replay must match the recording: {output:?}"
+    );
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("record --verify wrote no verdict"))
+            .expect("record --verify verdict is valid JSON");
+    assert_eq!(verdict["bitwise_parity"], true, "{verdict}");
+    for side in ["left", "right"] {
+        assert!(
+            verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+            "no INFO messages compared: {verdict}"
+        );
+    }
+}
+
+/// Under `hermit record`, a signal a thread raised itself before a host-clock
+/// wait, and still blocks, is not an outside signal. In the guest's
+/// `blocked_sigpipe_then_sleep` section the thread blocks SIGPIPE, writes one
+/// byte to a pipe whose read end is closed (EPIPE, which leaves SIGPIPE
+/// pending with no send the schedule recorded), sees it pending with
+/// `sigpending`, and then sleeps 200 ms on the host clock with that copy still
+/// pending and blocked. The recording must complete, and must print what
+/// native Linux prints, and its replay must match the recording at canonical
+/// bitwise parity with INFO messages compared. This guards
+/// `record_refuses_an_outside_signal_during_a_host_clock_wait` against
+/// refusing a signal the thread raised itself before the wait.
+#[test]
+fn record_completes_a_host_clock_sleep_with_its_own_sigpipe_pending() {
+    let _guard = hermit_run_guard();
+    record_timed_waits_as_native_and_replay_bitwise(
+        &["blocked_sigpipe_then_sleep"],
+        "write=EPIPE sigpipe_pending=1 sleep rc=0\n",
+    );
+}
+
+/// Under `hermit record`, a signal of the guest's own POSIX timer ends a
+/// host-clock sleep as Linux does. In the guest's `own_timer_into_sleep`
+/// section the thread catches SIGUSR2, arms a one-shot 100 ms
+/// CLOCK_MONOTONIC timer that notifies with it, and sleeps 10 s: the sleep
+/// returns EINTR with more than half its request left, and the handler runs,
+/// natively, in the recording and in its replay, which must match the
+/// recording at canonical bitwise parity with INFO messages compared. The
+/// timer's expiration is a send the scheduler makes and records, so this
+/// guards the delivery and pending checks of
+/// `record_refuses_an_outside_signal_during_a_host_clock_wait` against
+/// refusing a signal of the guest's own timer.
+#[test]
+fn record_delivers_the_guests_own_posix_timer_into_a_host_clock_sleep() {
+    let _guard = hermit_run_guard();
+    record_timed_waits_as_native_and_replay_bitwise(
+        &["own_timer_into_sleep"],
+        "sleep rc=-1 errno=EINTR handler_ran=1\nleft more than half: yes\n",
+    );
+}
+
+/// How `record_refuses_an_outside_signal_during_a_host_clock_wait` sends its
+/// signal to the guest from outside the run.
+#[derive(Clone, Copy, Debug)]
+enum OutsideSender {
+    /// `kill(pid, signal)`: process-directed, so the signal waits in the
+    /// process's shared queue.
+    Kill,
+    /// `tgkill(pid, pid, signal)`: thread-directed, so the signal waits in the
+    /// main thread's own queue.
+    Tgkill,
+}
+
+/// One row of `record_refuses_an_outside_signal_during_a_host_clock_wait`.
+struct OutsideSignalRow {
+    /// The section of `tests/c/record_timed_waits.c` the guest runs.
+    section: &'static str,
+    sender: OutsideSender,
+    signal: i32,
+    /// For a standard signal, its name, which the refusal must give together
+    /// with the wait it reached: such a signal is refused while the sleep is
+    /// still parked, so the guest must never print the line after its sleep.
+    /// `None` for a real-time signal, which is refused only where it is
+    /// delivered, at the sleep's return; only the refusal code and sentence
+    /// are asserted for it.
+    pending_name: Option<&'static str>,
+    /// The guest spins in user code instead of sleeping, so the signal is
+    /// delivered at once, outside any host-clock wait, and must be refused at
+    /// that delivery: by the delivery code and sentence, and before the spin
+    /// ends.
+    spin: bool,
+}
+
+/// Under `hermit record`, a signal sent from outside the run while a guest
+/// sleeps in a host-clock wait refuses the recording by name: exit
+/// [`HERMIT_POLICY_REFUSAL_EXIT`] with the refusal code
+/// `HERMIT_OUTSIDE_SIGNAL_DURING_HOST_WAIT`, the sentence saying the recording
+/// would not replay faithfully and the CLI's policy-refusal class line, and no
+/// completed recording. The sleeping thread stays in a ptrace stop while
+/// Detcore waits for the scheduler, so the kernel keeps the signal pending
+/// until the sleep ends: the record then ran the handler after the whole
+/// sleep, where Linux ends the sleep with EINTR at once, and the replay, which
+/// has no such signal, ran no handler and still reported no desync.
+///
+/// Each row runs one section of the timed-waits guest under `--log=info
+/// record start --strict`, waits for the scheduler's `HOSTWAIT` line for the
+/// guest's first sleep, which it logs only once the wait is filed, pauses
+/// 300 ms, finds the guest by walking `/proc` below the Hermit process, and
+/// signals it from this process, outside the guest's PID namespace. The rows
+/// that send SIGUSR1 (by `kill`, by `tgkill`, and blocked) must be refused
+/// during their 20 s sleep: the guest must not have printed the line that
+/// follows the sleep, which shows by structure, not by wall time, that the
+/// refusal came while the sleep was parked. The SIGRTMIN+2 row is refused
+/// where the signal is delivered, at the end of its 3 s sleep. Every row runs,
+/// and every failed check of every row is reported together.
+#[test]
+fn record_refuses_an_outside_signal_during_a_host_clock_wait() {
+    let _guard = hermit_run_guard();
+    let guest = record_timed_waits_guest();
+    let rows = [
+        OutsideSignalRow {
+            section: "outside_usr1_sleep",
+            sender: OutsideSender::Kill,
+            signal: libc::SIGUSR1,
+            pending_name: Some("SIGUSR1"),
+            spin: false,
+        },
+        OutsideSignalRow {
+            section: "outside_usr1_sleep",
+            sender: OutsideSender::Tgkill,
+            signal: libc::SIGUSR1,
+            pending_name: Some("SIGUSR1"),
+            spin: false,
+        },
+        OutsideSignalRow {
+            section: "outside_usr1_blocked_sleep",
+            sender: OutsideSender::Kill,
+            signal: libc::SIGUSR1,
+            pending_name: Some("SIGUSR1"),
+            spin: false,
+        },
+        OutsideSignalRow {
+            section: "outside_rt_sleep",
+            sender: OutsideSender::Kill,
+            signal: libc::SIGRTMIN() + 2,
+            pending_name: None,
+            spin: false,
+        },
+    ];
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let failures: Vec<String> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(index, row)| {
+            let data = directory.path().join(format!("data-{index}"));
+            outside_signal_row(guest, row, &data)
+        })
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{} of {} rows failed:\n\n{}",
+        failures.len(),
+        rows.len(),
+        failures.join("\n\n")
+    );
+}
+
+/// Under `hermit record`, a signal sent from outside the run while the guest
+/// spins in user code, outside any host-clock wait, refuses the recording at
+/// its delivery: exit [`HERMIT_POLICY_REFUSAL_EXIT`] with the refusal code
+/// `HERMIT_OUTSIDE_SIGNAL_DURING_RECORD`, the sentence saying the recording
+/// would not replay faithfully, the signal's name, and no completed
+/// recording. Before this refusal the record ran the handler and the replay,
+/// which has no such signal, did not, and still reported no desync. The guest
+/// must not have printed the line that follows its spin, which shows that the
+/// refusal came at the delivery. Its control is
+/// `record_delivers_a_guest_signal_into_a_spin`.
+#[test]
+fn record_refuses_an_outside_signal_delivered_outside_any_wait() {
+    let _guard = hermit_run_guard();
+    let guest = record_timed_waits_guest();
+    let row = OutsideSignalRow {
+        section: "outside_usr1_spin",
+        sender: OutsideSender::Kill,
+        signal: libc::SIGUSR1,
+        pending_name: Some("SIGUSR1"),
+        spin: true,
+    };
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    if let Some(failure) = outside_signal_row(guest, &row, &directory.path().join("data")) {
+        panic!("{failure}");
+    }
+}
+
+/// Under `hermit record`, a signal another guest process sends to a thread
+/// that spins in user code ends the spin through its handler, natively, in
+/// the recording and in its replay, which must match the recording at
+/// canonical bitwise parity with INFO messages compared. In the guest's
+/// `guest_usr1_spin` section a forked child sleeps 100 ms and then sends the
+/// spinning parent SIGUSR1 with `tgkill`. This is the control for
+/// `record_refuses_an_outside_signal_delivered_outside_any_wait`: a send the
+/// schedule made is not an outside signal, and the recording must complete.
+#[test]
+fn record_delivers_a_guest_signal_into_a_spin() {
+    let _guard = hermit_run_guard();
+    record_timed_waits_as_native_and_replay_bitwise(
+        &["guest_usr1_spin"],
+        "spin done handler_ran=1\n",
+    );
+}
+
+/// Runs one row of `record_refuses_an_outside_signal_during_a_host_clock_wait`,
+/// recording into `data`, and returns a report of its failed checks, or `None`
+/// when every check holds.
+fn outside_signal_row(guest: &str, row: &OutsideSignalRow, data: &Path) -> Option<String> {
+    use std::sync::mpsc::RecvTimeoutError;
+
+    let OutsideSignalRow {
+        section,
+        sender,
+        signal,
+        pending_name,
+        spin,
+    } = *row;
+    let (code, sentence) = if spin {
+        (
+            "HERMIT_OUTSIDE_SIGNAL_DURING_RECORD",
+            "an outside signal was delivered during the recording; this recording would not \
+             replay faithfully",
+        )
+    } else {
+        (
+            "HERMIT_OUTSIDE_SIGNAL_DURING_HOST_WAIT",
+            "an outside signal arrived during a recorded host-clock wait; this recording would \
+             not replay faithfully",
+        )
+    };
+    let label = format!("{section} by {sender:?} of signal {signal}");
+    let data_arg = format!("--data-dir={}", data.display());
+    let args = [
+        "--log=info",
+        "record",
+        "start",
+        "--strict",
+        "--base-env=minimal",
+        data_arg.as_str(),
+        "--",
+        guest,
+        section,
+    ];
+    let mut command = hermit_command(&args);
+    command.env("HERMIT_EPOCH", detcore_model::config::CANONICAL_TEST_EPOCH);
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // Own process group, so `wait_bounded` and `abandon` reach every
+        // descendant with a negative pid rather than only the direct child.
+        .process_group(0)
+        .spawn()
+        .expect("failed to spawn hermit record");
+    let abandon = |child: &mut std::process::Child, problem: &str, log: &str| {
+        // SAFETY: signalling the process group this test created.
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+        let _ = child.kill();
+        let _ = child.wait();
+        let stdout = drain_bounded(child.stdout.take());
+        format!(
+            "{label}: {problem}\nstdout:\n{stdout}\nstderr:\n{}",
+            strip_ansi_sgr(log)
+        )
+    };
+
+    // Every stderr line, forwarded as it arrives, so that the test can wait
+    // for the HOSTWAIT line while Hermit runs. The reader keeps reading after
+    // the test stops listening, so Hermit never blocks on a full pipe.
+    let pipe = child.stderr.take().expect("piped stderr");
+    let (forward, lines) = std::sync::mpsc::channel::<String>();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(pipe);
+        let mut line = Vec::new();
+        while matches!(reader.read_until(b'\n', &mut line), Ok(read) if read > 0) {
+            let _ = forward.send(String::from_utf8_lossy(&line).into_owned());
+            line.clear();
+        }
+    });
+
+    // The scheduler logs `HOSTWAIT dtid <thread> Sleep #1 virtual deadline
+    // <time>` once it has filed the guest's first sleep as a host-clock wait
+    // (`file_host_wait`), which is later than the guest's `about to sleep`. A
+    // spinning guest writes `about to spin` to stderr just before its spin.
+    let mut log = String::new();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let parked = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match lines.recv_timeout(left) {
+            Ok(line) => {
+                let filed = if spin {
+                    line.contains("about to spin")
+                } else {
+                    line.contains("HOSTWAIT dtid") && line.contains("Sleep #1")
+                };
+                log.push_str(&line);
+                if filed {
+                    break Ok(());
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                break Err("the guest's sleep or spin was not announced within 60s");
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                break Err("hermit closed its stderr before the guest's sleep or spin");
+            }
+        }
+    };
+    if let Err(problem) = parked {
+        return Some(abandon(&mut child, problem, &log));
+    }
+
+    // The guest is parked in its sleep by now; a bounded poll only absorbs a
+    // `/proc` read that races an unrelated process's exit.
+    thread::sleep(Duration::from_millis(300));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let found = loop {
+        match timed_waits_guest_below(child.id() as i32, section) {
+            Ok(pid) => break Ok(pid),
+            Err(problem) if Instant::now() >= deadline => break Err(problem),
+            Err(_) => thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    let pid = match found {
+        Ok(pid) => pid,
+        Err(problem) => return Some(abandon(&mut child, &problem, &log)),
+    };
+
+    // SAFETY: signals the guest process found above, in this test's own
+    // process tree; neither call touches this process's memory.
+    let sent = unsafe {
+        match sender {
+            OutsideSender::Kill => libc::c_long::from(libc::kill(pid, signal)),
+            OutsideSender::Tgkill => libc::syscall(
+                libc::SYS_tgkill,
+                libc::c_long::from(pid),
+                libc::c_long::from(pid),
+                libc::c_long::from(signal),
+            ),
+        }
+    };
+    let send_error = std::io::Error::last_os_error();
+
+    let status = wait_bounded(&mut child, &label);
+    let stdout = drain_bounded(child.stdout.take());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match lines.recv_timeout(left) {
+            Ok(line) => log.push_str(&line),
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                log.push_str("<stderr drain timed out: a descendant still holds the write end>\n");
+                break;
+            }
+        }
+    }
+    let stderr = strip_ansi_sgr(&log);
+
+    // The signal's name and the wait are looked for only on the refusal's own
+    // lines: at --log=info the rest of stderr names the sleep in the HOSTWAIT
+    // line waited for above, and the signal wherever Detcore logs handling it.
+    let refusal = stderr
+        .lines()
+        .filter(|line| line.contains(code) || line.contains(sentence))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut failed = Vec::new();
+    let mut check = |holds: bool, what: String| {
+        if !holds {
+            failed.push(what);
+        }
+    };
+    check(
+        sent == 0,
+        format!("sending the signal returned {sent}: {send_error}"),
+    );
+    check(
+        status.code() == Some(HERMIT_POLICY_REFUSAL_EXIT),
+        format!("{status}, not the policy-refusal exit {HERMIT_POLICY_REFUSAL_EXIT}"),
+    );
+    check(
+        stderr.contains(code),
+        format!("stderr has no refusal code {code}"),
+    );
+    check(
+        stderr.contains(sentence),
+        format!("stderr has no refusal sentence {sentence:?}"),
+    );
+    // A container child that exits HERMIT_POLICY_REFUSAL_EXIT is a
+    // `PolicyRefusal` to the CLI (`classify_container_result`), which prints
+    // this class line before its error.
+    check(
+        stderr.contains("HERMIT_POLICY_REFUSAL class=policy-refusal"),
+        "stderr has no `HERMIT_POLICY_REFUSAL class=policy-refusal` line".to_string(),
+    );
+    check(
+        !stderr.contains("HERMIT_INTERNAL_FAILURE"),
+        "stderr reports an internal failure".to_string(),
+    );
+    check(
+        !stderr.contains("RECORDING COMPLETE!"),
+        "the recording completed".to_string(),
+    );
+    if !spin {
+        check(
+            stdout.contains("about to sleep"),
+            "the guest never announced its sleep".to_string(),
+        );
+    }
+    if let Some(name) = pending_name {
+        check(
+            refusal.contains(name),
+            format!("the refusal does not name {name}"),
+        );
+        if spin {
+            check(
+                refusal.contains("outside any recorded host-clock wait"),
+                "the refusal does not say the signal came outside any wait".to_string(),
+            );
+            check(
+                !stdout.contains("spin done"),
+                "the spin ended, so the signal was not refused at its delivery".to_string(),
+            );
+        } else {
+            check(
+                refusal.contains("Sleep"),
+                "the refusal does not name the Sleep wait".to_string(),
+            );
+            check(
+                !stdout.contains("sleep rc="),
+                "the sleep returned, so the signal was not refused while it was parked".to_string(),
+            );
+        }
+    }
+    if failed.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{label}:\n- {}\n{status}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        failed.join("\n- ")
+    ))
+}
+
+/// The one process below `root` that runs `section` of the timed-waits guest:
+/// comm `record_timed_wa`, its name cut to 15 bytes, and `section` among its
+/// arguments. Found by walking `/proc` down from `root`, as
+/// `sigint_instakill_reports_a_signal_death_not_a_policy_refusal` does, not by
+/// `pgrep -f`, whose pattern also matches the searching process itself.
+fn timed_waits_guest_below(root: i32, section: &str) -> Result<i32, String> {
+    let parents: Vec<(i32, i32)> = fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
+        .filter_map(|pid| {
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let parent = stat
+                .rsplit_once(')')?
+                .1
+                .split_whitespace()
+                .nth(1)?
+                .parse::<i32>()
+                .ok()?;
+            Some((pid, parent))
+        })
+        .collect();
+    let mut below = Vec::new();
+    let mut frontier = vec![root];
+    while let Some(parent) = frontier.pop() {
+        for &(pid, _) in parents.iter().filter(|&&(_, of)| of == parent) {
+            below.push(pid);
+            frontier.push(pid);
+        }
+    }
+    let matching: Vec<i32> = below
+        .iter()
+        .copied()
+        .filter(|pid| {
+            let read = |name: &str| fs::read(format!("/proc/{pid}/{name}")).unwrap_or_default();
+            read("comm").trim_ascii_end() == b"record_timed_wa"
+                && read("cmdline")
+                    .split(|&byte| byte == 0)
+                    .any(|arg| arg == section.as_bytes())
+        })
+        .collect();
+    match matching.as_slice() {
+        [pid] => Ok(*pid),
+        _ => Err(format!(
+            "expected one process with comm record_timed_wa running {section} below pid {root}, \
+             found {matching:?} among its descendants {below:?}"
+        )),
+    }
 }
 
 /// `select`'s timeout is read as Linux v7.1 reads it: `kern_select`
@@ -53947,6 +60524,810 @@ fn a_restart_code_under_a_filtered_tracer_is_resolved_or_refused_by_name() {
     );
 }
 
+/// What the release-barrier guest prints, on Linux and under Hermit.
+const RELEASE_BARRIER_HOLD_LINE: &str = "sigsuspend: -1 (Interrupted system call), handled: 1\n";
+
+/// Part of the INFO line the scheduler logs when the main thread's `tgkill`
+/// arms the waiting thread for the release barrier.
+const RELEASE_BARRIER_ARMED: &str = "armed signaled background thread";
+
+/// Part of the INFO line it logs when it releases that thread at its fixed
+/// point.
+const RELEASE_BARRIER_RELEASED: &str = "Reschedule signaled background dtid";
+
+/// The state letter, from `/proc/<pid>/task/<tid>/stat`, of the guest thread
+/// named `barrier-waiter` in the process whose command line is
+/// `command_line`, if there is one.
+fn release_barrier_waiter_state(command_line: &str) -> Option<char> {
+    for entry in fs::read_dir("/proc").ok()?.flatten() {
+        if entry.file_name().to_string_lossy().parse::<i32>().is_err()
+            || !fs::read(entry.path().join("cmdline"))
+                .is_ok_and(|line| line == command_line.as_bytes())
+        {
+            continue;
+        }
+        for task in fs::read_dir(entry.path().join("task")).ok()?.flatten() {
+            if fs::read_to_string(task.path().join("comm"))
+                .is_ok_and(|comm| comm.trim() == "barrier-waiter")
+            {
+                let stat = fs::read_to_string(task.path().join("stat")).ok()?;
+                return stat.rsplit_once(") ")?.1.chars().next();
+            }
+        }
+    }
+    None
+}
+
+/// One of the scheduler's release-barrier sample lines (`[step2] release
+/// barrier sample: dtid N unposted, waited_ms=W counted_ms=C sample=CLASS`,
+/// DEBUG). Each comes from a pass that found the waiting thread's
+/// continuation unposted, and states the barrier's wait on that pass, the
+/// thread's counted sleep, and the class of the thread's host task state that
+/// the pass read from `/proc/<pid>/task/<tid>/stat`.
+#[derive(Debug)]
+struct ReleaseBarrierSample {
+    waited_ms: u64,
+    counted_ms: u64,
+    class: String,
+}
+
+impl ReleaseBarrierSample {
+    /// Whether the read showed the thread runnable or in a stop, the two
+    /// classes an interval between which is not counted.
+    fn awake(&self) -> bool {
+        self.class == "Runnable" || self.class == "Stopped"
+    }
+}
+
+/// The release-barrier sample lines in `log`, in log order. Only whole lines
+/// count: the last line of a log Hermit is still writing may be cut short.
+fn release_barrier_samples(log: &str) -> Vec<ReleaseBarrierSample> {
+    let whole = log.rsplit_once('\n').map_or("", |(whole, _)| whole);
+    let field = |line: &str, name: &str| -> Option<String> {
+        Some(line.split_once(name)?.1.split(' ').next()?.to_owned())
+    };
+    whole
+        .lines()
+        .filter(|line| line.contains("release barrier sample: dtid "))
+        .filter_map(|line| {
+            Some(ReleaseBarrierSample {
+                waited_ms: field(line, "waited_ms=")?.parse().ok()?,
+                counted_ms: field(line, "counted_ms=")?.parse().ok()?,
+                class: field(line, "sample=")?,
+            })
+        })
+        .collect()
+}
+
+/// When a held run of the release-barrier guest lets the probe go.
+#[derive(Clone, Copy, Debug)]
+enum HoldUntil {
+    /// A barrier sample from a pass made while the continuation was held
+    /// reports a barrier wait at or past this, or Hermit exits first.
+    BarrierWait(Duration),
+    /// Hermit exits, as it does when the barrier refuses the run: no sample
+    /// lets the probe go, however late a pass logs one before refusing.
+    Exit,
+}
+
+/// When a held run of the release-barrier guest looks for the waiting
+/// thread's stop in `/proc`. Either way it first acknowledges the probe's
+/// hold, which the barrier's measured epoch waits for
+/// (`run_release_barrier_held`).
+#[derive(Clone, Copy, Debug)]
+enum Observer {
+    /// As soon as it has acknowledged the hold, every 20 ms.
+    Prompt,
+    /// Only once Hermit has exited, as a harness descheduled past a refusal
+    /// sees the run: the guest's tasks are gone, and the log Hermit wrote is
+    /// all that is left to read.
+    AfterExit,
+}
+
+/// The line the race probe prints when the waiting thread's continuation
+/// reaches `bg_post_call` and is held there: the probe's acknowledgement that
+/// it holds.
+const RELEASE_BARRIER_PROBE_HOLDING: &str = "race_probe: bg_post_call holding until";
+
+/// The line the race probe prints when it first keeps the release barrier
+/// from starting its measured epoch (`release_barrier_epoch=hold`).
+const RELEASE_BARRIER_EPOCH_GATED: &str = "race_probe: release_barrier_epoch holding until";
+
+/// What Hermit's own log, as it stood while the probe still held the
+/// continuation, shows of the hold. It survives Hermit's exit, so a refusal
+/// that ends the run before the harness looks cannot take it away.
+struct HeldWitness {
+    /// The probe's hold line.
+    hold: bool,
+    /// The scheduler's arm line.
+    armed: bool,
+    /// The scheduler's release line.
+    released: bool,
+    /// The probe's hold line comes before the first barrier sample line: the
+    /// barrier's measured epoch began only after the probe held.
+    hold_before_epoch: bool,
+    /// Every release-barrier sample line, in log order.
+    samples: Vec<ReleaseBarrierSample>,
+}
+
+impl HeldWitness {
+    fn of(held_log: &str) -> Self {
+        let first_sample = held_log.find("release barrier sample: dtid ");
+        let hold_at = held_log.find(RELEASE_BARRIER_PROBE_HOLDING);
+        Self {
+            hold: hold_at.is_some(),
+            armed: held_log.contains(RELEASE_BARRIER_ARMED),
+            released: held_log.contains(RELEASE_BARRIER_RELEASED),
+            hold_before_epoch: matches!(
+                (hold_at, first_sample),
+                (Some(hold), Some(sample)) if hold < sample
+            ),
+            samples: release_barrier_samples(held_log),
+        }
+    }
+
+    /// The hold the tests need, observed in Hermit's own record: the probe
+    /// held the continuation before the barrier's first sample, so the
+    /// measured epoch began after the hold (the harness opens the epoch's
+    /// gate only once it has read the probe's hold line); the thread was
+    /// armed and not released; and the scheduler's own reads of the thread's
+    /// task state, one per sample, saw it in a stop at least once and never
+    /// asleep, and counted no sleep.
+    fn holds(&self) -> bool {
+        self.hold
+            && self.armed
+            && !self.released
+            && self.hold_before_epoch
+            && !self.samples.is_empty()
+            && self
+                .samples
+                .iter()
+                .all(|sample| sample.awake() && sample.counted_ms == 0)
+            && self.samples.iter().any(|sample| sample.class == "Stopped")
+    }
+}
+
+/// What a held run of the release-barrier guest showed.
+struct ReleaseBarrierHold {
+    output: Output,
+    log: String,
+    /// The barrier wait, in milliseconds, of the sample line that let the
+    /// probe go (`HoldUntil::BarrierWait`): the first at or past the target
+    /// while the continuation was held. `None` when no sample did.
+    acknowledged: Option<u64>,
+    /// Hermit exited while the probe still held the continuation.
+    exited_while_held: bool,
+    /// The harness read the probe's hold line and the arm line while Hermit
+    /// ran, and only then opened the barrier's epoch gate.
+    epoch_opened_after_hold: bool,
+    /// The harness itself saw, while Hermit ran, the probe's hold, the arm
+    /// line, no release line and the waiting thread in state `t` in `/proc`.
+    live_stop: bool,
+    /// Hermit's log up to the release of the probe.
+    witness: HeldWitness,
+}
+
+/// Runs the release-barrier guest under `hermit --log debug run --strict
+/// OPTIONS`, with the waiting thread's continuation held at the
+/// `bg_post_call` race probe, which comes before the continuation is posted,
+/// so every barrier pass while it holds finds the continuation unposted.
+///
+/// The barrier's measured epoch starts only after a causal acknowledgement of
+/// the hold. The run also holds the probe `release_barrier_epoch`, which
+/// keeps the barrier from starting its epoch (its first sample and the
+/// backstop's clock) until its release file exists. The harness makes that
+/// file only once it has read the probe's hold line and the arm line in
+/// Hermit's log, while Hermit runs. However late the waiting thread or the
+/// tracer reaches the hold, then, no part of the measured interval passes
+/// before it: a slow arrival delays the epoch, and cannot use up a short
+/// backstop before the hold exists.
+///
+/// The harness then looks for the waiting thread in a ptrace stop (`t`) in
+/// `/proc` (`ReleaseBarrierHold::live_stop`): a `Observer::Prompt` harness at
+/// once, every 20 ms, which a refusal can still outrun; an
+/// `Observer::AfterExit` harness only after Hermit has exited, when nothing
+/// is left to see. Either way it keeps the log as it stood when it let the
+/// probe go, Hermit's own durable record of the hold and of every barrier
+/// sample (`ReleaseBarrierHold::witness`). Once a prompt harness has seen the
+/// stop itself, it keeps holding until `until`: under
+/// `HoldUntil::BarrierWait(target)`, until the scheduler logs a
+/// release-barrier sample whose barrier wait is at least `target`, which shows
+/// a barrier evaluation past the target, on the scheduler's own clock from
+/// its first pass, made while the continuation was still held, or until
+/// Hermit exits; under `HoldUntil::Exit`, until Hermit exits, as a barrier
+/// that refuses the run does. Only then is the probe released. Each bound
+/// fails closed, and is generous for a loaded host: 120 s to acknowledge the
+/// hold, 300 s for Hermit to exit before a late observer looks, 120 s for a
+/// prompt one to see the stop, the target (if any) plus 300 s for the
+/// acknowledgement or the exit, and 300 s for Hermit to exit after the
+/// release; past any of them Hermit is killed and the test fails.
+fn run_release_barrier_held(
+    name: &str,
+    options: &[&str],
+    until: HoldUntil,
+    observer: Observer,
+) -> ReleaseBarrierHold {
+    struct ReleaseOnDrop(PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::write(&self.0, b"");
+        }
+    }
+    let guest = release_barrier_hold_guest().to_str().unwrap().to_owned();
+    let scratch = process_build_root("release-barrier-hold").join(name);
+    let _ = fs::remove_dir_all(&scratch);
+    let hold_dir = scratch.join("hold");
+    fs::create_dir_all(&hold_dir).expect("failed to create the hold directory");
+    let log_path = scratch.join("hermit.log");
+    let release = ReleaseOnDrop(hold_dir.join("bg_post_call"));
+    let epoch_gate = hold_dir.join("release_barrier_epoch");
+    let mut args = vec!["--log", "debug", "run", "--strict"];
+    args.extend_from_slice(options);
+    args.extend(["--", guest.as_str()]);
+    // The log goes to a file: a pipe nobody reads while the test waits would
+    // fill and stop Hermit. The guest prints one short line.
+    let mut child = hermit_command(&args)
+        .env(
+            "HERMIT_RACE_PROBE",
+            "bg_post_call=hold,release_barrier_epoch=hold",
+        )
+        .env("HERMIT_RACE_PROBE_HOLD_DIR", &hold_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(fs::File::create(&log_path).expect("create the log file"))
+        .spawn()
+        .expect("failed to start hermit");
+    let running = |child: &mut std::process::Child| {
+        child.try_wait().expect("failed to poll hermit").is_none()
+    };
+    // Acknowledge the hold: open the epoch's gate only once the probe holds.
+    let mut timed_out = false;
+    let mut epoch_opened_after_hold = false;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while running(&mut child) {
+        let log = fs::read_to_string(&log_path).unwrap_or_default();
+        if log.contains(RELEASE_BARRIER_PROBE_HOLDING) && log.contains(RELEASE_BARRIER_ARMED) {
+            fs::write(&epoch_gate, b"").expect("failed to open the epoch gate");
+            epoch_opened_after_hold = true;
+            break;
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    if let Observer::AfterExit = observer {
+        let deadline = Instant::now() + Duration::from_secs(300);
+        while !timed_out && running(&mut child) {
+            if Instant::now() >= deadline {
+                timed_out = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let command_line = format!("{guest}\0");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut live_stop = false;
+    while !timed_out {
+        let witness = HeldWitness::of(&fs::read_to_string(&log_path).unwrap_or_default());
+        live_stop = witness.hold
+            && witness.armed
+            && !witness.released
+            && release_barrier_waiter_state(&command_line) == Some('t');
+        if live_stop || !running(&mut child) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let (target_ms, bound) = match until {
+        HoldUntil::BarrierWait(target) => (
+            Some(u64::try_from(target.as_millis()).expect("a short target")),
+            target + Duration::from_secs(300),
+        ),
+        HoldUntil::Exit => (None, Duration::from_secs(300)),
+    };
+    let mut acknowledged = None;
+    if live_stop {
+        let deadline = Instant::now() + bound;
+        while acknowledged.is_none() && running(&mut child) {
+            if Instant::now() >= deadline {
+                timed_out = true;
+                break;
+            }
+            if let Some(target_ms) = target_ms {
+                let log = fs::read_to_string(&log_path).unwrap_or_default();
+                acknowledged = release_barrier_samples(&log)
+                    .into_iter()
+                    .map(|sample| sample.waited_ms)
+                    .find(|waited| *waited >= target_ms);
+            }
+            if acknowledged.is_none() {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    let exited_while_held = !timed_out && acknowledged.is_none() && !running(&mut child);
+    let witness = HeldWitness::of(&fs::read_to_string(&log_path).unwrap_or_default());
+    drop(release);
+    // Open the gate too, so that a run whose hold never came is not left
+    // waiting on it.
+    let _ = fs::write(&epoch_gate, b"");
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while Instant::now() < deadline && running(&mut child) {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let killed = running(&mut child);
+    if killed {
+        let _ = child.kill();
+    }
+    let output = child.wait_with_output().expect("wait for hermit");
+    let log = fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(
+        !timed_out && !killed,
+        "{args:?}: with a {observer:?} observer, held until {until:?}, but it did not come within \
+         its outer bound ({:?}):\n{log}",
+        output.status
+    );
+    let classes: Vec<&str> = witness
+        .samples
+        .iter()
+        .map(|sample| sample.class.as_str())
+        .collect();
+    eprintln!(
+        "{name}: {observer:?} observer; epoch gate opened after the probe's hold: {}; epoch gate \
+         engaged: {}; the harness itself {} the hold, the arm line, no release line and the \
+         waiting thread in state t; Hermit's log while held: hold {}, arm {}, release {}, hold \
+         before the first sample {}, {} barrier samples (first at waited_ms={:?}, last at \
+         waited_ms={:?}, classes {:?}, largest counted_ms {:?}); released on {}",
+        epoch_opened_after_hold,
+        log.contains(RELEASE_BARRIER_EPOCH_GATED),
+        if live_stop { "saw" } else { "did not see" },
+        witness.hold,
+        witness.armed,
+        witness.released,
+        witness.hold_before_epoch,
+        witness.samples.len(),
+        witness.samples.first().map(|sample| sample.waited_ms),
+        witness.samples.last().map(|sample| sample.waited_ms),
+        classes.iter().collect::<BTreeSet<_>>(),
+        witness.samples.iter().map(|sample| sample.counted_ms).max(),
+        match acknowledged {
+            Some(waited) => format!("a held barrier sample at waited_ms={waited}"),
+            None => format!("Hermit's exit ({:?})", output.status),
+        }
+    );
+    ReleaseBarrierHold {
+        output,
+        log,
+        acknowledged,
+        exited_while_held,
+        epoch_opened_after_hold,
+        live_stop,
+        witness,
+    }
+}
+
+/// The release barrier's valve does not count a thread the tracer holds in a
+/// stop. The guest's waiting thread is armed for the release barrier by its
+/// sibling's `tgkill`, and the `bg_post_call` race probe holds its
+/// continuation, with the thread in a ptrace stop, until a barrier pass has
+/// seen the barrier wait 3 s, three times `--release-barrier-sleep-limit=1s`:
+/// every barrier sample while held counts no sleep, the run is not refused,
+/// and it prints what it prints unheld. The unheld run, the reference, is
+/// verified at strict parity.
+#[test]
+fn the_release_barrier_valve_does_not_count_a_thread_held_in_a_stop() {
+    let _guard = hermit_run_guard();
+    let guest = release_barrier_hold_guest().to_str().unwrap().to_owned();
+    let args = [
+        "run",
+        "--strict",
+        "--verify",
+        "--verify-strict",
+        "--",
+        guest.as_str(),
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_eq!(stdout(&output), RELEASE_BARRIER_HOLD_LINE, "{args:?}");
+    assert!(
+        stderr(&output).contains("Success: deterministic. Determinism verified."),
+        "{args:?}: verification failed:\n{}",
+        stderr(&output)
+    );
+
+    let held = run_release_barrier_held(
+        "stopped-past-the-sleep-limit",
+        &["--release-barrier-sleep-limit=1s"],
+        HoldUntil::BarrierWait(Duration::from_secs(3)),
+        Observer::Prompt,
+    );
+    let log = &held.log;
+    // Nothing ends this run while the probe holds (its backstop is the
+    // default 600 s), so the harness's own sight of the stop is required
+    // beside Hermit's record of it.
+    assert!(held.epoch_opened_after_hold, "{log}");
+    assert!(held.live_stop, "{log}");
+    assert!(held.witness.holds(), "{:?}\n{log}", held.witness.samples);
+    assert!(held.acknowledged.is_some(), "{log}");
+    assert!(
+        held.output.status.success(),
+        "{:?}\n{log}",
+        held.output.status
+    );
+    assert_eq!(stdout(&held.output), RELEASE_BARRIER_HOLD_LINE, "{log}");
+    assert!(!log.contains("extio-valve-"), "{log}");
+    assert_eq!(log.matches(RELEASE_BARRIER_RELEASED).count(), 1, "{log}");
+}
+
+/// Asserts that a held run of the release-barrier guest was refused by the
+/// backstop while the continuation was still held: Hermit exited before the
+/// probe was let go, so the refusal cannot come from a release (a pass on a
+/// loaded host may log a late sample just before it refuses); exit 122,
+/// `extio-valve-backstop` with the backstop's counter at 1 and the sleep
+/// counter at 0, the arm never released, and no guest output. The barrier's
+/// measured epoch began only after the harness had read the probe's hold
+/// line, and Hermit's own log, which a refusal that ends the run before the
+/// harness looks cannot take away, witnesses the hold, with the hold line
+/// before the first barrier sample.
+fn assert_refused_by_the_backstop_while_held(held: &ReleaseBarrierHold) {
+    let log = &held.log;
+    assert!(held.epoch_opened_after_hold, "{log}");
+    assert!(held.witness.holds(), "{:?}\n{log}", held.witness.samples);
+    assert!(held.exited_while_held, "{log}");
+    assert_eq!(held.acknowledged, None, "{log}");
+    assert_eq!(
+        held.output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "{:?}\n{log}",
+        held.output.status
+    );
+    assert!(
+        log.contains("hermit refused to continue the run (extio-valve-backstop)")
+            && log
+                .contains("release-barrier refusals: extio-valve-sleep 0, extio-valve-backstop 1"),
+        "{log}"
+    );
+    assert!(!log.contains(RELEASE_BARRIER_RELEASED), "{log}");
+    assert!(stdout(&held.output).is_empty(), "{}", stdout(&held.output));
+}
+
+/// The release barrier's backstop is wall time from the barrier's first pass,
+/// whatever the armed thread's state: held in a stop under
+/// `--release-barrier-sleep-limit=1s --release-barrier-backstop=10s`, the run
+/// is refused as `extio-valve-backstop`, not `extio-valve-sleep`, while the
+/// continuation is still held (`assert_refused_by_the_backstop_while_held`).
+/// The backstop's clock starts only once the harness has acknowledged the
+/// probe's hold, so a slow arrival at the hold cannot use it up. Whether the
+/// harness then also sees the stop itself before the refusal ends the run
+/// does not matter, as Hermit's log witnesses the hold; the 10 s leave a
+/// prompt harness a wide margin to see it, which it reports.
+#[test]
+fn the_release_barrier_backstop_refuses_a_thread_held_in_a_stop() {
+    let _guard = hermit_run_guard();
+    let held = run_release_barrier_held(
+        "stopped-past-the-backstop",
+        &[
+            "--release-barrier-sleep-limit=1s",
+            "--release-barrier-backstop=10s",
+        ],
+        HoldUntil::Exit,
+        Observer::Prompt,
+    );
+    assert_refused_by_the_backstop_while_held(&held);
+}
+
+/// A harness that looks for the stop only after the backstop has refused
+/// the run, as one descheduled for longer than the backstop would, still has
+/// its witness: Hermit's log records the hold and every barrier sample.
+/// Under `--release-barrier-sleep-limit=1s --release-barrier-backstop=10s`,
+/// the backstop of the prompt test, the harness acknowledges the hold (the
+/// epoch waits for that) and then first looks once Hermit has exited, when
+/// the guest's tasks are gone; it sees no stop itself, which shows the delay
+/// happened, and the run is refused by the backstop while held exactly as
+/// for a prompt harness.
+#[test]
+fn the_release_barrier_backstop_refusal_is_witnessed_by_a_harness_that_looks_after_it() {
+    let _guard = hermit_run_guard();
+    let held = run_release_barrier_held(
+        "stopped-past-the-backstop-seen-late",
+        &[
+            "--release-barrier-sleep-limit=1s",
+            "--release-barrier-backstop=10s",
+        ],
+        HoldUntil::Exit,
+        Observer::AfterExit,
+    );
+    assert!(!held.live_stop, "{}", held.log);
+    assert_refused_by_the_backstop_while_held(&held);
+}
+
+/// The release barrier starts no measured epoch while its gate is shut, so a
+/// continuation that arrives late uses up no backstop. The waiting thread's
+/// continuation is held at the `bg_post_call` race probe, and the barrier's
+/// epoch gate (`release_barrier_epoch=hold`) is never opened. The harness
+/// lets the continuation go only once Hermit's log shows the arm, the
+/// probe's hold and the gate engaged: the gate's holding line, which a
+/// barrier pass prints when it finds the thread unposted and would otherwise
+/// start the epoch. It then holds 3 s more, past the run's
+/// `--release-barrier-backstop=2s`, so that without the gate the backstop
+/// would have refused the run while the continuation was held. That order is
+/// causal: a slower host only lengthens the hold. With the gate, no barrier
+/// sample is taken and nothing is refused: when the continuation posts, the
+/// barrier releases the thread at its fixed point and the run prints what it
+/// prints unheld. Each wait fails closed and is generous for a loaded host:
+/// 120 s for the gate to engage with the continuation held, and 300 s for
+/// Hermit to exit after the release; past either, Hermit is killed and the
+/// test fails.
+#[test]
+fn a_late_continuation_starts_no_release_barrier_epoch_before_its_hold_is_acknowledged() {
+    let _guard = hermit_run_guard();
+    let guest = release_barrier_hold_guest().to_str().unwrap().to_owned();
+    let scratch = process_build_root("release-barrier-hold").join("late-arrival-unacknowledged");
+    let _ = fs::remove_dir_all(&scratch);
+    let hold_dir = scratch.join("hold");
+    fs::create_dir_all(&hold_dir).expect("failed to create the hold directory");
+    let log_path = scratch.join("hermit.log");
+    let args = [
+        "--log",
+        "debug",
+        "run",
+        "--strict",
+        "--release-barrier-sleep-limit=1s",
+        "--release-barrier-backstop=2s",
+        "--",
+        guest.as_str(),
+    ];
+    // The log goes to a file, as in `run_release_barrier_held`.
+    let mut child = hermit_command(&args)
+        .env(
+            "HERMIT_RACE_PROBE",
+            "bg_post_call=hold,release_barrier_epoch=hold",
+        )
+        .env("HERMIT_RACE_PROBE_HOLD_DIR", &hold_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(fs::File::create(&log_path).expect("create the log file"))
+        .spawn()
+        .expect("failed to start hermit");
+    let running = |child: &mut std::process::Child| {
+        child.try_wait().expect("failed to poll hermit").is_none()
+    };
+    // Nothing below fails the test before Hermit has exited or been killed:
+    // a held continuation behind a shut gate has no bound of its own.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut engaged = false;
+    while running(&mut child) {
+        let log = fs::read_to_string(&log_path).unwrap_or_default();
+        if log.contains(RELEASE_BARRIER_ARMED)
+            && log.contains(RELEASE_BARRIER_PROBE_HOLDING)
+            && log.contains(RELEASE_BARRIER_EPOCH_GATED)
+        {
+            engaged = true;
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    if engaged {
+        // Past the 2 s backstop, counted from the engagement, which comes no
+        // later than the pass that would otherwise have started the epoch.
+        thread::sleep(Duration::from_secs(3));
+    }
+    let held_through = engaged && running(&mut child);
+    let held_log = fs::read_to_string(&log_path).unwrap_or_default();
+    let let_go = fs::write(hold_dir.join("bg_post_call"), b"");
+    if !engaged || let_go.is_err() {
+        // Open the gate too, so that a run that never engaged is not left
+        // waiting on it.
+        let _ = fs::write(hold_dir.join("release_barrier_epoch"), b"");
+    }
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while Instant::now() < deadline && running(&mut child) {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let killed = running(&mut child);
+    if killed {
+        let _ = child.kill();
+    }
+    let output = child.wait_with_output().expect("wait for hermit");
+    let log = fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(
+        engaged,
+        "{args:?}: the gate did not engage with the continuation held within 120 s ({:?}):\n{log}",
+        output.status
+    );
+    let_go.expect("failed to let the continuation go");
+    assert!(
+        !killed,
+        "{args:?}: Hermit did not exit within 300 s of the release:\n{log}"
+    );
+    assert!(
+        held_through,
+        "Hermit exited while the continuation was held:\n{log}"
+    );
+    assert!(release_barrier_samples(&held_log).is_empty(), "{held_log}");
+    assert!(!held_log.contains(RELEASE_BARRIER_RELEASED), "{held_log}");
+    assert!(
+        output.status.success(),
+        "{args:?}: {:?}\n{log}",
+        output.status
+    );
+    assert_eq!(stdout(&output), RELEASE_BARRIER_HOLD_LINE, "{log}");
+    assert!(release_barrier_samples(&log).is_empty(), "{log}");
+    assert!(!log.contains("extio-valve-"), "{log}");
+    assert_eq!(log.matches(RELEASE_BARRIER_RELEASED).count(), 1, "{log}");
+    eprintln!(
+        "late arrival: the gate engaged with the continuation held, which was let go 3 s after; \
+         Hermit's log while held: {} barrier samples, release {}; after: {} barrier samples, {} \
+         release lines, exit {:?}",
+        release_barrier_samples(&held_log).len(),
+        held_log.contains(RELEASE_BARRIER_RELEASED),
+        release_barrier_samples(&log).len(),
+        log.matches(RELEASE_BARRIER_RELEASED).count(),
+        output.status
+    );
+}
+
+/// The release barrier's epoch gate (`release_barrier_epoch`) holds both of
+/// the barrier's limits off while it is shut, so Hermit starts a guest under
+/// it only as a hold a test can release: `hold` or `hold-each`, with
+/// `HERMIT_RACE_PROBE_HOLD_DIR` naming an existing directory. Inherited by a
+/// normal `hermit run` in any other form (the bare point, a hold without the
+/// directory or with one that does not exist, a wait without or with the
+/// directory, and a later item for the gate that is not a hold), the run is
+/// refused by name before the guest starts: exit 125 (`class=cli-error`, a
+/// configuration error, as a bad release-barrier limit is), the gate and the
+/// reason named, and nothing on stdout. A valid hold is accepted, and the run
+/// goes on (its release already made, so the gate would be open). Every
+/// setting is run and judged, and the test fails naming each that went wrong.
+/// None holds `bg_post_call` or leaves the gate without its release, so a
+/// Hermit that does not refuse one runs the guest to its end instead of
+/// waiting.
+#[test]
+fn the_release_barrier_epoch_gate_refuses_a_run_without_a_hold_its_test_can_release() {
+    let _guard = hermit_run_guard();
+    let scratch = process_build_root("release-barrier-epoch-gate");
+    let _ = fs::remove_dir_all(&scratch);
+    let hold_dir = scratch.join("hold");
+    fs::create_dir_all(&hold_dir).expect("failed to create the hold directory");
+    let missing = scratch.join("missing");
+    let run = |setting: &str, dir: Option<&Path>| {
+        let mut command = hermit_command(&["run", "--", "/bin/echo", "guest-ran"]);
+        command
+            .env("HERMIT_RACE_PROBE", setting)
+            .env_remove("HERMIT_RACE_PROBE_HOLD_DIR")
+            .stdin(Stdio::null());
+        if let Some(dir) = dir {
+            command.env("HERMIT_RACE_PROBE_HOLD_DIR", dir);
+        }
+        hermit_test::hermit_output(
+            &format!("hermit run under HERMIT_RACE_PROBE={setting} with hold directory {dir:?}"),
+            &mut command,
+        )
+    };
+    let prefix =
+        "race_probe: HERMIT_RACE_PROBE sets the gate release_barrier_epoch, and is refused: ";
+    let not_a_hold =
+        "is not a hold (hold or hold-each), the only setting the gate release_barrier_epoch takes";
+    let not_a_directory = format!(
+        "HERMIT_RACE_PROBE_HOLD_DIR={} is not a directory: ",
+        missing.display()
+    );
+    let mut problems = Vec::new();
+    let mut refusals = 0;
+    for (setting, dir, reason) in [
+        (
+            "release_barrier_epoch",
+            None,
+            "\"release_barrier_epoch\" is not point=LO[-HI][@P]",
+        ),
+        (
+            "release_barrier_epoch=hold",
+            None,
+            "HERMIT_RACE_PROBE_HOLD_DIR is not set",
+        ),
+        ("release_barrier_epoch=0", None, not_a_hold),
+        (
+            "release_barrier_epoch=10",
+            Some(hold_dir.as_path()),
+            not_a_hold,
+        ),
+        (
+            "release_barrier_epoch=hold",
+            Some(missing.as_path()),
+            not_a_directory.as_str(),
+        ),
+        (
+            "bg_pre_call=1,release_barrier_epoch=hold,release_barrier_epoch=5",
+            Some(hold_dir.as_path()),
+            not_a_hold,
+        ),
+    ] {
+        let output = run(setting, dir);
+        let stderr = stderr(&output);
+        let refused = output.status.code() == Some(HERMIT_INTERNAL_FAILURE_EXIT)
+            && stderr.contains("HERMIT_INTERNAL_FAILURE class=cli-error")
+            && stderr
+                .lines()
+                .any(|line| line.contains(prefix) && line.contains(reason))
+            && stdout(&output).is_empty();
+        if refused {
+            refusals += 1;
+        } else {
+            problems.push(format!(
+                "HERMIT_RACE_PROBE={setting} with hold directory {dir:?} was not refused by \
+                 name before the guest started ({reason}): {:?}, stdout {:?}\n{stderr}",
+                output.status,
+                stdout(&output)
+            ));
+        }
+    }
+    fs::write(hold_dir.join("release_barrier_epoch"), b"").expect("failed to make the release");
+    let mut accepted = 0;
+    for setting in [
+        "release_barrier_epoch=hold",
+        "release_barrier_epoch=hold-each",
+    ] {
+        let output = run(setting, Some(&hold_dir));
+        let stderr = stderr(&output);
+        if output.status.success() && stdout(&output) == "guest-ran\n" && !stderr.contains(prefix) {
+            accepted += 1;
+        } else {
+            problems.push(format!(
+                "HERMIT_RACE_PROBE={setting} with an existing hold directory was not accepted: \
+                 {:?}, stdout {:?}\n{stderr}",
+                output.status,
+                stdout(&output)
+            ));
+        }
+    }
+    eprintln!("release_barrier_epoch settings: {refusals} refused by name, {accepted} accepted");
+    assert!(problems.is_empty(), "{}", problems.join("\n\n"));
+}
+
+/// The release barrier no longer refuses a correct run after 30 s of wall
+/// time: with the default limits, the guest's waiting thread is held in a
+/// ptrace stop until a barrier pass has seen the barrier wait 31 s, and the run
+/// completes and prints what it prints unheld. Before the sampled sleep
+/// limit, the barrier refused this run with exit 122 at 30 s, while the
+/// continuation was still held. It measures a wall-clock failure-policy
+/// boundary, not performance, so it runs only in the super tier, in the
+/// validation graph's `super.release_barrier_held_past_thirty_seconds` node,
+/// which selects it by exact name.
+#[test]
+#[ignore = "slow: holds a guest thread in a ptrace stop for 31 seconds of wall time"]
+fn the_release_barrier_valve_lets_a_thread_held_in_a_stop_past_thirty_seconds() {
+    let _guard = hermit_run_guard();
+    let held = run_release_barrier_held(
+        "stopped-past-thirty-seconds",
+        &[],
+        HoldUntil::BarrierWait(Duration::from_secs(31)),
+        Observer::Prompt,
+    );
+    let log = &held.log;
+    assert!(
+        held.output.status.success(),
+        "{:?}\n{log}",
+        held.output.status
+    );
+    assert!(held.epoch_opened_after_hold, "{log}");
+    assert!(held.live_stop, "{log}");
+    assert!(held.witness.holds(), "{:?}\n{log}", held.witness.samples);
+    assert!(held.acknowledged.is_some(), "{log}");
+    assert_eq!(stdout(&held.output), RELEASE_BARRIER_HOLD_LINE, "{log}");
+    assert!(!log.contains("hermit refused to continue the run"), "{log}");
+    assert_eq!(log.matches(RELEASE_BARRIER_RELEASED).count(), 1, "{log}");
+}
+
 /// Realtime signals (32 to 64) reach the guest under ptrace and verify at
 /// bitwise parity: sigqueue values and SI_QUEUE, the order Linux runs the
 /// handlers of queued realtime signals in, a SIGRTMIN+1 that wakes a
@@ -55559,7 +62940,7 @@ fn the_4505_signal_guests_get_past_their_handlers_under_record() {
     };
     let mut metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
-    assert_eq!(metadata["version"], 0x1aa, "RECORD_VERSION moved");
+    assert_eq!(metadata["version"], 0x1bc, "RECORD_VERSION moved");
     metadata["version"] = serde_json::json!(0x17f);
     // Drop the current recorder's CPU profile fields, so the era check does not fire first.
     if let Some(document) = metadata.as_object_mut() {
@@ -57040,6 +64421,328 @@ fn proc_cpu_times_agree_with_every_cpu_time_view() {
     assert_eq!(report["bitwise_parity"], true, "{report}");
 }
 
+/// A task's start time in /proc/<pid>/stat (field 22) agrees with the other
+/// views of boot-relative time a guest has (tests/c/proc_stat_starttime.c):
+/// it is above 0 and fixed for the process's life; the start time of the
+/// process, a forked child and a thread is no later than /proc/uptime read
+/// after it, to the centisecond; btime * HZ plus the child's start time is
+/// the child's creation in CLOCK_REALTIME ticks, within the parent's clock
+/// reads just before and just after fork; a child starts no earlier than its
+/// parent and a thread no earlier than its process, and the parent reads the
+/// child's start time the child read; the parent's /proc/self/stat, opened
+/// before the fork and read first by the child, shows the parent's start
+/// time, as Linux resolves `self` at the open; /proc/uptime advances by a
+/// sleep's ticks; and the stat the kernel opens through a symbolic link or a
+/// `..` spelling shows the same start time as /proc/self/stat. The guest
+/// prints only whether each of 15 checks held, natively and under Hermit, and
+/// the two outputs must be equal.
+///
+/// Natively the creation check allows the sum to be up to HZ ticks below the
+/// fork window: Linux's btime is the boot instant's whole seconds. Under
+/// Hermit the virtual boot instant is a whole second (the canonical epoch,
+/// passed explicitly, less the 120-second uptime offset), so the `values`
+/// run, which prints every reading and must repeat bit for bit under
+/// `--verify --verify-strict`, also requires the sum within the fork window
+/// to the tick, with no allowance.
+#[test]
+fn proc_stat_start_time_agrees_with_uptime_btime_and_fork_order() {
+    let guest = futex_c_guest(&PROC_STAT_STARTTIME_GUEST, "proc_stat_starttime")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let native = Command::new(&guest).output().unwrap();
+    assert!(native.status.success(), "{native:?}");
+    let native = String::from_utf8(native.stdout).unwrap();
+    assert_eq!(native.lines().count(), 16, "{native}");
+    assert!(
+        native.ends_with("proc_stat_starttime: 15 checks, 0 failed\n") && !native.contains("NO"),
+        "{native}"
+    );
+    let args = [
+        "run",
+        "--strict",
+        detcore_model::config::CANONICAL_TEST_EPOCH_ARG,
+        "--base-env=minimal",
+        "--",
+        guest.as_str(),
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_eq!(stdout(&output), native);
+
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let verdict = directory.path().join("verify.json");
+    let args = [
+        "run",
+        "--strict",
+        detcore_model::config::CANONICAL_TEST_EPOCH_ARG,
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        verdict.to_str().unwrap(),
+        "--base-env=minimal",
+        "--",
+        guest.as_str(),
+        "values",
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    let values = stdout(&output);
+    assert!(
+        values.contains("btime * HZ + child start time is its creation to the tick: yes\n")
+            && values.contains("value child-start ")
+            && values.ends_with("proc_stat_starttime: 16 checks, 0 failed\n")
+            && !values.contains("NO"),
+        "{values}"
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(&verdict).expect("failed to read the verdict"))
+            .expect("the verdict must be JSON");
+    assert_eq!(report["bitwise_parity"], true, "{report}");
+    for side in ["left", "right"] {
+        assert!(
+            report["compared_log_messages"][side]
+                .as_u64()
+                .is_some_and(|count| count > 0),
+            "no INFO messages compared on the {side}: {report}"
+        );
+    }
+}
+
+/// In a nested PID namespace, where the kernel serves a task's own `stat`,
+/// the file shows the task's own start time
+/// (tests/c/proc_stat_starttime.c, `nested` mode): a `clone(CLONE_NEWPID)`
+/// child (pid 1 of its namespace) reads its `/proc/self/stat`, its thread
+/// (pid 2 there) its `/proc/thread-self/stat`, and its child (pid 3 there, a
+/// number the container gives another task) its `/proc/self/stat`; the
+/// init's parent reads the init's and the thread's by the container's
+/// numbers. Each task starts a quarter second after the one before, and the
+/// child between the init's /proc/uptime reads around its fork. A stat file
+/// one task opened and another reads first shows the opener, as Linux
+/// resolves `self` and `thread-self` at the open: the init's unread
+/// `/proc/self/stat` read first by its child (its start, and the pid and
+/// parent the init's own read shows), and the thread's unread
+/// `/proc/thread-self/stat` read first by the init. So does a `stat` opened
+/// below a directory another task opened, whose task Linux fixed at that
+/// directory's open: below the init's `/proc/self` and `/proc/<pid>` by the
+/// child, below the thread's `/proc/thread-self` by the init. And the parent
+/// a stat shows is its task's parent when it is read: a process the init
+/// adopted after it opened its `/proc/self/stat` and `/proc/thread-self/stat`
+/// shows the init in each, to its own first read and to its child's. The
+/// guest prints only whether each of 18 checks held, natively as root in a
+/// user namespace
+/// (`unshare --user --map-root-user`; Hermit's guests are root in theirs) and
+/// under Hermit, and the two outputs must be equal; its `values` run must
+/// repeat bit for bit under `--verify --verify-strict`. Before the stat
+/// Detcore did not render named its task by Detcore's own identity, it named
+/// it by the namespace's numbers: the init read 0 (the start of Hermit's own
+/// init, pid 1 of the container), the thread 0, and the child the start of
+/// the container's task 3, and 5 checks failed. Before `/proc/self/stat`
+/// bound its opener at the open, the child's first read of the init's showed
+/// the child's own start, and 1 check failed. Before the opener's pid and
+/// parent were bound too, and a `/proc/self` or `/proc/thread-self` directory
+/// carried the task its open named, the inherited read showed the child's pid
+/// and parent, and a `stat` below either directory the task opening it, and 3
+/// checks failed. Before field 4 was the bound task's parent at the read, the
+/// adopted process's first reads, of both files, showed the parent that had
+/// exited, and 4 checks failed.
+#[test]
+fn proc_stat_start_time_in_a_nested_pid_namespace_is_the_tasks_own() {
+    let guest = futex_c_guest(&PROC_STAT_STARTTIME_GUEST, "proc_stat_starttime")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let native = Command::new("unshare")
+        .args(["--user", "--map-root-user"])
+        .arg(&guest)
+        .arg("nested")
+        .output()
+        .expect("run proc_stat_starttime nested natively");
+    assert!(native.status.success(), "{native:?}");
+    let native = String::from_utf8(native.stdout).unwrap();
+    assert_eq!(native.lines().count(), 19, "{native}");
+    assert!(
+        native.ends_with("proc_stat_starttime nested: 18 checks, 0 failed\n")
+            && !native.contains("NO"),
+        "{native}"
+    );
+    let args = [
+        "run",
+        "--strict",
+        detcore_model::config::CANONICAL_TEST_EPOCH_ARG,
+        "--base-env=minimal",
+        "--",
+        guest.as_str(),
+        "nested",
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_eq!(stdout(&output), native);
+
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let verdict = directory.path().join("verify.json");
+    let args = [
+        "run",
+        "--strict",
+        detcore_model::config::CANONICAL_TEST_EPOCH_ARG,
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        verdict.to_str().unwrap(),
+        "--base-env=minimal",
+        "--",
+        guest.as_str(),
+        "nested",
+        "values",
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    let values = stdout(&output);
+    assert!(
+        values.contains("value nested-child-start-read-by-itself ")
+            && values.contains(
+                "nested child's first read of the init's unread /proc/self/stat shows the \
+                 init's start time: yes\n"
+            )
+            && values.contains(
+                "nested child's stat opened below the init's /proc/self directory shows the \
+                 init's start time, pid and parent: yes\n"
+            )
+            && values.contains(
+                "nested process the init adopted after opening its /proc/self/stat shows the \
+                 init as its parent (field 4) at its first read, with its own pid and start \
+                 time: yes\n"
+            )
+            && values.contains(
+                "nested process the init adopted after opening its /proc/thread-self/stat shows \
+                 the init as its parent (field 4) at its first read, with its own tid and start \
+                 time: yes\n"
+            )
+            && values.ends_with("proc_stat_starttime nested: 18 checks, 0 failed\n")
+            && !values.contains("NO"),
+        "{values}"
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(&verdict).expect("failed to read the verdict"))
+            .expect("the verdict must be JSON");
+    assert_eq!(report["bitwise_parity"], true, "{report}");
+    for side in ["left", "right"] {
+        assert!(
+            report["compared_log_messages"][side]
+                .as_u64()
+                .is_some_and(|count| count > 0),
+            "no INFO messages compared on the {side}: {report}"
+        );
+    }
+}
+
+/// What tests/c/proc_stat_starttime.c's `swap` mode prints for the child's
+/// `/proc/<pid>` moved below the descriptor, as Linux reads it: the child's
+/// stat, with the child's pid, parent and start time.
+const STAT_BELOW_A_MOVED_CHILD_DIRECTORY: &str = "child=yes\npid=yes\nparent=yes\nstart=yes\n";
+
+/// What tests/c/proc_stat_starttime.c's `swap` mode prints where each open
+/// returned the object the move put below the descriptor, as Linux reads it:
+/// the child's stat ([`STAT_BELOW_A_MOVED_CHILD_DIRECTORY`]), then the
+/// ordinary directory's regular file `stat`, with its own bytes.
+const STAT_BELOW_A_MOVED_DIRECTORY: &str = "child=yes\npid=yes\nparent=yes\nstart=yes\n\
+     opened=ordinary\nbytes=[not a stat\\n]\n";
+
+/// A `stat` opened below a `/proc/self` directory descriptor that another
+/// thread replaces during the open is the object the kernel's open returned
+/// (D133763919): Detcore reads the open's spelling
+/// (`/proc/self/task/../stat`, which names the opener's own `stat`) before
+/// the open's scheduler turn, and binds the task the selector named only if
+/// the returned descriptor's own link names that task's `stat`
+/// (`ProcfsFile::selector_link_confirms`). The guest's `swap` mode moves, in
+/// turn, a forked child's `/proc/<pid>`, and an ordinary directory holding a
+/// regular file `stat`, over the descriptor; the open is `task/../stat`,
+/// whose `..` the kernel resolves, so it is the kernel's open, not one
+/// Detcore renders.
+/// - Natively, with the directory moved before the open (`replaced`), the
+///   child's stat shows the child's pid, parent and start time, and the file
+///   reads as its bytes: [`STAT_BELOW_A_MOVED_DIRECTORY`].
+/// - On ptrace without sequentialized threads, the `procfs_spelling_resolved`
+///   race probe holds each open 3 s after Detcore read its spelling and
+///   before the kernel's open, while the guest's second thread moves the
+///   directory over the descriptor about 200 ms in (`once`), as
+///   `a_received_directory_replaced_during_an_open_is_what_the_open_returned`
+///   lands its replacement. Each open must have returned the moved object
+///   (the child's name in its stat, and `opened=ordinary`), and must read as
+///   natively. Before the check (a run at 162d6338, D133763919 V487548743),
+///   the child's stat named the child but showed the opener's pid and parent
+///   (`child=yes`, `pid=no`, `parent=no`); its start line matched
+///   (`start=yes`), so this test does not show a wrong start. Then the
+///   regular file went down the stat sanitizer's path, whose policy refusal
+///   ("procfs sanitize refused stat: stat: bad shape at 0..10") ended the run
+///   (exit 122).
+#[test]
+fn a_stat_below_a_proc_self_directory_moved_during_its_open_is_the_object_opened() {
+    let guest = futex_c_guest(&PROC_STAT_STARTTIME_GUEST, "proc_stat_starttime")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let native = Command::new(&guest)
+        .args(["swap", "replaced"])
+        .output()
+        .expect("run proc_stat_starttime swap replaced natively");
+    assert!(native.status.success(), "{native:?}");
+    assert_eq!(
+        String::from_utf8(native.stdout).unwrap(),
+        STAT_BELOW_A_MOVED_DIRECTORY,
+        "natively"
+    );
+    // The second thread busy-waits about 200 ms (natively) after the open
+    // starts, well inside the probe's 3 s wait after Detcore has read the
+    // spelling, and well after that reading, which takes about a
+    // millisecond. Without a timeslice no preemption stop slows its loop.
+    let args = [
+        "--backend",
+        "ptrace",
+        "run",
+        "--no-sequentialize-threads",
+        "--max-timeslice=disabled",
+        detcore_model::config::CANONICAL_TEST_EPOCH_ARG,
+        "--base-env=minimal",
+        "--",
+        guest.as_str(),
+        "swap",
+        "once",
+        "200000000",
+    ];
+    let mut command = hermit_command(&args);
+    command
+        .env("HERMIT_RACE_PROBE", "procfs_spelling_resolved=3000")
+        .env("HERMIT_RACE_PROBE_SEED", "1");
+    let output = hermit_test::hermit_output(&format!("hermit {args:?}"), &mut command);
+    let shown = stdout(&output);
+    // The child's lines come first and are flushed, so they are read before
+    // the run's status: a refusal of the ordinary file that ends the run
+    // still leaves what the child's stat showed.
+    assert!(
+        shown.starts_with("child=yes\n"),
+        "a move did not land inside the probe's window: {shown}\n{}",
+        stderr(&output)
+    );
+    assert!(
+        shown.starts_with(STAT_BELOW_A_MOVED_CHILD_DIRECTORY),
+        "the child's stat below the moved descriptor, on ptrace: {shown}\n{}",
+        stderr(&output)
+    );
+    assert_success(&output, &args);
+    assert!(
+        shown.contains("\nopened=ordinary\n"),
+        "a move did not land inside the probe's window: {shown}\n{}",
+        stderr(&output)
+    );
+    assert_eq!(
+        shown,
+        STAT_BELOW_A_MOVED_DIRECTORY,
+        "the objects the opens returned, on ptrace: {}",
+        stderr(&output)
+    );
+}
+
 #[test]
 fn cpuinfo_matches_cpuid() {
     assert_cpuinfo_matches_cpuid(&[]);
@@ -57119,19 +64822,20 @@ fn assert_cpuinfo_matches_cpuid(backend: &[&str]) {
 /// is generated from the v3 table, so its flags must match the v3 CPUID
 /// (https://github.com/rrnewton/hermit/issues/4243). A host that does not
 /// qualify must refuse the run by name.
-/// The first `--cpu-profile x86-64-v3` run on a host measures the XINUSE
-/// probe, says so in one stderr warning and caches the pass under
-/// `XDG_CACHE_HOME`; a second run reuses it, warning nothing and rewriting
-/// nothing (https://github.com/rrnewton/hermit/issues/4515). A host that
+/// A decided `--cpu-profile x86-64-v3` verdict is cached per
+/// boot beside the probe lock in the runtime directory (the
+/// named exemption from per-test cache isolation): the first
+/// run measures and says so in one stderr warning, writes the
+/// decided verdict there and nothing under `XDG_CACHE_HOME`;
+/// the second run reuses it and does not warn. An undecided
+/// outcome is never cached. A host that
 /// `hermit host-capabilities --cpu-profile x86-64-v3` refuses skips the test.
 #[test]
-fn cpu_profile_v3_qualifies_the_host_once_and_reuses_the_verdict() {
+fn cpu_profile_v3_caches_a_decided_verdict_per_boot() {
     let cache_home = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    // The probe cache file is named for the binary that measured it
-    // (`{name}-{binary_suffix}.json`); find the one file a run writes
-    // instead of hardcoding a name the product no longer uses.
-    let probe_cache = || {
-        let entries: Vec<PathBuf> = std::fs::read_dir(cache_home.path().join("hermit"))
+    let runtime_dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let decided_files = || {
+        std::fs::read_dir(runtime_dir.path())
             .map(|entries| {
                 entries
                     .filter_map(|entry| entry.ok().map(|entry| entry.path()))
@@ -57139,54 +64843,82 @@ fn cpu_profile_v3_qualifies_the_host_once_and_reuses_the_verdict() {
                         path.file_name()
                             .and_then(|name| name.to_str())
                             .is_some_and(|name| {
-                                name.starts_with("cpu-profile-x86-64-v3-probe-")
+                                name.starts_with("hermit-xinuse-probe-decided-")
                                     && name.ends_with(".json")
                             })
                     })
-                    .collect()
+                    .collect::<Vec<PathBuf>>()
             })
-            .unwrap_or_default();
-        assert_eq!(
-            entries.len(),
-            1,
-            "expected exactly one probe cache file, found {entries:?}"
-        );
-        entries.into_iter().next().unwrap()
+            .unwrap_or_default()
     };
     let args = ["run", "--cpu-profile", "x86-64-v3", "--", "/bin/true"];
     let run = || {
         let mut command = hermit_command(&args);
         command
             .env("XDG_CACHE_HOME", cache_home.path())
+            .env("XDG_RUNTIME_DIR", runtime_dir.path())
             .stdin(Stdio::null());
         let output = hermit_test::hermit_output(&format!("hermit {args:?}"), &mut command);
         (output.status.code(), stdout(&output), stderr(&output), ())
     };
-    let test = "cpu_profile_v3_qualifies_the_host_once_and_reuses_the_verdict";
+    let test = "cpu_profile_v3_caches_a_decided_verdict_per_boot";
     let Some((_, first, ())) = v3_run_or_refusal(test, run) else {
         return;
     };
     let warning = "WARNING: qualifying this host for --cpu-profile x86-64-v3";
     assert_eq!(first.matches(warning).count(), 1, "{first}");
-    let path = probe_cache();
-    let written = std::fs::read(&path).expect("the first v3 run caches its probe");
-    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
-    let (_, second, ()) = v3_run_or_refusal_qualified_by(test, v3_qualified_a_moment_ago, run)
-        .expect("unreachable: the qualification panics first");
-    assert!(
-        !second.contains(warning),
-        "a cached verdict is not measured again:\n{second}"
-    );
-    assert_eq!(std::fs::read(&path).unwrap(), written);
     assert_eq!(
-        std::fs::metadata(&path).unwrap().modified().unwrap(),
-        modified
+        decided_files().len(),
+        1,
+        "exactly one decided verdict file beside the lock: {:?}",
+        decided_files()
+    );
+    // The decided verdict lives in the runtime directory only:
+    // nothing is written under XDG_CACHE_HOME.
+    assert_eq!(
+        std::fs::read_dir(cache_home.path())
+            .map(|entries| entries.count())
+            .unwrap_or(0),
+        0,
+        "the decided cache wrote under XDG_CACHE_HOME"
+    );
+    // The reuse run rewrites nothing: the decided file's bytes
+    // and mtime after the second run equal those after the first.
+    let decided_before = decided_files();
+    let bytes_before = std::fs::read(&decided_before[0]).unwrap();
+    let mtime_before = std::fs::metadata(&decided_before[0])
+        .unwrap()
+        .modified()
+        .unwrap();
+    let Some((_, second, ())) =
+        v3_run_or_refusal_qualified_by(test, v3_qualified_a_moment_ago, run)
+    else {
+        panic!("the second run refused after the first qualified");
+    };
+    assert_eq!(
+        second.matches(warning).count(),
+        0,
+        "the second run reuses the decided verdict and does not measure:\n{second}"
+    );
+    assert_eq!(decided_files().len(), 1);
+    assert_eq!(
+        std::fs::read(&decided_before[0]).unwrap(),
+        bytes_before,
+        "the reuse run rewrote the decided verdict file"
+    );
+    assert_eq!(
+        std::fs::metadata(&decided_before[0])
+            .unwrap()
+            .modified()
+            .unwrap(),
+        mtime_before,
+        "the reuse run restamped the decided verdict file"
     );
 }
 
 /// Every Hermit command a test builds points `XDG_CACHE_HOME` at this test
-/// process's own directory, so Hermit's host qualification cache never carries
-/// a verdict between tests or from the developer's runs
+/// process's own directory, so no host state carries between tests
+/// or from the developer's runs
 /// (https://github.com/rrnewton/hermit/issues/4515); a test that sets its own
 /// keeps it.
 #[test]
@@ -57602,22 +65334,17 @@ fn absent_cpu_node_backlinks(backend: &str) {
         }
         _ => "stat /proc/../root/../node directory: ENOENT\n",
     });
-    // KVM refuses a name below a guest's `/proc/self/fd/<n>` with ELOOP
-    // through a link too, the control's as well.
-    expected.push_str(match backend {
-        "kvm" => {
-            "stat fd link attribute: ELOOP\n\
-             access fd link attribute: ELOOP\n\
-             stat fd link control: ELOOP\n\
-             access fd link control: ELOOP\n"
-        }
-        _ => {
-            "stat fd link attribute: ENOENT\n\
-             access fd link attribute: ENOENT\n\
-             stat fd link control: ok\n\
-             access fd link control: ok\n"
-        }
-    });
+    // A name below a guest's `/proc/self/fd/<n>` answers as Linux does
+    // on every backend: the absent attribute is not found and the
+    // control is found. (KVM formerly refused both with ELOOP, the
+    // executor's magic-link refusal the fdlink respelling removes;
+    // that residual is retired by the respell's absent-object check.)
+    expected.push_str(
+        "stat fd link attribute: ENOENT\n\
+         access fd link attribute: ENOENT\n\
+         stat fd link control: ok\n\
+         access fd link control: ok\n",
+    );
     // On a host whose kernel has NUMA, the PCI device's attribute and the
     // CPU's node link exist, also through the links: their absence above
     // is Hermit's.
@@ -60167,7 +67894,11 @@ fn virtual_timeout_with_debugger_refuses_before_guest_or_listener_startup() {
             false,
         );
         let stdout = fs::read_to_string(directory.path().join("deadline-run.stdout")).unwrap();
-        assert_eq!(status.and_then(|status| status.code()), Some(122), "{log}");
+        assert_eq!(
+            status.and_then(|status| status.code()),
+            Some(HERMIT_POLICY_REFUSAL_EXIT),
+            "{log}"
+        );
         assert!(stdout.is_empty(), "guest ran: {stdout:?}; {log}");
         assert!(
             log.contains("HERMIT_VIRTUAL_TIMEOUT_WITH_DEBUGGER"),
@@ -66021,6 +73752,33 @@ fn logged_profile(log: &str) -> Option<&'static str> {
     }
 }
 
+/// The one shared undecided rule for the auto tests: an
+/// undecided presentation is recognized by its exact reason,
+/// detail and resolution log line - never merged into refused,
+/// never "anything goes".
+#[cfg(target_arch = "x86_64")]
+fn assert_undecided_presentation(manifest: &serde_json::Value, stderr: &str) {
+    assert_eq!(
+        manifest["cpu_profile"]["reason"], "qualification-undecided",
+        "{manifest:#}"
+    );
+    assert_eq!(
+        manifest["cpu_profile"]["profile"], "x86-64-v2",
+        "{manifest:#}"
+    );
+    assert!(
+        manifest["cpu_profile"]["detail"].is_string(),
+        "{manifest:#}"
+    );
+    assert!(
+        stderr.contains(
+            "--cpu-profile auto resolved to x86-64-v2: \
+             the host's x86-64-v3 qualification was undecided: "
+        ),
+        "{stderr}"
+    );
+}
+
 /// With no profile named, an unmarked program runs under x86-64-v3 where
 /// this run and host qualify, and under x86-64-v2 under a hypervisor
 /// (without qualifying the host) or where the host does not qualify. The
@@ -66033,14 +73791,23 @@ fn with_no_profile_named_auto_presents_what_the_run_and_host_qualify_for() {
     let unmarked = isa_fixture("default-unmarked", None, 42, IsaLink::Static);
     let unmarked = unmarked.to_str().unwrap();
     let required = std::env::var("HERMIT_TEST_REQUIRE_CPU_PROFILE_V3").as_deref() == Ok("1");
-    let (profile, reason, because) = if host_reports_a_hypervisor() {
+    let (mut profile, mut reason, mut because) = if host_reports_a_hypervisor() {
         (
             "x86-64-v2",
             "hypervisor",
             "under a hypervisor, auto does not qualify the host for x86-64-v3".to_owned(),
         )
     } else {
-        match cpu_profile_v3_qualification() {
+        // An undecided recheck retries once, as a refusal does:
+        // only a still-undecided second answer expects the
+        // undecided presentation below.
+        let qualification = match cpu_profile_v3_qualification() {
+            Err(why) if why.contains(hermit::xstate_probe::DID_NOT_FINISH_MARKER) => {
+                cpu_profile_v3_qualification()
+            }
+            other => other,
+        };
+        match qualification {
             Ok(()) => (
                 "x86-64-v3",
                 "admitted",
@@ -66049,6 +73816,13 @@ fn with_no_profile_named_auto_presents_what_the_run_and_host_qualify_for() {
             Err(why) if required => {
                 panic!("HERMIT_TEST_REQUIRE_CPU_PROFILE_V3=1 but the host does not qualify: {why}")
             }
+            // An undecided qualification is its own named
+            // outcome, never merged into refused.
+            Err(why) if why.contains(hermit::xstate_probe::DID_NOT_FINISH_MARKER) => (
+                "x86-64-v2",
+                "qualification-undecided",
+                "the host's x86-64-v3 qualification was undecided: ".to_owned(),
+            ),
             // The run's own refusal may word a probe failure differently
             // from host-capabilities', so only its start is checked.
             Err(_) => (
@@ -66069,6 +73843,19 @@ fn with_no_profile_named_auto_presents_what_the_run_and_host_qualify_for() {
         })
         .find(|(_, stderr)| reason != "admitted" || !stderr.contains(AUTO_FALLBACK_LOG))
         .expect("a qualifying host refused auto's x86-64-v3 twice");
+    // The sibling diagnostic always measures fresh and can be
+    // undecided under load while this run admitted from the
+    // per-boot decided cache: a decided-cached admission is a
+    // decided host fact, so it - not the fresh diagnostic -
+    // is the expected outcome then.
+    if reason == "qualification-undecided"
+        && run.manifests()[0].1["cpu_profile"]["reason"].as_str() == Some("admitted")
+        && run.manifests()[0].1["cpu_profile"]["detail"].as_str() == Some("decided-cached")
+    {
+        profile = "x86-64-v3";
+        reason = "admitted";
+        because = "this run and host qualify for x86-64-v3".to_owned();
+    }
     let resolved = stderr
         .lines()
         .find(|line| line.contains("--cpu-profile auto resolved to "))
@@ -66100,6 +73887,9 @@ fn with_no_profile_named_auto_presents_what_the_run_and_host_qualify_for() {
     );
     assert_eq!(manifest["cpu_profile"]["profile"], profile, "{manifest:#}");
     assert_eq!(manifest["cpu_profile"]["reason"], reason, "{manifest:#}");
+    if reason == "qualification-undecided" {
+        assert_undecided_presentation(manifest, &stderr);
+    }
     let from = path.parent().unwrap().to_str().unwrap();
     let (status, stdout, rerun) = run.run(&["--log=debug", "run", "--from", from], &[]);
     assert_eq!((status, stdout.as_str()), (Some(42), "ran\n"), "{rerun}");
@@ -66225,8 +74015,8 @@ fn auto_records_why_it_presented_x86_64_v2() {
     );
     assert!(
         stderr.contains(&format!(
-            "{AUTO_HOST_TEST_ENV}=\"unheard-of\" is not hypervisor, qualification-refused or \
-             qualification-refused-dynamic"
+            "{AUTO_HOST_TEST_ENV}=\"unheard-of\" is not hypervisor, qualification-refused, \
+             qualification-refused-dynamic or qualification-undecided"
         )),
         "{stderr}"
     );
@@ -66242,7 +74032,7 @@ fn auto_records_why_it_presented_x86_64_v2() {
 /// that cannot carry it, is refused by name with the policy-refusal status, as
 /// an explicit x86-64-v3 is (`cpu_profile_v3_refuses_backends_and_flags_it_cannot_qualify`;
 /// an explicit x86-64-v3 also still announces that it qualifies the host,
-/// `cpu_profile_v3_qualifies_the_host_once_and_reuses_the_verdict`).
+/// `cpu_profile_v3_caches_a_decided_verdict_per_boot`).
 #[test]
 fn a_default_run_leaves_stderr_to_its_guest() {
     let unmarked = isa_fixture("quiet-default-unmarked", None, 42, IsaLink::Static);
@@ -66259,8 +74049,10 @@ fn a_default_run_leaves_stderr_to_its_guest() {
         Some("qualification-refused-dynamic"),
     ] {
         let run = UnpinnedRun::new();
-        // Nothing cached, so that an unforced run on a qualifying host
-        // qualifies it, which an explicit x86-64-v3 would announce.
+        // A fresh cache home, so no cache-home state carries in;
+        // the per-boot decided cache in the runtime directory
+        // may still answer an unforced run, which auto announces
+        // in its log either way, never on stderr.
         let cache = run.directory.path().join("cache");
         let mut env = vec![("XDG_CACHE_HOME", cache.to_str().unwrap())];
         if let Some(host) = host {
@@ -66378,12 +74170,19 @@ fn a_default_run_leaves_stderr_to_its_guest() {
 /// A default `hermit run` or `hermit record start` of a program that declares
 /// x86-64-v3 runs it under x86-64-v3, as a named profile would, but puts the
 /// qualification's announcement in its log, with auto's other lines, and not
-/// on stderr. Only a run that finds no cached pass makes the announcement, so
-/// on stderr it would make two runs of one command differ, and a default
-/// run's stderr is its guest's (`a_default_run_leaves_stderr_to_its_guest`).
-/// A named x86-64-v3 still announces it on stderr. Each run here has a cache
-/// of its own, so each one qualifies the host. A host that does not qualify
-/// records a named skip.
+/// on stderr: a default run's stderr is its guest's
+/// (`a_default_run_leaves_stderr_to_its_guest`). A decided verdict
+/// is cached per boot beside the probe lock in the runtime
+/// directory, so this test's launches share one private runtime
+/// directory: the first launch measures and announces the
+/// measurement exactly, a later launch hits the cache and
+/// announces the hit exactly (under a hypervisor nothing is
+/// cached, so every launch measures). The private runtime
+/// directory also makes this test's probe lock private, so it
+/// proves nothing about queueing behind other processes. A
+/// named x86-64-v3, given its own fresh runtime directory,
+/// still announces its measurement on stderr. A host that
+/// does not qualify records a named skip.
 #[test]
 fn a_default_run_of_a_program_that_declares_v3_logs_the_qualification() {
     let test = "a_default_run_of_a_program_that_declares_v3_logs_the_qualification";
@@ -66394,13 +74193,21 @@ fn a_default_run_of_a_program_that_declares_v3_logs_the_qualification() {
         IsaLink::Static,
     );
     let declares = declares.to_str().unwrap();
-    let launch = |args: &[&str]| {
+    let runtime = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let runtime_named = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let launch_in = |runtime: &tempfile::TempDir, args: &[&str]| {
         let run = UnpinnedRun::new();
         let cache = run.directory.path().join("cache");
-        let (status, stdout, stderr) =
-            run.run(args, &[("XDG_CACHE_HOME", cache.to_str().unwrap())]);
+        let (status, stdout, stderr) = run.run(
+            args,
+            &[
+                ("XDG_CACHE_HOME", cache.to_str().unwrap()),
+                ("XDG_RUNTIME_DIR", runtime.path().to_str().unwrap()),
+            ],
+        );
         (status, stdout, stderr, ())
     };
+    let launch = |args: &[&str]| launch_in(&runtime, args);
     fn program<'a>(global: &[&'a str], command: &[&'a str], program: &'a str) -> Vec<&'a str> {
         let mut args = global.to_vec();
         args.extend_from_slice(command);
@@ -66408,15 +74215,20 @@ fn a_default_run_of_a_program_that_declares_v3_logs_the_qualification() {
         args
     }
     let run = ["run", "--pinned-cpu-notice=off", "--max-timeslice=disabled"];
-    let Some((stdout, default, ())) =
-        v3_run_or_refusal(test, || launch(&program(&[], &run, declares)))
+    // Launch 1, in the fresh private runtime directory, measures:
+    // its log carries the measurement announcement exactly, and
+    // no decided-cached hit line.
+    let Some((stdout, measured_log, ())) =
+        v3_run_or_refusal(test, || launch(&program(&["--log=debug"], &run, declares)))
     else {
         return;
     };
-    assert_eq!(stdout, "ran\n", "{default}");
+    assert_eq!(stdout, "ran\n", "{measured_log}");
     assert!(
-        !default.contains(QUALIFYING_THIS_HOST),
-        "a default run announced the qualification on stderr:\n{default}"
+        measured_log.contains("--cpu-profile auto resolved to x86-64-v3")
+            && measured_log.contains(&format!("--cpu-profile auto: {QUALIFYING_THIS_HOST}"))
+            && !measured_log.contains("x86-64-v3 qualification: decided-cached"),
+        "the first default run's log does not announce its measurement exactly:\n{measured_log}"
     );
     let ran = |global: &[&str], command: &[&str]| {
         v3_run_or_refusal_qualified_by(test, v3_qualified_a_moment_ago, || {
@@ -66425,23 +74237,57 @@ fn a_default_run_of_a_program_that_declares_v3_logs_the_qualification() {
         .expect("unreachable: the qualification panics first")
         .1
     };
+    let default = ran(&[], &run);
+    assert!(
+        !default.contains(QUALIFYING_THIS_HOST),
+        "a default run announced the qualification on stderr:\n{default}"
+    );
+    // Later launches in the same runtime directory hit the
+    // decided cache and announce the hit exactly; under a
+    // hypervisor nothing is cached, so they measure again and
+    // announce the measurement exactly instead.
+    let hit_line = "--cpu-profile auto: x86-64-v3 qualification: decided-cached";
+    let assert_later_log = |log: &str, what: &str| {
+        if host_reports_a_hypervisor() {
+            assert!(
+                log.contains(&format!("--cpu-profile auto: {QUALIFYING_THIS_HOST}"))
+                    && !log.contains(hit_line),
+                "{what}'s log does not announce its measurement under a hypervisor:\n{log}"
+            );
+        } else {
+            assert!(
+                log.contains(hit_line) && !log.contains(QUALIFYING_THIS_HOST),
+                "{what}'s log does not announce its decided-cache hit exactly:\n{log}"
+            );
+        }
+    };
     let logged = ran(&["--log=debug"], &run);
     assert!(
-        logged.contains("--cpu-profile auto resolved to x86-64-v3")
-            && logged.contains(&format!("--cpu-profile auto: {QUALIFYING_THIS_HOST}")),
-        "a default run's log does not say that it qualified the host:\n{logged}"
+        logged.contains("--cpu-profile auto resolved to x86-64-v3"),
+        "a later default run's log does not say auto resolved to x86-64-v3:\n{logged}"
     );
+    assert_later_log(&logged, "a later default run");
     let recorded = ran(&[], &["record", "start"]);
     assert!(
         !recorded.contains(QUALIFYING_THIS_HOST),
         "a default recording announced the qualification on stderr:\n{recorded}"
     );
     let recorded_log = ran(&["--log=debug"], &["record", "start"]);
-    assert!(
-        recorded_log.contains(&format!("--cpu-profile auto: {QUALIFYING_THIS_HOST}")),
-        "a default recording's log does not say that it qualified the host:\n{recorded_log}"
-    );
-    let named = ran(&[], &[&run[..], &["--cpu-profile=x86-64-v3"][..]].concat());
+    assert_later_log(&recorded_log, "a later default recording");
+    // A named profile in its own fresh runtime directory
+    // measures, and announces that measurement on stderr.
+    let named = v3_run_or_refusal_qualified_by(test, v3_qualified_a_moment_ago, || {
+        launch_in(
+            &runtime_named,
+            &program(
+                &[],
+                &[&run[..], &["--cpu-profile=x86-64-v3"][..]].concat(),
+                declares,
+            ),
+        )
+    })
+    .expect("unreachable: the qualification panics first")
+    .1;
     assert!(
         named.contains(&format!("WARNING: {QUALIFYING_THIS_HOST}")),
         "a named x86-64-v3 no longer announces the qualification on stderr:\n{named}"
@@ -66880,14 +74726,35 @@ fn a_verify_match_states_the_v3_residual_only_where_v3_was_asked_for() {
         (stderr, manifests[0].1.clone())
     };
     let (mut stderr, mut manifest) = attempt();
-    if manifest["cpu_profile"]["reason"] == "qualification-refused" {
+    if matches!(
+        manifest["cpu_profile"]["reason"].as_str(),
+        Some("qualification-refused" | "qualification-undecided")
+    ) {
         (stderr, manifest) = attempt();
     }
     if manifest["cpu_profile"]["profile"] != "x86-64-v3" {
+        // An undecided presentation is load-dependent: it fails
+        // by name here, never skips. Only a decided host fact
+        // records the counted skip below.
+        if manifest["cpu_profile"]["reason"] == "qualification-undecided" {
+            assert_undecided_presentation(&manifest, &stderr);
+        }
+        assert_ne!(
+            manifest["cpu_profile"]["reason"], "qualification-undecided",
+            "auto was undecided under load, which must fail by name, \
+             not skip: {manifest:#}"
+        );
         assert!(
             std::env::var("HERMIT_TEST_REQUIRE_CPU_PROFILE_V3").as_deref() != Ok("1"),
             "HERMIT_TEST_REQUIRE_CPU_PROFILE_V3=1 but auto did not present x86-64-v3: \
              {manifest:#}"
+        );
+        // Positively validate with the shared guard before any
+        // skip: only a decided host fact may reach it, so no
+        // load-dependent text can skip again by reaching here.
+        hermit_test::host_fact_v3::assert_decided_host_fact(
+            manifest["cpu_profile"]["reason"].as_str().unwrap_or(""),
+            manifest["cpu_profile"]["detail"].as_str().unwrap_or(""),
         );
         record_test_skip(test, &format!("auto presents {}", manifest["cpu_profile"]));
         return;
@@ -66995,7 +74862,7 @@ fn auto_names_a_c_library_that_declares_x86_64_v3() {
     // (with_no_profile_named_auto_presents_what_the_run_and_host_qualify_for):
     // hypervisor, admitted, or qualification-refused, with one more
     // run where a qualifying host's check fails closed under load.
-    let (profile, reason, because) = if host_reports_a_hypervisor() {
+    let (mut profile, mut reason, mut because) = if host_reports_a_hypervisor() {
         (
             "x86-64-v2",
             "hypervisor",
@@ -67013,23 +74880,56 @@ fn auto_names_a_c_library_that_declares_x86_64_v3() {
                     std::env::var("HERMIT_TEST_REQUIRE_CPU_PROFILE_V3").as_deref() != Ok("1"),
                     "HERMIT_TEST_REQUIRE_CPU_PROFILE_V3=1 but the host does not qualify: {why}"
                 );
-                (
-                    "x86-64-v2",
-                    "qualification-refused",
-                    "the host does not qualify for x86-64-v3: ",
-                )
+                // An undecided qualification is its own named
+                // outcome, never merged into refused.
+                if why.contains(hermit::xstate_probe::DID_NOT_FINISH_MARKER) {
+                    (
+                        "x86-64-v2",
+                        "qualification-undecided",
+                        "the host's x86-64-v3 qualification was undecided: ",
+                    )
+                } else {
+                    (
+                        "x86-64-v2",
+                        "qualification-refused",
+                        "the host does not qualify for x86-64-v3: ",
+                    )
+                }
             }
         }
     };
     let (mut stderr, mut manifest) = ran(&unmarked, &[]);
-    if reason == "admitted" && manifest["cpu_profile"]["reason"] == "qualification-refused" {
+    // The sibling diagnostic always measures fresh and can be
+    // undecided under load while this run admitted from the
+    // per-boot decided cache: a decided-cached admission is a
+    // decided host fact, so it - not the fresh diagnostic -
+    // is the expected outcome then. Only the undecided case
+    // overrides; a decided refusal that disagrees with the
+    // cache stays a failure below.
+    if reason == "qualification-undecided"
+        && manifest["cpu_profile"]["reason"].as_str() == Some("admitted")
+        && manifest["cpu_profile"]["detail"].as_str() == Some("decided-cached")
+    {
+        profile = "x86-64-v3";
+        reason = "admitted";
+        because = "this run and host qualify for x86-64-v3";
+    }
+    if reason == "admitted"
+        && matches!(
+            manifest["cpu_profile"]["reason"].as_str(),
+            Some("qualification-refused" | "qualification-undecided")
+        )
+    {
         let retry = ran(&unmarked, &[]);
         stderr = retry.0;
         manifest = retry.1;
     }
     assert_eq!(manifest["cpu_profile"]["profile"], profile, "{manifest:#}");
     assert_eq!(manifest["cpu_profile"]["reason"], reason, "{manifest:#}");
-    if reason == "qualification-refused" {
+    if reason == "qualification-undecided" {
+        assert_undecided_presentation(&manifest, &stderr);
+    }
+    if matches!(reason, "qualification-refused" | "qualification-undecided") {
         assert!(
             manifest["cpu_profile"]["detail"].is_string(),
             "{manifest:#}"
@@ -67067,6 +74967,11 @@ fn auto_names_a_c_library_that_declares_x86_64_v3() {
             )),
             "{stderr}"
         );
+        // Only a decided host fact may skip: a load-dependent
+        // refusal here fails by name instead.
+        let refusal = hermit_test::host_fact_v3::host_fact_refusal(status, &stderr)
+            .unwrap_or_else(|| panic!("only a decided host fact may skip; refusal was:\n{stderr}"));
+        hermit_test::host_fact_v3::assert_decided_host_fact("qualification-refused", refusal);
         record_test_skip(
             test,
             "declared x86-64-v3 refused on this host; the admitted branch is untested here",
@@ -67271,6 +75176,14 @@ fn record_start_keeps_or_states_what_auto_chose_by_the_host() {
             refused.contains("auto chose x86-64-v3 because the C library at"),
             "{refused}"
         );
+        // Only a decided host fact may skip: a load-dependent
+        // refusal here fails by name instead.
+        let refusal = hermit_test::host_fact_v3::host_fact_refusal(
+            Some(HERMIT_POLICY_REFUSAL_EXIT),
+            &refused,
+        )
+        .unwrap_or_else(|| panic!("only a decided host fact may skip; refusal was:\n{refused}"));
+        hermit_test::host_fact_v3::assert_decided_host_fact("qualification-refused", refusal);
         record_test_skip(
             test,
             "record start refuses a declared x86-64-v3 on this host; the declared and residual branches are untested here",
@@ -67340,6 +75253,27 @@ fn a_manifest_without_a_profile_reruns_on_the_legacy_table() {
         let reason = resolved
             .split_once("--cpu-profile auto resolved to ")
             .map_or(resolved.as_str(), |(_, rest)| rest);
+        // Only a decided host fact may skip: an undecided
+        // presentation is recognized by name, then fails by name
+        // after the one retry above, never skips.
+        let branch_manifests = run.manifests();
+        assert_eq!(branch_manifests.len(), 1, "{stderr}");
+        let branch_manifest = &branch_manifests[0].1;
+        if branch_manifest["cpu_profile"]["reason"] == "qualification-undecided" {
+            assert_undecided_presentation(branch_manifest, &stderr);
+            panic!(
+                "auto was undecided under load, which must fail by name, \
+                 not skip: {branch_manifest:#}"
+            );
+        }
+        hermit_test::host_fact_v3::assert_decided_host_fact(
+            branch_manifest["cpu_profile"]["reason"]
+                .as_str()
+                .unwrap_or(""),
+            branch_manifest["cpu_profile"]["detail"]
+                .as_str()
+                .unwrap_or(""),
+        );
         record_test_skip(test, &format!("auto presents {reason}"));
         return;
     }
@@ -67593,7 +75527,7 @@ fn copy_recording(from: &Path, to: &Path) {
 /// A genuine recording made at the current RECORD_VERSION replays bit
 /// for bit. The fixture under tests/fixtures/recordings is the same
 /// static leak-reporting CPUID probe as the pre-split fixture, recorded
-/// with the same recipe at 0x1aa (see its README), on the psABI
+/// from a neutral container root at 0x1bc (see its README), on the psABI
 /// x86-64-v2 table it binds by digest. Its guest prints a FIXED line
 /// for each of the seven bits that table hides and exits 1, so a replay
 /// on another table, or one that loses or reorders a recorded event,
@@ -67603,7 +75537,7 @@ fn copy_recording(from: &Path, to: &Path) {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn a_genuine_current_version_recording_replays_bit_for_bit() {
-    const ID: &str = "8c7a2e4565e34dd8af7eaf087de353bc";
+    const ID: &str = "399b739532674821b8ca26dedb39ce89";
     let recordings = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recordings");
     let expected =
         fs::read_to_string(recordings.join(format!("{ID}-expected-stdout.txt"))).unwrap();
@@ -67625,21 +75559,118 @@ fn a_genuine_current_version_recording_replays_bit_for_bit() {
     assert_eq!(logged_profile(&stderr), Some("x86-64-v2"), "{stderr}");
 }
 
+/// A genuine 0x1aa recording is refused by its version before any guest
+/// runs, with the policy refusal's exit status, so that a replay never
+/// meets a stream whose format it does not know. The fixture under
+/// tests/fixtures/recordings is the recording this file replayed at
+/// 0x1aa (see its README). From 0x1ba a `/proc/locks` capture of
+/// several reads records the reads of a second pass, which that stream
+/// does not hold, so its replay would desynchronize. The refusal names
+/// the recording's version, which never changes; the replayer's version
+/// moves with RECORD_VERSION, so the assertion leaves it out.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_genuine_0x1aa_recording_is_refused_by_its_version() {
+    const ID: &str = "8c7a2e4565e34dd8af7eaf087de353bc";
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/recordings")
+        .join(ID);
+    let run = UnpinnedRun::new();
+    copy_recording(&fixture, &run.data().join(ID));
+    let (status, stdout, stderr) = run.run(&["--log=debug", "replay", "--autopilot", ID], &[]);
+    assert_eq!(
+        status,
+        Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT),
+        "{stderr}"
+    );
+    assert_eq!(stdout, "", "no guest may run:\n{stderr}");
+    assert!(
+        stderr.contains("Version mismatch, recording version RecordVersion(426), replayer version"),
+        "the 0x1aa recording must be refused by its version:\n{stderr}"
+    );
+}
+
+/// A genuine 0x1ba recording is refused by its version before any
+/// guest runs. That recording is real and stays checked in exactly as
+/// it was made, but it predates the combined chain: its open events
+/// carry no file identity, so this replayer cannot decode its stream
+/// in step, and reusing 0x1ba for the combined format would have met
+/// those bytes instead of naming them. The refusal names the
+/// recording's version, 442.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_genuine_0x1ba_recording_is_refused_by_its_version() {
+    const ID: &str = "5bbf9196adcb434f91a6a9f27e50d8a7";
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/recordings")
+        .join(ID);
+    let run = UnpinnedRun::new();
+    copy_recording(&fixture, &run.data().join(ID));
+    let (status, stdout, stderr) = run.run(&["--log=debug", "replay", "--autopilot", ID], &[]);
+    assert_eq!(
+        status,
+        Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT),
+        "{stderr}"
+    );
+    assert_eq!(stdout, "", "no guest may run:\n{stderr}");
+    assert!(
+        stderr.contains("Version mismatch, recording version RecordVersion(442), replayer version"),
+        "the 0x1ba recording must be refused by its version:\n{stderr}"
+    );
+}
+
+/// A genuine 0x1bb recording is refused by its version before any
+/// guest runs. That recording is real and stays checked in exactly as
+/// it was made, but its stream holds the inserted variant numbering
+/// 0x1bc repaired: bincode numbers variants by position, so its Exec
+/// isn't tag 23 any more and its opens carry a file identity the old
+/// Open layout doesn't have. Reusing 0x1bb for the repaired format
+/// would have met those bytes instead of naming them. The refusal
+/// names the recording's version, 443. A fresh current-version
+/// recording of the same guest replaces this fixture as the replay
+/// control; nothing here relabels it.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_genuine_0x1bb_recording_is_refused_by_its_version() {
+    const ID: &str = "64209a07d9d04c1985f2eaa3bdfe9ec4";
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/recordings")
+        .join(ID);
+    let run = UnpinnedRun::new();
+    copy_recording(&fixture, &run.data().join(ID));
+    let (status, stdout, stderr) = run.run(&["--log=debug", "replay", "--autopilot", ID], &[]);
+    assert_eq!(
+        status,
+        Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT),
+        "{stderr}"
+    );
+    assert_eq!(stdout, "", "no guest may run:\n{stderr}");
+    assert!(
+        stderr.contains("Version mismatch, recording version RecordVersion(443), replayer version"),
+        "the 0x1bb recording must be refused by its version:\n{stderr}"
+    );
+}
+
 /// A genuine pre-split (0x1a0) recording of a CPUID-dependent guest
 /// is refused by its version before any guest runs. It replayed bit
 /// for bit on the legacy table while the 0x1a1 replayer kept a
 /// window open for it; 0x1aa changed the vfork child priority that
-/// every older recording was made under, and closed the window. The
-/// fixture under tests/fixtures/recordings was recorded by a
-/// pre-fix binary (see its README); its guest prints a LEAK line
-/// per leaked bit. Its copies edited to the current version still
-/// exercise the psABI era's digest gate: without a digest one is
-/// refused by name, and with the psABI table's digest one replays
-/// on that table and departs from the recorded output.
+/// every older recording was made under, and closed the window, and
+/// 0x1ab changed how a call whose sleeping mask its turn could not
+/// read is granted. The fixture under tests/fixtures/recordings was
+/// recorded by a pre-fix binary (see its README); its guest prints a
+/// LEAK line per leaked bit. Its copies edited to the current version
+/// still exercise the psABI era's digest gate: without a digest one is
+/// refused by name. A copy forced past that gate can't replay any
+/// more: its bytes decode again at 0x1bc, but replay accepts only OpenV2.
+/// The gate is also
+/// exercised on a current recording of the same guest, recorded
+/// separately
+/// (`a_current_recording_of_the_cpuid_probe_replays_on_the_table_its_digest_binds`).
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn a_genuine_pre_psabi_recording_is_refused_by_its_version() {
-    const ID: &str = "7a1b8833fde348c785270b61161d3a17";
+    const ID: &str = PRE_PSABI_RECORDING;
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/recordings")
         .join(ID);
@@ -67653,10 +75684,19 @@ fn a_genuine_pre_psabi_recording_is_refused_by_its_version() {
     copy_recording(&fixture, &run.data().join(ID));
     let (status, stdout, stderr) = run.run(&["--log=debug", "replay", "--autopilot", ID], &[]);
     assert_ne!(status, Some(0), "{stderr}");
+    assert_eq!(
+        status,
+        Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT),
+        "{stderr}"
+    );
     assert_eq!(stdout, "", "no guest may run:\n{stderr}");
     assert!(
         stderr.contains("Version mismatch, recording version RecordVersion(416)"),
         "the 0x1a0 recording must be refused by its version:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("HERMIT_POLICY_REFUSAL class=policy-refusal"),
+        "{stderr}"
     );
 
     // The same recording claiming the current, psABI-era version
@@ -67667,61 +75707,189 @@ fn a_genuine_pre_psabi_recording_is_refused_by_its_version() {
     let metadata_path = edited.data().join(ID).join("metadata.json");
     let mut metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
-    metadata["version"] = 0x1aa.into();
+    metadata["version"] = 0x1bc.into();
     fs::write(&metadata_path, serde_json::to_string(&metadata).unwrap()).unwrap();
+    // A current-version recording has an expiry log: the writer's header
+    // alone, as a run with no host-clock expiry writes it.
+    fs::write(
+        edited.data().join(ID).join("expiries"),
+        "hermit-expiries 1\n",
+    )
+    .unwrap();
     let (status, stdout, stderr) = edited.run(&["--log=debug", "replay", "--autopilot", ID], &[]);
     assert_ne!(status, Some(0), "{stderr}");
     assert_ne!(stdout, expected, "{stderr}");
     assert!(stderr.contains("carries no CPUID table digest"), "{stderr}");
 
-    // The output-discriminating control: the same recording claiming
-    // the psABI era WITH that table's digest passes the digest gate
-    // and replays on the psABI table, where the guest's branches on
-    // the seven bits go the other way and the replay departs from
-    // the recorded output instead of reproducing it, so the table
-    // the digest binds is pinned by output, not only by the refusal.
-    let forced = UnpinnedRun::new();
-    copy_recording(&fixture, &forced.data().join(ID));
-    let metadata_path = forced.data().join(ID).join("metadata.json");
-    let mut metadata: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
-    metadata["version"] = 0x1aa.into();
-    let digest = detcore::virtual_cpuid_digest(&detcore::Config {
-        cpu_profile: detcore_model::cpu_profile::CpuProfile::X86_64V2,
-        ..Default::default()
-    });
-    metadata["cpu_table_digest"] = digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>()
-        .into();
-    fs::write(&metadata_path, serde_json::to_string(&metadata).unwrap()).unwrap();
-    let (status, stdout, stderr) = forced.run(&["--log=debug", "replay", "--autopilot", ID], &[]);
+    // The old forced-digest control, which relabeled this stream as
+    // current and replayed it on the psABI table, can't survive the
+    // schema moves since: its opens are the old Open form and replay
+    // accepts only OpenV2, with no fallback. The genuine current-version
+    // fixture pins the table by output instead.
+}
+
+/// The genuine pre-split (0x1a0) recording under tests/fixtures/recordings.
+const PRE_PSABI_RECORDING: &str = "7a1b8833fde348c785270b61161d3a17";
+
+/// A current recording of the guest the pre-split fixture ran, under
+/// tests/fixtures/recordings.
+const CURRENT_CPUID_RECORDING: &str = "399b739532674821b8ca26dedb39ce89";
+
+/// A current recording of the CPUID probe the pre-split fixture ran,
+/// recorded separately by a current build on the psABI x86-64-v2
+/// table (tests/fixtures/recordings/README.md says how; a
+/// RECORD_VERSION bump records it again). It replays bit for bit on
+/// the table its digest binds, and the psABI era's digest gate holds
+/// on it, each refusal by name and before any guest runs:
+/// - a copy without its table digest is refused;
+/// - a copy carrying another table's digest, the legacy table's, is
+///   refused, naming the digest;
+/// - a copy renamed to the legacy table is refused.
+///
+/// The two recordings ran the same guest bytes, one on each table.
+/// Their expected outputs agree on every line the two tables answer
+/// alike and differ from the first line whose verdict the tables flip,
+/// which keeps the two fixtures consistent with each other. The table
+/// the replay presents is pinned by the replay's exact output: the
+/// guest runs again in replay, and on the legacy table its branches on
+/// the seven bits go the other way, so it could not reproduce this
+/// recording's output. A current recording cannot be replayed on the
+/// legacy table to show that departure itself: each way of naming the
+/// legacy table is refused above. The one other table a current
+/// recording may name, x86-64-v3, replays only with matching host
+/// facts and digest, so such an experiment would depend on the host's
+/// qualification. Record and replay refuse the host-no-rdrand table,
+/// because a recording does not bind the host's CPUID state.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_current_recording_of_the_cpuid_probe_replays_on_the_table_its_digest_binds() {
+    let recordings = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recordings");
+    let fixture = recordings.join(CURRENT_CPUID_RECORDING);
+    let expected = fs::read_to_string(
+        recordings.join(format!("{CURRENT_CPUID_RECORDING}-expected-stdout.txt")),
+    )
+    .unwrap();
+    let legacy_expected =
+        fs::read_to_string(recordings.join(format!("{PRE_PSABI_RECORDING}-expected-stdout.txt")))
+            .unwrap();
+    let guest_snapshots = |id: &str| {
+        let mut names: Vec<_> = fs::read_dir(recordings.join(id).join("exec_files"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(
+        guest_snapshots(CURRENT_CPUID_RECORDING),
+        guest_snapshots(PRE_PSABI_RECORDING),
+        "both recordings ran the same guest bytes"
+    );
+    let metadata_of = |run: &UnpinnedRun| {
+        run.data()
+            .join(CURRENT_CPUID_RECORDING)
+            .join("metadata.json")
+    };
+    let edited = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let run = UnpinnedRun::new();
+        copy_recording(&fixture, &run.data().join(CURRENT_CPUID_RECORDING));
+        let path = metadata_of(&run);
+        let mut metadata: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        edit(&mut metadata);
+        fs::write(&path, serde_json::to_string(&metadata).unwrap()).unwrap();
+        run
+    };
+    let replay = |run: &UnpinnedRun| {
+        run.run(
+            &[
+                "--log=debug",
+                "replay",
+                "--autopilot",
+                CURRENT_CPUID_RECORDING,
+            ],
+            &[],
+        )
+    };
+
+    // The recording replays bit for bit, on the psABI table.
+    let run = UnpinnedRun::new();
+    copy_recording(&fixture, &run.data().join(CURRENT_CPUID_RECORDING));
+    let metadata: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(metadata_of(&run)).unwrap()).unwrap();
+    assert_eq!(metadata["cpu_profile"], "x86-64-v2", "{metadata:#}");
+    let (status, stdout, stderr) = replay(&run);
+    assert_eq!(
+        (status, stdout.as_str()),
+        (Some(CURRENT_CPUID_RECORDING_EXIT), expected.as_str()),
+        "the current recording must replay bit for bit; a RECORD_VERSION bump records it \
+         again (tests/fixtures/recordings/README.md):\n{stderr}"
+    );
+    assert_eq!(logged_profile(&stderr), Some("x86-64-v2"), "{stderr}");
+
+    // The two tables' outputs of the same guest agree up to the first
+    // line whose verdict the tables flip, and differ from it on.
+    let first_difference = expected
+        .lines()
+        .zip(legacy_expected.lines())
+        .position(|(current, legacy)| current != legacy);
+    assert_eq!(
+        first_difference,
+        Some(5),
+        "the outputs depart at the first leak line:\n{expected}\n{legacy_expected}"
+    );
     assert!(
-        !stderr.contains("CPUID table digest"),
-        "the forced copy must pass the digest gate:\n{stderr}"
+        legacy_expected
+            .lines()
+            .nth(5)
+            .is_some_and(|line| line.starts_with("known leak avx hidden: LEAK")),
+        "{legacy_expected}"
     );
-    assert_eq!(
-        logged_profile(&stderr),
-        Some("x86-64-v2"),
-        "the forced copy must present the psABI table:\n{stderr}"
-    );
+
+    // Without its digest, the recording is refused by name.
+    let run = edited(&|metadata| {
+        metadata.as_object_mut().unwrap().remove("cpu_table_digest");
+    });
+    let (status, stdout, stderr) = replay(&run);
     assert_ne!(status, Some(0), "{stderr}");
-    // The departure is exactly at the first discriminating line:
-    // every line the two tables answer alike is reproduced, and
-    // the replay stops on the write whose verdict the psABI
-    // table flips, so stdout ends mid-line there.
-    assert_eq!(
-        stdout,
-        "v2\n\
-         sse2 advertised: ok\n\
-         v2 features advertised: ok\n\
-         v3 leaf1 features hidden: ok\n\
-         rdrand masked: ok\n\
-         known leak avx hidden",
-        "the forced replay must depart at the first leak line:\n{stderr}"
+    assert_eq!(stdout, "", "no guest may run:\n{stderr}");
+    assert!(stderr.contains("carries no CPUID table digest"), "{stderr}");
+
+    // With the legacy table's digest, it is refused, naming the digest.
+    let legacy_digest = detcore::virtual_cpuid_digest(&detcore::Config {
+        cpu_profile: detcore_model::cpu_profile::CpuProfile::X86_64V2LegacyBroadwell,
+        ..Default::default()
+    })
+    .iter()
+    .map(|byte| format!("{byte:02x}"))
+    .collect::<String>();
+    let run = edited(&|metadata| metadata["cpu_table_digest"] = legacy_digest.clone().into());
+    let (status, stdout, stderr) = replay(&run);
+    assert_ne!(status, Some(0), "{stderr}");
+    assert_eq!(stdout, "", "no guest may run:\n{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "CPUID table digest \"{legacy_digest}\" is not this replayer's"
+        )),
+        "{stderr}"
+    );
+
+    // Renamed to the legacy table, it is refused by name.
+    let run = edited(&|metadata| metadata["cpu_profile"] = "x86-64-v2-legacy".into());
+    let (status, stdout, stderr) = replay(&run);
+    assert_ne!(status, Some(0), "{stderr}");
+    assert_eq!(stdout, "", "no guest may run:\n{stderr}");
+    assert!(
+        stderr.contains("names the legacy x86-64-v2 table at a psABI-era recording version"),
+        "{stderr}"
     );
 }
+
+/// The exit status the current recording's guest recorded: the
+/// leak-reporting probe exits nonzero where its known leaks are fixed,
+/// as they are on the psABI table.
+#[cfg(target_arch = "x86_64")]
+const CURRENT_CPUID_RECORDING_EXIT: i32 = 1;
 
 /// `record start` refuses the legacy table by name before any
 /// guest runs: it exists for pre-split recordings and documents,
@@ -67794,12 +75962,13 @@ fn hermit_cpu_profile_in_the_environment_does_not_lift_a_documents_migration() {
     );
 }
 
-/// The checked-in recordings are exported publicly, so no file of
-/// them may carry the recording host's environment: no
-/// home-directory paths, host names, or internal tree or domain
-/// names. The fixture was recorded with `--base-env=minimal` from a
-/// neutral scratch directory for exactly this property (see its
-/// README); this scan keeps a future re-record honest.
+/// The checked-in recordings, the pre-split one and the current ones,
+/// are exported publicly, so no file of them may carry the recording
+/// host's environment: no home-directory paths, host names, or
+/// internal tree or domain names. Each was recorded with
+/// `--base-env=minimal` from a neutral scratch directory for exactly
+/// this property (see their README); this scan keeps a future
+/// re-record honest.
 #[test]
 fn the_checked_in_pre_psabi_recording_carries_no_host_environment() {
     const FORBIDDEN: &[&[u8]] = &[
@@ -67874,14 +76043,20 @@ fn the_checked_in_pre_psabi_recording_carries_no_host_environment() {
         hits.join("\n")
     );
 
-    // The recorded guest environment is exactly the synthetic
+    // Each recording's guest environment is exactly the synthetic
     // minimal set `--base-env=minimal` presents, key for key:
-    // anything else in `envs` came from a recording host. Both
-    // checked-in recordings, the pre-split one and its re-record at
-    // the current version, were made that way.
+    // anything else in `envs` came from a recording host. All
+    // checked-in recordings, the pre-split one and its re-records at
+    // 0x1aa and at the current version, were made that way.
     for id in [
-        "7a1b8833fde348c785270b61161d3a17",
+        PRE_PSABI_RECORDING,
         "8c7a2e4565e34dd8af7eaf087de353bc",
+        "7f9a2f7324714fe988a7ea8102b67715",
+        "2f82140aed9746d7b9e9fe59eb6f58b9",
+        "d63cc2c14d654430880806126c1fb9bf",
+        "5bbf9196adcb434f91a6a9f27e50d8a7",
+        "64209a07d9d04c1985f2eaa3bdfe9ec4",
+        "399b739532674821b8ca26dedb39ce89",
     ] {
         let metadata: serde_json::Value =
             serde_json::from_slice(&fs::read(root.join(id).join("metadata.json")).unwrap())
@@ -67906,6 +76081,587 @@ fn the_checked_in_pre_psabi_recording_carries_no_host_environment() {
             "the checked-in recording {id}'s guest environment is not the minimal set"
         );
     }
+}
+
+/// The directory that `tests/fixtures/recordings/record-neutral-root.sh`
+/// binds a recording's whole world to: the container root it records in
+/// holds nothing else that a recording could name, so every path such a
+/// recording stores lies under it.
+const NEUTRAL_DIRECTORY: &str = "/tmp/v2record";
+
+/// The checked-in recordings that a host made before that recipe existed.
+/// They are genuine recordings of older versions, which replay refuses by
+/// version, so they cannot be made again; their mount tables name their
+/// host's storage. No other recording is exempt from [`host_storage_in`].
+/// The exception has an owner: the trunk's clean-up of its recording
+/// fixtures, whose scope includes the genuine pre-psABI recording among
+/// these, retires or replaces these and then deletes this list. The
+/// placeholder-version (0x1ab) recordings joined at integration are
+/// here for the same reason: genuine, host-made, and refused by version,
+/// so they cannot be made again either.
+const HOST_MADE_RECORDINGS: [&str; 5] = [
+    "7a1b8833fde348c785270b61161d3a17",
+    "8c7a2e4565e34dd8af7eaf087de353bc",
+    "7f9a2f7324714fe988a7ea8102b67715",
+    "2f82140aed9746d7b9e9fe59eb6f58b9",
+    "d63cc2c14d654430880806126c1fb9bf",
+];
+
+/// A field a recording stores as text: a JSON string, or the array of byte
+/// values it stores a path in, which a scan of the JSON text cannot read.
+fn recorded_text(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Array(items) => {
+            let bytes: Option<Vec<u8>> = items
+                .iter()
+                .map(|item| item.as_u64().and_then(|n| u8::try_from(n).ok()))
+                .collect();
+            bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        }
+        _ => None,
+    }
+}
+
+/// The guest-visible name Hermit gives the files it installs in a container
+/// (`DETERMINISTIC_*_ROOT` in `src/bin/hermit/container.rs`, which refuses a
+/// root rewrite that is not below it): the root rewrites beside the mount
+/// table name it, never a host's volume.
+const SYNTHETIC_ROOT: &str = "/tmpvol/.hermit/";
+
+/// The top-level directories of a container root that its mount table can show
+/// a mount below: Hermit's base mountpoints (`BASE_MOUNTPOINTS` in
+/// `detcore-model`) and the places it installs mounts of its own.
+const CONTAINER_DIRECTORIES: [&str; 6] = ["/proc", "/sys", "/dev", "/etc", "/run", "/tmp"];
+
+/// Whether `path` is the container's own root or lies inside
+/// [`NEUTRAL_DIRECTORY`]. It compares path components, so a sibling that
+/// only shares the prefix is outside, and a path that climbs out with `..`
+/// is outside too.
+fn in_neutral_directory(path: &str) -> bool {
+    path == "/"
+        || (Path::new(path).starts_with(NEUTRAL_DIRECTORY)
+            && !path.split('/').any(|part| part == ".."))
+}
+
+/// Whether `path` is the container's own root or lies below one of
+/// [`CONTAINER_DIRECTORIES`], without a `..`: where a mount of a container root
+/// built from RAM-backed and virtual file systems is mounted.
+fn in_container_directories(path: &str) -> bool {
+    path == "/"
+        || (CONTAINER_DIRECTORIES
+            .iter()
+            .any(|directory| Path::new(path).starts_with(directory))
+            && !path.split('/').any(|part| part == ".."))
+}
+
+/// The options of a recorded options field, split as Linux's overlay file
+/// system splits its option string: at every comma that no backslash escapes
+/// (`ovl_next_opt`, `fs/overlayfs/params.c`, lines 182-203 at v7.1.3), a
+/// backslash and the character after it staying together. Every other file
+/// system splits at every comma. A kernel that writes a value through
+/// `seq_show_option` (`include/linux/seq_file.h`, lines 264-273) writes a comma
+/// in it as the octal escape `\054`, so the two agree on a field written that
+/// way; the argument does not cover a field written another way.
+fn split_options(text: &str) -> Vec<&str> {
+    let mut options = Vec::new();
+    let mut start = 0;
+    let mut characters = text.char_indices();
+    while let Some((index, character)) = characters.next() {
+        match character {
+            '\\' => {
+                characters.next();
+            }
+            ',' => {
+                options.push(&text[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    options.push(&text[start..]);
+    options
+}
+
+/// `text` without the backslashes of its escapes (`ovl_unescape`,
+/// `fs/overlayfs/params.c`, lines 269-280), where a backslash escapes only a
+/// colon, a comma or a backslash. The kernel drops a backslash before any
+/// character; a recording of a neutral root holds no other, and the scan
+/// refuses by name what it does not read.
+fn unescape_layer(text: &str) -> Result<String, &'static str> {
+    let mut path = String::new();
+    let mut characters = text.chars();
+    while let Some(character) = characters.next() {
+        if character != '\\' {
+            path.push(character);
+            continue;
+        }
+        match characters.next() {
+            Some(escaped @ (':' | ',' | '\\')) => path.push(escaped),
+            Some(_) => return Err("it has an escape the scan does not read"),
+            None => return Err("it ends in a lone backslash"),
+        }
+    }
+    Ok(path)
+}
+
+/// The layers of an overlay `lowerdir` value, split as the kernel splits them
+/// (`ovl_parse_param_lowerdir`, `fs/overlayfs/params.c`, lines 520-610, and
+/// `ovl_parse_param_split_lowerdirs`, lines 210-248): at every colon that no
+/// backslash escapes; a double colon, which ends the regular layers and begins
+/// the data layers, separates two layers like a single one does; a value that
+/// begins with a colon, has three colons in a row or ends in one is refused.
+/// An empty value has no layers (lines 536-537).
+fn lowerdir_layers(value: &str) -> Result<Vec<String>, &'static str> {
+    if value.is_empty() {
+        return Ok(Vec::new());
+    }
+    if value.starts_with(':') {
+        return Err("it begins with a colon");
+    }
+    let mut layers = Vec::new();
+    let mut layer = String::new();
+    let mut colons = 0;
+    let mut characters = value.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '\\' => {
+                // The escape stays with the character it escapes, a colon
+                // included (lines 216-218).
+                let Some(escaped) = characters.next() else {
+                    return Err("it ends in a lone backslash");
+                };
+                layer.push(character);
+                layer.push(escaped);
+                colons = 0;
+            }
+            ':' => {
+                colons += 1;
+                if colons == 2 && characters.peek() == Some(&':') {
+                    return Err("it has three colons in a row");
+                }
+                if colons == 1 {
+                    layers.push(std::mem::take(&mut layer));
+                }
+            }
+            other => {
+                layer.push(other);
+                colons = 0;
+            }
+        }
+    }
+    if colons > 0 {
+        return Err("it ends in a colon");
+    }
+    layers.push(layer);
+    layers.iter().map(|layer| unescape_layer(layer)).collect()
+}
+
+/// The paths that the option `name`, with its `value`, names, as Linux's
+/// overlay file system reads its layer options (`ovl_parse_param`,
+/// `fs/overlayfs/params.c`, lines 612-653): `lowerdir` is a list of layers
+/// ([`lowerdir_layers`]); `lowerdir+` and `datadir+` are one path each, whose
+/// colons and backslashes are the path's own (`ovl_mount_dir_noesc`, lines
+/// 250-267, used for these two by `ovl_kern_path`, lines 404-428); `upperdir`
+/// and `workdir` are one path each, unescaped. `None` for any other option.
+fn overlay_layer_paths(name: &str, value: &str) -> Option<Result<Vec<String>, &'static str>> {
+    match name {
+        "lowerdir" => Some(lowerdir_layers(value)),
+        "lowerdir+" | "datadir+" => Some(Ok(vec![value.to_owned()])),
+        "upperdir" | "workdir" => Some(unescape_layer(value).map(|path| vec![path])),
+        _ => None,
+    }
+}
+
+/// The findings on one root rewrite recorded beside the mount table
+/// (`mountinfo_root_rewrites`): the guest-visible roots are Hermit's own
+/// synthetic names ([`SYNTHETIC_ROOT`]), the host prefixes it replaced lie
+/// inside [`NEUTRAL_DIRECTORY`], and the guest-visible mountpoint prefix is a
+/// container directory. An absent prefix is recorded as null.
+fn rewrite_findings(index: usize, rewrite: &serde_json::Value) -> Vec<String> {
+    if !rewrite.is_object() {
+        return vec![format!("rewrite {index}: is unreadable")];
+    }
+    let mut findings = Vec::new();
+    for (field, required) in [
+        ("deterministic_root", true),
+        ("raw_root_prefix", false),
+        ("deterministic_root_prefix", false),
+        ("raw_mountpoint_prefix", false),
+        ("deterministic_mountpoint_prefix", false),
+    ] {
+        let value = &rewrite[field];
+        if value.is_null() && !required {
+            continue;
+        }
+        let Some(text) = recorded_text(value) else {
+            findings.push(format!("rewrite {index}: {field} is unreadable"));
+            continue;
+        };
+        let synthetic =
+            text.starts_with(SYNTHETIC_ROOT) && !text.split('/').any(|part| part == "..");
+        let finding = match field {
+            "deterministic_root" | "deterministic_root_prefix" if !synthetic => {
+                format!("is not under {SYNTHETIC_ROOT}")
+            }
+            "raw_root_prefix" | "raw_mountpoint_prefix" if !in_neutral_directory(&text) => {
+                format!("is outside {NEUTRAL_DIRECTORY}")
+            }
+            "deterministic_mountpoint_prefix" if !in_container_directories(&text) => {
+                "is outside the container's own directories".to_owned()
+            }
+            _ => continue,
+        };
+        findings.push(format!("rewrite {index}: {field} {text} {finding}"));
+    }
+    findings
+}
+
+/// What the mount table in a recording's metadata says about the machine
+/// that made it: one finding per row and field, and the number of rows
+/// read. The table of a container root built from RAM-backed and virtual
+/// file systems under [`NEUTRAL_DIRECTORY`] says nothing: every row's root
+/// is `/` or lies inside that directory, its mountpoint is a container
+/// directory, its source is a name and not a path, and no option names a
+/// storage subvolume or an account id or carries an absolute path outside the
+/// directory (a relative value of an option other than an overlay layer option
+/// is not read). The paths of an overlay option are read as the kernel reads an
+/// option string given to `mount(2)`, one layer at a time
+/// ([`overlay_layer_paths`]), and a value the scan cannot read is a finding;
+/// the kernel's rules on the order of the layer options are not applied, and
+/// whether a recording stores the options in that form or in the form a kernel
+/// writes back is not established here. The root rewrites beside the table are
+/// held to the same ([`rewrite_findings`]). A field that is neither a string nor
+/// bytes is a finding too, so a changed recording format cannot pass by
+/// being unreadable. A finding names an option and never prints its value,
+/// so an account id is not copied into a failure message.
+fn host_storage_in(metadata: &serde_json::Value) -> (usize, Vec<String>) {
+    let rows = metadata["container_mount_table"]["mounts"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let mut findings = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let text = |field: &str| row.get(field).and_then(recorded_text);
+        match text("root") {
+            Some(root) if in_neutral_directory(&root) => {}
+            Some(root) => findings.push(format!(
+                "row {index}: root {root} is outside {NEUTRAL_DIRECTORY}"
+            )),
+            None => findings.push(format!("row {index}: the root is unreadable")),
+        }
+        match text("mountpoint") {
+            Some(mountpoint) if in_container_directories(&mountpoint) => {}
+            Some(mountpoint) => findings.push(format!(
+                "row {index}: mountpoint {mountpoint} is outside the container's own directories"
+            )),
+            None => findings.push(format!("row {index}: the mountpoint is unreadable")),
+        }
+        match text("source") {
+            Some(source) if !source.contains('/') => {}
+            Some(source) => findings.push(format!("row {index}: source {source} is a path")),
+            None => findings.push(format!("row {index}: the source is unreadable")),
+        }
+        for field in ["mount_options", "super_options"] {
+            let Some(options) = text(field) else {
+                findings.push(format!("row {index}: {field} is unreadable"));
+                continue;
+            };
+            for option in split_options(&options)
+                .into_iter()
+                .filter(|option| !option.is_empty())
+            {
+                let (name, value) = option.split_once('=').unwrap_or((option, ""));
+                if ["subvol", "subvolid", "uid", "gid"].contains(&name) {
+                    findings.push(format!(
+                        "row {index}: {field} has the option {name}, which names host storage \
+                         or an account"
+                    ));
+                    continue;
+                }
+                match overlay_layer_paths(name, value) {
+                    None if value.starts_with('/') && !in_neutral_directory(value) => {
+                        findings.push(format!(
+                            "row {index}: {field} has the option {name}, which names host \
+                             storage or an account"
+                        ));
+                    }
+                    None => {}
+                    Some(Err(why)) => findings.push(format!(
+                        "row {index}: {field} has the option {name}, which the scan cannot \
+                         read: {why}"
+                    )),
+                    Some(Ok(paths)) => {
+                        for (layer, path) in paths.iter().enumerate().map(|(n, path)| (n + 1, path))
+                        {
+                            if !path.starts_with('/') {
+                                findings.push(format!(
+                                    "row {index}: {field} has the option {name}, whose layer \
+                                     {layer} is not an absolute path"
+                                ));
+                            } else if !in_neutral_directory(path) {
+                                findings.push(format!(
+                                    "row {index}: {field} has the option {name}, whose layer \
+                                     {layer} is outside {NEUTRAL_DIRECTORY}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match &metadata["mountinfo_root_rewrites"] {
+        serde_json::Value::Null => {}
+        serde_json::Value::Array(rewrites) => {
+            for (index, rewrite) in rewrites.iter().enumerate() {
+                findings.extend(rewrite_findings(index, rewrite));
+            }
+        }
+        _ => findings.push("the root rewrites are unreadable".to_owned()),
+    }
+    (rows.len(), findings)
+}
+
+/// A checked-in recording that is not on [`HOST_MADE_RECORDINGS`] was made
+/// from the recipe's neutral container root (see the fixtures' README), so
+/// its mount table names no host storage. The scan decodes the byte arrays
+/// the table is stored in and refuses by structure: a root outside the
+/// neutral directory, a path as a source, an option that names a subvolume,
+/// an account id or an absolute path elsewhere (a relative value of an option
+/// other than an overlay layer option is not read). The recipe and this scan
+/// name the same directory.
+#[test]
+fn the_checked_in_recordings_made_from_a_neutral_root_name_no_host_storage() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recordings");
+    let mut scanned = 0;
+    let mut findings = Vec::new();
+    for entry in fs::read_dir(&root).unwrap() {
+        let entry = entry.unwrap();
+        let id = entry.file_name().to_string_lossy().into_owned();
+        if !entry.file_type().unwrap().is_dir() || HOST_MADE_RECORDINGS.contains(&id.as_str()) {
+            continue;
+        }
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&fs::read(entry.path().join("metadata.json")).unwrap()).unwrap();
+        let (rows, hits) = host_storage_in(&metadata);
+        assert!(rows > 0, "recording {id}: no mount table rows to scan");
+        findings.extend(hits.into_iter().map(|hit| format!("{id}: {hit}")));
+        scanned += 1;
+    }
+    for id in HOST_MADE_RECORDINGS {
+        assert!(root.join(id).is_dir(), "stale exemption: no recording {id}");
+    }
+    // The neutral-root recordings are required, not merely scanned if
+    // present: the genuine 0x1ba and 0x1bb refusals and the current
+    // 0x1bc one, each by name.
+    for id in [
+        "5bbf9196adcb434f91a6a9f27e50d8a7",
+        "64209a07d9d04c1985f2eaa3bdfe9ec4",
+        "399b739532674821b8ca26dedb39ce89",
+    ] {
+        assert!(root.join(id).is_dir(), "missing neutral recording {id}");
+        assert!(
+            !HOST_MADE_RECORDINGS.contains(&id),
+            "neutral recording {id} must not be exempt"
+        );
+    }
+    assert_eq!(scanned, 3, "exactly the three neutral recordings");
+    assert!(
+        findings.is_empty(),
+        "host storage in a checked-in recording's mount table:\n{}",
+        findings.join("\n")
+    );
+    let recipe = fs::read_to_string(root.join("record-neutral-root.sh")).unwrap();
+    assert!(
+        recipe.contains(NEUTRAL_DIRECTORY),
+        "the recipe does not name {NEUTRAL_DIRECTORY}"
+    );
+}
+
+/// The rule [`host_storage_in`] accepts a neutral container root and
+/// refuses what a host-made recording's mount table shows, case by case, with
+/// the rows stored as strings and as the arrays of bytes a recording stores
+/// them as. The cases are data, `tests/fixtures/mount-table-rows.json`, so that
+/// any other checker of the rule reads the same ones. The account case is what
+/// a tmpfs mounted inside a user namespace shows: its options carry the
+/// account's `uid=` and `gid=`, which a finding names and does not copy. Every
+/// case that goes wrong is reported, not only the first.
+#[test]
+fn the_host_storage_rule_accepts_a_neutral_root_and_refuses_host_rows() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mount-table-rows.json");
+    let cases: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    let account = cases["account_id"].as_str().unwrap();
+    assert!(
+        cases["refused_rows"].to_string().contains(account),
+        "no refused row carries the account id {account}, so the copy check below checks nothing"
+    );
+    fn cases_of<'a>(cases: &'a serde_json::Value, group: &str) -> &'a [serde_json::Value] {
+        cases[group].as_array().unwrap()
+    }
+    fn texts(value: &serde_json::Value) -> Vec<&str> {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|text| text.as_str().unwrap())
+            .collect()
+    }
+    // `text` as a recording stores a field: the text itself, or the array of
+    // its bytes; a missing value as null.
+    fn stored(value: &serde_json::Value, as_bytes: bool) -> serde_json::Value {
+        match value.as_str() {
+            Some(text) if as_bytes => text.bytes().map(serde_json::Value::from).collect(),
+            Some(text) => text.into(),
+            None => serde_json::Value::Null,
+        }
+    }
+    // The metadata of a recording whose mount table holds `rows` and whose
+    // root rewrites are `rewrites`.
+    fn recording_metadata(
+        rows: &[&serde_json::Value],
+        rewrites: &[&serde_json::Value],
+        as_bytes: bool,
+    ) -> serde_json::Value {
+        let mounts: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|row| {
+                let texts = texts(row);
+                let [root, mountpoint, source, mount_options, super_options] = texts[..] else {
+                    panic!("a row has five fields: {row}");
+                };
+                serde_json::json!({
+                    "root": stored(&root.into(), as_bytes),
+                    "mountpoint": stored(&mountpoint.into(), as_bytes),
+                    "source": stored(&source.into(), as_bytes),
+                    "mount_options": stored(&mount_options.into(), as_bytes),
+                    "super_options": stored(&super_options.into(), as_bytes),
+                })
+            })
+            .collect();
+        let rewrites: Vec<serde_json::Value> = rewrites
+            .iter()
+            .map(|rewrite| {
+                rewrite
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(name, value)| (name.clone(), stored(value, as_bytes)))
+                    .collect::<serde_json::Map<_, _>>()
+                    .into()
+            })
+            .collect();
+        serde_json::json!({
+            "container_mount_table": { "mounts": mounts },
+            "mountinfo_root_rewrites": rewrites,
+        })
+    }
+    // What a refused case must give: every finding text it lists, and none
+    // that copies the account id.
+    fn check_findings(
+        problems: &mut Vec<String>,
+        what: &str,
+        form: &str,
+        case: &serde_json::Value,
+        findings: &[String],
+        account: &str,
+    ) {
+        let text = findings.join("\n");
+        for want in texts(&case["findings"]) {
+            if !text.contains(want) {
+                problems.push(format!(
+                    "{what} ({form}) gave no finding {want:?}: {text:?}"
+                ));
+            }
+        }
+        if text.contains(account) {
+            problems.push(format!(
+                "{what} ({form}): a finding copied the account id: {text:?}"
+            ));
+        }
+    }
+    let neutral_rows: Vec<&serde_json::Value> = cases_of(&cases, "neutral_rows")
+        .iter()
+        .map(|case| &case["row"])
+        .collect();
+    let mut problems = Vec::new();
+    for as_bytes in [false, true] {
+        let form = if as_bytes { "bytes" } else { "strings" };
+        for case in cases_of(&cases, "neutral_rows") {
+            let what = case["what"].as_str().unwrap();
+            let (rows, findings) =
+                host_storage_in(&recording_metadata(&[&case["row"]], &[], as_bytes));
+            if rows != 1 || !findings.is_empty() {
+                problems.push(format!("{what} ({form}) is refused: {findings:?}"));
+            }
+        }
+        let (rows, findings) = host_storage_in(&recording_metadata(&neutral_rows, &[], as_bytes));
+        if rows != neutral_rows.len() || !findings.is_empty() {
+            problems.push(format!(
+                "the neutral rows together ({form}): {rows} rows, {findings:?}"
+            ));
+        }
+        for case in cases_of(&cases, "neutral_rewrites") {
+            let what = case["what"].as_str().unwrap();
+            let (_, findings) = host_storage_in(&recording_metadata(
+                &neutral_rows[..1],
+                &[&case["rewrite"]],
+                as_bytes,
+            ));
+            if !findings.is_empty() {
+                problems.push(format!("{what} ({form}) is refused: {findings:?}"));
+            }
+        }
+        for case in cases_of(&cases, "refused_rows") {
+            let what = case["what"].as_str().unwrap();
+            let (rows, findings) =
+                host_storage_in(&recording_metadata(&[&case["row"]], &[], as_bytes));
+            if rows != 1 {
+                problems.push(format!("{what} ({form}): {rows} rows read"));
+            }
+            check_findings(&mut problems, what, form, case, &findings, account);
+        }
+        for case in cases_of(&cases, "refused_rewrites") {
+            let what = case["what"].as_str().unwrap();
+            let (_, findings) = host_storage_in(&recording_metadata(
+                &neutral_rows[..1],
+                &[&case["rewrite"]],
+                as_bytes,
+            ));
+            check_findings(&mut problems, what, form, case, &findings, account);
+        }
+    }
+    // A field that is neither text nor bytes is a finding, not a pass; and a
+    // metadata document with no table has no rows, which the scan refuses.
+    let mut unreadable = recording_metadata(&neutral_rows[..1], &[], false);
+    unreadable["container_mount_table"]["mounts"][0]["root"] = serde_json::json!(7);
+    unreadable["container_mount_table"]["mounts"][0]["mountpoint"] = serde_json::json!(7);
+    let (_, findings) = host_storage_in(&unreadable);
+    if findings
+        != [
+            "row 0: the root is unreadable",
+            "row 0: the mountpoint is unreadable",
+        ]
+    {
+        problems.push(format!(
+            "a root and a mountpoint that are numbers: {findings:?}"
+        ));
+    }
+    let mut unreadable = recording_metadata(&neutral_rows[..1], &[], false);
+    unreadable["mountinfo_root_rewrites"] = serde_json::json!(7);
+    let (_, findings) = host_storage_in(&unreadable);
+    if findings != ["the root rewrites are unreadable"] {
+        problems.push(format!("root rewrites that are a number: {findings:?}"));
+    }
+    if host_storage_in(&serde_json::json!({})) != (0, Vec::new()) {
+        problems.push("a metadata document with no table has rows".to_owned());
+    }
+    assert!(
+        problems.is_empty(),
+        "the rule gave the wrong answer for {} case(s):\n{}",
+        problems.len(),
+        problems.join("\n")
+    );
 }
 
 /// Runs `image` with `--cpu-profile auto`, which `what` makes resolve to
@@ -68145,9 +76901,8 @@ fn replay_only_ignores_an_unused_requested_cpu_profile() {
 /// into the new directory `run`, replaying `first`'s recording when given:
 /// its exit code, stdout and stderr. With `host_state`, Hermit's
 /// `XDG_CACHE_HOME`, `TMPDIR` and `XDG_RUNTIME_DIR` are inside
-/// `host_state`, so it finds neither a cached x86-64-v3 qualification
-/// nor a shared verdict another process published in the probe's
-/// coordination directory, and measures the XINUSE probe itself.
+/// `host_state`, so its host state is fresh and it measures the
+/// XINUSE probe itself.
 fn v3_verify_half(
     run: &Path,
     first: Option<&Path>,
@@ -68188,7 +76943,7 @@ fn v3_verify_half(
 /// before its container, as the recording does, so a host qualification that
 /// has to measure changes nothing its guest or its log sees. The replay finds
 /// no qualification to reuse ([`v3_verify_half`]'s `host_state`), so it
-/// measures the XINUSE probe (it says so, and publishes its verdict), and its
+/// measures the XINUSE probe (it says so), and its
 /// log still matches the recording's under the canonical comparison, with no
 /// probe line in it and the guest's thread ids where the recording had them
 /// (https://github.com/facebookexperimental/hermit/issues/118). The same
@@ -68219,10 +76974,9 @@ fn replay_only_qualifies_a_v3_recording_before_its_container() {
         return;
     };
     // The replay's host state is fresh per attempt, like its run
-    // directory: a refused first attempt measured and published its
-    // verdict there, and the retry the wrapper then makes would reuse
-    // that pass instead of measuring, so it tested nothing.
-    let (_replay_stdout, replay_stderr, (second, host_state)) =
+    // directory, so its decided cache is empty: the replay
+    // measures for itself and its warning is the proof it did.
+    let Some((_replay_stdout, replay_stderr, (second, host_state))) =
         v3_run_or_refusal_qualified_by(test, v3_qualified_a_moment_ago, || {
             let run = fresh();
             let host_state = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
@@ -68230,10 +76984,12 @@ fn replay_only_qualifies_a_v3_recording_before_its_container() {
                 v3_verify_half(&run, Some(&first), image, Some(host_state.path()));
             (status, out, err, (run, host_state))
         })
-        .expect("unreachable: the qualification panics first");
+    else {
+        panic!("the replay refused after the first half qualified");
+    };
     assert!(
         replay_stderr.contains("WARNING: qualifying this host for --cpu-profile x86-64-v3"),
-        "the replay found a cached pass, so it tested nothing:\n{replay_stderr}"
+        "the replay did not measure, so it tested nothing:\n{replay_stderr}"
     );
     let report = directory.path().join("verify.json");
     let output = hermit(&[
@@ -68263,22 +77019,32 @@ fn replay_only_qualifies_a_v3_recording_before_its_container() {
         "{verdict:#}\n{}",
         stderr(&output)
     );
-    // Only a real probe run writes the shared verdict (a reused pass
-    // writes nothing), so this is the check that proves the replay
-    // measured; the per-host cache file beside it is written on any
-    // pass, reused or measured, and proves nothing.
-    let published = fs::read_dir(host_state.path().join("runtime"))
+    // The replay measured (the warning above is the proof), and
+    // a decided verdict is published per boot beside the probe
+    // lock: exactly the decided-cache file may appear in its
+    // fresh runtime directory, and nothing else probe-shaped.
+    let published: Vec<String> = fs::read_dir(host_state.path().join("runtime"))
         .map(|entries| {
-            entries.filter_map(|entry| entry.ok()).any(|entry| {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                name.starts_with("hermit-xinuse-probe-") && name.ends_with(".json")
-            })
+            entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("hermit-xinuse-probe-") && name.ends_with(".json"))
+                .collect()
         })
-        .unwrap_or(false);
-    assert!(
-        published,
-        "the replay reused a verdict instead of measuring:\n{replay_stderr}"
-    );
+        .unwrap_or_default();
+    if host_reports_a_hypervisor() {
+        assert!(
+            published.is_empty(),
+            "under a hypervisor nothing is cached, so no verdict may be \
+             published: {published:?}\n{replay_stderr}"
+        );
+    } else {
+        assert!(
+            published.len() == 1 && published[0].starts_with("hermit-xinuse-probe-decided-"),
+            "the replay's fresh runtime directory holds {published:?}, not exactly \
+             its one decided verdict:\n{replay_stderr}"
+        );
+    }
     let log = fs::read_to_string(second.join("run.log")).unwrap();
     assert!(
         !log.contains("xinuse probe"),
@@ -69714,8 +78480,10 @@ fn a_timer_armed_by_a_thread_that_blocks_its_signal_wakes_another_thread() {
 /// `clock_nanosleep`, or a `FUTEX_WAIT`; each wait must outlast the third
 /// signal (a count the child keeps in shared memory) and still end long before
 /// the signals stop. A SIGALRM handler must still get `EINTR` and the time
-/// left. Every mode must print native's line, except that record skips the
-/// absolute sleep (see the comment there). The strict, plain and record legs
+/// left. Every mode must print native's line in every leg. Under record an
+/// absolute `clock_nanosleep` waits on the host clock as a relative one does
+/// (`handle_nanosleep_family`); when it only yielded, it returned before the
+/// third signal and record had to skip it. The strict, plain and record legs
 /// emulate the waits and passed before; the `--no-sequentialize-threads` leg
 /// runs them in the kernel.
 #[test]
@@ -69757,12 +78525,6 @@ fn kernel_run_sleeps_and_futex_waits_restart_as_on_linux() {
             let output = hermit(&args);
             assert_success(&output, &args);
             assert_eq!(stdout(&output), expected, "{args:?}");
-        }
-        // Record skips the absolute sleep: without virtual time a
-        // sequentialized absolute clock_nanosleep only yields
-        // (`handle_nanosleep_family`), so it returns before the signals.
-        if mode == "abs" {
-            continue;
         }
         let data_dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("failed to create the recording data dir");
@@ -72699,6 +81461,76 @@ fn futex_pi_lock_commands_match_linux() {
     }
 }
 
+/// Timed FUTEX_LOCK_PI and FUTEX_LOCK_PI2 under `hermit record`, where time is
+/// real (the guest's `timed` mode): a holder thread keeps a PI word and sleeps
+/// in FUTEX_WAIT, and main's FUTEX_LOCK_PI with an absolute CLOCK_REALTIME
+/// deadline 200 ms on, then its FUTEX_LOCK_PI2 with an absolute
+/// CLOCK_MONOTONIC one, must each return ETIMEDOUT only once the clock it
+/// names has reached the deadline, as on Linux. Record files each wait on the
+/// host clock as a PI-lock wait (`futex_host_deadline`,
+/// `sleep_pi_futex_waiter`), and replay ends it where the recording's expiry
+/// log says. The guest prints yes or NO, never a time, so the recording must
+/// print native's lines, and its replay must match at canonical bitwise
+/// parity with INFO messages compared on both sides.
+///
+/// A revert that files a PI lock's timeout on virtual time alone ends each
+/// wait at once, since the scheduler jumps to the deadline when nothing can
+/// run, so record prints NO where native prints yes.
+#[test]
+fn record_timed_pi_locks_wait_until_their_deadlines_and_replay_bitwise() {
+    let _guard = hermit_run_guard();
+    let guest = futex_c_guest(&FUTEX_PI_COMMANDS_GUEST, "futex_pi_commands");
+    let expected = "lock_pi, CLOCK_REALTIME deadline 200 ms on: -1 ETIMEDOUT, word holder|WAITERS; \
+         its clock reached the deadline: yes\n\
+         lock_pi2, CLOCK_MONOTONIC deadline 200 ms on: -1 ETIMEDOUT, word holder|WAITERS; \
+         its clock reached the deadline: yes\n\
+         the holder's unlock_pi with no waiter left: 0, word 0\n";
+    let native = Command::new(guest)
+        .arg("timed")
+        .stdin(Stdio::null())
+        .output()
+        .expect("failed to run the guest natively");
+    assert!(native.status.success(), "natively: {native:?}");
+    assert_eq!(stdout(&native), expected, "natively");
+    let guest = guest.to_str().expect("guest path should be UTF-8");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = format!("--verify-json={}", report.display());
+    let data_arg = format!("--data-dir={}", directory.path().join("data").display());
+    let args = [
+        "record",
+        "start",
+        "--strict",
+        "--base-env=minimal",
+        "--verify",
+        "--verify-strict",
+        report_arg.as_str(),
+        data_arg.as_str(),
+        "--",
+        guest,
+        "timed",
+    ];
+    let mut command = hermit_command(&args);
+    command.env("HERMIT_EPOCH", detcore_model::config::CANONICAL_TEST_EPOCH);
+    let output = hermit_test::hermit_output(&format!("hermit {args:?}"), &mut command);
+    assert_success(&output, &args);
+    assert_eq!(stdout(&output), expected, "{args:?}");
+    assert!(
+        stderr(&output).contains("Success: replay matched recording."),
+        "the replay must match the recording: {output:?}"
+    );
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("record --verify wrote no verdict"))
+            .expect("record --verify verdict is valid JSON");
+    assert_eq!(verdict["bitwise_parity"], true, "{verdict}");
+    for side in ["left", "right"] {
+        assert!(
+            verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+            "no INFO messages compared: {verdict}"
+        );
+    }
+}
+
 /// Four threads contend a PTHREAD_PRIO_INHERIT mutex, which glibc serves with
 /// FUTEX_LOCK_PI and FUTEX_UNLOCK_PI, and every one finds itself alone in the
 /// critical section; the final count matches native. Main holds the mutex
@@ -73940,6 +82772,69 @@ fn run_kvm_costs_one_host_syscall_per_guest_syscall() {
         "KVM costs {per_call:.4} host syscalls per guest syscall, over the budget of 1 \
          (KVM_RUN) plus the 1-in-1024 signal re-check; see \
          https://github.com/rrnewton/hermit/issues/4287"
+    );
+}
+
+/// The traced-syscall counter ([`count_hermit_host_syscalls`]) waits only for
+/// its own thread's children and tracees, so it can run beside other tests in
+/// one test process: while it traces one run of Hermit, a sibling thread keeps
+/// spawning and reaping short-lived children of its own. No sibling wait may
+/// find its child already reaped, and the counter must end with its own
+/// root's exit status.
+#[test]
+fn the_traced_syscall_counter_reaps_only_its_own_threads_children() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    if kvm_unavailable("the_traced_syscall_counter_reaps_only_its_own_threads_children") {
+        eprintln!("skipping the traced-syscall counter's reaping check: /dev/kvm is unavailable");
+        return;
+    }
+    let _guard = hermit_run_guard();
+    let program = kvm_getppid_loop_guest()
+        .to_str()
+        .expect("getppid-loop guest path should be UTF-8");
+    let done = Arc::new(AtomicBool::new(false));
+    let sibling = {
+        let done = Arc::clone(&done);
+        std::thread::spawn(move || {
+            let (mut reaped, mut stolen) = (0u64, 0u64);
+            while !done.load(Ordering::Relaxed) {
+                let mut child = Command::new("/bin/true")
+                    .spawn()
+                    .expect("failed to start a short-lived child");
+                match child.wait() {
+                    Ok(_) => reaped += 1,
+                    Err(error) if error.raw_os_error() == Some(libc::ECHILD) => stolen += 1,
+                    Err(error) => panic!("failed to wait for the sibling's child: {error}"),
+                }
+            }
+            (reaped, stolen)
+        })
+    };
+    let args = ["--backend=kvm", "run", "--", program, "2000"];
+    let counted = std::panic::catch_unwind(|| count_hermit_host_syscalls(&args));
+    done.store(true, Ordering::Relaxed);
+    let (reaped, stolen) = sibling.join().expect("the sibling thread panicked");
+    // Before the counter's own result, so that a run the race reaches reports
+    // the stolen children, whether or not the counter's loop also ended early.
+    assert_eq!(
+        stolen,
+        0,
+        "the counter reaped {stolen} of the sibling thread's {} children (and itself {})",
+        reaped + stolen,
+        if counted.is_err() {
+            "panicked"
+        } else {
+            "returned"
+        }
+    );
+    let (_, status) = counted.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    assert_eq!(status, 0, "{args:?} exited {status}");
+    assert!(
+        reaped > 0,
+        "the sibling thread ran no child while the counter traced"
     );
 }
 
@@ -80832,6 +89727,295 @@ fn own_fdinfo_lock_lines_record_and_replay_alike() {
     );
 }
 
+static PROC_ID_MAP_DIRECTORY_SWAP_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+/// What `tests/c/proc_id_map_directory_swap.c` prints for an open of
+/// `uid_map` that returned its directory's regular file of that name, whose
+/// contents are `0 42 1\n` (a map's shape with a nonzero outside ID, which the
+/// container map's view would rewrite to `0 0 1`), as Linux reads it: its
+/// first three bytes, the position after them, the other four, the end at 7,
+/// and all seven by a pread at 0.
+const ORDINARY_UID_MAP_READS: &str =
+    "replacement\nhead=[0 4]\ncur=3\ntail=[2 1\\n]\nend=7\npread0=[0 42 1\\n]\n";
+
+/// What `tests/c/proc_id_map_directory_swap.c` prints in `swap-witnessed`
+/// before its report, once its second thread has read the test's go byte and
+/// moved the ordinary directory over the descriptor while the open was held.
+const SWAP_WITNESS: &str = "witness: replaced on go, then released the held open\n";
+
+/// `tests/c/proc_id_map_directory_swap.c`, and the ordinary directory it runs
+/// in: the regular file `uid_map` (`0 42 1\n`) and `self-uid-map`, a symbolic
+/// link to `/proc/self/uid_map`.
+fn proc_id_map_directory_swap() -> (&'static str, tempfile::TempDir) {
+    let guest = compiled_c_guest(
+        &PROC_ID_MAP_DIRECTORY_SWAP_GUEST,
+        "proc_id_map_directory_swap",
+    )
+    .to_str()
+    .expect("guest path should be UTF-8");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    fs::write(directory.path().join("uid_map"), "0 42 1\n").unwrap();
+    std::os::unix::fs::symlink("/proc/self/uid_map", directory.path().join("self-uid-map"))
+        .unwrap();
+    (guest, directory)
+}
+
+/// Another thread can replace a directory descriptor between Detcore reading
+/// an open's spelling and the kernel's open: with sequentialized threads at
+/// the open's scheduler turn (a chaos pick, or an expired
+/// `--target-timeslice`), as for a fdinfo
+/// (`another_task_fdinfo_lock_lines_stay_refused_when_a_dup2_moves_the_directory`).
+/// An open of `uid_map` relative to the caller's `/proc/self` directory
+/// descriptor, which a `dup2` there replaces with an ordinary directory, opens
+/// that directory's regular file called `uid_map` while its spelling named the
+/// caller's own id map. The file must read as Linux reads it, bytes and
+/// positions, never as the container's map, whose view would rewrite `0 42 1`
+/// to `0 0 1` and whose seq_file iterator refuses `SEEK_END`: Detcore keeps an
+/// id map's classification only where the returned descriptor's own link
+/// names the same map of the same task (`procfs::id_map_link_confirms_spelling`).
+/// - Natively, the ordinary directory moved over the descriptor before the
+///   open (`replaced`) reads [`ORDINARY_UID_MAP_READS`].
+/// - `swap-witnessed` on ptrace without sequentialized threads, where the
+///   `procfs_spelling_resolved` race probe holds the guest's open of
+///   `uid_map` after Detcore captured its spelling and before the kernel's
+///   open (`point=hold`, which the guest arms for that one open). The test
+///   sends the guest's second thread its go byte only once Hermit reports the
+///   hold; the thread moves the ordinary directory over the descriptor and
+///   only then releases the open. So the replacement lands inside that
+///   interval by construction, with no timing. The guest's witness line,
+///   [`SWAP_WITNESS`], says its second thread read the go byte and moved the
+///   directory; a run without the hold or without the witness is no result.
+///   After the witness, the file must read as natively.
+/// - `swap-race`: a second thread keeps moving the descriptor between the
+///   ordinary directory and `/proc/self` while the guest opens `uid_map` below
+///   it at least 200 times and until it has met both, and checks each regular
+///   file it opened as `replaced` reads it ("wrong" counts the others);
+///   natively, and on ptrace with sequentialized threads under `--chaos` with
+///   seeds 1 and 3 and `--target-timeslice=100000`, which switches threads at
+///   the open's scheduler turn, after its spelling is read and before the
+///   kernel's open. Each run must meet both objects, so that it cannot pass by
+///   never meeting the regular file. Whether a seed's schedule lands a
+///   replacement inside that window was not measured; the probe run above is
+///   the one built to land one.
+///
+/// The control, `the_containers_own_id_map_still_reads_root_to_root_through_every_spelling`,
+/// shows a genuine container map still read as the container's.
+#[test]
+fn an_ordinary_uid_map_keeps_its_bytes_when_a_dup2_moves_the_directory() {
+    let (guest, directory) = proc_id_map_directory_swap();
+    let directory_arg = directory.path().to_str().expect("directory path is UTF-8");
+    let native = Command::new(guest)
+        .args([directory_arg, "replaced"])
+        .output()
+        .expect("run proc-id-map-directory-swap natively");
+    assert!(native.status.success(), "replaced natively: {native:?}");
+    assert_eq!(stdout(&native), ORDINARY_UID_MAP_READS, "replaced natively");
+
+    // The witnessed swap: the `procfs_spelling_resolved` race probe holds
+    // every open while the hold directory lacks its release file. The test
+    // makes the file, so the guest's other opens go by; the guest parks it
+    // just before its open of `uid_map`, so that open, and no other, waits
+    // at the probe, after Detcore captured its spelling and before the
+    // kernel's open. Once Hermit says it holds, the test sends the go byte;
+    // the guest's second thread moves the ordinary directory over the
+    // descriptor, and only then puts the release back. The order comes from
+    // the hold, not from timing: the deadline only bounds a run that never
+    // reaches it. The log goes to a file: a pipe nobody reads while the test
+    // waits would fill and stop Hermit.
+    const HELD: &str = "race_probe: procfs_spelling_resolved holding until";
+    let hold_dir = directory.path().join("hold");
+    fs::create_dir(&hold_dir).expect("create the hold directory");
+    fs::write(hold_dir.join("procfs_spelling_resolved"), b"").expect("make the release file");
+    let hold_arg = hold_dir.to_str().expect("hold path is UTF-8");
+    let log_path = directory.path().join("swap-witnessed.log");
+    let args = [
+        "--backend",
+        "ptrace",
+        "run",
+        "--no-sequentialize-threads",
+        "--max-timeslice=disabled",
+        "--base-env=minimal",
+        "--",
+        guest,
+        directory_arg,
+        "swap-witnessed",
+        hold_arg,
+    ];
+    let label = format!("hermit {args:?}");
+    let mut command = hermit_command(&args);
+    command
+        .env("HERMIT_RACE_PROBE", "procfs_spelling_resolved=hold")
+        .env("HERMIT_RACE_PROBE_HOLD_DIR", &hold_dir);
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(fs::File::create(&log_path).expect("create the log file"))
+        .spawn()
+        .expect("failed to start hermit");
+    let mut go = child.stdin.take().expect("hermit stdin is piped");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut held = false;
+    while !held && Instant::now() < deadline {
+        held = fs::read_to_string(&log_path).is_ok_and(|log| log.contains(HELD));
+        if !held {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    if held {
+        go.write_all(b"g").expect("send the go byte");
+    } else {
+        let _ = child.kill();
+    }
+    drop(go);
+    let output = child.wait_with_output().expect("wait for hermit");
+    let log = fs::read_to_string(&log_path).unwrap_or_default();
+    hermit_test::abort_on_host_fact_v3_refusal(&label, &command, &output);
+    assert!(
+        held,
+        "{label}: NO RESULT: the probe never held the open of uid_map:\n{log}"
+    );
+    assert_eq!(
+        log.matches(HELD).count(),
+        1,
+        "{label}: NO RESULT: the probe held another open than uid_map's:\n{log}"
+    );
+    let shown = stdout(&output);
+    let Some(reads) = shown.strip_prefix(SWAP_WITNESS) else {
+        panic!(
+            "{label}: NO RESULT: the guest printed no witness of the replacement:\n{shown}\n{log}"
+        );
+    };
+    assert_eq!(
+        reads, ORDINARY_UID_MAP_READS,
+        "the regular file the open returned, on ptrace: {log}"
+    );
+    assert!(
+        output.status.success(),
+        "{label}: {:?}\n{log}",
+        output.status
+    );
+
+    // The race's counts: reads, wrong (a regular file that did not read as
+    // `replaced` reads it), replaced (regular files), procfs (id maps) and
+    // failed (opens that failed).
+    let counts = |transcript: &str| -> [u64; 5] {
+        let line = transcript
+            .strip_prefix("swap race: ")
+            .and_then(|rest| rest.strip_suffix('\n'))
+            .unwrap_or_else(|| panic!("the race's line: {transcript:?}"));
+        let mut values = [0u64; 5];
+        let names = ["reads", "wrong", "replaced", "procfs", "failed"];
+        let fields: Vec<&str> = line.split(' ').collect();
+        assert_eq!(fields.len(), names.len(), "the race's line: {line}");
+        for ((value, name), field) in values.iter_mut().zip(names).zip(fields) {
+            let (key, number) = field.split_once('=').expect("key=value");
+            assert_eq!(key, name, "the race's line: {line}");
+            *value = number.parse().expect("a count");
+        }
+        values
+    };
+    let native = Command::new(guest)
+        .args([directory_arg, "swap-race"])
+        .output()
+        .expect("run proc-id-map-directory-swap natively");
+    assert!(native.status.success(), "swap-race natively: {native:?}");
+    let linux = stdout(&native);
+    let [reads, wrong, replaced, procfs, failed] = counts(&linux);
+    assert!(
+        reads >= 200 && (wrong, failed) == (0, 0),
+        "the race natively: {linux}"
+    );
+    assert!(
+        replaced > 0 && procfs > 0,
+        "the race natively met both objects: {linux}"
+    );
+    // With sequentialized threads the second thread runs only where the
+    // scheduler switches at a syscall: under --chaos with a syscall-boundary
+    // timeslice, which also reaches the open's scheduler turn, after its
+    // spelling was read and before the kernel's open.
+    for seed in ["--seed=1", "--seed=3"] {
+        let args = [
+            "--backend",
+            "ptrace",
+            "run",
+            "--base-env=minimal",
+            "--chaos",
+            seed,
+            "--target-timeslice=100000",
+            "--",
+            guest,
+            directory_arg,
+            "swap-race",
+        ];
+        let run = hermit(&args);
+        assert_success(&run, &args);
+        let shown = stdout(&run);
+        let [reads, wrong, replaced, procfs, failed] = counts(&shown);
+        assert!(reads >= 200, "the race {seed}: {shown}");
+        assert_eq!((wrong, failed), (0, 0), "the race {seed}: {shown}");
+        assert!(
+            replaced > 0 && procfs > 0,
+            "the race {seed} met both objects: {shown}"
+        );
+    }
+}
+
+/// The control for `an_ordinary_uid_map_keeps_its_bytes_when_a_dup2_moves_the_directory`:
+/// the container namespace's own `uid_map` and `gid_map`, opened from inside
+/// it, still read `0 0 1` wherever the descriptor's own link confirms the map
+/// its spelling named (https://github.com/facebookexperimental/hermit/issues/439):
+/// through the caller's `/proc/self` and `/proc/thread-self` directory
+/// descriptors, whose links name the task by number (`/proc/<pid>/uid_map`,
+/// `/proc/<pid>/task/<tid>/gid_map`), as `/proc/self/uid_map`, and as
+/// `/proc/<pid>/gid_map`; and it stays a map, whose `seq_lseek` refuses
+/// `SEEK_END` after a read (EINVAL), as Linux's does. Hermit's caller is user
+/// 1000 of a user namespace of its own (`in_a_user_namespace_of_its_own_as`),
+/// so the kernel's map names 1000 for the container's root whoever runs the
+/// suite (the pinned-root validation's root would read `0 0 1` from the kernel
+/// too): the same map opened through a symbolic link, which only the
+/// descriptor's link classifies, keeps the kernel's bytes, `0 1000 1`, so the
+/// `0 0 1` lines are Detcore's view and not the kernel's. Namespaces, not
+/// CPUID, are what this observes, so the host's CPUID serves, with x86-64-v2
+/// named, as in `run_guest_lives_in_a_user_namespace_of_its_own_seen_natively`.
+#[test]
+fn the_containers_own_id_map_still_reads_root_to_root_through_every_spelling() {
+    // `uid_m_show` and `gid_m_show` print each extent as "%10u %10u %10u\n";
+    // the guest prints the newline as \n.
+    const ROOT_TO_ROOT: &str = "[         0          0          1\\n]";
+    const KERNELS: &str = "[         0       1000          1\\n]";
+    let (guest, directory) = proc_id_map_directory_swap();
+    let directory_arg = directory.path().to_str().expect("directory path is UTF-8");
+    let args = [
+        "--log=error",
+        "run",
+        "--base-env=minimal",
+        "--no-virtualize-cpuid",
+        "--cpu-profile=x86-64-v2",
+        "--max-timeslice=disabled",
+        "--",
+        guest,
+        directory_arg,
+        "container-maps",
+    ];
+    let mut command = hermit_command(&args);
+    in_a_user_namespace_of_its_own_as(&mut command, 1000);
+    let output = hermit_test::hermit_output(&format!("hermit {args:?}"), &mut command);
+    assert_success(&output, &args);
+    assert_eq!(
+        stdout(&output),
+        format!(
+            "self_directory={ROOT_TO_ROOT}\n\
+             thread_self_directory={ROOT_TO_ROOT}\n\
+             absolute={ROOT_TO_ROOT}\n\
+             numbered={ROOT_TO_ROOT}\n\
+             through_symlink={KERNELS}\n\
+             self_directory_seek_end=EINVAL\n"
+        ),
+        "{}",
+        stderr(&output)
+    );
+}
+
 /// Where the guest's procfs is not the kernel's (KVM), Detcore renders
 /// `/proc/locks` from its lock ledger (package K slice K8-h), which learns
 /// each description's locks from the backend's `descriptor_status` fact:
@@ -82376,9 +91560,11 @@ fn a_blocking_binder_read_does_not_hold_the_guests_turn() {
 #[test]
 fn host_capabilities_never_touches_the_probe_cache() {
     let cache_home = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let runtime_dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let mut command = hermit_command(&["host-capabilities", "--cpu-profile", "x86-64-v3"]);
     command
         .env("XDG_CACHE_HOME", cache_home.path())
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
         .stdin(Stdio::null());
     let output = hermit_test::hermit_output("hermit host-capabilities", &mut command);
     let text = stdout(&output);
@@ -82391,6 +91577,21 @@ fn host_capabilities_never_touches_the_probe_cache() {
         !cache_home.path().join("hermit").exists(),
         "host-capabilities wrote the cache"
     );
+    // The decided cache lives beside the probe lock in the
+    // runtime directory: the diagnostic neither reads nor
+    // writes it there either.
+    let decided = std::fs::read_dir(runtime_dir.path())
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+                .filter(|name| {
+                    name.to_str()
+                        .is_some_and(|name| name.starts_with("hermit-xinuse-probe-decided-"))
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(decided, 0, "host-capabilities wrote a decided verdict");
 }
 
 /// Negative control for MPX widening: a still-uncovered XCR0 component
@@ -82450,6 +91651,9 @@ fn procfs_own_directory_at_l2(backend: &str, level: &str, modes: &[&str]) -> Str
         backend,
         "run",
         "--strict",
+        // The own directories, not preemption:
+        // a disabled timeslice keeps the strict run off the branch counter.
+        "--max-timeslice=disabled",
         &level_arg,
         "--verify",
         "--verify-strict",
@@ -82491,6 +91695,7 @@ fn procfs_own_directory_strict(backend: &str, modes: &[&str], loss: &str) -> Str
         backend,
         "run",
         "--strict",
+        "--max-timeslice=disabled",
         "--proc=standard",
         "--epoch=2026-01-01T00:00:00Z",
         "--base-env=minimal",

@@ -339,10 +339,13 @@ def exact_branch_counter(hermit: Path) -> tuple[bool, str]:
     --strict` on ptrace refuses where it is absent, so strict tests skip there,
     as the CI runner skips strict cells on such hosts."""
     try:
+        # stderr stays separate: the binary's tracing (a WARN on hosts
+        # without performance counters) must never enter the parsed
+        # stdout.
         r = subprocess.run(
             [str(hermit), "host-capabilities", "--json"],
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.PIPE,
             timeout=60,
         )
         verdict = json.loads(r.stdout)["exact_branch_counter"]

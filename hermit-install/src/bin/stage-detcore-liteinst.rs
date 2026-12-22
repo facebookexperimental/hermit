@@ -30,6 +30,9 @@
 //! profile's per-class delivery is not yet measured (see
 //! `require_profile_flags_applied`), so no Buck receipt has ever been
 //! emitted.
+
+#![forbid(unsafe_code)]
+
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;

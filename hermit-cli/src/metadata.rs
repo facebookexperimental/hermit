@@ -47,6 +47,9 @@ impl RecordVersion {
         // RECORD_VERSION moved to 0x1aa: a 0x1a0 recording, like a
         // 0x1a1 one, was made under the vfork child priority that
         // 0x1aa replaces, so it would replay with another schedule.
+        // It was also made by a scheduler whose grants could arm a
+        // call from a mask its turn could not read, which 0x1ab
+        // replaces; the window stays closed.
         self == other
     }
 }
@@ -1047,7 +1050,126 @@ impl RecordVersion {
 // posix_spawn or a clone with CLONE_VFORK was followed by an exec,
 // would replay with another schedule. It is refused here, and so is
 // a 0x1a0 recording: the pre-psABI window closes.
-pub(crate) const RECORD_VERSION: RecordVersion = RecordVersion(0x1aa);
+// 0x1aa -> 0x1ab (reserved for this change in the shared version
+// reservation list, the next free value above 0x1aa; land-time
+// numbering applies): Detcore renders /proc/uptime to the
+// centisecond (it printed whole seconds and `.00`), and a stat the kernel
+// opened under record and replay shows its task's start time in field 22
+// (it showed 0).
+// Detcore recomputes both over the recorded procfs bytes during
+// recording and replay, so an older recording replayed under the new
+// rendering would show the guest different bytes: `120.cc` where it
+// recorded `120.00`, a start time above 0 where it recorded 0, and a
+// guest that branched on them would desynchronize. It is refused here.
+// 0x1ab -> 0x1af (0x1ac through 0x1ae are reserved for other open
+// changes in the shared version reservation list; land-time
+// re-derivation still governs): Detcore decides the PR_CAPBSET_READ
+// and PR_CAP_AMBIENT argument-validation cases (EINVAL) itself
+// instead of reaching `record_or_replay`, and the companion gate
+// change returns EPERM for a gate-refused namespace clone or chroot
+// from Detcore before `record_or_replay`. Both change the event stream
+// a recording carries, so a recording made before this version would
+// desync on replay and is refused here. The injected capget and
+// probes the gate performs go through `guest.inject`, which bypasses
+// `T::handle_syscall_event`; they are not themselves recorded. The
+// guest's advertised capability sets are unchanged: no capability is
+// withheld in any profile this change defines.
+// 0x1af -> 0x1b0 (0x1ab on its own base, a placeholder there;
+// renumbered over 0x1ab to 0x1af at integration, leaving 0x1b2
+// through 0x1b9 for the chains still to join below the reserved
+// 0x1ba): a background call whose sleeping
+// mask its turn could not read (a masked pselect6, ppoll or
+// epoll_pwait under record and replay) is no longer armed for a
+// scheduler signal from the thread's own mask at its grant; it
+// rejoins through step 2c, which record mode logs and replay
+// follows. This is defensive: no guest path was found among the
+// writers of the scheduler's shared-queue record that reaches the
+// old arm, but a recording made where it did would replay with a
+// different rejoin. It is refused here.
+// 0x1b0 -> 0x1b1 (0x1ab on its own base; renumbered at integration,
+// leaving 0x1b2 through 0x1b9 for the memory and IO chains below
+// the reserved 0x1ba):
+// under record with real time, Detcore's timed waits (sleeps, timed futex
+// waits, and socket and accept timeouts) run on the host clock, and a
+// recording gains an `expiries` file that says where each ended, which
+// replay obeys instead of virtual time. A recording made before has no
+// such log, and replay would end its timed waits elsewhere, so it is
+// refused here.
+// 0x1b1 -> 0x1b2 (0x1ab in the IO chain, renumbered at integration
+// into the 0x1b2 to 0x1b9 range left below the reserved 0x1ba):
+// Reverie's ioctl decoder answers every typed request, where it panicked
+// on 46 of them (https://github.com/facebookexperimental/hermit/issues/546).
+// A recording can now hold successful events of those requests, as
+// `Return` or as a fixed-size `Ioctl(Other)` output, and replay serves
+// them; a replayer of 0x1aa accepted such a recording and then panicked
+// in the decoder. The bump makes every older replayer refuse it by name.
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(6805)
+// 0x1b2 -> 0x1b3 (0x1ac in the IO chain; written as 0x1a1 -> 0x1a2): record/replay now subscribes to the
+// Detcore passthrough filesystem effects fallocate, truncate,
+// fchmodat2, readahead, sync_file_range and chroot, so a recording
+// carries an event for each where an older recording has none (the
+// call ran natively in both modes); and OpenEvent carries the
+// recorded regular file's identity, which virtual-open coherence
+// binds placeholders by. Either change alone desynchronizes a
+// cross-version stream. The pre-psABI window already closed at
+// 0x1aa, so this version accepts only itself, as every one since.
+// 0x1b3 -> 0x1b4 (0x1ab in the memory chain, renumbered at
+// integration; 0x1b5 through 0x1b9 stay unused below 0x1ba): on
+// the read-only /proc fallback, Detcore serves a guest's write-open of
+// its own /proc/<pid>/mem, which the kernel refuses with EROFS there, and
+// the writes through it, where the host forces such a write
+// (proc_mem.force_override is 'always', recorded as the metadata's
+// proc_mem_force). A recording that served one holds the open re-made
+// read-only and the descriptor-position seeks of each served write,
+// events an older replayer, which leaves the open refused, would
+// desynchronize at. An older recording replays here unchanged (it served
+// none, and its replay serves none), but the exact-match gate refuses it.
+// 0x1b4 -> 0x1ba (a main that ships 0x1aa; 0x1ba is the number reserved
+// for this change in the shared version reservation list; land-time
+// numbering applies): when a pass over /proc/locks took more than one
+// read, Detcore reads the file again from offset 0, until two
+// passes show the guest the same rows of its own with no row twice, and
+// refuses the read by name after eight passes without that. The kernel
+// prints the file a page per read and restarts its walk of the lock
+// list at every read, so a lock the host took or released between two
+// reads showed a row twice or hid one. Every read of every pass, and
+// every seek back to offset 0 between passes, goes through the
+// recorder, so a capture of several reads now records the reads of two
+// or more passes and one seek before each later pass where it recorded
+// the reads of one, and replay takes the same passes, and the same
+// answer to each seek (a refusal to seek ends the capture where the
+// recording ended it), from them. A recording made before, in which a
+// guest read a /proc/locks that took several reads, holds neither a
+// second pass nor the seeks that precede it, and would desynchronize.
+// It is refused here, and so is every other 0x1aa recording.
+// 0x1ba -> 0x1bb (the combined dependency chain; 0x1bb was unused):
+// the genuine 0x1ba recording was made without the IO and memory
+// chains, whose allocations above (0x1b2 to 0x1b4) never shipped in
+// its bytes. OpenEvent now carries the recorded regular file's
+// identity by bincode position, passthrough effects and typed ioctls
+// record events 0x1ba has none of, and a served /proc mem write
+// records its re-made open and seeks. Accepting the real 0x1ba
+// stream at a reused version would meet bytes this replayer cannot
+// decode in step, so the exact-match gate refuses it by name before
+// any guest runs, and the current fixture is recorded again at
+// 0x1bb rather than relabeled.
+// 0x1bb -> 0x1bc (0x1bc was unused; 0x1b5 through 0x1b9 stay unused
+// below it, and this change takes the next value above the shipped
+// one rather than filling a hole): the passthrough variants were
+// inserted among the existing ones, and bincode numbers variants by
+// position, so every later event moved. A stream written before them
+// carries Exec as tag 23, which the inserted enum reads as Fallocate,
+// and its opens lack the file identity a later field then consumes
+// from the next event's bytes. The first 29 tags and the old Open
+// layout are back exactly as they were, with Truncate, Fallocate and
+// OpenV2 appended after Sendfile, so older streams decode as a
+// format again. That repair is itself a different stream shape from
+// 0x1bb, whose genuine recording really holds the inserted numbering
+// and the widened open, so the version can't stay: reusing 0x1bb
+// would meet those bytes instead of naming them, and the exact-match
+// gate now refuses the genuine 0x1bb recording by its version.
+pub(crate) const RECORD_VERSION: RecordVersion = RecordVersion(0x1bc);
 
 /// The last recording version whose `x86-64-v2` (named or absent)
 /// means the pre-psABI legacy table.
@@ -1076,7 +1198,7 @@ pub(crate) const LAST_PRE_PSABI_RECORD_VERSION: RecordVersion = RecordVersion(0x
 /// the version exists to prevent.
 ///
 /// RAISE THIS IN THE SAME COMMIT THAT RAISES RECORD_VERSION.
-const HIGHEST_SHIPPED_RECORD_VERSION: u32 = 0x1aa;
+const HIGHEST_SHIPPED_RECORD_VERSION: u32 = 0x1bc;
 
 const _: () = assert!(
     RECORD_VERSION.0 >= HIGHEST_SHIPPED_RECORD_VERSION,
@@ -1229,6 +1351,15 @@ pub struct Metadata {
     /// Absent means the default scheduler.
     #[serde(default)]
     pub schedule: RecordedSchedule,
+    /// What the recorder's probe found of the host's `/proc/<pid>/mem`
+    /// forced-write policy (`detcore::Config::proc_mem_force`), which decided
+    /// whether the recording served a guest's write to its own memory on a
+    /// read-only `/proc`. A replay takes this decision, never its own host's,
+    /// and names a host that would decide otherwise in a warning. Absent in
+    /// a recording made before the probe existed, which served none: its
+    /// replay serves none either.
+    #[serde(default)]
+    pub proc_mem_force: detcore_model::proc_mem::ProcMemForce,
 }
 
 impl Metadata {
@@ -1294,6 +1425,7 @@ impl Metadata {
             cpu_table_digest: None,
             cpu_profile_residual: None,
             schedule: RecordedSchedule::Default,
+            proc_mem_force: Default::default(),
         })
     }
 
@@ -1352,6 +1484,15 @@ impl Metadata {
 
         command
     }
+}
+
+/// The decision a replay takes on serving a guest's write to its own memory on
+/// a read-only `/proc` (`detcore::Config::proc_mem_force`): its recording's,
+/// never re-made on the replaying host. A recording without one, made before
+/// the probe existed, served none, so its replay serves none, whatever this
+/// host's policy.
+pub(crate) fn replay_proc_mem_force(metadata: &Metadata) -> detcore_model::proc_mem::ProcMemForce {
+    metadata.proc_mem_force.clone()
 }
 
 pub fn record_or_replay_config(data: &Path) -> detcore::Config {
@@ -1434,6 +1575,9 @@ fn record_or_replay_config_with_timer_support(
         deterministic_io: false,
         virtualize_time: crate::RECORD_REPLAY_VIRTUALIZES_TIME,
         virtualize_metadata: false,
+        // rr-like by default; `hermit replay --write-output-files`
+        // opts back into re-applying writes (Replay::spawn overwrites).
+        replay_write_output_files: false,
         mountinfo_root_rewrites: Vec::new(),
         mountinfo_device_rewrites: Vec::new(),
         mountinfo_mount_ids: Vec::new(),
@@ -1450,6 +1594,10 @@ fn record_or_replay_config_with_timer_support(
         // whose containers mount none, and serves no `/proc` directory there.
         directory_placeholder: None,
         container_procfs: false,
+        // The recorder sets what its probe found and records it; the
+        // replayer sets what the recording recorded. See
+        // `record_or_replay_config`'s callers.
+        proc_mem_force: Default::default(),
         virtualize_cpuid: true,
         // The recorder and the replayer set the profile from the command line
         // and the recording; see `record_or_replay_config`'s callers.
@@ -1541,6 +1689,10 @@ fn record_or_replay_config_with_timer_support(
         cap_preemption_charge: false,
         // A `hermit run` option; record and replay take none.
         virtual_timeout: None,
+        // `hermit run` options too: record and replay keep the release
+        // barrier's default limits.
+        release_barrier_sleep_limit: detcore_model::config::DEFAULT_RELEASE_BARRIER_SLEEP_LIMIT,
+        release_barrier_backstop: detcore_model::config::DEFAULT_RELEASE_BARRIER_BACKSTOP,
         // A chaos option of `hermit run`, like `pipe_wake_latency`: record
         // mode's own scheduling, and recordings made before the option
         // existed, wake every timed wait at its deadline.
@@ -1578,6 +1730,9 @@ fn record_or_replay_config_with_timer_support(
         strict_schedule_boundaries: false,
         record_preemptions: false,
         record_preemptions_to: None,
+        choice_tape: None,
+        choice_controller: None,
+        choice_record: None,
         replay_preemptions_from: None,
         replay_schedule_from: None,
         replay_exhausted_panic: false,
@@ -1613,6 +1768,9 @@ fn record_or_replay_config_with_timer_support(
         sysinfo_uptime_offset: 120,
         memory: default_config.memory,
         virtual_cpus: default_config.virtual_cpus,
+        // `hermit record` has no `--kernel-release`, so a recording and
+        // its replays present the fixed release.
+        kernel_release: default_config.kernel_release,
         proc_level: default_config.proc_level,
         interrupt_at: vec![],
         happens_before: None,
@@ -1630,6 +1788,12 @@ fn record_or_replay_config_with_timer_support(
         chaos_slowdown_max_factor: 10.0,
         chaos_epoch_length_ns: 0,
         chaos_instruction_offset: 0,
+        // The historical bound: every recording this rebuilds a configuration
+        // for was scheduled under it (`hermit record` takes no bound, and a
+        // preemption record stores the priorities the bound produced). This
+        // is the pre-option constant, not the current shipped default, so a
+        // later default change cannot silently reschedule recordings.
+        chaos_passover_bound: detcore_model::config::PRE_OPTION_CHAOS_PASSOVER_BOUND,
         fuzz_seed: None,
     }
     .with_backend(|backend| {
@@ -1870,7 +2034,7 @@ mod tests {
         //
         // `compatible_with` is exact equality, so the property to assert is
         // "every OTHER version is refused". Re-deriving the cases from
-        // RECORD_VERSION itself means the window travels with the constant and
+        // RECORD_VERSION itself means the range travels with the constant and
         // cannot go stale.
         let current = RECORD_VERSION.0;
         for delta in 1..=16u32 {
@@ -1978,8 +2142,14 @@ mod tests {
     #[test]
     fn record_and_replay_subscribe_every_determinized_syscall() {
         let config = record_or_replay_config(Path::new("replay-data"));
-        let record = <detcore::Detcore<hermit_record::Recorder> as Tool>::subscriptions(&config);
-        let replay = <detcore::Detcore<hermit_replay::Replayer> as Tool>::subscriptions(&config);
+        let record =
+            <detcore::Detcore<detcore::SeededMode<hermit_record::Recorder>> as Tool>::subscriptions(
+                &config,
+            );
+        let replay =
+            <detcore::Detcore<detcore::SeededMode<hermit_replay::Replayer>> as Tool>::subscriptions(
+                &config,
+            );
 
         for (phase, subscriptions) in [("record", record), ("replay", replay)] {
             let delivered = subscriptions.iter_syscalls().collect::<Vec<_>>();
@@ -2762,6 +2932,56 @@ mod tests {
         assert!(!RECORD_VERSION.compatible_with(&RecordVersion(0x19a)));
         assert!(!RECORD_VERSION.compatible_with(&RecordVersion(0x186)));
         assert!(RECORD_VERSION.compatible_with(&RECORD_VERSION));
+        // The pre-psABI window that accepted 0x1a0 closed at 0x1aa.
+        assert!(!RECORD_VERSION.compatible_with(&RecordVersion(0x1a0)));
+    }
+
+    /// A recording older than 0x1ab was made when /proc/uptime showed
+    /// whole seconds and `.00`, and a stat the kernel opened under record
+    /// and replay showed a start time of 0; Detcore recomputes both over the
+    /// recorded procfs bytes, so replaying it now would show the guest
+    /// different bytes. The version gate refuses it, and the 0x1a0 stream
+    /// the 0x1a1 replayer accepted too.
+    #[test]
+    fn record_version_rejects_streams_from_before_start_times_and_uptime_centiseconds() {
+        assert!(!RECORD_VERSION.compatible_with(&RecordVersion(0x1aa)));
+        assert!(!RECORD_VERSION.compatible_with(&RecordVersion(0x1a1)));
+        assert!(!RECORD_VERSION.compatible_with(&RecordVersion(0x1a0)));
+        assert!(RECORD_VERSION.compatible_with(&RECORD_VERSION));
+    }
+
+    /// A recording older than 0x1b0 was made by a scheduler whose grant of a
+    /// call with an unreadable sleeping mask could arm it from the thread's
+    /// own mask, so replaying it now could rejoin the call elsewhere. The
+    /// version gate refuses it (the parent's 0x1aa, and 0x1a1 and the 0x1a0
+    /// stream the 0x1a1 replayer accepted), and the parent's version refuses
+    /// a current recording the same way.
+    #[test]
+    fn record_version_rejects_streams_from_before_flagged_grants_record_no_mask() {
+        assert!(!RECORD_VERSION.compatible_with(&RecordVersion(0x1aa)));
+        assert!(!RECORD_VERSION.compatible_with(&RecordVersion(0x1a1)));
+        assert!(!RECORD_VERSION.compatible_with(&RecordVersion(0x1a0)));
+        assert!(!RecordVersion(0x1aa).compatible_with(&RECORD_VERSION));
+        assert!(!RecordVersion(0x1a1).compatible_with(&RECORD_VERSION));
+        assert!(RECORD_VERSION.compatible_with(&RECORD_VERSION));
+        assert!(!RECORD_VERSION.compatible_with(&RecordVersion(0x1af)));
+    }
+
+    /// A recording made before Reverie's ioctl decoder answered every typed
+    /// request (0x1aa and earlier) holds no successful event of the 46 newly
+    /// decoded requests, but its replayer would panic on one; the exact gate
+    /// refuses such a recording, and this build's recordings, which can hold
+    /// those events, carry a version no older replayer accepts.
+    #[test]
+    fn record_version_rejects_streams_from_before_typed_ioctl_arms() {
+        assert!(!RECORD_VERSION.compatible_with(&RecordVersion(0x1aa)));
+        assert!(!RECORD_VERSION.compatible_with(&LAST_PRE_PSABI_RECORD_VERSION));
+        // The gate of the 0x1aa replayer, the last to ship before this
+        // change: exact. It refuses this build's recordings by name
+        // ("Version mismatch") instead of replaying them into a decoder
+        // panic.
+        let replayer_0x1aa_accepts = |recording: RecordVersion| recording == RecordVersion(0x1aa);
+        assert!(!replayer_0x1aa_accepts(RECORD_VERSION));
     }
 
     #[test]
@@ -2789,6 +3009,42 @@ mod tests {
         .unwrap();
         assert_eq!(metadata.local_networking, None);
         assert_eq!(metadata.schedule, RecordedSchedule::Default);
+    }
+
+    /// A recording made before the `/proc/<pid>/mem` probe existed served no
+    /// guest write to its own memory on a read-only `/proc`, so its replay
+    /// serves none, even on a host whose policy is `always`; a recording that
+    /// states its decision replays with that decision.
+    #[test]
+    fn a_recording_without_the_proc_mem_decision_replays_serving_no_mem_write() {
+        use detcore_model::proc_mem::ProcMemForce;
+        let document = serde_json::json!({
+            "exe": "/bin/true",
+            "program": "true",
+            "arg0": "true",
+            "args": [],
+            "current_dir": "/",
+            "hostname": null,
+            "domainname": null,
+            "envs": {},
+            "version": RECORD_VERSION,
+        });
+        let older: Metadata = serde_json::from_value(document.clone()).unwrap();
+        assert_eq!(replay_proc_mem_force(&older), ProcMemForce::NotProbed);
+        assert!(!replay_proc_mem_force(&older).serves());
+
+        let mut stated = document;
+        stated["proc_mem_force"] = serde_json::to_value(ProcMemForce::Always).unwrap();
+        let stated: Metadata = serde_json::from_value(stated).unwrap();
+        assert_eq!(replay_proc_mem_force(&stated), ProcMemForce::Always);
+        assert!(replay_proc_mem_force(&stated).serves());
+
+        // What a recorder writes reads back unchanged.
+        let mut written = Metadata::new(&Command::new("/bin/true")).unwrap();
+        written.proc_mem_force = ProcMemForce::ProbeFailed("the open failed".to_owned());
+        let read: Metadata =
+            serde_json::from_value(serde_json::to_value(&written).unwrap()).unwrap();
+        assert_eq!(read.proc_mem_force, written.proc_mem_force);
     }
 
     /// The psABI split is version-keyed at load: named and absent

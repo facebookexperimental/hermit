@@ -38,6 +38,20 @@ HERMIT_RACE_PROBE=bg_harvest_skip=0@0.5 HERMIT_RACE_PROBE_SEED=7 \
   can act at the point once per visit (once per container setup attempt, for
   example). A consumption that fails for any reason but the file being absent fails
   the visit, naming the point.
+- The synchronous gate `release_barrier_epoch` does not wait: under `hold` it stays
+  shut, on every visit, until its file exists, and prints its holding line once;
+  under `hold-each`, until a visit consumes the file. While it is shut neither of
+  the release barrier's limits runs, so it takes nothing but `hold` or `hold-each`,
+  with `HERMIT_RACE_PROBE_HOLD_DIR` naming an existing directory. Under any other
+  item naming it (the bare point, a wait, other text, a hold without that variable
+  or with a directory that does not exist), Hermit refuses to start a guest,
+  naming the gate and why (exit 125, `class=cli-error`), and Detcore leaves the gate
+  open. One gap remains, tracked with the general policy for race probes in
+  https://github.com/facebookexperimental/hermit/issues/550: an inherited valid
+  `release_barrier_epoch=hold` or `release_barrier_epoch=hold-each` whose hold
+  directory exists is still accepted, and both of the barrier's limits stay off
+  for as long as nobody creates the release file. A shut gate is visited on every
+  scheduler pass, so it logs no DEBUG line per visit.
 - A point in Hermit's launcher or a container's init (`setup_mounts_made`) parks
   the run itself, so it is armed only where `HERMIT_RACE_PROBE_HOLD_DIR` names a
   directory holding a file named `launcher-holds-armed`, which the test makes. That is
@@ -48,7 +62,7 @@ HERMIT_RACE_PROBE=bg_harvest_skip=0@0.5 HERMIT_RACE_PROBE_SEED=7 \
   unknown item, no item for the point) fails the setup attempt, naming the point and
   why. A hold not released within 120 seconds fails, naming the point.
 - An item naming an unknown point, or one that does not parse, is reported on stderr
-  and skipped.
+  and skipped, except for an item naming the gate (above).
 
 `HERMIT_RACE_PROBE_SEED` (a `u64`) fixes the choices. Without it a seed is drawn
 from the host clock. Either way Hermit prints one line to its stderr on the first
@@ -60,7 +74,8 @@ must act at a point uses `hold` and waits for its holding line:
 race_probe: HERMIT_RACE_PROBE=bg_harvest_skip=0@0.5 HERMIT_RACE_PROBE_SEED=7
 ```
 
-Each perturbed visit is also logged at DEBUG under the `race_probe` target.
+Each perturbed visit is also logged at DEBUG under the `race_probe` target, except
+at the gate `release_barrier_epoch` (above).
 
 None of the variables reaches the guest. Under the default `--base-env=host`,
 Hermit removes all three from the guest's environment, as it does for its own
@@ -73,6 +88,7 @@ Hermit removes all three from the guest's environment, as it does for its own
 | `bg_pre_call` | async wait | `detcore/src/syscalls/helpers.rs`, `record_or_replay_blocking_resource_then`, after the grant and before the backgrounded call runs | the call starts late, as if its host thread were slow to run |
 | `bg_post_call` | async wait | the same function, after the call returns and before it asks to rejoin (`BlockedExternalContinue`) | the result is posted late |
 | `bg_harvest_skip` | synchronous | `detcore/src/scheduler.rs`, `step2c_process_io_blockers`, per finished blocker in the scheduler's snapshot | the scheduler treats a finished call as still running for this one check |
+| `release_barrier_epoch` | synchronous gate (`hold` or `hold-each`, with `HERMIT_RACE_PROBE_HOLD_DIR` naming an existing directory, keeps it shut until its release file exists, printing the holding line once; any other item naming it refuses the run by name; it emits no tracing event per visit) | `detcore/src/scheduler.rs`, `step2_release_signaled_background`, on a pass that would start the release barrier's measured epoch (its first sample and the backstop's clock) | the barrier starts its epoch later, as when the scheduler is slow to make that pass; a test holds it until it has seen a continuation held at `bg_post_call`, so the measured interval starts after that acknowledgement (the release-barrier CLI tests in `hermit-cli/tests/cli.rs`) |
 | `fifo_staging_mapped` | async wait | `detcore/src/syscalls/files.rs`, `open_waited_on_fifo`, after the staging page's `mmap` returns and before the path is written | a host process that kills the task in this wait leaves the page mapped and empty, as a kill during the `mmap` does |
 | `fifo_staging_reclaim` | async wait | `detcore/src/syscalls/files.rs`, `unmap_orphaned_staging_pages`, before a task unmaps a staging page that a killed task left | a host process that kills this task too leaves the page to the next task of the address space |
 | `procfs_spelling_resolved` | async wait | `detcore/src/syscalls/files.rs`, `handle_openat`, after Detcore names the directory a relative lookup starts from and before the kernel's open | without sequentialized threads, another guest thread can replace that directory's descriptor before the kernel uses it |
@@ -167,9 +183,11 @@ seed) that failed before the fix must pass after it.
    background calls, look for `Nondeterministic status of backgrounded operations`
    just before a `Skipping global time ahead`.
 3. If one of the points above sits on that edge, probe it.
-4. If not, add a point there with `crate::race_probe::delay` (async) or
-   `crate::race_probe::perturb` (synchronous), add its name to `POINTS`, and
-   document it in the table above.
+4. If not, add a point there with `crate::race_probe::delay` (async),
+   `crate::race_probe::perturb` (synchronous) or `crate::race_probe::gate_closed`
+   (a synchronous gate a test holds shut), add its name to `POINTS` (a gate's also
+   to `GATES`, which limits it to a hold its test can release), and document it in
+   the table above.
 
 A new point must keep the rule above: it may only delay or defer something whose
 timing Hermit already treats as host input.

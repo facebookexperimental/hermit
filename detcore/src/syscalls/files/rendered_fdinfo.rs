@@ -122,7 +122,6 @@ use reverie::Stack;
 use reverie::syscalls;
 use reverie::syscalls::AtFlags;
 use reverie::syscalls::Errno;
-use reverie::syscalls::MemoryAccess;
 use reverie::syscalls::PathPtr;
 use reverie::syscalls::StatxMask;
 use reverie::syscalls::Sysno;
@@ -138,9 +137,10 @@ use crate::procfs::fdinfo::FdinfoKind;
 use crate::procfs::fdinfo::FdinfoLock;
 use crate::procfs::fdinfo::TimerfdLines;
 use crate::procfs_inode;
-use crate::record_or_replay::RecordOrReplay;
+use crate::run_mode::RunMode;
 use crate::stat::DetStat;
 use crate::tool_local::Detcore;
+use crate::r#unsafe::GuestCopies;
 
 /// What Detcore's model holds of the descriptor an fdinfo describes.
 struct DescriptorModel {
@@ -172,7 +172,7 @@ fn fdinfo_position(text: &[u8]) -> Option<i64> {
         .and_then(|position| position.parse().ok())
 }
 
-impl<T: RecordOrReplay> Detcore<T> {
+impl<T: RunMode> Detcore<T> {
     /// Whether Detcore renders the fdinfo of the caller's own descriptors
     /// (package K slice K8-h): where the guest's procfs is not the kernel's
     /// (`procfs_inode::tool_can_name_guest_descriptors`, KVM), so no kernel
@@ -389,6 +389,8 @@ impl<T: RecordOrReplay> Detcore<T> {
                 physical,
                 model.nonblocking,
                 model.rendered.is_some() && model.status_flags & libc::O_NOFOLLOW != 0,
+                (model.ty == FdType::ProcMem)
+                    .then(|| i64::from(model.status_flags & libc::O_ACCMODE)),
             )
         };
         // `O_CLOEXEC` as the descriptor table holds it (`close_on_exec`), which
@@ -620,7 +622,8 @@ impl<T: RecordOrReplay> Detcore<T> {
             | FdType::Pipe
             | FdType::Memfd
             | FdType::Rng
-            | FdType::Pty => file_kind(model.ty, stat, status)?,
+            | FdType::Pty
+            | FdType::ProcMem => file_kind(model.ty, stat, status)?,
         })
     }
 }
@@ -696,7 +699,7 @@ fn driver_prints_fdinfo(rdev: u64) -> bool {
     (major, minor) == (5, 2) || (major, minor) == (10, 200) || major == 226
 }
 
-impl<T: RecordOrReplay> Detcore<T> {
+impl<T: RunMode> Detcore<T> {
     /// The device a lock line shows for the superblock device `raw_device`
     /// the backend reported, as the guest's `mountinfo` shows that file
     /// system's device: through a proven mountinfo-to-metadata rewrite
@@ -742,7 +745,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         let answer = match result {
             Ok(_) => {
                 let value: reverie::syscalls::linux_abi::Statx =
-                    guest.memory().read_value(statx)?;
+                    guest.memory().read_plain(statx)?;
                 (value.stx_mask & reverie::syscalls::linux_abi::STATX_MNT_ID != 0)
                     .then_some(value.stx_mnt_id)
             }

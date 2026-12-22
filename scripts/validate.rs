@@ -1299,7 +1299,7 @@ mod e2e_payload_identity_tests {
 
     /// The SKIPPED line for skipping `what` because this checkout does not carry
     /// `relative`, a file of the open-source Buck layer that the export has never
-    /// carried. Its skip comes out when dh-8zi9o4, which decides where that layer
+    /// carried. Its skip comes out when a later decision, on where that layer
     /// lives after the branch flip, is resolved.
     fn export_skip_line(relative: &str, what: &str) -> String {
         format!(
@@ -1799,7 +1799,7 @@ mod build_mode_environment_tests {
             assert_eq!(std::env::var(BUILD_MODE_ENV).unwrap(), BUILD_MODE_CARGO);
             assert_eq!(std::env::var(RUN_MODE_ENV).unwrap(), RUN_MODE_CARGO);
         }
-        // Buck build mode establishes buck (dh-iz46e): the prepared detcore
+        // Buck build mode establishes buck: the prepared detcore
         // selections consume Buck-built executables, and the established
         // value is what the receipt gate refuses on.
         let established =
@@ -6340,7 +6340,7 @@ fn self_test() -> Result<(), String> {
     if cargo_default.build_mode.is_some() {
         return Err("build mode: Cargo is not the default".into());
     }
-    // Buck build mode parses as an explicit opt-in (dh-iz46e); an unknown
+    // Buck build mode parses as an explicit opt-in; an unknown
     // mode or a second --build-mode still refuses at parse time.
     let buck_mode = parse_argv(&["full".into(), "--build-mode".into(), "buck".into()])
         .map_err(|code| format!("build mode: explicit buck opt-in refused with exit {code}"))?;
@@ -6951,7 +6951,7 @@ cleared-caps refusal names {} starved step(s)",
             // build.host_hermit_link writes and verifies; the other
             // focused compat buckets run their own release builds
             // instead
-            // (https://github.com/rrnewton/dev-hermit-beads/blob/main/issues/dh-u6do9t.md).
+            // (tracked as a separate follow-up).
             let host_run = hermit_manifest_plan::validation_dag::HOST_MANIFEST_RUNS
                 .contains(&consumer.tag().as_str());
             if consumer
@@ -8665,7 +8665,7 @@ fn only_plan_bracket(root: &Path) -> Result<(), String> {
     {
         expected_tags.insert("selftest.validate_rs".to_string());
     }
-    // dh-kra8l9: --only selects the requested IDs and the preflight WITH their
+    // --only selects the requested IDs and the preflight WITH their
     // whole dependency closure, dagrun's own closure over plain and artifact
     // edges (ignore_selected_deps = false). This replaced an expectation of
     // exactly those IDs with every outside edge dropped, so the expected
@@ -8751,7 +8751,7 @@ fn only_plan_bracket(root: &Path) -> Result<(), String> {
         .iter()
         .map(Step::tag)
         .collect::<BTreeSet<_>>();
-    // dh-kra8l9: the off-record flag skips only the ledger row and the
+    // The off-record flag skips only the ledger row and the
     // receipt, and decides no part of the plan but the one named exception
     // (the driver's self-test leaf, on the record only). The off-record plan
     // is compared byte for byte with the same request on the record, less
@@ -8773,7 +8773,7 @@ fn only_plan_bracket(root: &Path) -> Result<(), String> {
     .map_err(|code| format!("only bracket: on-record selection failed with exit {code}"))?;
     let on_record = build_plan(root, &on_record_args, &std::env::temp_dir())?;
     // The one named exception: on the record the plan also runs the driver's
-    // self-test leaf (dh-2w6af2); nothing else may differ.
+    // self-test leaf; nothing else may differ.
     check_on_record_exception(
         "portable",
         &portable,
@@ -8964,7 +8964,7 @@ fn only_plan_bracket(root: &Path) -> Result<(), String> {
         &unrelated_args,
         &std::env::temp_dir().join("validate-only-unrelated-plan"),
     )?;
-    // dh-kra8l9: this check refused any manifest-plan producer here. The
+    // This check used to refuse any manifest-plan producer here. The
     // closure now holds setup.manifest_plan, gate.manifest's declared
     // producer, so the check is the exact closure equality instead (a
     // superset; any node outside the closure is still refused).
@@ -8979,12 +8979,12 @@ fn only_plan_bracket(root: &Path) -> Result<(), String> {
 
     // Reproduce the focused manifest selection that used to reach dagrun with a
     // dangling pinned-root edge, and that F3's RUN 3744 ran without
-    // build.e2e_artifact_in_pinned_root (dh-kra8l9). Both the host and
+    // build.e2e_artifact_in_pinned_root. Both the host and
     // pinned-root manifest commands invoke target/debug/test-harness, and the
     // e2e nodes read the e2e artifact, so a fresh checkout needs every
     // producer: the selection is the request plus the preflight (the same on
     // and off the record) with their whole dependency closure, gate.manifest
-    // included, compared exactly. Since dh-63c2n3 the portable lane has no host guest
+    // included, compared exactly. With the host copy retired, the portable lane has no host guest
     // build: the public name build.manifest_guests resolves to its pinned-root
     // twin, and the host copy must not run.
     let manifest_args = parse_argv(&[
@@ -9029,7 +9029,7 @@ fn only_plan_bracket(root: &Path) -> Result<(), String> {
             "only bracket: focused portable manifest selection runs the host guest build build.manifest_guests, which the portable lane no longer has: {manifest_tags:?}"
         ));
     }
-    // dh-kra8l9: this check refused gate.manifest here, along with
+    // This check used to refuse gate.manifest here, along with
     // lint.clippy. gate.manifest is a declared dependency of these e2e nodes,
     // so it is now required (above). Every node outside the closure,
     // lint.clippy among them, is still refused by the exact equality below.
@@ -9146,7 +9146,7 @@ fn only_plan_bracket(root: &Path) -> Result<(), String> {
                     "only bracket: {lane} changed focused host preparation (off_record={off_record}): {tags:?}"
                 ));
             }
-            // dh-kra8l9: off record this refused every gate.* node, under a
+            // Off record this used to refuse every gate.* node, under a
             // narrower off-record preflight. The plan is now the same on and
             // off the record but for the driver's self-test leaf on the
             // record (check_on_record_exception, compared byte for byte after
@@ -9199,7 +9199,7 @@ fn only_plan_bracket(root: &Path) -> Result<(), String> {
             }
             // The host guest build waits for the manifest-plan producer that
             // builds its test-harness. This edge was checked on the portable
-            // lane's host copy until dh-63c2n3 retired that copy from portable;
+            // lane's host copy until the host guest build was retired from portable;
             // the hosted lanes keep their host copies, so it is checked here.
             let host_build = hosted
                 .cfg
@@ -9239,7 +9239,7 @@ fn only_plan_bracket(root: &Path) -> Result<(), String> {
     }
 
     // The old privileged public name build.manifest_guests resolves to one
-    // committed node per label (dh-63c2n3): the pinned-root twin under
+    // committed node per label: the pinned-root twin under
     // privileged, the hosted copy under hosted-privileged, and never the
     // retired host copy privileged-build.manifest_guests.
     for (lane, expected) in [
@@ -9282,7 +9282,7 @@ fn only_plan_bracket(root: &Path) -> Result<(), String> {
         ));
     }
     // The retired host copy itself, named exactly, refuses in every lane
-    // (dh-63c2n3 v5): no lane holds it, the committed-DAG fallback must not
+    // (since v5 of its retirement): no lane holds it, the committed-DAG fallback must not
     // run it, since its committed edges no longer wait for
     // setup.manifest_plan, and a lane holding its twin must not swap the twin
     // in unasked. The refusal names both live replacements.
@@ -9367,7 +9367,7 @@ mod focused_only_tests {
         only_plan_bracket(&test_source_root()).unwrap();
     }
 
-    /// dh-63c2n3 v5: `--only <lane> privileged-build.manifest_guests`, the
+    /// Since v5 of the host copy's retirement: `--only <lane> privileged-build.manifest_guests`, the
     /// retired host guest build named exactly, refuses by name in every lane
     /// and points to the two live guest builds. In v4 a lane without the
     /// pinned-root twin fell back to the committed DAG and planned the retired
@@ -16465,7 +16465,7 @@ fn mark_keep_going_steps(cfg: &mut DagConfig) {
 /// the selection the run executes, and to the compiled normal graph the raw
 /// census compares that selection with ([`normal_census_launches`]), so the
 /// census compares like with like instead of refusing a supported
-/// keep-going run (dh-5prxch: `pre.submodules changes the source-defined
+/// keep-going run (the refusal `pre.submodules changes the source-defined
 /// normal launch shape`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FailurePolicy {
@@ -16553,7 +16553,7 @@ mod locked_cargo_tests {
     /// A stale committed Cargo.lock fails the first Cargo call of every
     /// focused plan: `--only LANE NODE` for each node that makes a
     /// lock-resolving Cargo call, in each lane that carries the node, on and
-    /// off the record (one plan since dh-kra8l9; both modes stay checked, so a
+    /// off the record (one plan since --only took the whole closure; both modes stay checked, so a
     /// plan that came to differ by record mode would still be covered). Each
     /// first call, run as written against a stale
     /// lock file in a fixture, must refuse it and leave it byte-identical, and
@@ -16591,7 +16591,7 @@ mod locked_cargo_tests {
                 }
             }
         }
-        // dh-kra8l9: every focused plan holds its whole dependency closure and
+        // Every focused plan holds its whole dependency closure and
         // the whole preflight, on and off the record, so lint.clippy waits on
         // gate.manifest and its locked manifest-plan build, and its own Cargo
         // call is never the first one (this guard used to pin it as first off
@@ -16765,7 +16765,7 @@ mod case_selection_tests {
 
     #[test]
     fn case_plan_takes_the_whole_dependency_closure_gate_included() {
-        // dh-kra8l9: a --tests plan is the case node plus the preflight with
+        // A --tests plan is the case node plus the preflight with
         // their whole dependency closure in the portable lane, compared
         // exactly. This test used to assert that gate.manifest was pruned by
         // name; it is a declared dependency of test.cli, so it is now
@@ -16809,7 +16809,7 @@ mod case_selection_tests {
 
     #[test]
     fn case_plan_refuses_a_node_whose_dependencies_are_not_planned() {
-        // dh-koqvv: a privileged-test node's producers sit outside the
+        // A privileged-test node's producers sit outside the
         // portable lane subset, so a --tests plan for its cases used to
         // run the node with none of them and fail inside
         // run-in-pinned-root as if the change had failed.
@@ -16835,7 +16835,7 @@ mod case_selection_tests {
 
     #[test]
     fn case_plan_off_record_portable_case_is_not_refused() {
-        // dh-kra8l9: a portable case plans off the record exactly as on it;
+        // A portable case plans off the record exactly as on it;
         // the off-record flag skips only the ledger row and the receipt. This
         // used to check only that test.cli planned, under a narrower
         // off-record preflight whose dependency walk pruned gate.manifest. It
@@ -16873,7 +16873,7 @@ mod case_selection_tests {
 
     #[test]
     fn case_plan_keeps_a_non_case_node_the_portable_lane_lacks() {
-        // dh-kra8l9 review: --tests held back every tag that the committed
+        // A review finding: --tests held back every tag that the committed
         // DAG holds and the portable lane does not, not only case nodes, so a
         // preflight node that lost its portable label was silently left out
         // of the plan. Plant exactly that: pre.cargo_lock keeps its node but
@@ -16976,7 +16976,7 @@ mod case_selection_tests {
         // lane that run executed. privileged-pmu.preemption is not in the
         // portable lane subset; the plan must still build, from the
         // committed DAG, the complete graph that holds it, while a tag no DAG
-        // knows still refuses by name. dh-kra8l9 strengthened this: each named
+        // knows still refuses by name. Planning whole closures strengthened this: each named
         // node's WHOLE closure (dagrun's transitive_deps over the committed
         // DAG) is planned with every edge intact, where the dependencies used
         // to be dropped.
@@ -17023,7 +17023,7 @@ mod case_selection_tests {
 
     #[test]
     fn only_selects_every_node_of_every_lane_with_its_whole_dependency_closure() {
-        // dh-kra8l9: for EVERY node of EVERY lane, `validate --only LANE NODE`
+        // For EVERY node of EVERY lane, `validate --only LANE NODE`
         // plans exactly the same graph on and off the record but for the
         // driver's self-test leaf on the record (check_on_record_exception;
         // otherwise the off-record flag skips only the ledger row and the
@@ -17086,7 +17086,7 @@ mod case_selection_tests {
                 let planned: BTreeSet<String> = on.cfg.steps.iter().map(Step::tag).collect();
                 let problems = failures.entry(label.clone()).or_default();
                 // The one named exception: on the record the plan also runs
-                // the driver's self-test leaf (dh-2w6af2). Nothing else may
+                // the driver's self-test leaf. Nothing else may
                 // differ, in either direction.
                 // Only a request that names the leaf may hold it off the record.
                 let request_holds_leaf =
@@ -17495,7 +17495,7 @@ fn requested_step_ids(raw: &str, option: &str) -> Result<BTreeSet<String>, Strin
 /// The old privileged public node names and the committed node each maps to,
 /// ONE TARGET PER LABEL: `(public, under privileged, under hosted-privileged)`.
 ///
-/// Until dh-63c2n3 the hosted name was derived by appending `_on_host` to the
+/// Until the change that retired the host copy, the hosted name was derived by appending `_on_host` to the
 /// local one. `build.manifest_guests` then mapped to
 /// `privileged-build.manifest_guests` under `privileged`, the host copy that
 /// change retires; it now maps to the pinned-root twin the privileged buckets
@@ -17615,7 +17615,7 @@ fn map_hosted_portable_tags(cfg: &DagConfig, tags: &mut BTreeSet<String>, label:
 /// it is used under, must be one that label's selection runs: it carries the
 /// label, or it is a dependency of a node that does. A node merely present in
 /// the committed DAG is not enough: a retired node left there with no labels
-/// (as dh-63c2n3 leaves privileged-build.manifest_guests) is in no selection.
+/// (as the host copy's retirement leaves privileged-build.manifest_guests) is in no selection.
 fn privileged_public_tag_errors(
     committed: &DagConfig,
     table: &[(&str, &str, &str)],
@@ -17666,7 +17666,7 @@ mod privileged_public_tag_tests {
             BTreeSet::from(["privileged-build.manifest_guests_on_host".to_string()])
         );
 
-        // RED CONTROL: the pre-dh-63c2n3 target, the retired host copy. It is
+        // RED CONTROL: the earlier target, the retired host copy. It is
         // still in the committed DAG, so an "exists in the committed DAG"
         // check would pass it; the selection check must refuse it.
         assert!(
@@ -17777,7 +17777,7 @@ fn privileged_dbt_buckets_from_cells(cells: &[serde_json::Value]) -> BTreeSet<St
 /// The named nodes each backend adds to a selective scope that declares the
 /// privileged lane, by backend. Selective validation selects from the `full`
 /// label and drops any name that selection lacks, so a stale name here is
-/// silently inert: until dh-63c2n3 v5 the kvm row still named
+/// silently inert: until v5 of the host copy's retirement the kvm row still named
 /// `privileged-build.manifest_guests`, which v4 had retired from `full` (the
 /// privileged buckets read its pinned-root twin, which their own dependencies
 /// already bring in). `privileged_scope_names_are_full_label_nodes` holds
@@ -17873,7 +17873,7 @@ mod privileged_scope_tests {
             .collect())
     }
 
-    /// dh-63c2n3 v5: every name a backend adds to a privileged selective
+    /// Since v5 of the host copy's retirement: every name a backend adds to a privileged selective
     /// scope is a node the `full` label runs, so none is silently inert.
     #[test]
     fn privileged_scope_names_are_full_label_nodes() {
@@ -18012,7 +18012,7 @@ fn select_from_committed_decision(
     }
 }
 
-/// A requested guest build resolves to its pinned-root twin. Since dh-63c2n3
+/// A requested guest build resolves to its pinned-root twin. Once retired,
 /// the host copy is not in the local lanes at all (only the hosted lanes keep
 /// it), so the public name `build.manifest_guests` selects the twin in its
 /// place; a lane that still has the host copy keeps it and gains the twin
@@ -18122,7 +18122,7 @@ fn validate_rs_self_test_action(
 /// the node's tag, or print the named NOT-run line for this run form.
 ///
 /// This is the ONE exception to the focused plan's rule that the record mode
-/// decides no part of the plan (dh-kra8l9): an on-record `--only` plan in a
+/// decides no part of the plan: an on-record `--only` plan in a
 /// lane that carries the node also runs the driver's own self-test leaf, and
 /// an off-record plan skips it (no recursion through the self-test's own
 /// off-record fixture child, and no self-test cost on each local
@@ -18216,7 +18216,7 @@ fn check_on_record_exception(
 /// node they transitively depend on, over plain and artifact edges
 /// (`Step::dependency_tags`, the edges dagrun's own `transitive_deps` walks).
 /// A validate checkout holds no output its plan did not produce, so a focused
-/// run never assumes a dependency's output is already there (dh-kra8l9: a
+/// run never assumes a dependency's output is already there (once, a
 /// focused e2e node whose artifact producer was dropped failed two seconds
 /// into its payload, after a fifteen-minute setup).
 ///
@@ -18303,7 +18303,7 @@ fn select_focused_closure(
 /// Refuse, by name, any of `tags` that is a retired node: a committed node
 /// that no label's selection runs. Generation keeps a retired node in the
 /// frozen source population (issue 4997 retired `compatprep.fixtures` this
-/// way, and dh-63c2n3 `privileged-build.manifest_guests`) but no longer
+/// way, as was `privileged-build.manifest_guests` later) but no longer
 /// maintains its edges: the retired guest build waits only on
 /// `gate.manifest`, so it could start before `setup.manifest_plan` builds the
 /// test-harness it runs. `--only` and `--tests` check the names they are
@@ -18520,7 +18520,7 @@ fn build_plan_from(
         );
         // Only a CASE node the portable lane does not hold (a
         // privileged-test node) is held back from the selection: the refusal
-        // below names it, with the dependencies the lane lacks (dh-koqvv).
+        // below names it, with the dependencies the lane lacks.
         // Every other tag is selected exactly as --only selects it, in one
         // graph, so a preflight node the lane lacks is planned from the
         // committed DAG, never dropped. A tag no DAG knows still refuses as
@@ -19400,7 +19400,7 @@ fn first_dependency_cycle(steps: &[Step]) -> Option<Vec<String>> {
 fn build_release_hermit_node(gate: &str, bin: &str) -> dagrun::model::Step {
     let default = bin.ends_with("target/release/hermit");
     let cmd = if default {
-        "cargo build --locked --release -p hermit-run --features liteinst".to_string()
+        r#"scripts/release-path-remap.sh run cargo build --locked --release -p hermit-run --features liteinst && scripts/release-path-remap.sh check "${CARGO_TARGET_DIR:-target}/release/hermit""#.to_string()
     } else {
         // A caller-supplied binary is reused rather than rebuilt, but it must
         // exist: silently proceeding with a missing binary would fail every row
@@ -19929,7 +19929,7 @@ fn committed_validation_execution_bracket(root: &Path) -> Result<String, String>
     // promoted by the same flip but re-measured red in the pinned root
     // on 2026-11-06 (no /dev/log socket; sweep CLEAN was host-contaminated),
     // so it subtracts again (214 - 1 = 213). Pkg-config left again the
-    // same day under dh-jn0hh part 2 (pkg-config 0.29.2 in the pinned
+    // same day, pending its row's rework (pkg-config 0.29.2 in the pinned
     // root emits -D before -I), so it subtracts again too
     // (213 - 1 = 212).
     // The cargo and gcov rows deselected 2026-10-31 under issue 4997
@@ -35760,7 +35760,7 @@ fn run(
     // This is the actual bound executable selection, after plan-only/cache
     // returns and before any graph execution. A selected host node that
     // prepares guests and lacks a tool it needs refuses by name here
-    // (dh-63c2n3), never later inside the node and never as a pass.
+    // (the host-tools preflight), never later inside the node and never as a pass.
     if let Err(summary) = validate_host_tools::admit(
         &root,
         &execution_plan.cfg,
@@ -38175,7 +38175,7 @@ mod dispatch_order_tests {
         );
     }
 
-    /// dh-nmfzx, decision (a): with families collapsed to the one global
+    /// Fail fast is graph-wide: with families collapsed to the one global
     /// eager-exit scope (validate's fail-fast shape), a deliberately failing
     /// node cancels a slow running sibling and the run reports long before
     /// the sibling's natural end. Without the collapse the sibling sits in
@@ -38584,7 +38584,7 @@ mod committed_selection_preservation_tests {
             let plan = build_plan(root, &args, temp.path()).unwrap();
             let mut expected = expected.clone();
             if only {
-                // dh-kra8l9: a focused run is the request plus the lane's
+                // A focused run is the request plus the lane's
                 // whole preflight (the checkout gates, and the manifest gate
                 // with its two producers) with their whole dependency
                 // closure, compared exactly. The plan is the same on and off
@@ -38748,7 +38748,7 @@ mod committed_selection_preservation_tests {
             ),
         ] {
             for off_record in [false, true] {
-                // dh-kra8l9: off the record the plan now holds the target's
+                // Off the record the plan now holds the target's
                 // whole closure, its manifest gate included, so the failed
                 // gate is exercised off the record too (it used to be
                 // skipped there, the gate being absent).
@@ -39550,7 +39550,7 @@ printf finalized >target/finalized
         // 4 since privileged-test.binder_cli_cases (PR 4742) added the
         // plain liteinst cli selection to the privileged lane: 3 before.
         // 5 since privileged-test.autofs_cases added the liteinst
-        // mount_introspection selection (dh-b1go3k): 4 before.
+        // mount_introspection selection: 4 before.
         assert_eq!(privileged_selections.len(), 5);
         assert!(
             privileged_selections
@@ -39832,7 +39832,7 @@ mod memory_cap_near_miss_tests {
 
     /// The two `doc.rustdoc` rows of hermit 0a2e0c24 (2026-10-06). Every column
     /// set here or by `boxed_row` matches the step-profile CSV row of the Buck
-    /// run (validate-claude-coord-0a2e0c248258-1791256374756074866-436968-5ad00e9e)
+    /// run (validate run 0a2e0c248258-1791256374756074866-436968-5ad00e9e)
     /// and the Cargo run (validate-tick-buck-cargo-repro-0a2e0c248258-20261006T034408Z).
     fn motivating_rows() -> (BTreeMap<String, String>, BTreeMap<String, String>) {
         let buck_pass = boxed_row(
@@ -43339,7 +43339,7 @@ mod raw_census_publication_tests {
         }
     }
 
-    /// dh-5prxch: the real FULL and SUPER selections, sealed by
+    /// The real FULL and SUPER selections, sealed by
     /// [`finish_selection_for`] in the default early exit and under `-k`, pass
     /// the raw census, because the census compiles its expected normal graph
     /// through the same resolved [`FailurePolicy`]. The literal
@@ -43405,7 +43405,7 @@ mod raw_census_publication_tests {
         assert_eq!(checked, 4);
     }
 
-    /// dh-5prxch: a keep-going FULL selection whose `pre.submodules` differs
+    /// A keep-going FULL selection whose `pre.submodules` differs
     /// from the source-defined keep-going shape in any one of these ways is
     /// still refused, by name: each required marker changed or deleted, an
     /// unrelated entry added, its command altered; and the keep-going

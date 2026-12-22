@@ -33,6 +33,7 @@ use rand_pcg::Pcg64Mcg;
 use reverie::Errno;
 use reverie::Error;
 use reverie::Guest;
+use reverie::Tool as _;
 use reverie::syscalls::CloneFlags;
 use reverie::syscalls::Syscall;
 use reverie::syscalls::Sysno;
@@ -43,13 +44,12 @@ use sha2::Sha256;
 use tracing::debug;
 use tracing::info;
 
+use crate::choice::SchedulingChoices as _;
 use crate::config::Config;
 use crate::detlog;
 use crate::fd::*;
 use crate::memory::MemoryMetadata;
 use crate::preemptions::ThreadHistoryIterator;
-use crate::record_or_replay::NoopTool;
-use crate::record_or_replay::RecordOrReplay;
 use crate::resources::ChaosEpochTransition;
 use crate::resources::Device;
 use crate::resources::ExternalOpId;
@@ -58,13 +58,22 @@ use crate::resources::Permission;
 use crate::resources::ResourceID;
 use crate::resources::ResourceMap;
 use crate::resources::Resources;
+use crate::run_mode::RecordReplayState;
+use crate::run_mode::RunMode;
+use crate::run_mode::SeededMode;
 use crate::scheduler::Priority;
 use crate::stat::*;
 use crate::types::*;
 
-/// The detcore tool and its per-process state.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Detcore<T = NoopTool> {
+/// The detcore tool and its per-process state, in run mode `T`
+/// ([`crate::RunMode`]: the record-or-replay sub-tool and the scheduling
+/// choice policy, both chosen by type when the run is built).
+#[derive(Serialize, Deserialize)]
+#[serde(bound(
+    serialize = "T::RecordReplay: Serialize",
+    deserialize = "T::RecordReplay: Deserialize<'de>"
+))]
+pub struct Detcore<T: RunMode = SeededMode> {
     //
     // TODO:
     //  - Add Pid cache here.
@@ -78,7 +87,20 @@ pub struct Detcore<T = NoopTool> {
     /// The record or replay sub-tool. Any events that cannot be made
     /// deterministic are forwarded to this tool. Thus, Detcore acts as a
     /// filter-map for syscalls.
-    pub(crate) record_or_replay: T,
+    pub(crate) record_or_replay: T::RecordReplay,
+}
+
+impl<T: RunMode> std::fmt::Debug for Detcore<T>
+where
+    T::RecordReplay: std::fmt::Debug,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Detcore")
+            .field("detpid", &self.detpid)
+            .field("cfg", &self.cfg)
+            .field("record_or_replay", &self.record_or_replay)
+            .finish()
+    }
 }
 
 /// The metadata associated with the file system view of a particular *process*.
@@ -300,12 +322,25 @@ where
 
 /// A descriptor identity held across an awaited syscall.
 ///
-/// The clone retains the source open-file description until the operation
-/// finishes. `files_id` binds it to the table in which the syscall began.
+/// The capture retains the source open-file description until the
+/// operation finishes. `files_id` binds it to the table in which the
+/// syscall began. A capture is unique and is not cloned: the one holder
+/// installs it or abandons it.
 #[derive(Debug)]
 pub(crate) struct CapturedDetFd {
     files_id: FilesId,
     detfd: DetFd,
+}
+
+impl CapturedDetFd {
+    /// Whether `other` carries the same captured description: the same
+    /// open-file description, from the same table, at the same
+    /// descriptor. A capture therefore equals itself.
+    pub(crate) fn same_capture(&self, other: &Self) -> bool {
+        self.files_id == other.files_id
+            && self.detfd.fd == other.detfd.fd
+            && self.detfd.same_open_file(&other.detfd)
+    }
 }
 
 /// A captured descriptor could not be installed into the current descriptor
@@ -366,6 +401,134 @@ pub(crate) fn pidfd_getfd_targets_calling_task(
     current_tid: DetTid,
 ) -> bool {
     target == Some(current_tgid) && current_tid == current_tgid
+}
+
+/// Linux's ptrace-access predicate for `pidfd_getfd` (`__pidfd_fget` ->
+/// `ptrace_may_access(PTRACE_MODE_ATTACH_REALCREDS)`, kernel/pid.c
+/// v6.17:837-840 and kernel/ptrace.c v6.17:298-346): the caller's own
+/// thread group is always allowed; otherwise the caller must match the
+/// target's real uid/gid or hold `CAP_SYS_PTRACE` in the target's
+/// credential user namespace (`__ptrace_may_access`'s cred check, with
+/// `cap_ptrace_access_check`'s permitted-subset rule for REALCREDS),
+/// AND the target must be dumpable or the caller must hold
+/// `CAP_SYS_PTRACE` in the target mm's user namespace. A dumpable
+/// target alone never grants access. Detcore's guests all hold the
+/// fixed virtual-root credential set (matching ids, both capabilities),
+/// so the call site passes those facts today; a per-task credentials
+/// model is a seam not built here. Until it lands every
+/// guest call passes this predicate (matching ids, both capabilities);
+/// the predicate itself can fire, and its unit tests fire it, on the
+/// recorded facts a per-task credentials model will supply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PidfdGetfdAccess {
+    /// Caller and target are the same thread group.
+    pub(crate) same_process: bool,
+    /// The target is dumpable (`SUID_DUMP_USER`).
+    pub(crate) target_dumpable: bool,
+    /// The caller's real uid/gid match the target's.
+    pub(crate) caller_ids_match: bool,
+    /// The caller holds `CAP_SYS_PTRACE` in the target's credential
+    /// user namespace (or its permitted set covers the target's).
+    pub(crate) caller_capable_in_target_ns: bool,
+    /// The caller holds `CAP_SYS_PTRACE` in the target mm's user
+    /// namespace.
+    pub(crate) caller_capable_in_mm_ns: bool,
+}
+
+pub(crate) fn pidfd_getfd_access_allowed(access: PidfdGetfdAccess) -> bool {
+    access.same_process
+        || ((access.caller_ids_match || access.caller_capable_in_target_ns)
+            && (access.target_dumpable || access.caller_capable_in_mm_ns))
+}
+
+/// `CAP_SYS_PTRACE` (kernel/capability.h v6.17).
+pub(crate) const CAP_SYS_PTRACE_BIT: u64 = 1 << 19;
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(D133876930): pidfd_getfd commoncap permitted-subset check.
+/// Linux's commoncap layer for `pidfd_getfd`'s
+/// `PTRACE_MODE_ATTACH_REALCREDS` (`cap_ptrace_access_check`,
+/// security/commoncap.c v6.17:164-185, reached through
+/// `__pidfd_fget`, kernel/pid.c v6.17:837-840): in the same user
+/// namespace, the target's permitted set must be a subset of the
+/// caller's permitted set, or the caller must hold `CAP_SYS_PTRACE`
+/// in its effective set. Callers read both sets back with `capget`
+/// (capset is passthrough, so a guest that dropped capabilities is
+/// seen as it is), which makes a dropped-capability caller answer
+/// `EPERM` before any target-descriptor lookup.
+pub(crate) fn pidfd_getfd_cap_subset_allowed(
+    caller_permitted: u64,
+    caller_effective: u64,
+    target_permitted: u64,
+) -> bool {
+    target_permitted & !caller_permitted == 0 || caller_effective & CAP_SYS_PTRACE_BIT != 0
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(D133876930): composed pidfd_getfd access decision.
+/// The complete `PTRACE_MODE_ATTACH_REALCREDS` decision for a foreign
+/// `pidfd_getfd` (`__ptrace_may_access`, kernel/ptrace.c v6.17:298-346,
+/// then the commoncap layer above): a caller in the target's own thread
+/// group is allowed FIRST, before any credential, dumpability or subset
+/// check; every other caller needs both the ptrace predicate
+/// (`pidfd_getfd_access_allowed` with `same_process` false) and the
+/// applicable permitted-subset/capability layer (`subset_allowed`,
+/// already restricted by the caller to the same-user-namespace case or
+/// to a caller capability held in the target's user namespace).
+pub(crate) fn pidfd_getfd_ptrace_allowed(
+    same_thread_group: bool,
+    access: PidfdGetfdAccess,
+    subset_allowed: bool,
+) -> bool {
+    same_thread_group || (pidfd_getfd_access_allowed(access) && subset_allowed)
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(D133876930): ordered pidfd_getfd final answer.
+/// The access outcome of a foreign `pidfd_getfd`, decided by the
+/// handler from real capability evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PidfdGetfdDenial {
+    /// Access passed (or the caller's own thread group allowed it).
+    Allowed,
+    /// Access denied: Linux answers `EPERM`.
+    Eperm,
+    /// Access could not be evidenced: the call refuses by name.
+    Refuse,
+}
+
+/// The one guest-visible answer of a foreign `pidfd_getfd` after its
+/// capture and access decision, in Linux's order
+/// (`__pidfd_fget`, kernel/pid.c v6.17:828-884): a gone incarnation
+/// never reaches here (the coordinator answers `ESRCH` first); a
+/// denied caller answers `EPERM` even for an exiting target; an
+/// allowed caller of an exiting-but-present target then answers the
+/// missing-files `ESRCH`; only a live target surfaces its capture
+/// (`EBADF` for an absent descriptor). The coordinator's internal
+/// exiting sentinel is an input (`target_exiting`), never an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PidfdGetfdAnswer {
+    Eperm,
+    Refuse,
+    EsrchExiting,
+    CaptureOk,
+    CaptureErr(i32),
+}
+
+pub(crate) fn pidfd_getfd_answer_after_access(
+    target_exiting: bool,
+    denial: PidfdGetfdDenial,
+    captured: Result<(), i32>,
+) -> PidfdGetfdAnswer {
+    match denial {
+        PidfdGetfdDenial::Eperm => PidfdGetfdAnswer::Eperm,
+        PidfdGetfdDenial::Refuse => PidfdGetfdAnswer::Refuse,
+        PidfdGetfdDenial::Allowed if target_exiting => PidfdGetfdAnswer::EsrchExiting,
+        PidfdGetfdDenial::Allowed => match captured {
+            Ok(()) => PidfdGetfdAnswer::CaptureOk,
+            Err(errno) => PidfdGetfdAnswer::CaptureErr(errno),
+        },
+    }
 }
 
 // AUTONOMOUS-BOT-IMPLEMENTED
@@ -652,6 +815,42 @@ struct PosixTimer {
     /// an absolute one made relative to the clock's reading.
     #[serde(default)]
     cpu_clock: Option<crate::cpu_clock::CpuTimerClock>,
+    /// Which clock the timer was created on: an absolute arming converts
+    /// through that clock's recorded read under `hermit record` with real
+    /// time. CPU-clock timers stay virtual, as today (https://github.com/rrnewton/hermit/issues/5102).
+    #[serde(default)]
+    clock: PosixTimerClock,
+    /// Under `hermit record` with real time, and its replay: the host
+    /// `CLOCK_MONOTONIC` deadline of the current arming when it was armed on
+    /// the host clock (made from its recorded clock read); `None` otherwise.
+    /// Only a timer with no notification signal (`SIGEV_NONE`) reads it
+    /// (`unnotified_host_reading`): the scheduler keeps every other arming,
+    /// with its own host reading. Not serialized, so a state's positional
+    /// layout is unchanged: a timer does not outlive the exec that restores
+    /// one (`clear_for_exec`), nor is it inherited across `fork`.
+    #[serde(skip)]
+    host_deadline: Option<u64>,
+}
+
+/// Which clock a POSIX timer counts down on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum PosixTimerClock {
+    /// `CLOCK_MONOTONIC`, and every other wall-like clock but
+    /// `CLOCK_REALTIME`, `CLOCK_TAI` and `CLOCK_REALTIME_ALARM`: the guest's
+    /// clock is the host's under record.
+    #[default]
+    Monotonic,
+    /// `CLOCK_REALTIME`: converts through a recorded realtime read.
+    Realtime,
+    /// A CPU clock: stays virtual (https://github.com/rrnewton/hermit/issues/5102).
+    Cpu,
+    /// `CLOCK_TAI` or `CLOCK_REALTIME_ALARM`, by its raw clock id. It ticks
+    /// with `CLOCK_MONOTONIC`, so a relative arming runs on the host's
+    /// monotonic clock as a `Monotonic` timer's does; under record an
+    /// absolute arming, which has no conversion to the host's
+    /// `CLOCK_MONOTONIC` there, is refused by name
+    /// (`Detcore::handle_timer_settime`).
+    NoAbsoluteHostDeadline(i32),
 }
 
 /// The set of POSIX timers owned by a *process*.
@@ -682,6 +881,7 @@ impl PosixTimers {
         thread: Option<DetTid>,
         value: Option<u64>,
         cpu_clock: Option<crate::cpu_clock::CpuTimerClock>,
+        clock: PosixTimerClock,
     ) -> i32 {
         let id = self.next_id;
         self.next_id += 1;
@@ -694,6 +894,8 @@ impl PosixTimers {
                 thread,
                 value: value.unwrap_or(id as u32 as u64),
                 cpu_clock,
+                clock,
+                host_deadline: None,
             },
         );
         id
@@ -702,6 +904,15 @@ impl PosixTimers {
     /// The CPU clock timer `id` was created on, if it exists and was.
     pub(crate) fn cpu_clock(&self, id: i32) -> Option<crate::cpu_clock::CpuTimerClock> {
         self.timers.get(&id).and_then(|timer| timer.cpu_clock)
+    }
+
+    /// Which clock timer `id` was created on, `Monotonic` when it does not
+    /// exist.
+    pub(crate) fn clock(&self, id: i32) -> PosixTimerClock {
+        self.timers
+            .get(&id)
+            .map(|timer| timer.clock)
+            .unwrap_or(PosixTimerClock::Monotonic)
     }
 
     /// The `si_value` of timer `id`'s signal.
@@ -728,7 +939,39 @@ impl PosixTimers {
         );
         timer.interval_ns = interval_ns;
         timer.deadline = deadline;
+        // The new arming's host deadline, if any, is the caller's to set
+        // (`set_host_deadline`): none from the arming it replaces survives.
+        timer.host_deadline = None;
         Some(old)
+    }
+
+    /// Record the host deadline of timer `id`'s current arming, armed on the
+    /// host clock under `hermit record` with real time or its replay
+    /// (`PosixTimer::host_deadline`); `None` for an arming that is not.
+    pub(crate) fn set_host_deadline(&mut self, id: i32, host_deadline: Option<u64>) {
+        if let Some(timer) = self.timers.get_mut(&id) {
+            timer.host_deadline = host_deadline;
+        }
+    }
+
+    /// The host-clock reading of timer `id`'s current arming, if it is a
+    /// timer with no notification signal (`SIGEV_NONE`) armed on the host
+    /// clock: its host deadline and interval, which its remaining time is
+    /// read against (`HostTimerReading::sigev_none_remaining_at`). No expiry
+    /// is ever scheduled for such a timer, so nothing else holds its arming.
+    pub(crate) fn unnotified_host_reading(
+        &self,
+        id: i32,
+    ) -> Option<crate::scheduler::timed_waiters::HostTimerReading> {
+        let timer = self.timers.get(&id)?;
+        if timer.signal.is_some() {
+            return None;
+        }
+        Some(crate::scheduler::timed_waiters::HostTimerReading {
+            host_deadline: timer.host_deadline?,
+            interval_ns: timer.interval_ns,
+            active: false,
+        })
     }
 
     /// Report the current `(remaining_ns, interval_ns)` for `timer_gettime`, or
@@ -849,7 +1092,7 @@ fn remaining_ns(deadline: Option<LogicalTime>, interval_ns: u64, now: LogicalTim
     }
 }
 
-impl<T> Default for Detcore<T> {
+impl<T: RunMode> Default for Detcore<T> {
     fn default() -> Self {
         // TODO(T77816673): eventually we want to remove this requirement.
         // In the meantime... just don't call this.
@@ -858,19 +1101,19 @@ impl<T> Default for Detcore<T> {
     }
 }
 
-impl<T: RecordOrReplay> AsRef<T> for Detcore<T> {
-    fn as_ref(&self) -> &T {
+impl<T: RunMode> AsRef<T::RecordReplay> for Detcore<T> {
+    fn as_ref(&self) -> &T::RecordReplay {
         &self.record_or_replay
     }
 }
 
-impl<T: RecordOrReplay> AsMut<T> for Detcore<T> {
-    fn as_mut(&mut self) -> &mut T {
+impl<T: RunMode> AsMut<T::RecordReplay> for Detcore<T> {
+    fn as_mut(&mut self) -> &mut T::RecordReplay {
         &mut self.record_or_replay
     }
 }
 
-impl<T: RecordOrReplay> Detcore<T> {
+impl<T: RunMode> Detcore<T> {
     /// Delegate to the record/replay tool without collapsing a tool failure
     /// into a guest-visible errno. Syscall errors remain [`Error::Errno`], while
     /// failures of the record/replay machinery retain their non-errno variant.
@@ -888,6 +1131,25 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .await,
         )?
         .map_err(Error::from)
+    }
+
+    /// Delegate to the record/replay tool, keeping the call's own result,
+    /// errno and all, apart from a failure of the record/replay machinery
+    /// itself (such as a replay's named divergence), which is the outer
+    /// error. For callers that decide on the errno.
+    pub(crate) async fn record_or_replay_or_tool_failure<G, S>(
+        &self,
+        guest: &mut G,
+        syscall: S,
+    ) -> Result<Result<i64, Errno>, Error>
+    where
+        G: Guest<Self>,
+        S: Into<Syscall>,
+    {
+        preserve_record_or_replay_error(
+            self.translated_record_or_replay(guest, syscall.into())
+                .await,
+        )
     }
 
     /// The record-or-replay tool's handling of `syscall`, with a `/proc`
@@ -921,7 +1183,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         // call's future.
         let result = if let Some(respelling) = guest.thread_state().pidfd_respelling {
             Box::pin(self.respelled_record_or_replay(guest, respelling, call)).await
-        } else if crate::record_or_replay::injects_only::<T>() {
+        } else if crate::record_or_replay::injects_only::<T::RecordReplay>() {
             // What the tool's handler would have done (`NoopTool`), here:
             // the same single injection of the same call, awaited at the
             // same point, with its errno converted the same way.
@@ -946,7 +1208,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         call: Syscall,
     ) -> Result<i64, Error> {
         let mut physical = crate::pidfd_self::PhysicalSpelling::new(guest, respelling);
-        if crate::record_or_replay::injects_only::<T>() {
+        if crate::record_or_replay::injects_only::<T::RecordReplay>() {
             physical.inject(call).await.map_err(Error::from)
         } else {
             self.record_or_replay
@@ -971,6 +1233,13 @@ impl<T: RecordOrReplay> Detcore<T> {
     ///
     /// Thus, this is called whenever `inject` would be called for non-bookkeeping
     /// operations.
+    ///
+    /// Only a call whose tool can fail by nothing but an errno belongs here:
+    /// one that can end in a failure of the tool itself, such as a replay's
+    /// named divergence, goes through
+    /// [`Self::record_or_replay_preserving_tool_errors`] or
+    /// [`Self::record_or_replay_or_tool_failure`]. Such a failure reaching this
+    /// function panics, naming the call and the error.
     pub(crate) async fn record_or_replay<G, S>(
         &self,
         guest: &mut G,
@@ -980,10 +1249,25 @@ impl<T: RecordOrReplay> Detcore<T> {
         G: Guest<Self>,
         S: Into<Syscall>,
     {
-        self.translated_record_or_replay(guest, syscall.into())
-            .await
-            // TODO: Get rid of this and make this whole function use the Error type.
-            .map_err(|err| err.into_errno().unwrap())
+        let call = syscall.into();
+        // TODO: Get rid of this and make this whole function use the Error type.
+        match self.record_or_replay_or_tool_failure(guest, call).await {
+            Ok(result) => result,
+            Err(error) => panic!(
+                "a tool error that is not an errno reached errno-only record_or_replay: \
+                 {call:?}: {} error: {error:#}",
+                tool_error_kind(&error)
+            ),
+        }
+    }
+}
+
+/// The variant of a record/replay tool error, for a panic message.
+fn tool_error_kind(error: &Error) -> &'static str {
+    match error {
+        Error::Errno(_) => "Errno",
+        Error::Tool(_) => "Tool",
+        Error::Io(_) => "Io",
     }
 }
 
@@ -1028,6 +1312,121 @@ mod record_or_replay_error_tests {
             preserve_record_or_replay_error(Err(Error::Tool(anyhow::anyhow!("restore failed"))))
                 .expect_err("tool failure must abort replay");
         assert!(matches!(failure.into_errno(), Err(Error::Tool(_))));
+    }
+
+    /// A record/replay sub-tool that refuses every call with a typed tool
+    /// error, as the replayer does for a descriptor-slot mismatch (#566).
+    #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+    struct RefusingTool;
+
+    #[reverie::tool]
+    impl reverie::Tool for RefusingTool {
+        type GlobalState = crate::GlobalState;
+        type ThreadState = ();
+
+        fn subscriptions(_cfg: &crate::Config) -> reverie::Subscription {
+            reverie::Subscription::none()
+        }
+
+        async fn handle_syscall_event<G: Guest<Self>>(
+            &self,
+            _guest: &mut G,
+            _call: Syscall,
+        ) -> Result<i64, Error> {
+            Err(Error::Tool(anyhow::anyhow!("typed refusal")))
+        }
+    }
+
+    struct RefusingGuest {
+        config: crate::Config,
+        thread: crate::ThreadState<crate::SeededMode<RefusingTool>>,
+    }
+
+    #[reverie::tool]
+    impl reverie::GlobalRPC<crate::GlobalState> for RefusingGuest {
+        async fn send_rpc(
+            &self,
+            _message: <crate::GlobalState as reverie::GlobalTool>::Request,
+        ) -> <crate::GlobalState as reverie::GlobalTool>::Response {
+            panic!("the refusing forward sends no RPC")
+        }
+
+        fn config(&self) -> &crate::Config {
+            &self.config
+        }
+    }
+
+    #[reverie::tool]
+    impl Guest<crate::Detcore<crate::SeededMode<RefusingTool>>> for RefusingGuest {
+        type Memory = reverie::syscalls::LocalMemory;
+        type Stack = crate::syscall_hot_path_tests::UnusedStack;
+        fn pid(&self) -> reverie::Pid {
+            reverie::Pid::from_raw(4343)
+        }
+        fn tid(&self) -> reverie::Pid {
+            reverie::Pid::from_raw(4343)
+        }
+        fn ppid(&self) -> Option<reverie::Pid> {
+            None
+        }
+        fn memory(&self) -> reverie::syscalls::LocalMemory {
+            reverie::syscalls::LocalMemory::new()
+        }
+        fn thread_state(&self) -> &crate::ThreadState<crate::SeededMode<RefusingTool>> {
+            &self.thread
+        }
+        fn thread_state_mut(&mut self) -> &mut crate::ThreadState<crate::SeededMode<RefusingTool>> {
+            &mut self.thread
+        }
+        async fn regs(&mut self) -> libc::user_regs_struct {
+            panic!("the refusing forward needs no registers")
+        }
+        async fn stack(&mut self) -> crate::syscall_hot_path_tests::UnusedStack {
+            panic!("the refusing forward needs no scratch stack")
+        }
+        async fn daemonize(&mut self) {
+            panic!("the refusing forward must not daemonize")
+        }
+        async fn inject<S: reverie::syscalls::SyscallInfo>(
+            &mut self,
+            _call: S,
+        ) -> Result<i64, Errno> {
+            panic!("the sub-tool refuses before any injection")
+        }
+        async fn tail_inject<S: reverie::syscalls::SyscallInfo>(&mut self, _: S) -> reverie::Never {
+            panic!("the refusing forward is not tail-injected")
+        }
+        fn set_timer(&mut self, _: reverie::TimerSchedule) -> Result<(), Error> {
+            panic!("no timer is configured")
+        }
+        fn set_timer_precise(&mut self, _: reverie::TimerSchedule) -> Result<(), Error> {
+            panic!("no timer is configured")
+        }
+        fn read_clock(&mut self) -> Result<u64, Error> {
+            panic!("no PMU clock is configured")
+        }
+    }
+
+    /// #566: an `Openat` forwarded through the preserving forwarder (the
+    /// one `handle_openat` now uses) returns the sub-tool's typed refusal
+    /// intact instead of unwrapping it into a panic, as the errno-only
+    /// `record_or_replay` did at base.
+    #[tokio::test]
+    async fn open_forward_preserves_tool_refusal() {
+        let config = crate::Config::default();
+        let tool = <crate::Detcore<crate::SeededMode<RefusingTool>> as reverie::Tool>::new(
+            reverie::Pid::from_raw(4343),
+            &config,
+        );
+        let mut thread = crate::ThreadState::new(crate::types::DetPid::from_raw(4343), &config, ());
+        thread.detpid = Some(crate::types::DetPid::from_raw(4343));
+        let mut guest = RefusingGuest { config, thread };
+        let call = reverie::syscalls::Openat::new();
+        let failure = tool
+            .record_or_replay_preserving_tool_errors(&mut guest, Syscall::Openat(call))
+            .await
+            .expect_err("a typed refusal must abort the forward, not panic");
+        assert!(matches!(failure, Error::Tool(_)), "{failure:?}");
     }
 
     #[test]
@@ -1118,6 +1517,20 @@ impl FileMetadata {
             }
             None => false,
         }
+    }
+
+    /// The lowest descriptor number no descriptor of this table holds,
+    /// where the kernel's `get_unused_fd_flags` would put a new one.
+    fn lowest_free_fd(&self) -> RawFd {
+        let mut candidate: RawFd = 0;
+        for number in self.descriptor_numbers() {
+            if number == candidate {
+                candidate += 1;
+            } else if number > candidate {
+                break;
+            }
+        }
+        candidate
     }
 
     /// The descriptors open in this table that it knows of, ascending:
@@ -2114,6 +2527,7 @@ impl FileMetadata {
             // never rediscovers its descriptors.
             locks: false,
             address_space: false,
+            maps: false,
         };
         let found = self.within_proc_level(
             may_be_placeholder
@@ -2176,9 +2590,16 @@ impl FileMetadata {
         // narrow check of the kvm lane's slice N3, round 5; on SaBRe until its
         // final check, which saw the host's own statm). One the exec that
         // made this image kept is carried with its sequence instead
-        // (`ExecProcfsRecords`).
+        // (`ExecProcfsRecords`). A process's `uid_map` or `gid_map` comes here
+        // too, received so or kept by that exec, which carries no id map: its
+        // open file holds its seq_file iterator and position, and a write at
+        // that position is refused as well
+        // (`Detcore::refuses_unknown_id_map_write`). Always in run mode: only
+        // the backends whose tool runs in the guest's process discover
+        // descriptors so, and record and replay run under ptrace alone
+        // (hermit-cli's `record_or_replay_config`).
         else if let Some(path) =
-            own_fd_link(fd).and_then(|link| kernel_record_file_link(&raw_stat, &link))
+            own_fd_link(fd).and_then(|link| kernel_record_file_link(&raw_stat, &link, true))
         {
             self.with_detfd(fd, |detfd| {
                 detfd.set_path(path.clone());
@@ -2550,6 +2971,12 @@ impl FileMetadata {
         })
     }
 
+    /// Capture `fd` for a `pidfd_getfd` performed by another task: the
+    /// global coordinator calls this on the target task's table.
+    pub(crate) fn capture_for_getfd(&mut self, fd: RawFd) -> Result<CapturedDetFd, Errno> {
+        self.capture_fd(fd)
+    }
+
     /// Install a previously captured open-file description as `newfd`.
     ///
     /// Unlike [`Self::dup_fd`], this never resolves the source fd number again.
@@ -2574,6 +3001,23 @@ impl FileMetadata {
         self.note_installed(newfd);
         let replaced = self.file_handles.insert(newfd, detfd);
         Ok(replaced.and_then(|detfd| self.release_detfd(detfd)))
+    }
+
+    /// Install a descriptor captured from another task's table
+    /// (`pidfd_getfd`): the caller's table identity differs from the
+    /// capture's by construction, so unlike [`Self::install_captured_fd`]
+    /// no table-identity check applies; the alias shares the source open
+    /// file description exactly as a same-table capture does.
+    fn install_captured_fd_foreign(
+        &mut self,
+        captured: CapturedDetFd,
+        newfd: RawFd,
+        flags: OFlag,
+    ) -> Option<OpenFileId> {
+        let detfd = captured.detfd.with_fd(newfd).with_fd_flags(flags);
+        self.note_installed(newfd);
+        let replaced = self.file_handles.insert(newfd, detfd);
+        replaced.and_then(|detfd| self.release_detfd(detfd))
     }
 
     /// Drop a capture that was not installed and report whether it retained the
@@ -2610,15 +3054,36 @@ mod posix_timers_tests {
     #[test]
     fn ids_are_deterministic_and_sequential() {
         let mut timers = PosixTimers::default();
-        assert_eq!(timers.create(None, None, None, None), 0);
-        assert_eq!(timers.create(Some(libc::SIGALRM), None, None, None), 1);
-        assert_eq!(timers.create(None, None, None, None), 2);
+        assert_eq!(
+            timers.create(None, None, None, None, PosixTimerClock::Monotonic),
+            0
+        );
+        assert_eq!(
+            timers.create(
+                Some(libc::SIGALRM),
+                None,
+                None,
+                None,
+                PosixTimerClock::Monotonic
+            ),
+            1
+        );
+        assert_eq!(
+            timers.create(None, None, None, None, PosixTimerClock::Monotonic),
+            2
+        );
+        let realtime = timers.create(None, None, None, None, PosixTimerClock::Realtime);
+        let cpu = timers.create(None, None, None, None, PosixTimerClock::Cpu);
+        assert_eq!(timers.clock(0), PosixTimerClock::Monotonic);
+        assert_eq!(timers.clock(realtime), PosixTimerClock::Realtime);
+        assert_eq!(timers.clock(cpu), PosixTimerClock::Cpu);
+        assert_eq!(timers.clock(999), PosixTimerClock::Monotonic);
     }
 
     #[test]
     fn settime_reports_previous_arming_and_remaining_uses_virtual_clock() {
         let mut timers = PosixTimers::default();
-        let id = timers.create(None, None, None, None);
+        let id = timers.create(None, None, None, None, PosixTimerClock::Monotonic);
 
         // Arm a one-shot timer for 100ns at t=0. A freshly created timer was
         // disarmed, so the reported old value is zero.
@@ -2634,7 +3099,7 @@ mod posix_timers_tests {
     #[test]
     fn resetting_reports_old_remaining() {
         let mut timers = PosixTimers::default();
-        let id = timers.create(None, None, None, None);
+        let id = timers.create(None, None, None, None, PosixTimerClock::Monotonic);
         timers.settime(id, 0, Some(t(100)), t(0));
         // Re-arm at t=30 (70ns remained) with a periodic 50ns timer.
         let old = timers
@@ -2649,7 +3114,13 @@ mod posix_timers_tests {
     #[test]
     fn periodic_remaining_advances_past_each_deadline() {
         let mut timers = PosixTimers::default();
-        let id = timers.create(Some(libc::SIGALRM), None, None, None);
+        let id = timers.create(
+            Some(libc::SIGALRM),
+            None,
+            None,
+            None,
+            PosixTimerClock::Monotonic,
+        );
         timers.settime(id, 50, Some(t(100)), t(0));
 
         assert_eq!(timers.gettime(id, t(100)), Some((50, 50)));
@@ -2661,7 +3132,7 @@ mod posix_timers_tests {
     #[test]
     fn disarm_and_unknown_ids() {
         let mut timers = PosixTimers::default();
-        let id = timers.create(None, None, None, None);
+        let id = timers.create(None, None, None, None, PosixTimerClock::Monotonic);
         timers.settime(id, 0, Some(t(100)), t(0));
         // Disarm: value of 0 -> deadline None -> remaining 0.
         timers.settime(id, 0, None, t(10));
@@ -2676,7 +3147,7 @@ mod posix_timers_tests {
     #[test]
     fn delete_removes_timer() {
         let mut timers = PosixTimers::default();
-        let id = timers.create(None, None, None, None);
+        let id = timers.create(None, None, None, None, PosixTimerClock::Monotonic);
         assert!(timers.contains(id));
         assert!(timers.remove(id));
         assert!(!timers.contains(id));
@@ -2788,7 +3259,7 @@ mod file_metadata_tests {
 
         let owner = DetTid::from_raw(9021);
         let config = Config::default();
-        let mut parent = ThreadState::new(owner, &config, ());
+        let mut parent = ThreadState::<crate::SeededMode>::new(owner, &config, ());
         let maps = std::fs::File::open("/proc/self/maps").unwrap();
         let alias = maps.try_clone().unwrap();
         let closed = maps.try_clone().unwrap();
@@ -2894,7 +3365,8 @@ mod file_metadata_tests {
             7
         );
         let receiving_tid = DetTid::from_raw(9022);
-        let mut successor_thread = ThreadState::new(receiving_tid, &config, ());
+        let mut successor_thread =
+            ThreadState::<crate::SeededMode>::new(receiving_tid, &config, ());
         // The same creator choice used by the real exec-completion handler.
         assert_eq!(state.open_file_creator(), Some(owner));
         successor_thread.set_open_file_creator(state.open_file_creator().unwrap());
@@ -2963,7 +3435,7 @@ mod file_metadata_tests {
         let creator = DetTid::from_raw(9011);
         let leader = DetTid::from_raw(9012);
         let config = Config::default();
-        let mut parent = ThreadState::new(creator, &config, ());
+        let mut parent = ThreadState::<crate::SeededMode>::new(creator, &config, ());
         parent.set_open_file_creator(creator);
         parent.metadata().file_handles.clear();
         let file = std::fs::File::open("/dev/urandom").unwrap();
@@ -3050,7 +3522,7 @@ mod file_metadata_tests {
         );
         assert_eq!(unsafe { libc::dup2(fd, alias_fd) }, alias_fd);
 
-        let mut successor = ThreadState::new(leader, &config, ());
+        let mut successor = ThreadState::<crate::SeededMode>::new(leader, &config, ());
         // Preserve the new image's existing nonrandom association. The handover
         // must not restore the old socket ID used by ReleasePort bookkeeping.
         successor
@@ -3161,7 +3633,7 @@ mod file_metadata_tests {
         let empty = successor.shared_open_files_for_exec().unwrap().unwrap();
         assert!(empty.handles.is_empty());
         let next_sequence = empty.next_sequence;
-        let mut after_close = ThreadState::new(leader, &config, ());
+        let mut after_close = ThreadState::<crate::SeededMode>::new(leader, &config, ());
         after_close.set_open_file_creator(empty.creator);
         after_close
             .metadata()
@@ -3187,7 +3659,8 @@ mod file_metadata_tests {
 
     #[test]
     fn shared_random_promotion_leaves_nonrandom_tables_local() {
-        let state = ThreadState::new(DetTid::from_raw(9013), &Config::default(), ());
+        let state =
+            ThreadState::<crate::SeededMode>::new(DetTid::from_raw(9013), &Config::default(), ());
         let regular = tempfile::tempfile().unwrap();
         let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
         state
@@ -3217,7 +3690,7 @@ mod file_metadata_tests {
         crate::fd::install_test_shared_open_file_channel();
         let owner = DetTid::from_raw(9014);
         let config = Config::default();
-        let parent = ThreadState::new(owner, &config, ());
+        let parent = ThreadState::<crate::SeededMode>::new(owner, &config, ());
         let random = std::fs::File::open("/dev/random").unwrap();
         let fd = random.as_raw_fd();
         assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }, 0);
@@ -3230,7 +3703,7 @@ mod file_metadata_tests {
         let old_next = transfer.next_sequence;
         let (pipe, _writer) = nix::unistd::pipe2(OFlag::O_NONBLOCK).unwrap();
         let pipe_fd = pipe.as_raw_fd();
-        let successor = ThreadState::new(owner, &config, ());
+        let successor = ThreadState::<crate::SeededMode>::new(owner, &config, ());
         successor
             .metadata()
             .apply_exec_fd_state(
@@ -3265,7 +3738,7 @@ mod file_metadata_tests {
     /// The channel end of a pipe made through `ThreadState::add_fd`, as
     /// `handle_pipe2` stores it on the read end under `--pipe-wake-latency`.
     fn pipe_with_channel(
-        state: &ThreadState<()>,
+        state: &ThreadState<crate::SeededMode>,
     ) -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd, ChannelEnd) {
         let (reader, writer) = nix::unistd::pipe2(OFlag::empty()).unwrap();
         state
@@ -3334,6 +3807,27 @@ mod file_metadata_tests {
         assert!(table.descriptor_numbers().is_empty());
         table.grow_to_hold(-1);
         assert_eq!(table.descriptor_capacity, 128);
+    }
+
+    /// The lowest free number `get_unused_fd_flags` would choose counts
+    /// modelled and unmodelled descriptors alike.
+    #[test]
+    fn the_lowest_free_descriptor_counts_every_listed_descriptor() {
+        let owner = DetTid::from_raw(9043);
+        let mut table = FileMetadata::new(owner);
+        assert_eq!(table.lowest_free_fd(), 0);
+        table
+            .add_fd(owner, 0, OFlag::empty(), FdType::Regular, None)
+            .unwrap();
+        table
+            .add_fd(owner, 1, OFlag::empty(), FdType::Regular, None)
+            .unwrap();
+        table.present_unmodelled.insert(3, false);
+        assert_eq!(table.lowest_free_fd(), 2);
+        table
+            .add_fd(owner, 2, OFlag::empty(), FdType::Regular, None)
+            .unwrap();
+        assert_eq!(table.lowest_free_fd(), 4);
     }
 
     /// A descriptor listed without modelling keeps the close-on-exec flag
@@ -3555,7 +4049,7 @@ mod file_metadata_tests {
             let mut new = replaced.lock().unwrap().for_exec(process);
             new.hold_alone(process);
             new.keep_replaced_table(Arc::clone(&replaced), process);
-            let state = ThreadState::new(process, &Config::default(), ());
+            let state = ThreadState::<crate::SeededMode>::new(process, &Config::default(), ());
             *state.file_metadata.lock().unwrap() = new;
             let released = state.release_exec_dropped_descriptors();
             (replaced, released)
@@ -3646,7 +4140,7 @@ mod file_metadata_tests {
             "the receiver was close-on-exec"
         );
         new.keep_replaced_table(Arc::clone(&replaced), child_id);
-        let state = ThreadState::new(child_id, &Config::default(), ());
+        let state = ThreadState::<crate::SeededMode>::new(child_id, &Config::default(), ());
         *state.file_metadata.lock().unwrap() = new;
 
         assert!(state.release_exec_dropped_descriptors());
@@ -3925,7 +4419,7 @@ mod file_metadata_tests {
     fn a_rediscovering_exec_keeps_pipe_channels_apart() {
         let leader = DetTid::from_raw(9015);
         let config = Config::default();
-        let before = ThreadState::new(leader, &config, ());
+        let before = ThreadState::<crate::SeededMode>::new(leader, &config, ());
         let (a_reader, _a_writer, a_end) = pipe_with_channel(&before);
         assert_eq!(
             unsafe { libc::fcntl(a_reader.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
@@ -3939,7 +4433,7 @@ mod file_metadata_tests {
             (leader, before.metadata().next_open_file_sequence)
         );
 
-        let after = ThreadState::new(leader, &config, ());
+        let after = ThreadState::<crate::SeededMode>::new(leader, &config, ());
         after
             .metadata()
             .apply_exec_fd_state(
@@ -3976,12 +4470,12 @@ mod file_metadata_tests {
     fn an_exec_carrying_no_channel_still_reserves_the_old_numbering() {
         let leader = DetTid::from_raw(9016);
         let config = Config::default();
-        let before = ThreadState::new(leader, &config, ());
+        let before = ThreadState::<crate::SeededMode>::new(leader, &config, ());
         let (a_reader, _a_writer, a_end) = pipe_with_channel(&before);
         let namespace = before.open_file_namespace_for_exec();
         drop(a_reader);
 
-        let after = ThreadState::new(leader, &config, ());
+        let after = ThreadState::<crate::SeededMode>::new(leader, &config, ());
         let state = ExecFdState {
             open_file_namespace: Some(namespace),
             ..ExecFdState::default()
@@ -4006,7 +4500,7 @@ mod file_metadata_tests {
     fn an_exec_without_the_pipe_wake_latency_is_unchanged() {
         let leader = DetTid::from_raw(9017);
         let config = Config::default();
-        let after = ThreadState::new(leader, &config, ());
+        let after = ThreadState::<crate::SeededMode>::new(leader, &config, ());
         let state = ExecFdState::default();
         assert!(state.is_empty());
         assert_eq!(
@@ -4020,7 +4514,7 @@ mod file_metadata_tests {
             .apply_exec_fd_state(leader, state, true)
             .unwrap();
         let (reader, _writer, _) = pipe_with_channel(&after);
-        let fresh = ThreadState::new(leader, &config, ());
+        let fresh = ThreadState::<crate::SeededMode>::new(leader, &config, ());
         let (fresh_reader, _fresh_writer, _) = pipe_with_channel(&fresh);
         assert_eq!(
             after.metadata().file_handles[&reader.as_raw_fd()].open_file_id(),
@@ -5129,6 +5623,403 @@ mod file_metadata_tests {
     }
 
     #[test]
+    fn pidfd_getfd_access_follows_the_kernel_predicate() {
+        let base = PidfdGetfdAccess {
+            same_process: false,
+            target_dumpable: false,
+            caller_ids_match: false,
+            caller_capable_in_target_ns: false,
+            caller_capable_in_mm_ns: false,
+        };
+        // The caller's own group is always allowed.
+        assert!(pidfd_getfd_access_allowed(PidfdGetfdAccess {
+            same_process: true,
+            ..base
+        }));
+        // A dumpable target alone never grants access (kernel/ptrace.c
+        // v6.17:316-327): the caller must also match ids or hold
+        // CAP_SYS_PTRACE in the target's credential namespace.
+        assert!(!pidfd_getfd_access_allowed(PidfdGetfdAccess {
+            target_dumpable: true,
+            ..base
+        }));
+        // Matching ids with a dumpable target is allowed.
+        assert!(pidfd_getfd_access_allowed(PidfdGetfdAccess {
+            target_dumpable: true,
+            caller_ids_match: true,
+            ..base
+        }));
+        // Matching ids without dumpable or mm capability is refused.
+        assert!(!pidfd_getfd_access_allowed(PidfdGetfdAccess {
+            caller_ids_match: true,
+            ..base
+        }));
+        // Capability in the mm namespace substitutes for dumpable.
+        assert!(pidfd_getfd_access_allowed(PidfdGetfdAccess {
+            caller_ids_match: true,
+            caller_capable_in_mm_ns: true,
+            ..base
+        }));
+        // The commoncap subset rule (security/commoncap.c
+        // v6.17:164-185): a caller that dropped its permitted set
+        // (capset is passthrough) is refused against a target that
+        // kept its caps, even before any descriptor lookup.
+        let full: u64 = (1 << 41) - 1;
+        assert!(pidfd_getfd_cap_subset_allowed(full, full, full));
+        assert!(!pidfd_getfd_cap_subset_allowed(0, 0, full));
+        assert!(pidfd_getfd_cap_subset_allowed(0, CAP_SYS_PTRACE_BIT, full));
+        assert!(pidfd_getfd_cap_subset_allowed(0, 0, 0));
+        // Capability in the target namespace substitutes for matching ids.
+        assert!(pidfd_getfd_access_allowed(PidfdGetfdAccess {
+            target_dumpable: true,
+            caller_capable_in_target_ns: true,
+            ..base
+        }));
+    }
+
+    #[test]
+    fn pidfd_getfd_ptrace_allowed_short_circuits_the_thread_group() {
+        let denied = PidfdGetfdAccess {
+            same_process: false,
+            target_dumpable: false,
+            caller_ids_match: false,
+            caller_capable_in_target_ns: false,
+            caller_capable_in_mm_ns: false,
+        };
+        // Same thread group (a nonleader using pidfd_open(getpid())):
+        // allowed FIRST, even where its own dropped capabilities would
+        // fail the subset layer (kernel/ptrace.c v6.17:298-299).
+        assert!(pidfd_getfd_ptrace_allowed(true, denied, false));
+        // Cross-process: both layers must pass.
+        assert!(!pidfd_getfd_ptrace_allowed(false, denied, true));
+        assert!(!pidfd_getfd_ptrace_allowed(
+            false,
+            PidfdGetfdAccess {
+                target_dumpable: true,
+                caller_ids_match: true,
+                ..denied
+            },
+            false
+        ));
+        assert!(pidfd_getfd_ptrace_allowed(
+            false,
+            PidfdGetfdAccess {
+                target_dumpable: true,
+                caller_ids_match: true,
+                ..denied
+            },
+            true
+        ));
+        // PR_SET_DUMPABLE=0 target with empty sets on both sides:
+        // refused (the handler feeds the modeled dumpable fact here).
+        assert!(!pidfd_getfd_ptrace_allowed(
+            false,
+            PidfdGetfdAccess {
+                caller_ids_match: true,
+                ..denied
+            },
+            true
+        ));
+        // CLONE_NEWUSER boundary as the handler encodes it: no id
+        // match, no capability in the target namespace, no subset.
+        assert!(!pidfd_getfd_ptrace_allowed(false, denied, false));
+    }
+
+    /// Zombie order (F10): an exiting target has no mm, so the handler
+    /// feeds `target_dumpable || target_exiting` and stale nondumpability
+    /// cannot deny by itself — but the capability layers still apply. A
+    /// caller that dropped its permitted set is denied (`EPERM`) on the
+    /// zombie before the missing-files `ESRCH`; an authorized caller
+    /// passes access and only then meets `ESRCH`. A gone target never
+    /// reaches this predicate (the coordinator answers `ESRCH` first).
+    #[test]
+    fn pidfd_getfd_zombie_order_denies_a_dropped_cap_caller_first() {
+        let full: u64 = (1 << 41) - 1;
+        // The handler's exiting encoding: dumpability skipped.
+        let zombie = PidfdGetfdAccess {
+            same_process: false,
+            target_dumpable: true,
+            caller_ids_match: true,
+            caller_capable_in_target_ns: false,
+            caller_capable_in_mm_ns: false,
+        };
+        assert!(
+            !pidfd_getfd_ptrace_allowed(false, zombie, pidfd_getfd_cap_subset_allowed(0, 0, full)),
+            "a dropped-cap caller gets EPERM on a zombie, not ESRCH"
+        );
+        assert!(
+            pidfd_getfd_ptrace_allowed(
+                false,
+                zombie,
+                pidfd_getfd_cap_subset_allowed(full, full, full)
+            ),
+            "an authorized caller passes access, then meets ESRCH"
+        );
+    }
+
+    /// The ordered final answer (handler order): denial precedes the
+    /// exiting `ESRCH`, an allowed exiting target answers `ESRCH`, a
+    /// live target surfaces its capture, and the coordinator's
+    /// internal exiting sentinel never appears as a guest answer.
+    #[test]
+    fn pidfd_getfd_answer_orders_eperm_before_the_exiting_esrch() {
+        use crate::tool_global::PIDFD_TARGET_EXITING;
+        // Existing (exiting) target: denied -> EPERM, refused -> refusal,
+        // allowed -> ESRCH, whatever the capture held.
+        assert_eq!(
+            pidfd_getfd_answer_after_access(true, PidfdGetfdDenial::Eperm, Ok(())),
+            PidfdGetfdAnswer::Eperm
+        );
+        assert_eq!(
+            pidfd_getfd_answer_after_access(true, PidfdGetfdDenial::Refuse, Ok(())),
+            PidfdGetfdAnswer::Refuse
+        );
+        assert_eq!(
+            pidfd_getfd_answer_after_access(true, PidfdGetfdDenial::Allowed, Ok(())),
+            PidfdGetfdAnswer::EsrchExiting
+        );
+        // Live target: the capture decides (present -> success,
+        // absent descriptor -> EBADF).
+        assert_eq!(
+            pidfd_getfd_answer_after_access(false, PidfdGetfdDenial::Allowed, Ok(())),
+            PidfdGetfdAnswer::CaptureOk
+        );
+        assert_eq!(
+            pidfd_getfd_answer_after_access(false, PidfdGetfdDenial::Allowed, Err(libc::EBADF)),
+            PidfdGetfdAnswer::CaptureErr(libc::EBADF)
+        );
+        // The coordinator's sentinel is ESTALE as a capture error: the
+        // handler converts it by setting `target_exiting` (files.rs),
+        // and with that flag every denial arm answers without ever
+        // surfacing the sentinel as a guest errno. This is the real
+        // conversion the vacuous Ok(()) loop never exercised.
+        for denial in [
+            PidfdGetfdDenial::Allowed,
+            PidfdGetfdDenial::Eperm,
+            PidfdGetfdDenial::Refuse,
+        ] {
+            assert_ne!(
+                pidfd_getfd_answer_after_access(true, denial, Err(PIDFD_TARGET_EXITING)),
+                PidfdGetfdAnswer::CaptureErr(PIDFD_TARGET_EXITING),
+                "the exiting sentinel never reaches the guest"
+            );
+        }
+        assert_eq!(
+            pidfd_getfd_answer_after_access(
+                true,
+                PidfdGetfdDenial::Allowed,
+                Err(PIDFD_TARGET_EXITING)
+            ),
+            PidfdGetfdAnswer::EsrchExiting,
+            "an allowed exiting capture converts ESTALE to the exiting ESRCH"
+        );
+        // Without the handler's flag the pure function alone would leak
+        // the sentinel: this pins the handler precondition by name.
+        assert_eq!(
+            pidfd_getfd_answer_after_access(
+                false,
+                PidfdGetfdDenial::Allowed,
+                Err(PIDFD_TARGET_EXITING)
+            ),
+            PidfdGetfdAnswer::CaptureErr(PIDFD_TARGET_EXITING),
+            "the pure function does not convert ESTALE; the handler must set target_exiting"
+        );
+    }
+
+    /// The handler's `EMFILE` decision (`pidfd_getfd_exceeds_fd_limit`,
+    /// files.rs's check after the capture): with the virtual
+    /// `RLIMIT_NOFILE` lowered to the lowest free descriptor, the call
+    /// would fail `EMFILE`; above it, not. While a receive installed
+    /// descriptors Detcore cannot account, the decision is not made.
+    #[test]
+    fn pidfd_getfd_limit_counts_the_lowest_free_descriptor() {
+        let owner = DetTid::from_raw(43);
+        let thread = ThreadState::<crate::SeededMode>::new(owner, &Config::default(), ());
+        for fd in 0..4 {
+            thread
+                .add_fd(fd, OFlag::empty(), FdType::Regular, None)
+                .expect("descriptor should be inserted");
+        }
+        thread.resource_limits.lock().unwrap().set(
+            reverie::syscalls::linux_abi::RLIMIT_NOFILE,
+            ResourceLimit {
+                current: 4,
+                maximum: 1_048_576,
+            },
+        );
+        assert!(
+            thread.pidfd_getfd_exceeds_fd_limit(),
+            "no free slot below the lowered limit: EMFILE"
+        );
+        thread.resource_limits.lock().unwrap().set(
+            reverie::syscalls::linux_abi::RLIMIT_NOFILE,
+            ResourceLimit {
+                current: 5,
+                maximum: 1_048_576,
+            },
+        );
+        assert!(
+            !thread.pidfd_getfd_exceeds_fd_limit(),
+            "a free slot below the limit: no EMFILE"
+        );
+        thread.resource_limits.lock().unwrap().set(
+            reverie::syscalls::linux_abi::RLIMIT_NOFILE,
+            ResourceLimit {
+                current: 4,
+                maximum: 1_048_576,
+            },
+        );
+        thread.note_unaccounted_receipt();
+        assert!(
+            !thread.pidfd_getfd_exceeds_fd_limit(),
+            "unaccounted receipts leave the decision unmade"
+        );
+    }
+
+    #[test]
+    fn ptrace_capture_decision_prefers_held_then_in_process() {
+        use crate::tool_global::ForeignCaptureChannel;
+        assert_eq!(
+            crate::tool_global::foreign_capture_channel(true, true),
+            ForeignCaptureChannel::HeldTable
+        );
+        assert_eq!(
+            crate::tool_global::foreign_capture_channel(true, false),
+            ForeignCaptureChannel::HeldTable
+        );
+        // The ptrace case: no held table (tables are named only where the
+        // backend's signal control is ToolControlled), but the target's
+        // table is registered in this process.
+        assert_eq!(
+            crate::tool_global::foreign_capture_channel(false, true),
+            ForeignCaptureChannel::InProcess
+        );
+        assert_eq!(
+            crate::tool_global::foreign_capture_channel(false, false),
+            ForeignCaptureChannel::Unsupported
+        );
+    }
+
+    #[test]
+    fn in_process_capture_names_the_exact_description() {
+        let _run_token_guard = crate::tool_global::run_token_test_guard();
+        crate::tool_global::set_current_run_token_for_test(964_301);
+        let owner = DetTid::from_raw(7101);
+        let target = DetPid::from_raw(7101);
+        let mut table = FileMetadata::new(owner);
+        table
+            .add_fd(owner, 3, OFlag::empty(), FdType::Regular, None)
+            .expect("source should be inserted");
+        let source_id = table
+            .with_detfd(3, |fd| fd.open_file_id())
+            .expect("source should exist");
+        let table = std::sync::Arc::new(std::sync::Mutex::new(table));
+        crate::tool_global::register_table_in_process(owner, &table);
+
+        let captured = crate::tool_global::capture_in_process_table(target, 3)
+            .expect("a registered table should answer")
+            .expect("a held descriptor should capture");
+        crate::tool_global::deregister_table_in_process(owner);
+        assert_eq!(captured.detfd.open_file_id(), source_id);
+
+        let mut caller = FileMetadata::new(DetTid::from_raw(7102));
+        assert_eq!(
+            caller.install_captured_fd_foreign(captured, 9, OFlag::O_CLOEXEC),
+            None,
+            "a foreign capture should install in the caller's table"
+        );
+        assert_eq!(
+            caller
+                .with_detfd(9, |fd| (fd.open_file_id(), fd.is_cloexec()))
+                .expect("foreign alias should be installed"),
+            (source_id, true)
+        );
+    }
+
+    #[test]
+    fn in_process_capture_answers_ebadf_for_an_unknown_descriptor() {
+        let _run_token_guard = crate::tool_global::run_token_test_guard();
+        crate::tool_global::set_current_run_token_for_test(964_302);
+        let owner = DetTid::from_raw(7201);
+        let target = DetPid::from_raw(7201);
+        let table = std::sync::Arc::new(std::sync::Mutex::new(FileMetadata::new(owner)));
+        crate::tool_global::register_table_in_process(owner, &table);
+        let answer = crate::tool_global::capture_in_process_table(target, 666);
+        crate::tool_global::deregister_table_in_process(owner);
+        match answer {
+            Some(Err(errno)) => assert_eq!(
+                errno.into_raw(),
+                libc::EBADF,
+                "a registered table with no such descriptor answers EBADF, not EOPNOTSUPP"
+            ),
+            other => panic!("expected an EBADF capture, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn in_process_capture_is_none_without_a_live_table() {
+        let _run_token_guard = crate::tool_global::run_token_test_guard();
+        crate::tool_global::set_current_run_token_for_test(964_303);
+        assert_eq!(
+            crate::tool_global::capture_in_process_table(DetPid::from_raw(7999), 3).map(|_| ()),
+            None
+        );
+        let owner = DetTid::from_raw(7301);
+        let target = DetPid::from_raw(7301);
+        {
+            let table = std::sync::Arc::new(std::sync::Mutex::new(FileMetadata::new(owner)));
+            crate::tool_global::register_table_in_process(owner, &table);
+        }
+        let answer = crate::tool_global::capture_in_process_table(target, 3).map(|_| ());
+        crate::tool_global::deregister_table_in_process(owner);
+        assert_eq!(
+            answer, None,
+            "a table whose last holder went answers as no table"
+        );
+    }
+
+    #[test]
+    fn foreign_captured_fd_installs_across_tables() {
+        let source_owner = DetTid::from_raw(40);
+        let mut source = FileMetadata::new(source_owner);
+        source
+            .add_fd(source_owner, 3, OFlag::empty(), FdType::Regular, None)
+            .expect("source should be inserted");
+        let source_id = source
+            .with_detfd(3, |fd| fd.open_file_id())
+            .expect("source should exist");
+        let captured = source.capture_fd(3).expect("source should be captured");
+
+        let mut caller = FileMetadata::new(DetTid::from_raw(41));
+        assert_eq!(
+            caller.install_captured_fd_foreign(captured, 9, OFlag::O_CLOEXEC),
+            None,
+            "a foreign capture should install in the caller's table"
+        );
+        assert_eq!(
+            caller
+                .with_detfd(9, |fd| (fd.open_file_id(), fd.is_cloexec()))
+                .expect("foreign alias should be installed"),
+            (source_id, true)
+        );
+        // The alias shares the description across tables: closing the
+        // source in its own table is not its last reference, and the
+        // caller's alias keeps the same identity.
+        assert!(
+            !source
+                .with_detfd(3, |fd| fd.is_last_reference())
+                .expect("source should still exist"),
+            "the foreign alias holds the description alive"
+        );
+        assert_eq!(
+            caller
+                .with_detfd(9, |fd| fd.open_file_id())
+                .expect("foreign alias should still exist"),
+            source_id
+        );
+    }
+
+    #[test]
     fn captured_fd_installs_when_the_descriptor_table_is_unchanged() {
         let owner = DetTid::from_raw(32);
         let mut metadata = FileMetadata::new(owner);
@@ -5343,7 +6234,7 @@ mod file_metadata_tests {
 
         let owner = DetTid::from_raw(9031);
         let config = Config::default();
-        let mut parent = ThreadState::new(owner, &config, ());
+        let mut parent = ThreadState::<crate::SeededMode>::new(owner, &config, ());
         let statm = std::fs::File::open("/proc/self/statm").unwrap();
         let alias = statm.try_clone().unwrap();
         let closed = statm.try_clone().unwrap();
@@ -5404,7 +6295,7 @@ mod file_metadata_tests {
         let state: ExecFdState =
             serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
         let receiving = DetTid::from_raw(9032);
-        let mut successor_thread = ThreadState::new(receiving, &config, ());
+        let mut successor_thread = ThreadState::<crate::SeededMode>::new(receiving, &config, ());
         // The creator choice the exec-completion handler makes.
         successor_thread.set_open_file_creator(state.open_file_creator().unwrap());
         let mut successor = successor_thread.metadata();
@@ -5438,7 +6329,7 @@ mod file_metadata_tests {
         );
         // A table whose shared description closed at the exec still carries
         // its numbering.
-        let lone = ThreadState::new(owner, &config, ());
+        let lone = ThreadState::<crate::SeededMode>::new(owner, &config, ());
         let cloexec = std::fs::File::open("/proc/self/statm").unwrap();
         lone.add_fd(cloexec.as_raw_fd(), OFlag::O_CLOEXEC, FdType::Regular, None)
             .unwrap();
@@ -5470,50 +6361,70 @@ mod file_metadata_tests {
     /// A descriptor's link names a per-process file that follows its record's
     /// sequence as the kernel opens one only for an empty regular file with a
     /// link (never a placeholder, which has none) whose link names a task's
-    /// `stat`, `statm`, `io`, `arch_status` or `cgroup`: not its `comm`, which
-    /// the kernel's own open file serves, nor any other file.
+    /// `stat`, `statm`, `io`, `arch_status` or `cgroup`, or, in run mode, a
+    /// process's `uid_map` or `gid_map`, whose iterator and position the open
+    /// file holds too: not its `comm`, which the kernel's own open file
+    /// serves, nor any other file. Under record and replay (`id_maps` false),
+    /// which leave an id map unclassified at its open, an id map is not named
+    /// and every other answer is the same.
     #[test]
     fn a_kernel_record_file_link_names_only_a_sequence_file() {
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         stat.st_mode = libc::S_IFREG | 0o444;
         stat.st_nlink = 1;
-        for name in ["stat", "statm", "io", "arch_status", "cgroup"] {
-            let link = format!("/proc/12/{name}");
+        for id_maps in [true, false] {
+            for name in ["stat", "statm", "io", "arch_status", "cgroup"] {
+                let link = format!("/proc/12/{name}");
+                assert_eq!(
+                    kernel_record_file_link(&stat, link.as_bytes(), id_maps),
+                    Some(std::path::PathBuf::from(&link)),
+                    "{name}, id_maps {id_maps}"
+                );
+            }
+            for name in ["uid_map", "gid_map"] {
+                let link = format!("/proc/12/{name}");
+                assert_eq!(
+                    kernel_record_file_link(&stat, link.as_bytes(), id_maps),
+                    id_maps.then(|| std::path::PathBuf::from(&link)),
+                    "{name}, id_maps {id_maps}"
+                );
+            }
             assert_eq!(
-                kernel_record_file_link(&stat, link.as_bytes()),
-                Some(std::path::PathBuf::from(&link)),
-                "{name}"
+                kernel_record_file_link(&stat, b"/proc/12/task/13/statm", id_maps),
+                Some(std::path::PathBuf::from("/proc/12/task/13/statm"))
+            );
+            for link in [
+                "/proc/12/comm",
+                "/proc/12/status",
+                "/proc/12/maps",
+                "/proc/uptime",
+                "/tmp/statm",
+            ] {
+                assert_eq!(
+                    kernel_record_file_link(&stat, link.as_bytes(), id_maps),
+                    None,
+                    "{link}, id_maps {id_maps}"
+                );
+            }
+            let mut placeholder = stat;
+            placeholder.st_nlink = 0;
+            assert_eq!(
+                kernel_record_file_link(&placeholder, b"/proc/12/statm", id_maps),
+                None
+            );
+            let mut sized = stat;
+            sized.st_size = 1;
+            assert_eq!(
+                kernel_record_file_link(&sized, b"/proc/12/statm", id_maps),
+                None
+            );
+            let mut directory = stat;
+            directory.st_mode = libc::S_IFDIR | 0o555;
+            assert_eq!(
+                kernel_record_file_link(&directory, b"/proc/12/statm", id_maps),
+                None
             );
         }
-        assert_eq!(
-            kernel_record_file_link(&stat, b"/proc/12/task/13/statm"),
-            Some(std::path::PathBuf::from("/proc/12/task/13/statm"))
-        );
-        for link in [
-            "/proc/12/comm",
-            "/proc/12/status",
-            "/proc/12/maps",
-            "/proc/uptime",
-            "/tmp/statm",
-        ] {
-            assert_eq!(
-                kernel_record_file_link(&stat, link.as_bytes()),
-                None,
-                "{link}"
-            );
-        }
-        let mut placeholder = stat;
-        placeholder.st_nlink = 0;
-        assert_eq!(
-            kernel_record_file_link(&placeholder, b"/proc/12/statm"),
-            None
-        );
-        let mut sized = stat;
-        sized.st_size = 1;
-        assert_eq!(kernel_record_file_link(&sized, b"/proc/12/statm"), None);
-        let mut directory = stat;
-        directory.st_mode = libc::S_IFDIR | 0o555;
-        assert_eq!(kernel_record_file_link(&directory, b"/proc/12/statm"), None);
     }
 
     /// A rendered per-process file that follows its record's sequence keeps
@@ -5527,7 +6438,7 @@ mod file_metadata_tests {
     fn a_sent_rendered_record_file_shares_its_sequence() {
         let owner = DetTid::from_raw(9033);
         let config = Config::default();
-        let state = ThreadState::new(owner, &config, ());
+        let state = ThreadState::<crate::SeededMode>::new(owner, &config, ());
         state.metadata().file_handles.clear();
         for (fd, spelling, rendered) in [
             (40, "/proc/7/statm", true),
@@ -5721,7 +6632,10 @@ pub struct PendingVfork {
     pub child_tid_addr: usize,
     pub flags: CloneFlags,
     pub exit_signal: libc::c_int,
-    pub child_priority_entropy: Option<u64>,
+    /// The child's starting priority in chaos mode, prepared by the parent
+    /// ([`ThreadState::prepare_vfork_child_priority`]) and consumed when the
+    /// child is registered.
+    pub child_priority: Option<crate::choice::PreparedChildPriority>,
     /// With `CLONE_NEWUSER`: the creator's effective user ID may not have
     /// been its real one, read before the clone
     /// (`Detcore::user_namespace_owner_may_differ`). The child notes it for
@@ -6442,9 +7356,13 @@ mod live_tasks_tests {
     }
 }
 
-/// The Detcore per-thread state.
-#[derive(Serialize, Deserialize, Clone)]
-pub struct ThreadState<T> {
+/// The Detcore per-thread state, in run mode `T` ([`crate::RunMode`]).
+///
+/// `Clone` is implemented below, by hand, only because a derive cannot state
+/// its one real bound (the sub-tool's thread state is `Clone`).
+#[derive(Serialize, Deserialize)]
+#[serde(bound = "")]
+pub struct ThreadState<T: RunMode = SeededMode> {
     /// The deterministic thread ID of the this thread.
     pub dettid: DetTid,
     /// The deterministic process ID of the this thread.
@@ -6601,6 +7519,16 @@ pub struct ThreadState<T> {
     /// `handle_thread_start`; the parent clears its copy when injection returns.
     pub pending_vfork: Option<PendingVfork>,
 
+    /// The guest bytes under the copies that a `clone3` of this thread staged
+    /// on its stack (`stage_clone3`), as `(address, bytes)`, while that call
+    /// runs and the child it creates does not share this thread's memory (no
+    /// `CLONE_VM`): the child's private copy of the memory holds the staged
+    /// copies where the guest's own bytes were, and the child puts those bytes
+    /// back before it runs (`Detcore::restore_under_staged_clone3`, from
+    /// `handle_thread_start`). Not serialized: it lives for one call.
+    #[serde(skip)]
+    pub(crate) staged_clone3_under: Option<Vec<(usize, Vec<u8>)>>,
+
     /// The ID this thread's restarted clone-family call took when Detcore
     /// chooses the IDs (`GuestIds::Chosen`), and the call it is for: the call
     /// comes back after the signal that interrupted it, and keeps its ID
@@ -6720,6 +7648,22 @@ pub struct ThreadState<T> {
     /// POSIX per-process timers created via `timer_create(2)`. Shared among the
     /// threads of a process (`CLONE_THREAD`) and not inherited across `fork`.
     pub(crate) posix_timers: Arc<Mutex<PosixTimers>>,
+
+    /// How many host-clock polling waits this thread has started, bumped at
+    /// each one's entry under `hermit record` with real time (and its replay,
+    /// which runs the same entries). Each wait carries its count on its
+    /// requests, so the expiry log names exactly which wait ended. Sleeps,
+    /// futexes and timers count on the scheduler's `host_wait_sequence`
+    /// instead; the expiry kind tells the two namespaces apart.
+    #[serde(default)]
+    pub(crate) host_poll_seq: u64,
+
+    /// Under record, the kind of the host-clock wait this thread's current
+    /// call armed, until its next syscall entry, so it covers every delivery
+    /// stop at the call's return (the delivery check of
+    /// `scheduler::outside_signal_refusal`). Always `None` in replay.
+    #[serde(default)]
+    pub(crate) in_host_clock_wait: Option<crate::scheduler::expiry_log::ExpiryKind>,
 
     /// Resource limits shared by threads and copied when a new process forks.
     pub(crate) resource_limits: Arc<Mutex<ResourceLimits>>,
@@ -7154,7 +8098,14 @@ pub struct ThreadState<T> {
     pub(crate) unrecorded_binder_loss_recorded: bool,
 
     /// Thread state associated with record/replay.
-    pub record_or_replay: T,
+    pub record_or_replay: RecordReplayState<T>,
+
+    /// How this thread's scheduling draws are decided: the run mode's policy
+    /// ([`crate::choice::SchedulingChoices`]), attached to the run's choice
+    /// session, if it has one, when the thread starts. Never serialized: a
+    /// controlled policy's handle is an in-process capability.
+    #[serde(skip)]
+    pub(crate) choices: T::Choices,
 
     /// How much longer does this thread get to run before it must check-in with the
     /// scheduler?  Note that this notion of time slice can extend across a region of time
@@ -7386,7 +8337,7 @@ pub struct ThreadState<T> {
 
 /// We cannot assume that the record_or_replay "subtool" is Debug, so it is handy to be able to
 /// print the Detcore threadstate alone.
-impl<T> std::fmt::Debug for ThreadState<T> {
+impl<T: RunMode> std::fmt::Debug for ThreadState<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ThreadState")
             .field("dettid", &self.dettid)
@@ -7421,7 +8372,159 @@ impl<T> std::fmt::Debug for ThreadState<T> {
     }
 }
 
-impl<T> Default for ThreadState<T> {
+/// `#[derive(Clone)]` would require `T: Clone` but could not require what the
+/// clone actually needs, the record-or-replay sub-tool's thread state being
+/// `Clone`; this is that derive with that bound. A field added to the struct
+/// must be added here too (the struct literal does not compile otherwise).
+impl<T: RunMode> Clone for ThreadState<T>
+where
+    RecordReplayState<T>: Clone,
+{
+    fn clone(&self) -> Self {
+        Self {
+            dettid: self.dettid,
+            detpid: self.detpid,
+            thread_start_entered: self.thread_start_entered,
+            vfork_origin: self.vfork_origin,
+            physical_tid: self.physical_tid,
+            signal_task_identity: self.signal_task_identity,
+            open_file_creator: self.open_file_creator,
+            receive_geometry: Clone::clone(&self.receive_geometry),
+            flock_waiting_description: Clone::clone(&self.flock_waiting_description),
+            entry_import: Clone::clone(&self.entry_import),
+            send_inspection: Clone::clone(&self.send_inspection),
+            inotify_queue: self.inotify_queue,
+            call_parts: Clone::clone(&self.call_parts),
+            pty_read: Clone::clone(&self.pty_read),
+            traced_call: Clone::clone(&self.traced_call),
+            watch: Clone::clone(&self.watch),
+            mm_id: self.mm_id,
+            published_runtime_private_memory: Clone::clone(&self.published_runtime_private_memory),
+            published_cpu: Clone::clone(&self.published_cpu),
+            external_parent_checked: self.external_parent_checked,
+            memory_metadata: Clone::clone(&self.memory_metadata),
+            pedigree: Clone::clone(&self.pedigree),
+            stats: Clone::clone(&self.stats),
+            preemption_points: Clone::clone(&self.preemption_points),
+            interrupt_at: Clone::clone(&self.interrupt_at),
+            clone_flags: self.clone_flags,
+            pending_vfork: Clone::clone(&self.pending_vfork),
+            restarted_clone_id: Clone::clone(&self.restarted_clone_id),
+            procfs_sequence_taken: self.procfs_sequence_taken,
+            file_metadata: Clone::clone(&self.file_metadata),
+            tool_shares_guest_descriptor_table: self.tool_shares_guest_descriptor_table,
+            timer_slack_ns: self.timer_slack_ns,
+            default_timer_slack_ns: self.default_timer_slack_ns,
+            nested_pid_namespace: self.nested_pid_namespace,
+            changed_root: Clone::clone(&self.changed_root),
+            fs_apart_from_leader: self.fs_apart_from_leader,
+            exe: Clone::clone(&self.exe),
+            exec_effective_ids: self.exec_effective_ids,
+            exec_permitted_before: self.exec_permitted_before,
+            holds_parent_death_signal: self.holds_parent_death_signal,
+            process_files: self.process_files,
+            posix_timers: Clone::clone(&self.posix_timers),
+            resource_limits: Clone::clone(&self.resource_limits),
+            process_cpu_time: Clone::clone(&self.process_cpu_time),
+            guest_clock: Clone::clone(&self.guest_clock),
+            unix_connections: Clone::clone(&self.unix_connections),
+            live_tasks: Clone::clone(&self.live_tasks),
+            parent_process_cpu_time: Clone::clone(&self.parent_process_cpu_time),
+            child_cpu_owners: Clone::clone(&self.child_cpu_owners),
+            parent_cpu_publication: Clone::clone(&self.parent_cpu_publication),
+            restart_block: self.restart_block,
+            host_poll_seq: self.host_poll_seq,
+            in_host_clock_wait: self.in_host_clock_wait,
+            staged_clone3_under: Clone::clone(&self.staged_clone3_under),
+            woken_wait: self.woken_wait,
+            syscall_cwd: Clone::clone(&self.syscall_cwd),
+            sigalrm_handled: self.sigalrm_handled,
+            signal_shadow: Clone::clone(&self.signal_shadow),
+            signal_shadow_lost: self.signal_shadow_lost,
+            delivery_interruption: self.delivery_interruption,
+            wait_signal_end: self.wait_signal_end,
+            pidfd_respelling: self.pidfd_respelling,
+            delivery_frame_handler: self.delivery_frame_handler,
+            delivery_frame_signal: self.delivery_frame_signal,
+            delivery_frame_orig_ax: self.delivery_frame_orig_ax,
+            delivery_counters: Clone::clone(&self.delivery_counters),
+            published_dispositions: Clone::clone(&self.published_dispositions),
+            published_mask: self.published_mask,
+            sigalrm_blocked_published: self.sigalrm_blocked_published,
+            sigalrm_restarts: self.sigalrm_restarts,
+            sigalrm_interrupts_completion: self.sigalrm_interrupts_completion,
+            sigalrm_admitted_pipe_read: self.sigalrm_admitted_pipe_read,
+            handler_restore_rt_reported: self.handler_restore_rt_reported,
+            signal_register_projection: self.signal_register_projection,
+            last_accounted_user_time: self.last_accounted_user_time,
+            last_accounted_system_time: self.last_accounted_system_time,
+            thread_cpu_start_user_time: self.thread_cpu_start_user_time,
+            thread_cpu_start_system_time: self.thread_cpu_start_system_time,
+            prng: Clone::clone(&self.prng),
+            initialized_random_auxv: Clone::clone(&self.initialized_random_auxv),
+            chaos_prng: Clone::clone(&self.chaos_prng),
+            thread_logical_time: Clone::clone(&self.thread_logical_time),
+            committed_clock_value: self.committed_clock_value,
+            uncharged_bootstrap_syscalls: self.uncharged_bootstrap_syscalls,
+            in_uncharged_bootstrap_syscall: self.in_uncharged_bootstrap_syscall,
+            passed_descriptors_out_unreported: self.passed_descriptors_out_unreported,
+            passed_descriptors_out_reported: self.passed_descriptors_out_reported,
+            nonblocking_result_normalized: self.nonblocking_result_normalized,
+            yield_after_futex_wake: self.yield_after_futex_wake,
+            pipe_handoff_due: self.pipe_handoff_due,
+            own_signal_turn_hold: self.own_signal_turn_hold,
+            delivered_since_request: self.delivered_since_request,
+            returned_from_sigreturn: self.returned_from_sigreturn,
+            delivery_entered: self.delivery_entered,
+            loader_cpu_abort: Clone::clone(&self.loader_cpu_abort),
+            signal_announcements: Clone::clone(&self.signal_announcements),
+            next_signal_announcement: self.next_signal_announcement,
+            consecutive_continuations: self.consecutive_continuations,
+            scheduler_grants: self.scheduler_grants,
+            host_timed_binder_loss_recorded: self.host_timed_binder_loss_recorded,
+            shared_binder_loss_recorded: self.shared_binder_loss_recorded,
+            unrecorded_binder_loss_recorded: self.unrecorded_binder_loss_recorded,
+            record_or_replay: Clone::clone(&self.record_or_replay),
+            choices: Clone::clone(&self.choices),
+            end_of_timeslice: self.end_of_timeslice,
+            replay_rcb_end: self.replay_rcb_end,
+            last_replay_change_point: self.last_replay_change_point,
+            chaos_epoch: self.chaos_epoch,
+            chaos_slowdown_factor: self.chaos_slowdown_factor,
+            chaos_slowdown_active: self.chaos_slowdown_active,
+            claimed_sigchld: self.claimed_sigchld,
+            pending_chaos_epochs: Clone::clone(&self.pending_chaos_epochs),
+            max_timeslice_end: self.max_timeslice_end,
+            slice_bound_end: self.slice_bound_end,
+            post_crash_bound: self.post_crash_bound,
+            crash_armed: self.crash_armed,
+            uncapped_backstop: self.uncapped_backstop,
+            last_grant_deadline: self.last_grant_deadline,
+            last_rcb_timer: self.last_rcb_timer,
+            last_rcb_timer_is_max: self.last_rcb_timer_is_max,
+            lone_grant: self.lone_grant,
+            lone_slice_end: self.lone_slice_end,
+            replaying_lone_slice_end: self.replaying_lone_slice_end,
+            lone_slice_end_at_check_in: self.lone_slice_end_at_check_in,
+            lone_replay_unsound: self.lone_replay_unsound,
+            replayed_stopless_end: self.replayed_stopless_end,
+            armed_instruction_offset: self.armed_instruction_offset,
+            slice_instruction_offset: self.slice_instruction_offset,
+            replay_instruction_offset: self.replay_instruction_offset,
+            chaos_instruction_offset_draws: self.chaos_instruction_offset_draws,
+            replay_backstop: self.replay_backstop,
+            past_global_first_execve: self.past_global_first_execve,
+            robust_list_head: self.robust_list_head,
+            robust_list_process: Clone::clone(&self.robust_list_process),
+            exec_robust_commit: Clone::clone(&self.exec_robust_commit),
+            slice_boundary: Clone::clone(&self.slice_boundary),
+            callback_history: Clone::clone(&self.callback_history),
+            schedule_replay_over: self.schedule_replay_over,
+        }
+    }
+}
+
+impl<T: RunMode> Default for ThreadState<T> {
     fn default() -> Self {
         unreachable!()
     }
@@ -7436,14 +8539,14 @@ pub(crate) fn chaos_epoch_sentinel() -> u64 {
     u64::MAX
 }
 
-impl<T> AsRef<T> for ThreadState<T> {
-    fn as_ref(&self) -> &T {
+impl<T: RunMode> AsRef<RecordReplayState<T>> for ThreadState<T> {
+    fn as_ref(&self) -> &RecordReplayState<T> {
         &self.record_or_replay
     }
 }
 
-impl<T> AsMut<T> for ThreadState<T> {
-    fn as_mut(&mut self) -> &mut T {
+impl<T: RunMode> AsMut<RecordReplayState<T>> for ThreadState<T> {
+    fn as_mut(&mut self) -> &mut RecordReplayState<T> {
         &mut self.record_or_replay
     }
 }
@@ -7531,7 +8634,7 @@ pub(crate) fn chaos_instruction_offset_draw(
     Pcg64Mcg::seed_from_u64(mixed).random_range(0..=max)
 }
 
-impl<T> ThreadState<T> {
+impl<T: crate::RunMode> ThreadState<T> {
     /// Account one hand-off of this thread to the scheduler for a grant, in
     /// which other threads may run: it ends the window in which a signal stop
     /// continues the thread's last delivery (`delivered_since_request`), and
@@ -8128,7 +9231,7 @@ impl<T> ThreadState<T> {
 
     /// Create a fresh new thread state from nothing.  In practice this is only used for the thread
     /// state of the root thread of the container.
-    pub fn new(pid: DetPid, cfg: &Config, record_or_replay: T) -> Self {
+    pub fn new(pid: DetPid, cfg: &Config, record_or_replay: RecordReplayState<T>) -> Self {
         crate::detlog::root_seed_records(pid.as_raw(), cfg.rng_seed(), cfg.sched_seed());
         let thread_logical_time = DetTime::new(cfg);
         let last_accounted_user_time = thread_logical_time.user_cpu_time();
@@ -8184,6 +9287,8 @@ impl<T> ThreadState<T> {
             holds_parent_death_signal: false,
             process_files,
             posix_timers: Arc::new(Mutex::new(PosixTimers::default())),
+            host_poll_seq: 0,
+            in_host_clock_wait: None,
             resource_limits: Arc::new(Mutex::new(ResourceLimits::default())),
             process_cpu_time: Arc::new(Mutex::new(ProcessCpuTime::default())),
             guest_clock: Arc::new(Mutex::new(GuestClock::default())),
@@ -8219,6 +9324,7 @@ impl<T> ThreadState<T> {
             thread_cpu_start_system_time: last_accounted_system_time,
             clone_flags: None,
             pending_vfork: None,
+            staged_clone3_under: None,
             restarted_clone_id: None,
             procfs_sequence_taken: None,
             // For the root thread, we initialize from the seed in the config:
@@ -8281,6 +9387,7 @@ impl<T> ThreadState<T> {
             chaos_instruction_offset_draws: 0,
             replay_backstop: None,
             record_or_replay,
+            choices: T::Choices::default(),
             preemption_points: None,
             past_global_first_execve: false,
             interrupt_at: cfg.interrupts_for_thread(pid),
@@ -8854,6 +9961,7 @@ impl<T> ThreadState<T> {
             polls_channel: None,
             poll_deadline: None,
             poll_expires: false,
+            host_deadline: None,
             in_guest_sleep_sigalrm: None,
             signal_state_task: None,
             decides_signal_interruption_itself: false,
@@ -8865,6 +9973,9 @@ impl<T> ThreadState<T> {
             priority_row: None,
             slice_expired: false,
             zero_length_sleep: false,
+            signal_wake_contract: None,
+            poll_has_no_descriptors: false,
+            host_poll: None,
         }
     }
 
@@ -8873,6 +9984,46 @@ impl<T> ThreadState<T> {
         let r = self.chaos_prng.next_u64();
         detlog!("[dtid {}] CHAOSRAND({}): u64 => {}", self.dettid, msg, r);
         r
+    }
+
+    /// This thread's identity and position, for a choice point's request,
+    /// and for its announcement before the run mode's choice boundary
+    /// ([`crate::run_mode::announce`]).
+    pub(crate) fn draw_context(&self) -> crate::choice::DrawContext {
+        crate::choice::DrawContext {
+            dettid: self.dettid,
+            thread_rcbs: self.committed_clock_value,
+        }
+    }
+
+    /// A chaos priority drawn at `site` (a priority redraw, or a new
+    /// child's starting priority): this thread's next chaos draw, logged
+    /// under the site's name, decided by the run mode's policy. A seeded run
+    /// takes the draw's own priority (`entropy_to_priority`).
+    ///
+    /// Inlined, so that the draw site's own constant names the site, and a
+    /// policy that decides out of line (the controlled run's) is called from
+    /// the site itself, as the yield's request constructor called it before
+    /// the draw went through the choice boundary.
+    #[inline(always)]
+    pub fn chaos_priority(&mut self, site: crate::choice::ChoiceSite) -> Priority {
+        let entropy = self.chaos_prng_next_u64(site.name());
+        let ctx = self.draw_context();
+        self.choices.priority(ctx, site, entropy)
+    }
+
+    /// A vfork child's starting priority, prepared when the parent sets up
+    /// the vfork: the parent's next chaos draw, read from a copy of its
+    /// stream (the parent makes that draw for real, and logs it, after the
+    /// child has inherited its state), decided by the run mode's policy.
+    pub(crate) fn prepare_vfork_child_priority(&self) -> crate::choice::PreparedChildPriority {
+        let mut parent_chaos_prng = self.chaos_prng.clone();
+        let entropy = parent_chaos_prng.next_u64();
+        crate::choice::PreparedChildPriority::new(self.choices.priority(
+            self.draw_context(),
+            crate::choice::ChoiceSite::VforkChildPriority,
+            entropy,
+        ))
     }
 
     /// get file metadata
@@ -8903,6 +10054,20 @@ impl<T> ThreadState<T> {
             metadata.note_installed(fd);
             metadata.present_unmodelled.insert(fd, cloexec);
         }
+    }
+
+    /// Whether a `pidfd_getfd` by this thread would fail `EMFILE` under
+    /// its virtual `RLIMIT_NOFILE`: Linux allocates the result with
+    /// `get_unused_fd_flags` (`receive_fd`, fs/file.c v6.17), so with no
+    /// free slot below the limit there is nothing to install. Not
+    /// decided where a receive installed descriptors Detcore does not
+    /// know (`FileMetadata::unaccounted_receipts`): the model's lowest
+    /// free number could name a descriptor the guest holds.
+    pub(crate) fn pidfd_getfd_exceeds_fd_limit(&self) -> bool {
+        let limit = self.resource_limits.lock().unwrap().nofile();
+        let metadata = self.metadata();
+        !metadata.unaccounted_receipts
+            && u64::try_from(metadata.lowest_free_fd()).is_ok_and(|free| free >= limit)
     }
 
     /// Grow this thread's table to hold descriptor `fd`, as a `dup2` or
@@ -9702,6 +10867,50 @@ impl<T> ThreadState<T> {
         Ok(released)
     }
 
+    /// The process a pidfd descriptor names, or `EBADF` when `pidfd` is not
+    /// an open pidfd in this task's table.
+    pub(crate) fn pidfd_getfd_target(&self, pidfd: RawFd) -> Result<DetPid, Errno> {
+        let mut metadata = self.metadata();
+        if self.tool_shares_guest_descriptor_table {
+            metadata.discover_fd_from_current_process(
+                self.open_file_creator.unwrap_or(self.dettid),
+                pidfd,
+            )?;
+        }
+        let (is_pidfd, target) = metadata.with_detfd(pidfd, |detfd| {
+            (matches!(detfd.ty(), FdType::Pidfd), detfd.pidfd_target())
+        })?;
+        if !is_pidfd {
+            return Err(Errno::EBADF);
+        }
+        target.ok_or(Errno::EBADF)
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(D133876930): pidfd pinned incarnation.
+    /// The incarnation the pidfd `pidfd` pinned for its target at
+    /// creation (`DetFd::pidfd_incarnation`), with the same `EBADF`
+    /// answers as `pidfd_getfd_target`.
+    pub(crate) fn pidfd_getfd_incarnation(&self, pidfd: RawFd) -> Result<u64, Errno> {
+        let mut metadata = self.metadata();
+        if self.tool_shares_guest_descriptor_table {
+            metadata.discover_fd_from_current_process(
+                self.open_file_creator.unwrap_or(self.dettid),
+                pidfd,
+            )?;
+        }
+        let (is_pidfd, target) = metadata.with_detfd(pidfd, |detfd| {
+            (
+                matches!(detfd.ty(), FdType::Pidfd),
+                detfd.pidfd_target().map(|_| detfd.pidfd_incarnation()),
+            )
+        })?;
+        if !is_pidfd {
+            return Err(Errno::EBADF);
+        }
+        target.ok_or(Errno::EBADF)
+    }
+
     /// Atomically validate a pidfd target and capture its source descriptor.
     ///
     /// Both lookups occur under the one descriptor-table mutex. The caller must
@@ -9762,6 +10971,31 @@ impl<T> ThreadState<T> {
                 .note(metadata.slot_note(newfd, FdNoteOp::Open));
         }
         Ok(released)
+    }
+
+    /// Install an alias captured from another task's descriptor table
+    /// (`pidfd_getfd` of a foreign target), without a table-identity check.
+    pub(crate) fn install_captured_fd_foreign(
+        &mut self,
+        captured: CapturedDetFd,
+        newfd: RawFd,
+        flags: OFlag,
+    ) -> Option<OpenFileId> {
+        let mut metadata = self.metadata();
+        let replaced = self
+            .traced_call
+            .is_active()
+            .then(|| metadata.close_note(newfd))
+            .flatten();
+        let released = metadata.install_captured_fd_foreign(captured, newfd, flags);
+        if self.traced_call.is_active() {
+            if let Some(note) = replaced {
+                self.traced_call.note(note);
+            }
+            self.traced_call
+                .note(metadata.slot_note(newfd, FdNoteOp::Open));
+        }
+        released
     }
 
     /// Install `detfd`, which refers to an open file description Detcore
@@ -10125,6 +11359,12 @@ impl<T> ThreadState<T> {
             .map_or(bound, |post_crash| post_crash.max(bound))
     }
 
+    /// Whether this thread's [`Self::next_timeslice`] draws its slice now
+    /// ([`draws_timeslice`]).
+    pub(crate) fn draws_next_timeslice(&self, cfg: &Config) -> bool {
+        draws_timeslice(cfg, self.preemption_points.is_some())
+    }
+
     /// Choose the logical target and PMU maximum deadlines for the next timeslice.
     ///
     /// Effects:
@@ -10336,6 +11576,10 @@ impl<T> ThreadState<T> {
                     // Add one to prevent generating a zero time slice:
                     let rcbs = 1 + exp.sample(&mut self.chaos_prng) as u64;
                     detlog!("[dtid {}] CHAOSRAND => next_rcbs = {}", self.dettid, rcbs);
+                    // The run mode's policy decides the slice; a seeded run
+                    // takes the draw above (`SeededChoices`).
+                    let ctx = self.draw_context();
+                    let rcbs = self.choices.slice(ctx, rcbs, target_timeout_rcbs);
                     if cfg.chaos_instruction_offset > 0 {
                         let offset = chaos_instruction_offset_draw(
                             cfg.sched_seed(),
@@ -10653,6 +11897,163 @@ type RecordedSlice = (
     Option<InstructionOffset>,
 );
 
+/// Whether [`ThreadState::next_timeslice`] draws the slice, a choice point at
+/// `ChoiceSite::ChaosSlice`, for a thread that replays recorded preemption
+/// points (`replays_preemptions`) or does not: with a logical timeslice, no
+/// recorded points, and a schedule that chaos draws
+/// (`Config::chaos_draws_schedule`). The draws that call it take a choice
+/// point exactly when this holds ([`SliceClose`], and the startup reset,
+/// `tool_global::StartupReset`).
+pub(crate) fn draws_timeslice(cfg: &Config, replays_preemptions: bool) -> bool {
+    cfg.target_timeslice.or(cfg.max_timeslice).is_some()
+        && !replays_preemptions
+        && cfg.chaos_draws_schedule()
+}
+
+/// Where an ended slice's timer was armed
+/// ([`ThreadState::take_ended_slice_offset`]), handed from the slice end's
+/// draw ([`SliceClose`]) to the change point that records it: an armed
+/// offset, or none. Unlike an `Option`, its empty value writes all of it (a
+/// zero offset, never yielded), so a slice end that ended no armed slice
+/// carries nothing of an earlier slice end's offset around the slice end's
+/// loop.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EndedSliceOffset {
+    armed: bool,
+    offset: InstructionOffset,
+}
+
+impl EndedSliceOffset {
+    /// No armed offset ended.
+    pub(crate) const NONE: Self = Self {
+        armed: false,
+        offset: InstructionOffset {
+            rcb_target: 0,
+            instructions: 0,
+        },
+    };
+
+    /// The ended slice's offset `offset`, or none.
+    pub(crate) fn new(offset: Option<InstructionOffset>) -> Self {
+        match offset {
+            Some(offset) => Self {
+                armed: true,
+                offset,
+            },
+            None => Self::NONE,
+        }
+    }
+
+    /// The ended slice's offset, if one was armed.
+    pub(crate) fn get(self) -> Option<InstructionOffset> {
+        self.armed.then_some(self.offset)
+    }
+}
+
+impl Default for EndedSliceOffset {
+    /// None ([`Self::NONE`]).
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+/// A slice end's draw, made by the run mode's choice boundary
+/// ([`crate::run_mode::ChoiceDraw`]): closing the thread's timeslice draws
+/// the next one (`slice_boundary::Observations::close_slice` where the
+/// thread observes its slice boundaries, otherwise
+/// [`ThreadState::next_timeslice`]). It yields the next priority, the closed
+/// slice's boundary and where the ended slice's timer was armed
+/// ([`EndedSliceOffset`]).
+///
+/// It borrows the slice end's inputs where they live, the handler's `self`
+/// and its `explicit_sched_yield`, rather than copying them in ahead of the
+/// close: each arm then reads them where it uses them, as the slice end did
+/// before the boundary existed, instead of holding them in registers across
+/// the arm. It takes the ended slice's offset once, for both arms, and
+/// closes observed slice boundaries where the thread holds them
+/// (`slice_boundary::Observations::close_own_slice`), moving nothing out of
+/// the thread and back.
+pub(crate) struct SliceClose<'a, 'd, T: RunMode> {
+    detcore: &'a &'d crate::Detcore<T>,
+    explicit_sched_yield: &'a bool,
+}
+
+impl<'a, 'd, T: RunMode> SliceClose<'a, 'd, T> {
+    /// The close of a slice of `detcore`'s run that `explicit_sched_yield`
+    /// ends, or not.
+    pub(crate) fn new(detcore: &'a &'d crate::Detcore<T>, explicit_sched_yield: &'a bool) -> Self {
+        Self {
+            detcore,
+            explicit_sched_yield,
+        }
+    }
+}
+
+impl<T: RunMode, G: Guest<crate::Detcore<T>>> crate::run_mode::ChoiceDraw<T, G>
+    for SliceClose<'_, '_, T>
+{
+    type Output = (
+        Option<Priority>,
+        Option<Box<detcore_model::schedule::boundary::Boundary>>,
+        EndedSliceOffset,
+    );
+
+    fn draws(&self, guest: &G) -> bool {
+        guest.thread_state().draws_next_timeslice(&self.detcore.cfg)
+    }
+
+    /// Inlined, so that under a boundary that draws at once every copy of
+    /// the slice end (each guest type's, the syscall path's included) closes
+    /// the slice in its own body, with no call.
+    #[inline(always)]
+    fn draw(
+        self,
+        guest: &mut G,
+        _announcement: crate::run_mode::Announcement<T::Choices>,
+    ) -> Self::Output {
+        let thread = guest.thread_state_mut();
+        let ended_offset = EndedSliceOffset::new(thread.take_ended_slice_offset());
+        if thread.slice_boundary.is_some() {
+            let closed = crate::slice_boundary::Observations::close_own_slice(
+                thread,
+                &self.detcore.cfg,
+                *self.explicit_sched_yield,
+                None,
+            )
+            .unwrap_or_else(|error| crate::scheduler::exit_on_scheduler_refusal(&error));
+            (closed.next_priority, Some(closed.boundary), ended_offset)
+        } else {
+            (thread.next_timeslice(&self.detcore.cfg), None, ended_offset)
+        }
+    }
+}
+
+/// A chaos priority draw at a site ([`ThreadState::chaos_priority`]), made by
+/// the run mode's choice boundary ([`crate::run_mode::ChoiceDraw`]): a
+/// priority redraw (`ChoiceSite::Priority`) or a new child's starting
+/// priority (`ChoiceSite::ChildPriority`). Always a choice point.
+pub(crate) struct PriorityDraw(pub(crate) crate::choice::ChoiceSite);
+
+impl<T: RunMode, G: Guest<crate::Detcore<T>>> crate::run_mode::ChoiceDraw<T, G> for PriorityDraw {
+    type Output = Priority;
+
+    fn draws(&self, _guest: &G) -> bool {
+        true
+    }
+
+    // Inlined in every copy, as the other draws are, so that a run whose
+    // boundary announces the draw makes it in place, as the ordinary run
+    // does.
+    #[inline(always)]
+    fn draw(
+        self,
+        guest: &mut G,
+        _announcement: crate::run_mode::Announcement<T::Choices>,
+    ) -> Priority {
+        guest.thread_state_mut().chaos_priority(self.0)
+    }
+}
+
 /// The first recorded slice of an edited record (`--replay-edited-preemptions`)
 /// still ahead of a thread at logical time `now` and committed PMU count
 /// `rcbs`, and how many recorded slices before it were skipped.
@@ -10701,11 +12102,14 @@ mod traced_call_tests {
     /// noted.
     #[test]
     fn a_traced_call_notes_the_slots_it_changes() {
-        let mut state = ThreadState::<()>::new(DetTid::from_raw(3), &Config::default(), ());
+        let mut state =
+            ThreadState::<crate::SeededMode>::new(DetTid::from_raw(3), &Config::default(), ());
         for fd in [10, 11] {
             state.add_fd(fd, OFlag::O_RDWR, FdType::Pipe, None).unwrap();
         }
-        let id = |state: &ThreadState<()>, fd| state.with_detfd(fd, |d| d.open_file_id()).unwrap();
+        let id = |state: &ThreadState<crate::SeededMode>, fd| {
+            state.with_detfd(fd, |d| d.open_file_id()).unwrap()
+        };
         let (ten, eleven) = (id(&state, 10), id(&state, 11));
         state.remove_fd(12);
         assert!(
@@ -10768,7 +12172,8 @@ mod timeslice_tests {
             dettid: DetTid::from_raw(tid),
             head,
         };
-        let mut caller = ThreadState::<()>::new(DetTid::from_raw(3), &Config::default(), ());
+        let mut caller =
+            ThreadState::<crate::SeededMode>::new(DetTid::from_raw(3), &Config::default(), ());
         let sibling = |tid: i32| {
             let mut state = caller.clone();
             state.dettid = DetTid::from_raw(tid);
@@ -10820,7 +12225,8 @@ mod timeslice_tests {
         const BOUND: std::time::Duration = EXIT_GROUP_ROBUST_WALK_WAIT;
 
         for granted_first_filer in [true, false] {
-            let first = ThreadState::<()>::new(DetTid::from_raw(3), &Config::default(), ());
+            let first =
+                ThreadState::<crate::SeededMode>::new(DetTid::from_raw(3), &Config::default(), ());
             let mut second = first.clone();
             second.dettid = DetTid::from_raw(4);
             // Nothing filed: no wait.
@@ -10873,7 +12279,8 @@ mod timeslice_tests {
     /// to the bound, which is reported, not taken as completion.
     #[test]
     fn an_unfinished_walk_is_never_released_by_the_bound() {
-        let walker = ThreadState::<()>::new(DetTid::from_raw(3), &Config::default(), ());
+        let walker =
+            ThreadState::<crate::SeededMode>::new(DetTid::from_raw(3), &Config::default(), ());
         let mut killed = walker.clone();
         killed.dettid = DetTid::from_raw(4);
         walker.file_exit_group_for_robust_lists();
@@ -10887,7 +12294,8 @@ mod timeslice_tests {
     /// killed threads are released at once.
     #[test]
     fn a_wait_ends_when_every_filing_is_cancelled() {
-        let filer = ThreadState::<()>::new(DetTid::from_raw(3), &Config::default(), ());
+        let filer =
+            ThreadState::<crate::SeededMode>::new(DetTid::from_raw(3), &Config::default(), ());
         let mut other = filer.clone();
         other.dettid = DetTid::from_raw(4);
         filer.file_exit_group_for_robust_lists();
@@ -10900,7 +12308,8 @@ mod timeslice_tests {
     /// Without a filed exit_group an exiting thread's head leaves the index.
     #[test]
     fn an_exit_drops_its_head_when_no_exit_group_is_filed() {
-        let mut state = ThreadState::<()>::new(DetTid::from_raw(4), &Config::default(), ());
+        let mut state =
+            ThreadState::<crate::SeededMode>::new(DetTid::from_raw(4), &Config::default(), ());
         state.record_robust_list_head(Some(0x4000));
         state.drop_robust_list_head_at_exit();
         assert!(state.robust_list_heads().is_empty());
@@ -10914,7 +12323,8 @@ mod timeslice_tests {
     /// whatever happened to sit at the computed word address.
     #[test]
     fn a_successful_exec_clears_the_robust_list_head() {
-        let mut state = ThreadState::<()>::new(DetTid::from_raw(3), &Config::default(), ());
+        let mut state =
+            ThreadState::<crate::SeededMode>::new(DetTid::from_raw(3), &Config::default(), ());
         assert_eq!(state.robust_list_head, None, "a fresh thread has no list");
 
         state.record_robust_list_head(Some(0x7ffff7bff920));
@@ -10937,7 +12347,8 @@ mod timeslice_tests {
     /// so the old head -- is still valid.
     #[test]
     fn a_failed_exec_restores_the_robust_list_head() {
-        let mut state = ThreadState::<()>::new(DetTid::from_raw(3), &Config::default(), ());
+        let mut state =
+            ThreadState::<crate::SeededMode>::new(DetTid::from_raw(3), &Config::default(), ());
         state.record_robust_list_head(Some(0x404100));
 
         let saved = state.take_robust_list_for_exec();
@@ -10952,8 +12363,8 @@ mod timeslice_tests {
     }
 
     fn two_owner_robust_list_state() -> (
-        ThreadState<()>,
-        ThreadState<()>,
+        ThreadState<crate::SeededMode>,
+        ThreadState<crate::SeededMode>,
         RobustListWake,
         RobustListWake,
         RobustListWake,
@@ -10970,7 +12381,7 @@ mod timeslice_tests {
         let higher = RobustListWake {
             futex: FutexID::private(mm, 0x6060),
         };
-        let mut first = ThreadState::<()>::new(first_owner, &Config::default(), ());
+        let mut first = ThreadState::<crate::SeededMode>::new(first_owner, &Config::default(), ());
         let mut second = first.clone();
         second.dettid = second_owner;
         first.record_robust_list_head(Some(0x404100));
@@ -11144,7 +12555,7 @@ mod timeslice_tests {
     #[test]
     fn initial_current_image_is_selected_once_before_registration() {
         let tid = DetTid::from_raw(3);
-        let mut state = ThreadState::new(tid, &Config::default(), ());
+        let mut state = ThreadState::<crate::SeededMode>::new(tid, &Config::default(), ());
         assert_eq!(state.mm_id, MmId::initial(tid)); // No fact: old default.
         state.physical_tid = Some(tid.as_raw());
         let physical_tid = state.physical_tid;
@@ -11162,7 +12573,7 @@ mod timeslice_tests {
     fn initial_current_image_rejects_nonfresh_or_other_thread_state() {
         let tid = DetTid::from_raw(3);
         for case in 0..7 {
-            let mut state = ThreadState::new(tid, &Config::default(), ());
+            let mut state = ThreadState::<crate::SeededMode>::new(tid, &Config::default(), ());
             let requested = if case == 0 { DetTid::from_raw(4) } else { tid };
             match case {
                 1 => state.detpid = Some(tid),
@@ -11186,7 +12597,7 @@ mod timeslice_tests {
     fn unparented_thread_recovers_process_memory_identity() {
         let detpid = DetPid::from_raw(4);
         let dettid = DetTid::from_raw(7);
-        let mut state = ThreadState::new(dettid, &Config::default(), ());
+        let mut state = ThreadState::<crate::SeededMode>::new(dettid, &Config::default(), ());
 
         assert!(state.recover_process_mm_id(detpid));
         assert_eq!(state.mm_id, MmId::initial(detpid));
@@ -11198,7 +12609,7 @@ mod timeslice_tests {
         let detpid = DetPid::from_raw(4);
         let dettid = DetTid::from_raw(7);
         let inherited_mm = MmId::initial(detpid).for_exec(detpid);
-        let mut state = ThreadState::new(dettid, &Config::default(), ());
+        let mut state = ThreadState::<crate::SeededMode>::new(dettid, &Config::default(), ());
         state.mm_id = inherited_mm;
 
         assert!(!state.recover_process_mm_id(detpid));
@@ -11209,7 +12620,7 @@ mod timeslice_tests {
     fn backend_can_override_open_file_creator_identity() {
         let host_tid = DetTid::from_raw(10_003);
         let virtual_tid = DetTid::from_raw(3);
-        let mut state = ThreadState::new(host_tid, &Config::default(), ());
+        let mut state = ThreadState::<crate::SeededMode>::new(host_tid, &Config::default(), ());
 
         assert_eq!(state.open_file_creator, None);
         state.set_open_file_creator(virtual_tid);
@@ -11412,11 +12823,11 @@ mod timeslice_tests {
 
         let cfg = Config::default();
         let child = DetPid::from_raw(7);
-        let mut parent = ThreadState::new(DetPid::from_raw(3), &cfg, ());
+        let mut parent = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(3), &cfg, ());
         assert!(!parent.wait_for_child_cpu_publication(child).await);
         let before = serde_json::to_value(&*parent.process_cpu_time.lock().unwrap()).unwrap();
         let first = parent.prepare_child_cpu_publication(child);
-        let mut old_child = ThreadState::new(child, &cfg, ());
+        let mut old_child = ThreadState::<crate::SeededMode>::new(child, &cfg, ());
         old_child.parent_process_cpu_time = Some(Arc::clone(&parent.process_cpu_time));
         old_child.parent_cpu_publication = Some(Arc::clone(&first));
         let mut old_wait = Box::pin(parent.wait_for_child_cpu_publication(child));
@@ -11440,7 +12851,7 @@ mod timeslice_tests {
             assert!(restored.child_cpu_publications.is_empty());
         }
 
-        let mut current_child = ThreadState::new(child, &cfg, ());
+        let mut current_child = ThreadState::<crate::SeededMode>::new(child, &cfg, ());
         current_child.parent_process_cpu_time = Some(Arc::clone(&parent.process_cpu_time));
         current_child.parent_cpu_publication = Some(Arc::clone(&second));
         assert!(current_child.record_exited_child_process_cpu_time(child));
@@ -11476,11 +12887,11 @@ mod timeslice_tests {
         let cfg = Config::default();
         for exits_first in [true, false] {
             let child = DetPid::from_raw(7);
-            let creator = ThreadState::new(DetPid::from_raw(5), &cfg, ());
-            let mut reaper = ThreadState::new(DetPid::from_raw(3), &cfg, ());
+            let creator = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(5), &cfg, ());
+            let mut reaper = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(3), &cfg, ());
             reaper.child_cpu_owners = Arc::clone(&creator.child_cpu_owners);
             let token = creator.prepare_child_cpu_publication(child);
-            let mut orphan = ThreadState::new(child, &cfg, ());
+            let mut orphan = ThreadState::<crate::SeededMode>::new(child, &cfg, ());
             orphan.child_cpu_owners = Arc::clone(&creator.child_cpu_owners);
             orphan.parent_process_cpu_time = Some(Arc::clone(&creator.process_cpu_time));
             orphan.parent_cpu_publication = Some(Arc::clone(&token));
@@ -11523,6 +12934,30 @@ mod timeslice_tests {
         }
     }
 
+    /// A vfork child's priority is prepared from a copy of the parent's
+    /// chaos stream: the parent's own stream does not move (it makes that
+    /// draw itself later), and a seeded run takes the copy's next draw's
+    /// priority, as a fresh draw would.
+    #[test]
+    fn a_vfork_child_priority_is_prepared_from_a_copy_of_the_chaos_stream() {
+        let config = Config {
+            chaos: true,
+            ..Default::default()
+        };
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(3), &config, ());
+        let entropy = rand::Rng::next_u64(&mut state.chaos_prng.clone());
+        let prepared = state.prepare_vfork_child_priority();
+        assert_eq!(
+            prepared.into_priority(),
+            crate::scheduler::entropy_to_priority(entropy)
+        );
+        assert_eq!(
+            state.chaos_prng_next_u64("child_priority"),
+            entropy,
+            "the parent's own next draw is the one the preparation read"
+        );
+    }
+
     fn nz(value: u64) -> Option<NonZeroU64> {
         NonZeroU64::new(value)
     }
@@ -11536,7 +12971,7 @@ mod timeslice_tests {
             max_timeslice: nz(200_000_000),
             ..Default::default()
         };
-        let mut state = ThreadState::new(DetPid::from_raw(3), &config, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(3), &config, ());
         state.next_timeslice(&config);
         let now = state.thread_logical_time.as_nanos();
         let end = state.end_of_timeslice.unwrap();
@@ -11584,7 +13019,7 @@ mod timeslice_tests {
             ..Default::default()
         };
         let replaying = |end_ns: u64, rcb_end: u64| {
-            let mut state = ThreadState::new(DetPid::from_raw(3), &config, ());
+            let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(3), &config, ());
             let now = state.thread_logical_time.as_nanos();
             let history = ThreadHistory::new()
                 .with_prio_changes(vec![(now + Duration::from_nanos(end_ns), DEFAULT_PRIORITY)])
@@ -11638,7 +13073,7 @@ mod timeslice_tests {
             replay_schedule_from: Some(std::path::PathBuf::from("record.json")),
             ..Default::default()
         };
-        let mut state = ThreadState::new(DetPid::from_raw(3), &config, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(3), &config, ());
         state.next_timeslice(&config);
         let start = state.thread_logical_time.as_nanos();
         assert_eq!(
@@ -11695,7 +13130,7 @@ mod timeslice_tests {
             ..Default::default()
         };
         let backstop = LogicalTime::from_nanos(3_000_000);
-        let mut state = ThreadState::new(DetPid::from_raw(3), &config, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(3), &config, ());
         state.next_timeslice(&config);
         state.hear_schedule_replay_reply(false, Some(backstop), bound, true);
         assert_eq!(state.max_slice_length(&config), Some(3_000_000));
@@ -11712,7 +13147,7 @@ mod timeslice_tests {
         state.uncapped_backstop = Some(backstop);
         assert_eq!(state.max_slice_length(&config), Some(100_000));
         // A thread whose first backstop comes with the end of the schedule.
-        let mut late = ThreadState::new(DetPid::from_raw(4), &config, ());
+        let mut late = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(4), &config, ());
         late.next_timeslice(&config);
         let (end, max_end) = (late.end_of_timeslice, late.max_timeslice_end);
         late.hear_schedule_replay_reply(true, Some(backstop), bound, true);
@@ -11732,7 +13167,7 @@ mod timeslice_tests {
             max_timeslice: nz(200_000_000),
             ..Default::default()
         };
-        let mut state = ThreadState::new(DetPid::from_raw(3), &config, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(3), &config, ());
         state.next_timeslice(&config);
         let now = state.thread_logical_time.as_nanos();
         let turn = Duration::from_nanos(500_000);
@@ -11752,7 +13187,7 @@ mod timeslice_tests {
             max_timeslice: nz(200_000_000),
             ..Default::default()
         };
-        let mut state = ThreadState::new(DetPid::from_raw(3), &config, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(3), &config, ());
         state.next_timeslice(&config);
         let end = state.end_of_timeslice;
         state.cap_timeslice_at_deadline(Duration::from_nanos(5_000), 1.0, Duration::ZERO, true);
@@ -11771,7 +13206,7 @@ mod timeslice_tests {
             max_timeslice: nz(100_000),
             ..Default::default()
         };
-        let mut state = ThreadState::new(DetPid::from_raw(3), &config, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(3), &config, ());
         state.next_timeslice(&config);
         let first = state.take_pending_chaos_epochs().pop().unwrap();
         assert_eq!(first.epoch, 0);
@@ -11799,7 +13234,7 @@ mod timeslice_tests {
             ..Default::default()
         };
         let tid = DetPid::from_raw(5);
-        let mut state = ThreadState::new(tid, &config, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(tid, &config, ());
         state.next_timeslice(&config);
         let first = state.pending_chaos_epochs[0];
 
@@ -11842,7 +13277,7 @@ mod timeslice_tests {
             epoch: 7,
             factor: RcbTimeMultiplier::from_f64(3.25),
         };
-        let mut state = ThreadState::new(DetPid::from_raw(5), &config, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(5), &config, ());
         state.preemption_points = Some(
             ThreadHistory::new()
                 .with_chaos_epochs(vec![transition])
@@ -11866,7 +13301,7 @@ mod timeslice_tests {
             max_timeslice: nz(100_000),
             ..Default::default()
         };
-        let mut state = ThreadState::new(DetPid::from_raw(5), &config, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(5), &config, ());
         let now = state.thread_logical_time.as_nanos();
         let first = ChaosEpochTransition {
             logical_time: now,
@@ -11922,8 +13357,12 @@ mod timeslice_tests {
     fn replay_from_500ns(
         config: &Config,
         history: ThreadHistory,
-    ) -> (ThreadState<()>, Option<Priority>, LogicalTime) {
-        let mut state = ThreadState::new(DetPid::from_raw(5), config, ());
+    ) -> (
+        ThreadState<crate::SeededMode>,
+        Option<Priority>,
+        LogicalTime,
+    ) {
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(5), config, ());
         state.preemption_points = Some(history.into_iter());
         state
             .thread_logical_time
@@ -11951,7 +13390,7 @@ mod timeslice_tests {
     #[test]
     fn an_edited_record_skips_the_slices_that_already_ended() {
         let config = edited_replay_config();
-        let start = ThreadState::new(DetPid::from_raw(5), &config, ())
+        let start = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(5), &config, ())
             .thread_logical_time
             .as_nanos();
         let at = |ns: u64| start + Duration::from_nanos(ns);
@@ -11985,7 +13424,7 @@ mod timeslice_tests {
     #[test]
     fn an_edited_record_keeps_a_slice_one_of_whose_deadlines_is_ahead() {
         let config = edited_replay_config();
-        let start = ThreadState::new(DetPid::from_raw(5), &config, ())
+        let start = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(5), &config, ())
             .thread_logical_time
             .as_nanos();
         let at = |ns: u64| start + Duration::from_nanos(ns);
@@ -12024,7 +13463,7 @@ mod timeslice_tests {
     #[test]
     fn an_edited_record_whose_slices_all_ended_goes_on_at_its_final_priority() {
         let config = edited_replay_config();
-        let start = ThreadState::new(DetPid::from_raw(5), &config, ())
+        let start = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(5), &config, ())
             .thread_logical_time
             .as_nanos();
         let history = ThreadHistory::new().with_prio_changes(vec![
@@ -12053,9 +13492,9 @@ mod timeslice_tests {
             clock_multiplier: Some(0.3),
             ..edited_replay_config()
         };
-        let state = ThreadState::new(DetPid::from_raw(5), &config, ());
+        let state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(5), &config, ());
         assert_eq!(state.pmu_epsilon(&config), Duration::from_nanos(3));
-        let mut slowed = ThreadState::new(DetPid::from_raw(5), &config, ());
+        let mut slowed = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(5), &config, ());
         slowed.chaos_slowdown_factor = RcbTimeMultiplier::from_f64(2.0);
         slowed.chaos_slowdown_active = true;
         assert_eq!(slowed.pmu_epsilon(&config), Duration::from_nanos(6));
@@ -12064,7 +13503,7 @@ mod timeslice_tests {
         for (ahead, skipped) in [(2, true), (3, false)] {
             // 50 RCBs at multiplier 1 are 500 ns; at 0.3 the thread's time
             // advances by 150 ns.
-            let mut state = ThreadState::new(DetPid::from_raw(5), &config, ());
+            let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(5), &config, ());
             state
                 .thread_logical_time
                 .add_rcbs_with_multiplier(50, RcbTimeMultiplier::ONE);
@@ -12089,7 +13528,7 @@ mod timeslice_tests {
         // At a 2 times slowdown (a recorded epoch) one RCB is 6 ns: an end
         // 5 ns ahead is within it, one 6 ns ahead is not.
         for (ahead, skipped) in [(5, true), (6, false)] {
-            let mut state = ThreadState::new(DetPid::from_raw(5), &config, ());
+            let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(5), &config, ());
             let begin = state.thread_logical_time.as_nanos();
             state.preemption_points = Some(
                 ThreadHistory::new()
@@ -12145,7 +13584,7 @@ mod timeslice_tests {
             replay_edited_preemptions: false,
             ..edited_replay_config()
         };
-        let start = ThreadState::new(DetPid::from_raw(5), &edited, ())
+        let start = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(5), &edited, ())
             .thread_logical_time
             .as_nanos();
         let at = |ns: u64| start + Duration::from_nanos(ns);
@@ -12192,7 +13631,7 @@ mod timeslice_tests {
         };
         for (edited, expected) in [(true, 20), (false, 10)] {
             let config = config(edited);
-            let mut state = ThreadState::new(DetPid::from_raw(5), &config, ());
+            let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(5), &config, ());
             let now = state.thread_logical_time.as_nanos();
             let doubled = ChaosEpochTransition {
                 logical_time: now,
@@ -12226,7 +13665,7 @@ mod timeslice_tests {
             replay_edited_preemptions: false,
             ..edited_replay_config()
         };
-        let start = ThreadState::new(DetPid::from_raw(5), &config, ())
+        let start = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(5), &config, ())
             .thread_logical_time
             .as_nanos();
         let history = ThreadHistory::new().with_prio_changes(vec![
@@ -12244,7 +13683,7 @@ mod timeslice_tests {
             replay_edited_preemptions: false,
             ..edited_replay_config()
         };
-        let start = ThreadState::new(DetPid::from_raw(5), &config, ())
+        let start = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(5), &config, ())
             .thread_logical_time
             .as_nanos();
         let history = ThreadHistory::new()
@@ -12272,7 +13711,7 @@ mod timeslice_tests {
                 panic_on_rcb_overshoot,
                 ..Default::default()
             };
-            let mut state = ThreadState::new(DetPid::from_raw(5), &config, ());
+            let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(5), &config, ());
             let now = state.thread_logical_time.as_nanos();
             let history = ThreadHistory::new()
                 .with_prio_changes(
@@ -12329,7 +13768,7 @@ mod timeslice_tests {
             replay_preemptions_from: Some(std::path::PathBuf::from("history.json")),
             ..edited_replay_config()
         };
-        let start = ThreadState::new(DetPid::from_raw(5), &config, ())
+        let start = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(5), &config, ())
             .thread_logical_time
             .as_nanos();
         let at = |ns: u64| start + Duration::from_nanos(ns);
@@ -12380,7 +13819,7 @@ mod timeslice_tests {
             replay_preemptions_from: Some("history.json".into()),
             ..Default::default()
         };
-        let mut state = ThreadState::new(DetPid::from_raw(31754), &config, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(31754), &config, ());
         state.thread_logical_time.add_rcbs(863_958);
         state.committed_clock_value = 863_958;
         let now = state.thread_logical_time.as_nanos();
@@ -12424,7 +13863,7 @@ mod timeslice_tests {
             max_timeslice: nz(100_000),
             ..Default::default()
         };
-        let mut state = ThreadState::new(DetPid::from_raw(5), &config, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(5), &config, ());
         let now = state.thread_logical_time.as_nanos();
         let history = ThreadHistory::new()
             .with_prio_changes(vec![(
@@ -12442,7 +13881,7 @@ mod timeslice_tests {
         );
 
         // At the thread's time exactly, too.
-        let mut state = ThreadState::new(DetPid::from_raw(6), &config, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(6), &config, ());
         let now = state.thread_logical_time.as_nanos();
         let history = ThreadHistory::new()
             .with_prio_changes(vec![(now, DEFAULT_PRIORITY + 1)])
@@ -12468,7 +13907,7 @@ mod timeslice_tests {
             replay_preemptions_from: Some(std::path::PathBuf::from("history.json")),
             ..Default::default()
         };
-        let mut state = ThreadState::new(DetPid::from_raw(31744), &config, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(31744), &config, ());
         let start = state.thread_logical_time.as_nanos();
         let history = ThreadHistory::new()
             .with_prio_changes(vec![
@@ -12523,7 +13962,7 @@ mod timeslice_tests {
             max_timeslice: nz(100_000),
             ..Default::default()
         };
-        let mut state = ThreadState::new(DetPid::from_raw(5), &config, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(5), &config, ());
         let now = state.thread_logical_time.as_nanos();
         let history = ThreadHistory::new()
             .with_prio_changes(vec![
@@ -12584,8 +14023,8 @@ mod timeslice_tests {
             ..off.clone()
         };
         let tid = DetTid::from_raw(3);
-        let mut without = ThreadState::new(tid, &off, ());
-        let mut with = ThreadState::new(tid, &on, ());
+        let mut without = ThreadState::<crate::SeededMode>::new(tid, &off, ());
+        let mut with = ThreadState::<crate::SeededMode>::new(tid, &on, ());
         let mut offsets = Vec::new();
         for _ in 0..20 {
             without.next_timeslice(&off);
@@ -12616,7 +14055,7 @@ mod timeslice_tests {
             max_timeslice: nz(100_000),
             ..Default::default()
         };
-        let mut state = ThreadState::new(DetPid::from_raw(5), &chaos, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(5), &chaos, ());
         state.next_timeslice(&chaos);
         let armed = InstructionOffset {
             rcb_target: 40,
@@ -12642,7 +14081,7 @@ mod timeslice_tests {
             max_timeslice: nz(100_000),
             ..Default::default()
         };
-        let mut state = ThreadState::new(DetPid::from_raw(5), &replay, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(5), &replay, ());
         let now = state.thread_logical_time.as_nanos();
         let history = ThreadHistory::new()
             .with_prio_changes(vec![
@@ -12664,7 +14103,7 @@ mod timeslice_tests {
 
         // A row without an exact RCB end is replayed by logical time, which
         // an offset cannot refine.
-        let mut state = ThreadState::new(DetPid::from_raw(5), &replay, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(5), &replay, ());
         state.preemption_points = Some(
             ThreadHistory::new()
                 .with_prio_changes(vec![(now + Duration::from_nanos(70), DEFAULT_PRIORITY)])
@@ -12683,7 +14122,7 @@ mod timeslice_tests {
             max_timeslice: nz(100_000),
             ..Default::default()
         };
-        let mut state = ThreadState::new(DetPid::from_raw(1), &config, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &config, ());
         let now = state.thread_logical_time.as_nanos();
 
         state.next_timeslice(&config);
@@ -12705,7 +14144,7 @@ mod timeslice_tests {
             max_timeslice: None,
             ..Default::default()
         };
-        let mut state = ThreadState::new(DetPid::from_raw(1), &config, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &config, ());
         let now = state.thread_logical_time.as_nanos();
 
         state.next_timeslice(&config);
@@ -12724,7 +14163,7 @@ mod timeslice_tests {
             max_timeslice: nz(20_000),
             ..Default::default()
         };
-        let mut state = ThreadState::new(DetPid::from_raw(1), &config, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &config, ());
         let now = state.thread_logical_time.as_nanos();
 
         state.next_timeslice(&config);
@@ -12743,7 +14182,7 @@ mod timeslice_tests {
             clock_multiplier: Some(1.05),
             ..Default::default()
         };
-        let mut state = ThreadState::new(DetPid::from_raw(1), &config, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &config, ());
         let now = state.thread_logical_time.as_nanos();
         let configured_max = now + Duration::from_nanos(100_000);
         let minimum_progress = now + Duration::from_nanos(11);
@@ -12753,6 +14192,140 @@ mod timeslice_tests {
         assert_eq!(state.max_timeslice_end, state.end_of_timeslice);
         assert!(state.max_timeslice_end.unwrap() <= configured_max);
         assert!(state.max_timeslice_end.unwrap() >= minimum_progress);
+    }
+
+    /// A choice source that answers every timeslice request with `slice` and
+    /// keeps the default each request offered.
+    struct AnswerEverySlice {
+        slice: u64,
+        defaults: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
+    }
+
+    impl crate::choice::ChoiceSource for AnswerEverySlice {
+        fn answer(
+            &mut self,
+            req: &crate::choice::ChoiceRequest,
+        ) -> Result<u64, crate::choice::ChoiceRefusal> {
+            assert_eq!(req.kind, crate::choice::ChoiceKind::SchedSlice, "{req:?}");
+            self.defaults.lock().unwrap().push(req.default);
+            Ok(self.slice)
+        }
+    }
+
+    /// An answered timeslice is the slice the thread runs. Under `--chaos`, a
+    /// controlled thread whose source answers a length other than its seeded
+    /// draw ends the slice where the answer puts it: both the logical end and
+    /// the PMU maximum, whose distance from now is the RCB target the
+    /// post-hook arms. The thread still makes the seeded draw, offers it as
+    /// the default, and leaves its chaos stream where the seeded thread
+    /// leaves it.
+    ///
+    /// The default offered is the seeded draw unclamped
+    /// (`ControlledChoices::slice`, pinned by
+    /// `a_seeded_slice_beyond_u32_max_is_offered_unclamped`), while the seeded
+    /// thread runs that draw capped at `--max-timeslice`
+    /// (`ThreadState::next_timeslice` ends a slice no later than its PMU
+    /// maximum). So the seeded end is the offered draw clamped to the maximum,
+    /// and this seed's slices include draws on both sides of it.
+    #[test]
+    fn an_answered_slice_is_the_slice_the_thread_runs() {
+        const ANSWER: u64 = 1_234;
+        let config = Config {
+            chaos: true,
+            target_timeslice: None,
+            max_timeslice: nz(100_000_000),
+            ..Default::default()
+        };
+        let tid = DetTid::from_raw(3);
+        let mut seeded = ThreadState::<crate::SeededMode>::new(tid, &config, ());
+        let mut controlled = ThreadState::<crate::ControlledMode>::new(tid, &config, ());
+        let defaults = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let session = crate::choice::ChoiceSession::new(
+            Box::new(AnswerEverySlice {
+                slice: ANSWER,
+                defaults: defaults.clone(),
+            }),
+            None,
+        );
+        crate::choice::SchedulingChoices::attach(
+            &mut controlled.choices,
+            Some(crate::choice::ChoiceHandle::new(session)),
+            tid,
+        );
+        let now = seeded.thread_logical_time.as_nanos();
+        assert_eq!(controlled.thread_logical_time.as_nanos(), now);
+        // No clock multiplier (and, below, no chaos slowdown): 10 ns per RCB.
+        assert!(config.clock_multiplier.is_none());
+        let answered_end = now + Duration::from_nanos(ANSWER * 10);
+        // The post-hook arms the PMU timer at this many RCBs from now
+        // (`logical_remaining.into_rcbs_with_multiplier`).
+        let rcb_target = |end: LogicalTime| (end - now).into_rcbs_with_multiplier(1.0);
+        // The maximum's own RCB target: `next_timeslice` ends a slice at most
+        // `max_timeslice` nanoseconds from now (`max_slice_length`), and the
+        // post-hook converts that distance as above.
+        let max_end = now + Duration::from_nanos(config.max_timeslice.unwrap().get());
+        let max_rcbs = rcb_target(max_end);
+        // Whether each slice's offered draw exceeded the maximum.
+        let mut clamped = Vec::new();
+
+        for slice in 1..=8 {
+            seeded.next_timeslice(&config);
+            // The controlled draw is announced first, as its slice boundary
+            // announces it (`crate::run_mode::announce`).
+            let ctx = controlled.draw_context();
+            crate::choice::SchedulingChoices::announce(
+                &controlled.choices,
+                ctx,
+                crate::choice::ChoiceSite::ChaosSlice,
+            );
+            controlled.next_timeslice(&config);
+            assert!(!controlled.chaos_slowdown_active && !seeded.chaos_slowdown_active);
+
+            let offered = {
+                let defaults = defaults.lock().unwrap();
+                assert_eq!(defaults.len(), slice, "one request per slice");
+                *defaults.last().unwrap()
+            };
+            // The default offered is the seeded draw, unclamped; the seeded
+            // thread runs it capped at the maximum.
+            assert_eq!(
+                rcb_target(seeded.end_of_timeslice.unwrap()),
+                offered.min(max_rcbs),
+                "slice {slice}: the seeded end is the offered draw clamped to max_timeslice"
+            );
+            clamped.push(offered > max_rcbs);
+            assert_ne!(
+                offered, ANSWER,
+                "slice {slice}: an answer equal to the seeded draw shows nothing"
+            );
+            // The controlled thread runs the answer, not the draw.
+            assert_eq!(
+                controlled.end_of_timeslice,
+                Some(answered_end),
+                "slice {slice}"
+            );
+            assert_eq!(
+                controlled.max_timeslice_end,
+                Some(answered_end),
+                "slice {slice}"
+            );
+            assert_eq!(rcb_target(answered_end), ANSWER);
+            // The seeded draw was made: both streams stand at the same place.
+            assert_eq!(
+                rand::Rng::next_u64(&mut controlled.chaos_prng.clone()),
+                rand::Rng::next_u64(&mut seeded.chaos_prng.clone()),
+                "slice {slice}: the controlled thread's chaos stream moved differently"
+            );
+        }
+        // The clamp was exercised, and so was a slice that ran its draw whole.
+        assert!(
+            clamped.contains(&true),
+            "no draw exceeded max_timeslice: {clamped:?}"
+        );
+        assert!(
+            clamped.contains(&false),
+            "every draw exceeded max_timeslice: {clamped:?}"
+        );
     }
 
     /// Under `--chaos-timeslice-range` every slice ends within one RCB and
@@ -12765,7 +14338,7 @@ mod timeslice_tests {
             chaos_timeslice_range: Some("1000..100000000".parse().unwrap()),
             ..Default::default()
         };
-        let mut state = ThreadState::new(DetPid::from_raw(1), &config, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &config, ());
         let now = state.thread_logical_time.as_nanos();
         let lengths: Vec<u64> = (0..3000)
             .map(|_| {
@@ -12806,8 +14379,8 @@ mod timeslice_tests {
             chaos_timeslice_range: Some("1000..100000".parse().unwrap()),
             ..plain.clone()
         };
-        let mut without = ThreadState::new(DetPid::from_raw(1), &plain, ());
-        let mut with = ThreadState::new(DetPid::from_raw(1), &ranged, ());
+        let mut without = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &plain, ());
+        let mut with = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &ranged, ());
         for _ in 0..16 {
             without.next_timeslice(&plain);
             with.next_timeslice(&ranged);
@@ -12836,16 +14409,16 @@ mod timeslice_tests {
             chaos_timeslice_range: Some("1000..2000".parse().unwrap()),
             ..plain.clone()
         };
-        let mut without = ThreadState::new(DetPid::from_raw(1), &plain, ());
-        let mut with = ThreadState::new(DetPid::from_raw(1), &ranged, ());
+        let mut without = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &plain, ());
+        let mut with = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &ranged, ());
         without.next_timeslice(&plain);
         with.next_timeslice(&ranged);
         assert!(
             with.chaos_prng != without.chaos_prng,
             "before the switch the range draws"
         );
-        let mut without = ThreadState::new(DetPid::from_raw(1), &plain, ());
-        let mut with = ThreadState::new(DetPid::from_raw(1), &ranged, ());
+        let mut without = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &plain, ());
+        let mut with = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &ranged, ());
         let bound = std::num::NonZeroU64::new(200_000_000);
         without.post_crash_bound = bound;
         with.post_crash_bound = bound;
@@ -12865,6 +14438,81 @@ mod timeslice_tests {
         );
     }
 
+    /// The slice hooks' predicate (`draws_next_timeslice`) holds exactly when
+    /// `next_timeslice` draws: across chaos, schedule replay, the two slice
+    /// bounds and preemption replay, a controlled thread's draw, announced
+    /// when the predicate holds, takes one request of its session, and
+    /// nothing is drawn when it does not. (A draw the predicate missed would
+    /// be unannounced: an internal failure, which exits the whole test binary
+    /// with status 125.)
+    #[test]
+    fn the_slice_hook_predicate_holds_exactly_when_next_timeslice_draws() {
+        use crate::choice::ChoiceHandle;
+        use crate::choice::ChoiceSession;
+        use crate::choice::ChoiceSite;
+        use crate::choice::SchedulingChoices;
+        use crate::choice::TapeSource;
+
+        let bounds = [
+            (None, None),
+            (nz(100_000), None),
+            (None, nz(100_000)),
+            (nz(50_000), nz(100_000)),
+        ];
+        let mut drawn = 0;
+        for chaos in [false, true] {
+            for schedule_replay in [false, true] {
+                for (target_timeslice, max_timeslice) in bounds {
+                    for replays_preemptions in [false, true] {
+                        let config = Config {
+                            chaos,
+                            target_timeslice,
+                            max_timeslice,
+                            replay_schedule_from: schedule_replay.then(|| "schedule.json".into()),
+                            ..Default::default()
+                        };
+                        let tid = DetPid::from_raw(3);
+                        let handle = ChoiceHandle::new(ChoiceSession::new(
+                            Box::new(TapeSource::new(vec![])),
+                            None,
+                        ));
+                        let mut state = ThreadState::<crate::ControlledMode>::new(tid, &config, ());
+                        state.choices.attach(Some(handle.clone()), tid);
+                        if replays_preemptions {
+                            let now = state.thread_logical_time.as_nanos();
+                            let history = ThreadHistory::new().with_prio_changes(vec![(
+                                now + Duration::from_nanos(1_000),
+                                DEFAULT_PRIORITY,
+                            )]);
+                            state.preemption_points = Some(history.into_iter());
+                        }
+                        let draws = state.draws_next_timeslice(&config);
+                        let expected = chaos
+                            && !schedule_replay
+                            && (target_timeslice.is_some() || max_timeslice.is_some())
+                            && !replays_preemptions;
+                        assert_eq!(draws, expected, "{config:?}, {replays_preemptions}");
+                        if draws {
+                            let ctx = state.draw_context();
+                            assert_eq!(state.choices.announce(ctx, ChoiceSite::ChaosSlice), 0);
+                        }
+                        state.next_timeslice(&config);
+                        assert_eq!(
+                            handle.next_index(),
+                            u64::from(draws),
+                            "{config:?}, replaying preemptions: {replays_preemptions}"
+                        );
+                        drawn += u64::from(draws);
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            drawn, 3,
+            "chaos without a replay, under each of the three bounds"
+        );
+    }
+
     /// A schedule replay under `--chaos` draws no slice end: the slice runs to
     /// the backstop, `--max-timeslice` from now, unless the replayed schedule
     /// ends it first, exactly as without `--chaos`, and the thread's chaos
@@ -12877,8 +14525,10 @@ mod timeslice_tests {
             replay_schedule_from: Some(std::path::PathBuf::from("schedule.json")),
             ..Default::default()
         };
-        let mut plain = ThreadState::new(DetPid::from_raw(1), &replay(false), ());
-        let mut chaos = ThreadState::new(DetPid::from_raw(1), &replay(true), ());
+        let mut plain =
+            ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &replay(false), ());
+        let mut chaos =
+            ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &replay(true), ());
         let generator = chaos.chaos_prng.clone();
 
         assert_eq!(plain.next_timeslice(&replay(false)), None);
@@ -12908,7 +14558,7 @@ mod timeslice_tests {
             config.validate();
             assert_eq!(config.max_timeslice, None);
             assert_eq!(config.target_timeslice, nz(100_000));
-            let mut state = ThreadState::new(DetPid::from_raw(3), &config, ());
+            let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(3), &config, ());
             let generator = state.chaos_prng.clone();
             assert_eq!(state.next_timeslice(&config), None);
             assert_eq!(state.max_timeslice_end, None);
@@ -12939,7 +14589,7 @@ mod timeslice_tests {
             replay_schedule_from: Some(std::path::PathBuf::from("schedule.json")),
             ..Default::default()
         };
-        let mut state = ThreadState::new(DetPid::from_raw(1), &config, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &config, ());
         state.next_timeslice(&config);
         state.thread_logical_time.add_rcbs(1000);
         let now = state.thread_logical_time.as_nanos();
@@ -12977,7 +14627,7 @@ mod timeslice_tests {
             replay_schedule_from: Some(std::path::PathBuf::from("schedule.json")),
             ..Default::default()
         };
-        let mut state = ThreadState::new(DetPid::from_raw(1), &config, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &config, ());
         state.next_timeslice(&config);
         let backstop = state.replay_backstop.expect("a schedule replay's backstop");
         state.thread_logical_time.add_rcbs(91);
@@ -12997,7 +14647,7 @@ mod timeslice_tests {
             replay_schedule_from: Some(std::path::PathBuf::from("schedule.json")),
             ..Default::default()
         };
-        let mut state = ThreadState::new(DetPid::from_raw(1), &config, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &config, ());
         let now = state.thread_logical_time.as_nanos();
 
         state.next_timeslice(&config);
@@ -13013,7 +14663,7 @@ mod timeslice_tests {
             max_timeslice: nz(100_000),
             ..Default::default()
         };
-        let mut state = ThreadState::new(DetPid::from_raw(3), &config, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(3), &config, ());
         state.preemption_points = Some(ThreadHistory::new().into_iter());
         let now = state.thread_logical_time.as_nanos();
 
@@ -13033,7 +14683,7 @@ mod timeslice_tests {
             max_timeslice: nz(100_000),
             ..Default::default()
         };
-        let mut state = ThreadState::new(DetPid::from_raw(3), &config, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(3), &config, ());
         let now = state.thread_logical_time.as_nanos();
         let recorded_end = now + Duration::from_nanos(50_000);
         let history = ThreadHistory::new()
@@ -13046,7 +14696,7 @@ mod timeslice_tests {
         state.cap_timeslice_at_deadline(Duration::from_nanos(1_000), 1.0, Duration::ZERO, false);
         assert_eq!(state.end_of_timeslice, Some(recorded_end));
 
-        let mut exhausted = ThreadState::new(DetPid::from_raw(3), &config, ());
+        let mut exhausted = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(3), &config, ());
         exhausted.preemption_points = Some(ThreadHistory::new().into_iter());
         exhausted.next_timeslice(&config);
         exhausted.cap_timeslice_at_deadline(
@@ -13066,7 +14716,7 @@ mod timeslice_tests {
     #[test]
     fn timeslice_expiry_is_inclusive() {
         let config = Config::default();
-        let mut state = ThreadState::new(DetPid::from_raw(1), &config, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &config, ());
         let now = state.thread_logical_time.as_nanos();
 
         state.end_of_timeslice = Some(now + Duration::from_nanos(1));
@@ -13085,7 +14735,7 @@ mod timeslice_tests {
             max_timeslice: nz(20_000),
             ..Default::default()
         };
-        let mut state = ThreadState::new(DetPid::from_raw(1), &config, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &config, ());
         state.next_timeslice(&config);
 
         // Past the target: a syscall would end the slice, an rdtsc must not.
@@ -13108,7 +14758,7 @@ mod timeslice_tests {
             ..Default::default()
         };
         assert!(!config.target_timeslice_syscalls_only);
-        let mut state = ThreadState::new(DetPid::from_raw(1), &config, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &config, ());
         state.next_timeslice(&config);
         state.thread_logical_time.add_rcbs(99);
         assert!(!state.instruction_trap_ends_timeslice(&config));
@@ -13128,7 +14778,7 @@ mod timeslice_tests {
             max_timeslice: None,
             ..Default::default()
         };
-        let mut state = ThreadState::new(DetPid::from_raw(1), &config, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &config, ());
         state.next_timeslice(&config);
         assert_eq!(state.max_timeslice_end, None);
 
@@ -13150,7 +14800,7 @@ mod timeslice_tests {
             max_timeslice: nz(20_000),
             ..Default::default()
         };
-        let mut state = ThreadState::new(DetPid::from_raw(1), &untargeted, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &untargeted, ());
         state.next_timeslice(&untargeted);
         state.thread_logical_time.add_rcbs(1_999);
         assert_eq!(
@@ -13166,7 +14816,7 @@ mod timeslice_tests {
             max_timeslice: nz(20_000),
             ..Default::default()
         };
-        let mut state = ThreadState::new(DetPid::from_raw(1), &targeted, ());
+        let mut state = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(1), &targeted, ());
         state.next_timeslice(&targeted);
         state.preemption_points = Some(ThreadHistory::new().into_iter());
         state.thread_logical_time.add_rcbs(500);
@@ -13475,6 +15125,7 @@ mod native_exec_cut_tests {
                     thread.restart_block = Some(crate::syscalls::helpers::RestartBlock {
                         rip: 0x1234,
                         deadline: None,
+                        host_deadline: None,
                         // Any call with a restart block will do; aarch64 has
                         // no poll.
                         #[cfg(target_arch = "x86_64")]
@@ -13497,7 +15148,7 @@ mod native_exec_cut_tests {
                         child_tid_addr: 0,
                         flags: CloneFlags::CLONE_VFORK,
                         exit_signal: libc::SIGCHLD,
-                        child_priority_entropy: None,
+                        child_priority: None,
                         user_namespace_owner_may_differ: false,
                     })
                 }
@@ -13750,12 +15401,20 @@ fn own_fd_link(fd: RawFd) -> Option<Vec<u8>> {
 /// every procfs file is (a placeholder has none): a task's `stat`, `statm`,
 /// `io`, `arch_status` or `cgroup` (`ProcfsFile::follows_record_sequence`),
 /// not its `comm`, which Detcore leaves to the kernel's own file whoever
-/// opened it, so the kernel's one open file serves every holder. ASSUMED,
-/// as for `fixed_procfs_behind`: a link under `/proc` naming such a file is
-/// the procfs file, not an ordinary file a changed root put at that path.
+/// opened it, so the kernel's one open file serves every holder. And, where
+/// `id_maps` (run mode), a process's `uid_map` or `gid_map`
+/// (`ProcfsFile::is_id_map`), whose seq_file iterator and position the open
+/// file holds too, which the holder Detcore models keeps in its own model: a
+/// copy that reads, seeks or writes the kernel's file instead would move that
+/// position behind it. Record and replay leave an id map unclassified at its
+/// open, so no holder models it there, and a copy reads the kernel's file or
+/// the recording as before: there `id_maps` is false. ASSUMED, as for
+/// `fixed_procfs_behind`: a link under `/proc` naming such a file is the
+/// procfs file, not an ordinary file a changed root put at that path.
 pub(crate) fn kernel_record_file_link(
     raw_stat: &libc::stat,
     link: &[u8],
+    id_maps: bool,
 ) -> Option<std::path::PathBuf> {
     if raw_stat.st_mode & libc::S_IFMT != libc::S_IFREG
         || raw_stat.st_size != 0
@@ -13766,7 +15425,10 @@ pub(crate) fn kernel_record_file_link(
     let path =
         std::path::Path::new(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(link));
     crate::procfs::ProcfsFile::from_path(path)
-        .filter(|file| file.follows_record_sequence() && !file.is_task_comm())
+        .filter(|file| {
+            (file.follows_record_sequence() && !file.is_task_comm())
+                || (id_maps && file.is_id_map())
+        })
         .map(|_| path.to_path_buf())
 }
 
@@ -13826,8 +15488,8 @@ mod native_main_state_tests {
     use crate::native_exec::tests::state_bytes;
     use crate::native_exec::validate_old_native_exec_cut;
     fn snapshot(
-        tool: &crate::Detcore<crate::native_exec::NoopTool>,
-        thread: &ThreadState<()>,
+        tool: &crate::Detcore,
+        thread: &ThreadState<crate::SeededMode>,
         binding: &crate::native_exec::NativeExecCutBinding,
         receipt: &crate::native_exec::NativeExecPreparationReceipt,
     ) -> crate::native_exec::DetcoreExecSnapshotV2 {
@@ -13937,6 +15599,7 @@ mod native_main_state_tests {
             thread.restart_block = Some(crate::syscalls::helpers::RestartBlock {
                 rip: 0x1234,
                 deadline,
+                host_deadline: None,
                 call: crate::syscalls::helpers::RestartCall::Nanosleep(
                     reverie::syscalls::Nanosleep::new().into(),
                 ),

@@ -3866,6 +3866,7 @@ mod tests {
             (&["--verify"][..], &["--verify"][..]),
             (&["--verify", "--verify-strict"][..], &["--verify"][..]),
             (&["--verify-run=vr"][..], &["--verify-run"][..]),
+            (&["--audit=record"][..], &["--audit"][..]),
             (
                 &["--backend-engagement-json=b.json"][..],
                 &["--backend-engagement-json"][..],

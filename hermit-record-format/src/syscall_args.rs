@@ -25,7 +25,9 @@ pub fn read_iovecs<M: reverie::syscalls::MemoryAccess>(
         };
         message.msg_iovlen
     ];
-    memory.read_values(address, &mut iovecs)?;
+    // SAFETY: `iovec` holds only a raw pointer and a usize, so every bit pattern is a valid value.
+    // TODO(zerocopy-mirror): use a derived zerocopy mirror instead.
+    unsafe { memory.read_values_unchecked(address, &mut iovecs) }?;
     Ok(iovecs)
 }
 

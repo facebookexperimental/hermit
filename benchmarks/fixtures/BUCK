@@ -1,4 +1,18 @@
 # @lint-ignore-every AUTODEPS2
 # These benchmark fixtures are not part of the fbsource Buck graph.
 
+load("@fbcode_macros//build_defs:native_rules.bzl", "buck_filegroup")
+
 oncall("hermit")
+
+# This package's Rust sources and Cargo manifests, at their paths, for the
+# pinned-rustfmt contract test (fb-only/contract_checks:check-rustfmt-roots-gate),
+# which assembles its tree from every Hermit package's :rustfmt-sources.
+buck_filegroup(
+    name = "rustfmt-sources",
+    srcs = glob([
+        "**/*.rs",
+        "**/Cargo.toml",
+    ]),
+    visibility = ["//hermetic_infra/hermit/fb-only/contract_checks:"],
+)

@@ -757,7 +757,7 @@ mod tests {
 
     #[test]
     fn an_all_zero_producer_is_retained_and_verifies() {
-        // dh-h3z82: the transitional retention refusal is gone. The
+        // The transitional retention refusal is gone. The
         // canonical writer carries the all-zero producer tolerance
         // since the dev-hermit hermit pin advanced past PR 5237
         // (dev-hermit 30aead8d), so an all-zero selected producer now

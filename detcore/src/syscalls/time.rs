@@ -34,12 +34,12 @@ use crate::cpu_clock::ClockIdClass;
 use crate::cpu_clock::ClockLookup;
 use crate::cpu_clock::ClockTask;
 use crate::detlog;
-use crate::record_or_replay::RecordOrReplay;
 use crate::resources::Permission;
 use crate::resources::ResourceID;
 use crate::resources::Resources;
+use crate::run_mode::RunMode;
 use crate::scheduler::Priority;
-use crate::scheduler::entropy_to_priority;
+use crate::scheduler::expiry_log::ExpiryKind;
 use crate::tool_global::PosixTimerNotification;
 use crate::tool_global::ResumeStatus;
 use crate::tool_global::SigalrmControl;
@@ -51,6 +51,8 @@ use crate::tool_local::Detcore;
 use crate::types::LogicalTime;
 use crate::types::PosixTimerThread;
 use crate::types::SigWrapper;
+use crate::r#unsafe::GuestCopies;
+use crate::r#unsafe::GuestSigevent;
 
 /// Whether Linux accepts `clockid` in clock_gettime and clock_getres, as far as
 /// the id alone decides: the fixed clocks 0 to 9 and CLOCK_TAI (11). Linux
@@ -113,6 +115,124 @@ fn timer_create_clock_refusal(clockid: ClockId) -> Option<Errno> {
     }
 }
 
+/// A clock's name, for a refusal that names it: the constant's name for a
+/// fixed clock, else its raw id (a negative one names a CPU clock or a clock
+/// descriptor).
+fn clock_name(id: i32) -> String {
+    match id {
+        libc::CLOCK_REALTIME => "CLOCK_REALTIME".to_owned(),
+        libc::CLOCK_MONOTONIC => "CLOCK_MONOTONIC".to_owned(),
+        libc::CLOCK_PROCESS_CPUTIME_ID => "CLOCK_PROCESS_CPUTIME_ID".to_owned(),
+        libc::CLOCK_THREAD_CPUTIME_ID => "CLOCK_THREAD_CPUTIME_ID".to_owned(),
+        libc::CLOCK_MONOTONIC_RAW => "CLOCK_MONOTONIC_RAW".to_owned(),
+        libc::CLOCK_REALTIME_COARSE => "CLOCK_REALTIME_COARSE".to_owned(),
+        libc::CLOCK_MONOTONIC_COARSE => "CLOCK_MONOTONIC_COARSE".to_owned(),
+        libc::CLOCK_BOOTTIME => "CLOCK_BOOTTIME".to_owned(),
+        libc::CLOCK_REALTIME_ALARM => "CLOCK_REALTIME_ALARM".to_owned(),
+        libc::CLOCK_BOOTTIME_ALARM => "CLOCK_BOOTTIME_ALARM".to_owned(),
+        libc::CLOCK_TAI => "CLOCK_TAI".to_owned(),
+        id if id < 0 => format!("the CPU clock or clock descriptor {id}"),
+        id => format!("clock id {id}"),
+    }
+}
+
+/// Under `hermit record` with real time (`Detcore::timed_waits_on_host_clock`),
+/// the refusal of an absolute `clock_nanosleep` on `clockid`, naming the
+/// clock, or `None` for the two clocks such a sleep can wait on there:
+/// `CLOCK_MONOTONIC`, whose absolute value is a host deadline as it is, and
+/// `CLOCK_REALTIME`, which converts through one recorded read. Every other
+/// clock has no conversion to the host's `CLOCK_MONOTONIC` there: a CPU
+/// clock's value is CPU time, `CLOCK_TAI` and the alarm clocks stand at an
+/// offset from realtime, `CLOCK_BOOTTIME` counts the host's suspends, and
+/// the remaining ids have no sleeps on Linux. Read as `CLOCK_MONOTONIC`,
+/// such a sleep ended at once, early, or never.
+pub(crate) fn host_clock_absolute_sleep_refusal(clockid: ClockId) -> Option<String> {
+    match raw_clock_id(clockid) {
+        libc::CLOCK_REALTIME | libc::CLOCK_MONOTONIC => None,
+        id => Some(format!(
+            "an absolute sleep on {} under record: only absolute CLOCK_MONOTONIC and \
+             CLOCK_REALTIME sleeps have a host-clock deadline",
+            clock_name(id)
+        )),
+    }
+}
+
+/// Under `hermit record` with real time, the refusal of an arming of a POSIX
+/// timer on `clock`, absolute when `absolute`, naming the clock, or `None`.
+/// A `CLOCK_TAI` or `CLOCK_REALTIME_ALARM` timer's absolute expiration has
+/// no conversion to the host's `CLOCK_MONOTONIC` there (read as a monotonic
+/// deadline, it would never fire). Its relative armings, which tick with
+/// `CLOCK_MONOTONIC`, and every other timer's armings are served.
+pub(crate) fn host_clock_absolute_arming_refusal(
+    absolute: bool,
+    clock: crate::tool_local::PosixTimerClock,
+) -> Option<String> {
+    match clock {
+        crate::tool_local::PosixTimerClock::NoAbsoluteHostDeadline(id) if absolute => {
+            Some(format!(
+                "an absolute arming of a {} timer under record: only its relative armings \
+                 have a host-clock deadline",
+                clock_name(id)
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Which clock a POSIX timer created on `clockid` counts down on
+/// (`PosixTimerClock`): a CPU clock stays virtual; `CLOCK_REALTIME` converts
+/// an absolute arming through a recorded read; `CLOCK_TAI` and
+/// `CLOCK_REALTIME_ALARM` keep their id, since an absolute arming of theirs
+/// is refused under record (`host_clock_absolute_arming_refusal`); every
+/// other clock counts down as `CLOCK_MONOTONIC`.
+pub(crate) fn posix_timer_clock(clockid: ClockId) -> crate::tool_local::PosixTimerClock {
+    use crate::tool_local::PosixTimerClock;
+    match cpu_clock::classify(raw_clock_id(clockid)) {
+        ClockIdClass::Cpu(_) => PosixTimerClock::Cpu,
+        _ => match raw_clock_id(clockid) {
+            libc::CLOCK_REALTIME => PosixTimerClock::Realtime,
+            id @ (libc::CLOCK_TAI | libc::CLOCK_REALTIME_ALARM) => {
+                PosixTimerClock::NoAbsoluteHostDeadline(id)
+            }
+            _ => PosixTimerClock::Monotonic,
+        },
+    }
+}
+
+/// Why a recorded host clock read refuses the run
+/// (`Detcore::recorded_host_clock_ns`).
+const HOST_CLOCK_READ_INTERRUPTED_TWICE: &str = "a host clock read was interrupted twice by a \
+     pending signal: the backend holds one signal for delivery as the call returns, and a \
+     second one would replace it";
+
+/// The errno a call returns when a signal pending for the thread stops the
+/// host clock read that arms its wait (`Detcore::recorded_host_clock_once`),
+/// from `restart`, what Linux's call returns for a signal pending as it
+/// starts to wait. The backend holds that signal, out of the kernel's queue,
+/// and delivers it as the call returns, so the kernel's restart decision for
+/// the code returned here applies to it as it would to Linux's code. The
+/// wait has not parked, and the signal is one the read cannot name:
+/// - `ERESTART_RESTARTBLOCK` (a relative sleep, a timed futex wait) becomes
+///   `ERESTARTNOHAND`, as it does for a wait that a held signal other than
+///   `SIGSTOP` ends (`helpers::held_signal_restart_errno`). A handler turns
+///   either into `EINTR`, and with none the kernel restarts the call; the
+///   restart block `restart_syscall` would resume needs the host deadline
+///   this read was to give, so the call runs again instead, from its own
+///   arguments.
+/// - `EINTR` (a timed socket wait, by `sock_intr_errno`, and a timed
+///   `rt_sigtimedwait`) becomes `ERESTARTNOHAND` too: a handler turns it into
+///   that `EINTR`, and a signal with no handler restarts the call, as Linux's
+///   wait goes on past a signal it ignores, where a plain `EINTR` would end
+///   the call for it.
+/// - Every other code is kept: `ERESTARTNOHAND` (an absolute sleep),
+///   `ERESTARTNOINTR` (a priority-inheritance lock) and `ERESTARTSYS`.
+pub(crate) fn interrupted_arming_errno(restart: Errno) -> Errno {
+    match restart {
+        Errno::ERESTART_RESTARTBLOCK | Errno::EINTR => Errno::ERESTARTNOHAND,
+        restart => restart,
+    }
+}
+
 fn time_from_resources(rsrcs: &Resources) -> Option<LogicalTime> {
     if rsrcs.resources.len() > 1 {
         panic!(
@@ -167,13 +287,14 @@ fn timex_mode_is_query(modes: libc::c_uint) -> bool {
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-857): Host-independent NTP discipline snapshot.
-fn deterministic_timex(now: Timespec) -> libc::timex {
-    // SAFETY: `libc::timex` contains only integer fields and padding; zero is a
-    // valid baseline for the fields not modeled by Hermit.
-    let mut tx: libc::timex = unsafe { std::mem::zeroed() };
+/// The timex the guest receives. A derived mirror rather than `libc::timex`,
+/// whose implicit padding would carry uninitialized bytes into the guest;
+/// every field Hermit does not model, and every padding word, is zero.
+fn deterministic_timex(now: Timespec) -> crate::guest_abi::GuestTimex {
+    let mut tx = crate::guest_abi::GuestTimex::default();
     tx.status = libc::STA_UNSYNC;
     tx.tick = 10_000;
-    tx.time = libc::timeval {
+    tx.time = crate::guest_abi::GuestTimeval {
         tv_sec: now.tv_sec,
         tv_usec: now.tv_nsec / 1_000,
     };
@@ -185,7 +306,7 @@ fn deterministic_timex(now: Timespec) -> libc::timex {
 pub(crate) async fn guest_clock_time<G, T>(guest: &mut G) -> LogicalTime
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let raw = thread_observe_time(guest).await;
     guest.thread_state().observe_guest_clock(raw)
@@ -436,7 +557,7 @@ fn snapshot_timeval_words<'a, G, T>(
 ) -> TimevalWordSnapshot
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     TIMEVAL_WORDS.map(|(field, offset)| {
         let addr = timeval_word_addr(field, tv_addr, offset).map_err(|_| Errno::EFAULT)?;
@@ -563,7 +684,7 @@ async fn overwrite_failed_gettimeofday_tv<'a, G, T>(
 ) -> Result<(), Error>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let values = [tv.tv_sec as libc::time_t, tv.tv_usec as libc::time_t];
     for (index, (field, offset)) in TIMEVAL_WORDS.into_iter().enumerate() {
@@ -612,9 +733,16 @@ async fn overwrite_failed_gettimeofday_tv<'a, G, T>(
 ) -> Result<(), Error>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     Err(tv_repair_error("tv", TvRepairFailureKind::NoStoreProbe))
+}
+
+/// Whether a sleep interrupted at `interrupted` had already reached its
+/// deadline: Linux's `do_nanosleep` returns 0 then (kernel/time/hrtimer.c:
+/// `if (rem <= 0) return 0;`), never EINTR with no time left.
+fn sleep_completed_by_deadline(target: LogicalTime, interrupted: LogicalTime) -> bool {
+    interrupted >= target
 }
 
 fn remaining_sleep_duration(target: LogicalTime, now: LogicalTime) -> Duration {
@@ -625,7 +753,346 @@ fn remaining_sleep_duration(target: LogicalTime, now: LogicalTime) -> Duration {
     }
 }
 
-impl<T: RecordOrReplay> Detcore<T> {
+/// A host clock that a host-clock deadline is made from, read through the
+/// recorder (`Detcore::recorded_host_clocks`), so that replay serves the same
+/// value from the recording and reads no clock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HostClock {
+    /// `CLOCK_MONOTONIC`, the clock every host deadline is on.
+    Monotonic,
+    /// `CLOCK_REALTIME`, which an absolute realtime deadline converts through.
+    Realtime,
+}
+
+/// The recorded readings, in nanoseconds, of the host clocks a host-clock
+/// deadline is made from: `None` for a clock it did not read.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct HostClockReadings {
+    pub(crate) monotonic: Option<u64>,
+    pub(crate) realtime: Option<u64>,
+}
+
+impl HostClockReadings {
+    /// Keep `ns` as the reading of `clock`.
+    pub(crate) fn set(&mut self, clock: HostClock, ns: u64) {
+        match clock {
+            HostClock::Monotonic => self.monotonic = Some(ns),
+            HostClock::Realtime => self.realtime = Some(ns),
+        }
+    }
+}
+
+/// The host clocks `Detcore::handle_timer_settime` reads for an arming on
+/// the host clock of a timer on `clock`, absolute when `absolute`, in the
+/// order it reads them: one `CLOCK_MONOTONIC` read for every such arming (a
+/// relative arming's host deadline adds to it, and an absolute
+/// `CLOCK_MONOTONIC` arming's virtual deadline is rebased onto it), and for
+/// an absolute `CLOCK_REALTIME` arming a `CLOCK_REALTIME` read before it. A
+/// CPU-clock timer reads none: it stays virtual. [`posix_timer_host_deadline`]
+/// combines the readings. Which clock is read second decides which way the
+/// time between the two reads errs: read second, realtime would make the host
+/// deadline early by it, so realtime is read first and the deadline errs
+/// late, which Linux allows
+/// (`tests::absolute_realtime_posix_timer_host_deadline_is_never_early`). A
+/// `CLOCK_TAI` or `CLOCK_REALTIME_ALARM` timer reads as a monotonic one: its
+/// relative armings tick with `CLOCK_MONOTONIC`, and its absolute armings
+/// are refused by name before any read
+/// (`host_clock_absolute_arming_refusal`).
+fn posix_timer_host_deadline_reads(
+    absolute: bool,
+    clock: crate::tool_local::PosixTimerClock,
+) -> &'static [HostClock] {
+    use crate::tool_local::PosixTimerClock;
+    match clock {
+        PosixTimerClock::Cpu => &[],
+        PosixTimerClock::Realtime if absolute => &[HostClock::Realtime, HostClock::Monotonic],
+        PosixTimerClock::Realtime
+        | PosixTimerClock::Monotonic
+        | PosixTimerClock::NoAbsoluteHostDeadline(_) => &[HostClock::Monotonic],
+    }
+}
+
+/// The host `CLOCK_MONOTONIC` deadline of a POSIX timer arming of
+/// `value_ns`, absolute when `absolute`, from the `readings` that
+/// [`posix_timer_host_deadline_reads`] named: `None` without a monotonic
+/// reading (an arming not on the host clock); a relative arming adds its
+/// value to that reading; an absolute arming with a realtime reading adds the
+/// time from that reading to its value; any other absolute arming is its own
+/// deadline, the guest's `CLOCK_MONOTONIC` being the host's.
+fn posix_timer_host_deadline(
+    absolute: bool,
+    value_ns: u64,
+    readings: HostClockReadings,
+) -> Option<u64> {
+    match (readings.monotonic, absolute) {
+        (Some(monotonic), false) => Some(monotonic.saturating_add(value_ns)),
+        (Some(monotonic), true) => Some(match readings.realtime {
+            Some(realtime) => monotonic.saturating_add(value_ns.saturating_sub(realtime)),
+            None => value_ns,
+        }),
+        _ => None,
+    }
+}
+
+impl<T: RunMode> Detcore<T> {
+    /// Whether this run's timed waits run on the host clock: `hermit record`
+    /// with real time (`RECORD_REPLAY_VIRTUALIZES_TIME` is false), whose
+    /// guest clock is the host's, and its replay. A wait then carries a host
+    /// deadline (`Resources::host_deadline`), so it lasts its duration on
+    /// that clock.
+    pub(crate) fn timed_waits_on_host_clock(&self) -> bool {
+        self.cfg.recordreplay_modes && !self.cfg.virtualize_time
+    }
+
+    /// The host's `CLOCK_MONOTONIC` in nanoseconds, read through the recorder
+    /// so that replay serves the same value from the recording and reads no
+    /// clock: the one read a host-clock wait's deadline is made from, taken
+    /// when the wait is armed. A relative wait's host deadline is this plus
+    /// its duration, so it is never shorter than asked.
+    pub(crate) async fn recorded_host_monotonic_ns<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+    ) -> Result<u64, Error> {
+        self.recorded_host_clock_ns(guest, syscalls::ClockId::CLOCK_MONOTONIC)
+            .await
+    }
+
+    /// [`Self::recorded_host_monotonic_ns`] for `CLOCK_REALTIME`, which an
+    /// absolute realtime deadline converts through.
+    pub(crate) async fn recorded_host_realtime_ns<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+    ) -> Result<u64, Error> {
+        self.recorded_host_clock_ns(guest, syscalls::ClockId::CLOCK_REALTIME)
+            .await
+    }
+
+    /// [`Self::recorded_host_monotonic_ns`] for the read that ARMS a wait (a
+    /// sleep's, a timed futex wait's, a socket wait's or a timed
+    /// `rt_sigtimedwait`'s host deadline): one read, never retried
+    /// (`recorded_host_clock_once`). A signal that stops it fails the call
+    /// before the wait parks, as the signal would end the wait at once, with
+    /// the code [`interrupted_arming_errno`] gives for `restart`, what
+    /// Linux's call returns for a signal pending as it starts to wait. `kind`
+    /// marks the call (`Detcore::mark_host_clock_wait`).
+    pub(crate) async fn recorded_host_monotonic_ns_arming<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        kind: ExpiryKind,
+        restart: Errno,
+    ) -> Result<u64, Error> {
+        self.recorded_host_clock_once(guest, syscalls::ClockId::CLOCK_MONOTONIC, kind, restart)
+            .await
+    }
+
+    /// [`Self::recorded_host_monotonic_ns_arming`] for `CLOCK_REALTIME`.
+    pub(crate) async fn recorded_host_realtime_ns_arming<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        kind: ExpiryKind,
+        restart: Errno,
+    ) -> Result<u64, Error> {
+        self.recorded_host_clock_once(guest, syscalls::ClockId::CLOCK_REALTIME, kind, restart)
+            .await
+    }
+
+    /// Reads each of `clocks` through the recorder
+    /// ([`Self::recorded_host_monotonic_ns`], [`Self::recorded_host_realtime_ns`]),
+    /// one read each, in the order given, so the caller's list alone decides
+    /// which clock is read first.
+    pub(crate) async fn recorded_host_clocks<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        clocks: &[HostClock],
+    ) -> Result<HostClockReadings, Error> {
+        let mut readings = HostClockReadings::default();
+        for &clock in clocks {
+            let ns = match clock {
+                HostClock::Monotonic => self.recorded_host_monotonic_ns(guest).await?,
+                HostClock::Realtime => self.recorded_host_realtime_ns(guest).await?,
+            };
+            readings.set(clock, ns);
+        }
+        Ok(readings)
+    }
+
+    /// [`Self::recorded_host_clocks`] for the reads that ARM a wait of kind
+    /// `kind`, each read once and never retried, a stopped one ending the
+    /// call by `restart` (`recorded_host_monotonic_ns_arming`).
+    pub(crate) async fn recorded_host_clocks_arming<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        clocks: &[HostClock],
+        kind: ExpiryKind,
+        restart: Errno,
+    ) -> Result<HostClockReadings, Error> {
+        let mut readings = HostClockReadings::default();
+        for &clock in clocks {
+            let ns = match clock {
+                HostClock::Monotonic => {
+                    self.recorded_host_monotonic_ns_arming(guest, kind, restart)
+                        .await?
+                }
+                HostClock::Realtime => {
+                    self.recorded_host_realtime_ns_arming(guest, kind, restart)
+                        .await?
+                }
+            };
+            readings.set(clock, ns);
+        }
+        Ok(readings)
+    }
+
+    /// Under `hermit record` with real time, the host deadline of an
+    /// `alarm`/`setitimer` arming of `duration`: one recorded
+    /// `CLOCK_MONOTONIC` read plus the duration. `None` for a disarm and
+    /// outside that mode. Interval timers reload by forwarding from the
+    /// previous host deadline by the interval, as `hrtimer_forward` does:
+    /// no drift, with overruns counted against a recorded read, never a
+    /// fresh recorded read plus the interval.
+    pub(crate) async fn alarm_host_deadline<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        duration: LogicalTime,
+    ) -> Result<Option<u64>, Error> {
+        if !self.timed_waits_on_host_clock() || duration == LogicalTime::ZERO {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.recorded_host_monotonic_ns(guest)
+                .await?
+                .saturating_add(duration.as_nanos()),
+        ))
+    }
+
+    /// One recorded read of the host clock `clock`, in nanoseconds: an
+    /// injected `clock_gettime` that record logs and replay serves from the
+    /// recording, so replay reads no clock.
+    ///
+    /// A signal pending for the thread can stop the injected read before its
+    /// `syscall` instruction runs, as it does after a wake for that very
+    /// signal when an interrupted `nanosleep` reads its time left. The
+    /// backend then answers `ERESTARTSYS`, which `clock_gettime` itself never
+    /// returns, and holds the signal, now out of the kernel's queue, for
+    /// delivery as the guest's call returns: it cannot stop the read again,
+    /// so the read is made once more and that answer is the reading. A
+    /// second `ERESTARTSYS` means another signal stopped the retry and took
+    /// the backend's single held slot from the first, which is refused by
+    /// name rather than read a third time. Record logs each answer,
+    /// `ERESTARTSYS` included, so replay serves the same answers in the same
+    /// order and retries at the same point.
+    async fn recorded_host_clock_ns<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        clock: syscalls::ClockId,
+    ) -> Result<u64, Error> {
+        match self.recorded_host_clock_read(guest, clock).await {
+            Err(Error::Errno(Errno::ERESTARTSYS)) => {
+                match self.recorded_host_clock_read(guest, clock).await {
+                    Err(Error::Errno(Errno::ERESTARTSYS)) => Err(self
+                        .refuse_on_host_clock(
+                            guest,
+                            Sysno::clock_gettime,
+                            Errno::ERESTARTSYS,
+                            HOST_CLOCK_READ_INTERRUPTED_TWICE,
+                        )
+                        .await),
+                    retried => retried,
+                }
+            }
+            read => read,
+        }
+    }
+
+    /// One recorded read of the host clock `clock`, never retried: the read
+    /// that arms a wait. A pending signal that stops it (the backend's
+    /// `ERESTARTSYS`) fails the call before the wait parks, where a retry
+    /// would move the signal past the wait's own check for it and let the
+    /// wait run its full length. The call then returns
+    /// [`interrupted_arming_errno`] of `restart`, never the backend's report,
+    /// whose `SA_RESTART` restart would rerun a sleep or a timed wait that
+    /// Linux ends with `EINTR` for a handler. Record logs the read's own
+    /// answer, so replay serves it and returns the same code.
+    ///
+    /// It marks the call with the wait's `kind` first
+    /// ([`Self::mark_host_clock_wait`]), even when a signal stops the read:
+    /// that signal arrived while the call armed the wait.
+    async fn recorded_host_clock_once<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        clock: syscalls::ClockId,
+        kind: ExpiryKind,
+        restart: Errno,
+    ) -> Result<u64, Error> {
+        self.mark_host_clock_wait(guest, kind);
+        match self.recorded_host_clock_read(guest, clock).await {
+            Err(Error::Errno(Errno::ERESTARTSYS)) => {
+                Err(Error::Errno(interrupted_arming_errno(restart)))
+            }
+            read => read,
+        }
+    }
+
+    /// Under record, marks `guest`'s current call as one that armed a
+    /// host-clock wait of `kind` (`ThreadState::in_host_clock_wait`), where
+    /// the host deadline is decided: the arming read, or the kept deadline a
+    /// restart resumes with. Replay marks nothing.
+    pub(crate) fn mark_host_clock_wait<G: Guest<Self>>(&self, guest: &mut G, kind: ExpiryKind) {
+        if !self.cfg.replaying {
+            guest.thread_state_mut().in_host_clock_wait = Some(kind);
+        }
+    }
+
+    /// Clears the mark ([`Self::mark_host_clock_wait`]) at `guest`'s next
+    /// syscall entry (`handle_syscall_event`).
+    pub(crate) fn clear_host_clock_wait_mark<G: Guest<Self>>(guest: &mut G) {
+        guest.thread_state_mut().in_host_clock_wait = None;
+    }
+
+    /// The injected, recorded `clock_gettime` of `clock` itself.
+    async fn recorded_host_clock_read<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        clock: syscalls::ClockId,
+    ) -> Result<u64, Error> {
+        let mut stack = guest.stack().await;
+        let clock_output = syscalls::TimespecMutPtr(stack.reserve());
+        let _stack_guard = stack.commit()?;
+        let clock_call = syscalls::ClockGettime::new()
+            .with_clockid(clock)
+            .with_tp(Some(clock_output));
+        self.record_or_replay(guest, clock_call).await?;
+        let now: Timespec = guest.memory().read_value(clock_output.0)?;
+        Ok(u64::try_from(now.tv_sec)
+            .unwrap_or(0)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(u64::try_from(now.tv_nsec).unwrap_or(0)))
+    }
+
+    /// Refuses `sysno` by name under the unsupported-operation policy, as a
+    /// CPU-clock refusal does (`refuse_cpu_clock`), with `reason` reported
+    /// first (`report_refusal_reason`): on stderr too when the run ends, since
+    /// the policy's own error names only the call. A run that allows
+    /// unsupported operations goes on, and the guest gets `fallback`.
+    async fn refuse_on_host_clock<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        sysno: Sysno,
+        fallback: Errno,
+        reason: &str,
+    ) -> Error {
+        crate::syscalls::helpers::report_refusal_reason(
+            self.cfg.panic_on_unsupported_syscalls,
+            &format!(
+                "[dtid {}] {sysno} refused: {reason}",
+                guest.thread_state().dettid
+            ),
+        );
+        self.refuse_unserviceable_operation_because(guest, sysno, fallback, reason)
+            .await
+            .expect_err("an unserviceable operation is never served")
+    }
+
     /// Convenience function for constructing a sleep request with a nanosecond offset from "now".
     /// A zero offset marks the request a zero-length sleep (`Resources::zero_length_sleep`).
     pub async fn sleep_request<G: Guest<Self>>(guest: &mut G, ns_delta: Duration) -> Resources {
@@ -656,16 +1123,6 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest
             .thread_state()
             .mk_request(ResourceID::SchedYield, Permission::W)
-    }
-
-    /// Construct a random PriorityChangePoint request using the local PRNG.
-    pub fn random_priority_changepoint_request<G: Guest<Self>>(
-        guest: &mut G,
-        change_time: LogicalTime,
-    ) -> Resources {
-        let entropy = guest.thread_state_mut().chaos_prng_next_u64("priority");
-        let new_priority = entropy_to_priority(entropy);
-        Self::priority_changepoint_request(guest, change_time, new_priority)
     }
 
     /// Construct a PriorityChangePoint request using the supplied time and priority.
@@ -846,8 +1303,10 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         buf: Option<reverie::syscalls::AddrMut<'_, libc::timex>>,
     ) -> Result<i64, Error> {
-        let buf = buf.ok_or(Errno::EFAULT)?;
-        let request: libc::timex = guest.memory().read_value(buf)?;
+        let buf = buf
+            .ok_or(Errno::EFAULT)?
+            .cast::<crate::guest_abi::GuestTimex>();
+        let request = guest.memory().read_value(buf)?;
         if !timex_mode_is_query(request.modes) {
             return Err(Errno::EPERM.into());
         }
@@ -901,8 +1360,15 @@ impl<T: RecordOrReplay> Detcore<T> {
                     self.stage_in_guest_fatal_alarm(guest).await;
                     return Err(Errno::EINTR.into());
                 }
-                // A sleep never asks for `NothingElseCanRun`.
+                // A sleep never asks for `NothingElseCanRun`, and files a
+                // host wait instead of polling with one, so it is never
+                // answered Expired.
                 ResumeStatus::Normal | ResumeStatus::NothingElseCanRun => return Ok(0),
+                ResumeStatus::Expired => {
+                    panic!(
+                        "Internal violation: a parked sleep was answered Expired, which only step2b marks on polling waits!"
+                    )
+                }
                 ResumeStatus::Signaled(signals) => {
                     // Taken at every wake, so a wake that does not end the
                     // sleep leaves nothing for a later one.
@@ -925,14 +1391,49 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
         let now = thread_observe_time(guest).await;
         let interrupted = interrupted_at.map_or(now, |due| due.min(now));
-        let delta = remaining_sleep_duration(target_time, interrupted);
+        // Linux's `do_nanosleep` returns 0 when no time remains at the
+        // wake, even with a signal pending (it is then delivered as the
+        // call returns): an interrupted sleep never reports EINTR with
+        // no time left. That covers a wake for a signal with no recorded
+        // due time whose remaining time would otherwise be read from a
+        // clock already past the deadline.
+        if sleep_completed_by_deadline(target_time, interrupted) {
+            return Ok(0);
+        }
+        // Under `hermit record` with real time, the remainder comes from
+        // a recorded clock read against the host deadline, not the
+        // virtual clock -- but only when the sleep asked for its
+        // remainder at all: a relative sleep with a non-null `rem`. An
+        // absolute sleep, or a relative one with a null `rem`, takes no
+        // read and returns EINTR below.
+        let remainder_requested = call.flags() & libc::TIMER_ABSTIME == 0 && call.rem().is_some();
+        let host_remaining = match (
+            self.timed_waits_on_host_clock(),
+            request.host_deadline,
+            remainder_requested,
+        ) {
+            (true, Some(host_deadline), true) => {
+                Some(host_deadline.saturating_sub(self.recorded_host_monotonic_ns(guest).await?))
+            }
+            _ => None,
+        };
+        let delta = match host_remaining {
+            Some(remaining) => Duration::from_nanos(remaining),
+            None => remaining_sleep_duration(target_time, interrupted),
+        };
+        if delta.is_zero() {
+            return Ok(0);
+        }
         // Linux never touches remain for TIMER_ABSTIME, even when
-        // a caught signal interrupts the absolute sleep.
+        // a caught signal interrupts the absolute sleep. Under the host
+        // clock it also leaves remain alone when the remainder below
+        // completes the sleep (`do_nanosleep` writes only with EINTR).
         let addr2 = if call.flags() & libc::TIMER_ABSTIME == 0 {
             call.rem()
         } else {
             None
-        };
+        }
+        .filter(|_| host_remaining.is_none_or(|remaining| remaining > 0));
         if let Some(addr2) = addr2 {
             info!(
                 "[interrupted] sleep till (until {}), woke up {:?} early, writing into nanosleep rem argument.",
@@ -959,14 +1460,22 @@ impl<T: RecordOrReplay> Detcore<T> {
                 return Err(reverie::Error::Errno(Errno::ERESTARTNOHAND));
             }
             let result = Err(reverie::Error::Errno(Errno::ERESTART_RESTARTBLOCK));
-            crate::syscalls::helpers::keep_restart_block(
+            crate::syscalls::helpers::keep_restart_block_with_host(
                 guest,
                 &result,
                 crate::syscalls::helpers::RestartCall::Nanosleep(call),
                 Some(target_time),
+                request.host_deadline,
             )
             .await;
             return result;
+        }
+        // `do_nanosleep`'s rule: a remainder that is not positive
+        // completes with 0, never EINTR with a zero remainder. Absolute
+        // sleeps and null `rem` took no read above, so they fall through
+        // to EINTR whatever the time.
+        if host_remaining.is_some() && delta.is_zero() {
+            return Ok(0);
         }
         Err(reverie::Error::Errno(Errno::EINTR))
     }
@@ -975,13 +1484,19 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// a claimed `SIGCHLD` no handler ran for (`helpers::RestartCall::Nanosleep`).
     /// Like Linux's restart block, it keeps the deadline it already has and
     /// does not read the request again, which another thread may have changed.
+    /// Under record with real time it keeps the original host deadline too.
     pub(crate) async fn resume_nanosleep<R: Guest<Self>>(
         &self,
         guest: &mut R,
         call: NanosleepFamily,
         deadline: LogicalTime,
+        host_deadline: Option<u64>,
     ) -> Result<i64, Error> {
-        let request = Self::sleep_request_abs(guest, deadline).await;
+        let mut request = Self::sleep_request_abs(guest, deadline).await;
+        request.host_deadline = host_deadline;
+        if host_deadline.is_some() {
+            self.mark_host_clock_wait(guest, ExpiryKind::Sleep);
+        }
         self.wait_and_return(guest, request, call).await
     }
 
@@ -1065,6 +1580,82 @@ impl<T: RecordOrReplay> Detcore<T> {
                             target_time, &request
                         );
                         self.wait_and_return(guest, request, call).await
+                    } else if self.timed_waits_on_host_clock() {
+                        // Record with real time: absolute sleeps wait on the
+                        // host clock like relative ones, instead of
+                        // yielding. Monotonic takes the absolute time
+                        // directly; realtime converts through a recorded
+                        // read; the virtual twin rebases onto it, clamped at
+                        // now. Every other clock has no host deadline and is
+                        // refused by name before any read
+                        // (`host_clock_absolute_sleep_refusal`).
+                        use syscalls::ClockId;
+                        if let Some(reason) = host_clock_absolute_sleep_refusal(call.clockid()) {
+                            return Err(self
+                                .refuse_on_host_clock(
+                                    guest,
+                                    Sysno::clock_nanosleep,
+                                    Errno::ENOSYS,
+                                    &reason,
+                                )
+                                .await);
+                        }
+                        let now = thread_observe_time(guest).await;
+                        // A signal that stops an arming read ends the sleep
+                        // with Linux's code for an absolute sleep
+                        // (`hrtimer_nanosleep`): `ERESTARTNOHAND`, which a
+                        // handler turns into `EINTR` and which reruns the
+                        // call, to the same target, when none runs.
+                        let restart = Errno::ERESTARTNOHAND;
+                        let (host_deadline, virtual_target) = if call.clockid()
+                            == ClockId::CLOCK_REALTIME
+                        {
+                            let realtime = self
+                                .recorded_host_realtime_ns_arming(guest, ExpiryKind::Sleep, restart)
+                                .await?;
+                            let monotonic = self
+                                .recorded_host_monotonic_ns_arming(
+                                    guest,
+                                    ExpiryKind::Sleep,
+                                    restart,
+                                )
+                                .await?;
+                            let absolute_ns = target_time.as_nanos();
+                            (
+                                monotonic.saturating_add(absolute_ns.saturating_sub(realtime)),
+                                crate::syscalls::threads::rebase_absolute_timeout(
+                                    target_time,
+                                    LogicalTime::from_nanos(realtime),
+                                    now,
+                                ),
+                            )
+                        } else {
+                            // CLOCK_MONOTONIC, the one other clock the
+                            // refusal above admits.
+                            let monotonic = self
+                                .recorded_host_monotonic_ns_arming(
+                                    guest,
+                                    ExpiryKind::Sleep,
+                                    restart,
+                                )
+                                .await?;
+                            let absolute_ns = target_time.as_nanos();
+                            (
+                                absolute_ns,
+                                crate::syscalls::threads::rebase_absolute_timeout(
+                                    target_time,
+                                    LogicalTime::from_nanos(monotonic),
+                                    now,
+                                ),
+                            )
+                        };
+                        let mut request = Self::sleep_request_abs(guest, virtual_target).await;
+                        request.host_deadline = Some(host_deadline);
+                        trace!(
+                            "nanosleep absolute time {:?} on the host clock: host {:?}, virtual {:?}",
+                            target_time, host_deadline, virtual_target,
+                        );
+                        self.wait_and_return(guest, request, call).await
                     } else {
                         // TODO T124594597: Record-replay case here, need better ideas to enable proper handling of this case.
                         error!(
@@ -1111,7 +1702,36 @@ impl<T: RecordOrReplay> Detcore<T> {
         time: Duration,
     ) -> Result<i64, Error> {
         if self.cfg.sequentialize_threads {
-            let request = Self::sleep_request(guest, time).await;
+            let mut request = Self::sleep_request(guest, time).await;
+            if self.timed_waits_on_host_clock() && !time.is_zero() {
+                // Linux's relative sleep returns `ERESTART_RESTARTBLOCK` for a
+                // signal (`hrtimer_nanosleep`).
+                let restart = Errno::ERESTART_RESTARTBLOCK;
+                let host_now = match self
+                    .recorded_host_monotonic_ns_arming(guest, ExpiryKind::Sleep, restart)
+                    .await
+                {
+                    Err(Error::Errno(errno)) if errno == interrupted_arming_errno(restart) => {
+                        // A signal stopped the arming read, so the sleep ends
+                        // before it parks with all of its time left, which
+                        // `do_nanosleep` writes to a non-null `rem` before it
+                        // returns its restart code, whether a handler runs
+                        // or not.
+                        if let Some(rem) = call.rem() {
+                            let left = Timespec {
+                                tv_sec: time.as_secs() as i64,
+                                tv_nsec: time.subsec_nanos() as i64,
+                            };
+                            guest.memory().write_value(rem, &left)?;
+                        }
+                        return Err(Error::Errno(errno));
+                    }
+                    read => read?,
+                };
+                request.host_deadline = Some(
+                    host_now.saturating_add(u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)),
+                );
+            }
             trace!(
                 "nanosleep adding delta {:?} to yield request {:?}",
                 time, &request
@@ -1257,12 +1877,14 @@ impl<T: RecordOrReplay> Detcore<T> {
             // be kept across the query below. The value is kept as the 64 bits
             // Linux copies into `si_value`.
             let (notify, signo, named, value) = {
-                let event: libc::sigevent = guest.memory().read_value(event_ptr)?;
+                let event: GuestSigevent = guest
+                    .memory()
+                    .read_plain(event_ptr.cast::<GuestSigevent>())?;
                 (
                     event.sigev_notify,
                     event.sigev_signo,
                     event.sigev_notify_thread_id,
-                    event.sigev_value.sival_ptr as usize as u64,
+                    event.sigev_value as usize as u64,
                 )
             };
             // A reserved in-guest signal: Linux answers for the clock right
@@ -1312,10 +1934,12 @@ impl<T: RecordOrReplay> Detcore<T> {
         // A CPU clock names a task, which must be live
         // (`posix_cpu_timer_create`, kernel/time/posix-cpu-timers.c:386-397 at
         // v6.16): Linux checks it after the notification, before it arms
-        // anything. Where Detcore does not virtualize time the host's clocks
-        // serve the timer, as before.
+        // anything. Record keeps the CPU-clock identity too, so the task
+        // checks and the virtual countdown apply there as they do under
+        // virtual time. Where Detcore neither virtualizes time nor records,
+        // the host's clocks serve the timer, as before.
         let cpu_timer_clock = match (
-            self.cfg.virtualize_time,
+            self.cfg.virtualize_time || self.timed_waits_on_host_clock(),
             cpu_clock::classify(raw_clock_id(clockid)),
         ) {
             (true, ClockIdClass::Cpu(clock)) => Some(self.cpu_timer_clock(guest, clock).await?),
@@ -1345,7 +1969,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
         let id = {
             let mut timers = guest.thread_state().posix_timers.lock().unwrap();
-            timers.create(signo, thread, value, cpu_timer_clock)
+            timers.create(
+                signo,
+                thread,
+                value,
+                cpu_timer_clock,
+                posix_timer_clock(clockid),
+            )
         };
         guest
             .memory()
@@ -1387,7 +2017,7 @@ impl<T: RecordOrReplay> Detcore<T> {
     ) -> Result<i64, Error> {
         let id = call.timerid();
         let new_ptr = call.new_value().ok_or(Errno::EINVAL)?;
-        let new: libc::itimerspec = guest.memory().read_value(new_ptr)?;
+        let new: libc::itimerspec = guest.memory().read_plain(new_ptr)?;
         let interval_ns = timespec_to_ns(new.it_interval);
         let value_ns = timespec_to_ns(new.it_value);
 
@@ -1436,36 +2066,87 @@ impl<T: RecordOrReplay> Detcore<T> {
         };
 
         let now = thread_observe_time(guest).await;
+        let timer_clock = guest.thread_state().posix_timers.lock().unwrap().clock(id);
+        let absolute = call.flags() & libc::TIMER_ABSTIME != 0;
+        // Under `hermit record` with real time, a wall-clock arming also
+        // carries a host deadline, made from one recorded clock read, and an
+        // absolute arming's virtual deadline is rebased onto it. CPU-clock
+        // timers stay virtual, as today (https://github.com/rrnewton/hermit/issues/5102).
+        let host_clock = self.timed_waits_on_host_clock()
+            && value_ns != 0
+            && !matches!(timer_clock, crate::tool_local::PosixTimerClock::Cpu);
+        // An absolute arming of a `CLOCK_TAI` or `CLOCK_REALTIME_ALARM` timer
+        // has no host deadline: refused by name, before any host clock read
+        // and before the timer changes.
+        if host_clock
+            && let Some(reason) = host_clock_absolute_arming_refusal(absolute, timer_clock)
+        {
+            return Err(self
+                .refuse_on_host_clock(guest, Sysno::timer_settime, Errno::ENOSYS, &reason)
+                .await);
+        }
+        // One recorded read of each clock the arming needs, in the order
+        // `posix_timer_host_deadline_reads` gives, shared by the rebase and
+        // the host deadline below.
+        let readings = if host_clock {
+            self.recorded_host_clocks(
+                guest,
+                posix_timer_host_deadline_reads(absolute, timer_clock),
+            )
+            .await?
+        } else {
+            HostClockReadings::default()
+        };
+        let monotonic_now = readings.monotonic;
+        let realtime_now = readings.realtime;
         let deadline = if value_ns == 0 {
             None
         } else if let Some(remaining) = cpu_remaining {
             Some(now + remaining)
-        } else if call.flags() & libc::TIMER_ABSTIME != 0 {
+        } else if absolute && host_clock {
+            let clock_now = realtime_now
+                .map(LogicalTime::from_nanos)
+                .unwrap_or_else(|| {
+                    LogicalTime::from_nanos(monotonic_now.expect("host clock read above"))
+                });
+            Some(crate::syscalls::threads::rebase_absolute_timeout(
+                LogicalTime::from_nanos(value_ns),
+                clock_now,
+                now,
+            ))
+        } else if absolute {
             // Absolute expiration is interpreted against the same virtual clock.
             Some(LogicalTime::from_nanos(value_ns))
         } else {
             Some(now + Duration::from_nanos(value_ns))
         };
+        let host_deadline = posix_timer_host_deadline(absolute, value_ns, readings);
 
-        let (old, signal_number, thread, value) = {
+        let (old, old_unnotified, signal_number, thread, value) = {
             let mut timers = guest.thread_state().posix_timers.lock().unwrap();
+            // A timer with no notification signal keeps its host-clock
+            // arming here alone: the old one is read before it is replaced.
+            let old_unnotified = timers.unnotified_host_reading(id);
             let old = timers.settime(id, interval_ns, deadline, now);
+            // Kept whatever the notification: a `SIGEV_NONE` timer's
+            // remaining time is read against it (`unnotified_host_reading`).
+            timers.set_host_deadline(id, host_deadline);
             let signal = timers.signal(id);
             (
                 old,
+                old_unnotified,
                 signal,
                 timers.thread(id),
                 timers.value(id).unwrap_or(0),
             )
         };
-        let (mut old_remaining_ns, old_interval_ns) = old.ok_or(Errno::EINVAL)?;
+        let (old_remaining_ns, old_interval_ns) = old.ok_or(Errno::EINVAL)?;
         let signal_number = signal_number.ok_or(Errno::EINVAL)?;
         // The old value is the timer's remaining time as `timer_gettime`
-        // reads it now, from the scheduler where it keeps the timer's phase
-        // (4262 design §5).
-        if let Some((Some(remaining), _)) = posix_timer_readout(guest, id, now).await {
-            old_remaining_ns = remaining.as_nanos();
-        }
+        // reads it now; the scheduler still holds the old arming here.
+        let old_remaining_ns = self
+            .posix_timer_remaining_ns(guest, id, now, old_remaining_ns, old_unnotified)
+            .await?;
 
         // Linux changes the timer, its generation and its overrun before it
         // copies the old value out (`do_timer_settime`), and an EFAULT there
@@ -1484,6 +2165,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                         value,
                         deleted: false,
                     },
+                    host_deadline,
                 )
                 .await;
             } else if deadline.is_some() {
@@ -1501,7 +2183,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 it_interval: ns_to_timespec(old_interval_ns),
                 it_value: ns_to_timespec(old_remaining_ns),
             };
-            guest.memory().write_value(old_ptr, &old_spec)?;
+            guest.memory().write_plain(old_ptr, &old_spec)?;
         }
 
         detlog!(
@@ -1514,6 +2196,40 @@ impl<T: RecordOrReplay> Detcore<T> {
         Ok(0)
     }
 
+    /// The remaining time of POSIX timer `id` at the caller's time `now`, from
+    /// `remaining_ns`, the timer model's own answer: the scheduler's where it
+    /// keeps the timer's phase, and under record and its replay, for a timer
+    /// armed on the host clock, the time left on that clock at a recorded host
+    /// read, which replay serves from the recording. `unnotified` is the
+    /// host-clock arming of a timer with no notification signal
+    /// (`SIGEV_NONE`, `PosixTimers::unnotified_host_reading`), which the
+    /// scheduler never holds: its time left comes from the same kind of read,
+    /// as Linux's `common_timer_get` reads the timer's clock, and it never
+    /// fires, so no expiry of it is logged or replayed.
+    async fn posix_timer_remaining_ns<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        id: i32,
+        now: LogicalTime,
+        remaining_ns: u64,
+        unnotified: Option<crate::scheduler::timed_waiters::HostTimerReading>,
+    ) -> Result<u64, Error> {
+        if self.timed_waits_on_host_clock()
+            && let Some(host) = unnotified
+        {
+            return Ok(host.sigev_none_remaining_at(self.recorded_host_monotonic_ns(guest).await?));
+        }
+        let Some((remaining, _, host)) = posix_timer_readout(guest, id, now).await else {
+            return Ok(remaining_ns);
+        };
+        if self.timed_waits_on_host_clock()
+            && let Some(host) = host
+        {
+            return Ok(host.remaining_at(self.recorded_host_monotonic_ns(guest).await?));
+        }
+        Ok(remaining.map_or(remaining_ns, |remaining| remaining.as_nanos()))
+    }
+
     /// timer_gettime: report the time remaining until the next expiration and
     /// the reload interval, both computed from the virtual clock.
     pub async fn handle_timer_gettime<G: Guest<Self>>(
@@ -1524,21 +2240,19 @@ impl<T: RecordOrReplay> Detcore<T> {
         let id = call.timerid();
         let value_ptr = call.value().ok_or(Errno::EFAULT)?;
         let now = thread_observe_time(guest).await;
-        let cur = {
+        let (cur, unnotified) = {
             let timers = guest.thread_state().posix_timers.lock().unwrap();
-            timers.gettime(id, now)
+            (timers.gettime(id, now), timers.unnotified_host_reading(id))
         };
-        let (mut remaining_ns, interval_ns) = cur.ok_or(Errno::EINVAL)?;
-        // Where the scheduler coalesces timers, it knows whether this one
-        // waits for the dequeue of its signal (4262 design §5).
-        if let Some((Some(remaining), _)) = posix_timer_readout(guest, id, now).await {
-            remaining_ns = remaining.as_nanos();
-        }
+        let (remaining_ns, interval_ns) = cur.ok_or(Errno::EINVAL)?;
+        let remaining_ns = self
+            .posix_timer_remaining_ns(guest, id, now, remaining_ns, unnotified)
+            .await?;
         let spec = libc::itimerspec {
             it_interval: ns_to_timespec(interval_ns),
             it_value: ns_to_timespec(remaining_ns),
         };
-        guest.memory().write_value(value_ptr, &spec)?;
+        guest.memory().write_plain(value_ptr, &spec)?;
         Ok(0)
     }
 
@@ -1564,7 +2278,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         // caller's time, which is not observed here.
         Ok(posix_timer_readout(guest, id, LogicalTime::ZERO)
             .await
-            .map_or(0, |(_, overrun)| overrun as i64))
+            .map_or(0, |(_, overrun, _)| overrun as i64))
     }
 
     // AUTONOMOUS-BOT-IMPLEMENTED
@@ -1602,6 +2316,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                         value: 0,
                         deleted: true,
                     },
+                    None,
                 )
                 .await;
             }
@@ -1620,11 +2335,15 @@ impl<T: RecordOrReplay> Detcore<T> {
 /// The scheduler's remaining time (`None`: the caller's own answer stands)
 /// and overrun of the calling process's POSIX timer `id` at `now`, where it
 /// keeps them (`DiscardedSignalControl::TimerReadout`); `None` elsewhere.
-async fn posix_timer_readout<G: Guest<Detcore<T>>, T: RecordOrReplay>(
+async fn posix_timer_readout<G: Guest<Detcore<T>>, T: RunMode>(
     guest: &mut G,
     id: i32,
     now: LogicalTime,
-) -> Option<(Option<LogicalTime>, i32)> {
+) -> Option<(
+    Option<LogicalTime>,
+    i32,
+    Option<crate::scheduler::timed_waiters::HostTimerReading>,
+)> {
     use crate::scheduler::discarded_at_send::DiscardedSignalAnswer;
     use crate::scheduler::discarded_at_send::DiscardedSignalControl;
     if !crate::scheduler::discarded_at_send::records(guest.config()) {
@@ -1636,7 +2355,11 @@ async fn posix_timer_readout<G: Guest<Detcore<T>>, T: RecordOrReplay>(
     )
     .await
     {
-        DiscardedSignalAnswer::TimerReadout { remaining, overrun } => Some((remaining, overrun)),
+        DiscardedSignalAnswer::TimerReadout {
+            remaining,
+            overrun,
+            host,
+        } => Some((remaining, overrun, host)),
         _ => None,
     }
 }
@@ -1689,6 +2412,155 @@ mod tests {
         }
     }
 
+    /// The code a call returns when a signal stops the host clock read that
+    /// arms its wait, from the code Linux's call returns for a signal pending
+    /// as it starts to wait: never `ERESTART_RESTARTBLOCK`, whose restart
+    /// block would need the host deadline the read was to give, and never a
+    /// plain `EINTR`, which would end the call for a signal it ignores; each
+    /// becomes `ERESTARTNOHAND`, which a handler turns into `EINTR`. The other
+    /// restart codes are kept, so a priority-inheritance lock still restarts
+    /// after a handler. The futex rows are the codes `futex_host_deadline`
+    /// passes (`NonblockableSyscall::kernel_restart_errno`). Before the
+    /// mapping every row returned the backend's `ERESTARTSYS`, which
+    /// `SA_RESTART` restarts.
+    #[test]
+    fn an_interrupted_arming_read_ends_its_call_with_a_code_the_kernel_resolves_as_linux() {
+        use crate::syscalls::helpers::NonblockableSyscall;
+        for (linux, returned) in [
+            (Errno::ERESTART_RESTARTBLOCK, Errno::ERESTARTNOHAND),
+            (Errno::EINTR, Errno::ERESTARTNOHAND),
+            (Errno::ERESTARTNOHAND, Errno::ERESTARTNOHAND),
+            (Errno::ERESTARTNOINTR, Errno::ERESTARTNOINTR),
+            (Errno::ERESTARTSYS, Errno::ERESTARTSYS),
+        ] {
+            assert_eq!(interrupted_arming_errno(linux), returned, "{linux}");
+        }
+        let timed = |op: i32| {
+            reverie::syscalls::Futex::new()
+                .with_futex_op(op)
+                .with_timeout(reverie::syscalls::Addr::from_raw(0x1000))
+        };
+        for (op, name, returned) in [
+            (libc::FUTEX_WAIT, "FUTEX_WAIT", Errno::ERESTARTNOHAND),
+            (
+                libc::FUTEX_WAIT_BITSET,
+                "FUTEX_WAIT_BITSET",
+                Errno::ERESTARTNOHAND,
+            ),
+            (libc::FUTEX_LOCK_PI, "FUTEX_LOCK_PI", Errno::ERESTARTNOINTR),
+            (
+                libc::FUTEX_LOCK_PI2,
+                "FUTEX_LOCK_PI2",
+                Errno::ERESTARTNOINTR,
+            ),
+        ] {
+            assert_eq!(
+                interrupted_arming_errno(timed(op).kernel_restart_errno()),
+                returned,
+                "{name}"
+            );
+        }
+    }
+
+    /// Under `hermit record` with real time, the host deadline of an absolute
+    /// `CLOCK_REALTIME` POSIX timer arming is never early: when
+    /// `CLOCK_MONOTONIC` reaches it, `CLOCK_REALTIME` has reached the arming's
+    /// absolute expiration. Linux never fires such a timer before its
+    /// expiration on its own clock. Fake host clocks, realtime a fixed offset
+    /// ahead of monotonic, share one tick of 1 ms that passes at every read,
+    /// and the reads are made in the order `posix_timer_host_deadline_reads`
+    /// gives, as `Detcore::handle_timer_settime` makes them. Monotonic read
+    /// first and realtime second puts the deadline one tick early, so this
+    /// fails on that order; realtime read first puts it one tick late, which
+    /// Linux allows.
+    #[test]
+    fn absolute_realtime_posix_timer_host_deadline_is_never_early() {
+        use crate::tool_local::PosixTimerClock;
+        const TICK_NS: u64 = 1_000_000;
+        const REALTIME_AHEAD_NS: u64 = 1_700_000_000_000_000_000;
+        let mut monotonic: u64 = 5_000_000_000;
+        // Ten seconds ahead on the realtime clock.
+        let absolute = REALTIME_AHEAD_NS + monotonic + 10_000_000_000;
+        let mut readings = HostClockReadings::default();
+        for &read in posix_timer_host_deadline_reads(true, PosixTimerClock::Realtime) {
+            monotonic += TICK_NS;
+            let value = match read {
+                HostClock::Monotonic => monotonic,
+                HostClock::Realtime => monotonic + REALTIME_AHEAD_NS,
+            };
+            readings.set(read, value);
+        }
+        assert!(
+            readings.monotonic.is_some() && readings.realtime.is_some(),
+            "an absolute realtime arming reads both clocks: {readings:?}"
+        );
+        let host_deadline = posix_timer_host_deadline(true, absolute, readings)
+            .expect("an arming with a monotonic reading has a host deadline");
+        let realtime_at_host_deadline = host_deadline + REALTIME_AHEAD_NS;
+        assert!(
+            realtime_at_host_deadline >= absolute,
+            "the host deadline is {} ns early: CLOCK_REALTIME reads {realtime_at_host_deadline} \
+             when CLOCK_MONOTONIC reaches it, before the absolute expiration {absolute}",
+            absolute - realtime_at_host_deadline
+        );
+    }
+
+    /// `posix_timer_host_deadline` keeps the arithmetic each arming had
+    /// before the reads were split from it, and the other armings keep their
+    /// reads: one `CLOCK_MONOTONIC` read for a relative arming of either
+    /// clock and an absolute `CLOCK_MONOTONIC` one, none for a CPU-clock
+    /// timer. A relative arming adds its value to the monotonic reading; an
+    /// absolute arming without a realtime reading is its own deadline; one
+    /// with a realtime reading adds the time to its expiration from it, none
+    /// for an expiration already past; without a monotonic reading there is no
+    /// host deadline.
+    #[test]
+    fn posix_timer_host_deadline_arithmetic_per_arming() {
+        use crate::tool_local::PosixTimerClock;
+        let monotonic_only = &[HostClock::Monotonic][..];
+        for (absolute, clock) in [
+            (false, PosixTimerClock::Monotonic),
+            (false, PosixTimerClock::Realtime),
+            (true, PosixTimerClock::Monotonic),
+        ] {
+            assert_eq!(
+                posix_timer_host_deadline_reads(absolute, clock),
+                monotonic_only,
+                "absolute {absolute} {clock:?}"
+            );
+        }
+        for absolute in [false, true] {
+            assert!(posix_timer_host_deadline_reads(absolute, PosixTimerClock::Cpu).is_empty());
+        }
+        let monotonic = HostClockReadings {
+            monotonic: Some(7_000),
+            realtime: None,
+        };
+        let both = HostClockReadings {
+            realtime: Some(1_000_000),
+            ..monotonic
+        };
+        assert_eq!(
+            posix_timer_host_deadline(false, 500, monotonic),
+            Some(7_500)
+        );
+        assert_eq!(
+            posix_timer_host_deadline(true, 9_000, monotonic),
+            Some(9_000)
+        );
+        assert_eq!(
+            posix_timer_host_deadline(true, 1_002_000, both),
+            Some(9_000)
+        );
+        assert_eq!(posix_timer_host_deadline(true, 999_000, both), Some(7_000));
+        for absolute in [false, true] {
+            assert_eq!(
+                posix_timer_host_deadline(absolute, 500, HostClockReadings::default()),
+                None
+            );
+        }
+    }
+
     /// An absolute CPU-clock deadline waits for the CPU time still to come,
     /// and none once the clock has passed it.
     #[test]
@@ -1738,6 +2610,25 @@ mod tests {
         assert_eq!(tx.tick, 10_000);
         assert_eq!(tx.time.tv_sec, 123);
         assert_eq!(tx.time.tv_usec, 456_789);
+        assert!(
+            tx.padding_is_zero(),
+            "the guest receives zero padding, not stale bytes"
+        );
+    }
+
+    #[test]
+    fn a_sleep_interrupted_at_or_after_its_deadline_is_complete() {
+        let target = LogicalTime::from_nanos(1_000);
+
+        assert!(!sleep_completed_by_deadline(
+            target,
+            LogicalTime::from_nanos(750)
+        ));
+        assert!(sleep_completed_by_deadline(target, target));
+        assert!(sleep_completed_by_deadline(
+            target,
+            LogicalTime::from_nanos(1_250)
+        ));
     }
 
     #[test]
@@ -1781,7 +2672,7 @@ mod tests {
                 tv_usec: 8,
             }));
             let tv_addr = tv as *mut Timeval as usize;
-            let mut guest = InjectGuest::<NoopTool>::new(Ok(0));
+            let mut guest = InjectGuest::<crate::SeededMode>::new(Ok(0));
             let virtual_tv = Timeval {
                 tv_sec: 1,
                 tv_usec: 2,
@@ -2064,13 +2955,13 @@ mod sleep_request_tests {
     /// from (`thread_observe_time`), answered with `now()`.
     struct ClockReader {
         config: Config,
-        thread: ThreadState<()>,
+        thread: ThreadState<crate::SeededMode>,
     }
 
     impl ClockReader {
         fn new() -> Self {
             let config = Config::default();
-            let mut thread = ThreadState::new(THREAD, &config, ());
+            let mut thread = ThreadState::<crate::SeededMode>::new(THREAD, &config, ());
             thread.detpid = Some(THREAD);
             Self { config, thread }
         }
@@ -2136,10 +3027,10 @@ mod sleep_request_tests {
         fn memory(&self) -> Self::Memory {
             panic!("building a sleep request must not read guest memory")
         }
-        fn thread_state(&self) -> &ThreadState<()> {
+        fn thread_state(&self) -> &ThreadState<crate::SeededMode> {
             &self.thread
         }
-        fn thread_state_mut(&mut self) -> &mut ThreadState<()> {
+        fn thread_state_mut(&mut self) -> &mut ThreadState<crate::SeededMode> {
             &mut self.thread
         }
         async fn regs(&mut self) -> libc::user_regs_struct {

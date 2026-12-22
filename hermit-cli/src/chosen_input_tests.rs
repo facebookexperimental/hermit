@@ -86,27 +86,55 @@ fn binary_chosen_wrappers_and_raw_typed_spawns_refuse_before_target_start() {
         .unwrap();
     runtime.block_on(async move {
         match route.as_str() {
-            "record-wrapper" => { let _ = hermit_record::spawn_tracer(guest(), config).await; }
-            "replay-wrapper" => { let _ = hermit_replay::spawn_tracer(guest(), config, None, false).await; }
+            "record-wrapper" => {
+                let _ = hermit_record::spawn_tracer(guest(), config).await;
+            }
+            "replay-wrapper" => {
+                let _ = hermit_replay::spawn_tracer(guest(), config, None, false).await;
+            }
             "record-raw" => {
-                let _ = reverie_ptrace::TracerBuilder::<detcore::Detcore<hermit_record::Recorder>>::new(guest())
-                    .config(config).spawn().await;
+                let _ = reverie_ptrace::TracerBuilder::<
+                    detcore::Detcore<detcore::SeededMode<hermit_record::Recorder>>,
+                >::new(guest())
+                .config(config)
+                .spawn()
+                .await;
             }
             "replay-raw" => {
-                let _ = reverie_ptrace::TracerBuilder::<detcore::Detcore<hermit_replay::Replayer>>::new(guest())
-                    .config(config).spawn().await;
+                let _ = reverie_ptrace::TracerBuilder::<
+                    detcore::Detcore<detcore::SeededMode<hermit_replay::Replayer>>,
+                >::new(guest())
+                .config(config)
+                .spawn()
+                .await;
             }
             "record-closure" => {
                 let marker = std::env::var_os(MARKER).unwrap();
-                let _ = reverie_ptrace::spawn_fn_with_config::<detcore::Detcore<hermit_record::Recorder>, _>(
-                    move || { std::fs::write(marker, b"started").unwrap(); }, config, true,
-                ).await;
+                let _ = reverie_ptrace::spawn_fn_with_config::<
+                    detcore::Detcore<detcore::SeededMode<hermit_record::Recorder>>,
+                    _,
+                >(
+                    move || {
+                        std::fs::write(marker, b"started").unwrap();
+                    },
+                    config,
+                    true,
+                )
+                .await;
             }
             "replay-closure" => {
                 let marker = std::env::var_os(MARKER).unwrap();
-                let _ = reverie_ptrace::spawn_fn_with_config::<detcore::Detcore<hermit_replay::Replayer>, _>(
-                    move || { std::fs::write(marker, b"started").unwrap(); }, config, true,
-                ).await;
+                let _ = reverie_ptrace::spawn_fn_with_config::<
+                    detcore::Detcore<detcore::SeededMode<hermit_replay::Replayer>>,
+                    _,
+                >(
+                    move || {
+                        std::fs::write(marker, b"started").unwrap();
+                    },
+                    config,
+                    true,
+                )
+                .await;
             }
             _ => panic!("unknown route {route}"),
         }
@@ -412,5 +440,43 @@ async fn authentic_legacy_chosen_json_is_refused_by_both_library_dispatches() {
             "{route}: legacy replay executed its target"
         );
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+}
+
+/// A configuration that is not a replay configuration (run, record, or
+/// replaying without record/replay) is refused by `hermit_replay::spawn_tracer`,
+/// typed, before the guest starts: the guest would write its marker. It lives
+/// here, beside this module's other `hermit_replay::spawn_tracer` calls, so the
+/// replay tool's Detcore instantiation is linked into this test binary only.
+#[test]
+fn spawn_tracer_refuses_a_configuration_that_is_not_a_replay_configuration() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for (recordreplay_modes, replaying) in [(false, false), (true, false), (false, true)] {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("guest-started");
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "printf started > \"$1\"", "marker"]);
+        command.arg(&marker);
+        let config = detcore::Config {
+            recordreplay_modes,
+            replaying,
+            ..detcore::Config::default()
+        };
+        let refused =
+            match runtime.block_on(hermit_replay::spawn_tracer(command, config, None, false)) {
+                Ok(_) => panic!("a non-replay configuration was admitted"),
+                Err(refused) => refused,
+            };
+        let reverie::Error::Tool(inner) = &refused else {
+            panic!("not the typed refusal: {refused:?}");
+        };
+        assert!(
+            inner.is::<detcore::ReplayConfigurationRefusal>(),
+            "({recordreplay_modes}, {replaying}): {inner:#}"
+        );
+        assert!(!marker.exists(), "the refused guest started");
     }
 }

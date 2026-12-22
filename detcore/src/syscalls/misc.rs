@@ -33,7 +33,7 @@ use crate::random::splitmix64;
 #[cfg(test)]
 use crate::random::validate_getrandom_flags;
 use crate::random::write_random_chunk;
-use crate::record_or_replay::RecordOrReplay;
+use crate::run_mode::RunMode;
 use crate::scheduler::HostTimedSignalScope;
 use crate::tool_global::SigalrmControl;
 use crate::tool_global::child_subreaper;
@@ -45,6 +45,7 @@ use crate::tool_global::set_child_subreaper;
 use crate::tool_global::set_process_group;
 use crate::tool_local::Detcore;
 use crate::types::DetPid;
+use crate::r#unsafe::GuestCopies;
 
 #[cfg(target_arch = "x86_64")]
 const ARCH_GET_XCOMP_SUPP: libc::c_int = 0x1021;
@@ -253,15 +254,17 @@ fn is_supported_prctl_option(option: libc::c_int) -> bool {
             // TODO-HUMAN-REVIEW(PR-1125): Review KVM capability-control prctl forwarding.
             //
             // PR_CAPBSET_DROP and PR_CAP_AMBIENT change and read the calling
-            // thread's capability bounding and ambient sets. They reach the
-            // kernel on every backend (the host's, or KVM's provider), as
-            // PR_CAPBSET_READ and capget already do, so each backend answers as
-            // native Linux does for the same credentials: a drop or a raise
-            // the caller is not entitled to fails with EPERM, an unknown
-            // capability with EINVAL. The result is a function of the
-            // container's initial credentials and the guest's own earlier
-            // calls. They used to reach the kernel on KVM only, and fail with
-            // ENOSYS everywhere else.
+            // thread's capability bounding and ambient sets. The cases
+            // Linux decides from the arguments and the caller's effective
+            // set are Detcore's, in `handle_prctl` (the whole ambient
+            // validation, and a bounding drop's `CAP_SETPCAP` `EPERM`
+            // before its range `EINVAL`); what reaches the kernel here is
+            // the state change itself and its set answers, which each
+            // backend makes as native Linux does for the same credentials.
+            // The result is a function of the container's initial
+            // credentials and the guest's own earlier calls. They used to
+            // reach the kernel on KVM only, and fail with ENOSYS
+            // everywhere else.
             | libc::PR_CAPBSET_DROP
             | libc::PR_CAP_AMBIENT
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -459,7 +462,7 @@ fn fill_canonical_random_iovecs(
     Ok(written)
 }
 
-impl<T: RecordOrReplay> Detcore<T> {
+impl<T: RunMode> Detcore<T> {
     /// Validates seccomp capability probes without installing guest filters.
     // TODO-HUMAN-REVIEW(PR-874): Review deterministic seccomp probe validation.
     pub async fn handle_seccomp<G: Guest<Self>>(
@@ -613,9 +616,58 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         call: syscalls::Prctl,
     ) -> Result<i64, Error> {
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(D133765134): Review the prctl capability
+        // argument validation.
+        // `PR_CAPBSET_DROP` in Linux's order (`cap_prctl_drop`,
+        // security/commoncap.c:1264-1267 in v6.17): the `CAP_SETPCAP`
+        // `EPERM` before the range `EINVAL` (`capbset_drop_refusal`).
+        // That order needs the caller's effective set, read back
+        // through an injected `capget`, which bypasses the recorded
+        // event stream; replay re-reads the replay tracee's set, as
+        // the clone/chroot gates do. A failed capability read returns
+        // its error as it is; `Ok(None)`, where nothing could be read,
+        // defers the whole call to the provider below, as before.
+        // A privileged valid drop likewise proceeds to the provider,
+        // which makes the bounding-set change.
+        if call.option() == libc::PR_CAPBSET_DROP
+            && let Some(effective) = Self::inject_effective_capabilities(guest).await?
+            && let Some(errno) =
+                crate::syscall_classification::capbset_drop_refusal(effective, call.arg2())
+        {
+            return Err(errno.into());
+        }
         match call.option() {
+            // AUTONOMOUS-BOT-IMPLEMENTED
+            // TODO-HUMAN-REVIEW(D133765134): Review the prctl capability
+            // argument validation.
+            // Linux validates the capability at full width first
+            // (`cap_valid`, security/commoncap.c:1298-1301 in v6.17): a
+            // value above `CAP_LAST_CAP` (40), including one that only
+            // truncates to a valid capability, is `EINVAL`.
+            libc::PR_CAPBSET_READ
+                if !crate::syscall_classification::capability_arg_valid(call.arg2()) =>
+            {
+                Err(Errno::EINVAL.into())
+            }
             // The capability bounding set is fixed by the container launch policy.
             libc::PR_CAPBSET_READ => Ok(self.record_or_replay(guest, call).await?),
+            // The whole ambient validation precedes any set answer:
+            // CLEAR_ALL's unused arguments, an invalid capability at
+            // full width or a nonzero arg4/arg5 for every other
+            // sub-operation, and an unknown sub-operation are `EINVAL`
+            // (security/commoncap.c:1390-1392, 1401-1402 and 1404-1408
+            // in v6.17).
+            libc::PR_CAP_AMBIENT
+                if crate::syscall_classification::ambient_prctl_einval(
+                    call.arg2(),
+                    call.arg3(),
+                    call.arg4(),
+                    call.arg5(),
+                ) =>
+            {
+                Err(Errno::EINVAL.into())
+            }
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(PR-2150): Timer slack is shared with the
             // virtual `/proc/<tid>/timerslack_ns` channel.  Never pass either
@@ -850,6 +902,25 @@ impl<T: RecordOrReplay> Detcore<T> {
                 }
                 Ok(result)
             }
+            // AUTONOMOUS-BOT-IMPLEMENTED
+            // TODO-HUMAN-REVIEW(D133876930): modeled PR_SET_DUMPABLE state.
+            // The kernel call still decides validity and takes effect;
+            // Detcore also records the caller's per-process dumpability
+            // (`SUID_DUMP_USER` is exactly `1`), which the
+            // `pidfd_getfd` access decision reads instead of assuming
+            // every guest task stays dumpable.
+            libc::PR_SET_DUMPABLE => {
+                let result = self.passthrough(guest, call.into()).await?;
+                let process = guest
+                    .thread_state()
+                    .detpid
+                    .unwrap_or(guest.thread_state().dettid);
+                crate::tool_global::set_task_dumpable(
+                    DetPid::from_raw(process.as_raw()),
+                    call.arg2() == 1,
+                );
+                Ok(result)
+            }
             option if is_supported_prctl_option(option) => {
                 self.passthrough(guest, call.into()).await
             }
@@ -984,7 +1055,7 @@ impl<T: RecordOrReplay> Detcore<T> {
     ) -> Result<i64, Error> {
         let ret = self.record_or_replay(guest, call).await?;
         if let Some(buf) = call.buf() {
-            let mut un = guest.memory().read_value(buf)?;
+            let mut un = guest.memory().read_plain(buf)?;
             let kernel = crate::machine::MachineDescription::of(guest.config()).kernel;
 
             if !guest.config().has_uts_namespace {
@@ -998,7 +1069,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             un.sysname = from_str(&kernel.sysname);
             un.release = from_str(&kernel.release);
             un.version = from_str(&kernel.version());
-            guest.memory().write_value(buf, &un)?;
+            guest.memory().write_plain(buf, &un)?;
         }
 
         Ok(ret)
@@ -1395,6 +1466,8 @@ mod tests {
         assert_eq!(unsafe { libc::munmap(base as *mut _, 2 * page) }, 0);
     }
 
+    use reverie::syscalls::RemoteIoVec;
+
     use super::*;
 
     /// D28a: on an in-guest run's default route Detcore holds 0 and every
@@ -1569,7 +1642,7 @@ mod tests {
         struct MirrorGuest<'a> {
             config: &'a Config,
             global: &'a GlobalState,
-            thread: crate::ThreadState<()>,
+            thread: crate::ThreadState<crate::SeededMode>,
             sender: Tid,
             answer: Result<i64, Errno>,
             refusal: Option<reverie::UnsupportedOperation>,
@@ -1633,10 +1706,10 @@ mod tests {
             fn memory(&self) -> Self::Memory {
                 reverie::syscalls::LocalMemory::new()
             }
-            fn thread_state(&self) -> &crate::ThreadState<()> {
+            fn thread_state(&self) -> &crate::ThreadState<crate::SeededMode> {
                 &self.thread
             }
-            fn thread_state_mut(&mut self) -> &mut crate::ThreadState<()> {
+            fn thread_state_mut(&mut self) -> &mut crate::ThreadState<crate::SeededMode> {
                 &mut self.thread
             }
             async fn regs(&mut self) -> libc::user_regs_struct {
@@ -1701,7 +1774,7 @@ mod tests {
                 };
                 let global = GlobalState::init_global_state(&config).await;
                 let tool = Detcore::new(Tid::from_raw(process.as_raw()), &config);
-                let mut thread = crate::ThreadState::new(process, &config, ());
+                let mut thread = crate::ThreadState::<crate::SeededMode>::new(process, &config, ());
                 thread.detpid = Some(process);
                 let mut guest = MirrorGuest {
                     config: &config,
@@ -1764,7 +1837,7 @@ mod tests {
             let config = Config::default();
             let global = GlobalState::init_global_state(&config).await;
             let tool = Detcore::new(Tid::from_raw(process.as_raw()), &config);
-            let mut thread = crate::ThreadState::new(process, &config, ());
+            let mut thread = crate::ThreadState::<crate::SeededMode>::new(process, &config, ());
             thread.detpid = Some(process);
             thread.nested_pid_namespace = true;
             let mut guest = MirrorGuest {
@@ -1784,10 +1857,9 @@ mod tests {
                 matches!(result, Err(Error::Errno(Errno::ENOSYS))),
                 "{result:?}"
             );
-            crate::syscalls::helpers::fail_on_tool_decided_injection::<
-                crate::record_or_replay::NoopTool,
-                _,
-            >(&mut guest, sysno);
+            crate::syscalls::helpers::fail_on_tool_decided_injection::<crate::SeededMode, _>(
+                &mut guest, sysno,
+            );
         }
     }
 
@@ -1808,17 +1880,35 @@ mod tests {
     }
 
     impl MemoryAccess for ScatterMemory {
+        const NUMERIC_VECTORED: bool = true;
+
         fn read_vectored(
             &self,
-            _: &[std::io::IoSlice],
+            read_from: &[std::io::IoSlice],
+            write_to: &mut [std::io::IoSliceMut],
+        ) -> Result<usize, Errno> {
+            reverie::syscalls::read_vectored_by_number(self, read_from, write_to)
+        }
+
+        fn write_vectored(
+            &mut self,
+            read_from: &[std::io::IoSlice],
+            write_to: &mut [std::io::IoSliceMut],
+        ) -> Result<usize, Errno> {
+            reverie::syscalls::write_vectored_by_number(self, read_from, write_to)
+        }
+
+        fn read_remote_vectored(
+            &self,
+            _: &[RemoteIoVec],
             _: &mut [std::io::IoSliceMut],
         ) -> Result<usize, Errno> {
             panic!("canonical scatter must not read guest bytes")
         }
-        fn write_vectored(
+        fn write_remote_vectored(
             &mut self,
             _: &[std::io::IoSlice],
-            _: &mut [std::io::IoSliceMut],
+            _: &[RemoteIoVec],
         ) -> Result<usize, Errno> {
             panic!("canonical scatter must use the user-access capability")
         }
@@ -2202,18 +2292,15 @@ mod tests {
     #[test]
     fn process_madvise_is_rejected_deterministically() {
         assert!(matches!(
-            Detcore::<crate::record_or_replay::NoopTool>::handle_process_madvise(
-                (-10_000_i32) as usize,
-                0
-            ),
+            Detcore::<crate::SeededMode>::handle_process_madvise((-10_000_i32) as usize, 0),
             Err(Error::Errno(Errno::EBADF))
         ));
         assert!(matches!(
-            Detcore::<crate::record_or_replay::NoopTool>::handle_process_madvise(3, 1),
+            Detcore::<crate::SeededMode>::handle_process_madvise(3, 1),
             Err(Error::Errno(Errno::EINVAL))
         ));
         assert!(matches!(
-            Detcore::<crate::record_or_replay::NoopTool>::handle_process_madvise(3, 0),
+            Detcore::<crate::SeededMode>::handle_process_madvise(3, 0),
             Err(Error::Errno(Errno::EPERM))
         ));
     }

@@ -831,6 +831,89 @@ backend; the others refuse them), and conflict with an explicit
 nanoseconds (one RCB at the default clock multiplier), and MIN no larger than
 MAX.
 
+#### Choice points for an external controller (experimental)
+
+Under `--chaos`, Detcore draws a thread's timeslice length, a thread's
+priority at a redraw, and a new thread's or process's starting priority
+(a vfork child's included) from its seeded streams. Each of these draws is a
+*choice point*, which an external search tool, such as a fuzzer, can answer
+instead:
+
+```bash
+hermit run --chaos --sched-seed=0 --choice-tape=tape.bin --choice-record=choices.jsonl -- PROGRAM
+hermit run --chaos --sched-seed=0 --choice-controller=/path/to/socket -- PROGRAM
+```
+
+- `--choice-tape FILE` answers from a byte tape, one byte per choice in run
+  order. Byte 0, or the end of the tape, takes the value the seeded run would
+  use, so an empty tape is the ordinary `--chaos --sched-seed` run. A slice
+  byte `b` picks the mean slice times 2^((b-128)/16), rounded half up and
+  computed in fixed point, so it is the same on every host, and no longer than
+  2^32-1 RCBs (about 43 virtual seconds) or the seeded slice, whichever is
+  longer; a priority byte spreads 255 levels over the priority range. A fuzzer
+  can mutate the tape like any other input.
+- `--choice-controller SOCKET` connects to a controller listening on a Unix
+  stream socket, sends one JSON line per choice point, and reads one line per
+  answer: `{"i":N,"v":V}`, `{"i":N,"default":true}` or
+  `{"i":N,"refuse":"reason"}`, exactly one of the three. A refusal, and any
+  other reply (two answers in one, a key given twice, a wrong type, another
+  index, a value outside `[lo, hi]`, any other key, such as a `"capture"`
+  command, which is named), stops the run as a policy refusal
+  (exit 122, `class=policy-refusal`), names the choice on stderr
+  (`HERMIT_CHOICE_REFUSED: choice N: ...`) and ends the record with the refused
+  request and its `"refused"` reason, which locates the first divergence of a
+  replay to one choice. Hermit announces each choice point just before
+  drawing it. A draw without its announcement, a draw other than the one
+  announced, or an announcement with no draw after it is a fault of Hermit's
+  own, not a finding about the controller or the program: it stops the run as
+  an internal failure (exit 125, with `HERMIT_INTERNAL_FAILURE
+  class=choice-internal choice N: internal: ...` on stderr and then
+  `HERMIT_INTERNAL_FAILURE class=container-child-exit status=Exited(125)
+  cause=choice-internal`). A fault at a draw is recorded like a refusal, its
+  `"refused"` reason starting with `internal:`. An announcement with no draw
+  has no request to record, so it is named on stderr only; one is caught at
+  the next announcement, or when a run that finished ends its choices. Report
+  any of these as a Hermit bug.
+- `--choice-record FILE` writes every choice request and the answer used, one
+  JSON line each. Under `--verify` the file holds the choices of the last of
+  the two runs.
+
+Every request line is
+`{"schema":1,"i":N,"kind":K,"lo":L,"hi":H,"default":D,"scale":S,"ctx":{"dtid":T,"thread_rcbs":R,"site":W}}`.
+`kind` is `sched.slice` (RCBs) or `sched.priority`, and `default` is the value
+the seeded run would use. `site` names the draw: `chaos_slice`, `priority` (a
+redraw), `child_priority` (a new thread or process) or `vfork_child_priority`;
+`dtid` is the thread that drew, which for a child's starting priority is its
+parent. A record line adds `"v":V`. The same tape or the same controller
+answers give the same run; the run stays deterministic and can be verified at
+L2 (`--verify --verify-strict`). Hermit waits for a controller's answer without
+a deadline, so bound the run from outside.
+
+To reproduce a run, keep a record of its choices. A tape run is reproduced by
+its command line and its tape. A controller run is only as reproducible as the
+controller, unless you keep one of two records: run with `--choice-record`
+and answer a rerun from it (a controller that replies to request `i` with the
+record's `"v"`), or run with `--record-preemptions-to FILE` and rerun with
+`--replay-preemptions-from FILE` and no choice options. The run manifest does
+neither: it names the controller's socket path, not its answers, so `hermit
+run --from` does not reproduce a controller run.
+
+Timeslice choices need a slice bound: the preemption timer's maximum or a
+cooperative `--target-timeslice`. With `--target-timeslice` alone, each slice
+is still drawn, and is a choice, but it ends where the guest next returns
+control (a syscall, a signal, a timer event, a trapped `rdtsc` or `cpuid`)
+after its drawn length. Without either bound (no usable performance counters, or
+`--max-timeslice=disabled`, and no `--target-timeslice`) the run has priority
+choices only, and Hermit warns so by name.
+
+Not every chaos draw is a choice point yet: the wake thresholds of
+`--chaos-timed-wait-spread`, the per-thread mean of `--chaos-timeslice-range`
+and `--chaos-instruction-offset` still come from the seed alone. The options
+need `--chaos`, and conflict with each other, with `--replay-preemptions-from`
+and `--replay-schedule-from`, and with `--chaos-target-races` (which sets a new
+thread's priority itself). They have been tested on the ptrace backend, and the
+other backends refuse them.
+
 ### Verify Mode
 
 Verification is an option to `run`, not a separate top-level command:
@@ -1058,6 +1141,77 @@ configuration from `hermit run`, so a seed that fails under
 Replay depends on the captured data and compatible Hermit behavior. Keep the
 recording directory intact and prefer the same Hermit revision for recording
 and replay.
+
+### Auditable Runs
+
+`hermit run --audit=DIR` records a strict image run as a step that anyone
+holding the record can rerun and check:
+
+```bash
+hermit run --audit=record --image=oci-dir:./image --cpu-profile=x86-64-v2 -- /bin/tool input
+hermit reproduce record
+```
+
+An audited run needs `--image`, runs on the ptrace backend and implies
+`--strict`. Every input must come from the command line, so name the CPU
+profile; without `--epoch` the clock starts at 2026-01-01T00:00:00Z. The
+guest gets an empty writable `/outbox`, whose files the record keeps; the
+rest of what it can write (its `/tmp`, tmpfs mounts) is listed by digest. The
+record directory holds:
+
+- `step.json`: the options and the command as given, the image's content
+  identity, the guest environment, the Hermit binary's SHA-256 and the
+  result. It holds no host
+  path, so two people running one step write the same file, and its SHA-256
+  is the step ID. `--env` values are written into it.
+- `listing.json`: every path the guest could write, with its kind, mode,
+  owner, size, digest and extended attributes (`user.*`, POSIX ACLs, file
+  capabilities). Its SHA-256 is in `step.json`.
+- `execution.json`: this execution's start time, host capabilities, Hermit
+  path and where the image was.
+- `objects/sha256/`: stdout, stderr and the kept files.
+
+An audited run binds its image once, when it first reads it: the content
+identity, and the config (`Entrypoint`, `Cmd`, `Env`, `WorkingDir`) of that
+same content. The guest's command, environment and working directory come
+from that config, and every tree the run materializes must have that content.
+An image that changes during the run is refused (exit 122) and nothing is
+recorded. The command in `step.json` is the command as given, as
+`--save-config` writes it: the image's `Entrypoint` and `Cmd` apply to it
+once when the step runs, and once again when it is reproduced.
+
+`hermit reproduce DIR` refuses (exit 122), before running anything, a record
+whose files were changed or are not regular files and directories of its own
+(a symbolic link, a FIFO, a `reproductions` link), a different Hermit binary,
+a host without CPUID faulting or an exact branch counter where the recording
+host had them, and an image whose content is not the recorded image's
+(`--image` names where to find it). It then reruns the step into
+`DIR/reproductions/N` and prints `REPRODUCED` (exit 0), or `DIFFERENT` with
+the first difference (exit 1).
+
+The rerun is `hermit run --audit` with the internal option
+`--audit-expect-image=IDENTITY` (hidden from `--help`; only
+`hermit reproduce` passes it): IDENTITY is the record's image, as
+`step.json` writes it. The rerun resolves the image at the locator again and
+refuses (exit 122), naming both identities, content other than IDENTITY,
+before it reads the image's config, materializes the image or starts the
+guest. So an image that
+changes between the check and the rerun is refused, never run. The option is
+valid only with `--audit` and is never recorded.
+
+Options that would let an unrecorded host input reach the guest (`--bind`,
+`--tmp`, `--network=host`, a piped stdin, ...) are refused by name.
+
+A plain image run isn't audited, but its trace and schedule sinks are still
+host files: `--record-access-trace-to` and `--record-preemptions-to` are
+opened on the host at the paths given, before the image replaces the root,
+so a sink under the host's `/tmp` lands there whatever `TMPDIR` says (the
+guest's `/tmp` is the container's own). Because those sinks count exact
+branches, the cases that exercise them need the PMU timer, and validation
+runs them in its PMU node rather than on hosts without a counter. To check
+the audited configuration at L2, add `--verify --verify-strict
+--verify-json FILE`: the verify pair runs on the audited image tree with its
+`/outbox`, and no record is written.
 
 ### Analyze Mode
 
@@ -1405,6 +1559,7 @@ that their order decides the failure.
 | `--chaos-timeslice-draw=run` | Discovery mode: draws the run's `--max-timeslice` once from the range (without one, the recommended 1000..200000000), from the scheduler seed. Fine draws make runs much slower. |
 | `--chaos-timeslice-draw=slice` | The default draw: each slice's mean from `--chaos-timeslice-range`, which it needs; what a range alone does. |
 | `--chaos-timed-wait-spread=R` | Ends each sleep and futex timeout after its duration times a seeded factor in `[1/R, R)` (R at most 1000), never before its deadline on the guest's clock. |
+| `--chaos-passover-bound=N` | With `--chaos`, how many slice ends may pass a runnable thread over before the thread that keeps winning moves behind it (default 2, at least 1). At the default some races are effectively unfindable however many seeds are swept (measured on the ptrace backend at this revision, finite sweeps, reproducible with the `tests/chaos` lock_granularity and order_violation guests under chaos-stress at these bounds: the lock-granularity lost update 0/1000 seeds at 2, 0/300 at 8, 17/300 at 16; the order race about 1.5% of seeds at 4 and 12-14% at 8), so pass a larger bound (8 or 16 in those measurements) when hunting races. The wait grows linearly with N: a very large bound can hold a waiter back for a very long run. No effect without timer preemption, under any non-default scheduling heuristic (random or connectbind), under a preemption replay, or while a schedule replay dictates turns. `hermit record start --chaos` cannot take a bound (recordings schedule at the historical 2); capture a widened run with `hermit run --record-preemptions-to` instead. |
 
 A thread that polls with timed waits shorter than a scheduler turn's charge
 (`--scheduler-turn-cost`) would otherwise burn a full charge of virtual time
@@ -1431,6 +1586,25 @@ workloads such as virtual machines that need real host parallelism. It removes
 Hermit's strongest control over thread interleavings. Results may still benefit
 from virtualized time and randomness, but the guest schedule is no longer
 fully deterministic.
+
+In a run with `--no-sequentialize-threads` (or `--strace-only`, which lowers to
+it) Hermit does not issue a guest's `clone3` from copies of its arguments in
+guest memory, since a thread of the guest could rewrite the copies while the
+call runs and put the old bytes back before it returns. It answers `ENOSYS`, as
+a kernel before Linux 5.3 does, to a `clone3` that it would have issued that
+way, and says so once per run at warn level. glibc 2.34 and later call `clone`
+when `clone3` answers `ENOSYS`, so `pthread_create` works as it does natively;
+a program that calls `clone3` itself and has no fallback sees `ENOSYS` in these
+modes. Two kinds of call are handled as in the default mode: a call that Hermit
+answers or refuses itself from its one read of the arguments, before it stages
+anything (a size that Linux refuses, an argument struct or `set_tid` array that
+Hermit cannot read although Linux might, an ID that the run has already used,
+and the shape, flag and exit-signal errors that Hermit recognizes itself), and,
+in a run that chooses the guest's IDs (`--no-namespace`) on the ptrace backend,
+a call planned for a chosen ID, which is issued from a sealed page of Hermit's
+own that the guest cannot write, unless the page cannot hold it (the other calls
+of such a run are answered `ENOSYS` as above). The default mode issues the same
+calls as before.
 
 With the default `none` scheduling heuristic, runnable threads at the same
 priority are selected in deterministic round-robin order. A thread is placed at
@@ -1601,6 +1775,7 @@ tmpfs), with the capability, or with the overlay.
 | `--cpu-profile PROFILE` | `auto` (the default) gives the guest x86-64-v3 where the run and host qualify and x86-64-v2 elsewhere; `x86-64-v2`, `x86-64-v2-legacy` (the pre-psABI table a pre-split document reruns on; cannot be recorded) and `x86-64-v3` name one profile on every host; see below. |
 | `--cpu-profile host-no-rdrand` | Intercepts CPUID and returns host features with hardware randomness and unvirtualized timing features hidden; ptrace only, with CPUID faulting required. |
 | `--virtual-cpus=N` | Tells the guest it has N CPUs (1 to 128) instead of one, so thread pools start N workers; see below. |
+| `--kernel-release=RELEASE` | Presents a kernel with that release instead of the fixed 5.2.0, in `uname` and procfs alike; see below. |
 
 Disabling a virtualization feature introduces a host-dependent input. Do it to
 diagnose compatibility problems, not when asserting full reproducibility.
@@ -1634,6 +1809,33 @@ More CPUs can change more than the pool size. Some runtimes spin-wait
 instead of sleeping when they see more than one CPU: OpenMP's spin count, Go's
 scheduler, adaptive mutexes. Under serialized threads such a spin ends only at
 a preemption, so a run can be slower than with one CPU.
+
+#### The kernel release
+
+A guest normally sees kernel 5.2.0, whatever the host runs.
+`--kernel-release=6.8.0` presents a different one, which is how you find a
+build that embeds `uname -r` or gates behaviour on it: run the build under
+two releases and compare the outputs. The places Hermit serves the release
+from all name the configured one, because they derive from one description:
+`uname`, `/proc/version`, `/proc/sys/kernel/osrelease` and the boot image on
+`/proc/cmdline`. The version string's date stays at the epoch, so the release
+and the clock vary independently.
+
+Hermit doesn't check that Linux ever shipped the release you name. It does
+refuse a release longer than 64 bytes, since `uname`'s field holds no more
+and a longer value would make `uname` and procfs disagree, and it refuses
+anything outside the letters, digits and . _ + - ~ that Linux releases use. A genuinely old release may make glibc's
+ABI-tag check refuse libraries the guest loads. That refusal is what the
+kernel you named would do, so Hermit leaves it alone. Detcore overwrites the
+release, so the `UNAME26` personality doesn't apply.
+
+Only the ptrace backend takes the option. `--namespace-only` runs no Detcore,
+the other backends have no test that varies the release, and `hermit record`
+doesn't offer it, so a recording presents the fixed release. Replaying a
+preemption record under another release isn't refused yet: the schedule
+stays the recorded one while the guest sees the release you named, which
+can be a useful experiment and can also confuse one, so the record's
+release isn't checked for you.
 
 #### The x86-64-v3 CPU profile
 
@@ -1722,8 +1924,9 @@ With XSAVE, a guest can read processor state the host kernel saves and
 restores at moments Hermit does not control. So v3 is offered only where that
 is checked. `hermit host-capabilities --cpu-profile x86-64-v3` runs the check on
 its own and prints QUALIFIED, or REFUSED with the reason. Adding `--json`
-instead prints one schema-1 verdict object (`profile`, `qualified`,
-`refusal`, and on a qualified v3 verdict the `probe` report), with the
+instead prints one schema-2 verdict object (`profile`, `qualified`,
+`hypervisor`, `refusal`, and on a qualified v3 verdict the `probe`
+report), with the
 same exit status, for consumers that should not parse the prose form.
 For `--cpu-profile auto --json`, `qualified` says whether this host
 qualifies for x86-64-v3, not which profile an auto run presents. A v3
@@ -1843,7 +2046,35 @@ mode a target must exist too, except one under guest `/tmp` (created in the
 private `/tmp`), one under an earlier `--mount` or `--bind` of the same run,
 and — for `--bind` only — `/dev/shm` itself or, when the guest's `/dev/shm`
 is Hermit's private one, a target below it. With `--image`, targets are
-paths inside the image rootfs instead. An invalid bind is an
+paths inside the image rootfs instead. Every mount at `/` is refused, a bind
+of `/` itself included: Hermit does not enter a mount made at `/`, so the
+guest would keep the current root, and only a path that climbs through `/`
+with `..` would reach the mount. `hermit run` and `hermit record start`
+refuse such a mount by name before the guest starts. One case is decided
+later: when `hermit run` has a target under `/tmp` and no `--tmp`, it judges
+the mounts placed in the guest's private `/tmp` directory only once it has
+made that directory (and the whole plan then, when such a target holds a
+`..`), because such a target is placed in that directory and a `..` there
+climbs from where the directory really is. That refusal comes after standard
+input is reserved (with `--verify`, after standard input is read to its end)
+and after the guest program is looked up through the mounts, so such a mount
+at `/` that hides the program is first reported as a missing program. Mount it
+below `/` instead. A relative `--tmp` or `TMPDIR` is made absolute from the
+working directory once, and that one path is judged, created and mounted.
+When the private `/tmp`'s directory is the host's shared-memory directory or
+below it (`TMPDIR` or `--tmp` there, or naming it), Hermit mounts it before the
+guest's private one,
+so a mount or bind into the guest's shared-memory directory is refused by name
+beside it. In Hermit's container (`hermit run` without `--namespace-only` or
+`--image`, and `hermit record start`), a bind whose source lies on an autofs
+mount, or holds one, is refused by name before the guest starts, at the same
+points as a mount at `/`, except that when `hermit run` has a target under
+`/tmp` and no `--tmp`, the whole plan is judged once the private `/tmp`
+directory exists: the container makes the host's autofs mounts unbindable, so
+that a lookup below one still reaches the automount daemon, and Linux will not
+bind such a tree there. Bind a directory that holds no autofs mount (one inside
+a key that is already mounted, say). `--namespace-only` leaves autofs mounts as
+the host has them, and binds such a tree. An invalid bind is an
 error; Hermit never warns and silently skips a mount it was asked for. For
 input binds under `--verify`, prefer `:ro`: a writable bind is shared by the
 two runs, so the first run's writes are the second run's inputs.
@@ -2033,7 +2264,11 @@ ptrace has automated end-to-end image tests including `--strict` and a
 `--verify --verify-strict` repeat; KVM is admitted and has been
 smoke-tested manually, with no automated image test yet. The
 materialized rootfs is cached read-only under
-`~/.cache/hermit/oci-rootfs/`; the guest gets an isolated writable `/tmp`,
+`~/.cache/hermit/oci-rootfs-store/` (store images) or
+`~/.cache/hermit/oci-rootfs-local/` (`oci-dir:` and `docker-archive:`
+images); earlier Hermits used `~/.cache/hermit/oci-rootfs/`, which this
+Hermit never reads, writes or prunes (remove it by hand once no earlier
+Hermit runs). The guest gets an isolated writable `/tmp`,
 the image's declared environment over the minimal base environment
 (`--base-env` is not applied with `--image`), a fresh `/proc`, and a
 minimal `/dev` (`null`, `zero`, `full`, `random`, `urandom`, `pts`). The

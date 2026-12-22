@@ -206,6 +206,20 @@ pub enum SyscallEvent {
     /// side recorded as a write's is
     /// (<https://github.com/rrnewton/hermit/issues/4416>).
     Sendfile(SendfileEvent),
+    // Appended, never inserted: bincode numbers variants by position, so a
+    // variant placed among the ones above would renumber every later event
+    // in recordings and fixtures written before it.
+    // AUTONOMOUS-BOT-IMPLEMENTED (6805): recorded passthrough
+    // file-content effects.
+    Truncate(TruncateEvent),
+    Fallocate(FallocateEvent),
+    /// A recorded open with the regular file's identity. The recorder
+    /// writes this form for every open and replay accepts only it;
+    /// [`Self::Open`] stays as the pre-identity form so streams written
+    /// before it still decode as the format they were written in. That
+    /// decodability doesn't admit an old recording: the exact record
+    /// version gate refuses one before any stream is opened.
+    OpenV2(OpenEventV2),
 }
 
 /// Recorded result and effects of `sendfile`. Replay applies them rather than
@@ -259,6 +273,29 @@ pub struct WriteEvent {
     pub replay_file_advances_offset: bool,
 }
 
+/// Recorded result and file-content effect of pathname
+/// `truncate` (6805): replay truncates the shared backing of the
+/// recorded file, not only the disposable-root pathname.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TruncateEvent {
+    /// Recorded syscall result.
+    pub result: Result<i64, Errno>,
+    /// The truncated regular file's identity (`stat` device and
+    /// inode), when the recorder could name it.
+    pub file_id: Option<(u64, u64)>,
+    /// Requested file length.
+    pub length: libc::off_t,
+}
+
+/// Recorded result and file/output effects of `fallocate`
+/// (6805): the write-side classification of its descriptor, as a
+/// write's is recorded, so replay can route the extent effect to
+/// the shared backing or the captured output endpoint.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FallocateEvent {
+    pub write: WriteEvent,
+}
+
 /// Recorded result and captured-output side effect of ftruncate.
 // TODO-HUMAN-REVIEW(#557): Audit the recorded ftruncate side-effect API.
 #[derive(Debug, Serialize, Deserialize)]
@@ -290,6 +327,26 @@ pub struct OpenEvent {
     pub result: Result<i64, Errno>,
     /// Which filesystem object must exist physically during replay.
     pub materialize: OpenMaterialization,
+}
+
+/// A recorded open as the current recorder writes it: [`OpenEvent`]
+/// beside the regular file's identity. It's a new appended variant
+/// rather than a field on `OpenEvent`, because bincode reads a struct's
+/// fields by position and a third field would consume the next event's
+/// bytes in a stream written before it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct OpenEventV2 {
+    /// Recorded syscall result.
+    pub result: Result<i64, Errno>,
+    /// Which filesystem object must exist physically during replay.
+    pub materialize: OpenMaterialization,
+    /// The recorded regular file's identity (`stat` device and
+    /// inode), for a successful open of one. Independent opens of
+    /// the same file carry the same identity, so replay can bind
+    /// every placeholder descriptor of the file to the one shared
+    /// backing its mappings use, instead of only the descriptor a
+    /// mapping was made through (6805 Astra B2).
+    pub file_id: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -761,6 +818,80 @@ mod tests {
             ),
             "a null argument"
         );
+    }
+
+    /// Variants a recording can already hold keep their bincode numbers,
+    /// and an open written before file identities keeps its exact bytes:
+    /// the passthrough and open-with-identity forms are appended, so a
+    /// stream like `testdata/mmap_one_file.stream` decodes and re-encodes
+    /// unchanged. The exact record version gate, not this decoder, is what
+    /// refuses an old recording.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn new_events_are_appended_and_the_old_open_keeps_its_bytes() {
+        let discriminant = |event: &Event| {
+            let encoded = bincode::serde::encode_to_vec(event, bincode::config::legacy()).unwrap();
+            u32::from_le_bytes(encoded[4..8].try_into().unwrap())
+        };
+        let open = Event {
+            event: Ok(SyscallEvent::Open(OpenEvent {
+                result: Ok(3),
+                materialize: OpenMaterialization::RegularFile,
+            })),
+        };
+        assert_eq!(discriminant(&open), 16);
+        let encoded = bincode::serde::encode_to_vec(&open, bincode::config::legacy()).unwrap();
+        let (decoded, consumed): (Event, usize) =
+            bincode::serde::decode_from_slice(&encoded, bincode::config::legacy()).unwrap();
+        assert_eq!(consumed, encoded.len());
+        assert!(matches!(
+            decoded.event,
+            Ok(SyscallEvent::Open(OpenEvent {
+                result: Ok(3),
+                materialize: OpenMaterialization::RegularFile,
+            }))
+        ));
+        for (event, expected) in [
+            (
+                Event {
+                    event: Ok(SyscallEvent::Truncate(TruncateEvent {
+                        result: Ok(0),
+                        file_id: Some((7, 11)),
+                        length: 5,
+                    })),
+                },
+                29,
+            ),
+            (
+                Event {
+                    event: Ok(SyscallEvent::Fallocate(FallocateEvent {
+                        write: WriteEvent {
+                            result: Ok(0),
+                            output_fd: None,
+                            output_offset: None,
+                            advances_output_offset: false,
+                            generated_sigpipe: false,
+                            replay_fd_kind: ReplayFdKind::RegularFile,
+                            replay_file_offset: None,
+                            replay_file_advances_offset: false,
+                        },
+                    })),
+                },
+                30,
+            ),
+            (
+                Event {
+                    event: Ok(SyscallEvent::OpenV2(OpenEventV2 {
+                        result: Ok(3),
+                        materialize: OpenMaterialization::RegularFile,
+                        file_id: Some((7, 11)),
+                    })),
+                },
+                31,
+            ),
+        ] {
+            assert_eq!(discriminant(&event), expected);
+        }
     }
 
     #[test]

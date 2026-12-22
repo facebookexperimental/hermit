@@ -33,6 +33,8 @@ use reverie::syscalls::MemoryAccess;
 use reverie::syscalls::Syscall;
 use reverie::syscalls::linux_abi::Msghdr;
 
+use crate::r#unsafe::GuestCopies;
+
 /// `UIO_MAXIOV`: a longer iovec array fails before Linux copies it, with
 /// `EINVAL` (`readv`, `writev`) or `EMSGSIZE` (`sendmsg`, `recvmsg`).
 const MAX_IOVECS: usize = libc::UIO_MAXIOV as usize;
@@ -130,7 +132,7 @@ impl EntryImport {
             }
             Syscall::Recvmsg(call) => {
                 let header = call.msg()?;
-                let message: Msghdr = memory.read_value(header).ok()?;
+                let message: Msghdr = memory.read_plain(header).ok()?;
                 let header = header.as_raw();
                 regions.extend(read_region(memory, header, size_of::<Msghdr>()));
                 regions.extend(iovec_array(
@@ -158,7 +160,7 @@ impl EntryImport {
             }
             Syscall::Sendmsg(call) => {
                 let header = call.msg()?;
-                let message: Msghdr = memory.read_value(header).ok()?;
+                let message: Msghdr = memory.read_plain(header).ok()?;
                 regions.extend(read_region(memory, header.as_raw(), size_of::<Msghdr>()));
                 regions.extend(iovec_array(
                     memory,
@@ -205,7 +207,7 @@ impl EntryImport {
                     crate::io_buffers::linux_iovec_count(call.len() as u64),
                 ),
                 Syscall::Recvmsg(call) => {
-                    let message: Msghdr = memory.read_value(call.msg().ok_or(Errno::EFAULT)?)?;
+                    let message: Msghdr = memory.read_plain(call.msg().ok_or(Errno::EFAULT)?)?;
                     (message.msg_iov as usize, message.msg_iovlen)
                 }
                 _ => unreachable!("only supported observation calls enter capture"),
@@ -224,7 +226,7 @@ impl EntryImport {
                 };
                 count
             ];
-            memory.read_values(address, &mut iovecs)?;
+            memory.read_plain_values(address, &mut iovecs)?;
             Ok(iovecs
                 .into_iter()
                 .map(|iov| (iov.iov_base as usize, iov.iov_len))

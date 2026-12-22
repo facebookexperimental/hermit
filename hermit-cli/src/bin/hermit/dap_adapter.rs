@@ -10,6 +10,7 @@
 //! beside `hermit`, for `run --dap-listen` and `replay --dap-listen`.
 
 use std::ffi::CString;
+use std::io::Read;
 use std::net::TcpListener;
 use std::os::fd::AsRawFd;
 use std::os::fd::FromRawFd;
@@ -17,6 +18,8 @@ use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixListener;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::path::PathBuf;
@@ -58,6 +61,51 @@ pub fn attach_hint(program: &Path, gdbserver_port: u16) -> String {
         "its attach request needs \"program\": {:?} and \"target\": \"127.0.0.1:{gdbserver_port}\"",
         program.display().to_string()
     )
+}
+
+/// The environment variable that tells each `hermit replay --serve-only`
+/// that hermit-dap's managed replay starts on `--gdbserver-port=0` where to
+/// report the port the system picked: `PID:TOKEN` (see
+/// [`dap_supervisor_socket_name`]). hermit-dap's replay extension sets it.
+pub const REPLAY_REPORT_ENV: &str = "HERMIT_DAP_REPLAY_REPORT";
+
+/// The abstract Unix socket that a process waiting for a gdbserver port
+/// report holds: `hermit-dap-listen/PID/TOKEN`, PID the holder's process ID
+/// and TOKEN random. The holder names PID and TOKEN, as `PID:TOKEN`, to the
+/// process that reports: a supervising `hermit run --dap-listen` to its run,
+/// and hermit-dap's managed replay to each `hermit replay --serve-only` it
+/// starts ([`REPLAY_REPORT_ENV`]). The socket itself, unlike a passed
+/// descriptor, survives a run's start (which closes every inherited
+/// descriptor above 2), and nothing but its holder can make the kernel list
+/// it.
+pub fn dap_supervisor_socket_name(pid: u32, token: &str) -> String {
+    format!("hermit-dap-listen/{pid}/{token}")
+}
+
+/// Reports `port`, the gdbserver port the system picked and this process
+/// bound, to the holder of the socket that `owner`, the value of the
+/// environment variable `variable` (`PID:TOKEN`), names (see
+/// [`dap_supervisor_socket_name`]): the port in decimal, then the end of the
+/// stream. The holder reads a report only from the process it started.
+pub fn report_gdbserver_port(
+    variable: &str,
+    owner: &std::ffi::OsStr,
+    port: u16,
+) -> Result<(), Error> {
+    use std::os::linux::net::SocketAddrExt;
+    let (pid, token) = owner
+        .to_str()
+        .and_then(|owner| owner.split_once(':'))
+        .and_then(|(pid, token)| Some((pid.parse::<u32>().ok()?, token)))
+        .with_context(|| format!("{variable}={owner:?} names no socket to report to"))?;
+    let address = std::os::unix::net::SocketAddr::from_abstract_name(
+        dap_supervisor_socket_name(pid, token).as_bytes(),
+    )
+    .context("Failed to name the socket to report the gdbserver port to")?;
+    let mut stream = UnixStream::connect_addr(&address)
+        .context("Failed to reach the process waiting for the gdbserver port")?;
+    std::io::Write::write_all(&mut stream, port.to_string().as_bytes())
+        .context("Failed to report the gdbserver port")
 }
 
 /// Binds `--dap-listen`'s `[HOST:]PORT` (`PORT` alone means loopback), so an
@@ -364,22 +412,153 @@ pub fn identify_debuggee(
     Ok(host)
 }
 
-/// Supervises `run`, a `hermit run --gdbserver` on `gdbserver_port`. Once its
-/// gdbserver listens and its guest process is waiting, names the host file the
-/// debugger must load with `identify` (given that process), then starts
-/// `hermit-dap` on `listener` and prints the attach hint. Returns the run's
-/// status when it ends. If the adapter ends, for any reason, while the
-/// gdbserver still waits for its one connection, no debugger can ever attach,
-/// so this ends the run and fails; so does a refusal of `identify`, or a
-/// missing `hermit-dap`. An adapter whose debugger connected and later left is
+/// Where [`supervise`] learns its run's gdbserver port.
+#[derive(Debug)]
+pub enum GdbserverPort<'a> {
+    /// A port given on the command line, which the run binds.
+    Fixed(u16),
+    /// The port the system picks for the run (`--gdbserver-port=0`). Only the
+    /// run knows it: once bound, the run reports it over this supervisor
+    /// socket, the decimal port and then the end of the stream.
+    Reported(&'a UnixListener),
+}
+
+/// How long [`supervise`] waits for a run on a port the system picks to
+/// report that port, counted from the start of the supervision, before it
+/// ends the run and fails. The run binds its port before its container
+/// exists, so its report comes early; this bound only stops a run that lives
+/// but never reports from being waited on forever. hermit-dap's managed
+/// replay waits as long for each replay's report.
+const PORT_REPORT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The run's one report of the gdbserver port the system picked for it
+/// ([`GdbserverPort::Reported`]), read without blocking the loop that also
+/// watches the run.
+struct PortReport<'a> {
+    socket: &'a UnixListener,
+    from_run: Option<(UnixStream, Vec<u8>)>,
+    deadline: Instant,
+}
+
+impl<'a> PortReport<'a> {
+    /// Waits on `socket`, without blocking, for a report that must be
+    /// complete by `deadline`.
+    fn new(socket: &'a UnixListener, deadline: Instant) -> Result<Self, Error> {
+        socket
+            .set_nonblocking(true)
+            .context("Failed to wait for the run's port report")?;
+        Ok(Self {
+            socket,
+            from_run: None,
+            deadline,
+        })
+    }
+
+    /// The reported port once the run has written it and closed its end of
+    /// the stream; `None` until then. Fails, naming why, when another
+    /// process connects, when the report names no port, or when no complete
+    /// report has come by the deadline.
+    fn poll(&mut self, run: u32) -> Result<Option<u16>, Error> {
+        if self.from_run.is_none() {
+            self.from_run = self.accept_from(run)?;
+        }
+        let reported = match self.from_run.as_mut() {
+            Some((stream, text)) => Self::read(stream, text)?,
+            None => None,
+        };
+        anyhow::ensure!(
+            reported.is_some() || Instant::now() < self.deadline,
+            "the run (pid {run}) reported no gdbserver port within {} s",
+            PORT_REPORT_TIMEOUT.as_secs()
+        );
+        Ok(reported)
+    }
+
+    /// The port that `stream`, the run's connection, reports, read into
+    /// `text`, once the run has closed its end; `None` while more may come.
+    fn read(stream: &mut UnixStream, text: &mut Vec<u8>) -> Result<Option<u16>, Error> {
+        let mut chunk = [0u8; 8];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => text.extend_from_slice(&chunk[..read]),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error).context("Failed to read the run's port report"),
+            }
+            // "65535" is the longest port.
+            anyhow::ensure!(
+                text.len() <= 5,
+                "the run's gdbserver port report is longer than any port"
+            );
+        }
+        let text = String::from_utf8_lossy(text);
+        let port = text.parse::<u16>().ok().filter(|port| *port != 0);
+        port.map(Some)
+            .with_context(|| format!("the run reported {text:?}, which is not a gdbserver port"))
+    }
+
+    /// The waiting connection from the run itself, if one waits. Anyone in
+    /// this network namespace can see the socket's name in /proc/net/unix,
+    /// so a connection from any other process fails the wait, naming that
+    /// process, rather than being dropped while the wait goes on.
+    fn accept_from(&self, run: u32) -> Result<Option<(UnixStream, Vec<u8>)>, Error> {
+        let stream = match self.socket.accept() {
+            Ok((stream, _)) => stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+            Err(error) => return Err(error).context("Failed to accept the run's port report"),
+        };
+        match peer_pid(&stream) {
+            Some(pid) if u32::try_from(pid) == Ok(run) => {}
+            Some(pid) => anyhow::bail!(
+                "a gdbserver port report came from pid {pid}, not from the run (pid {run})"
+            ),
+            None => anyhow::bail!(
+                "a gdbserver port report came from a process the kernel does not name, not \
+                 from the run (pid {run})"
+            ),
+        }
+        stream
+            .set_nonblocking(true)
+            .context("Failed to read the run's port report")?;
+        Ok(Some((stream, Vec::new())))
+    }
+}
+
+/// The process that connected `stream`, as the kernel recorded it.
+fn peer_pid(stream: &UnixStream) -> Option<libc::pid_t> {
+    nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::PeerCredentials)
+        .ok()
+        .map(|credentials| credentials.pid())
+}
+
+/// Supervises `run`, a `hermit run --gdbserver` whose gdbserver port is
+/// `gdbserver_port`: fixed, or the one the system picked, once the run
+/// reports it. Once its gdbserver listens and its guest process is waiting,
+/// names the host file the debugger must load with `identify` (given that
+/// process), then starts `hermit-dap` on `listener` and prints the attach
+/// hint. Returns the run's status when it ends, also before any report. If
+/// the adapter ends, for any reason, while the gdbserver still waits for its
+/// one connection, no debugger can ever attach, so this ends the run and
+/// fails; so does a refusal of `identify`, a missing `hermit-dap`, or a
+/// refused port report: one from another process, one that names no port,
+/// or none within [`PORT_REPORT_TIMEOUT`]. An adapter whose debugger
+/// connected and later left is
 /// <https://github.com/rrnewton/hermit/issues/4313>.
 pub fn supervise(
     mut run: Child,
     listener: TcpListener,
-    gdbserver_port: u16,
+    gdbserver_port: GdbserverPort<'_>,
     identify: impl Fn(i32) -> Result<PathBuf, Error>,
     gdb: Option<&Path>,
 ) -> Result<reverie::process::ExitStatus, Error> {
+    let (mut port, mut report) = match gdbserver_port {
+        GdbserverPort::Fixed(port) => (Some(port), None),
+        GdbserverPort::Reported(socket) => {
+            let report = PortReport::new(socket, Instant::now() + PORT_REPORT_TIMEOUT)?;
+            (None, Some(report))
+        }
+    };
     let mut listener = Some(listener);
     let mut adapter: Option<ListeningAdapter> = None;
     let mut connected = false;
@@ -389,6 +568,20 @@ pub fn supervise(
             drop(adapter);
             return Ok(status.into());
         }
+        if let (None, Some(report)) = (port, report.as_mut()) {
+            match report.poll(run.id()) {
+                Ok(reported) => port = reported,
+                Err(error) => {
+                    end_run(&mut run);
+                    return Err(error);
+                }
+            }
+        }
+        // Nothing can listen on a port the run has not reported yet.
+        let Some(gdbserver_port) = port else {
+            std::thread::sleep(POLL_INTERVAL);
+            continue;
+        };
         let listening = tcp_port_is_listening(gdbserver_port);
         match adapter.as_mut() {
             None if listening => {
@@ -529,5 +722,176 @@ impl Drop for ListeningAdapter {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::SocketAddr;
+
+    use super::*;
+
+    /// An hour: only the test of the deadline reaches its deadline.
+    const AN_HOUR: Duration = Duration::from_secs(3600);
+
+    /// This test process, the reporter in every test here.
+    fn me() -> u32 {
+        std::process::id()
+    }
+
+    /// One poll, as the run `run`, of a report socket to which this process
+    /// has reported `report` (if any) and closed its end, with `deadline` to
+    /// go. Each socket is abstract and named for this process and `test`, so
+    /// the tests of one binary never share one.
+    fn poll_once(
+        test: &str,
+        report: Option<&str>,
+        run: u32,
+        deadline: Duration,
+    ) -> Result<Option<u16>, Error> {
+        let address =
+            SocketAddr::from_abstract_name(format!("hermit-dap-test/{}/{test}", me()).as_bytes())
+                .expect("failed to name the test's report socket");
+        let socket =
+            UnixListener::bind_addr(&address).expect("failed to bind the test's report socket");
+        if let Some(report) = report {
+            let mut stream =
+                UnixStream::connect_addr(&address).expect("failed to connect to the report socket");
+            stream
+                .write_all(report.as_bytes())
+                .expect("failed to write the report");
+        }
+        let mut waiting = PortReport::new(&socket, Instant::now() + deadline)
+            .expect("failed to wait on the test's report socket");
+        waiting.poll(run)
+    }
+
+    /// The refusal that `result` must be, as `{:#}` shows it; panics, naming
+    /// `case`, on anything else.
+    fn refusal(case: &str, result: Result<Option<u16>, Error>) -> String {
+        match result {
+            Err(error) => format!("{error:#}"),
+            Ok(reported) => panic!("{case}: the wait must refuse it, but it gave Ok({reported:?})"),
+        }
+    }
+
+    /// The report `report`, from the run itself, is refused, saying `reason`.
+    fn assert_report_refused(test: &str, report: &str, reason: &str) {
+        let refused = refusal(
+            &format!("the report {report:?}"),
+            poll_once(test, Some(report), me(), AN_HOUR),
+        );
+        assert!(
+            refused.contains(reason),
+            "the refusal of the report {report:?} must say {reason:?}; it says {refused:?}"
+        );
+    }
+
+    /// The run's own report of a port is that port.
+    #[test]
+    fn the_runs_own_report_of_a_port_is_that_port() {
+        match poll_once("own", Some("4242"), me(), AN_HOUR) {
+            Ok(Some(4242)) => {}
+            other => panic!("the run's own report \"4242\" must give port 4242, not {other:?}"),
+        }
+    }
+
+    /// A report from any process but the run is refused, naming both, rather
+    /// than dropped while the wait goes on.
+    #[test]
+    fn a_report_from_another_process_is_refused_naming_both() {
+        let run = me().wrapping_add(1);
+        let refused = refusal(
+            "a report from another process",
+            poll_once("another-process", Some("4242"), run, AN_HOUR),
+        );
+        let named = format!(
+            "a gdbserver port report came from pid {}, not from the run (pid {run})",
+            me()
+        );
+        assert!(
+            refused.contains(&named),
+            "the refusal must say {named:?}; it says {refused:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_report_is_refused_by_name() {
+        assert_report_refused(
+            "empty",
+            "",
+            "the run reported \"\", which is not a gdbserver port",
+        );
+    }
+
+    #[test]
+    fn a_report_of_port_0_is_refused_by_name() {
+        assert_report_refused(
+            "zero",
+            "0",
+            "the run reported \"0\", which is not a gdbserver port",
+        );
+    }
+
+    #[test]
+    fn a_report_above_the_highest_port_is_refused_by_name() {
+        assert_report_refused(
+            "above",
+            "70000",
+            "the run reported \"70000\", which is not a gdbserver port",
+        );
+    }
+
+    #[test]
+    fn a_report_longer_than_any_port_is_refused_by_name() {
+        assert_report_refused(
+            "longer",
+            "123456",
+            "the run's gdbserver port report is longer than any port",
+        );
+    }
+
+    /// "not-a-port" is refused at its sixth byte, before any parse.
+    #[test]
+    fn a_report_that_is_no_number_is_refused_by_name() {
+        assert_report_refused(
+            "no-number",
+            "not-a-port",
+            "the run's gdbserver port report is longer than any port",
+        );
+    }
+
+    /// With no report by the deadline the wait is refused, naming the run and
+    /// the bound, rather than going on while the run lives.
+    #[test]
+    fn no_report_by_the_deadline_is_refused_by_name() {
+        let refused = refusal(
+            "no report by the deadline",
+            poll_once("deadline", None, me(), Duration::ZERO),
+        );
+        let named = format!(
+            "the run (pid {}) reported no gdbserver port within {} s",
+            me(),
+            PORT_REPORT_TIMEOUT.as_secs()
+        );
+        assert!(
+            refused.contains(&named),
+            "the refusal must say {named:?}; it says {refused:?}"
+        );
+    }
+
+    /// A fixed `--gdbserver-port` keeps the attach hint that `hermit run
+    /// --dap-listen` and `hermit replay --dap-listen` print, byte for byte.
+    /// The CLI tests run those commands on ports the system picks, so this
+    /// pins the fixed-port text without binding any port.
+    #[test]
+    fn a_fixed_port_keeps_the_attach_hint_byte_for_byte() {
+        assert_eq!(
+            attach_hint(Path::new("/home/user/squares"), 1234),
+            "its attach request needs \"program\": \"/home/user/squares\" and \"target\": \
+             \"127.0.0.1:1234\""
+        );
     }
 }

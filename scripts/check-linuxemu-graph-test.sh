@@ -11,15 +11,15 @@
 # resolved graph (cargo metadata + TOML-parsed lockfiles), so manifest
 # formatting games cannot slip it.
 #
-#   1. today's graph passes with exactly the two named debts flagged:
-#      the KVM maps extension in the Buck closure (Sapling scope only;
-#      git scope never judges it), and reverie-procfs only on the
-#      Cargo surfaces until the pin advance (S2-R4)
+#   1. today's graph passes with the exact debt its scope still has:
+#      none on the Cargo surfaces, which the pin advance paid, and the
+#      KVM maps extension flagged where the real Buck closure is judged
 #   2. a planted reverie-linuxemu-ext-* path dependency refuses
 #   3. features on their own line (spread table) refuses [seat bypass a]
 #   4. a multiline renamed key (package = "...") refuses [seat bypass b]
-#   5. an expired allow-until refuses: on a planted reverie-procfs
-#      fixture, and on today's real graph judged after 2026-12-31
+#   5. an expired allow-until refuses a planted reverie-procfs; past
+#      2026-12-31 the real Buck debt refuses where present, while the
+#      debt-free Cargo graph still passes with none flagged
 #   6. the same planted extension under a Sapling (sl) scope refuses
 #   7. a directory under no VCS errors closed (rc 2), never guesses
 #   8. an Eden-shaped Sapling checkout nested in an outer git repo is
@@ -70,27 +70,64 @@ if prepared=$("$RUST_SCRIPT_BIN" --resolve-optional "$CHECKER" 2>/dev/null) \
     CHECKER_CMD=("$prepared")
 fi
 
-echo "twin 1: today's graph passes with only the two named debts flagged (extension in Buck where judged, procfs on Cargo surfaces until the pin advance)"
+# The reporter's exact entry shapes. A flagged or expired line only
+# counts as the known Buck debt when the whole line is the maps
+# extension or one of its sanitizer subtargets, on the Buck closure,
+# with the reporter's own allow-listed or EXPIRED wording. Anything
+# else -- a Cargo lock or manifest at any relative depth, another
+# package, a reshaped line -- isn't the expected debt.
+EXPECTED_BUCK_DEBT='reverie-linuxemu-ext-procfs(-san-conf_san-conf\.c|-san-conf-__generated-lib__)?'
+flagged_entries_are_buck_debt() { # output
+    local line
+    while IFS= read -r line; do
+        [[ $line =~ ^FLAGGED\ \(expiring\ debt\):\ ${EXPECTED_BUCK_DEBT}\ at\ buck2\ deps\ closure\ of\ fbcode//[^\ ]+\ kind-derived\ roots:\ KNOWN\ VIOLATION,\ allow-listed\ until\ 2026-12-31\ \(.*\)$ ]] || return 1
+    done < <(grep "^FLAGGED" <<<"$1" || true)
+}
+expired_entries_are_buck_debt() { # output
+    local line seen=0
+    while IFS= read -r line; do
+        [[ $line =~ ^REFUSE:\ [0-9]+\ denied\ hit ]] && continue
+        seen=1
+        [[ $line =~ ^REFUSE:\ ${EXPECTED_BUCK_DEBT}\ at\ buck2\ deps\ closure\ of\ fbcode//[^\ ]+\ kind-derived\ roots:\ allow-until\ EXPIRED\ 2026-12-31\ \(.*\)$ ]] || return 1
+    done < <(grep "^REFUSE:" <<<"$1" || true)
+    ((seen == 1))
+}
+# The PASS line's debt summary, delimited so 10 can't read as 0, and
+# tied to the flagged lines actually printed.
+debt_summary_matches() { # output expected-count-or-any
+    local summary count
+    summary=$(grep -oE '; [0-9]+ flagged allow-until debt\)\.$' <<<"$1" || true)
+    [[ -n $summary ]] || return 1
+    count=${summary#; }; count=${count%% *}
+    [[ $count == "$(grep -c '^FLAGGED' <<<"$1" || true)" ]] || return 1
+    [[ $2 == any || $count == "$2" ]]
+}
+
+echo "twin 1: today's graph passes with no Cargo debt, and the maps extension flagged where Buck is judged"
 OUT=$("${CHECKER_CMD[@]}" --repo-root "$REPO_ROOT" 2>&1); RC=$?
-# The Buck closure is judged only in Sapling scope; in git scope the
-# checker witnesses it by the Cargo legs and the extension (a Buck-only
-# dependency) cannot appear. Scope is read from the checker's own
-# output: Sapling runs print flagged "buck2 deps closure" lines and/or
-# the PASS line's "Buck closure via buck2 uquery" note.
+# Scope comes from the checker's own Buck note, and each scope has one
+# exact expectation rather than a count read back from the output. The
+# pin advance removed the extension from the Cargo legs, so any Cargo
+# debt now is a regression and fails. The KVM composition still
+# registers the maps claim, so a judged Buck closure must flag the
+# extension by name; that positive check is what keeps a silent Buck
+# leg from passing.
+if grep -q "; Buck closure via buck2 uquery: " <<<"$OUT"; then REAL_SCOPE=buck
+elif grep -q "; git scope: Buck graph witnessed by Cargo legs; buck2 closure runs under Sapling;" <<<"$OUT"; then REAL_SCOPE=cargo
+elif grep -q "; Sapling scope outside the fbcode cell: no Buck closure to query;" <<<"$OUT"; then REAL_SCOPE=cargo
+else REAL_SCOPE=unrecognized; fi
 if ((RC != 0)); then fail "real graph rc=$RC (want 0): $OUT";
-elif grep -q ": reverie-procfs at buck2" <<<"$OUT"; then fail "reverie-procfs back in the Buck graph: $OUT";
-elif grep "^FLAGGED" <<<"$OUT" | grep -v "reverie-linuxemu-ext-procfs" \
-    | grep -qv ": reverie-procfs at Cargo"; then
-    fail "a flagged debt other than the KVM maps extension or Cargo-surface procfs: $OUT";
-elif ! grep -q ": reverie-linuxemu-ext-procfs at Cargo" <<<"$OUT"; then
-    fail "real graph passed without the Cargo-surface procfs extension (reverie-linuxemu-ext-procfs, renamed from reverie-procfs) flagged: $OUT";
-elif { grep -q "buck2 deps closure" <<<"$OUT" \
-    || grep -q "Buck closure via buck2 uquery" <<<"$OUT"; } \
-    && ! grep -q "^FLAGGED.*reverie-linuxemu-ext-procfs" <<<"$OUT"; then
+elif [[ $REAL_SCOPE == unrecognized ]]; then fail "the checker named no recognized scope: $OUT";
+elif ! flagged_entries_are_buck_debt "$OUT"; then
+    fail "a flagged entry isn't the expected Buck maps debt: $OUT";
+elif [[ $REAL_SCOPE == buck ]] && ! debt_summary_matches "$OUT" any; then
+    fail "the Buck debt summary doesn't match its flagged lines: $OUT";
+elif [[ $REAL_SCOPE == buck ]] \
+    && ! grep -qE "^FLAGGED \(expiring debt\): reverie-linuxemu-ext-procfs at buck2 deps closure " <<<"$OUT"; then
     fail "Buck closure judged without flagging the KVM maps extension: $OUT";
-elif grep -q "flagged allow-until debt" <<<"$OUT"; then
-    note "ok (rc=0, only the named debts flagged for this scope)";
-else fail "real graph passed without the flagged-debt line: $OUT"; fi
+elif [[ $REAL_SCOPE == cargo ]] && ! debt_summary_matches "$OUT" 0; then
+    fail "the post-advance Cargo graph carries allowed debt again: $OUT";
+else note "ok (rc=0, $REAL_SCOPE scope carries exactly its named debt)"; fi
 
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
@@ -154,16 +191,19 @@ if ((RC == 1)) && grep -q "reverie-procfs" <<<"$OUT" && grep -q "EXPIRED" <<<"$O
 then note "ok (expired allow refuses)";
 else fail "expiry twin: rc=$RC (want 1, naming reverie-procfs EXPIRED): $OUT"; fi
 
-echo "twin 5b: today's real graph refuses after the allow-until deadline"
+echo "twin 5b: today's real graph past the deadline expires its Buck debt and keeps its clean Cargo legs"
 OUT=$("${CHECKER_CMD[@]}" --repo-root "$REPO_ROOT" \
     --today 2027-06-01 --skip-negative-control 2>&1); RC=$?
-if ((RC != 1)); then fail "real-graph expiry: rc=$RC (want 1): $OUT";
-elif ! grep -q "EXPIRED" <<<"$OUT" || ! grep -q ": reverie-linuxemu-ext-procfs at Cargo" <<<"$OUT"; then
-    fail "real-graph expiry does not name the Cargo-surface procfs extension (reverie-linuxemu-ext-procfs) EXPIRED: $OUT";
-elif grep -q "buck2 deps closure" <<<"$OUT" \
-    && ! grep -q "reverie-linuxemu-ext-procfs .*EXPIRED" <<<"$OUT"; then
-    fail "real-graph expiry judged the Buck closure without expiring the extension: $OUT";
-else note "ok (real graph refuses past 2026-12-31)"; fi
+if [[ $REAL_SCOPE == buck ]]; then
+    if ((RC != 1)); then fail "real-graph expiry: rc=$RC (want 1): $OUT";
+    elif ! expired_entries_are_buck_debt "$OUT"; then
+        fail "an expired entry isn't the expected Buck maps debt: $OUT";
+    else note "ok (real Buck debt refuses past 2026-12-31)"; fi
+else
+    if ((RC != 0)) || ! debt_summary_matches "$OUT" 0 || grep -q "^FLAGGED" <<<"$OUT"; then
+        fail "debt-free real graph past the deadline: rc=$RC (want 0, none flagged): $OUT";
+    else note "ok (no Cargo debt today, so the deadline has nothing to expire)"; fi
+fi
 
 echo "twin 6: planted extension under Sapling scope refuses"
 make_ws 'reverie-linuxemu-ext-demo = { path = "../stub" }' reverie-linuxemu-ext-demo ''
@@ -308,14 +348,14 @@ FAKEBUCK
         'fbcode//hermetic_infra/hermit/hermit-cli:hermit-newtool' \
         'fbcode//hermetic_infra/hermit/hermit-cli:integration-cli' \
         > "$scratch/kind-roots.txt"
-    run_buck_fixture() { # labels-file excluded-mode buck-mode
+    run_buck_fixture() { # labels-file excluded-mode buck-mode [checker args...]
         OUT=$(BUCK_FIXTURE_KIND="$scratch/kind-roots.txt" \
             BUCK_FIXTURE_LABELS="$1" BUCK_FIXTURE_EXCLUDED="$2" \
             BUCK_FIXTURE_MODE="$3" \
             env PATH="$scratch/buckbin:$PATH" \
             rust-script "$CHECKER" --repo-root "$buckaudit" \
             --deny-file "$scratch/scripts/linuxemu-graph-deny.txt" \
-            --skip-negative-control 2>&1); RC=$?
+            --skip-negative-control "${@:4}" 2>&1); RC=$?
     }
     run_buck_fixture "$scratch/labels-clean.txt" fail ok
     if ((RC == 0)) && grep -q "Buck closure via buck2 uquery" <<<"$OUT" \
@@ -335,6 +375,22 @@ FAKEBUCK
             fail "buck closure $form: rc=$RC (want 1 REFUSE): $OUT"
         fi
     done
+    # The extension under its current name, independently of the older
+    # procfs closure above: flagged today, refused past the deadline.
+    sed 's/:reverie-procfs$/:reverie-linuxemu-ext-procfs/' \
+        "$scratch/labels-clean.txt" > "$scratch/labels-extension.txt"
+    run_buck_fixture "$scratch/labels-extension.txt" fail ok
+    if ((RC == 0)) && grep -q "^FLAGGED.*reverie-linuxemu-ext-procfs at buck2" <<<"$OUT"; then
+        note "ok (buck closure flags the extension by its current name)"
+    else
+        fail "buck extension closure: rc=$RC (want 0 flagging the extension): $OUT"
+    fi
+    run_buck_fixture "$scratch/labels-extension.txt" fail ok --today 2027-06-01
+    if ((RC == 1)) && grep -q "reverie-linuxemu-ext-procfs at buck2 .*EXPIRED" <<<"$OUT"; then
+        note "ok (buck closure extension refuses past 2026-12-31)"
+    else
+        fail "buck expiry: rc=$RC (want 1 naming the extension EXPIRED): $OUT"
+    fi
     run_buck_fixture "$scratch/labels-clean.txt" ok ok
     if ((RC == 0)) && grep -q "RE-JOINED" <<<"$OUT"; then
         note "ok (excluded harness root re-joins loudly once evaluatable)"

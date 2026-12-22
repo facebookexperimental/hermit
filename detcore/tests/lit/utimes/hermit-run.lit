@@ -1,1 +1,10 @@
-RUN: %hermit run --no-sequentialize-threads --no-deterministic-io -- %me
+# With sequentialized threads (the default) Detcore records the guest's file
+# times, so the guest reads them back exactly.
+RUN: %hermit run --no-deterministic-io -- %me
+# Without them another guest thread could swap the target away and back
+# around the call, so set_file_times leaves Detcore's virtual file times
+# alone (as the utimensat rename-race test pins). Every call still reaches
+# Linux and succeeds, and stat keeps reporting the times it reported before
+# the first call. Linux would report the new times; this run pins Detcore's
+# documented abstention, so that the mode stays covered.
+RUN: %hermit run --no-sequentialize-threads --no-deterministic-io -- %me abstain

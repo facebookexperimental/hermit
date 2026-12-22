@@ -46,6 +46,10 @@ native-exec-input-admission = []
 native-exec = ["native-exec-input-admission", "liteinst", "detcore-model/native-exec", "reverie-liteinst/exec-native-injection", "dep:reverie-inguest", "dep:sha2"]
 # Hardware qualification selected only by the existing KVM validation nodes.
 kvm-execution-tests = []
+# TEST-ONLY: forwards Detcore's skid-overshoot hook under a package feature,
+# so a prepared Cargo selection can name it without a qualified dependency
+# feature (which no workspace union can spell). Never in a shipped recipe.
+rcb-overshoot-test-hook = ["detcore/rcb-overshoot-test-hook"]
 
 [dependencies]
 anyhow = "1.0.103"
@@ -101,12 +105,6 @@ uuid = { version = "1.24.0", features = ["rng-getrandom", "serde", "v4", "v5", "
 
 reverie-loader = { workspace = true, optional = true }
 
-# The procfs extension builds only for x86_64 (reverie-linuxemu is an
-# empty crate off it); its one use is inside the x86_64-gated KVM
-# backend. Gating the dependency the same way keeps an aarch64 host
-# able to build hermit-run.
-[target.'cfg(target_arch = "x86_64")'.dependencies]
-reverie-linuxemu-ext-procfs = { workspace = true }
 
 [build-dependencies]
 libc = "0.2.186"
@@ -156,4 +154,4 @@ required-features = ["liteinst"]
 # hook, so the target builds only in a test build that enables that hook.
 [[test]]
 name = "skid_refusal_ranking"
-required-features = ["detcore/rcb-overshoot-test-hook"]
+required-features = ["rcb-overshoot-test-hook"]

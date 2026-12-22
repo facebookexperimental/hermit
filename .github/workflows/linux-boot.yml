@@ -100,7 +100,9 @@ jobs:
 
       - name: Build the release hermit binary
         shell: bash
-        run: cargo build --release -p hermit-run --bin hermit
+        run: |
+          scripts/release-path-remap.sh run cargo build --release -p hermit-run --bin hermit
+          scripts/release-path-remap.sh check target/release/hermit
 
       - name: Boot Linux under Hermit (--strict --verify)
         shell: bash

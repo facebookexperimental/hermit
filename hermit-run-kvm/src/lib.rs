@@ -15,6 +15,8 @@
 //! instantiate nothing of it (see `hermit-record` for why it is boxed).
 //!
 //! `reverie_kvm` is an x86-64 VMM and empty elsewhere, and so is this crate.
+
+#![forbid(unsafe_code)]
 #![cfg(target_arch = "x86_64")]
 
 use std::future::Future;

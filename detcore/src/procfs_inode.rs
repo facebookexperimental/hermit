@@ -1327,7 +1327,7 @@ mod tests {
             (0..crate::procfs::ProcfsFile::PER_PROCESS_NAMES.len())
                 .map(per_process_tag)
                 .collect::<Vec<_>>(),
-            [9, 10, 11, 12, 13, 14, 15, 1, 2, 3, 4, 5, 6, 7]
+            [9, 10, 11, 12, 13, 14, 15, 1, 2, 3, 4, 5, 6, 7, 0]
         );
         let task = 3 << (PID_BITS + 2 * INCARNATION_BITS) | 1 << INCARNATION_BITS;
         let inode = |name: &str| {
@@ -1354,6 +1354,9 @@ mod tests {
         // the names after it take the next tags in order.
         assert_eq!(inode("status"), 6 << 60 | task);
         assert_eq!(inode("environ"), 7 << 60 | task);
+        // `maps` (package K slice K10) is the fifteenth file: it takes
+        // the one tag left, 0, as `environ` did before `numa_maps` went.
+        assert_eq!(inode("maps"), task);
         let numbers = crate::procfs::ProcfsFile::PER_PROCESS_NAMES
             .iter()
             .map(|name| inode(name))
@@ -1365,9 +1368,9 @@ mod tests {
         assert!(
             numbers
                 .iter()
-                .all(|number| *number >= 1 << 60 || *number == inode("environ"))
+                .all(|number| *number >= 1 << 60 || *number == inode("maps"))
         );
-        assert!(inode("environ") >= 1 << 38);
+        assert!(inode("maps") >= 1 << 38);
     }
 
     /// A host call that fails inside `preserving_errno` leaves the caller's

@@ -65,6 +65,7 @@ pub(crate) mod listing;
 pub(crate) mod locks;
 pub(crate) mod memory_map;
 pub(crate) mod private_maps;
+pub(crate) mod seq_file;
 pub(crate) mod task_stat;
 pub(crate) mod task_status;
 
@@ -268,6 +269,58 @@ enum ProcfsKind {
     /// never by a path alone. Appended last, so every other kind keeps its
     /// serialized number.
     DeviceNode(DeviceNodeFile),
+    /// A process's `uid_map` or `gid_map`, by every spelling of a task's
+    /// directory, with the view its open bound ([`IdMapView`]). The kernel
+    /// opens it, so its writes stay the kernel's (Linux refuses a second write
+    /// to a map with EPERM); Detcore serves its bytes with the host's id
+    /// dropped from the container namespace's own map, read from inside that
+    /// namespace ([`sanitize_id_map`]). Appended last, so every other kind
+    /// keeps its serialized number. The view is this variant's own payload,
+    /// not a field of [`ProcfsFile`], so the positional bincode encoding of
+    /// every other procfs file, which global RPC messages carry
+    /// (`ExecFdState` in `PrepareExec`), is unchanged.
+    IdMap(IdMapFile, IdMapView),
+}
+
+/// Which bytes a process's `uid_map` or `gid_map` shows, bound at the open
+/// ([`ProcfsFile::bind_id_map_view`]): Linux prints a map for the
+/// credentials that opened the file, whoever reads it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) enum IdMapView {
+    /// The kernel's bytes: any map but the container namespace's own read
+    /// from inside it, and any open that could not tell.
+    #[default]
+    Kernel,
+    /// The container namespace's own map, opened from inside that
+    /// namespace, in a run whose namespaces Hermit made: the one map whose
+    /// outside ids are the host's ([`sanitize_id_map`]).
+    ContainerOwn,
+}
+
+/// Which of a process's id maps a [`ProcfsKind::IdMap`] file is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) enum IdMapFile {
+    /// `uid_map`.
+    Uid,
+    /// `gid_map`.
+    Gid,
+}
+
+impl IdMapFile {
+    /// The file's name in a task's directory.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Uid => "uid_map",
+            Self::Gid => "gid_map",
+        }
+    }
+
+    /// The id map a path names, by any spelling of a task's directory.
+    fn of_path(path: &str) -> Option<Self> {
+        [Self::Uid, Self::Gid]
+            .into_iter()
+            .find(|map| is_process_file_path(path, map.name()))
+    }
 }
 
 // AUTONOMOUS-BOT-IMPLEMENTED
@@ -1073,6 +1126,11 @@ pub(crate) struct RenderedFiles {
     /// N4): exactly where the guest's procfs is not the kernel's (KVM), so
     /// there is no kernel file to sanitize.
     pub(crate) address_space: bool,
+    /// Whether Detcore renders every process's `maps` from the backend's
+    /// memory map (`memory_map::render`, package K slice K10): exactly
+    /// where the guest's procfs is not the kernel's (KVM), so no read of
+    /// the file reaches the executor's synthetic maps file.
+    pub(crate) maps: bool,
 }
 
 impl RenderedFiles {
@@ -1083,6 +1141,7 @@ impl RenderedFiles {
         mounts: true,
         locks: true,
         address_space: true,
+        maps: true,
     };
 
     /// The files Detcore renders in every session, without `/proc/cpuinfo`
@@ -1092,6 +1151,7 @@ impl RenderedFiles {
         mounts: false,
         locks: false,
         address_space: false,
+        maps: false,
     };
 
     /// The files a session renders whose configuration virtualizes CPUID
@@ -1110,6 +1170,7 @@ impl RenderedFiles {
             mounts: mount_table,
             locks: backend_procfs,
             address_space: backend_procfs,
+            maps: backend_procfs,
         }
     }
 }
@@ -1123,6 +1184,8 @@ pub(crate) enum AddressSpaceFile {
     Smaps,
     /// `/proc/<pid>/smaps_rollup`.
     SmapsRollup,
+    /// `/proc/<pid>/maps` (package K slice K10).
+    Maps,
 }
 
 impl AddressSpaceFile {
@@ -1131,6 +1194,7 @@ impl AddressSpaceFile {
         match self {
             Self::Smaps => "smaps",
             Self::SmapsRollup => "smaps_rollup",
+            Self::Maps => "maps",
         }
     }
 }
@@ -1184,6 +1248,110 @@ pub(crate) struct BoundTask {
     pub(crate) thread: Option<i32>,
 }
 
+/// The task a `/proc/self` or `/proc/thread-self` spelling named at an open,
+/// which Linux resolves then (`proc_self_get_link`,
+/// `proc_thread_self_get_link`), so that a file opened by it, or below a
+/// directory opened by it, describes that task whichever task reads it: by
+/// Detcore's own identity (the opener's process and thread), and by the
+/// numbers its own `getpid`, `gettid` and `getppid` answered at the open.
+/// A task keeps its pid and tid, which the file's pid fields show; its
+/// parent may change, so a task's own `stat` shows the parent as it is at
+/// each read instead (`ProcfsFile::kernel_stat_parent`), and `ppid` feeds
+/// only the identity a thread's own files bind at the open
+/// (`ProcfsFile::bind_thread_identity`), which `/proc/thread-self/status`
+/// shows as its `PPid`, as it did before this record.
+/// The one record of which task such an open named
+/// (`ProcfsFile::bind_opener_process`, `ProcfsFile::bind_thread_identity`,
+/// [`SelectorTask`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct OpenerTask {
+    pub(crate) process: DetTid,
+    pub(crate) thread: DetTid,
+    pub(crate) pid: i32,
+    pub(crate) tid: i32,
+    pub(crate) ppid: i32,
+}
+
+/// The task a descriptor opened by a `/proc/self` or `/proc/thread-self`
+/// spelling (`opener`) is the directory of, or is below, as Linux resolved
+/// the selector at that open: a name looked up relative to the descriptor
+/// afterwards, by whichever task, is below that task's directory, as long
+/// as the lookup does not climb out of it. `thread_self` tells which
+/// selector it was, and `depth` how many names below that task's directory
+/// the descriptor is (`/proc/self` 0, `/proc/self/task` 1), so that a later
+/// lookup's `..` is counted against it. Known in every mode, a nested PID
+/// namespace and record and replay included, as it needs no procfs numbers
+/// (`OpenFileDescription::procfs_selector_task`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SelectorTask {
+    pub(crate) opener: OpenerTask,
+    pub(crate) thread_self: bool,
+    pub(crate) depth: usize,
+}
+
+impl SelectorTask {
+    /// Which selector governs the absolute spelling `path`, as `thread_self`,
+    /// and how many names below its task's directory the spelling is: the
+    /// last `/proc/self` or `/proc/thread-self` in it that the rest of the
+    /// spelling does not climb out of with `..`, counted lexically as Detcore
+    /// classifies procfs spellings (`normalize_observed_path`). `None` for a
+    /// relative spelling and for one no selector governs.
+    pub(crate) fn governing(path: &Path) -> Option<(bool, usize)> {
+        if !path.is_absolute() {
+            return None;
+        }
+        let mut names: Vec<&std::ffi::OsStr> = Vec::new();
+        // Whether the governing selector is `thread-self`, and how many
+        // names deep it is.
+        let mut governing: Option<(bool, usize)> = None;
+        for component in path.components() {
+            match component {
+                Component::Prefix(_) => return None,
+                Component::RootDir => {
+                    names.clear();
+                    governing = None;
+                }
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    names.pop();
+                    if governing.is_some_and(|(_, at)| names.len() < at) {
+                        governing = None;
+                    }
+                }
+                Component::Normal(name) => {
+                    names.push(name);
+                    if names.len() == 2
+                        && names[0] == "proc"
+                        && (name == "self" || name == "thread-self")
+                    {
+                        governing = Some((name == "thread-self", 2));
+                    }
+                }
+            }
+        }
+        governing.map(|(thread_self, at)| (thread_self, names.len() - at))
+    }
+
+    /// This selector task for a name `path` looked up relative to the
+    /// descriptor it describes, where the lookup stays within the task's
+    /// directory: `depth` moved by `path`'s names. `None` for an absolute
+    /// path, and for one whose `..` climbs out of the task's directory,
+    /// after which a selector it spells is resolved again, by the task that
+    /// looks it up.
+    pub(crate) fn below(self, path: &Path) -> Option<Self> {
+        let mut depth = self.depth;
+        for component in path.components() {
+            match component {
+                Component::Prefix(_) | Component::RootDir => return None,
+                Component::CurDir => {}
+                Component::ParentDir => depth = depth.checked_sub(1)?,
+                Component::Normal(_) => depth += 1,
+            }
+        }
+        Some(Self { depth, ..self })
+    }
+}
+
 /// Open-time target authority shared by every alias of a maps description.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct MapsTarget {
@@ -1232,6 +1400,178 @@ impl MapsTarget {
 pub(crate) fn schedstat_task_at(path: &Path, pid: i32, tid: i32) -> Option<i32> {
     let normalized = normalize_observed_path(path)?;
     ProcfsTask::parse(normalized.to_str()?, "schedstat")?.described_task(pid, tid)
+}
+
+/// The task whose `uid_map` or `gid_map` the spelling `path` names, where
+/// the caller's process is `pid` and the caller `tid`, as
+/// [`schedstat_task_at`] finds a `schedstat`'s.
+pub(crate) fn id_map_task_at(path: &Path, pid: i32, tid: i32) -> Option<i32> {
+    let normalized = normalize_observed_path(path)?;
+    let path = normalized.to_str()?;
+    let map = IdMapFile::of_path(path)?;
+    ProcfsTask::parse(path, map.name())?.described_task(pid, tid)
+}
+
+/// Whether the spelling `path` names the caller's own process's `uid_map` or
+/// `gid_map`, through `self` or `thread-self`. That process lives in the
+/// caller's user namespace, as every thread of it does: `unshare` and `setns`
+/// into a user namespace need a single-threaded caller.
+pub(crate) fn id_map_names_caller(path: &Path) -> bool {
+    let Some(normalized) = normalize_observed_path(path) else {
+        return false;
+    };
+    let Some(path) = normalized.to_str() else {
+        return false;
+    };
+    IdMapFile::of_path(path)
+        .and_then(|map| ProcfsTask::parse(path, map.name()))
+        .is_some_and(|task| task.process == TaskName::Caller)
+}
+
+/// Whether `opened`, the link of the descriptor the kernel's open returned,
+/// names the `uid_map` or `gid_map` that `path`, the open's spelling, named,
+/// of the same task. The kernel prints that link from the file it opened
+/// (`d_path`), whatever the spelling was: `/proc/<pid>/uid_map` for
+/// `/proc/self/uid_map`, and `/proc/<pid>/task/<tid>/uid_map` for
+/// `/proc/thread-self/uid_map`, numbered in the PID namespace of the procfs
+/// mount, the container's, which numbers tasks as Detcore does (the caller
+/// judges only a link whose numbers are Detcore's, as the kernel gives them
+/// or translated: `Detcore::link_numbers_are_detcores`). A spelling read
+/// before another thread moved the lookup's directory descriptor or working
+/// directory can name a map the kernel never opened: an ordinary file called
+/// `uid_map` there, or another task's map, has another link.
+///
+/// The task the spelling names, always by Detcore's numbers:
+/// - through `self` or `thread-self`, the task the selector named,
+///   `selector` (`Detcore::selector_opener`: below a selector directory, the
+///   task that directory's open named, else the caller; `None` confirms
+///   nothing), by its Detcore identity, `process` and `thread`. Never by the
+///   injected `getpid` and `gettid` answers it also records, which are for
+///   rendering only: a nested PID namespace numbers its tasks its own way, so
+///   they name another task of Detcore's table, or none, as for a `stat` the
+///   kernel opened ([`ProcfsFile::kernel_stat_task`]).
+/// - by number, those numbers, which are Detcore's only where
+///   `numbers_are_detcores`. In a nested PID namespace, whose numbers are its
+///   own, a numbered spelling confirms nothing, as Detcore binds an fdinfo's
+///   table by a numbered spelling only outside one
+///   (`Detcore::procfs_caller_ids`).
+///
+/// The link names its task by its numbers alone. Nothing confirms the
+/// spelling where the link names its task by a selector or by a number
+/// procfs would refuse, names another file, the other map, another task's
+/// map, or a thread's map for a process's (or the reverse), where there is
+/// no link, and where the spelling names no id map.
+pub(crate) fn id_map_link_confirms_spelling(
+    path: &Path,
+    opened: Option<&Path>,
+    selector: Option<OpenerTask>,
+    numbers_are_detcores: bool,
+) -> bool {
+    /// The id map `path` names, and the task it names it of.
+    fn named(path: &Path) -> Option<(IdMapFile, ProcfsTask)> {
+        let normalized = normalize_observed_path(path)?;
+        let path = normalized.to_str()?;
+        let map = IdMapFile::of_path(path)?;
+        Some((map, ProcfsTask::parse(path, map.name())?))
+    }
+    let Some((map, spelled)) = named(path) else {
+        return false;
+    };
+    let expected = if spelled.process == TaskName::Caller {
+        let Some(opener) = selector else {
+            return false;
+        };
+        spelled.bound_for(opener.process.as_raw(), opener.thread.as_raw())
+    } else if numbers_are_detcores {
+        spelled.bound()
+    } else {
+        return false;
+    };
+    let Some(expected) = expected else {
+        return false;
+    };
+    opened
+        .and_then(named)
+        .filter(|(opened_map, _)| *opened_map == map)
+        .and_then(|(_, task)| task.bound())
+        == Some(expected)
+}
+
+/// Which task's user namespace decides whether a process's `uid_map` or
+/// `gid_map`, classified by its spelling, is the map of the opener's own
+/// namespace ([`id_map_task`], for the id-map guard of
+/// `Detcore::handle_openat`, [`id_map_view_at_open`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum IdMapTask {
+    /// The opener's own process, which lives in the opener's namespace by
+    /// construction.
+    OpenersOwn,
+    /// Another task, whose namespace Detcore's record decides
+    /// (`tool_global::user_namespace_relation`).
+    Other(DetTid),
+    /// No task Detcore can name: a numbered spelling in a nested PID
+    /// namespace, whose numbers are its own.
+    Unknown,
+}
+
+/// The task whose user namespace decides an id map's view ([`IdMapTask`])
+/// for the open by `spelling` of the opener whose process is `caller`, by
+/// Detcore's identity:
+/// - through `self` or `thread-self`, the task the check of the descriptor's
+///   link took the spelling to name (`selector`, from
+///   `Detcore::selector_opener`): the opener's own process, or another
+///   process, below a selector directory it opened. The opener's own where
+///   no task was asked for, where the backend gave no link fact to check, as
+///   before that check.
+/// - by number, the task those numbers name where they are Detcore's
+///   (`caller_ids`, `Detcore::procfs_caller_ids`), the opener's own included,
+///   whose namespace its record answers too; none otherwise.
+pub(crate) fn id_map_task(
+    spelling: &Path,
+    selector: Option<OpenerTask>,
+    caller: DetTid,
+    caller_ids: Option<(i32, i32)>,
+) -> IdMapTask {
+    if id_map_names_caller(spelling) {
+        return match selector {
+            Some(named) if named.process != caller => IdMapTask::Other(named.process),
+            _ => IdMapTask::OpenersOwn,
+        };
+    }
+    caller_ids
+        .and_then(|(pid, tid)| id_map_task_at(spelling, pid, tid))
+        .map_or(IdMapTask::Unknown, |task| {
+            IdMapTask::Other(DetTid::from_raw(task))
+        })
+}
+
+/// The view a process's `uid_map` or `gid_map` binds at its open
+/// ([`IdMapView`]): the container namespace's own where `candidate` (its
+/// spelling classified it, in a run whose namespaces Hermit made, and the
+/// opener lives in the container's user namespace) and the map's task
+/// (`task`, [`id_map_task`]) lives in the opener's namespace: the opener's
+/// own process by construction, another task where Detcore's record says so
+/// (`relation`, asked only for [`IdMapTask::Other`]). The kernel's otherwise,
+/// so a map of a namespace a guest made, whose ids are the guest's own
+/// choice, keeps its bytes.
+pub(crate) fn id_map_view_at_open(
+    candidate: bool,
+    task: IdMapTask,
+    relation: Option<crate::scheduler::user_namespaces::UserNamespaceRelation>,
+) -> IdMapView {
+    let own = candidate
+        && match task {
+            IdMapTask::OpenersOwn => true,
+            IdMapTask::Other(_) => {
+                relation == Some(crate::scheduler::user_namespaces::UserNamespaceRelation::Same)
+            }
+            IdMapTask::Unknown => false,
+        };
+    if own {
+        IdMapView::ContainerOwn
+    } else {
+        IdMapView::Kernel
+    }
 }
 
 pub(crate) fn maps_task_at(path: &Path, pid: i32, tid: i32) -> Option<BoundTask> {
@@ -1507,6 +1847,30 @@ pub(crate) struct ProcfsFile {
     #[serde(default)]
     fdinfo_table: Option<FdinfoTable>,
     bound_thread_identity: Option<(i32, i32, i32)>,
+    /// For a thread's `stat` or `status` the kernel opened by
+    /// `/proc/thread-self` (`ThreadStat`, `ThreadStatus`), the opener's
+    /// task by Detcore's own identity, bound at the open with
+    /// [`Self::bound_thread_identity`], whose numbers are the injected
+    /// `getpid` and `gettid` answers, the opener's PID namespace's: in a
+    /// nested namespace they name no task of Detcore's table, or another
+    /// one. The task whose start the file shows
+    /// ([`Self::kernel_stat_task`]). Positional in the global RPC's bincode
+    /// (`ExecFdState`), at `GLOBAL_RPC_REVISION` 65.
+    #[serde(default)]
+    bound_thread_task: Option<DetTid>,
+    /// For a process's `stat` opened by `/proc/self` (`Stat`), the process
+    /// `self` named, bound at the open ([`Self::bind_opener_process`]): the
+    /// opener's, or below a `/proc/self` directory the process that
+    /// directory's open named. Linux resolves `self` at that lookup
+    /// (`proc_self_get_link`, then `proc_pid_lookup`), so the file names that
+    /// process whoever reads it first, a child that inherited the descriptor
+    /// included: its start (field 22, [`Self::kernel_stat_task`]), pid
+    /// (field 1, as numbered at the open) and parent (field 4, as it is at
+    /// each read, [`Self::kernel_stat_parent`]) are that process's.
+    /// Positional in the global RPC's bincode (`ExecFdState`), at
+    /// `GLOBAL_RPC_REVISION` 65.
+    #[serde(default)]
+    bound_opener_process: Option<OpenerTask>,
     /// For a task's `schedstat`, the task it describes, found when it was
     /// opened ([`ProcfsFile::bind_schedstat_thread`]); `None` where none was.
     #[serde(default)]
@@ -1569,6 +1933,14 @@ pub(crate) struct ProcfsFile {
     /// snapshot and re-derives this.
     #[serde(skip)]
     sanitize_refusal: Option<String>,
+    /// Why a capture of this file was refused for want of a rewind
+    /// (`Detcore::drain_procfs`): the host cursor of the descriptor is left at
+    /// the end of the file and cannot be put back, so every read through this
+    /// description is refused again, by the same reason, instead of capturing
+    /// nothing and reading as an empty file. Serialized, so that wherever the
+    /// description is rebuilt it is still one that cannot be read.
+    #[serde(default)]
+    capture_refusal: Option<String>,
     offset: usize,
     /// For a file that follows its record's sequence
     /// ([`Self::follows_record_sequence`]), where the sequence is (Linux's
@@ -1598,8 +1970,29 @@ pub(crate) struct ProcfsFile {
     /// (`Detcore::take_procfs_sequence`), as Linux keeps it in the one
     /// `struct file` and `seq_file` every process shares
     /// (`ThreadState::share_procfs_sequences` marks it, before the fork).
+    /// The same for a process's `uid_map` or `gid_map`, whose sequence is its
+    /// iterator ([`Self::id_map_cursor`], [`Self::sequence`]).
     #[serde(default)]
     sequence_shared: bool,
+    /// For a process's `uid_map` or `gid_map`: Linux's `seq_file` iterator
+    /// for this description ([`seq_file::SeqCursor`]), apart from the file
+    /// position, [`Self::offset`]. Every read and seek that traverses takes
+    /// the map's records anew and runs the iterator over them
+    /// (`Detcore::read_id_map`, `Detcore::seek_id_map`). Never serialized:
+    /// an id map's description crosses no exec, and where a fork copies it
+    /// where the tool runs in each guest process, the iterator travels as the
+    /// record sequence the copies share ([`Self::sequence`]).
+    #[serde(skip)]
+    id_map_cursor: seq_file::SeqCursor,
+    /// For a process's `uid_map` or `gid_map` that a fork copied, where the
+    /// tool runs in each guest process, while its iterator was in the one
+    /// state a shared record sequence cannot carry
+    /// ([`seq_file::SeqCursor::shared_form`]): why every later read, seek and
+    /// write of the description, in either process, is refused by name
+    /// ([`Self::sanitize_refusal`]). Never serialized, as
+    /// [`Self::id_map_cursor`] is not.
+    #[serde(skip)]
+    sequence_refusal: Option<String>,
 }
 
 /// The state of a per-process file's record sequence that Linux keeps in the
@@ -1910,7 +2303,26 @@ fn mountinfo_observation_order(rows: &[MountInfoRow]) -> Vec<u64> {
 /// Guest-visible values used to normalize one procfs snapshot.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ProcfsSnapshotContext {
-    pub(crate) virtual_uptime_seconds: u64,
+    /// The virtual uptime of the read that takes the snapshot, to the clock
+    /// tick (centisecond), which `/proc/uptime` prints and `/proc/stat`'s
+    /// CPU columns count in whole seconds.
+    pub(crate) virtual_uptime: crate::syscalls::sysinfo::VirtualUptime,
+    /// The start time (field 22) of the task a `stat` the kernel opened
+    /// describes (`ProcfsFile::kernel_stat_task`), in clock ticks since the
+    /// virtual boot (`Detcore::stat_start_ticks`): the start Detcore renders
+    /// for the same task where it opens the file itself, or `Err` naming why
+    /// Detcore cannot name that task, which refuses the snapshot by name.
+    /// Present only for such a snapshot.
+    pub(crate) kernel_stat_start_ticks: Option<Result<u64, String>>,
+    /// The parent (field 4) of the task a `stat` the kernel opened by
+    /// `/proc/self` or `/proc/thread-self` describes, where the reader is not
+    /// of that task's process (`ProcfsFile::kernel_stat_parent`): the task's
+    /// current parent, as the kernel took it from its `real_parent` at this
+    /// read, numbered as the task's own `getppid` would answer now
+    /// (`Detcore::kernel_stat_parent`), or `Err` naming why Detcore cannot
+    /// number it, which refuses the snapshot by name. `None` where the reader
+    /// is of that process, whose own parent at this read is `virtual_ppid`.
+    pub(crate) kernel_stat_parent: Option<Result<i32, String>>,
     /// `/proc/stat` `btime`: the boot instant, independent of elapsed time.
     /// Present only for snapshots that render it (see `needs_boot_time`), so
     /// an unrepresentable boot instant refuses `/proc/stat` alone.
@@ -2209,6 +2621,9 @@ impl ProcfsFile {
             _ if is_block_inflight_path(&path) => ProcfsKind::BlockInflight,
             _ if is_btrfs_bytes_may_use_path(&path) => ProcfsKind::BtrfsBytesMayUse,
             _ if is_irq_per_cpu_count_path(&path) => ProcfsKind::IrqPerCpuCount,
+            other if let Some(map) = IdMapFile::of_path(other) => {
+                ProcfsKind::IdMap(map, IdMapView::Kernel)
+            }
             _ => sysfs_rtc_kind(&path)?,
         };
         // `/proc/mounts` is Linux's link to the caller's `self/mounts`.
@@ -2243,6 +2658,8 @@ impl ProcfsFile {
             fdinfo_owner: None,
             fdinfo_table: None,
             bound_thread_identity: None,
+            bound_thread_task: None,
+            bound_opener_process: None,
             schedstat_thread: None,
             timer_slack_identity: None,
             link_name: None,
@@ -2252,9 +2669,12 @@ impl ProcfsFile {
             mount_view_kernel: None,
             contents: None,
             sanitize_refusal: None,
+            capture_refusal: None,
             offset: 0,
             read_pos: None,
             sequence_shared: false,
+            id_map_cursor: seq_file::SeqCursor::default(),
+            sequence_refusal: None,
         }
     }
 
@@ -2277,6 +2697,7 @@ impl ProcfsFile {
             mounts: self.rendered || files.mounts,
             locks: self.rendered || files.locks,
             address_space: self.rendered || files.address_space,
+            maps: self.rendered || files.maps,
         })
     }
 
@@ -2372,7 +2793,7 @@ impl ProcfsFile {
     /// (`Detcore::kernel_serves_every_status`, `kept_by_kernel`); every
     /// other open of one stays the kernel's. So is a process's `environ`
     /// (package K item 2b slice 2b-3: `Detcore::kernel_serves_every_environ`).
-    const PER_PROCESS_KINDS: [(ProcfsKind, &'static str); 14] = [
+    const PER_PROCESS_KINDS: [(ProcfsKind, &'static str); 15] = [
         (ProcfsKind::ProcessCgroup, "cgroup"),
         (ProcfsKind::ProcessAuxv, "auxv"),
         (ProcfsKind::Mountinfo, "mountinfo"),
@@ -2387,10 +2808,11 @@ impl ProcfsFile {
         (ProcfsKind::SmapsRollup, "smaps_rollup"),
         (ProcfsKind::ProcessStatus, "status"),
         (ProcfsKind::ProcessEnviron, "environ"),
+        (ProcfsKind::Maps, "maps"),
     ];
 
     /// The names of the per-process files Detcore renders.
-    pub(crate) const PER_PROCESS_NAMES: [&'static str; 14] = [
+    pub(crate) const PER_PROCESS_NAMES: [&'static str; 15] = [
         "cgroup",
         "auxv",
         "mountinfo",
@@ -2405,6 +2827,7 @@ impl ProcfsFile {
         "smaps_rollup",
         "status",
         "environ",
+        "maps",
     ];
 
     /// Pin which view of the mounts this kernel-opened `mountinfo` or `mounts`
@@ -2528,6 +2951,7 @@ impl ProcfsFile {
         match self.kind {
             ProcfsKind::Smaps => Some(AddressSpaceFile::Smaps),
             ProcfsKind::SmapsRollup => Some(AddressSpaceFile::SmapsRollup),
+            ProcfsKind::Maps => Some(AddressSpaceFile::Maps),
             _ => None,
         }
     }
@@ -2675,7 +3099,7 @@ impl ProcfsFile {
     /// Record where a positioned read of this file left the sequence
     /// (`m->read_pos`, which `seq_read_iter` advances by the bytes it copied
     /// for every read, positioned or not): `position`, the read's start plus
-    /// the bytes it copied.
+    /// the bytes it copied. For a file that follows its record's sequence.
     pub(crate) fn note_read_end(&mut self, position: usize) {
         if self.follows_record_sequence() {
             self.read_pos = Some(position);
@@ -2692,17 +3116,45 @@ impl ProcfsFile {
     /// Before a fork copies this description where the tool runs in each
     /// guest process: from then on its record's sequence lives in Detcore's
     /// global state, if it follows one ([`Self::follows_record_sequence`]).
-    /// Whether it does.
+    /// A process's `uid_map` or `gid_map` shares its iterator so
+    /// ([`Self::sequence`]), unless the iterator is in the one state the
+    /// sequence cannot carry ([`seq_file::SeqCursor::shared_form`]): then
+    /// the copies cannot follow one iterator, and every later operation on
+    /// the description, in either process, is refused by name
+    /// ([`Self::sequence_refusal`]). Whether the sequence is shared.
     pub(crate) fn share_sequence(&mut self) -> bool {
-        if self.follows_record_sequence() {
+        if self.is_id_map() {
+            let unshared = !self.sequence_shared && self.sequence_refusal.is_none();
+            if unshared && self.id_map_cursor.shared_form().is_some() {
+                self.sequence_shared = true;
+            } else if unshared {
+                self.sequence_refusal = Some(id_map_unshared_refusal(
+                    "a read continued it before a fork copied the description",
+                ));
+            }
+        } else if self.follows_record_sequence() {
             self.sequence_shared = true;
         }
         self.sequence_shared
     }
 
     /// This file's record sequence as Linux's open file description holds
-    /// it ([`ProcfsSequence`]).
+    /// it ([`ProcfsSequence`]). For a process's `uid_map` or `gid_map`, the
+    /// file position, and the iterator in the form the sequence carries
+    /// ([`seq_file::SeqCursor::shared_form`]): `m->read_pos`, and the bytes
+    /// it buffered, `None` while it has shown no record.
     pub(crate) fn sequence(&self) -> ProcfsSequence {
+        if self.is_id_map() {
+            let (read_pos, buffered) = self.id_map_cursor.shared_form().expect(
+                "a shared id map's iterator stays in a form its sequence carries \
+                 (Detcore::read_id_map refuses the read that would leave another)",
+            );
+            return ProcfsSequence {
+                offset: self.offset,
+                read_pos: Some(read_pos),
+                contents: buffered,
+            };
+        }
         ProcfsSequence {
             offset: self.offset,
             read_pos: self.read_pos,
@@ -2714,6 +3166,11 @@ impl ProcfsFile {
     /// whichever process, left it.
     pub(crate) fn adopt_sequence(&mut self, sequence: ProcfsSequence) {
         self.offset = sequence.offset;
+        if self.is_id_map() {
+            self.id_map_cursor =
+                seq_file::SeqCursor::from_shared(sequence.read_pos.unwrap_or(0), sequence.contents);
+            return;
+        }
         self.read_pos = sequence.read_pos;
         self.contents = sequence.contents;
     }
@@ -2796,6 +3253,9 @@ impl ProcfsFile {
             // backend's memory map where there is no kernel file to
             // sanitize (`memory_map::smaps`).
             ProcfsKind::Smaps | ProcfsKind::SmapsRollup if !files.address_space => None,
+            // A process's `maps`, rendered from the backend's memory map
+            // where there is no kernel file (package K slice K10).
+            ProcfsKind::Maps if !files.maps => None,
             // A task's `arch_status` describes the CPU the guest's CPUID
             // instruction reports, so Detcore renders it exactly where it
             // renders `/proc/cpuinfo`, from the same table.
@@ -2885,6 +3345,11 @@ impl ProcfsFile {
             // A task's `statm`, `io` and `arch_status` are `ONE()` entries
             // too (fs/proc/base.c), served by `proc_single_file_operations`.
             ProcfsKind::Statm | ProcfsKind::ProcessIo | ProcfsKind::ArchStatus => false,
+            // A process's `uid_map` and `gid_map` are `.read = seq_read` with
+            // no `.read_iter` (`proc_uid_map_operations` and
+            // `proc_gid_map_operations`, fs/proc/base.c in v7.3), as before
+            // Detcore classified them, when the kernel served every read.
+            ProcfsKind::IdMap(..) => false,
             _ => true,
         }
     }
@@ -2893,11 +3358,12 @@ impl ProcfsFile {
     /// the first read, as for a captured file: Linux renders `/proc/uptime`
     /// (`uptime_proc_show`) and `/proc/stat` (`show_stat`) when they are
     /// read, and the time they show is the virtual time of that read, not of
-    /// the open. Each snapshot is a function of the uptime seconds of that
-    /// read and of facts fixed for the run, so the first read records those
-    /// seconds on the placeholder (`syscalls::files::rendered_procfs`), where
-    /// a process that shares the open file, or the image after `exec`, finds
-    /// them on a backend that keeps Detcore's state per process.
+    /// the open. Each snapshot is a function of the uptime of that read, to
+    /// the clock tick, and of facts fixed for the run, so the first read
+    /// records that uptime on the placeholder
+    /// (`syscalls::files::rendered_procfs`), where a process that shares the
+    /// open file, or the image after `exec`, finds it on a backend that keeps
+    /// Detcore's state per process.
     ///
     /// A per-process file too: Linux's `single_open` file runs its `show`
     /// method at the first read, which finds the task again (ESRCH once it is
@@ -3008,7 +3474,7 @@ impl ProcfsFile {
             // The text is the address space's mappings as the backend's
             // memory map lists them at the first read
             // (`Detcore::render_address_space_file`).
-            ProcfsKind::Smaps | ProcfsKind::SmapsRollup => b"",
+            ProcfsKind::Smaps | ProcfsKind::SmapsRollup | ProcfsKind::Maps => b"",
             _ => unreachable!("{:?} has no rendered path", self.kind),
         }
     }
@@ -3105,9 +3571,27 @@ impl ProcfsFile {
     /// every read path stops the run with this named reason (or
     /// fails the guest's read with `EIO` under
     /// `--allow-unsupported-syscalls`); no snapshot is held while
-    /// refused, so there are no placeholder bytes to serve.
+    /// refused, so there are no placeholder bytes to serve. Or, for a
+    /// process's `uid_map` or `gid_map`, why its copies cannot follow one
+    /// iterator ([`Self::sequence_refusal`]), which its reads, seeks and
+    /// writes refuse by.
     pub(crate) fn sanitize_refusal(&self) -> Option<&str> {
-        self.sanitize_refusal.as_deref()
+        self.sanitize_refusal
+            .as_deref()
+            .or(self.sequence_refusal.as_deref())
+    }
+
+    /// Why a capture of this file was refused for want of a rewind, when it
+    /// was ([`Self::note_capture_refusal`]).
+    pub(crate) fn capture_refusal(&self) -> Option<&str> {
+        self.capture_refusal.as_deref()
+    }
+
+    /// Remember that a capture of this file was refused for `reason`, a
+    /// descriptor that cannot seek back to offset 0 having been read to its
+    /// end: this description cannot be read again.
+    pub(crate) fn note_capture_refusal(&mut self, reason: String) {
+        self.capture_refusal = Some(reason);
     }
 
     /// The kernel process and thread numbers in `contents`, a process's
@@ -3210,12 +3694,185 @@ impl ProcfsFile {
         })
     }
 
+    /// The task, by Detcore's own identity (its `DetTid`'s raw value), a
+    /// `stat` the kernel opened describes, so that its start time (field 22)
+    /// is that task's, the task the open found, as Linux binds every
+    /// spelling at the open, whoever reads the file first:
+    ///
+    /// - `/proc/self/stat` (`Stat`): the process `self` named, the opener's
+    ///   or that of the `/proc/self` directory it was opened below, as its
+    ///   open bound it ([`Self::bound_opener_process`]).
+    /// - `/proc/thread-self/stat` (`ThreadStat`): the thread `thread-self`
+    ///   named, likewise ([`Self::bound_thread_task`]).
+    /// - `/proc/<pid>[/task/<tid>]/stat` (`ProcessStat`): the kernel's field
+    ///   1, which the kernel's open resolved, numbered in the PID namespace of
+    ///   the procfs mount, the container's. That is Detcore's numbering where
+    ///   the backend's kernel numbers are Detcore's
+    ///   (`kernel_numbers_are_detcores`: no backend registered the thread's
+    ///   physical ids), or where the caller filled `guest_numbers` (0 for a
+    ///   number with none, as the renumbered file shows it).
+    ///
+    /// Never the injected `getpid` and `gettid` answers field 1 of the first
+    /// two shows: a nested PID namespace numbers its tasks its own way, so
+    /// they name another task of Detcore's table, or none (Hermit's own init
+    /// for its pid 1). `Err` names why Detcore cannot name the task: an open
+    /// that bound no opener, or a kernel numbering that is not Detcore's and
+    /// was not translated (no supported route reaches either: every open of
+    /// those spellings binds its opener, and the routes whose kernel numbers
+    /// are not Detcore's translate them or are refused before this). The
+    /// caller makes it the snapshot's named refusal rather than a start time
+    /// Detcore would have to make up ([`Self::initialize`]). `None` for any
+    /// other file, for a `stat` Detcore renders itself (whose snapshot carries
+    /// its task's facts), and for a line the grammar cannot parse, which the
+    /// sanitizer refuses by its own reason.
+    pub(crate) fn kernel_stat_task(
+        &self,
+        contents: &[u8],
+        kernel_numbers_are_detcores: bool,
+    ) -> Option<Result<i32, &'static str>> {
+        if self.rendered {
+            return None;
+        }
+        match &self.kind {
+            ProcfsKind::Stat => Some(
+                self.bound_opener_process
+                    .map(|opener| opener.process.as_raw())
+                    .ok_or("its open bound no opener process"),
+            ),
+            ProcfsKind::ThreadStat => Some(
+                self.bound_thread_task
+                    .map(|task| task.as_raw())
+                    .ok_or("its open bound no opener thread"),
+            ),
+            ProcfsKind::ProcessStat => {
+                let pid = parse_stat(contents).ok()?.pid;
+                Some(match &self.guest_numbers {
+                    Some(numbers) => Ok(renumbered_id(pid, numbers)),
+                    None if kernel_numbers_are_detcores => Ok(pid),
+                    None => Err(
+                        "its field 1 is the kernel's number, which is not Detcore's numbering and \
+                         was not translated",
+                    ),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// For a task's own `stat` the kernel opened, by `/proc/self` (`Stat`) or
+    /// `/proc/thread-self` (`ThreadStat`): the task its open bound, by
+    /// Detcore's identity (the process, or the thread), and that task's
+    /// current parent, by Detcore's numbering, which its field 4 shows. The
+    /// kernel took that parent from the task's `real_parent` (a thread's is
+    /// its process's) when it generated `contents` for this read, numbered in
+    /// the PID namespace of the procfs mount, the container's, which is
+    /// Detcore's numbering where the backend's kernel numbers are Detcore's
+    /// (`kernel_numbers_are_detcores`); `Err` names why otherwise. The caller
+    /// uses it where another process reads the file, numbered as the bound
+    /// task's own `getppid` would answer (`Detcore::kernel_stat_parent`); a
+    /// reader of the bound task's own process has its current parent in its
+    /// own `getppid` at the snapshot. `None` for any other file, one Detcore
+    /// renders, one bound to nothing, and a line the grammar cannot parse,
+    /// which the sanitizer refuses by its own reason.
+    pub(crate) fn kernel_stat_parent(
+        &self,
+        contents: &[u8],
+        kernel_numbers_are_detcores: bool,
+    ) -> Option<(DetTid, Result<i32, &'static str>)> {
+        if self.rendered {
+            return None;
+        }
+        let task = match self.kind {
+            ProcfsKind::Stat => self.bound_opener_process?.process,
+            ProcfsKind::ThreadStat => self.bound_thread_task?,
+            _ => return None,
+        };
+        let parent = parse_stat(contents).ok()?.ppid;
+        Some((
+            task,
+            kernel_numbers_are_detcores.then_some(parent).ok_or(
+                "its field 4 is the kernel's number, which is not Detcore's numbering and was \
+                 not translated",
+            ),
+        ))
+    }
+
+    /// Whether this is a process's `stat` by `/proc/self`, which binds its
+    /// opener's process at the open ([`Self::bind_opener_process`]).
+    pub(crate) fn needs_bound_opener_process(&self) -> bool {
+        self.kind == ProcfsKind::Stat
+    }
+
+    /// Bind a process's `stat` by `/proc/self` to the process `self` named at
+    /// the open, `opener` ([`Self::bound_opener_process`]).
+    pub(crate) fn bind_opener_process(&mut self, opener: OpenerTask) {
+        assert!(
+            self.needs_bound_opener_process(),
+            "only a process's stat by /proc/self binds its opener process"
+        );
+        self.bound_opener_process = Some(opener);
+    }
+
     /// Returns true when the procfs inode binds to the thread that opened it.
     pub(crate) fn needs_bound_thread_identity(&self) -> bool {
         matches!(
             self.kind,
             ProcfsKind::ThreadStat | ProcfsKind::ThreadStatus | ProcfsKind::TimerSlack(None)
         )
+    }
+
+    /// Whether this file, classified by a `/proc/self` or `/proc/thread-self`
+    /// spelling, binds at its open the task that selector named
+    /// ([`Self::bind_opener_process`], [`Self::bind_thread_identity`]), so
+    /// that its open is checked against the descriptor's own link first
+    /// ([`Self::selector_link_confirms`]).
+    pub(crate) fn binds_selector_task(&self) -> bool {
+        self.needs_bound_opener_process() || self.needs_bound_thread_identity()
+    }
+
+    /// Whether `opened`, the link of the descriptor the kernel's open
+    /// returned, in the guest's numbers, names this file of `selector`, the
+    /// task the open's `self` or `thread-self` named, which the binding
+    /// binds (`Detcore::selector_opener`): its process's
+    /// `/proc/<pid>/stat` or `/proc/<pid>/timerslack_ns` for `/proc/self`,
+    /// its thread's `/proc/<pid>/task/<tid>/stat` or `status` for
+    /// `/proc/thread-self`. The kernel prints that link from the file it
+    /// opened (`d_path`), whatever the spelling was, naming the task by its
+    /// numbers in the PID namespace of the procfs mount, the container's,
+    /// which numbers tasks as Detcore does (the caller judges only a link
+    /// whose numbers are Detcore's, as the kernel gives them or translated:
+    /// `Detcore::link_numbers_are_detcores`). So the task is compared by
+    /// Detcore's identity, `selector.process` and `selector.thread`, never
+    /// by the injected `getpid` and `gettid` answers the record also holds,
+    /// which are for rendering only: a nested PID namespace numbers its tasks
+    /// its own way, so they can name another task of Detcore's table.
+    ///
+    /// A spelling read before another thread moved the lookup's directory
+    /// descriptor can name a file the kernel never opened: an ordinary file
+    /// of that name has another link, and so has another task's file.
+    /// Nothing confirms a link that names another file, another task, a
+    /// thread's file for a process's (or the reverse), or its task by a
+    /// selector, nor no link, nor a file that binds no selector's task.
+    pub(crate) fn selector_link_confirms(
+        &self,
+        opened: Option<&Path>,
+        selector: OpenerTask,
+    ) -> bool {
+        let (filename, thread) = match self.kind {
+            ProcfsKind::Stat => ("stat", None),
+            ProcfsKind::TimerSlack(None) => ("timerslack_ns", None),
+            ProcfsKind::ThreadStat => ("stat", Some(selector.thread.as_raw())),
+            ProcfsKind::ThreadStatus => ("status", Some(selector.thread.as_raw())),
+            _ => return false,
+        };
+        let expected = BoundTask {
+            process: selector.process.as_raw(),
+            thread,
+        };
+        opened
+            .and_then(normalize_observed_path)
+            .and_then(|link| ProcfsTask::parse(link.to_str()?, filename)?.bound())
+            == Some(expected)
     }
 
     /// Whether this is a task's `schedstat`.
@@ -3235,9 +3892,89 @@ impl ProcfsFile {
         self.schedstat_thread
     }
 
-    /// Binds a thread-self procfs inode to its opener's process identity.
+    /// Whether this is a process's `uid_map` or `gid_map`.
+    pub(crate) fn is_id_map(&self) -> bool {
+        matches!(self.kind, ProcfsKind::IdMap(..))
+    }
+
+    /// Bind a process's `uid_map` or `gid_map` to the view its open found
+    /// ([`IdMapView`]). Every later snapshot, a rebuilt one included, is for
+    /// that opener.
+    pub(crate) fn bind_id_map_view(&mut self, view: IdMapView) {
+        match &mut self.kind {
+            ProcfsKind::IdMap(_, bound) => *bound = view,
+            _ => panic!("only an id map binds its view"),
+        }
+    }
+
+    /// The view a process's `uid_map` or `gid_map` was bound to at its open,
+    /// or `None` for any other file.
+    #[cfg(test)]
+    pub(crate) fn id_map_view(&self) -> Option<IdMapView> {
+        match self.kind {
+            ProcfsKind::IdMap(_, view) => Some(view),
+            _ => None,
+        }
+    }
+
+    /// For a process's `uid_map` or `gid_map`: the map's records as its
+    /// `show` renders them now, from the capture of the kernel's file a read
+    /// or a seek just made (`Detcore::id_map_records`), which leaves the
+    /// description holding no snapshot. `None` for any other file.
+    pub(crate) fn take_id_map_records(&mut self) -> Option<Vec<u8>> {
+        self.is_id_map()
+            .then(|| self.contents.take().unwrap_or_default())
+    }
+
+    /// For a process's `uid_map` or `gid_map`: its iterator
+    /// ([`Self::id_map_cursor`]), the file position, and whether a fork
+    /// shares the iterator ([`Self::sequence_is_shared`]). `None` for any
+    /// other file.
+    pub(crate) fn id_map_read_state(&self) -> Option<(seq_file::SeqCursor, usize, bool)> {
+        self.is_id_map().then(|| {
+            (
+                self.id_map_cursor.clone(),
+                self.offset,
+                self.sequence_shared,
+            )
+        })
+    }
+
+    /// Keep the iterator a read of a process's `uid_map` or `gid_map` left
+    /// (`Detcore::read_id_map`), and, for a read at the file position, the
+    /// position it reached, as `seq_read` sets `*ppos` (fs/seq_file.c:152-166
+    /// at v7.3); a positioned read leaves the file position where it was.
+    pub(crate) fn note_id_map_read(&mut self, cursor: seq_file::SeqCursor, offset: Option<usize>) {
+        assert!(self.is_id_map(), "only an id map's read runs its iterator");
+        self.id_map_cursor = cursor;
+        if let Some(offset) = offset {
+            self.offset = offset;
+        }
+    }
+
+    /// Whether `seq_lseek` of a process's `uid_map` or `gid_map` to `offset`
+    /// traverses ([`seq_file::SeqCursor::seek_traverses`]), which shows the
+    /// map's records as they are now.
+    pub(crate) fn id_map_seek_traverses(&self, offset: usize) -> bool {
+        self.is_id_map() && self.id_map_cursor.seek_traverses(offset)
+    }
+
+    /// `seq_lseek` of a process's `uid_map` or `gid_map` to `offset`, over
+    /// `rendered`, the records its `show` renders now: the iterator traverses
+    /// there unless it is there already, and the file position is `offset`
+    /// ([`seq_file::SeqCursor::seek`]).
+    pub(crate) fn seek_id_map(&mut self, rendered: &[u8], offset: usize) {
+        assert!(self.is_id_map(), "only an id map's seek runs its iterator");
+        self.id_map_cursor.seek(rendered, offset);
+        self.offset = offset;
+    }
+
+    /// Binds a thread-self procfs inode to its opener's process identity:
+    /// `tgid`, `tid` and `ppid` as the opener's PID namespace numbers them,
+    /// and `opener`, its task by Detcore's own identity
+    /// ([`Self::bound_thread_task`]).
     // TODO-HUMAN-REVIEW(PR-964): Review open-time procfs thread binding.
-    pub(crate) fn bind_thread_identity(&mut self, tgid: i32, tid: i32, ppid: i32) {
+    pub(crate) fn bind_thread_identity(&mut self, tgid: i32, tid: i32, ppid: i32, opener: DetTid) {
         assert!(
             self.needs_bound_thread_identity(),
             "only thread-self procfs files bind an opener identity"
@@ -3246,6 +3983,7 @@ impl ProcfsFile {
             ProcfsKind::TimerSlack(target @ None) => *target = Some(tgid),
             ProcfsKind::ThreadStat | ProcfsKind::ThreadStatus => {
                 self.bound_thread_identity = Some((tgid, tid, ppid));
+                self.bound_thread_task = Some(opener);
             }
             _ => unreachable!("non-binding procfs kind requested an opener identity"),
         }
@@ -3326,8 +4064,10 @@ impl ProcfsFile {
     /// SEEK_DATA and SEEK_HOLE are EINVAL before and after the snapshot is
     /// taken. `/proc/<pid>/cgroup` (Codex review of
     /// https://github.com/rrnewton/hermit/pull/4386), a process's mount
-    /// tables, and its `statm`, `io` and `arch_status`; the other process
-    /// files served from a snapshot still seek as a memory file once read.
+    /// tables, its `statm`, `io` and `arch_status`, and its `uid_map` and
+    /// `gid_map` (`proc_uid_map_operations`' `.llseek = seq_lseek`,
+    /// fs/proc/base.c in v7.3). The other process files served from a
+    /// snapshot still seek as a memory file once read.
     pub(crate) fn seeks_only_from_start_or_position(&self) -> bool {
         matches!(
             self.kind,
@@ -3337,6 +4077,7 @@ impl ProcfsFile {
                 | ProcfsKind::Statm
                 | ProcfsKind::ProcessIo
                 | ProcfsKind::ArchStatus
+                | ProcfsKind::IdMap(..)
         )
     }
 
@@ -3388,7 +4129,9 @@ impl ProcfsFile {
     // TODO-HUMAN-REVIEW(PR-955): Review deterministic UUID snapshot input.
     pub(crate) fn initialize(&mut self, contents: Vec<u8>, context: ProcfsSnapshotContext) {
         let ProcfsSnapshotContext {
-            virtual_uptime_seconds,
+            virtual_uptime,
+            kernel_stat_start_ticks,
+            kernel_stat_parent,
             virtual_boot_time_seconds,
             virtual_realtime_seconds,
             virtual_pid,
@@ -3440,11 +4183,59 @@ impl ProcfsFile {
             return;
         }
         let mut sanitize_refusal: Option<String> = None;
+        // A `stat` the kernel opened shows the start Detcore records for the
+        // task it describes, as Detcore's own rendering does; 0 for a task
+        // Detcore did not create (Hermit's own init). Where Detcore cannot
+        // name that task, the snapshot is the sanitizer's named refusal (a
+        // policy refusal under strict, EIO otherwise), never a start time
+        // made up for it. A caller that supplies no start (`None`) gets 0, as
+        // before starts were recorded.
+        let stat_start = || {
+            kernel_stat_start_ticks
+                .clone()
+                .unwrap_or(Ok(0))
+                .map_err(|why| {
+                    counted_refusal_reason(
+                        "stat",
+                        format!("Detcore cannot name the task whose start time (field 22) it shows: {why}"),
+                    )
+                })
+        };
+        // And its parent (field 4) as it is at this read, as Linux's
+        // `do_task_stat` takes `real_parent` when it shows the file, so a task
+        // whose parent exited after the open shows the parent that adopted
+        // it: for a reader of the bound task's own process, its own `getppid`
+        // at this read (`virtual_ppid`); for another reader, the one the
+        // caller found for the bound task (`kernel_stat_parent`), or `Err`
+        // naming why it could not, which refuses the snapshot by name.
+        let current_parent = || match kernel_stat_parent.clone() {
+            None => Ok(virtual_ppid),
+            Some(Ok(parent)) => Ok(parent),
+            Some(Err(why)) => Err(counted_refusal_reason(
+                "stat",
+                format!("Detcore cannot name the parent (field 4) of the task it shows: {why}"),
+            )),
+        };
         self.contents = Some(match &self.kind {
-            ProcfsKind::Stat => checked_or_refusal(
-                sanitize_stat_checked(&contents, Some((virtual_pid, virtual_ppid))),
-                &mut sanitize_refusal,
-            ),
+            // A process's own `stat` shows the process its open bound, not
+            // the reader: its pid (field 1) as it was numbered at that open,
+            // which a task keeps, and its parent (field 4) as it is now
+            // (`current_parent`). Without a binding (a caller that binds
+            // none), the snapshot's own identity, as before bindings.
+            ProcfsKind::Stat => {
+                let identity = match self.bound_opener_process {
+                    None => Ok((virtual_pid, virtual_ppid)),
+                    Some(opener) => current_parent().map(|parent| (opener.pid, parent)),
+                };
+                checked_or_refusal(
+                    identity.and_then(|identity| {
+                        stat_start().and_then(|start_ticks| {
+                            sanitize_stat_checked(&contents, Some(identity), start_ticks)
+                        })
+                    }),
+                    &mut sanitize_refusal,
+                )
+            }
             ProcfsKind::Status => checked_or_refusal(
                 sanitize_status_held_checked(
                     &contents,
@@ -3456,15 +4247,29 @@ impl ProcfsFile {
                 ),
                 &mut sanitize_refusal,
             ),
-            ProcfsKind::ThreadStat => {
-                let (_, tid, ppid) = self
-                    .bound_thread_identity
-                    .expect("thread-self stat was not bound when opened");
-                checked_or_refusal(
-                    sanitize_stat_checked(&contents, Some((tid, ppid))),
-                    &mut sanitize_refusal,
-                )
-            }
+            // A thread's own `stat` shows the thread its open bound: its tid
+            // (field 1) as it was numbered at that open, and its process's
+            // parent (field 4) as it is now (`current_parent`), not the parent
+            // at the open its identity also holds. One whose open bound none
+            // (no supported route opens one so) is the same named refusal as
+            // a start Detcore cannot name, not a panic.
+            ProcfsKind::ThreadStat => checked_or_refusal(
+                self.bound_thread_identity
+                    .ok_or_else(|| {
+                        counted_refusal_reason(
+                            "stat",
+                            "Detcore cannot name the thread a /proc/thread-self/stat shows: its \
+                             open bound no thread identity",
+                        )
+                    })
+                    .and_then(|(_, tid, _)| current_parent().map(|parent| (tid, parent)))
+                    .and_then(|identity| {
+                        stat_start().and_then(|start_ticks| {
+                            sanitize_stat_checked(&contents, Some(identity), start_ticks)
+                        })
+                    }),
+                &mut sanitize_refusal,
+            ),
             ProcfsKind::ThreadStatus => {
                 let (tgid, tid, ppid) = self
                     .bound_thread_identity
@@ -3483,7 +4288,9 @@ impl ProcfsFile {
             }
             ProcfsKind::ProcessStat => {
                 let sanitized = checked_or_refusal(
-                    sanitize_stat_checked(&contents, None),
+                    stat_start().and_then(|start_ticks| {
+                        sanitize_stat_checked(&contents, None, start_ticks)
+                    }),
                     &mut sanitize_refusal,
                 );
                 match (&self.guest_numbers, sanitize_refusal.is_none()) {
@@ -3522,7 +4329,7 @@ impl ProcfsFile {
             }
             ProcfsKind::SystemStat => sanitize_system_stat(
                 &contents,
-                virtual_uptime_seconds,
+                virtual_uptime.whole_seconds(),
                 virtual_boot_time_seconds.expect("system stat snapshot omitted its boot time"),
                 machine.cpus,
             ),
@@ -3539,7 +4346,7 @@ impl ProcfsFile {
                 sanitize_process_io_checked(&contents),
                 &mut sanitize_refusal,
             ),
-            ProcfsKind::Uptime => sanitize_uptime(&contents, virtual_uptime_seconds),
+            ProcfsKind::Uptime => sanitize_uptime(&contents, virtual_uptime),
             ProcfsKind::BlockStat => sanitize_block_stat(&contents),
             ProcfsKind::NodeMeminfo => sanitize_node_meminfo(&contents),
             ProcfsKind::NodeNumastat => sanitize_node_numastat(&contents),
@@ -3553,6 +4360,7 @@ impl ProcfsFile {
             }
             ProcfsKind::CpuConstant(file) => file.contents(),
             ProcfsKind::DeviceNode(file) => file.contents(&contents),
+            ProcfsKind::IdMap(_, view) => sanitize_id_map(&contents, *view),
             ProcfsKind::Fixed(file) => file.contents(&machine),
             ProcfsKind::BtrfsBytesMayUse => sanitize_btrfs_bytes_may_use(&contents),
             ProcfsKind::BlockInflight => sanitize_block_inflight(&contents),
@@ -3799,7 +4607,9 @@ impl ProcfsFile {
         (self.offset, self.contents.as_ref().map(Vec::len))
     }
 
-    /// Updates the shared cursor used by all aliases of this open file.
+    /// Updates the shared cursor used by all aliases of this open file. A
+    /// process's `uid_map` or `gid_map` seeks through its iterator instead
+    /// ([`Self::seek_id_map`]).
     pub(crate) fn set_offset(&mut self, offset: usize) {
         self.offset = offset;
         if matches!(
@@ -3812,13 +4622,26 @@ impl ProcfsFile {
         }
     }
 
-    /// Drop a task's `schedstat` snapshot before a read at 0, by the cursor
-    /// or positioned, where Linux's `seq_read_iter` starts the record again
-    /// (fs/seq_file.c:184-191 at v6.16), so the read shows the task's runtime
-    /// now. Nothing for any other file or position.
-    pub(crate) fn drop_schedstat_snapshot_for_read_at(&mut self, position: u64) {
+    /// Drop the snapshot of a task's `schedstat` before a read at 0, by the
+    /// cursor or positioned, so the read shows the task's runtime now.
+    /// Nothing for any other file or position.
+    pub(crate) fn drop_snapshot_for_read_at(&mut self, position: u64) {
         if self.kind == ProcfsKind::TaskSchedstat && position == 0 {
             self.contents = None;
+        }
+    }
+
+    /// After a write to a process's `uid_map` or `gid_map` that the kernel
+    /// took (`written` bytes, never none: a vector of no bytes reaches no
+    /// `map_write`, `vfs_writev` returning 0 first, fs/read_write.c:1048-1050
+    /// at v7.3, and leaves the position alone), the file position is the
+    /// count written: Linux's `map_write` takes a write only at position 0
+    /// and then sets `*ppos = count` (kernel/user_namespace.c:946-948 and
+    /// 1104 at v7.3). The write leaves the iterator as it was
+    /// ([`Self::id_map_cursor`]).
+    pub(crate) fn note_id_map_written(&mut self, written: std::num::NonZeroUsize) {
+        if self.is_id_map() {
+            self.offset = written.get();
         }
     }
 
@@ -4005,6 +4828,44 @@ fn parse_timer_slack_target(path: &str) -> Option<Option<i32>> {
     }
     let target = task.parse::<i32>().ok().filter(|target| *target > 0)?;
     Some(Some(target))
+}
+
+/// Whether `path` spells the opener's own process's `mem` file, by the
+/// spellings Linux exposes: `/proc/self/mem`, `/proc/thread-self/mem`,
+/// `/proc/<n>/mem` with `n` the opener's pid or tid as `/proc` spells them,
+/// and `/proc/<self or the opener's pid>/task/<tid>/mem`. Every thread of a
+/// process names the same memory: `proc_mem_open` takes the task's `mm`
+/// (fs/proc/base.c). `own` is the opener's (pid, tid) as `/proc` spells
+/// them, `None` in a nested PID namespace, where only the `self` and
+/// `thread-self` spellings count. Another process's `mem` is not this.
+pub(crate) fn is_own_process_mem_path(path: &Path, own: Option<(i32, i32)>) -> bool {
+    let Some(path) = normalize_observed_path(path) else {
+        return false;
+    };
+    let Some(relative) = path.to_str().and_then(|text| text.strip_prefix("/proc/")) else {
+        return false;
+    };
+    let number = |name: &str| name.parse::<i32>().ok().filter(|n| *n > 0);
+    let own_pid =
+        |name: &str| name == "self" || own.is_some_and(|(pid, _)| number(name) == Some(pid));
+    match relative.split('/').collect::<Vec<_>>().as_slice() {
+        [task, "mem"] => {
+            *task == "thread-self"
+                || own_pid(task)
+                || own.is_some_and(|(_, tid)| number(task) == Some(tid))
+        }
+        [process, "task", thread, "mem"] => own_pid(process) && number(thread).is_some(),
+        _ => false,
+    }
+}
+
+/// Whether `path` spells some task's `mem` file (`/proc/<task>/mem`,
+/// `/proc/<process>/task/<thread>/mem`), the opener's own or not
+/// ([`is_own_process_mem_path`] tells which).
+pub(crate) fn is_process_mem_path(path: &Path) -> bool {
+    normalize_observed_path(path)
+        .and_then(|path| path.to_str().map(|text| is_process_file_path(text, "mem")))
+        .unwrap_or(false)
 }
 
 /// Whose descriptor table a `/proc/.../fdinfo/<fd>` path names, as its
@@ -4909,7 +5770,7 @@ fn zero_stat_field(stat: &mut Stat, field: usize) {
 // TODO-HUMAN-REVIEW(PR-843): Review process memory and runtime normalization.
 #[cfg(test)]
 fn sanitize_stat(contents: &[u8], virtual_identity: Option<(i32, i32)>) -> Vec<u8> {
-    match sanitize_stat_checked(contents, virtual_identity) {
+    match sanitize_stat_checked(contents, virtual_identity, 0) {
         Ok(bytes) => bytes,
         Err(reason) => {
             tracing::warn!("{reason}");
@@ -4918,9 +5779,15 @@ fn sanitize_stat(contents: &[u8], virtual_identity: Option<(i32, i32)>) -> Vec<u
     }
 }
 
+/// The kernel's `stat` line with Detcore's identity and determinism policy:
+/// every volatile field zeroed, then the start time (field 22) set to
+/// `start_ticks`, the task's start Detcore records in clock ticks since the
+/// virtual boot, the value its own rendering shows
+/// (`task_stat::TaskStat::start_ticks`), never the host's.
 fn sanitize_stat_checked(
     contents: &[u8],
     virtual_identity: Option<(i32, i32)>,
+    start_ticks: u64,
 ) -> Result<Vec<u8>, String> {
     const VOLATILE_FIELDS: &[usize] = &[
         10, 11, 12, 13, 14, 15, 16, 17, 21, 22, 23, 24, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36,
@@ -4946,6 +5813,7 @@ fn sanitize_stat_checked(
     for field in VOLATILE_FIELDS {
         zero_stat_field(&mut stat, *field);
     }
+    stat.starttime = start_ticks;
     Ok(render_stat_snapshot(&stat))
 }
 
@@ -5086,6 +5954,75 @@ fn sanitize_statm_checked(contents: &[u8]) -> Result<Vec<u8>, String> {
         data: 0,
         dirty: 0,
     }))
+}
+
+/// A process's `uid_map` or `gid_map`, with the host's id dropped from the
+/// container's own map. Linux prints one line per extent, `"%10u %10u
+/// %10u\n"`: the extent's first id inside the namespace, its first id
+/// outside, and its length (`uid_m_show` and `gid_m_show`,
+/// kernel/user_namespace.c in v7.3).
+///
+/// The kernel prints a map's outside ids for the credentials that OPENED
+/// the file, whoever reads it: in the opener's user namespace, or in its
+/// parent's where the opener lives in the map's own namespace. That is
+/// `uid_m_show`'s `lower_ns = seq_user_ns(seq)`, the file's `f_cred`
+/// (kernel/user_namespace.c and include/linux/seq_file.h), and
+/// `proc_id_map_open` fixes the namespace whose map the file shows at the
+/// open (fs/proc/base.c).
+///
+/// Hermit's container namespace maps its root alone, to the id of whoever
+/// ran Hermit (reverie's `Container::map_root`). So a file opened there read
+/// `0 <that id> 1`: different bytes for each user and host
+/// (<https://github.com/facebookexperimental/hermit/issues/439>). Where the
+/// file is the container namespace's own map, opened from inside that
+/// namespace ([`IdMapView::ContainerOwn`], decided at the open:
+/// [`ProcfsFile::bind_id_map_view`]), and the map is that one extent with a
+/// nonzero outside id, it reads `0 0 1`, a map that sends the namespace's
+/// root to its parent's root. It stays a namespace that maps one id, as the
+/// kernel's own permission checks treat the guest, never the initial
+/// namespace's whole range.
+///
+/// Every other map is the kernel's, and none names a host id: a map of a
+/// namespace a guest made below the container's, whose outside ids are the
+/// guest's own choice (a map `0 1000 1` two levels down stays `0 1000 1`),
+/// and the container's map opened from such a namespace, which prints that
+/// namespace's id.
+fn sanitize_id_map(contents: &[u8], view: IdMapView) -> Vec<u8> {
+    const ROOT_TO_ROOT: &[u8] = b"         0          0          1\n";
+    let maps_root_to_another_id = || -> Option<bool> {
+        let line = std::str::from_utf8(contents).ok()?.strip_suffix('\n')?;
+        if line.contains('\n') {
+            return Some(false);
+        }
+        let fields = line
+            .split_whitespace()
+            .map(|field| field.parse::<u32>().ok())
+            .collect::<Option<Vec<_>>>()?;
+        Some(matches!(fields.as_slice(), [0, outside, 1] if *outside != 0))
+    };
+    if view == IdMapView::ContainerOwn && maps_root_to_another_id() == Some(true) {
+        ROOT_TO_ROOT.to_vec()
+    } else {
+        contents.to_vec()
+    }
+}
+
+/// The named refusal of an operation on a process's `uid_map` or `gid_map`
+/// whose iterator the processes a fork made would share, where Detcore runs
+/// in each guest process, when a read or a seek left the iterator at a
+/// position other than 0 while the map had no extents, and `when`, from the
+/// first extent, once the map was written: the iterator's record index no
+/// longer follows from its position, and the record sequence Detcore shares
+/// between the processes has no place for it
+/// ([`seq_file::SeqCursor::shared_form`]).
+pub(crate) fn id_map_unshared_refusal(when: &str) -> String {
+    format!(
+        "a process's uid_map or gid_map whose seq_file iterator a read or a seek left at a \
+         position other than 0 while the map had no extents, where {when} from the first \
+         extent once the map was written: the processes a fork made share that iterator, \
+         where Detcore runs in each guest process, and Detcore's shared record sequence has \
+         no place for its record index, which no longer follows from its position"
+    )
 }
 
 /// [`sanitize_status_held`] with no held masks, as every status was rendered
@@ -5746,11 +6683,21 @@ fn sanitize_btrfs_bytes_may_use(contents: &[u8]) -> Vec<u8> {
     }
 }
 
-fn sanitize_uptime(contents: &[u8], virtual_uptime_seconds: u64) -> Vec<u8> {
+/// `/proc/uptime` in the layout of Linux's `uptime_proc_show`
+/// (fs/proc/uptime.c): the virtual uptime of the snapshot's read, its whole
+/// seconds and two digits of truncated centiseconds
+/// ([`VirtualUptime::proc_uptime_field`](crate::syscalls::sysinfo::VirtualUptime::proc_uptime_field)),
+/// and an idle time of `0.00`. Linux's idle time sums every CPU's idle
+/// clock; Detcore models no idle time (`/proc/stat`'s idle columns are 0
+/// too), so it is not a projection of the virtual clock and stays 0.
+fn sanitize_uptime(
+    contents: &[u8],
+    virtual_uptime: crate::syscalls::sysinfo::VirtualUptime,
+) -> Vec<u8> {
     if contents.is_empty() {
         Vec::new()
     } else {
-        format!("{virtual_uptime_seconds}.00 0.00\n").into_bytes()
+        format!("{} 0.00\n", virtual_uptime.proc_uptime_field()).into_bytes()
     }
 }
 
@@ -7909,6 +8856,44 @@ fn sanitize_btrfs_commit_stats(contents: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    /// The opener's own `mem` file by every spelling Detcore serves, with the
+    /// opener at pid 3 and tid 5; another task's, or a spelling of something
+    /// else, is not.
+    #[test]
+    fn own_process_mem_spellings() {
+        let own = Some((3, 5));
+        for path in [
+            "/proc/self/mem",
+            "/proc/thread-self/mem",
+            "/proc/3/mem",
+            "/proc/5/mem",
+            "/proc/self/task/5/mem",
+            "/proc/3/task/7/mem",
+            "/proc/self/../self/mem",
+        ] {
+            assert!(is_own_process_mem_path(Path::new(path), own), "{path}");
+            assert!(is_process_mem_path(Path::new(path)), "{path}");
+        }
+        for path in ["/proc/4/mem", "/proc/4/task/4/mem", "/proc/1/mem"] {
+            assert!(!is_own_process_mem_path(Path::new(path), own), "{path}");
+            assert!(is_process_mem_path(Path::new(path)), "{path}");
+        }
+        // In a nested PID namespace only `self` and `thread-self` count.
+        assert!(is_own_process_mem_path(Path::new("/proc/self/mem"), None));
+        assert!(!is_own_process_mem_path(Path::new("/proc/3/mem"), None));
+        for path in [
+            "/proc/self/maps",
+            "/proc/self/task/5/maps",
+            "/proc/mem",
+            "/proc/sys/mem",
+            "/tmp/proc/self/mem",
+            "/proc/self/fd/3",
+        ] {
+            assert!(!is_own_process_mem_path(Path::new(path), own), "{path}");
+            assert!(!is_process_mem_path(Path::new(path)), "{path}");
+        }
+    }
+
     /// A bound link name leaves a `ProcfsFile`'s positional bincode encoding,
     /// which global RPC messages carry, exactly as it was without one, and a
     /// decoded file holds none.
@@ -7925,6 +8910,48 @@ mod tests {
             bincode::serde::decode_from_slice(&encode(&named), bincode::config::legacy()).unwrap();
         assert_eq!(decoded.link_name(), None);
         assert_eq!(decoded, plain);
+    }
+
+    /// A `/proc/self/stat` file, as an exec's handoff carries it
+    /// (`ExecProcfsRecord` in `PrepareExec`, when the descriptor survives
+    /// `exec`), encodes byte for byte as it did before Detcore served id maps.
+    /// An id map's view is the `ProcfsKind::IdMap` variant's own payload,
+    /// never a field every procfs file carries, and an id map's iterator and
+    /// refusal (`ProcfsFile::id_map_cursor`, `ProcfsFile::sequence_refusal`)
+    /// are never serialized: the revision they took, because the digest reads
+    /// `ProcfsFile` as text, names the same bytes as the one before it.
+    #[test]
+    fn a_procfs_file_encodes_as_before_id_maps() {
+        // The 35 bytes this file encoded to at 7f56ce80533c (D133763919),
+        // the revision before Detcore served id maps, printed there by a
+        // scratch test with this test's own encode call.
+        const STAT_BEFORE_ID_MAPS: &[u8] = &[
+            0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0,
+        ];
+        let file = ProcfsFile::from_path(Path::new("/proc/self/stat")).unwrap();
+        let mut expected = STAT_BEFORE_ID_MAPS.to_vec();
+        expected.push(0);
+        assert_eq!(
+            bincode::serde::encode_to_vec(&file, bincode::config::legacy()).unwrap(),
+            expected
+        );
+    }
+
+    /// An id map's view is the `ProcfsKind::IdMap` variant's own payload, so
+    /// a bincode round trip of the file keeps it. This checks the encoding
+    /// alone: no exec handoff carries an id map's description, as an exec
+    /// carries only mapping files and files that follow a record sequence
+    /// (`DetFd`'s exec eligibility).
+    #[test]
+    fn an_id_maps_view_is_part_of_its_encoding() {
+        let mut file = ProcfsFile::from_path(Path::new("/proc/self/uid_map")).unwrap();
+        file.bind_id_map_view(IdMapView::ContainerOwn);
+        let wire = bincode::serde::encode_to_vec(&file, bincode::config::legacy()).unwrap();
+        let (decoded, _): (ProcfsFile, usize) =
+            bincode::serde::decode_from_slice(&wire, bincode::config::legacy()).unwrap();
+        assert_eq!(decoded.id_map_view(), Some(IdMapView::ContainerOwn));
+        assert_eq!(decoded, file);
     }
 
     #[test]
@@ -8455,7 +9482,7 @@ Rss:                   4 kB\n" as &[u8];
         let mut self_file = ProcfsFile::from_path(Path::new("/proc/self/timerslack_ns")).unwrap();
         assert_eq!(self_file.kind, ProcfsKind::TimerSlack(None));
         assert!(self_file.needs_bound_thread_identity());
-        self_file.bind_thread_identity(101, 202, 303);
+        self_file.bind_thread_identity(101, 202, 303, DetTid::from_raw(202));
         assert_eq!(self_file.timer_slack_target(), Some(101));
 
         let tid_file = ProcfsFile::from_path(Path::new("/proc/202/timerslack_ns")).unwrap();
@@ -9576,6 +10603,456 @@ Rss:                   4 kB\n" as &[u8];
         assert!(output.starts_with("3 (name with spaces) R 1 0 0 "));
     }
 
+    /// A `stat` the kernel opened (after `chroot`, under record and replay,
+    /// through `..` or a symbolic link) shows in field 22 the start Detcore
+    /// records for the task its field 1 shows, as Detcore's own rendering
+    /// does, never the host's; every other volatile field stays zeroed.
+    #[test]
+    fn a_kernel_opened_stat_shows_the_recorded_start() {
+        let input = b"3 (name with spaces) R 1 0 0 0 -1 0 89 0 1 2 3 4 5 6 20 0 1 7 520343512 2879488 123 18446744073709551615 100 200 300 0 0 0 0 3145728 0 0 0 0 17 114 0 0 9 10 11 400 500 600 700 800 900 1000 0\n";
+        let output =
+            String::from_utf8(sanitize_stat_checked(input, Some((3, 1)), 12_345).unwrap()).unwrap();
+        let fields = output[output.rfind(") ").unwrap() + 2..]
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        assert_eq!(fields[22 - 3], "12345", "{output}");
+        for field in [
+            10, 11, 12, 13, 14, 15, 16, 17, 21, 23, 24, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36,
+            37, 39, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51,
+        ] {
+            assert_eq!(fields[field - 3], "0", "field {field} was not normalized");
+        }
+        // The task is the one the open bound, by Detcore's identity of it:
+        // the opener's process for `/proc/self/stat` (field 1 3, its pid in
+        // its own namespace; Detcore's 9), whoever reads first, the opener's
+        // thread for a thread's own file (its namespace's tid 2, Detcore's
+        // 17), and for another process's the kernel's number, the container
+        // procfs's, where that is Detcore's numbering or renumbered where
+        // the kernel numbers processes otherwise. Where Detcore cannot name
+        // the task, `Err` says why, whatever the kernel numbering.
+        let mut own = ProcfsFile::from_path(Path::new("/proc/self/stat")).unwrap();
+        assert!(own.needs_bound_opener_process());
+        for numbering in [true, false] {
+            assert!(
+                matches!(own.kernel_stat_task(input, numbering), Some(Err(_))),
+                "never bound"
+            );
+        }
+        own.bind_opener_process(OpenerTask {
+            process: DetTid::from_raw(9),
+            thread: DetTid::from_raw(9),
+            pid: 3,
+            tid: 3,
+            ppid: 1,
+        });
+        assert_eq!(own.kernel_stat_task(input, true), Some(Ok(9)));
+        assert_eq!(own.kernel_stat_task(input, false), Some(Ok(9)));
+        let mut thread = ProcfsFile::from_path(Path::new("/proc/thread-self/stat")).unwrap();
+        assert!(!thread.needs_bound_opener_process());
+        assert!(
+            matches!(thread.kernel_stat_task(input, true), Some(Err(_))),
+            "never bound"
+        );
+        thread.bind_thread_identity(1, 2, 0, DetTid::from_raw(17));
+        assert_eq!(thread.kernel_stat_task(input, true), Some(Ok(17)));
+        assert_eq!(thread.kernel_stat_task(input, false), Some(Ok(17)));
+        let mut other = ProcfsFile::from_path(Path::new("/proc/3/stat")).unwrap();
+        assert!(!other.needs_bound_opener_process());
+        assert_eq!(other.kernel_stat_task(input, true), Some(Ok(3)));
+        assert!(
+            matches!(other.kernel_stat_task(input, false), Some(Err(_))),
+            "a kernel number that is not Detcore's, untranslated, names no task"
+        );
+        other.set_guest_numbers(BTreeMap::from([(3, 5)]));
+        assert_eq!(other.kernel_stat_task(input, false), Some(Ok(5)));
+        other.set_guest_numbers(BTreeMap::new());
+        assert_eq!(other.kernel_stat_task(input, false), Some(Ok(0)));
+        assert_eq!(other.kernel_stat_task(b"3 (x) S 1\n", true), None);
+        // Detcore's own rendering carries its task's facts; no other file
+        // has a start.
+        let rendered = bound_rendered_stat("/proc/self/stat");
+        assert_eq!(rendered.kernel_stat_task(input, true), None);
+        let uptime = ProcfsFile::from_path(Path::new("/proc/uptime")).unwrap();
+        assert_eq!(uptime.kernel_stat_task(input, true), None);
+    }
+
+    /// A kernel-opened `stat` whose task Detcore cannot name is the
+    /// sanitizer's named, counted refusal, by each spelling, never a start
+    /// time made up for it: the snapshot holds no bytes and the read path
+    /// refuses by the reason.
+    #[test]
+    fn a_kernel_opened_stat_whose_task_detcore_cannot_name_is_refused() {
+        let input = b"3 (x) R 1 0 0 0 -1 0 89 0 1 2 3 4 5 6 20 0 1 7 520343512 2879488 123 18446744073709551615 100 200 300 0 0 0 0 3145728 0 0 0 0 17 114 0 0 9 10 11 400 500 600 700 800 900 1000 0\n";
+        // A thread's own file shows the identity its open bound.
+        let open = |path: &str| {
+            let mut file = ProcfsFile::from_path(Path::new(path)).unwrap();
+            if file.needs_bound_thread_identity() {
+                file.bind_thread_identity(3, 3, 1, DetTid::from_raw(3));
+            }
+            file
+        };
+        for path in ["/proc/self/stat", "/proc/thread-self/stat", "/proc/3/stat"] {
+            let mut file = open(path);
+            let before = sanitize_refusal_count();
+            file.initialize(
+                input.to_vec(),
+                ProcfsSnapshotContext {
+                    virtual_pid: 3,
+                    virtual_ppid: 1,
+                    kernel_stat_start_ticks: Some(Err("its open bound no opener".to_string())),
+                    ..ProcfsSnapshotContext::default()
+                },
+            );
+            assert!(
+                sanitize_refusal_count() > before,
+                "{path}: refusal must be counted"
+            );
+            let reason = file.sanitize_refusal().map(str::to_string);
+            assert!(
+                reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("procfs sanitize refused stat")
+                        && reason.contains("start time (field 22)")
+                        && reason.contains("its open bound no opener")),
+                "{path}: {reason:?}"
+            );
+            assert!(file.needs_snapshot(), "{path}: no snapshot is held");
+            // The same file with its start named shows it.
+            let mut named = open(path);
+            named.initialize(
+                input.to_vec(),
+                ProcfsSnapshotContext {
+                    virtual_pid: 3,
+                    virtual_ppid: 1,
+                    kernel_stat_start_ticks: Some(Ok(12_345)),
+                    ..ProcfsSnapshotContext::default()
+                },
+            );
+            assert_eq!(named.sanitize_refusal(), None, "{path}");
+            let output = String::from_utf8(named.take(usize::MAX).unwrap()).unwrap();
+            let fields = output[output.rfind(") ").unwrap() + 2..]
+                .split_whitespace()
+                .collect::<Vec<_>>();
+            assert_eq!(fields[22 - 3], "12345", "{path}: {output}");
+        }
+        // A thread's own `stat` whose open bound no thread identity is the
+        // same counted, named refusal, not a panic, even with its start named.
+        let mut unbound = ProcfsFile::from_path(Path::new("/proc/thread-self/stat")).unwrap();
+        let before = sanitize_refusal_count();
+        unbound.initialize(
+            input.to_vec(),
+            ProcfsSnapshotContext {
+                virtual_pid: 3,
+                virtual_ppid: 1,
+                kernel_stat_start_ticks: Some(Ok(12_345)),
+                ..ProcfsSnapshotContext::default()
+            },
+        );
+        assert!(sanitize_refusal_count() > before, "refusal must be counted");
+        let reason = unbound.sanitize_refusal().map(str::to_string);
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("procfs sanitize refused stat")
+                    && reason.contains("its open bound no thread identity")),
+            "{reason:?}"
+        );
+        assert!(unbound.needs_snapshot(), "no snapshot is held");
+    }
+
+    /// A `/proc/self` or `/proc/thread-self` spelling is governed by its last
+    /// selector the rest does not climb out of, at a depth below that task's
+    /// directory; a lookup relative to such a directory is its opener's task
+    /// while it stays within the directory, and is resolved again by whoever
+    /// looks it up once its `..` climbs out.
+    #[test]
+    fn a_selector_directory_names_its_openers_task_below_it() {
+        let at = |path: &str| SelectorTask::governing(Path::new(path));
+        assert_eq!(at("/proc/self"), Some((false, 0)));
+        assert_eq!(at("/proc/self/"), Some((false, 0)));
+        assert_eq!(at("/proc/self/task"), Some((false, 1)));
+        assert_eq!(at("/proc/self/task/.."), Some((false, 0)));
+        assert_eq!(at("/proc/thread-self"), Some((true, 0)));
+        assert_eq!(at("/proc/self/../thread-self"), Some((true, 0)));
+        for none in [
+            "/proc/self/..",
+            "/proc",
+            "/proc/9",
+            "/proc/9/task/17",
+            "/proc/9/self",
+            "/sys/self",
+            "proc/self",
+        ] {
+            assert_eq!(at(none), None, "{none}");
+        }
+        let opener = OpenerTask {
+            process: DetTid::from_raw(9),
+            thread: DetTid::from_raw(17),
+            pid: 1,
+            tid: 2,
+            ppid: 0,
+        };
+        let task = |thread_self, depth| SelectorTask {
+            opener,
+            thread_self,
+            depth,
+        };
+        let own = task(false, 0);
+        assert_eq!(own.below(Path::new("stat")), Some(task(false, 1)));
+        assert_eq!(own.below(Path::new("./stat")), Some(task(false, 1)));
+        assert_eq!(own.below(Path::new("task/../stat")), Some(task(false, 1)));
+        assert_eq!(own.below(Path::new("../self/stat")), None);
+        assert_eq!(own.below(Path::new("/proc/self/stat")), None);
+        let tasks = task(false, 1);
+        assert_eq!(tasks.below(Path::new("../stat")), Some(task(false, 1)));
+        assert_eq!(tasks.below(Path::new("../../self/stat")), None);
+        let thread_self = task(true, 0);
+        assert_eq!(thread_self.below(Path::new("stat")), Some(task(true, 1)));
+    }
+
+    /// A task's own file opened by `/proc/self` or `/proc/thread-self` binds
+    /// the task the selector named only if the descriptor the kernel returned
+    /// names that file of that task by its link, which the kernel numbers by
+    /// Detcore's numbering (`Detcore::handle_openat`, the check before the
+    /// bindings). A spelling read before another thread moved the lookup's
+    /// directory descriptor can name a file the kernel never opened: an
+    /// ordinary file called `stat`, or another task's `stat`, has another
+    /// link, and is then classified by that link alone. The task is
+    /// compared by Detcore's identity (9, thread 17), never by the injected
+    /// numbers the record holds for rendering (1 and 2 here, as in a nested
+    /// PID namespace), which can name another task of the container: a link
+    /// naming `/proc/1/stat`, the container's init, confirms nothing.
+    #[test]
+    fn a_selector_bound_file_needs_its_descriptors_link_to_name_the_selectors_task() {
+        let opener = OpenerTask {
+            process: DetTid::from_raw(9),
+            thread: DetTid::from_raw(17),
+            pid: 1,
+            tid: 2,
+            ppid: 0,
+        };
+        let file = |spelling: &str| ProcfsFile::from_path(Path::new(spelling)).unwrap();
+        let confirms = |file: &ProcfsFile, link: &str| {
+            file.selector_link_confirms(Some(Path::new(link)), opener)
+        };
+        for spelling in [
+            "/proc/self/stat",
+            "/proc/thread-self/stat",
+            "/proc/thread-self/status",
+            "/proc/self/timerslack_ns",
+        ] {
+            assert!(file(spelling).binds_selector_task(), "{spelling}");
+            assert!(
+                !file(spelling).selector_link_confirms(None, opener),
+                "no link confirms {spelling}"
+            );
+        }
+        let stat = file("/proc/self/stat");
+        assert!(confirms(&stat, "/proc/9/stat"));
+        for other in [
+            // Another task's `stat`, and the container's init by the
+            // opener's injected pid.
+            "/proc/10/stat",
+            "/proc/1/stat",
+            // An ordinary file called `stat`, below a directory moved over
+            // the descriptor.
+            "/tmp/ordinary/stat",
+            // The task's thread's file, another file, and a selector, which
+            // no kernel link spells.
+            "/proc/9/task/9/stat",
+            "/proc/9/status",
+            "/proc/self/stat",
+        ] {
+            assert!(!confirms(&stat, other), "/proc/self/stat by {other}");
+        }
+        let thread_stat = file("/proc/thread-self/stat");
+        assert!(confirms(&thread_stat, "/proc/9/task/17/stat"));
+        for other in [
+            "/proc/9/stat",
+            "/proc/9/task/18/stat",
+            "/proc/10/task/17/stat",
+            "/proc/1/task/2/stat",
+            "/proc/9/task/17/status",
+            "/proc/thread-self/stat",
+        ] {
+            assert!(
+                !confirms(&thread_stat, other),
+                "/proc/thread-self/stat by {other}"
+            );
+        }
+        let thread_status = file("/proc/thread-self/status");
+        assert!(confirms(&thread_status, "/proc/9/task/17/status"));
+        assert!(!confirms(&thread_status, "/proc/9/task/17/stat"));
+        assert!(!confirms(&thread_status, "/proc/9/status"));
+        let timer_slack = file("/proc/self/timerslack_ns");
+        assert!(confirms(&timer_slack, "/proc/9/timerslack_ns"));
+        assert!(!confirms(&timer_slack, "/proc/10/timerslack_ns"));
+        assert!(!confirms(&timer_slack, "/proc/1/timerslack_ns"));
+        // A file that binds no selector's task is never checked, and
+        // confirms nothing.
+        let numbered = file("/proc/9/stat");
+        assert!(!numbered.binds_selector_task());
+        assert!(!confirms(&numbered, "/proc/9/stat"));
+    }
+
+    /// A process's own `stat` the kernel opened shows, in field 1, the pid
+    /// of the process its open bound, as numbered at that open, and in field
+    /// 4 that process's parent as it is at this read, not the parent at the
+    /// open (its parent may have exited and left it to another): read by the
+    /// bound process itself, its own parent at the snapshot; read by another
+    /// process, the parent the caller found for the bound process. Never the
+    /// reader's own identity, which only a file bound to nothing shows. A
+    /// thread's own `stat` shows its tid as bound and its process's parent
+    /// now, alike.
+    #[test]
+    fn a_kernel_opened_self_stat_shows_its_openers_pid_and_current_parent() {
+        let input = b"3 (x) R 1 0 0 0 -1 0 89 0 1 2 3 4 5 6 20 0 1 7 520343512 2879488 123 18446744073709551615 100 200 300 0 0 0 0 3145728 0 0 0 0 17 114 0 0 9 10 11 400 500 600 700 800 900 1000 0\n";
+        // The snapshot's own identity: pid 3 whose parent, now, is 7.
+        let reader = ProcfsSnapshotContext {
+            virtual_pid: 3,
+            virtual_ppid: 7,
+            kernel_stat_start_ticks: Some(Ok(12_025)),
+            ..ProcfsSnapshotContext::default()
+        };
+        let fields = |file: &mut ProcfsFile| {
+            let line = String::from_utf8(file.take(usize::MAX).unwrap()).unwrap();
+            let pid = line.split_whitespace().next().unwrap().to_owned();
+            let rest = line[line.rfind(") ").unwrap() + 2..]
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            (pid, rest[4 - 3].clone(), rest[22 - 3].clone())
+        };
+        let triple = |pid: &str, ppid: &str| (pid.to_owned(), ppid.to_owned(), "12025".to_owned());
+        // Opened as pid 1 whose parent, then, was 0.
+        let bound = || {
+            let mut file = ProcfsFile::from_path(Path::new("/proc/self/stat")).unwrap();
+            file.bind_opener_process(OpenerTask {
+                process: DetTid::from_raw(5),
+                thread: DetTid::from_raw(5),
+                pid: 1,
+                tid: 1,
+                ppid: 0,
+            });
+            file
+        };
+        // Read by the bound process itself: its parent now, never the one
+        // at the open.
+        let mut by_itself = bound();
+        by_itself.initialize(input.to_vec(), reader.clone());
+        assert_eq!(by_itself.sanitize_refusal(), None);
+        assert_eq!(fields(&mut by_itself), triple("1", "7"));
+        // Read by another process: the bound process's parent now, as the
+        // caller found it, never the reader's.
+        let mut by_another = bound();
+        by_another.initialize(
+            input.to_vec(),
+            ProcfsSnapshotContext {
+                kernel_stat_parent: Some(Ok(6)),
+                ..reader.clone()
+            },
+        );
+        assert_eq!(by_another.sanitize_refusal(), None);
+        assert_eq!(fields(&mut by_another), triple("1", "6"));
+        // A parent the caller cannot number is the named refusal.
+        let before = sanitize_refusal_count();
+        let mut unnamed = bound();
+        unnamed.initialize(
+            input.to_vec(),
+            ProcfsSnapshotContext {
+                kernel_stat_parent: Some(Err("its pids were not recorded".to_string())),
+                ..reader.clone()
+            },
+        );
+        assert!(sanitize_refusal_count() > before, "refusal must be counted");
+        let reason = unnamed.sanitize_refusal().map(str::to_string);
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("parent (field 4)")
+                    && reason.contains("its pids were not recorded")),
+            "{reason:?}"
+        );
+        assert!(unnamed.needs_snapshot(), "no snapshot is held");
+        let mut unbound = ProcfsFile::from_path(Path::new("/proc/self/stat")).unwrap();
+        unbound.initialize(input.to_vec(), reader.clone());
+        assert_eq!(fields(&mut unbound), triple("3", "7"));
+        // A thread's own `stat` likewise: its tid as bound at the open (2),
+        // and its process's parent now, never the parent its open bound (0).
+        let thread = || {
+            let mut file = ProcfsFile::from_path(Path::new("/proc/thread-self/stat")).unwrap();
+            file.bind_thread_identity(1, 2, 0, DetTid::from_raw(17));
+            file
+        };
+        let mut by_its_process = thread();
+        by_its_process.initialize(input.to_vec(), reader.clone());
+        assert_eq!(fields(&mut by_its_process), triple("2", "7"));
+        let mut thread_by_another = thread();
+        thread_by_another.initialize(
+            input.to_vec(),
+            ProcfsSnapshotContext {
+                kernel_stat_parent: Some(Ok(6)),
+                ..reader.clone()
+            },
+        );
+        assert_eq!(fields(&mut thread_by_another), triple("2", "6"));
+        let mut thread_unnamed = thread();
+        thread_unnamed.initialize(
+            input.to_vec(),
+            ProcfsSnapshotContext {
+                kernel_stat_parent: Some(Err("its pids were not recorded".to_string())),
+                ..reader
+            },
+        );
+        assert!(
+            thread_unnamed
+                .sanitize_refusal()
+                .is_some_and(|reason| reason.contains("parent (field 4)")),
+            "{:?}",
+            thread_unnamed.sanitize_refusal()
+        );
+    }
+
+    /// Which task's current parent a kernel-opened `/proc/self/stat` or
+    /// `/proc/thread-self/stat` shows (the process, or the thread, its open
+    /// bound), and the kernel's number for it in the line (field 4), only
+    /// where the kernel's numbers are Detcore's; nothing for an unbound or
+    /// rendered file, another kind, or a line the grammar cannot parse.
+    #[test]
+    fn a_kernel_opened_own_stat_names_its_tasks_parent() {
+        let input = b"3 (x) R 6 0 0 0 -1 0 89 0 1 2 3 4 5 6 20 0 1 7 520343512 2879488 123 18446744073709551615 100 200 300 0 0 0 0 3145728 0 0 0 0 17 114 0 0 9 10 11 400 500 600 700 800 900 1000 0\n";
+        let opener = OpenerTask {
+            process: DetTid::from_raw(5),
+            thread: DetTid::from_raw(5),
+            pid: 1,
+            tid: 1,
+            ppid: 0,
+        };
+        let process = DetTid::from_raw(5);
+        let mut own = ProcfsFile::from_path(Path::new("/proc/self/stat")).unwrap();
+        assert_eq!(own.kernel_stat_parent(input, true), None, "unbound");
+        own.bind_opener_process(opener);
+        assert_eq!(own.kernel_stat_parent(input, true), Some((process, Ok(6))));
+        assert!(matches!(
+            own.kernel_stat_parent(input, false),
+            Some((task, Err(_))) if task == process
+        ));
+        assert_eq!(own.kernel_stat_parent(b"3 (x) S\n", true), None);
+        let rendered = bound_rendered_stat("/proc/self/stat");
+        assert_eq!(rendered.kernel_stat_parent(input, true), None);
+        let mut thread = ProcfsFile::from_path(Path::new("/proc/thread-self/stat")).unwrap();
+        assert_eq!(thread.kernel_stat_parent(input, true), None, "unbound");
+        thread.bind_thread_identity(1, 2, 0, DetTid::from_raw(17));
+        assert_eq!(
+            thread.kernel_stat_parent(input, true),
+            Some((DetTid::from_raw(17), Ok(6)))
+        );
+        let other = ProcfsFile::from_path(Path::new("/proc/3/stat")).unwrap();
+        assert_eq!(other.kernel_stat_parent(input, true), None);
+        let status = ProcfsFile::from_path(Path::new("/proc/self/status")).unwrap();
+        assert_eq!(status.kernel_stat_parent(input, true), None);
+    }
+
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(#553)
     #[test]
@@ -9610,7 +11087,7 @@ Rss:                   4 kB\n" as &[u8];
     fn thread_status_uses_the_identity_bound_when_opened() {
         let mut file = ProcfsFile::from_path(Path::new("/proc/thread-self/status")).unwrap();
         assert!(file.needs_bound_thread_identity());
-        file.bind_thread_identity(3, 4, 1);
+        file.bind_thread_identity(3, 4, 1, DetTid::from_raw(4));
         file.initialize(
             b"Tgid:\t1234\nPid:\t1235\nPPid:\t1200\nNStgid:\t1234\nNSpid:\t1235\n".to_vec(),
             ProcfsSnapshotContext {
@@ -9782,7 +11259,7 @@ Rss:                   4 kB\n" as &[u8];
         let own = ProcfsFile::from_path(Path::new("/proc/self/status")).unwrap();
         assert_eq!(own.status_mask_thread(status), Some(5));
         let mut thread_self = ProcfsFile::from_path(Path::new("/proc/thread-self/status")).unwrap();
-        thread_self.bind_thread_identity(3, 7, 1);
+        thread_self.bind_thread_identity(3, 7, 1, DetTid::from_raw(7));
         assert_eq!(thread_self.status_mask_thread(status), Some(5));
         let stat = ProcfsFile::from_path(Path::new("/proc/3/task/5/stat")).unwrap();
         assert_eq!(stat.status_mask_thread(status), None);
@@ -9851,7 +11328,10 @@ softirq 0 0 0 0 0 0 0 0 0 0 0\n";
         uptime.initialize(
             b"1.00 2.00\n".to_vec(),
             ProcfsSnapshotContext {
-                virtual_uptime_seconds: 1 << 63,
+                virtual_uptime: crate::syscalls::sysinfo::VirtualUptime {
+                    offset_seconds: 1 << 63,
+                    elapsed_ticks: 0,
+                },
                 virtual_boot_time_seconds: None,
                 ..ProcfsSnapshotContext::default()
             },
@@ -10841,7 +12321,11 @@ softirq 0 0 0 0 0 0 0 0 0 0 0\n";
         rendered.initialize(
             template,
             ProcfsSnapshotContext {
-                virtual_uptime_seconds: 120,
+                // 120.99 s: the CPU columns count the whole seconds.
+                virtual_uptime: crate::syscalls::sysinfo::VirtualUptime {
+                    offset_seconds: 120,
+                    elapsed_ticks: 99,
+                },
                 virtual_boot_time_seconds: Some(1_767_225_480),
                 ..ProcfsSnapshotContext::default()
             },
@@ -10870,12 +12354,28 @@ softirq 0 0 0 0 0 0 0 0 0 0 0\n";
         );
     }
 
+    /// `/proc/uptime` is the virtual uptime, to the centisecond
+    /// (`uptime_proc_show`'s two truncated digits), and an idle time of 0,
+    /// whatever the host's file held.
     #[test]
     fn uptime_uses_the_virtual_value() {
+        let uptime = |elapsed_ticks| crate::syscalls::sysinfo::VirtualUptime {
+            offset_seconds: 120,
+            elapsed_ticks,
+        };
         assert_eq!(
-            sanitize_uptime(b"156980.56 37990755.08\n", 120),
+            sanitize_uptime(b"156980.56 37990755.08\n", uptime(0)),
             b"120.00 0.00\n"
         );
+        assert_eq!(
+            sanitize_uptime(b"156980.56 37990755.08\n", uptime(53)),
+            b"120.53 0.00\n"
+        );
+        assert_eq!(
+            sanitize_uptime(b"156980.56 37990755.08\n", uptime(507)),
+            b"125.07 0.00\n"
+        );
+        assert_eq!(sanitize_uptime(b"", uptime(53)), b"");
     }
 
     // AUTONOMOUS-BOT-IMPLEMENTED
@@ -13117,7 +14617,10 @@ total_commit_ms 0\n"
         file.initialize(
             b"voluntary_ctxt_switches:\t12\n".to_vec(),
             ProcfsSnapshotContext {
-                virtual_uptime_seconds: 120,
+                virtual_uptime: crate::syscalls::sysinfo::VirtualUptime {
+                    offset_seconds: 120,
+                    elapsed_ticks: 0,
+                },
                 virtual_pid: 3,
                 virtual_ppid: 1,
                 ..ProcfsSnapshotContext::default()
@@ -13866,6 +15369,7 @@ total_commit_ms 0\n"
             processor: 0,
             cpu: task_stat::TaskCpuTimes::default(),
             permitted: true,
+            start_ticks: 0,
         }
     }
 
@@ -15115,8 +16619,54 @@ total_commit_ms 0\n"
             ProcfsFile::from_path(Path::new("/proc/self/maps"))
                 .unwrap()
                 .address_space_file(),
-            None
+            Some(AddressSpaceFile::Maps)
         );
+    }
+
+    /// A task's `maps` is a per-process file Detcore renders only where
+    /// the guest's procfs is not the kernel's (package K slice K10);
+    /// elsewhere the kernel opens it and Detcore sanitizes its bytes, as
+    /// before. Its name goes last, so every earlier file keeps its inode.
+    #[test]
+    fn a_task_maps_is_rendered_only_where_procfs_is_not_the_kernels() {
+        assert_eq!(ProcfsFile::PER_PROCESS_NAMES[14], "maps");
+        let backend_procfs = RenderedFiles::of(true, true, false, true);
+        let kernel_procfs = RenderedFiles::of(true, true, false, false);
+        assert!(backend_procfs.maps);
+        assert!(!kernel_procfs.maps);
+        const { assert!(!RenderedFiles::WITHOUT_CPUINFO.maps) };
+        const { assert!(RenderedFiles::ALL.maps) };
+        for (spelling, path) in [
+            ("/proc/self/maps", "/proc/3/maps"),
+            ("/proc/thread-self/maps", "/proc/3/task/5/maps"),
+            ("/proc/7/task/9/maps", "/proc/7/task/9/maps"),
+        ] {
+            let mut procfs = ProcfsFile::from_path(Path::new(spelling)).unwrap();
+            assert_eq!(procfs.per_process_name(), Some("maps"), "{spelling}");
+            assert_eq!(
+                procfs.address_space_file(),
+                Some(AddressSpaceFile::Maps),
+                "{spelling}"
+            );
+            assert_eq!(AddressSpaceFile::Maps.name(), "maps");
+            assert!(procfs.lists_address_space(), "{spelling}");
+            procfs.bind_task(3, 5);
+            assert_eq!(
+                procfs.rendered_path(backend_procfs),
+                Some(Path::new(path)),
+                "{spelling}"
+            );
+            assert_eq!(procfs.rendered_path(kernel_procfs), None, "{spelling}");
+            assert_eq!(
+                procfs.rendered_path(RenderedFiles::WITHOUT_CPUINFO),
+                None,
+                "{spelling}"
+            );
+            assert!(rendered_path_is_seq_file(Path::new(path)), "{spelling}");
+            let rendered = procfs.into_rendered();
+            assert!(rendered.rendering_template().is_empty(), "{spelling}");
+            assert!(rendered.snapshot_at_first_read(), "{spelling}");
+        }
     }
 
     /// A rendered `statm` and `io` are the kernel's files with every count
@@ -15159,6 +16709,672 @@ total_commit_ms 0\n"
             ),
             io
         );
+    }
+
+    /// A process's `uid_map` and `gid_map` are classified by every spelling
+    /// of a task's directory, stay the kernel's files (no rendered path, so
+    /// the kernel keeps their writes), and read as `seq_read` without
+    /// `.read_iter` does.
+    #[test]
+    fn id_maps_are_kernel_files_classified_by_every_task_spelling() {
+        for (spelling, map) in [
+            ("/proc/self/uid_map", IdMapFile::Uid),
+            ("/proc/thread-self/uid_map", IdMapFile::Uid),
+            ("/proc/12/uid_map", IdMapFile::Uid),
+            ("/proc/12/task/34/uid_map", IdMapFile::Uid),
+            ("/proc/self/task/34/uid_map", IdMapFile::Uid),
+            ("/proc/self/gid_map", IdMapFile::Gid),
+            ("/proc/thread-self/gid_map", IdMapFile::Gid),
+            ("/proc/12/gid_map", IdMapFile::Gid),
+            ("/proc/12/task/34/gid_map", IdMapFile::Gid),
+        ] {
+            let file = ProcfsFile::from_path(Path::new(spelling)).unwrap();
+            assert_eq!(
+                file.kind,
+                ProcfsKind::IdMap(map, IdMapView::Kernel),
+                "{spelling}"
+            );
+            assert!(file.is_id_map(), "{spelling}");
+            assert!(file.kernel_served(), "{spelling}");
+            assert_eq!(file.per_process_name(), None, "{spelling}");
+            assert_eq!(file.rendered_path(RenderedFiles::ALL), None, "{spelling}");
+            assert!(!file.has_read_iter(), "{spelling}");
+            assert!(ProcfsFile::of_kernel_open(Path::new(spelling), 1).is_some());
+        }
+        for other in [
+            "/proc/uid_map",
+            "/proc/self/projid_map",
+            "/proc/self/setgroups",
+            "/proc/self/task/uid_map",
+            "/proc/self/net/uid_map",
+            "/proc/x/uid_map",
+        ] {
+            assert!(
+                ProcfsFile::from_path(Path::new(other)).is_none_or(|file| !file.is_id_map()),
+                "{other}"
+            );
+        }
+    }
+
+    /// The task an id map belongs to, as its open finds it: the caller's
+    /// process for `self`, the caller for `thread-self`, the thread below
+    /// `task/`, else the task at the top of `/proc`.
+    #[test]
+    fn an_id_map_belongs_to_the_task_its_spelling_names() {
+        let task = |spelling: &str| id_map_task_at(Path::new(spelling), 7, 9);
+        assert_eq!(task("/proc/self/uid_map"), Some(7));
+        assert_eq!(task("/proc/thread-self/gid_map"), Some(9));
+        assert_eq!(task("/proc/12/uid_map"), Some(12));
+        assert_eq!(task("/proc/12/task/34/gid_map"), Some(34));
+        assert_eq!(task("/proc/self/task/34/uid_map"), Some(34));
+        assert_eq!(task("/proc/self/../self/uid_map"), Some(7));
+        assert_eq!(task("/proc/self/setgroups"), None);
+        assert_eq!(task("/proc/self/statm"), None);
+    }
+
+    /// The task a `self` or `thread-self` spelling names, as
+    /// `Detcore::selector_opener` records it ([`OpenerTask`]): Detcore's
+    /// process `process` and thread `thread`, which the task's own PID
+    /// namespace numbers `pid` and `tid`.
+    fn id_map_opener(process: i32, thread: i32, pid: i32, tid: i32) -> Option<OpenerTask> {
+        Some(OpenerTask {
+            process: DetTid::from_raw(process),
+            thread: DetTid::from_raw(thread),
+            pid,
+            tid,
+            ppid: 0,
+        })
+    }
+
+    /// An id map classified by its spelling stays one only where the link of
+    /// the descriptor the kernel opened names the same map of the same task
+    /// by number (`id_map_link_confirms_spelling`). An ordinary file called
+    /// `uid_map`, as after a `dup2` of an ordinary directory over the
+    /// directory descriptor while the opener waited for its turn, another
+    /// task's map, a thread's map for a process's, the other map, a selector,
+    /// no link, a spelling that names no map, and a selector for which no
+    /// task was found confirm nothing.
+    #[test]
+    fn an_id_map_spelling_stands_only_where_the_opened_link_names_its_map() {
+        // The caller, process 5 and thread 6, outside a nested PID namespace,
+        // where Detcore's numbers and its own are the same.
+        let caller = id_map_opener(5, 6, 5, 6);
+        for (spelling, link, confirmed) in [
+            ("/proc/self/uid_map", Some("/proc/5/uid_map"), true),
+            ("/proc/self/gid_map", Some("/proc/5/gid_map"), true),
+            ("/proc/5/uid_map", Some("/proc/5/uid_map"), true),
+            ("/proc/6/uid_map", Some("/proc/6/uid_map"), true),
+            (
+                "/proc/thread-self/uid_map",
+                Some("/proc/5/task/6/uid_map"),
+                true,
+            ),
+            (
+                "/proc/self/task/6/gid_map",
+                Some("/proc/5/task/6/gid_map"),
+                true,
+            ),
+            (
+                "/proc/5/task/6/uid_map",
+                Some("/proc/5/task/6/uid_map"),
+                true,
+            ),
+            ("/proc/self/../self/uid_map", Some("/proc/5/uid_map"), true),
+            // An ordinary file called uid_map.
+            ("/proc/self/uid_map", Some("/tmp/swapped/uid_map"), false),
+            ("/proc/5/uid_map", Some("/tmp/swapped/uid_map"), false),
+            // Another task's map, or another thread's.
+            ("/proc/self/uid_map", Some("/proc/4/uid_map"), false),
+            ("/proc/5/uid_map", Some("/proc/4/uid_map"), false),
+            (
+                "/proc/thread-self/uid_map",
+                Some("/proc/5/task/7/uid_map"),
+                false,
+            ),
+            // A thread's map for a process's, and the reverse.
+            ("/proc/self/uid_map", Some("/proc/5/task/5/uid_map"), false),
+            ("/proc/thread-self/uid_map", Some("/proc/5/uid_map"), false),
+            // The other map, or another file of the same task.
+            ("/proc/self/uid_map", Some("/proc/5/gid_map"), false),
+            ("/proc/self/uid_map", Some("/proc/5/setgroups"), false),
+            // A link names its task by number, never by a selector.
+            ("/proc/5/uid_map", Some("/proc/self/uid_map"), false),
+            (
+                "/proc/self/uid_map",
+                Some("/proc/5/uid_map (deleted)"),
+                false,
+            ),
+            ("/proc/self/uid_map", Some("uid_map"), false),
+            ("/proc/self/uid_map", None, false),
+            // A spelling that names no id map.
+            ("/tmp/swapped/uid_map", Some("/tmp/swapped/uid_map"), false),
+            ("/proc/self/status", Some("/proc/5/status"), false),
+        ] {
+            assert_eq!(
+                id_map_link_confirms_spelling(
+                    Path::new(spelling),
+                    link.map(Path::new),
+                    caller,
+                    true
+                ),
+                confirmed,
+                "{spelling} opened as {link:?}"
+            );
+        }
+        // A selector for which no task was found confirms nothing.
+        assert!(!id_map_link_confirms_spelling(
+            Path::new("/proc/self/uid_map"),
+            Some(Path::new("/proc/5/uid_map")),
+            None,
+            true
+        ));
+    }
+
+    /// A caller in a nested PID namespace, which numbers it its own way,
+    /// still confirms its own map through `self` or `thread-self`: the task
+    /// `Detcore::selector_opener` records is identified by Detcore's numbers,
+    /// which the procfs mount the guest reaches, the container's, gives it.
+    /// So the map stays classified by its spelling, the id-map guard finds it
+    /// the opener's own without a request, and it reads `0 0 1`. Another
+    /// task's map, an ordinary file, and a numbered spelling, whose numbers
+    /// there are not known to be the link's, confirm nothing.
+    #[test]
+    fn a_nested_pid_namespace_callers_selector_id_map_still_reads_root_to_root() {
+        const ROOT_TO_ROOT: &[u8] = b"         0          0          1\n";
+        // Detcore's process 9 and thread 10, which its namespace numbers 1
+        // and 2.
+        let nested = id_map_opener(9, 10, 1, 2);
+        for (spelling, link, confirmed) in [
+            ("/proc/self/uid_map", "/proc/9/uid_map", true),
+            ("/proc/thread-self/gid_map", "/proc/9/task/10/gid_map", true),
+            // Another task's map, or an ordinary file.
+            ("/proc/self/uid_map", "/proc/3/uid_map", false),
+            ("/proc/self/uid_map", "/tmp/swapped/uid_map", false),
+            // A numbered spelling.
+            ("/proc/1/uid_map", "/proc/1/uid_map", false),
+            ("/proc/9/uid_map", "/proc/9/uid_map", false),
+        ] {
+            assert_eq!(
+                id_map_link_confirms_spelling(
+                    Path::new(spelling),
+                    Some(Path::new(link)),
+                    nested,
+                    false
+                ),
+                confirmed,
+                "{spelling} opened as {link}"
+            );
+        }
+        // Confirmed, the open stays classified by its spelling, which the
+        // id-map guard (`Detcore::handle_openat`) requires; the guard finds
+        // the opener's own process, binds the container's own view for a
+        // caller in the container's user namespace, and the kernel's
+        // `0 <host id> 1` reads `0 0 1`.
+        let spelling = Path::new("/proc/self/uid_map");
+        let task = id_map_task(spelling, nested, DetTid::from_raw(9), None);
+        assert_eq!(task, IdMapTask::OpenersOwn);
+        let view = id_map_view_at_open(true, task, None);
+        assert_eq!(view, IdMapView::ContainerOwn);
+        let mut file = ProcfsFile::of_kernel_open(spelling, 1).unwrap();
+        file.bind_id_map_view(view);
+        file.initialize(
+            b"         0     212630          1\n".to_vec(),
+            ProcfsSnapshotContext::default(),
+        );
+        assert_eq!(file.take(usize::MAX).unwrap(), ROOT_TO_ROOT);
+    }
+
+    /// The task a `self` or `thread-self` spelling names is identified by
+    /// Detcore's numbers alone, never by the injected `getpid` and `gettid`
+    /// answers its [`OpenerTask`] also records, as for a `stat` the kernel
+    /// opened ([`ProcfsFile::kernel_stat_task`]). In a nested PID namespace
+    /// those answers are the namespace's numbers, which in Detcore's table
+    /// belong to other tasks: a link naming, by number, the task that holds
+    /// the opener's injected number names that other task's map, and
+    /// confirms nothing, whether or not numbered spellings are Detcore's.
+    #[test]
+    fn an_id_map_link_naming_the_openers_injected_number_confirms_nothing() {
+        // Detcore's process 9 and thread 10, which its namespace numbers 1
+        // and 2: Detcore's 1 and 2 are other tasks.
+        let nested = id_map_opener(9, 10, 1, 2);
+        for (spelling, link) in [
+            ("/proc/self/uid_map", "/proc/1/uid_map"),
+            ("/proc/self/gid_map", "/proc/1/gid_map"),
+            ("/proc/thread-self/uid_map", "/proc/1/task/2/uid_map"),
+            ("/proc/thread-self/gid_map", "/proc/9/task/2/gid_map"),
+            ("/proc/thread-self/gid_map", "/proc/1/task/10/gid_map"),
+            ("/proc/self/task/2/uid_map", "/proc/1/task/2/uid_map"),
+        ] {
+            for numbers_are_detcores in [false, true] {
+                assert!(
+                    !id_map_link_confirms_spelling(
+                        Path::new(spelling),
+                        Some(Path::new(link)),
+                        nested,
+                        numbers_are_detcores
+                    ),
+                    "{spelling} opened as {link}"
+                );
+            }
+        }
+        // By Detcore's numbers the opener's own map confirms.
+        assert!(id_map_link_confirms_spelling(
+            Path::new("/proc/self/uid_map"),
+            Some(Path::new("/proc/9/uid_map")),
+            nested,
+            false
+        ));
+    }
+
+    /// Below a `/proc/self` or `/proc/thread-self` directory another task
+    /// opened, where Detcore keeps the open's spelling as written (no
+    /// `procfs_reached`, as in a nested PID namespace), the selector names
+    /// the task that directory's open named, as Linux resolved it then:
+    /// `Detcore::selector_opener` gives the directory's recorded opener
+    /// (`SelectorTask::below`), and only that task's map confirms the
+    /// spelling, never the caller's own.
+    #[test]
+    fn an_id_map_below_another_tasks_selector_directory_is_that_tasks() {
+        // The caller is process 5, thread 6. Process 9 opened one directory
+        // (`/proc/self`), and thread 7 of the caller's process the other
+        // (`/proc/thread-self`).
+        let parents = SelectorTask {
+            opener: id_map_opener(9, 9, 9, 9).unwrap(),
+            thread_self: false,
+            depth: 0,
+        };
+        let siblings = SelectorTask {
+            opener: id_map_opener(5, 7, 5, 7).unwrap(),
+            thread_self: true,
+            depth: 0,
+        };
+        let below = |directory: SelectorTask, name: &str| {
+            directory.below(Path::new(name)).map(|task| task.opener)
+        };
+        for (spelling, selector, link, confirmed) in [
+            (
+                "/proc/self/uid_map",
+                below(parents, "uid_map"),
+                "/proc/9/uid_map",
+                true,
+            ),
+            (
+                "/proc/self/uid_map",
+                below(parents, "uid_map"),
+                "/proc/5/uid_map",
+                false,
+            ),
+            (
+                "/proc/thread-self/gid_map",
+                below(siblings, "gid_map"),
+                "/proc/5/task/7/gid_map",
+                true,
+            ),
+            (
+                "/proc/thread-self/gid_map",
+                below(siblings, "gid_map"),
+                "/proc/5/task/6/gid_map",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                id_map_link_confirms_spelling(
+                    Path::new(spelling),
+                    Some(Path::new(link)),
+                    selector,
+                    true
+                ),
+                confirmed,
+                "{spelling} opened as {link}"
+            );
+        }
+        // A lookup that climbs out of the directory resolves its selector
+        // again, for whoever looks it up: no recorded task, and
+        // `selector_opener` then finds the caller.
+        assert_eq!(below(parents, "../self/uid_map"), None);
+    }
+
+    /// An ordinary file called `uid_map` that an open returned after another
+    /// thread moved an ordinary directory over its directory descriptor
+    /// during the open's scheduler turn, while the stale spelling named the
+    /// caller's own map: by that spelling alone, the container's view would
+    /// rewrite the file's `0 42 1` to `0 0 1`, and the map's iterator would
+    /// serve its reads and seeks. Its link names the ordinary file, which
+    /// confirms no spelling and classifies nothing
+    /// (`ProcfsFile::of_kernel_open`, by which an unconfirmed open is
+    /// classified): the open is no procfs file, and the kernel serves its
+    /// bytes and its position, as
+    /// `an_ordinary_uid_map_keeps_its_bytes_when_a_dup2_moves_the_directory`
+    /// in hermit-cli/tests/cli.rs checks end to end.
+    #[test]
+    fn an_ordinary_uid_map_opened_after_a_dup2_is_no_procfs_file() {
+        const ROOT_TO_ROOT: &[u8] = b"         0          0          1\n";
+        let swapped = Path::new("/tmp/swapped/uid_map");
+        // What the stale spelling alone would have served.
+        let mut stale = ProcfsFile::of_kernel_open(Path::new("/proc/self/uid_map"), 1).unwrap();
+        assert!(stale.id_map_read_state().is_some());
+        stale.bind_id_map_view(IdMapView::ContainerOwn);
+        stale.initialize(b"0 42 1\n".to_vec(), ProcfsSnapshotContext::default());
+        assert_eq!(stale.take(usize::MAX).unwrap(), ROOT_TO_ROOT);
+        // What the descriptor's link says.
+        let caller = id_map_opener(5, 6, 5, 6);
+        for spelling in [
+            "/proc/self/uid_map",
+            "/proc/thread-self/uid_map",
+            "/proc/5/uid_map",
+        ] {
+            assert!(
+                !id_map_link_confirms_spelling(Path::new(spelling), Some(swapped), caller, true),
+                "{spelling}"
+            );
+        }
+        assert!(ProcfsFile::of_kernel_open(swapped, 1).is_none());
+    }
+
+    /// Below a `/proc/self` directory that a process in another user
+    /// namespace opened (one a guest made with `clone(CLONE_NEWUSER)`),
+    /// `self` names that process, whose map holds the guest's own choice of
+    /// id. The link confirms the map, and the id-map guard asks Detcore's
+    /// record where that process's namespace is ([`IdMapTask::Other`]):
+    /// anywhere but the opener's own, the map keeps the kernel's bytes, never
+    /// `0 0 1`. The same open below the directory of a process in the
+    /// opener's namespace reads `0 0 1`, and so does the opener's own process,
+    /// which needs no request.
+    #[test]
+    fn an_id_map_below_another_namespaces_selector_directory_keeps_the_kernels_bytes() {
+        use crate::scheduler::user_namespaces::UserNamespaceRelation;
+        use crate::scheduler::user_namespaces::UserNamespaces;
+        const ROOT_TO_ROOT: &[u8] = b"         0          0          1\n";
+        let theirs: &[u8] = b"         0       1000          1\n";
+        let pid = DetTid::from_raw;
+        // The opener, process 5 (thread 6), in the container's namespace;
+        // its child 9 in a namespace the child's clone made; its child 7 in
+        // the container's.
+        let mut record = UserNamespaces::default();
+        record.inherit(pid(5), None);
+        record.inherit(pid(9), Some(pid(5)));
+        record.enter_new(pid(9));
+        record.inherit(pid(7), Some(pid(5)));
+        let spelling = Path::new("/proc/self/uid_map");
+        let read = |view: IdMapView| {
+            let mut file = ProcfsFile::of_kernel_open(spelling, 1).unwrap();
+            file.bind_id_map_view(view);
+            file.initialize(theirs.to_vec(), ProcfsSnapshotContext::default());
+            file.take(usize::MAX).unwrap()
+        };
+        // Below process 9's directory: its map, in a namespace below the
+        // opener's.
+        let nine = id_map_opener(9, 9, 9, 9);
+        assert!(id_map_link_confirms_spelling(
+            spelling,
+            Some(Path::new("/proc/9/uid_map")),
+            nine,
+            true
+        ));
+        let task = id_map_task(spelling, nine, pid(5), Some((5, 6)));
+        assert_eq!(task, IdMapTask::Other(pid(9)));
+        let relation = record.relation(pid(5), pid(9));
+        assert_eq!(relation, UserNamespaceRelation::Below);
+        let view = id_map_view_at_open(true, task, Some(relation));
+        assert_eq!(view, IdMapView::Kernel);
+        assert_eq!(read(view), theirs);
+        // Below process 7's: in the opener's namespace.
+        let task = id_map_task(spelling, id_map_opener(7, 7, 7, 7), pid(5), Some((5, 6)));
+        assert_eq!(task, IdMapTask::Other(pid(7)));
+        let relation = record.relation(pid(5), pid(7));
+        assert_eq!(relation, UserNamespaceRelation::Same);
+        assert_eq!(
+            read(id_map_view_at_open(true, task, Some(relation))),
+            ROOT_TO_ROOT
+        );
+        // The opener's own process, by construction, and where no task was
+        // asked for (no link fact to check), as before the check.
+        for selector in [id_map_opener(5, 6, 5, 6), None] {
+            let task = id_map_task(spelling, selector, pid(5), Some((5, 6)));
+            assert_eq!(task, IdMapTask::OpenersOwn);
+            assert_eq!(read(id_map_view_at_open(true, task, None)), ROOT_TO_ROOT);
+        }
+        // Another task with no answer, and a caller outside the container's
+        // namespace, keep the kernel's view; a numbered spelling in a nested
+        // PID namespace names no task.
+        assert_eq!(
+            id_map_view_at_open(true, IdMapTask::Other(pid(9)), None),
+            IdMapView::Kernel
+        );
+        assert_eq!(
+            id_map_view_at_open(false, IdMapTask::OpenersOwn, None),
+            IdMapView::Kernel
+        );
+        assert_eq!(
+            id_map_task(Path::new("/proc/9/uid_map"), None, pid(5), None),
+            IdMapTask::Unknown
+        );
+    }
+
+    /// The container namespace's own map, opened from inside that namespace
+    /// ([`IdMapView::ContainerOwn`]), drops the host's id: `0 <host id> 1`
+    /// reads `0 0 1`, in Linux's `"%10u %10u %10u\n"`. The open decides, never
+    /// a later reader: Linux prints the map for the file's `f_cred`. Every
+    /// other view keeps the kernel's bytes, a guest's own nested map among
+    /// them (https://github.com/facebookexperimental/hermit/issues/439).
+    #[test]
+    fn the_containers_own_id_map_drops_the_host_id() {
+        const ROOT_TO_ROOT: &[u8] = b"         0          0          1\n";
+        let read = |spelling: &str, kernel: &[u8], view: Option<IdMapView>| {
+            let mut file = ProcfsFile::from_path(Path::new(spelling)).unwrap();
+            if let Some(view) = view {
+                file.bind_id_map_view(view);
+            }
+            file.initialize(kernel.to_vec(), ProcfsSnapshotContext::default());
+            file.take(usize::MAX).unwrap()
+        };
+        let host = b"         0     212630          1\n";
+        for spelling in [
+            "/proc/self/uid_map",
+            "/proc/thread-self/gid_map",
+            "/proc/1/uid_map",
+        ] {
+            // Opened in the container: whoever reads the descriptor first (a
+            // child it passed to a namespace of its own, say), the kernel's
+            // bytes name the host's id, and they read `0 0 1`.
+            assert_eq!(
+                read(spelling, host, Some(IdMapView::ContainerOwn)),
+                ROOT_TO_ROOT,
+                "{spelling}"
+            );
+            // An open that could not tell, or that bound the kernel's view,
+            // keeps the kernel's bytes.
+            assert_eq!(read(spelling, host, None), host, "{spelling}");
+            assert_eq!(
+                read(spelling, host, Some(IdMapView::Kernel)),
+                host,
+                "{spelling}"
+            );
+        }
+        // A namespace a guest made two levels below the container's (its
+        // parent maps `1000 0 1`, it maps `0 1000 1`): its own map, opened
+        // there, holds the guest's own choice of id, not a host id. Its open
+        // binds the kernel's view, and it stays.
+        let nested = b"         0       1000          1\n";
+        assert_eq!(
+            read("/proc/self/uid_map", nested, Some(IdMapView::Kernel)),
+            nested
+        );
+        // Opened from a namespace a guest made below the container's, the
+        // container's map names that namespace's id for the container's root,
+        // never the host's; it stays.
+        let from_below = b"         0       1000          1\n";
+        assert_eq!(
+            read("/proc/1/uid_map", from_below, Some(IdMapView::Kernel)),
+            from_below
+        );
+        for kept in [
+            // A map that already sends root to root.
+            ROOT_TO_ROOT,
+            // A namespace a guest made below the container's: its outside id
+            // is the container's root, 0.
+            b"      1000          0          1\n",
+            // The initial namespace's whole range (a run without a user
+            // namespace of its own).
+            b"         0          0 4294967295\n",
+            // More than one extent, or more than one id.
+            b"         0     212630          1\n         1     100000      65536\n",
+            b"         0     100000      65536\n",
+            // Not a map Linux prints.
+            b"",
+            b"0 212630\n",
+            b"         0     212630          1",
+            b"\xff 212630 1\n",
+        ] {
+            assert_eq!(
+                read("/proc/self/uid_map", kept, Some(IdMapView::ContainerOwn)),
+                kept
+            );
+        }
+    }
+
+    /// Reads `file`, a process's `uid_map` or `gid_map`, as
+    /// `Detcore::read_id_map` does: up to `len` bytes through its iterator,
+    /// over `rendered`, at `position`, or at the file position, which such a
+    /// read moves.
+    fn read_id_map(
+        file: &mut ProcfsFile,
+        rendered: &[u8],
+        position: Option<usize>,
+        len: usize,
+    ) -> Vec<u8> {
+        let (mut cursor, offset, _) = file.id_map_read_state().unwrap();
+        let start = position.unwrap_or(offset);
+        let mut out = Vec::new();
+        let copied = cursor
+            .read(rendered, start, len, |bytes| {
+                out.extend_from_slice(bytes);
+                bytes.len()
+            })
+            .unwrap();
+        file.note_id_map_read(cursor, position.is_none().then_some(start + copied));
+        out
+    }
+
+    /// A process's `uid_map` or `gid_map` reads through Linux's seq_file
+    /// iterator ([`seq_file::SeqCursor`]), over the map as each read or seek
+    /// takes it, in the opener's view. A write the kernel took moves the file
+    /// position alone, to the bytes written (`*ppos = count`); a positioned
+    /// read moves the iterator alone; a seek elsewhere traverses at the seek.
+    #[test]
+    fn an_id_map_reads_through_its_iterator_over_the_map_as_it_is_now() {
+        const ROOT_TO_ROOT: &[u8] = b"         0          0          1\n";
+        let host = b"         0     212630          1\n".to_vec();
+        let mut file = ProcfsFile::from_path(Path::new("/proc/self/uid_map")).unwrap();
+        file.bind_id_map_view(IdMapView::ContainerOwn);
+        let records = |file: &mut ProcfsFile, raw: &[u8]| {
+            file.initialize(raw.to_vec(), ProcfsSnapshotContext::default());
+            file.take_id_map_records().unwrap()
+        };
+        // A child's map, read before it is written: empty.
+        let empty = records(&mut file, b"");
+        assert_eq!(read_id_map(&mut file, &empty, None, 64), b"");
+        // A write the kernel took: the position is at the bytes written.
+        file.note_id_map_written(std::num::NonZeroUsize::new(6).unwrap());
+        assert_eq!(file.position(), (6, None));
+        // A positioned read at 5 traverses the map as written, in the
+        // opener's view, and leaves the position at 6.
+        let written = records(&mut file, &host);
+        assert_eq!(written, ROOT_TO_ROOT);
+        assert_eq!(
+            read_id_map(&mut file, &written, Some(5), 64),
+            &ROOT_TO_ROOT[5..]
+        );
+        assert_eq!(file.position(), (6, None));
+        // A read at the position traverses there in turn.
+        assert_eq!(
+            read_id_map(&mut file, &written, None, 64),
+            &ROOT_TO_ROOT[6..]
+        );
+        assert_eq!(file.position(), (ROOT_TO_ROOT.len(), None));
+        // A seek elsewhere traverses, and reads continue it.
+        assert!(file.id_map_seek_traverses(10));
+        file.seek_id_map(&written, 10);
+        assert_eq!(file.position(), (10, None));
+        assert_eq!(
+            read_id_map(&mut file, &written, None, 5),
+            &ROOT_TO_ROOT[10..15]
+        );
+        assert_eq!(
+            read_id_map(&mut file, &written, None, 64),
+            &ROOT_TO_ROOT[15..]
+        );
+        // A seek to where the iterator is does not traverse.
+        assert!(!file.id_map_seek_traverses(ROOT_TO_ROOT.len()));
+    }
+
+    /// Where a fork copies a process's `uid_map` or `gid_map` and the tool
+    /// runs in each guest process, the iterator is the record sequence the
+    /// copies share: the copy that takes what the other stored continues
+    /// the other's reads. A description a fork copies while its iterator is
+    /// where the sequence cannot carry it is refused by name, in every copy.
+    #[test]
+    fn an_id_maps_iterator_is_the_sequence_a_fork_shares() {
+        const ROW: &[u8] = b"         0          0          1\n";
+        let mut parent = ProcfsFile::from_path(Path::new("/proc/self/uid_map")).unwrap();
+        assert_eq!(read_id_map(&mut parent, ROW, None, 5), &ROW[..5]);
+        assert!(parent.share_sequence());
+        let mut child = parent.clone();
+        assert!(child.id_map_read_state().unwrap().2);
+        // The child reads the rest and stores the sequence; the parent takes
+        // it, and reads the end of the file.
+        assert_eq!(read_id_map(&mut child, ROW, None, 64), &ROW[5..]);
+        parent.adopt_sequence(child.sequence());
+        assert_eq!(parent.position(), (ROW.len(), None));
+        assert_eq!(read_id_map(&mut parent, ROW, None, 64), b"");
+        assert_eq!(parent.sanitize_refusal(), None);
+        // A seek to 5 over a map not yet written, then a read of 10 bytes
+        // once it is, which shows the first extent from its start.
+        let mut file = ProcfsFile::from_path(Path::new("/proc/12/uid_map")).unwrap();
+        file.seek_id_map(b"", 5);
+        assert_eq!(read_id_map(&mut file, ROW, None, 10), &ROW[..10]);
+        assert!(!file.share_sequence());
+        assert!(
+            file.clone()
+                .sanitize_refusal()
+                .is_some_and(|reason| reason.contains("uid_map or gid_map"))
+        );
+    }
+
+    /// A process's `uid_map` and `gid_map` seek as Linux's `seq_lseek`, which
+    /// `proc_uid_map_operations` uses: from the start or the position only,
+    /// so SEEK_END, SEEK_DATA and SEEK_HOLE are EINVAL before and after the
+    /// first read.
+    #[test]
+    fn an_id_map_seeks_only_from_its_start_or_position() {
+        for spelling in ["/proc/self/uid_map", "/proc/12/task/34/gid_map"] {
+            let file = ProcfsFile::from_path(Path::new(spelling)).unwrap();
+            assert!(file.seeks_only_from_start_or_position(), "{spelling}");
+        }
+    }
+
+    /// A spelling of the caller's own process's map, through `self` or
+    /// `thread-self`, needs no question about namespaces at the open: the
+    /// opener lives in that process's namespace. Any numbered process, even
+    /// the caller's own number, is asked about.
+    #[test]
+    fn an_id_map_through_self_names_the_callers_process() {
+        for spelling in [
+            "/proc/self/uid_map",
+            "/proc/thread-self/gid_map",
+            "/proc/self/task/34/uid_map",
+            "/proc/self/../self/gid_map",
+        ] {
+            assert!(id_map_names_caller(Path::new(spelling)), "{spelling}");
+        }
+        for spelling in [
+            "/proc/1/uid_map",
+            "/proc/12/task/34/gid_map",
+            "/proc/self/statm",
+            "/proc/self/setgroups",
+        ] {
+            assert!(!id_map_names_caller(Path::new(spelling)), "{spelling}");
+        }
     }
 
     /// A rendered `arch_status` is the virtual CPU's, which the caller

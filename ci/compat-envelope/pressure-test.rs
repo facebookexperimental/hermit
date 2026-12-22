@@ -852,17 +852,22 @@ struct PressureCells {
     references: Vec<TrackedCell>,
     /// The parity cells of the sampled candidates, `<test-id>@<backend>`.
     parity_pairs: Vec<String>,
-    /// The population a sample draws from before cells that cannot fit the
-    /// run's limit are excluded; `eligible_cells` counts what remains.
+    /// The population a sample draws from before over-limit and
+    /// pinned-unavailable cells are excluded; `eligible_cells` counts what
+    /// remains.
     population_cells: usize,
     /// The cells excluded from a sample's draw ([`UnsampleableCell`]).
     unsampleable: Vec<UnsampleableCell>,
 }
 
-/// A cell a seeded sample does not draw, because its own declared critical
-/// path after the shared builds cannot fit the run's limit
-/// ([`DeclaredChain::path`]); an exact or cells-file request for it is
-/// refused instead.
+/// Why a pinned sample leaves a native cell out.
+const PINNED_UNAVAILABLE_REASON: &str =
+    "unavailable pinned: hermetic validation cannot isolate a cell on the native backend";
+
+/// A cell a sample does not draw: its own declared critical path after the
+/// shared builds cannot fit the run's limit ([`DeclaredChain::path`]), or
+/// it is native in a pinned selection ([`PINNED_UNAVAILABLE_REASON`], with
+/// zero seconds). An exact or cells-file request for it is refused instead.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct UnsampleableCell {
@@ -1410,6 +1415,21 @@ fn population_label(green: bool, probe_disabled: bool, parity_all: bool) -> &'st
     } else {
         "red"
     }
+}
+
+/// Refuse a native cell in a pinned selection, by name. The `--backend`
+/// check in [`validate_repetition_selection`] cannot see a mixed selection
+/// (a cells file, a sample draw), so the selected cells themselves decide.
+fn require_pinned_cells(pinned_root: bool, cells: &[&CellId]) -> Result<(), String> {
+    if pinned_root {
+        if let Some(cell) = cells.iter().find(|cell| cell.backend == "native") {
+            return Err(format!(
+                "--pinned-root cannot run {}: hermetic validation cannot isolate a cell on the native backend",
+                display_id(cell)
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_repetition_selection(selection: &CellSelection) -> Result<(), String> {
@@ -3910,13 +3930,14 @@ struct RunMetadata {
     /// Their pairs stay in `parity_pairs` and are reported reference-missing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     skipped_references: Vec<SkippedReference>,
-    /// A sample's population before the cells that cannot fit the run's
-    /// limit are excluded; `eligible_cells` counts the cells the draw chose
-    /// from. Absent for unsampled selections and older runs.
+    /// A sample's population before over-limit and pinned-unavailable cells
+    /// are excluded; `eligible_cells` counts the cells the draw chose from.
+    /// Absent for unsampled selections and older runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     population_cells: Option<usize>,
-    /// The cells a sample's draw excluded, each "not sampleable under the N
-    /// s limit" with its declared path.
+    /// The cells a sample's draw excluded, each with its own reason:
+    /// "not sampleable under the N s limit" with its declared path, or
+    /// [`PINNED_UNAVAILABLE_REASON`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     unsampleable_cells: Vec<UnsampleableCell>,
     /// The parity cells (`<test-id>@<backend>`) of the sampled candidates, in
@@ -5716,10 +5737,15 @@ fn print_sample(metadata: &RunMetadata) {
             metadata.seed.unwrap_or(0)
         );
     } else if let Some(population) = metadata.population_cells {
+        let pinned = metadata
+            .unsampleable_cells
+            .iter()
+            .filter(|cell| cell.reason == PINNED_UNAVAILABLE_REASON)
+            .count();
         println!(
-            "Sample: selected {count} of {} cell(s) eligible for the draw ({population} in the population, {} not sampleable under the {} s limit), seed {}",
+            "Sample: selected {count} of {} cell(s) eligible for the draw ({population} in the population, {} not sampleable under the {} s limit, {pinned} unavailable pinned), seed {}",
             metadata.eligible_cells,
-            metadata.unsampleable_cells.len(),
+            metadata.unsampleable_cells.len() - pinned,
             metadata.run_timeout_seconds,
             metadata.seed.unwrap_or(0)
         );
@@ -5732,13 +5758,12 @@ fn print_sample(metadata: &RunMetadata) {
     }
     if !metadata.unsampleable_cells.is_empty() {
         println!(
-            "Not sampleable under the {} s limit ({} cell(s), listed with their declared paths in run.json unsampleable_cells): {}",
-            metadata.run_timeout_seconds,
+            "Excluded from the draw ({} cell(s), listed with their reasons in run.json unsampleable_cells): {}",
             metadata.unsampleable_cells.len(),
             metadata
                 .unsampleable_cells
                 .iter()
-                .map(|cell| format!("{} ({}s)", display_id(&cell.cell), cell.seconds))
+                .map(|cell| format!("{}: {}", display_id(&cell.cell), cell.reason))
                 .collect::<Vec<_>>()
                 .join(", ")
         );
@@ -6976,6 +7001,7 @@ fn pressure_cells(root: &Path, selection: &CellSelection) -> Result<PressureCell
     let mut seen = BTreeSet::new();
     let mut selected_cells = Vec::new();
     let mut unavailable = Vec::new();
+    let mut pinned_unavailable = Vec::new();
     let mut applicable_by_test = BTreeMap::new();
     let tracked_by_id: BTreeMap<CellId, TrackedCell> = tracked
         .cells
@@ -7099,6 +7125,21 @@ fn pressure_cells(root: &Path, selection: &CellSelection) -> Result<PressureCell
                     display_id(&cell.id)
                 ));
             }
+            "green"
+                if selected
+                    && selection.selects_green_population()
+                    && selection.pinned_root
+                    && cell.id.backend == "native" =>
+            {
+                // A pinned sample leaves native cells out by name, never
+                // refusing the whole part for one; they are recorded in
+                // run.json's unsampleable_cells as unavailable.
+                pinned_unavailable.push(UnsampleableCell {
+                    reason: PINNED_UNAVAILABLE_REASON.into(),
+                    cell: cell.id,
+                    seconds: 0,
+                });
+            }
             "green" if selected && selection.selects_green_population() && cell.is_applicable() => {
                 let budget = budgets
                     .get(&(
@@ -7186,6 +7227,16 @@ fn pressure_cells(root: &Path, selection: &CellSelection) -> Result<PressureCell
         }
     }
     selected_cells.sort_by(|left, right| left.id.cmp(&right.id));
+    if selected_cells.is_empty() && !pinned_unavailable.is_empty() {
+        return Err(format!(
+            "every selected green cell is unavailable pinned: {}",
+            pinned_unavailable
+                .iter()
+                .map(|cell| display_id(&cell.cell))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     if selected_cells.is_empty() {
         let population = population_label(
             selection.green,
@@ -7241,8 +7292,8 @@ fn pressure_cells(root: &Path, selection: &CellSelection) -> Result<PressureCell
     // limit, so the draw can never produce a plan the limit must refuse. The
     // excluded cells are named, and the draw stays reproducible from the seed
     // and the remaining set.
-    let population_cells = selected_cells.len();
-    let mut unsampleable = Vec::new();
+    let population_cells = selected_cells.len() + pinned_unavailable.len();
+    let mut unsampleable = pinned_unavailable;
     if let (Some(_), Some(policy)) = (selection.sample, selection.timeout_policy) {
         let preparation_by_test: BTreeMap<String, CellId> = selected_cells
             .iter()
@@ -7298,10 +7349,14 @@ fn pressure_cells(root: &Path, selection: &CellSelection) -> Result<PressureCell
     let eligible_cells = selected_cells.len();
     if let Some(count) = selection.sample {
         if count > selected_cells.len() && !unsampleable.is_empty() {
+            let pinned = unsampleable
+                .iter()
+                .filter(|cell| cell.reason == PINNED_UNAVAILABLE_REASON)
+                .count();
             return Err(format!(
-                "--sample {count} exceeds the {} cells eligible for the draw: {population_cells} in the population, {} not sampleable under the {}s limit",
+                "--sample {count} exceeds the {} cells eligible for the draw: {population_cells} in the population, {} not sampleable under the {}s limit, {pinned} unavailable pinned",
                 selected_cells.len(),
-                unsampleable.len(),
+                unsampleable.len() - pinned,
                 selection
                     .run_timeout_seconds
                     .unwrap_or(PRESSURE_RUN_TIMEOUT_SECONDS)
@@ -7362,6 +7417,17 @@ fn pressure_cells(root: &Path, selection: &CellSelection) -> Result<PressureCell
             ));
         }
     }
+    // Preparation identities are not checked: a prepare step builds a
+    // fixture with no --backend and runs no cell, so a native first
+    // applicable cell is admissible pinned, as requal plans already admit.
+    require_pinned_cells(
+        selection.pinned_root,
+        &selected_cells
+            .iter()
+            .chain(&references)
+            .map(|cell| &cell.id)
+            .collect::<Vec<_>>(),
+    )?;
     let mut preparation_by_test = BTreeMap::new();
     for cell in selected_cells.iter().chain(&references) {
         let prepared_with = applicable_by_test.get(&cell.id.test).ok_or_else(|| {
@@ -28131,6 +28197,169 @@ mod host_workdir_preflight_real_plan_tests {
         let refusal = verdict.unwrap_err();
         assert!(refusal.contains("1 cell run(s) (ptrace 1)"), "{refusal}");
         assert_eq!(ok.unwrap(), BTreeMap::from([(PathBuf::from("/test"), 1)]));
+    }
+
+    #[test]
+    fn a_pinned_mixed_selection_refuses_a_native_cell_by_name() {
+        let cell = |backend: &str, mode: &str| CellId {
+            lane: "portable".into(),
+            category: "compat".into(),
+            test: "compat/cat".into(),
+            mode: mode.into(),
+            backend: backend.into(),
+        };
+        let ptrace = cell("ptrace", "verify");
+        let native = cell("native", "naked");
+        let refusal = require_pinned_cells(true, &[&ptrace, &native]).unwrap_err();
+        assert!(
+            refusal.contains("portable/compat/compat/cat/naked@native"),
+            "{refusal}"
+        );
+        assert!(refusal.contains("cannot isolate a cell"), "{refusal}");
+        require_pinned_cells(true, &[&ptrace]).unwrap();
+        require_pinned_cells(false, &[&ptrace, &native]).unwrap();
+    }
+
+    fn real_plan_dir(tag: &str) -> (SelfTestDirectory, PathBuf, PathBuf) {
+        let root = Path::new(file!())
+            .canonicalize()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .to_path_buf();
+        let ignored = root.join("ignored");
+        let prefix = format!("hermit-pressure-self-test-host-workdir-{tag}-");
+        let plan = ignored.join(format!(
+            "{prefix}{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&plan).unwrap();
+        let guard = SelfTestDirectory::at(plan.clone(), ignored, &prefix);
+        (guard, root, plan)
+    }
+
+    fn plan_selection(
+        root: &Path,
+        plan: &Path,
+        selection: &CellSelection,
+    ) -> Result<(RunMetadata, DagConfig), String> {
+        let checked = CheckedScorecard {
+            root,
+            enforce_host_capabilities: false,
+            memory_budget_override: Some(i64::MAX),
+        };
+        write_plan_after_scorecard_check(&checked, plan, &plan.join("dag.json"), selection)
+    }
+
+    #[test]
+    fn a_pinned_cells_file_native_cell_is_refused_by_name() {
+        let (guard, root, plan) = real_plan_dir("pinned-native");
+        // A real native red cell, whose manifest enables native.
+        let planted = load_tracked_cells(&root).unwrap();
+        let native = planted
+            .cells
+            .iter()
+            .find(|cell| cell.id.backend == "native" && cell.status == "red")
+            .unwrap()
+            .clone();
+        let _planted = PlantedTrackedCells::install(planted);
+        let cells_file = plan.join("cells.jsonl");
+        fs::write(
+            &cells_file,
+            canonical_cells_jsonl(std::slice::from_ref(&native.id)).unwrap(),
+        )
+        .unwrap();
+        let refusal = plan_selection(
+            &root,
+            &plan,
+            &CellSelection {
+                cells_file: Some(cells_file),
+                repetitions: Some(1),
+                run_timeout_seconds: Some(1_000_000_000),
+                pinned_root: true,
+                ..CellSelection::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            refusal,
+            format!(
+                "--pinned-root cannot run {}: hermetic validation cannot isolate a cell on the native backend",
+                display_id(&native.id)
+            )
+        );
+        guard.remove().unwrap();
+    }
+
+    #[test]
+    fn a_pinned_draw_drops_a_native_green_cell_by_name() {
+        // The parity reference is always ptrace, so it cannot be native.
+        // No test filter: test+mode without a backend is refused.
+        let (guard, root, plan) = real_plan_dir("pinned-draw");
+        let mut planted = load_tracked_cells(&root).unwrap();
+        let mut drawn = planted
+            .cells
+            .iter()
+            .find(|cell| {
+                cell.id.test == "compat/cat"
+                    && cell.id.mode == "verify"
+                    && cell.id.backend == "ptrace"
+            })
+            .unwrap()
+            .clone();
+        drawn.id.backend = "native".into();
+        drawn.status = "green".into();
+        planted.cells.push(drawn.clone());
+        let _planted = PlantedTrackedCells::install(planted);
+        let sample_plan = plan.join("sample");
+        fs::create_dir_all(&sample_plan).unwrap();
+        let (metadata, _dag) = plan_selection(
+            &root,
+            &sample_plan,
+            &CellSelection {
+                mode: Some("verify".into()),
+                green: true,
+                sample: Some(1),
+                seed: Some(7),
+                repetitions: Some(1),
+                run_timeout_seconds: Some(1_000_000_000),
+                pinned_root: true,
+                ..CellSelection::default()
+            },
+        )
+        .unwrap();
+        assert!(metadata.cells.iter().all(|cell| cell.backend != "native"));
+        let dropped = metadata
+            .unsampleable_cells
+            .iter()
+            .find(|cell| cell.cell == drawn.id)
+            .unwrap();
+        assert_eq!(
+            dropped.reason,
+            "unavailable pinned: hermetic validation cannot isolate a cell on the native backend"
+        );
+        let refusal = plan_selection(
+            &root,
+            &plan.join("too-many"),
+            &CellSelection {
+                mode: Some("verify".into()),
+                green: true,
+                sample: Some(1_000_000),
+                seed: Some(7),
+                repetitions: Some(1),
+                run_timeout_seconds: Some(1_000_000_000),
+                pinned_root: true,
+                ..CellSelection::default()
+            },
+        )
+        .unwrap_err();
+        assert!(refusal.ends_with(", 1 unavailable pinned"), "{refusal}");
+        guard.remove().unwrap();
     }
 
     #[test]

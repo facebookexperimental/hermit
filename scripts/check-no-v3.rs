@@ -85,7 +85,13 @@
 //! list was made with: name it with `--objdump PATH` (the Buck scan
 //! pins fbcode's binutils 2.37); each run prints that objdump's
 //! version line to stderr, and a `--objdump` path that is not an
-//! executable file is refused by name. A v0 name the script cannot
+//! executable file is refused by name. A run that matches names
+//! (an allowlist, or `--fail-owned` with its residual list and owned
+//! prefixes) or prints them for list upkeep (`--hit-symbols`) also
+//! refuses, exit 2, an objdump that is not GNU binutils 2.37 or
+//! later: an older demangler moved 235 residual instructions to
+//! unnamed on one CI host, because it left the C++ names the
+//! residual list holds demangled still mangled. A v0 name the script cannot
 //! decode stays as objdump printed it; each such name goes to stderr,
 //! then the count of headers left mangled. An allowlist or residual
 //! entry that is itself a mangled v0 name is refused by name:
@@ -152,8 +158,10 @@
 //!   `--baseline-count`; that flag cannot be combined with
 //!   `--fail-owned`);
 //! - 1: a binary exceeds that (its first hits are printed, with symbols);
-//! - 2: bad arguments or objdump could not disassemble a binary, which
-//!   says nothing either way.
+//! - 2: bad arguments, an objdump refused by the demangler gate (not
+//!   GNU binutils 2.37 or later, in a run that matches names), or
+//!   objdump could not disassemble a binary, which says nothing
+//!   either way.
 
 #[path = "lib/rust_script_prelude.rs"]
 mod rust_script_prelude;
@@ -164,6 +172,11 @@ use std::process::ExitCode;
 
 /// How many hits to print per binary.
 const SHOWN: usize = 5;
+
+/// The oldest GNU binutils whose `objdump --demangle` spells C++
+/// names as the allowlist and residual list do: they were generated
+/// with binutils 2.37's demangler.
+const MIN_BINUTILS: (u32, u32) = (2, 37);
 
 fn usage() -> ExitCode {
     eprintln!(
@@ -291,10 +304,25 @@ fn main() -> ExitCode {
         eprintln!("check-no-v3: {message}");
         return ExitCode::from(2);
     }
-    match objdump_version(&objdump) {
-        Ok(version) => eprintln!("check-no-v3: objdump {objdump}: {version}"),
+    let version = match objdump_version(&objdump) {
+        Ok(version) => {
+            eprintln!("check-no-v3: objdump {objdump}: {version}");
+            version
+        }
         Err(message) => {
             eprintln!("check-no-v3: COULD NOT DETERMINE -- {message}");
+            return ExitCode::from(2);
+        }
+    };
+    // A run that matches or prints names reads C++ names exactly as
+    // this objdump's demangler spells them: refuse one that cannot
+    // spell them as the lists do. The residual list and owned
+    // prefixes both need --fail-owned, so those three conditions
+    // cover every name-matching run; a plain counted scan matches
+    // no names and keeps working under any objdump.
+    if fail_owned || hit_symbols || !allow.is_empty() {
+        if let Err(message) = objdump_version_check(&version) {
+            eprintln!("check-no-v3: {objdump}: {message}");
             return ExitCode::from(2);
         }
     }
@@ -506,6 +534,45 @@ fn objdump_version(objdump: &str) -> Result<String, String> {
         .unwrap_or("")
         .trim()
         .to_string())
+}
+
+/// The binutils (major, minor) a GNU `objdump --version` first line
+/// names, such as `GNU objdump (GNU Binutils) 2.37` or
+/// `GNU objdump version 2.35.2-72.el9`; `None` for any other line,
+/// LLVM's objdump included (its demangler spells `>>` where GNU's
+/// spells `> >`).
+fn objdump_binutils_version(first_line: &str) -> Option<(u32, u32)> {
+    if !first_line.starts_with("GNU objdump ") {
+        return None;
+    }
+    let version = first_line.split_whitespace().last()?;
+    let mut numbers = version.split(|c: char| !c.is_ascii_digit());
+    let major = numbers.next()?.parse().ok()?;
+    let minor = numbers.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+/// The demangler gate on an objdump's `--version` first line: GNU
+/// binutils `MIN_BINUTILS` or later passes; anything else is refused
+/// by name, since its demangler does not spell C++ names as the
+/// allowlist and residual list do.
+fn objdump_version_check(first_line: &str) -> Result<(), String> {
+    let (want_major, want_minor) = MIN_BINUTILS;
+    match objdump_binutils_version(first_line) {
+        Some(version) if version >= MIN_BINUTILS => Ok(()),
+        Some((major, minor)) => Err(format!(
+            "objdump is GNU binutils {major}.{minor}, older than \
+             {want_major}.{want_minor}: its demangler leaves some C++ names mangled \
+             (std::swap<gflags::CommandLineFlagInfo>, for one), which the allowlist \
+             and residual list name demangled; pass --objdump naming GNU binutils \
+             {want_major}.{want_minor} or later"
+        )),
+        None => Err(format!(
+            "objdump --version reads `{first_line}`, not GNU objdump: its demangler \
+             does not spell C++ names as the allowlist and residual list do; pass \
+             --objdump naming GNU binutils {want_major}.{want_minor} or later"
+        )),
+    }
 }
 
 /// The fail-owned verdict, stating the whole invariant in one
@@ -1689,7 +1756,8 @@ mod tests {
 
     #[test]
     fn alias_encodings_are_counted_not_failed() {
-        for line in ["  40101b:\tf3 0f bc c0          \ttzcnt %eax,%eax"] {
+        {
+            let line = "  40101b:\tf3 0f bc c0          \ttzcnt %eax,%eax";
             assert_eq!(classify(line), Class::Alias, "misclassified: {line}");
         }
     }
@@ -2443,5 +2511,76 @@ mod tests {
             Some(expected),
             "{mangled}"
         );
+    }
+
+    /// The C++ name that moved 235 residual instructions to unnamed on
+    /// a CI host on its first continuous run: GNU
+    /// binutils 2.35.2's objdump prints it mangled, exactly as below
+    /// (181 bytes), while 2.37's prints SWAP_AS_237_DEMANGLES, which is
+    /// check_no_v3_residual.txt's entry for it.
+    const SWAP_AS_2352_PRINTS: &str = "_ZSt4swapIN6gflags19CommandLineFlagInfoEENSt9enable_ifIXsr6__and_ISt6__not_ISt15__is_tuple_likeIT_EESt21is_move_constructibleIS5_ESt18is_move_assignableIS5_EEE5valueEvE4typeERS5_SE_";
+    const SWAP_AS_237_DEMANGLES: &str = "std::enable_if<__and_<std::__not_<std::__is_tuple_like<gflags::CommandLineFlagInfo> >, std::is_move_constructible<gflags::CommandLineFlagInfo>, std::is_move_assignable<gflags::CommandLineFlagInfo> >::value, void>::type std::swap<gflags::CommandLineFlagInfo>(gflags::CommandLineFlagInfo&, gflags::CommandLineFlagInfo&)";
+
+    #[test]
+    fn the_demangler_gate_refuses_binutils_older_than_2_37() {
+        let old = "GNU objdump version 2.35.2-72.el9";
+        let new = "GNU objdump (GNU Binutils) 2.37";
+        assert_eq!(objdump_binutils_version(old), Some((2, 35)));
+        assert_eq!(objdump_binutils_version(new), Some((2, 37)));
+        let refusal = objdump_version_check(old).unwrap_err();
+        assert!(refusal.contains("older than 2.37"), "{refusal}");
+        assert_eq!(objdump_version_check(new), Ok(()));
+        assert_eq!(
+            objdump_version_check("GNU objdump (GNU Binutils) 2.40"),
+            Ok(())
+        );
+        for line in [
+            "LLVM (http://llvm.org/):",
+            "",
+            "GNU objdump",
+            "objdump 2.37",
+        ] {
+            assert!(objdump_version_check(line).is_err(), "refused: `{line}`");
+        }
+    }
+
+    #[test]
+    fn the_swap_name_as_binutils_2_35_2_prints_it_fails_the_residual_match() {
+        assert_eq!(SWAP_AS_2352_PRINTS.len(), 181);
+        let disassembly = |symbol: &str| {
+            format!(
+                "0000000000401000 <{symbol}>:\n  401000:\tc5 fc 11 07          \tvmovups %ymm0,(%rdi)\n"
+            )
+        };
+        let allow = std::collections::BTreeSet::new();
+        let residual = std::collections::BTreeMap::from([(SWAP_AS_237_DEMANGLES, 14)]);
+        // binutils 2.37's form: the residual entry names the hit, and the
+        // check passes.
+        let report = report_from_disassembly(&disassembly(SWAP_AS_237_DEMANGLES));
+        let classes = classify_hits(&report, &allow, &residual, &["detcore::"]);
+        assert_eq!(classes.residual.len(), 1);
+        assert!(fail_owned_pass(
+            classes.owned.len(),
+            classes.unnamed.len(),
+            classes.over_residual.len()
+        ));
+        // binutils 2.35.2's form: the same instruction is unnamed, and the
+        // check FAILS. The demangler gate exists so that no run reaches
+        // this point with that objdump.
+        let report = report_from_disassembly(&disassembly(SWAP_AS_2352_PRINTS));
+        let classes = classify_hits(&report, &allow, &residual, &["detcore::"]);
+        assert_eq!(
+            classes
+                .unnamed
+                .iter()
+                .map(|hit| hit.symbol.as_str())
+                .collect::<Vec<_>>(),
+            [SWAP_AS_2352_PRINTS]
+        );
+        assert!(!fail_owned_pass(
+            classes.owned.len(),
+            classes.unnamed.len(),
+            classes.over_residual.len()
+        ));
     }
 }

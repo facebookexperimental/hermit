@@ -1529,6 +1529,86 @@ async fn poll_retries_refresh_guest_held_authority_after_a_parked_fd_replacement
     }
 }
 
+/// A guest-held poll through the real handler and dispatcher on
+/// ptrace's kernel-signal-state branch keeps the handler's
+/// guest-state authority on its first filed request and its retry.
+/// That branch captures without a refresh, so classification must not
+/// erase authority the handler supplied for a descriptor poll.
+#[tokio::test]
+async fn ptrace_guest_held_poll_keeps_its_authority_through_the_dispatcher() {
+    for family in [
+        #[cfg(target_arch = "x86_64")]
+        "poll",
+        "ppoll",
+    ] {
+        let _seam = script(proc_state(0, 0, 0));
+        let memory = FormMemory::new(None, 0);
+        LocalMemory::new()
+            .write_value(
+                AddrMut::<[i32; 2]>::from_raw(memory.at(FormMemory::SET)).unwrap(),
+                &[8, 1],
+            )
+            .unwrap();
+        let mut guest = turn_guest(false, Some(0));
+        guest.config.backend = reverie::BackendCapabilities::PTRACE;
+        guest.clock_step = 0;
+        let original = crate::types::OpenFileId::new(DetPid::from_raw(THREAD.as_raw()), 810);
+        add_pipe(&mut guest, 8, original);
+        guest
+            .thread
+            .with_detfd(8, |fd| fd.set_guest_held())
+            .unwrap();
+        guest.probe_results = VecDeque::from([Ok(0), Ok(0), Ok(1)]);
+        let tool = super::tool(&guest);
+        let result = match family {
+            #[cfg(target_arch = "x86_64")]
+            "poll" => {
+                tool.handle_poll(
+                    &mut guest,
+                    reverie::syscalls::Poll::new()
+                        .with_fds(AddrMut::from_raw(memory.at(FormMemory::SET)))
+                        .with_nfds(1)
+                        .with_timeout(-1),
+                    None,
+                )
+                .await
+            }
+            _ => {
+                tool.handle_ppoll(
+                    &mut guest,
+                    ppoll(&memory, FormMemory::SET)
+                        .with_timeout(None)
+                        .with_sigmask(None),
+                )
+                .await
+            }
+        };
+        assert_eq!(result.unwrap(), 1, "{family}");
+        assert!(
+            guest
+                .rpcs()
+                .iter()
+                .any(|rpc| matches!(rpc, GlobalRequest::HostTimedAndPrivateSigchld(_))),
+            "{family}: the kernel-signal branch asked for host-timed signals"
+        );
+        let requests: Vec<_> = guest
+            .requests()
+            .into_iter()
+            .filter(|request| {
+                request
+                    .resources
+                    .contains_key(&ResourceID::InternalIOPolling)
+            })
+            .collect();
+        assert!(requests.len() >= 2, "{family}: first request and retry");
+        for request in &requests {
+            assert!(!request.poll_has_no_descriptors, "{family}");
+            assert!(request.polls_guest_state_only, "{family}");
+            assert!(request.relies_on_guest_held_marks, "{family}");
+        }
+    }
+}
+
 /// The 3c.1d `ppoll` gate (D50 reader (5); F17's `ppoll` order), with the
 /// base rows in-guest already matches Linux in. Own mask: SIGTERM (and
 /// SIGURG); temporary mask: empty.

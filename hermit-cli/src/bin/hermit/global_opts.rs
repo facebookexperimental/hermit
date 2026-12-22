@@ -196,6 +196,49 @@ pub struct GlobalOpts {
 /// takes a path must be in it (`every_global_option_that_takes_a_path_is_a_host_output`).
 pub(crate) const HOST_OUTPUTS: &str = "host-outputs";
 
+/// Write `message` to the host log file `handle` as one controller record:
+/// the shape of a DEBUG tracing event (wall-clock timestamp, level,
+/// [`CONTROLLER_TARGET`]), written directly, not through a subscriber, so the
+/// `--log` level does not filter it (`GlobalOpts::write_controller_diagnostic`
+/// says why DEBUG). Also the destination of Hermit's notices when there is a
+/// log file (`detcore::host_notice`, installed by
+/// `GlobalOpts::install_notice_sink`).
+///
+/// The record is built whole and written with one `write_all`, because the
+/// tracing subscriber writes the same open file through a dup. That removes
+/// this record's own formatting splits, which is the common interleaving
+/// case. It isn't a one-syscall guarantee: `write_all` loops after a partial
+/// write, and a disk-full error can then leave a torn partial record in the
+/// log while the fallback sends the whole notice to stderr with the reason.
+pub(crate) fn write_controller_record(
+    handle: &File,
+    message: std::fmt::Arguments<'_>,
+) -> Result<(), Error> {
+    use tracing_subscriber::fmt::format::Writer;
+    use tracing_subscriber::fmt::time::FormatTime;
+    let mut timestamp = String::new();
+    tracing_subscriber::fmt::time::SystemTime
+        .format_time(&mut Writer::new(&mut timestamp))
+        .map_err(|_| anyhow::anyhow!("cannot format the controller diagnostic time"))?;
+    let record = format!("{timestamp} DEBUG {CONTROLLER_TARGET}: {message}\n");
+    (&*handle)
+        .write_all(record.as_bytes())
+        .context("cannot write to the host log file")
+}
+
+/// Write one notice `line` to the host log file as a controller record. A
+/// failed log write doesn't drop the notice: it goes to stderr instead, with
+/// a line naming the failure, through the bounded diagnostic writer, so a
+/// capped run's termination never waits on stderr's reader.
+fn write_notice_record(handle: &File, line: &str) {
+    if let Err(error) = write_controller_record(handle, format_args!("{line}")) {
+        super::tracing::write_stderr_diagnostic(&format!(
+            "{line}\nhermit: warning: the notice above went to stderr, not --log-file, \
+             because the log write failed: {error:#}\n"
+        ));
+    }
+}
+
 /// The bound on one log file: HERMIT_LOG_MAX_BYTES (`env`), or `tighter`
 /// where that is smaller. `env` 0 lifts both, as the variable documents.
 fn tighter_log_limit(env: u64, tighter: Option<u64>) -> u64 {
@@ -249,6 +292,23 @@ impl GlobalOpts {
         Ok(())
     }
 
+    /// Send Hermit's notices to the host log file, when the run has one.
+    /// Call from `main` right after `open_log_file` and before any container
+    /// exists, so a forked child inherits the sink with the descriptor
+    /// (`detcore::host_notice`). Without a log file nothing is installed, and
+    /// each notice prints where it always has.
+    pub(crate) fn install_notice_sink(&self) {
+        if let Some(handle) = &self.log_file_handle {
+            let handle = Arc::clone(handle);
+            detcore::host_notice::set_sink(Box::new(move |line| {
+                write_notice_record(&handle, line);
+            }))
+            .unwrap_or_else(|_| {
+                panic!("a notice sink is already installed; main installs exactly one")
+            });
+        }
+    }
+
     /// Create the shared `--max-log-bytes` counter. Call from `main` before any
     /// container exists, for the same fork reason as `open_log_file`.
     pub fn prepare_log_budget(&mut self) -> Result<(), Error> {
@@ -296,17 +356,7 @@ impl GlobalOpts {
         message: std::fmt::Arguments<'_>,
     ) -> Result<(), Error> {
         if let Some(handle) = &self.log_file_handle {
-            use tracing_subscriber::fmt::format::Writer;
-            use tracing_subscriber::fmt::time::FormatTime;
-            let mut timestamp = String::new();
-            tracing_subscriber::fmt::time::SystemTime
-                .format_time(&mut Writer::new(&mut timestamp))
-                .map_err(|_| anyhow::anyhow!("cannot format the controller diagnostic time"))?;
-            writeln!(
-                &**handle,
-                "{timestamp} DEBUG {CONTROLLER_TARGET}: {message}"
-            )
-            .context("cannot write to the host log file")?;
+            write_controller_record(handle, message)?;
         } else if hermit::nonwaiting_write::diagnostics_must_not_wait() {
             // Under --max-log-bytes, termination must not depend on this
             // write: RetryingStderr below waits as long as a full stderr pipe
@@ -448,6 +498,131 @@ impl GlobalOpts {
 
 #[cfg(test)]
 mod tests {
+    /// A notice is never dropped silently, and a run without a log file
+    /// prints the bare line it always has.
+    ///
+    /// Each case runs in a child process of this test binary, because the
+    /// production path writes this process's real stderr through the bounded
+    /// diagnostic writer (`super::tracing::write_stderr_diagnostic`). A
+    /// closure standing in for stderr would test the message while exempting
+    /// exactly the writer that matters.
+    ///
+    /// - A good log file takes one controller record, and stderr stays empty.
+    /// - A real log file opened read-only fails with EBADF, so stderr gets the
+    ///   notice plus a line naming the failure, byte for byte.
+    /// - The same failure with stderr a full blocking pipe nobody reads, under
+    ///   the log cap's no-wait rule, returns at once instead of holding the
+    ///   run's termination on that reader.
+    /// - Without a sink, the CPU notice is the exact bare line on stderr.
+    #[test]
+    fn a_failed_log_write_sends_the_notice_to_stderr_and_says_so() {
+        const MODE: &str = "HERMIT_NOTICE_SINK_TEST_CHILD";
+        const LOG: &str = "HERMIT_NOTICE_SINK_TEST_LOG";
+        const NOTICE: &str = "hermit: warning: cpu-shared: a test notice";
+        if let Ok(mode) = std::env::var(MODE) {
+            let path = std::env::var(LOG).expect("the child log path");
+            match mode.as_str() {
+                "good" => {
+                    let log = std::fs::File::create(&path).expect("create the log");
+                    super::write_notice_record(&log, NOTICE);
+                }
+                "failed" | "capped-full-pipe" => {
+                    if mode == "capped-full-pipe" {
+                        hermit::nonwaiting_write::forbid_waiting_diagnostics();
+                    }
+                    let log = std::fs::File::open(&path).expect("open the log read-only");
+                    super::write_notice_record(&log, NOTICE);
+                }
+                "no-log" => super::super::pinned_cpu::write_notice(NOTICE),
+                other => panic!("unknown child mode {other}"),
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("log");
+        let module = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, rest)| rest);
+        let name = format!("{module}::a_failed_log_write_sends_the_notice_to_stderr_and_says_so");
+        let child = |mode: &str| {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+                .env(MODE, mode)
+                .env(LOG, &path)
+                .stdout(std::process::Stdio::piped());
+            command
+        };
+        let run = |mode: &str| {
+            let output = child(mode)
+                .stderr(std::process::Stdio::piped())
+                .output()
+                .expect("start the child");
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{mode} child didn't run the test: {output:?}"
+            );
+            String::from_utf8(output.stderr).expect("utf-8 stderr")
+        };
+
+        assert_eq!(run("good"), "");
+        let logged = std::fs::read_to_string(&path).expect("read the log");
+        assert_eq!(logged.lines().count(), 1, "{logged:?}");
+        assert!(
+            logged
+                .trim_end()
+                .ends_with(&format!(" DEBUG hermit::controller: {NOTICE}")),
+            "{logged:?}"
+        );
+
+        assert_eq!(
+            run("failed"),
+            format!(
+                "{NOTICE}\nhermit: warning: the notice above went to stderr, not --log-file, \
+                 because the log write failed: cannot write to the host log file: \
+                 Bad file descriptor (os error 9)\n"
+            )
+        );
+        // The exact assertion the moved test lost: without a log file, the
+        // CPU notice is one bare line and nothing else.
+        assert_eq!(run("no-log"), format!("{NOTICE}\n"));
+
+        // A full blocking pipe whose reader never reads. A waiting stderr
+        // write would hold this child forever; the bounded writer drops the
+        // line under the cap and returns.
+        use std::os::fd::FromRawFd;
+        let mut fds = [0; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
+            0
+        );
+        for chunk in [&[b'x'; 4096][..], &[b'x'; 1][..]] {
+            while unsafe { libc::write(fds[1], chunk.as_ptr().cast(), chunk.len()) } > 0 {}
+        }
+        assert_eq!(unsafe { libc::fcntl(fds[1], libc::F_SETFL, 0) }, 0);
+        let mut spawned = child("capped-full-pipe")
+            // SAFETY: fds[1] is this test's pipe write end, owned below.
+            .stderr(unsafe { std::fs::File::from_raw_fd(fds[1]) })
+            .spawn()
+            .expect("start the capped child");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = spawned.try_wait().expect("poll the capped child") {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = spawned.kill();
+                let _ = spawned.wait();
+                panic!("the capped fallback waited on a full stderr pipe for 20 s");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        unsafe { libc::close(fds[0]) };
+        assert!(status.success(), "capped child: {status:?}");
+    }
+
     /// Every global option whose value is a path is a host output, marked in
     /// its own clap definition: hermit opens these before any subcommand runs
     /// (`open_log_file`), so a run config or an audited record that names one

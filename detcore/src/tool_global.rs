@@ -86,6 +86,7 @@ use tracing::info;
 use tracing::trace;
 use tracing::warn;
 
+use crate::choice::SchedulingChoices as _;
 use crate::config::Config;
 #[cfg(test)]
 use crate::consts::ROOT_DETPID;
@@ -95,13 +96,13 @@ use crate::preemptions::ThreadHistory;
 use crate::preemptions::boundary_recording::HistoryReader;
 use crate::procfs_inode;
 use crate::procfs_inode::ProcfsName;
-use crate::record_or_replay::RecordOrReplay;
 use crate::resources::ChaosEpochTransition;
 use crate::resources::ExternalOpId;
 use crate::resources::Permission;
 use crate::resources::ResourceID;
 use crate::resources::ResourceMap;
 use crate::resources::Resources;
+use crate::run_mode::RunMode;
 use crate::scheduler::AdmitIntent;
 use crate::scheduler::AdmitSide;
 use crate::scheduler::ConsumeResult;
@@ -117,7 +118,6 @@ use crate::scheduler::SchedResponse;
 use crate::scheduler::SchedValue;
 use crate::scheduler::Scheduler;
 use crate::scheduler::ThreadNextTurn;
-use crate::scheduler::entropy_to_priority;
 use crate::scheduler::guest_send_admission::SendAdmission;
 use crate::scheduler::guest_send_admission::SendScope;
 use crate::scheduler::parked::*;
@@ -172,7 +172,11 @@ struct InodePool {
     /// whether those calls reach the pool depends on host state (see
     /// [`Self::set_mtime`]), so they must not consume counter values. The
     /// file's first numbering request takes the pending mtime.
-    pending_mtimes: HashMap<RawInode, LogicalTime>,
+    pending_mtimes: HashMap<RawInode, FileTime>,
+    /// Virtual atimes set (by `utimensat` and friends) on host inodes that
+    /// have no deterministic number yet. The atime twin of `pending_mtimes`:
+    /// setting a time does not number the file.
+    pending_atimes: HashMap<RawInode, FileTime>,
     /// Mappings whose file lost its last name (see [`Self::retire`]), kept
     /// for the descriptors that can still reach it.
     retired: HashMap<RawInode, DetInode>,
@@ -181,7 +185,10 @@ struct InodePool {
     /// A descriptor sighting numbers such a file as retired, and a later name
     /// is another file (see [`Self::forget_retired`]), so the next file the
     /// host gives the inode inherits neither the number nor the mtime.
-    retired_unnumbered: HashMap<RawInode, Option<LogicalTime>>,
+    retired_unnumbered: HashMap<RawInode, Option<FileTime>>,
+    /// The atime halves of `retired_unnumbered`, kept in lockstep with it:
+    /// an entry exists exactly where `retired_unnumbered` has one.
+    retired_unnumbered_atimes: HashMap<RawInode, Option<FileTime>>,
     /// When each retired inode, numbered or not, was retired: the value of
     /// `retirements` then. A directory snapshot taken before that cannot show
     /// a new file under the inode (see [`InodeSighting::Listed`]).
@@ -270,7 +277,9 @@ struct Generation {
     /// The retirement count at which it lost its last name, if it has.
     retired: Option<u64>,
     /// The mtime a write left on it before anything numbered it.
-    pending: Option<LogicalTime>,
+    pending: Option<FileTime>,
+    /// The atime a `utimensat` left on it before anything numbered it.
+    pending_atime: Option<FileTime>,
 }
 
 /// Everything we know (globally) about a DetInode.
@@ -282,7 +291,15 @@ struct DetInodeInfo {
     /// applied at the first stat rather than at minting; otherwise whether a
     /// file kept a canonical mtime would depend on which syscall touched it
     /// first. An unresolved mtime reads as the epoch.
-    mtime: Option<LogicalTime>,
+    mtime: Option<FileTime>,
+    /// The virtual atime, or `None` while no `utimensat`-family call has set
+    /// it. Unlike mtime there is no canonical first-seen exception: an
+    /// unresolved atime always reads as the epoch. Reads and writes never
+    /// set it: that is a declared deviation from Linux's relatime
+    /// read-side atime update, made because a read-driven value would
+    /// depend on host mount options, host clock and read timing (see
+    /// `determinize_stat`).
+    atime: Option<FileTime>,
 }
 
 /// Whole-second host mtimes, with a zero nanosecond part, that a file keeps
@@ -315,27 +332,29 @@ pub enum ObservedMtime {
     /// A stat observed a host mtime that is a real timestamp.
     HostSpecific,
     /// A stat observed one of [`CANONICAL_FILE_MTIME_SECONDS`], which is kept.
-    Canonical(LogicalTime),
+    Canonical(FileTime),
 }
 
 impl ObservedMtime {
     /// Classify a host mtime that a stat reported.
     pub fn from_host_mtime(tv_sec: i64, tv_nsec: i64) -> Self {
-        match u64::try_from(tv_sec) {
-            Ok(secs) if tv_nsec == 0 && CANONICAL_FILE_MTIME_SECONDS.contains(&tv_sec) => {
-                ObservedMtime::Canonical(LogicalTime::from_secs(secs))
-            }
-            _ => ObservedMtime::HostSpecific,
+        if tv_nsec == 0 && CANONICAL_FILE_MTIME_SECONDS.contains(&tv_sec) {
+            ObservedMtime::Canonical(FileTime {
+                sec: tv_sec,
+                nsec: 0,
+            })
+        } else {
+            ObservedMtime::HostSpecific
         }
     }
 
     /// The virtual mtime to assign to a file whose mtime is still unresolved:
     /// a canonical value is kept, a real timestamp becomes the epoch, and no
     /// observation leaves it unresolved.
-    fn first_seen_mtime(self, epoch: LogicalTime) -> Option<LogicalTime> {
+    fn first_seen_mtime(self, epoch: LogicalTime) -> Option<FileTime> {
         match self {
             ObservedMtime::Unobserved => None,
-            ObservedMtime::HostSpecific => Some(epoch),
+            ObservedMtime::HostSpecific => Some(FileTime::from_logical(epoch)),
             ObservedMtime::Canonical(mtime) => Some(mtime),
         }
     }
@@ -404,8 +423,10 @@ impl InodePool {
             // pooled number can never collide with one of them.
             next_inode: crate::consts::DET_INODE_OFFSET.as_raw(),
             pending_mtimes: HashMap::new(),
+            pending_atimes: HashMap::new(),
             retired: HashMap::new(),
             retired_unnumbered: HashMap::new(),
+            retired_unnumbered_atimes: HashMap::new(),
             retired_at: HashMap::new(),
             retirements: 0,
             generations: HashMap::new(),
@@ -487,7 +508,7 @@ impl InodePool {
     /// numbered `inode`, and return the state. Every change comes in its
     /// guest thread's turn, so their order is the scheduler's.
     ///
-    /// Only a file whose owner wrote its state (an mtime, a write hint) has
+    /// Only a file whose owner wrote its state (a time, a write hint) has
     /// an entry; a read of any other inserts none. Entries are kept for the
     /// run: a per-process inode names one task generation
     /// (`procfs_inode::per_process_inode`), and a descriptor or a directory
@@ -520,6 +541,9 @@ impl InodePool {
         };
         match change {
             RenderedFileChange::Read => {}
+            RenderedFileChange::Atime(seconds, nanoseconds) => {
+                state.atime = Some((seconds, nanoseconds));
+            }
             RenderedFileChange::Mtime(seconds, nanoseconds) => {
                 state.mtime = Some((seconds, nanoseconds));
             }
@@ -558,6 +582,11 @@ impl InodePool {
             && let Some(mtime) = self.pending_mtimes.remove(&host)
         {
             self.set_mtime(key, mtime);
+        }
+        if key != host
+            && let Some(atime) = self.pending_atimes.remove(&host)
+        {
+            self.set_atime(key, atime);
         }
         key
     }
@@ -636,16 +665,17 @@ impl InodePool {
     // confines the difference to the file whose host identity differed.
     // Numbers stay unique and increasing, just not dense.
     //
-    // Also return the virtual mtime. When it is still unresolved, `observed`
-    // resolves it under the first-seen policy (see `ObservedMtime`); an
-    // unresolved mtime reads as `epoch`.
+    // Also return the virtual mtime and atime. When the mtime is still
+    // unresolved, `observed` resolves it under the first-seen policy (see
+    // `ObservedMtime`); an unresolved time reads as `epoch`.
     fn add_sighted_inode(
         &mut self,
         raw_inode: RawInode,
         observed: ObservedMtime,
         epoch: LogicalTime,
         sighting: InodeSighting,
-    ) -> (DetInode, LogicalTime) {
+    ) -> (DetInode, FileTime, FileTime) {
+        let unresolved = FileTime::from_logical(epoch);
         let raw_inode = self.key(raw_inode);
         let ordinal = self.next_inode;
         self.next_inode += 1;
@@ -660,7 +690,9 @@ impl InodePool {
                     if mtime.mtime.is_none() {
                         mtime.mtime = observed.first_seen_mtime(epoch);
                     }
-                    return (answer, mtime.mtime.unwrap_or(epoch));
+                    let atime = mtime.atime.unwrap_or(unresolved);
+                    let mtime = mtime.mtime.unwrap_or(unresolved);
+                    return (answer, mtime, atime);
                 }
                 if self
                     .retired_at
@@ -686,7 +718,7 @@ impl InodePool {
                 let new = DetInode::mint(ordinal);
                 // A file whose last name went away before it was numbered,
                 // reached through a descriptor, is numbered as retired.
-                let mtime = match self.retired_unnumbered.remove(&raw_inode) {
+                let (mtime, atime) = match self.retired_unnumbered.remove(&raw_inode) {
                     Some(mtime) => {
                         self.retired.insert(raw_inode, new);
                         if let Some(last) = self
@@ -696,7 +728,8 @@ impl InodePool {
                         {
                             last.number = Some(new);
                         }
-                        mtime
+                        let atime = self.retired_unnumbered_atimes.remove(&raw_inode).flatten();
+                        (mtime, atime)
                     }
                     None => {
                         assert!(self.inodes.insert(raw_inode, new).is_none());
@@ -707,11 +740,15 @@ impl InodePool {
                                 number: Some(new),
                                 retired: None,
                                 pending: None,
+                                pending_atime: None,
                             });
-                        self.pending_mtimes.remove(&raw_inode)
+                        let atime = self.pending_atimes.remove(&raw_inode);
+                        (self.pending_mtimes.remove(&raw_inode), atime)
                     }
                 };
-                let prev = self.detinodes_info.insert(new, DetInodeInfo { mtime });
+                let prev = self
+                    .detinodes_info
+                    .insert(new, DetInodeInfo { mtime, atime });
                 assert!(prev.is_none()); // Should not have been previously used.
                 new
             }
@@ -723,7 +760,11 @@ impl InodePool {
         if info.mtime.is_none() {
             info.mtime = observed.first_seen_mtime(epoch);
         }
-        (dino, info.mtime.unwrap_or(epoch))
+        (
+            dino,
+            info.mtime.unwrap_or(unresolved),
+            info.atime.unwrap_or(unresolved),
+        )
     }
 
     /// [`Self::add_sighted_inode`] for a [`InodeSighting::Descriptor`].
@@ -732,8 +773,10 @@ impl InodePool {
         raw_inode: RawInode,
         observed: ObservedMtime,
         epoch: LogicalTime,
-    ) -> (DetInode, LogicalTime) {
-        self.add_sighted_inode(raw_inode, observed, epoch, InodeSighting::Descriptor)
+    ) -> (DetInode, FileTime) {
+        let (dino, mtime, _atime) =
+            self.add_sighted_inode(raw_inode, observed, epoch, InodeSighting::Descriptor);
+        (dino, mtime)
     }
 
     // Set a file's virtual mtime, replacing whatever the first-seen policy
@@ -743,7 +786,7 @@ impl InodePool {
     // during the call, and a request counted here would shift the number of
     // every file numbered after it. A file not yet numbered keeps the mtime
     // pending until its first numbering request.
-    fn set_mtime(&mut self, raw_inode: RawInode, mtime: LogicalTime) {
+    fn set_mtime(&mut self, raw_inode: RawInode, mtime: FileTime) {
         let raw_inode = self.key(raw_inode);
         // A retired file is written through a descriptor opened before its
         // last name went away; a new file's descriptor was opened by name,
@@ -781,6 +824,51 @@ impl InodePool {
         }
     }
 
+    /// Set a file's virtual atime. The atime twin of [`Self::set_mtime`]:
+    /// never consumes a counter value; a file not yet numbered keeps the
+    /// atime pending until its first numbering request.
+    fn set_atime(&mut self, raw_inode: RawInode, atime: FileTime) {
+        let raw_inode = self.key(raw_inode);
+        match self
+            .inodes
+            .get(&raw_inode)
+            .or_else(|| self.retired.get(&raw_inode))
+        {
+            Some(dino) => {
+                self.detinodes_info
+                    .get_mut(dino)
+                    .expect("Invariant violation: det inode missing from map.")
+                    .atime = Some(atime);
+            }
+            None => match self.retired_unnumbered_atimes.get_mut(&raw_inode) {
+                Some(retired) => {
+                    *retired = Some(atime);
+                    if let Some(last) = self
+                        .generations
+                        .get_mut(&raw_inode)
+                        .and_then(|generations| generations.last_mut())
+                    {
+                        last.pending_atime = Some(atime);
+                    }
+                }
+                None => {
+                    self.pending_atimes.insert(raw_inode, atime);
+                }
+            },
+        }
+    }
+
+    /// Set both virtual times as one `utimensat` decided them; `None`
+    /// leaves that field unchanged (UTIME_OMIT, or an unwitnessed value).
+    fn set_times(&mut self, raw_inode: RawInode, atime: Option<FileTime>, mtime: Option<FileTime>) {
+        if let Some(atime) = atime {
+            self.set_atime(raw_inode, atime);
+        }
+        if let Some(mtime) = mtime {
+            self.set_mtime(raw_inode, mtime);
+        }
+    }
+
     /// The file behind `raw_inode` lost its last name (an `unlink`,
     /// `rmdir` or replacing `rename` removed it). Its number stays for the
     /// descriptors that can still reach it, but a later [`InodeSighting::Name`]
@@ -804,6 +892,7 @@ impl InodePool {
                         number: Some(dino),
                         retired: Some(stamp),
                         pending: None,
+                        pending_atime: None,
                     }),
                 }
             }
@@ -812,11 +901,15 @@ impl InodePool {
             // https://github.com/rrnewton/hermit/pull/3849, P2-2).
             None => {
                 let pending = self.pending_mtimes.remove(&raw_inode);
+                let pending_atime = self.pending_atimes.remove(&raw_inode);
                 self.retired_unnumbered.insert(raw_inode, pending);
+                self.retired_unnumbered_atimes
+                    .insert(raw_inode, pending_atime);
                 generations.push(Generation {
                     number: None,
                     retired: Some(stamp),
                     pending,
+                    pending_atime,
                 });
             }
         }
@@ -880,13 +973,17 @@ impl InodePool {
         let new = DetInode::mint(ordinal);
         generation.number = Some(new);
         let mut mtime = generation.pending;
+        let mut atime = generation.pending_atime;
         // The latest holder, still retired and reached first by this entry, is
         // numbered as a descriptor would number it.
         if current && let Some(pending) = self.retired_unnumbered.remove(&raw_inode) {
             self.retired.insert(raw_inode, new);
             mtime = pending;
+            atime = self.retired_unnumbered_atimes.remove(&raw_inode).flatten();
         }
-        let prev = self.detinodes_info.insert(new, DetInodeInfo { mtime });
+        let prev = self
+            .detinodes_info
+            .insert(new, DetInodeInfo { mtime, atime });
         assert!(prev.is_none()); // Should not have been previously used.
         Some(new)
     }
@@ -906,6 +1003,7 @@ impl InodePool {
         if self.retired_unnumbered.remove(&raw_inode).is_some() {
             self.reused += 1;
         }
+        self.retired_unnumbered_atimes.remove(&raw_inode);
     }
 }
 
@@ -1191,7 +1289,17 @@ impl DevicePool {
 /// address space, generally the "tracer" in a Reverie backend.
 #[derive(Debug)]
 pub struct GlobalState {
+    /// This run's token for the in-process table registry
+    /// (`CURRENT_RUN_TOKEN`): a foreign capture from this coordinator
+    /// answers only registrations stamped with it.
+    run_token: u64,
     sched: Arc<Mutex<Scheduler>>,
+    /// The run's choice session, when a choice source is configured
+    /// (`--choice-tape` or `--choice-controller`); `None`, and nothing
+    /// allocated, otherwise. Built with the run and dropped with it; each
+    /// thread receives a handle in its start grant
+    /// (`GlobalResponse::StartNewThread`).
+    choice_session: Option<crate::choice::ChoiceHandle>,
     #[cfg(feature = "physical-mm-test-support")]
     initial_mm_probe: Mutex<Option<Arc<initial_mm_probe::Probe>>>,
 
@@ -1373,9 +1481,12 @@ pub struct GlobalState {
     /// start, and after an exec gave it a new one; forgotten when the thread
     /// deregisters or dies. The terminal receipt of a death by a fatal signal
     /// lets go of the dying threads' tables from here
-    /// ([`Self::release_tables_at_death`]). Only a run whose backend's process
-    /// signal control is `ToolControlled` (KVM) names any, and its tool runs
-    /// in this process. Held weakly: a table goes with its last thread state,
+    /// ([`Self::release_tables_at_death`]). Only a run whose transport
+    /// carries live tables in memory
+    /// (`BackendCapabilities::global_rpc_carries_live_tables`, KVM) names
+    /// any here; other backends' tables are registered in process
+    /// (`register_table_in_process`) for the foreign-capture channel this
+    /// map also serves (`GlobalState::capture_foreign_fd`). Held weakly: a table goes with its last thread state,
     /// as before. Locked after `sched`, never before it, and before
     /// `lock_ledger`.
     held_tables: Mutex<BTreeMap<DetTid, std::sync::Weak<Mutex<crate::tool_local::FileMetadata>>>>,
@@ -2056,8 +2167,17 @@ impl GlobalState {
             }
         });
 
+        let run_token = NEXT_RUN_TOKEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if spawn_scheduler {
+            // The production coordinator: registrations made by this
+            // run's guests from here on stamp this token.
+            CURRENT_RUN_TOKEN.store(run_token, std::sync::atomic::Ordering::SeqCst);
+        }
         Self {
+            run_token,
             sched,
+            choice_session: crate::choice::ChoiceSession::from_config(cfg)
+                .map(crate::choice::ChoiceHandle::new),
             #[cfg(feature = "physical-mm-test-support")]
             initial_mm_probe: Mutex::new(None),
             next_port: AtomicU16::new(range[0]),
@@ -2659,6 +2779,11 @@ impl GlobalState {
             debug!("Global state cleanup, confirming scheduler has shut down...");
             handle.await.expect("Global scheduler clean shutdown");
             debug!("Global state cleanup, continuing...");
+        }
+        // The guest has finished: a run with a choice source finishes its
+        // session (`ChoiceSession::finish`), on every backend.
+        if let Some(session) = &self.choice_session {
+            session.finish();
         }
         let departure = {
             let scheduler = self.sched.lock().unwrap();
@@ -3628,8 +3753,14 @@ impl GlobalTool for GlobalState {
                 ),
             );
         }
+        if let GlobalRequest::ChoiceSession = &gr.2 {
+            return self.answer_choice_session();
+        }
         if let GlobalRequest::HoldTable(table) = &gr.2 {
             return self.hold_table(from, table);
+        }
+        if let GlobalRequest::CaptureForeignFd(target, targetfd) = &gr.2 {
+            return self.capture_foreign_fd(*target, *targetfd);
         }
         // Intercept even malformed counted envelopes before taking a deadline
         // hint. Native controls belong to the already owned exec cut.
@@ -3764,7 +3895,535 @@ impl GlobalTool for GlobalState {
     }
 }
 
+/// Which channel answers a foreign `pidfd_getfd` capture
+/// (`GlobalRequest::CaptureForeignFd`): a table held through the RPC
+/// (`HeldTable`, only where the transport carries live tables,
+/// `BackendCapabilities::global_rpc_carries_live_tables`), a table
+/// registered in this process at the target's clone (where one tool
+/// process serves every guest, or the tool and the global tool share a
+/// process), or no channel (`EOPNOTSUPP`, fail closed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ForeignCaptureChannel {
+    HeldTable,
+    InProcess,
+    Unsupported,
+}
+
+/// The channel a foreign capture takes, by which tables are live: a held
+/// table first, then a table registered in this process, else
+/// unsupported.
+pub(crate) fn foreign_capture_channel(
+    held_live: bool,
+    in_process_live: bool,
+) -> ForeignCaptureChannel {
+    if held_live {
+        ForeignCaptureChannel::HeldTable
+    } else if in_process_live {
+        ForeignCaptureChannel::InProcess
+    } else {
+        ForeignCaptureChannel::Unsupported
+    }
+}
+
+/// Descriptor tables registered in this process by their threads
+/// (`register_table_in_process`), for a foreign capture where no table
+/// is held: where one tool process serves every guest process (ptrace)
+/// or the tool runs in the global tool's own process (KVM), the
+/// coordinator and the caller reach the target's live table directly,
+/// with no table or capture crossing an encoded RPC transport. Held
+/// weakly, as `GlobalState::held_tables` holds its tables: a table goes
+/// with its last thread state. On a backend whose tool runs in the
+/// guest (LiteInst, DBT, SaBRe), registrations land in the guest's own
+/// process and the coordinator's registry stays empty, so a foreign
+/// capture still fails closed with `EOPNOTSUPP` there.
+/// The run-scoped in-process registry: each registered leader tid
+/// maps to its run token and a weak reference to its live table.
+type InProcessTables =
+    BTreeMap<DetTid, (u64, std::sync::Weak<Mutex<crate::tool_local::FileMetadata>>)>;
+
+static IN_PROCESS_TABLES: OnceLock<Mutex<InProcessTables>> = OnceLock::new();
+
+fn in_process_tables() -> &'static Mutex<InProcessTables> {
+    IN_PROCESS_TABLES.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// The token of the Detcore run this process is serving, assigned at
+/// `GlobalState::initialize` from `NEXT_RUN_TOKEN`: in-process table
+/// registrations are stamped with it, and a capture answers only a
+/// registration stamped with its own run's token, so a table leaked by
+/// an earlier run in the same process (or left by a test double) can
+/// never answer a later run's foreign capture. Production serves one
+/// run per coordinator process; the token makes that scoping explicit
+/// instead of assuming it.
+static NEXT_RUN_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static CURRENT_RUN_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn current_run_token() -> u64 {
+    CURRENT_RUN_TOKEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(crate) fn set_current_run_token_for_test(token: u64) {
+    CURRENT_RUN_TOKEN.store(token, std::sync::atomic::Ordering::SeqCst);
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(D133876930): shared run-token test serialization.
+/// Serializes the tests that stamp the process-global run token
+/// (`set_current_run_token_for_test`): held for the whole
+/// set/register/capture/cleanup scope, so a parallel test cannot
+/// stamp another run's token between a registration and its
+/// capture and turn an expected success into `EOPNOTSUPP`. Shared
+/// by every test module in this file; test-only, so no production
+/// visibility changes.
+#[cfg(test)]
+static RUN_TOKEN_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn run_token_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    RUN_TOKEN_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(D133876930): clone-time in-process table registration for foreign pidfd_getfd.
+/// Register `table` as the descriptor table thread `tid` holds in this
+/// process, for a later foreign capture (`capture_in_process_table`):
+/// called where a thread's table is made — in its creator's clone
+/// handling (`Detcore::init_thread_state`), at its start and after an
+/// exec (`Detcore::name_table_for_death`). Registering at clone time,
+/// before the creator's next turn, is what makes a `pidfd_getfd`
+/// immediately after a fork deterministic: the table is already named
+/// whichever host thread runs next.
+pub(crate) fn register_table_in_process(
+    tid: DetTid,
+    table: &Arc<Mutex<crate::tool_local::FileMetadata>>,
+) {
+    // A registration for a numeric pid whose current incarnation is
+    // already recorded exited starts the next incarnation of that pid,
+    // and every registered leader starts with the default access facts
+    // until `PR_SET_DUMPABLE` or a namespace clone says otherwise.
+    note_pidfd_table_registered(DetPid::from_raw(tid.as_raw()));
+    in_process_tables()
+        .lock()
+        .unwrap()
+        .insert(tid, (current_run_token(), Arc::downgrade(table)));
+}
+
+/// Capture descriptor `targetfd` from the table registered in this
+/// process for the process `target` names: `None` where no live table
+/// is registered for the target, `EBADF` where the registered table
+/// holds no such descriptor. Test-only: production captures go
+/// through the run-scoped `capture_in_process_table_for_run` from the
+/// coordinator (the unscoped shortcut stays for unit tests here; the
+/// production caller in the `pidfd_getfd` executor commit uses the
+/// run-scoped path, so this helper must not gain production callers).
+#[cfg(test)]
+pub(crate) fn capture_in_process_table(
+    target: DetPid,
+    targetfd: RawFd,
+) -> Option<Result<crate::tool_local::CapturedDetFd, crate::Errno>> {
+    // The caller-side shortcut: caller and table live in this run's
+    // own process by construction, so no run token is consulted here;
+    // the coordinator-side capture filters by its run's token.
+    let key = DetTid::from_raw(target.as_raw());
+    let table = {
+        let mut tables = in_process_tables().lock().unwrap();
+        match tables.get(&key).and_then(|(_, table)| table.upgrade()) {
+            Some(table) => table,
+            None => {
+                tables.remove(&key);
+                return None;
+            }
+        }
+    };
+    let mut table = table.lock().unwrap();
+    Some(table.capture_for_getfd(targetfd))
+}
+
+/// As [`capture_in_process_table`], for the run `run_token` names: a
+/// registration stamped with another run's token is pruned, never
+/// answered, so one run cannot capture another run's table.
+pub(crate) fn capture_in_process_table_for_run(
+    target: DetPid,
+    targetfd: RawFd,
+    run_token: u64,
+) -> Option<Result<crate::tool_local::CapturedDetFd, crate::Errno>> {
+    let key = DetTid::from_raw(target.as_raw());
+    let table = {
+        let mut tables = in_process_tables().lock().unwrap();
+        match tables.get(&key) {
+            Some((token, table)) if *token == run_token => match table.upgrade() {
+                Some(table) => table,
+                None => {
+                    tables.remove(&key);
+                    return None;
+                }
+            },
+            Some(_) | None => {
+                if tables.contains_key(&key) {
+                    tables.remove(&key);
+                }
+                return None;
+            }
+        }
+    };
+    let mut table = table.lock().unwrap();
+    Some(table.capture_for_getfd(targetfd))
+}
+
+/// Remove thread `tid`'s in-process registration, where `held_tables`
+/// loses its entry for the same thread: at deregistration
+/// (`GlobalRequest::DeregisterThread`) and at a fatal-signal death
+/// (`GlobalState::release_tables_at_death`).
+pub(crate) fn deregister_table_in_process(tid: DetTid) {
+    in_process_tables().lock().unwrap().remove(&tid);
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(D133876930): pidfd incarnation exit ledger and access facts.
+/// Completed-exit evidence for pidfd targets, keyed by the incarnation
+/// a pidfd pins (`DetFd::pidfd_incarnation`), not by the numeric pid
+/// alone: Linux keeps a retained pidfd naming the old `struct pid`
+/// after its numeric id is freed and reused (`free_pid`,
+/// kernel/pid.c v6.17:116-147; `pidfs` file identity,
+/// fs/pidfs.c v6.17:578-582). The ledger lives in the coordinator/tool
+/// process, outside the scheduler, so `consume_child_wait` reaping a
+/// child, an autoreap by the namespace init, or a caller that cannot
+/// run a capability probe cannot erase it. The state is one entry per
+/// numeric pid (`{incarnation, current_exited}`), so it is bounded by
+/// the pid space itself and never evicts: evicting the smallest keys
+/// first would delete exactly the low pids Linux reuses first, and an
+/// old pidfd would then capture from the new task. These statics are
+/// keyed by bare `DetPid`, not scoped to a run; production serves one
+/// run per coordinator process, and the run token on the table registry
+/// (not this state) is what keeps a leaked table from answering.
+#[derive(Clone, Copy, Default)]
+struct PidfdPidState {
+    incarnation: u64,
+    current_exited: bool,
+}
+
+static PIDFD_PID_STATES: OnceLock<Mutex<BTreeMap<DetPid, PidfdPidState>>> = OnceLock::new();
+
+fn pidfd_pid_states() -> &'static Mutex<BTreeMap<DetPid, PidfdPidState>> {
+    PIDFD_PID_STATES.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// The current incarnation of numeric pid `target` in this run (`0`
+/// until its first recorded exit is followed by a new registration).
+pub(crate) fn pidfd_incarnation_of(target: DetPid) -> u64 {
+    pidfd_pid_states()
+        .lock()
+        .unwrap()
+        .get(&target)
+        .map(|state| state.incarnation)
+        .unwrap_or(0)
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(D133876930): per-pid pidfd incarnation exit state.
+/// Record that the current incarnation of `target` has completed its
+/// exit (own-exit or `exit_group` grant, committed `SIGKILL` single or
+/// group, or committed fatal-signal death): retained pidfds for that
+/// incarnation answer `ESRCH` from then on, whatever the scheduler
+/// later consumes or the numeric pid later names.
+pub(crate) fn record_pidfd_exit(target: DetPid) {
+    pidfd_pid_states()
+        .lock()
+        .unwrap()
+        .entry(target)
+        .or_default()
+        .current_exited = true;
+}
+
+/// Whether the incarnation `incarnation` of `target` — the one a pidfd
+/// created then pins — is recorded exited: every older incarnation is
+/// gone by construction, and the current one once its exit is recorded.
+pub(crate) fn pidfd_target_exited(target: DetPid, incarnation: u64) -> bool {
+    match pidfd_pid_states().lock().unwrap().get(&target) {
+        None => false,
+        Some(state) => {
+            incarnation < state.incarnation
+                || (incarnation == state.incarnation && state.current_exited)
+        }
+    }
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(D133876930): pidfd incarnation advance on registration.
+/// A new task registered on numeric pid `target`: if its current
+/// incarnation is already recorded exited, this registration reuses
+/// the numeric pid, so the current incarnation advances past the
+/// exited one (an old pidfd keeps its pinned incarnation and keeps
+/// answering `ESRCH`; a pidfd opened now pins the new one). Called at
+/// every scheduler registration (`forget_committed_exit`), including
+/// on backends that never register a descriptor table, as well as at
+/// an in-process table registration.
+pub(crate) fn note_pidfd_pid_registered(target: DetPid) {
+    // Only an already-recorded exited entry can advance: inserting a
+    // default for every registered tid would grow this map with every
+    // thread id the run ever registers (keyed per-pid, bounded by the
+    // pid space only through recorded exits).
+    let mut states = pidfd_pid_states().lock().unwrap();
+    if let Some(state) = states.get_mut(&target)
+        && state.current_exited
+    {
+        state.incarnation += 1;
+        state.current_exited = false;
+    }
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(D133876930): exec identity transfer keeps the pidfd incarnation.
+/// An exec survivor takes its leader's pid (`de_thread`,
+/// fs/exec.c v6.17:995-998): the process identity a pidfd names
+/// continues under the survivor, so the old leader's recorded exit
+/// no longer describes it. Unlike a new registration on a reused
+/// pid, the incarnation does not advance: an old pidfd keeps naming
+/// this same, now-unexited process.
+pub(crate) fn forget_pidfd_exit_for_exec_transfer(target: DetPid) {
+    if let Some(state) = pidfd_pid_states().lock().unwrap().get_mut(&target) {
+        state.current_exited = false;
+    }
+}
+
+/// A table registration for `target` (see `note_pidfd_pid_registered`),
+/// which also starts the process's default access facts until
+/// `PR_SET_DUMPABLE` or a namespace clone says otherwise.
+fn note_pidfd_table_registered(target: DetPid) {
+    note_pidfd_pid_registered(target);
+    task_access_facts_map()
+        .lock()
+        .unwrap()
+        .entry(target)
+        .or_insert(TaskAccessFacts {
+            dumpable: true,
+            user_namespace: INITIAL_USER_NAMESPACE,
+        });
+}
+
+/// Drop every pidfd/access-fact entry for `target` (test cleanup: the
+/// statics above are process-wide, so a test that records an exit for
+/// a pid must not leave it for a parallel test reusing that pid).
+#[cfg(test)]
+pub(crate) fn forget_pidfd_state_for_test(target: DetPid) {
+    pidfd_pid_states().lock().unwrap().remove(&target);
+    task_access_facts_map().lock().unwrap().remove(&target);
+}
+
+/// The user-namespace token every task starts in; a `CLONE_NEWUSER`
+/// clone is stamped with a fresh one (`note_task_clone_access_facts`),
+/// so capability bits a task holds in its own new namespace are never
+/// read as authority in its parent's.
+const INITIAL_USER_NAMESPACE: u64 = 1;
+static NEXT_USER_NAMESPACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(2);
+
+/// Parent token of each created user namespace (`0` for the initial
+/// namespace, which has none): Linux capability authority walks UP
+/// this chain (`cap_capable`, security/commoncap.c v6.17:68-103), so a
+/// caller in an ancestor namespace can hold authority in a descendant
+/// target's namespace while a caller in a descendant namespace holds
+/// none in its ancestor's.
+static USERNS_PARENTS: OnceLock<Mutex<BTreeMap<u64, u64>>> = OnceLock::new();
+
+fn userns_parents() -> &'static Mutex<BTreeMap<u64, u64>> {
+    USERNS_PARENTS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(D133876930): user-namespace ancestor authority.
+/// Whether credentials living in `caller_ns` can hold a capability in
+/// `target_ns`: the same namespace, or any ancestor of it on the
+/// recorded parent chain. A descendant namespace never covers its
+/// ancestor. The walk is depth-bounded so corrupt state cannot loop.
+pub(crate) fn userns_covers(caller_ns: u64, target_ns: u64) -> bool {
+    let parents = userns_parents().lock().unwrap();
+    let mut current = target_ns;
+    for _ in 0..64 {
+        if current == caller_ns {
+            return true;
+        }
+        match parents.get(&current) {
+            Some(parent) if *parent != 0 => current = *parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(D133876930): no creator-pid namespace shortcut.
+// There is deliberately no creator-pid lookup: authority is decided
+// only from the caller's and target's namespaces
+// (`userns_covers`, `userns_owner_authorizes`). A bare creator
+// `DetPid` could be reused by an unrelated process and would then
+// fabricate `CAP_SYS_PTRACE` authority Linux does not grant.
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(D133876930): namespace-owner authority through the ancestor walk.
+/// Whether the namespace-owner rule authorizes a caller whose
+/// credentials live in `caller_ns` over `target_ns`, with no effective
+/// `CAP_SYS_PTRACE` bit required: Linux walks up from the target's
+/// namespace and grants every capability at the namespace whose parent
+/// is the caller's namespace when that namespace's owner (the creator's
+/// effective uid at creation) equals the caller's effective uid
+/// (security/commoncap.c v6.17:68-103, owner shortcut at :95; owner uid
+/// recorded at creation, kernel/user_namespace.c v6.17:82,134-136).
+/// Under Detcore's fixed virtual-root credentials every guest holds the
+/// same effective uid, so any caller in the parent namespace of a
+/// namespace on the target's ancestor chain qualifies — not only the
+/// one creator process of the target's own namespace.
+pub(crate) fn userns_owner_authorizes(caller_ns: u64, target_ns: u64) -> bool {
+    let parents = userns_parents().lock().unwrap();
+    let mut current = target_ns;
+    for _ in 0..64 {
+        match parents.get(&current) {
+            Some(parent) if *parent == caller_ns && caller_ns != 0 => return true,
+            Some(parent) if *parent != 0 => current = *parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(D133876930): pidfd namespace authority predicate.
+/// The one namespace-authority decision the `pidfd_getfd` handler
+/// uses: a caller is capable over the target when it holds
+/// `CAP_SYS_PTRACE` in a namespace covering the target's, or the
+/// namespace-owner shortcut authorizes it. No bare creator pid is
+/// consulted: a reused creator pid must never fabricate authority.
+/// The handler in `syscalls/files.rs` calls this function, so
+/// restoring a creator-pid OR here (the old handler bypass) is the
+/// mutation this predicate's test discriminates.
+pub(crate) fn pidfd_namespace_authority(
+    caller_ns: u64,
+    target_ns: u64,
+    caller_capable_bit: bool,
+) -> bool {
+    (userns_covers(caller_ns, target_ns) && caller_capable_bit)
+        || userns_owner_authorizes(caller_ns, target_ns)
+}
+
+/// Per-process facts the `pidfd_getfd` access decision needs and a
+/// capability probe cannot supply: real dumpability (guest-controlled
+/// through `PR_SET_DUMPABLE`, per-mm in Linux) and the identity of the
+/// user namespace the process's credentials live in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TaskAccessFacts {
+    pub(crate) dumpable: bool,
+    pub(crate) user_namespace: u64,
+}
+
+static TASK_ACCESS_FACTS: OnceLock<Mutex<BTreeMap<DetPid, TaskAccessFacts>>> = OnceLock::new();
+
+fn task_access_facts_map() -> &'static Mutex<BTreeMap<DetPid, TaskAccessFacts>> {
+    TASK_ACCESS_FACTS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// The recorded access facts of process `process`, or `None` where no
+/// registration recorded any: the access decision refuses by name
+/// then, never by assuming dumpable/authority facts.
+pub(crate) fn task_access_facts(process: DetPid) -> Option<TaskAccessFacts> {
+    task_access_facts_map()
+        .lock()
+        .unwrap()
+        .get(&process)
+        .copied()
+}
+
+/// Record process `process`'s dumpability as `PR_SET_DUMPABLE` set it
+/// (`SUID_DUMP_USER` is exactly the value `1`).
+pub(crate) fn set_task_dumpable(process: DetPid, dumpable: bool) {
+    // Read the retained namespace token BEFORE taking the facts lock:
+    // `task_access_facts` locks the same non-reentrant mutex, so calling
+    // it while the insert's receiver guard is held deadlocks the handler
+    // on every successful `PR_SET_DUMPABLE`.
+    let user_namespace = task_access_facts(process)
+        .map(|facts| facts.user_namespace)
+        .unwrap_or(INITIAL_USER_NAMESPACE);
+    task_access_facts_map().lock().unwrap().insert(
+        process,
+        TaskAccessFacts {
+            dumpable,
+            user_namespace,
+        },
+    );
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(D133876930): exec-time dumpability refresh.
+/// Refresh process `process`'s dumpability after a successful exec:
+/// Linux resets it to the `suid_dumpable` default (`SUID_DUMP_USER`)
+/// for an ordinary exec (fs/exec.c v6.17:1218-1223), so a pre-exec
+/// `PR_SET_DUMPABLE(0)` must not keep denying access afterwards. A
+/// setuid exec, which Linux makes nondumpable, is not modeled; that
+/// residual is named in the change description.
+pub(crate) fn reset_task_dumpable_for_exec(process: DetPid) {
+    set_task_dumpable(process, true);
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(D133876930): clone-time access-facts inheritance.
+/// Stamp child process `child` with creator `parent`'s access facts at
+/// clone: dumpability is inherited across `fork`; the user namespace
+/// is the parent's unless the clone created a new one
+/// (`CLONE_NEWUSER`), which gets a fresh token.
+pub(crate) fn note_task_clone_access_facts(
+    child: DetPid,
+    parent: DetPid,
+    new_user_namespace: bool,
+) {
+    let parent_facts = task_access_facts(parent).unwrap_or(TaskAccessFacts {
+        dumpable: true,
+        user_namespace: INITIAL_USER_NAMESPACE,
+    });
+    let user_namespace = if new_user_namespace {
+        let token = NEXT_USER_NAMESPACE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        userns_parents()
+            .lock()
+            .unwrap()
+            .insert(token, parent_facts.user_namespace);
+        token
+    } else {
+        parent_facts.user_namespace
+    };
+    task_access_facts_map().lock().unwrap().insert(
+        child,
+        TaskAccessFacts {
+            dumpable: parent_facts.dumpable,
+            user_namespace,
+        },
+    );
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(D133876930): exiting-target capture sentinel.
+/// Internal-only capture answer for a target whose exit is recorded
+/// but whose task still exists (an unreaped zombie or a retiring
+/// leader): Linux checks ptrace access (`EPERM`) before the missing
+/// files answer (`ESRCH`) for such a task (kernel/pid.c
+/// v6.17:837-860), so the coordinator must not decide `ESRCH` yet.
+/// The `pidfd_getfd` handler converts this sentinel to `ESRCH` only
+/// after its access decision passes; it never reaches the guest as a
+/// Linux errno. `ESRCH` itself means the incarnation is gone (reaped
+/// and consumed), where Linux answers before any access check
+/// (kernel/pid.c v6.17:872-874).
+pub(crate) const PIDFD_TARGET_EXITING: i32 = libc::ESTALE;
+
 impl GlobalState {
+    /// The answer to `GlobalRequest::ChoiceSession`: the run's session handle
+    /// (none without a choice source), with no logical time, before any
+    /// scheduler state is read or changed.
+    fn answer_choice_session(&self) -> <Self as GlobalTool>::Response {
+        (
+            None,
+            GlobalResponse::ChoiceSession(self.choice_session.clone()),
+        )
+    }
+
     /// Hold `table` as the descriptor table thread `from` holds
     /// (`GlobalRequest::HoldTable`, [`Self::held_tables`]), until the thread
     /// names another, deregisters, or dies. Answered at once: as for a mapping
@@ -3790,6 +4449,113 @@ impl GlobalState {
             .unwrap()
             .insert(DetTid::from_raw(from.as_raw()), Arc::downgrade(table));
         (None, GlobalResponse::HoldTable(Ok(())))
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(D133876930): coordinator foreign pidfd_getfd capture.
+    /// Capture descriptor `targetfd` from the live table of the process
+    /// `target` names (`GlobalRequest::CaptureForeignFd`), under that
+    /// table's mutex, in the caller's serialized turn: the capture and the
+    /// caller's kernel `pidfd_getfd` therefore name the same description.
+    /// Answered at once, like a held table: no scheduler state changes and
+    /// no clock moves. `ESRCH` only where the target is gone (a reaped
+    /// incarnation, `PidfdTargetState::Gone`); an exiting target whose
+    /// exit is recorded but not yet reaped answers the internal
+    /// `PIDFD_TARGET_EXITING` sentinel so the handler decides access
+    /// first (kernel/pid.c v6.17:837-860, 872-874), `EOPNOTSUPP` where
+    /// no table is held or registered for a live target, `EBADF` where
+    /// the target holds no such descriptor.
+    fn capture_foreign_fd(
+        &self,
+        target: DetPid,
+        targetfd: RawFd,
+    ) -> <Self as GlobalTool>::Response {
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(D133876930): exit-record-first foreign capture.
+        // The scheduler's exit record answers FIRST, before any table
+        // capture: a target whose leader's exit was granted still exists
+        // as an unreaped task in Linux's terms however long its table
+        // stays registered (a retired leader's table lives on in
+        // CLONE_FILES siblings, and deregistration otherwise lands at a
+        // host-timed moment), so consulting a live table first would
+        // answer `EBADF` or a descriptor where Linux first decides
+        // access and then answers the missing-files `ESRCH`
+        // (kernel/pid.c v6.17:837-860). Only a gone incarnation answers
+        // plain `ESRCH` before access (872-874).
+        // One scheduler snapshot decides live / exiting / gone: taking
+        // the lock twice could read a reap between the two predicates
+        // and classify one incarnation both ways.
+        match self.sched.lock().unwrap().pidfd_target_state(target) {
+            crate::scheduler::PidfdTargetState::Gone => {
+                return (None, GlobalResponse::CaptureForeignFd(Err(libc::ESRCH)));
+            }
+            crate::scheduler::PidfdTargetState::Exiting => {
+                // Recorded but not yet consumed by a reap: the task still
+                // exists, so the handler owes the access decision first
+                // (`PIDFD_TARGET_EXITING`); only a gone incarnation below
+                // answers `ESRCH` before it.
+                return (
+                    None,
+                    GlobalResponse::CaptureForeignFd(Err(PIDFD_TARGET_EXITING)),
+                );
+            }
+            crate::scheduler::PidfdTargetState::Live => {}
+        }
+        // The incarnation ledger answers for the current incarnation
+        // too, after the scheduler's own records have been consumed by
+        // a reap: a pidfd the caller holds pins its incarnation, and
+        // the handler checks that pinned value before any probe or
+        // table consult, so a recycled numeric pid is never consulted
+        // for an old pidfd here.
+        if pidfd_target_exited(target, pidfd_incarnation_of(target)) {
+            return (None, GlobalResponse::CaptureForeignFd(Err(libc::ESRCH)));
+        }
+        let held_table = self
+            .held_tables
+            .lock()
+            .unwrap()
+            .get(&DetTid::from_raw(target.as_raw()))
+            .and_then(|table| table.upgrade());
+        // A live held table answers first, so a registered in-process
+        // table is not locked only to be discarded.
+        let in_process_capture = if held_table.is_some() {
+            None
+        } else {
+            capture_in_process_table_for_run(target, targetfd, self.run_token)
+        };
+        match foreign_capture_channel(held_table.is_some(), in_process_capture.is_some()) {
+            ForeignCaptureChannel::HeldTable => {
+                let table = held_table.expect("a held channel names a held table");
+                let mut table = table.lock().unwrap();
+                (
+                    None,
+                    GlobalResponse::CaptureForeignFd(
+                        table
+                            .capture_for_getfd(targetfd)
+                            .map(|captured| ForeignCapture(Some(captured)))
+                            .map_err(|errno| errno.into_raw()),
+                    ),
+                )
+            }
+            ForeignCaptureChannel::InProcess => (
+                None,
+                GlobalResponse::CaptureForeignFd(
+                    in_process_capture
+                        .expect("an in-process channel names a registered table")
+                        .map(|captured| ForeignCapture(Some(captured)))
+                        .map_err(|errno| errno.into_raw()),
+                ),
+            ),
+            ForeignCaptureChannel::Unsupported => (
+                None,
+                // No channel for a live target (a gone target already
+                // answered `ESRCH` above and an exiting one the sentinel,
+                // so neither reaches here): the caller routes this
+                // `EOPNOTSUPP` through the named unsupported-operation
+                // refusal, never to the guest as a Linux answer.
+                GlobalResponse::CaptureForeignFd(Err(libc::EOPNOTSUPP)),
+            ),
+        }
     }
 
     /// Release the port reserved for the socket `open_file` names, as its
@@ -3835,6 +4601,16 @@ impl GlobalState {
         use crate::tool_local::TableAtDeath;
         if !scm_rights::releases_tables_at_exits(&self.cfg) {
             return;
+        }
+        // The death completes this process incarnation's exit for
+        // pidfd purposes (once, for the process; recording each
+        // thread's tid as a pid would forge exits for unrelated pids);
+        // deregistration below stays as the deliberate backstop for
+        // the table registry (exit grants and kill commits deregister
+        // first).
+        record_pidfd_exit(death.process);
+        for thread in &death.threads {
+            deregister_table_in_process(*thread);
         }
         let mut unnamed = None;
         let tables = {
@@ -4077,8 +4853,14 @@ impl GlobalState {
                 ),
             );
         }
+        if let GlobalRequest::ChoiceSession = &gr.2 {
+            return self.answer_choice_session();
+        }
         if let GlobalRequest::HoldTable(table) = &gr.2 {
             return self.hold_table(from, table);
+        }
+        if let GlobalRequest::CaptureForeignFd(target, targetfd) = &gr.2 {
+            return self.capture_foreign_fd(*target, *targetfd);
         }
         // This entry is also used directly. The strict native cut must precede
         // ordinary forwarding drain/checks and all sender-clock accounting.
@@ -4776,6 +5558,12 @@ impl GlobalState {
             GlobalRequest::HoldTable(_) => {
                 unreachable!("a held table is answered before clock accounting")
             }
+            GlobalRequest::CaptureForeignFd(..) => {
+                unreachable!("a foreign capture is answered before clock accounting")
+            }
+            GlobalRequest::ChoiceSession => {
+                unreachable!("a choice-session request is answered before clock accounting")
+            }
             #[cfg(target_arch = "aarch64")]
             GlobalRequest::StoreExclusive(_) => {
                 unreachable!("a store-exclusive report is answered before clock accounting")
@@ -5412,7 +6200,8 @@ impl GlobalState {
                         let granted_offset =
                             sched.take_granted_replay_instruction_offset(dettid, first_slice);
                         sched.forget_replay_timeslice(&dettid);
-                        let response = R::StartNewThread(history, first_slice);
+                        let response =
+                            R::StartNewThread(history, first_slice, self.choice_session.clone());
                         let response = match granted_offset {
                             Some(offset) => {
                                 R::WithReplayInstructionOffset(offset, Box::new(response))
@@ -5434,6 +6223,7 @@ impl GlobalState {
                     .lock()
                     .unwrap()
                     .remove(&deregistration.dettid);
+                deregister_table_in_process(deregistration.dettid);
                 // ... and no pseudoterminal reader lock: a reader that exits
                 // or is killed mid-read frees its terminal, as the kernel's
                 // `atomic_read_lock` is never held past its reader's return.
@@ -5687,6 +6477,9 @@ impl GlobalState {
             GlobalRequest::SetFileMtime(ino, mtime) => {
                 R::SetFileMtime(self.recv_set_file_mtime(from, ino, mtime).await)
             }
+            GlobalRequest::SetFileTimes(ino, atime, mtime) => {
+                R::SetFileTimes(self.recv_set_file_times(from, ino, atime, mtime).await)
+            }
             GlobalRequest::GlobalTimeLowerBound => {
                 let ns = self.global_time.lock().unwrap().as_nanos();
                 R::GlobalTimeLowerBound(ns)
@@ -5712,12 +6505,15 @@ impl GlobalState {
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(#663)
             // TODO-HUMAN-REVIEW(#869)
-            GlobalRequest::RegisterAlarm(dpid, dtid, duration, interval, sig) => {
+            GlobalRequest::RegisterAlarm(dpid, dtid, duration, interval, sig, host_deadline) => {
                 let now = self.global_time.lock().unwrap().as_nanos();
                 // O1: a dequeue earlier in this turn restarted the timer, so
                 // the old value reports that restart
                 // (https://github.com/rrnewton/hermit/issues/4139).
                 self.sched.lock().unwrap().reconcile_alarm(dpid, now);
+                // The old timer's host-clock reading, before this arming
+                // replaces it.
+                let old_host = self.sched.lock().unwrap().alarm_host_reading(dpid);
                 let response = match self
                     .recv_register_alarm(
                         dpid,
@@ -5729,10 +6525,13 @@ impl GlobalState {
                         duration,
                         interval,
                         sig,
+                        host_deadline,
                     )
                     .await
                 {
-                    SchedulerRpcResult::Continue(remaining) => R::RegisterAlarm(remaining),
+                    SchedulerRpcResult::Continue(remaining) => {
+                        R::RegisterAlarm(remaining, old_host)
+                    }
                     SchedulerRpcResult::ThreadExited => R::ThreadExited,
                 };
                 self.sched.lock().unwrap().note_arming_hint(dtid, now);
@@ -5750,7 +6549,7 @@ impl GlobalState {
                     sched.note_arming_hint(dtid, now);
                 }
                 match sched.itimer_snapshot(dpid, now) {
-                    Ok(snapshot) => R::AlarmRemaining(snapshot),
+                    Ok(snapshot) => R::AlarmRemaining(snapshot, sched.alarm_host_reading(dpid)),
                     Err(error) => {
                         sched.fail_parked(dtid, ProtocolFailure::Timer(error));
                         R::ThreadExited
@@ -5785,6 +6584,7 @@ impl GlobalState {
                 deadline,
                 interval,
                 notification,
+                host_deadline,
             ) => {
                 let now = self.global_time.lock().unwrap().as_nanos();
                 let response = match self
@@ -5798,6 +6598,7 @@ impl GlobalState {
                         deadline,
                         interval,
                         notification,
+                        host_deadline,
                     )
                     .await
                 {
@@ -5823,6 +6624,11 @@ impl GlobalState {
                 self.lock_rpc_scheduler(false)
                     .await
                     .kernel_run_block(target),
+            ),
+            GlobalRequest::ProcessImageId(process) => R::ProcessImageId(
+                self.lock_rpc_scheduler(false)
+                    .await
+                    .process_image_id(process),
             ),
             GlobalRequest::HoldTurnForGroupExit(dettid) => R::HoldTurnForGroupExit(
                 self.lock_rpc_scheduler(false)
@@ -6020,6 +6826,11 @@ impl GlobalState {
                     .host_timed_and_private_sigchld(dtid);
                 R::HostTimedAndPrivateSigchld(host_timed, private)
             }
+            GlobalRequest::SharedPendingEligible(dtid, shared) => R::SharedPendingEligible(
+                self.lock_rpc_scheduler(false)
+                    .await
+                    .shared_pending_eligible(dtid, shared),
+            ),
             GlobalRequest::ExactChildWaitState(parent, child) => R::ExactChildWaitState(
                 self.lock_rpc_scheduler(false)
                     .await
@@ -7035,6 +7846,16 @@ impl GlobalState {
                     None,
                 )
             }
+            SchedResponse::Expired => {
+                trace!(
+                    "[dtid {}] polling wait's host deadline passed; final attempt next",
+                    dettid
+                );
+                (
+                    SchedulerRpcResult::Continue(ResourceReply::Grant(ResumeStatus::Expired)),
+                    None,
+                )
+            }
         }
     }
 
@@ -7259,6 +8080,13 @@ impl GlobalState {
                     flags.is_some_and(|flags| flags.contains(CloneFlags::CLONE_PARENT)),
                     exit_signal,
                 );
+                // Its start (Linux's `start_boottime`, which `copy_process`
+                // sets): the global virtual time now, in its creator's turn,
+                // which already counts the creator's time to this request,
+                // the clock a `clock_gettime` there would read. The scheduler
+                // nests outside the clock.
+                let start = self.global_time.lock().unwrap().as_nanos();
+                sched.thread_tree.record_task_start(child_dettid, start);
                 sched.work_span_note_spawn(parent_dettid, child_dettid);
                 if is_group_leader && flags.is_some() {
                     sched.post_crash_process_created(parent_dettid, child_dettid);
@@ -7576,6 +8404,7 @@ impl GlobalState {
                     polls_channel: None,
                     poll_deadline: None,
                     poll_expires: false,
+                    host_deadline: None,
                     in_guest_sleep_sigalrm: None,
                     signal_state_task: None,
                     decides_signal_interruption_itself: false,
@@ -7587,6 +8416,9 @@ impl GlobalState {
                     priority_row: None,
                     slice_expired: false,
                     zero_length_sleep: false,
+                    signal_wake_contract: None,
+                    poll_has_no_descriptors: false,
+                    host_poll: None,
                 }
             };
             let nextturn = match sched.next_turns.entry(dettid) {
@@ -7906,7 +8738,7 @@ impl GlobalState {
                 sched.revoke_guest_held_marks(dettid);
             }
             match action {
-                FutexAction::WaitRequest(maybe_timeout, signal_watch) => {
+                FutexAction::WaitRequest(maybe_timeout, signal_watch, host_deadline) => {
                     if sched.child_tid_was_cleared(futexid, init_read) {
                         trace!(
                             "[detcore, dtid {}] late wait on cleared child-TID futex {:?}",
@@ -7925,7 +8757,14 @@ impl GlobalState {
                         sched.fail_parked(dettid, error);
                         return Some(SchedValue::Value(nix::errno::Errno::EINTR as u64));
                     }
-                    sched.sleep_futex_waiter(&dettid, futexid, maybe_timeout, mask, signal_watch);
+                    sched.sleep_futex_waiter(
+                        &dettid,
+                        futexid,
+                        maybe_timeout,
+                        mask,
+                        signal_watch,
+                        host_deadline,
+                    );
                     // block on ivar, below
                 }
                 FutexAction::WaitFinished => {
@@ -7981,7 +8820,7 @@ impl GlobalState {
                     }
                     return Some(SchedValue::Value(woken));
                 }
-                FutexAction::PiLockWait(maybe_timeout, signal_watch, owner) => {
+                FutexAction::PiLockWait(maybe_timeout, signal_watch, owner, host_deadline) => {
                     if let Err(error) = sched.install_resource_origin(
                         dettid,
                         ResourceOrigin {
@@ -7999,6 +8838,7 @@ impl GlobalState {
                         maybe_timeout,
                         signal_watch,
                         owner,
+                        host_deadline,
                     );
                     // block on ivar, below
                 }
@@ -8022,6 +8862,11 @@ impl GlobalState {
                     set | crate::scheduler::kernel_signal_bit(signal.0)
                 }),
             )),
+            // A futex wait files a host wait instead of polling with one,
+            // so step2b never marks it expired.
+            SchedResponse::Expired => {
+                unreachable!("a futex wait is never answered Expired")
+            }
             SchedResponse::ObserveSignal(_) | SchedResponse::InGuestFatalAlarm => {
                 self.sched
                     .lock()
@@ -8062,7 +8907,7 @@ impl GlobalState {
         procfs: Option<ProcfsName>,
         observed: ObservedMtime,
         sighting: InodeSighting,
-    ) -> (DetInode, LogicalTime) {
+    ) -> (DetInode, FileTime, FileTime) {
         let _sched = self.lock_rpc_scheduler(false).await;
         // Here we establish a policy that when we first see a file its mtime is
         // the epoch, unless its host mtime is one of the canonical values in
@@ -8073,13 +8918,13 @@ impl GlobalState {
             let path = pool.procfs_path_key(&name);
             pool.procfs_key(ino, path);
         }
-        let (dino, ns) = pool.add_sighted_inode(ino, observed, epoch, sighting);
+        let (dino, mtime, atime) = pool.add_sighted_inode(ino, observed, epoch, sighting);
         drop(pool);
         trace!(
-            "[detcore, dtid {}] resolved (raw) inode {:?} to {:?}, mtime {}",
-            from, ino, dino, ns
+            "[detcore, dtid {}] resolved (raw) inode {:?} to {:?}, mtime {:?}, atime {:?}",
+            from, ino, dino, mtime, atime
         );
-        (dino, ns)
+        (dino, mtime, atime)
     }
 
     async fn recv_determinize_mapping_inodes(
@@ -8176,9 +9021,10 @@ impl GlobalState {
         pool.forget_retired(ino);
     }
 
-    async fn recv_touch_file(&self, from: Tid, ino: RawInode) {
-        let _sched = self.lock_rpc_scheduler(false).await;
-        let mtime = if self.cfg.virtualize_time {
+    /// The now a file-time stamp uses: the global virtual time, or host
+    /// realtime only in the metadata-without-virtual-time mode.
+    fn virtual_now_for_file(&self) -> LogicalTime {
+        if self.cfg.virtualize_time {
             self.global_time.lock().unwrap().as_nanos()
         } else {
             // In this scenario, virtualize_metadata is set and virtualize_time isn't.
@@ -8188,9 +9034,14 @@ impl GlobalState {
                 "current time cannot be represented in a timestamp with nanosecond precision",
             ) as u64;
             LogicalTime::from_nanos(nanos)
-        };
+        }
+    }
+
+    async fn recv_touch_file(&self, from: Tid, ino: RawInode) {
+        let _sched = self.lock_rpc_scheduler(false).await;
+        let mtime = FileTime::from_logical(self.virtual_now_for_file());
         trace!(
-            "[dtid {}] bumping mtime on file (rawinode {:?}) to {}",
+            "[dtid {}] bumping mtime on file (rawinode {:?}) to {:?}",
             from, ino, mtime,
         );
         self.set_inode_mtime(ino, mtime);
@@ -8201,17 +9052,37 @@ impl GlobalState {
     /// mtime is the time of its last write, so `tar` extraction, `cp -p` and
     /// `touch -r` could not restore one, and `make` saw files ordered by when
     /// they were unpacked.
-    async fn recv_set_file_mtime(&self, from: Tid, ino: RawInode, mtime: LogicalTime) {
+    async fn recv_set_file_mtime(&self, from: Tid, ino: RawInode, mtime: FileTime) {
         let _sched = self.lock_rpc_scheduler(false).await;
         trace!(
-            "[dtid {}] setting mtime on file (rawinode {:?}) to {}",
+            "[dtid {}] setting mtime on file (rawinode {:?}) to {:?}",
             from, ino, mtime,
         );
         self.set_inode_mtime(ino, mtime);
     }
 
-    fn set_inode_mtime(&self, ino: RawInode, mtime: LogicalTime) {
+    fn set_inode_mtime(&self, ino: RawInode, mtime: FileTime) {
         self.inodes.lock().unwrap().set_mtime(ino, mtime);
+    }
+
+    /// Set the virtual atime/mtime a guest asked for with utimensat (or
+    /// utime/utimes, routed through it).
+    async fn recv_set_file_times(
+        &self,
+        from: Tid,
+        ino: RawInode,
+        atime: Option<FileTimeUpdate>,
+        mtime: Option<FileTimeUpdate>,
+    ) {
+        let _sched = self.lock_rpc_scheduler(false).await;
+        let (atime, mtime) = resolve_file_times(atime, mtime, || {
+            FileTime::from_logical(self.virtual_now_for_file())
+        });
+        trace!(
+            "[dtid {}] setting times on file (rawinode {:?}) to atime {:?}, mtime {:?}",
+            from, ino, atime, mtime,
+        );
+        self.inodes.lock().unwrap().set_times(ino, atime, mtime);
     }
 
     fn with_boundary_stack(response: GlobalResponse, stack: MaybePrintStack) -> GlobalResponse {
@@ -8486,6 +9357,10 @@ impl GlobalState {
     // TODO-HUMAN-REVIEW(#663)
     // TODO-HUMAN-REVIEW(#869)
     /// Register an alarm (delayed signal delivery) with the global scheduler.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "timer registration mirrors the RPC variants' flat fields"
+    )]
     async fn recv_register_alarm(
         &self,
         detpid: DetPid,
@@ -8494,13 +9369,22 @@ impl GlobalState {
         duration: LogicalTime,
         interval: LogicalTime,
         sig: SigWrapper,
+        host_deadline: Option<u64>,
     ) -> SchedulerRpcResult<(LogicalTime, LogicalTime)> {
         let RpcIncarnation { dettid, mm } = caller;
         let mut sched = self.lock_rpc_scheduler(false).await;
         if sched.thread_is_logically_killed(dettid) || !sched.rpc_incarnation_matches(dettid, mm) {
             return SchedulerRpcResult::ThreadExited;
         }
-        match sched.replace_real_timer(detpid, dettid, now, duration, interval, alarm_signal(sig)) {
+        match sched.replace_real_timer(
+            detpid,
+            dettid,
+            now,
+            duration,
+            interval,
+            alarm_signal(sig),
+            host_deadline,
+        ) {
             Ok(old) => SchedulerRpcResult::Continue(old),
             Err(error) => {
                 sched.fail_parked(dettid, ProtocolFailure::Timer(error));
@@ -8514,6 +9398,10 @@ impl GlobalState {
     /// Register, re-arm, or disarm a POSIX timer in the global scheduler.
     /// `notification` is the timer's signal and, for a `SIGEV_THREAD_ID`
     /// timer, the thread it notifies.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "timer registration mirrors the RPC variants' flat fields"
+    )]
     async fn recv_register_posix_timer(
         &self,
         detpid: DetPid,
@@ -8522,6 +9410,7 @@ impl GlobalState {
         deadline: Option<LogicalTime>,
         interval: LogicalTime,
         notification: PosixTimerNotification,
+        host_deadline: Option<u64>,
     ) -> SchedulerRpcResult<()> {
         let PosixTimerNotification {
             sig,
@@ -8550,6 +9439,7 @@ impl GlobalState {
                 Some(signal) => signal.into(),
                 None => crate::scheduler::timed_waiters::TimerSignal::RefuseRealTime(sig.raw()),
             },
+            host_deadline,
         );
         SchedulerRpcResult::Continue(())
     }
@@ -8745,7 +9635,8 @@ pub enum SignalScope {
 /// `Resources` and the types it carries from resources.rs, the
 /// StoreExclusive payload's types, the scheduled event
 /// and trace reply `TraceSchedEvent` carries, the nested
-/// `HostFileIdentity`, and the `SigalrmControl` that `GlobalRequest::Sigalrm`
+/// `HostFileIdentity`, the `SigalrmControl` that `GlobalRequest::Sigalrm`
+/// carries, and the `TaskStatFacts` that `GlobalResponse::TaskStatFacts`
 /// carries, and refuses a revision whose digests did not change, so no
 /// revision can be appended by hand. A change to another payload type defined
 /// elsewhere (`CommittedSendWindow`, `PlaceholderDirectory`, ...) changes what
@@ -8851,8 +9742,46 @@ pub enum SignalScope {
 /// (`PtyReaderKey`, `PtyReaderControl`), which a logically blocking pty read
 /// holds across turns as `n_tty_read` holds `atomic_read_lock` (dh-gxmvo
 /// reserves row 80 for it in landing order; it renumbers mechanically to its
-/// parent's revision plus one at each rebase). 66 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 66;
+/// parent's revision plus one at each rebase). 67 adds `TaskStatFacts::start`
+/// to the `TaskStatFacts` reply and brings `TaskStatFacts` into the digest;
+/// `ProcfsFile`, which `ExecFdState` carries, gains `bound_thread_task` and
+/// `bound_opener_process`, and the open-file model's `OpenFileDescription`
+/// gains `procfs_selector_task`, which 64's digest of those two models sees,
+/// under the same revision (65 on its own base, renumbered to 67 over main's
+/// 65 and 66). 68 adds `ProcfsFile::id_map_cursor` and
+/// `ProcfsFile::sequence_refusal`, a process's `uid_map` or `gid_map`
+/// description's `seq_file` iterator and the refusal a fork's copy of it can
+/// carry: never serialized, so no message's bytes change, but the
+/// `ProcfsFile` definition, which the digest reads as text, changed (as
+/// `Resources`' did at 60). 69 widens `SetFileTimes` to carry a file's
+/// atime beside its mtime (65 on its old base). 70 adds `capture_refusal` to
+/// the procfs open file model an exec carries (`ProcfsFile`): why a capture of
+/// a `/proc/locks` description was refused for want of a rewind, which every
+/// later read through the description repeats (67 on its own base, renumbered
+/// over 67 to 69 at integration)./// 71 adds
+/// `Resources.signal_wake_contract` and `SharedPendingEligible`, the
+/// claim-aware shared-pending eligibility query (63 and 64 on its own base,
+/// combined at its rebase onto Git main's 66); 72 gives `GlobalResponse::StartNewThread` the
+/// run's choice-session handle, a serde-skipped in-process capability (a
+/// response that crosses a serialization boundary arrives without it, and a
+/// controlled thread is then refused by name), and adds `ChoiceSession`, by
+/// which a thread that registers itself before its start grant asks for that
+/// handle (66 on its own base). 73 appends
+/// `Resources::poll_has_no_descriptors` (65 on its own base); /// 74 adds  `Resources.host_deadline`
+/// and `Resources.host_poll`, the host deadline and polling spec a timed wait
+/// carries under `hermit record` with real time, the host deadline on the timer
+/// RPCs, and digests `ResumeStatus`, `FutexAction` and `SchedValue`, which cross
+/// the RPC inside the digested messages; 74 is not current here (67 on its own base, renumbered over 67 to 73 at integration; its scheduler answers take digest domain 18, since 11 names the task-stat facts).
+/// 75 adds `OpenFileDescription::pidfd_incarnation` to the shared
+/// open-file model, which a `SharedOpenFile` model encodes by position
+/// (67 on its own base). 76 adds the `CaptureForeignFd` pair, a
+/// `pidfd_getfd` capture carried in memory like a held table, and the
+/// pidfd ledger incarnation beside it. 77 adds `proc_mem_image` (a
+/// `ProcessImageId`) to the shared open-file model's open file description,
+/// the image a write-served procfs `mem` file was opened by, and
+/// `ProcessImageId` and its response, the image a process runs now, which
+/// each served write compares with it; 77 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 77;
 
 /// A pseudoterminal's reader lock, `GlobalRequest::PtyReader`'s key: the
 /// terminal every reader of it shares, as `n_tty_read`'s
@@ -8897,11 +9826,10 @@ pub enum PtyReaderControl {
 ///
 /// The assumption, written down: this works only where the tool runs in
 /// Hermit's own process and the backend hands each request to the global
-/// state in memory. No Reverie capability states that. It holds for KVM, the
-/// one backend whose process signal control is `ToolControlled` (the only
-/// mode that sends such receipts and names tables,
-/// `Detcore::name_table_for_death`), whose transports call `receive_rpc` in
-/// memory. A table never crosses a process boundary: a transport that encodes
+/// state in memory. That is now a stated Reverie capability,
+/// `BackendCapabilities::global_rpc_carries_live_tables`, and
+/// `Detcore::name_table_for_death` sends this request only where it
+/// holds (KVM, whose transport calls `receive_rpc` in memory). A table never crosses a process boundary: a transport that encodes
 /// its requests encodes it as nothing and decodes it as no table (`None`),
 /// never a copy that nothing shares, and the global state answers that
 /// request with its reason (`GlobalState::hold_table`), by which the sender
@@ -8936,6 +9864,60 @@ impl PartialEq for HeldTable {
 
 impl Eq for HeldTable {}
 
+/// A descriptor captured from another task's table for `pidfd_getfd`
+/// (`GlobalRequest::CaptureForeignFd`), carried to the caller in memory
+/// like a [`HeldTable`]: a transport that encodes its responses encodes
+/// it as nothing and decodes it as no capture, and the caller then fails
+/// closed with `EOPNOTSUPP`, never a copied description nothing shares.
+/// A capture is unique: cloning one yields no capture, as with
+/// `ReplacedTable` and `ReleasedRights`. Two captures are equal when
+/// both carry none, or when both carry the same captured description
+/// (the same open-file description, table and descriptor), so equality
+/// is reflexive.
+#[derive(Debug)]
+pub struct ForeignCapture(Option<crate::tool_local::CapturedDetFd>);
+
+impl Clone for ForeignCapture {
+    fn clone(&self) -> Self {
+        Self(None)
+    }
+}
+
+impl ForeignCapture {
+    /// The captured descriptor, taken by the caller that installs it.
+    pub(crate) fn take(&mut self) -> Option<crate::tool_local::CapturedDetFd> {
+        self.0.take()
+    }
+}
+
+impl PartialEq for ForeignCapture {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(captured), Some(other)) => captured.same_capture(other),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ForeignCapture {}
+
+/// Encoded as nothing: the capture stays in its process.
+impl Serialize for ForeignCapture {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_unit()
+    }
+}
+
+impl<'de> Deserialize<'de> for ForeignCapture {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // `<()>::deserialize`, as `HeldTable` decodes: bincode rejects
+        // `deserialize_ignored_any`, so `IgnoredAny` would fail to decode
+        // on the encoding transport instead of decoding as no capture.
+        <()>::deserialize(deserializer).map(|()| Self(None))
+    }
+}
+
 /// Why a [`HeldTable`] carries no table across a process boundary.
 const HELD_TABLE_IS_IN_PROCESS: &str = "a guest thread's descriptor table (GlobalRequest::HoldTable) \
      is handed over in memory and does not cross a process boundary";
@@ -8953,6 +9935,91 @@ impl<'de> Deserialize<'de> for HeldTable {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         <()>::deserialize(deserializer).map(|()| Self(None))
     }
+}
+
+/// A file's virtual access or modification time. Explicit file times are
+/// kept as the kernel stores them (signed seconds plus nanoseconds),
+/// separate from the advancing logical clock: a guest may set a time before
+/// 1970, or beyond what the clock's unsigned nanoseconds can hold, and Linux
+/// reports it back as stored. NOW is converted from the logical clock
+/// ([`FileTime::from_logical`]), never the reverse.
+#[derive(PartialEq, Debug, Eq, Clone, Copy, Hash, Serialize, Deserialize)]
+pub struct FileTime {
+    /// Whole seconds since the Unix epoch, negative before 1970.
+    pub sec: i64,
+    /// Nanoseconds after `sec`, below 1_000_000_000.
+    pub nsec: u32,
+}
+
+impl FileTime {
+    /// Nanoseconds in one second.
+    const NANOS_PER_SECOND: u64 = 1_000_000_000;
+
+    /// The file time a logical time stands for, at its full nanosecond
+    /// precision: no rounding, reset or freeze.
+    pub fn from_logical(time: LogicalTime) -> Self {
+        let nanos = time.as_nanos();
+        FileTime {
+            sec: i64::try_from(nanos / Self::NANOS_PER_SECOND)
+                .expect("whole seconds of a u64 nanosecond count fit in i64"),
+            nsec: u32::try_from(nanos % Self::NANOS_PER_SECOND)
+                .expect("nanoseconds below one second fit in u32"),
+        }
+    }
+
+    /// The time the kernel stored for a file, as its stat reports it (the
+    /// seconds and nanoseconds of `st_atime` or `st_mtime`): the seconds as
+    /// they are, before 1970 or not, and no clamp. `None` when the
+    /// nanoseconds are outside `0..1_000_000_000`, which no stored time has.
+    pub fn from_stored(sec: i64, nsec: i64) -> Option<Self> {
+        let nsec = u32::try_from(nsec).ok()?;
+        (u64::from(nsec) < Self::NANOS_PER_SECOND).then_some(FileTime { sec, nsec })
+    }
+}
+
+/// The stat timestamp a file time reads as: exactly its seconds and
+/// nanoseconds.
+impl From<FileTime> for reverie::syscalls::Timespec {
+    fn from(time: FileTime) -> Self {
+        reverie::syscalls::Timespec {
+            tv_sec: time.sec,
+            tv_nsec: i64::from(time.nsec),
+        }
+    }
+}
+
+/// One field of a `GlobalRequest::SetFileTimes` request. `Now` is resolved
+/// on the global side, from the same source `recv_touch_file` stamps (the
+/// global virtual time, or host realtime only in the metadata-without-
+/// virtual-time mode) — never from a tool-side clock read, and never from
+/// the guest's `tv_sec` (guests pass 0 with UTIME_NOW). `Explicit` carries
+/// the time the kernel stored, as it stored it ([`FileTime::from_stored`]).
+#[derive(PartialEq, Debug, Eq, Clone, Copy, Serialize, Deserialize)]
+pub enum FileTimeUpdate {
+    Now,
+    Explicit(FileTime),
+}
+
+/// The virtual atime and mtime a `SetFileTimes` request sets: an explicit
+/// time as it is, `None` to leave the field unchanged, and `Now` as the time
+/// `now` gives. `now` is read at most once, and only for a `Now` field, and
+/// both `Now` fields take that one reading, as Linux stamps a UTIME_NOW pair
+/// from a single current_time() (notify_change in fs/attr.c). Each reading
+/// can differ: without virtual time the now is a host clock read.
+fn resolve_file_times(
+    atime: Option<FileTimeUpdate>,
+    mtime: Option<FileTimeUpdate>,
+    now: impl FnOnce() -> FileTime,
+) -> (Option<FileTime>, Option<FileTime>) {
+    let now = [atime, mtime]
+        .contains(&Some(FileTimeUpdate::Now))
+        .then(now);
+    let resolve = |update: Option<FileTimeUpdate>| match update {
+        Some(FileTimeUpdate::Explicit(time)) => Some(time),
+        Some(FileTimeUpdate::Now) => now,
+        None => None,
+    };
+    (resolve(atime), resolve(mtime))
 }
 
 /// This is public only so it can be used in the `GlobalTool` trait.
@@ -9003,6 +10070,13 @@ pub enum GlobalRequest {
     ReleaseResources(Resources),
     /// For convenience, release all the resources held by the current TID.
     ReleaseAllResources,
+    /// The run's choice-session handle (`GlobalResponse::ChoiceSession`),
+    /// asked by a controlled thread whose first draw precedes its start
+    /// grant: one that registers itself, the root
+    /// (`crate::choice::SchedulingChoices::init_thread`). The global state
+    /// answers it before any scheduler or time work, so it consumes no
+    /// choice and changes neither.
+    ChoiceSession,
 
     // TODO-HUMAN-REVIEW(PR-643): Review this new Detcore global RPC request.
     /// Add a syscall to the run-wide unsupported-use summary.
@@ -9249,7 +10323,11 @@ pub enum GlobalRequest {
     TouchFile(RawInode),
 
     /// Set mtime to a guest-requested time (utimensat and friends).
-    SetFileMtime(RawInode, LogicalTime),
+    SetFileMtime(RawInode, FileTime),
+
+    /// Set atime and/or mtime to guest-requested times (utimensat and
+    /// friends). `None` leaves that field unchanged.
+    SetFileTimes(RawInode, Option<FileTimeUpdate>, Option<FileTimeUpdate>),
 
     /// Retrieve global time.
     GlobalTimeLowerBound,
@@ -9271,11 +10349,23 @@ pub enum GlobalRequest {
     // TODO-HUMAN-REVIEW(#663)
     // TODO-HUMAN-REVIEW(#869)
     /// Basically performs an alarm syscall, takes a logical duration.
-    RegisterAlarm(DetPid, DetTid, LogicalTime, LogicalTime, SigWrapper),
+    /// The last field is the host `CLOCK_MONOTONIC` deadline in
+    /// nanoseconds under `hermit record` with real time (`None`
+    /// elsewhere), made from one recorded clock read at the arm.
+    RegisterAlarm(
+        DetPid,
+        DetTid,
+        LogicalTime,
+        LogicalTime,
+        SigWrapper,
+        Option<u64>,
+    ),
 
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(#869)
-    /// Register, re-arm, or disarm one POSIX timer, or delete it.
+    /// Register, re-arm, or disarm one POSIX timer, or delete it. The last
+    /// field is the host `CLOCK_MONOTONIC` deadline in nanoseconds under
+    /// `hermit record` with real time (`None` elsewhere).
     RegisterPosixTimer(
         DetPid,
         DetTid,
@@ -9283,6 +10373,7 @@ pub enum GlobalRequest {
         Option<LogicalTime>,
         LogicalTime,
         PosixTimerNotification,
+        Option<u64>,
     ),
 
     // AUTONOMOUS-BOT-IMPLEMENTED
@@ -9816,8 +10907,8 @@ pub enum GlobalRequest {
     /// The descriptor table the sender holds, at its start or after an exec
     /// gave it a new one, for the terminal receipt of a death by a fatal
     /// signal to let go of (`GlobalState::held_tables`,
-    /// `Detcore::name_table_for_death`). Sent only where the tool runs in this
-    /// process (`HeldTable`). Answered at once, outside the scheduler.
+    /// `Detcore::name_table_for_death`). Sent only where the transport
+    /// carries live tables in memory (`HeldTable`). Answered at once, outside the scheduler.
     /// Appended last.
     HoldTable(HeldTable),
     /// A guest's record-lock request (`F_SETLK`, `F_SETLKW`) succeeded, where
@@ -9961,6 +11052,23 @@ pub enum GlobalRequest {
     /// Take or give back a pseudoterminal's reader lock for the calling
     /// thread (`crate::syscalls::helpers::PtyRead`). Appended last.
     PtyReader(PtyReaderControl),
+    /// Which of `shared`'s bits this thread may itself take: the scheduler
+    /// subtracts copies claimed for another thread of its process
+    /// (`Scheduler::shared_pending_eligible`). Appended last.
+    SharedPendingEligible(DetTid, u64),
+    /// Capture descriptor `RawFd` from the live descriptor table of the
+    /// process `DetPid` names, for a `pidfd_getfd` by another task: the
+    /// coordinator answers `ESRCH` from its exit record before locking
+    /// any table, then locks the target leader's held table
+    /// (`GlobalState::held_tables`) or its run-scoped in-process
+    /// registration and captures the open file description in the
+    /// caller's serialized turn. Appended last.
+    CaptureForeignFd(DetPid, RawFd),
+    /// The identity of the image a process runs now
+    /// (`Scheduler::process_image_id`), which a write-served procfs `mem` file
+    /// is stamped with at its open and each served write compares
+    /// (`crate::fd::proc_mem_writer`). Appended last.
+    ProcessImageId(DetPid),
 }
 
 /// What a guest thread publishes of its CPU accounting with a request
@@ -10014,6 +11122,11 @@ pub enum GlobalResponse {
     },
     ReleaseResources(()),
     ReleaseAllResources(()),
+    /// The run's choice-session handle, the in-process capability that
+    /// `StartNewThread` also carries, skipped by serialization: `None` when
+    /// the run has no session or the response crossed a serialization
+    /// boundary, and the asking thread then refuses by name.
+    ChoiceSession(#[serde(skip)] Option<crate::choice::ChoiceHandle>),
     // TODO-HUMAN-REVIEW(PR-643): Review this new Detcore global RPC response.
     ReportUnsupportedSyscall(()),
     AnnounceSignalHandlerNotInstalled(()),
@@ -10025,10 +11138,18 @@ pub enum GlobalResponse {
     RetireExec(bool),
     MarkPastFirstExecve(Box<ExecFdState>),
     CreateChildThread(Option<MmId>),
-    /// Includes optional preemption points for the new thread, and the
-    /// length of its first timeslice when its start grant names one (a
-    /// schedule replay's recorded first slice; see `thread_start_request`).
-    StartNewThread(Option<ThreadHistory>, Option<LogicalTime>),
+    /// Includes optional preemption points for the new thread, the length
+    /// of its first timeslice when its start grant names one (a schedule
+    /// replay's recorded first slice; see `thread_start_request`), and the
+    /// run's choice session handle when the run has one. The handle is an
+    /// in-process capability that serialization skips: a response that
+    /// crosses a serialization boundary arrives without it, and a controlled
+    /// thread then refuses by name (`crate::choice::ControlledChoices`).
+    StartNewThread(
+        Option<ThreadHistory>,
+        Option<LogicalTime>,
+        #[serde(skip)] Option<crate::choice::ChoiceHandle>,
+    ),
     DeregisterThread(()),
     SetChildTidAddress(()),
     SetSavedGuestSigmask(()),
@@ -10048,7 +11169,7 @@ pub enum GlobalResponse {
     RecordGuestMarkerSignal(()),
     FutexAction(Option<SchedValue>),
     /// Return the mtime as well:
-    DeterminizeInode((DetInode, LogicalTime)),
+    DeterminizeInode((DetInode, FileTime, FileTime)),
     DeterminizeMappingInodes(Vec<DetInode>),
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(PR-1056): Deterministic st_dev remapping RPC.
@@ -10064,12 +11185,18 @@ pub enum GlobalResponse {
     CommitFatalDelivery(bool),
     TouchFile(()),
     SetFileMtime(()),
+    SetFileTimes(()),
     GlobalTimeLowerBound(LogicalTime),
     TraceSchedEvent(TraceSchedEventResponse),
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(#663)
     // TODO-HUMAN-REVIEW(#869)
-    RegisterAlarm((LogicalTime, LogicalTime)),
+    /// The old timer's remaining time and interval, with its host-clock
+    /// reading when it was armed on the host clock.
+    RegisterAlarm(
+        (LogicalTime, LogicalTime),
+        Option<crate::scheduler::timed_waiters::HostTimerReading>,
+    ),
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(#869)
     RegisterPosixTimer(()),
@@ -10080,7 +11207,12 @@ pub enum GlobalResponse {
     ProcessGroup(Option<DetPid>),
     SetProcessGroup(bool),
     CreateSession(bool),
-    AlarmRemaining(ItimerSnapshot),
+    /// The timer's snapshot, with its host-clock reading when it is armed on
+    /// the host clock.
+    AlarmRemaining(
+        ItimerSnapshot,
+        Option<crate::scheduler::timed_waiters::HostTimerReading>,
+    ),
     ReconcileAlarm,
     NoteGuestSigalrm,
     // AUTONOMOUS-BOT-IMPLEMENTED
@@ -10418,6 +11550,18 @@ pub enum GlobalResponse {
     /// The answer to `GlobalRequest::PtyReader`: whether the caller holds the
     /// lock it asked for (always `true` for a release). Appended last.
     PtyReader(bool),
+    /// The answer to `GlobalRequest::SharedPendingEligible`: the eligible
+    /// shared-pending bitmask. Appended last.
+    SharedPendingEligible(u64),
+    /// The answer to `GlobalRequest::CaptureForeignFd`: the captured
+    /// description, or the errno of the capture (`ESRCH` where the
+    /// target's exit is recorded, `EBADF` for a descriptor the target
+    /// does not hold, `EOPNOTSUPP` where no table channel serves a live
+    /// target — the caller turns that one into the named
+    /// unsupported-operation refusal). Appended last.
+    CaptureForeignFd(Result<ForeignCapture, i32>),
+    /// The answer to `GlobalRequest::ProcessImageId`. Appended last.
+    ProcessImageId(Option<crate::fd::ProcessImageId>),
 }
 
 /// Read only the mapping predicate through a backend's synchronous external
@@ -10429,7 +11573,7 @@ pub(crate) fn check_brk_mappings<G, T>(
 ) -> Option<bool>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let fact = guest.controller_capture_fact()?;
     let state = guest.thread_state();
@@ -10569,7 +11713,7 @@ pub async fn prepare_exec<G, T>(
     exe: Option<crate::exec_record::ExecRecord>,
 ) where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     // An exec replaces the image holding this process's unsent warning count
     // (`crate::guest_log`); every exec path, DBT's native one included, comes
@@ -10638,7 +11782,7 @@ pub async fn prepare_exec<G, T>(
 pub async fn cancel_exec<G, T>(guest: &mut G)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let detpid = guest.thread_state().detpid.expect("detpid unset");
     let (_, response) = send_and_update_time(guest, GlobalRequest::CancelExec(detpid)).await;
@@ -10650,7 +11794,7 @@ pub async fn mark_past_first_execve<G, T>(
     unprepared_exe: Option<crate::exec_record::ExecRecord>,
 ) where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let controlled =
         guest.signal_control_mode() == reverie::BackendSignalControlMode::ToolControlled;
@@ -10721,7 +11865,7 @@ pub(crate) async fn record_host_input<G, T>(
     kernel_object: bool,
 ) where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let syscall = guest.thread_state().stats.syscall_count;
     let (time, response) = send_and_update_time(
@@ -10808,7 +11952,7 @@ fn report_host_input_change(change: &dyn std::fmt::Display) {
 pub(crate) async fn record_host_mutation<G, T>(guest: &mut G, path: String)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let (time, response) =
         send_and_update_time(guest, GlobalRequest::RecordHostMutation { path }).await;
@@ -10824,7 +11968,7 @@ where
 pub(crate) async fn report_determinism_loss<G, T>(guest: &mut G, reason: String)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let (time, response) =
         send_and_update_time(guest, GlobalRequest::RecordDeterminismLoss(reason)).await;
@@ -10838,7 +11982,7 @@ where
 pub async fn report_unsupported_syscall<G, T>(guest: &mut G, sysno: Sysno)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let (_, response) = send_and_update_time(
         guest,
@@ -10891,7 +12035,7 @@ pub(crate) async fn announce_refused_signal_controls<G, T>(
     alternate_stack: bool,
 ) where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     // Answered before any clock accounting, so the clock and address-space
     // fields are placeholders, as `shared_open_file_request`'s are.
@@ -10914,7 +12058,7 @@ pub(crate) async fn announce_refused_signal_controls<G, T>(
 pub(crate) async fn host_diskstats<G, T>(guest: &mut G) -> Result<Vec<u8>, crate::Errno>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let (_, response) = guest
         .send_rpc((
@@ -10938,7 +12082,7 @@ pub(crate) async fn procfs_sequence<G, T>(
 ) -> Option<crate::procfs::ProcfsSequence>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let (_, response) = guest
         .send_rpc((
@@ -10961,7 +12105,7 @@ pub(crate) async fn store_procfs_sequence<G, T>(
     sequence: crate::procfs::ProcfsSequence,
 ) where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let (_, response) = guest
         .send_rpc((
@@ -10981,7 +12125,7 @@ pub(crate) async fn store_procfs_sequence<G, T>(
 pub(crate) async fn announce_signal_handler_not_installed<G, T>(guest: &mut G, signum: i32)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let (_, response) = send_and_update_time(
         guest,
@@ -11002,7 +12146,7 @@ pub(crate) async fn report_pidfd_self_qualification_refusal<G, T>(
     refusal: crate::PidfdSelfQualificationRefusal,
 ) where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let (_, response) =
         send_and_update_time(guest, GlobalRequest::PidfdSelfQualificationRefusal(refusal)).await;
@@ -11020,7 +12164,7 @@ pub(crate) async fn report_pidfd_self_qualification_refusal<G, T>(
 pub(crate) async fn report_policy_refusal<G, T>(guest: &mut G, reason: String)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let (_, response) = send_and_update_time(guest, GlobalRequest::PolicyRefusal(reason)).await;
     assert!(
@@ -11041,13 +12185,36 @@ pub(crate) async fn kernel_run_target<G, T>(
 ) -> Option<crate::scheduler::KernelRunBlock>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let (_, response) = send_and_update_time(guest, GlobalRequest::KernelRunTarget(target)).await;
     match response {
         GlobalResponse::KernelRunTarget(block) => block,
         GlobalResponse::ThreadExited => None,
         response => panic!("unexpected response to KernelRunTarget: {response:?}"),
+    }
+}
+
+/// The identity of the image `process` runs now
+/// (`GlobalRequest::ProcessImageId`), or `None` where the scheduler does not
+/// know it, which no served write admits (`crate::fd::proc_mem_writer`).
+pub(crate) async fn process_image_id<G, T>(
+    guest: &mut G,
+    process: DetPid,
+) -> Option<crate::fd::ProcessImageId>
+where
+    G: Guest<Detcore<T>>,
+    T: RunMode,
+{
+    let (_, response) = send_and_update_time(guest, GlobalRequest::ProcessImageId(process)).await;
+    match response {
+        GlobalResponse::ProcessImageId(image) => image,
+        // No ThreadExited arm: `send_and_update_time` never returns that
+        // reply, because it retires the thread instead
+        // (`Guest::retire_current_thread`, which does not return). A writer
+        // the scheduler ended therefore dies at this request; it is never
+        // refused as a writer whose image the scheduler does not know.
+        response => panic!("unexpected response to ProcessImageId: {response:?}"),
     }
 }
 
@@ -11059,7 +12226,7 @@ where
 pub(crate) async fn stopping_refusal<G, T>(guest: &mut G, reason: String)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let (_, response) = send_and_update_time(guest, GlobalRequest::StoppingRefusal(reason)).await;
     assert!(
@@ -11078,7 +12245,7 @@ where
 pub(crate) async fn set_saved_guest_sigmask<G, T>(guest: &mut G, mask: Option<u64>)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let (_, response) =
         send_and_update_time(guest, GlobalRequest::SetSavedGuestSigmask(mask)).await;
@@ -11096,7 +12263,7 @@ where
 pub(crate) async fn begin_wait_mask<G, T>(guest: &mut G, mask: Option<u64>)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let (_, response) = send_and_update_time(guest, GlobalRequest::BeginWaitMask(mask)).await;
     assert!(
@@ -11113,7 +12280,7 @@ where
 pub(crate) async fn end_wait_mask<G, T>(guest: &mut G)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let (_, response) = send_and_update_time(guest, GlobalRequest::EndWaitMask).await;
     assert!(
@@ -11130,7 +12297,7 @@ where
 pub(crate) async fn record_delivery_entry<G, T>(guest: &mut G)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let (_, response) = send_and_update_time(guest, GlobalRequest::DeliveryEntry).await;
     assert!(
@@ -11147,7 +12314,7 @@ where
 pub(crate) async fn pop_delivery_mask<G, T>(guest: &mut G)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let (_, response) = send_and_update_time(guest, GlobalRequest::PopDeliveryMask).await;
     assert!(
@@ -11164,7 +12331,7 @@ where
 pub(crate) async fn withdraw_wait_mask<G, T>(guest: &mut G)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let (_, response) = send_and_update_time(guest, GlobalRequest::WithdrawWaitMask).await;
     assert!(
@@ -11183,7 +12350,7 @@ where
 pub(crate) async fn published_guest_sigmask<G, T>(guest: &mut G, thread: DetTid) -> Option<u64>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let (_, response) =
         send_and_update_time(guest, GlobalRequest::PublishedGuestSigmask(thread)).await;
@@ -11206,7 +12373,7 @@ pub(crate) async fn status_guest_mask<G, T>(
 ) -> crate::scheduler::guest_mask_publication::StatusGuestMask
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     use crate::scheduler::guest_mask_publication::PublishedGuestMask;
     use crate::scheduler::guest_mask_publication::StatusGuestMask;
@@ -11233,7 +12400,7 @@ pub(crate) async fn publish_temporary_mask<G, T>(
 ) -> Option<crate::scheduler::guest_mask_publication::CommittedSendWindow>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let (_, response) =
         send_and_update_time(guest, GlobalRequest::PublishTemporaryMask(control)).await;
@@ -11249,7 +12416,7 @@ where
 pub(crate) async fn in_pid_namespace_init<G, T>(guest: &mut G, thread: DetTid) -> bool
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let (_, response) =
         send_and_update_time(guest, GlobalRequest::InPidNamespaceInit(thread)).await;
@@ -11267,7 +12434,7 @@ where
 pub(crate) async fn virtual_inotify_cookies<G, T>(guest: &mut G, host: Vec<u32>) -> Vec<u32>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let (_, response) =
         send_and_update_time(guest, GlobalRequest::VirtualInotifyCookies(host.clone())).await;
@@ -11283,7 +12450,7 @@ where
 pub(crate) async fn set_sigtimedwait_set<G, T>(guest: &mut G, set: Option<u64>)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let (_, response) = send_and_update_time(guest, GlobalRequest::SetSigtimedwaitSet(set)).await;
     assert!(
@@ -11300,7 +12467,7 @@ where
 pub(crate) async fn record_guest_marker_signal<G, T>(guest: &mut G)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let (_, response) = send_and_update_time(guest, GlobalRequest::RecordGuestMarkerSignal).await;
     assert!(
@@ -11314,7 +12481,7 @@ where
 pub(crate) async fn own_process_signal_inputs<G, T>(guest: &mut G) -> OwnProcessSignalInputs
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(guest, GlobalRequest::OwnProcessSignalInputs)
         .await
@@ -11336,7 +12503,7 @@ pub(crate) async fn process_signal_receiver<G, T>(
 ) -> ProcessSignalReceiver
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(
         guest,
@@ -11355,7 +12522,7 @@ where
 pub(crate) async fn process_signal_sent<G, T>(guest: &mut G, process: DetPid)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(guest, GlobalRequest::ProcessSignalSent(process))
         .await
@@ -11379,7 +12546,7 @@ pub(crate) async fn guest_send_admission<G, T>(
 ) -> SendAdmission
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(
         guest,
@@ -11402,7 +12569,7 @@ pub(crate) async fn guest_send_committed<G, T>(
     signo: i32,
 ) where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(
         guest,
@@ -11421,7 +12588,7 @@ pub(crate) async fn guest_send_committed<G, T>(
 pub(crate) async fn own_process_signal_choice<G, T>(guest: &mut G, named: DetTid, signo: i32)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(guest, GlobalRequest::OwnProcessSignalChoice(named, signo))
         .await
@@ -11435,7 +12602,7 @@ where
 pub(crate) async fn set_child_tid_address<G, T>(guest: &mut G, address: usize)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let (_, response) =
         send_and_update_time(guest, GlobalRequest::SetChildTidAddress(address)).await;
@@ -11457,7 +12624,7 @@ pub(crate) async fn publish_signal_dispositions<G, T>(
 ) -> Option<crate::syscalls::signal_shadow::PublicationAnswer>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let state = guest.thread_state();
     let message = (
@@ -11480,7 +12647,7 @@ pub(crate) async fn post_crash_step<G, T>(
 ) -> Option<std::num::NonZeroU64>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let state = guest.thread_state();
     let message = (
@@ -11500,7 +12667,7 @@ where
 pub(crate) async fn publish_signal_mask<G, T>(guest: &mut G, mask: Option<u64>) -> bool
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let state = guest.thread_state();
     let message = (
@@ -11524,7 +12691,7 @@ pub(crate) async fn publish_instruction_offset<G, T>(
     offset: crate::resources::InstructionOffset,
 ) where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let state = guest.thread_state();
     let message = (
@@ -11544,7 +12711,7 @@ pub(crate) async fn publish_instruction_offset<G, T>(
 async fn publish_runtime_private_memory<G, T>(guest: &mut G)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let Some(facts) = guest.runtime_private_memory_regions() else {
         return;
@@ -11578,7 +12745,7 @@ where
 fn with_cpu_publication<G, T>(guest: &mut G, request: GlobalRequest) -> GlobalRequest
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let state = guest.thread_state_mut();
     let Some(process) = state.detpid else {
@@ -11625,7 +12792,7 @@ pub(crate) fn without_cpu_publication(request: GlobalRequest) -> GlobalRequest {
 pub(crate) async fn record_exit_code<G, T>(guest: &mut G, process: DetPid, code: i32)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::RecordExitCode(process, code))
         .await
@@ -11639,7 +12806,7 @@ where
 pub(crate) async fn record_exec_strings<G, T>(guest: &mut G, strings: ExecStrings)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::RecordExecStrings(Box::new(strings)))
         .await
@@ -11657,7 +12824,7 @@ pub(crate) async fn process_exec_strings<G, T>(
 ) -> (DetPid, Option<(u64, Box<ExecStrings>)>)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(guest, GlobalRequest::ProcessExecStrings(process))
         .await
@@ -11674,7 +12841,7 @@ pub async fn send_and_update_time<G, T>(
 ) -> (Option<LogicalTime>, GlobalResponse)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     // The successful exec callback must bind a surviving worker to its new
     // backend TID before issuing ordinary replacement-image requests. In
@@ -11844,6 +13011,10 @@ pub enum ResumeStatus {
     InGuestFatalAlarm,
     /// Granted, and nothing else can run (`SchedResponse::GoAlone`).
     NothingElseCanRun,
+    /// A polling wait's host deadline passed (`SchedResponse::Expired`):
+    /// the loop makes one final attempt, then ends with its timeout
+    /// result.
+    Expired,
 }
 
 /// Internal result of a scheduler operation. Terminal results become
@@ -12044,7 +13215,7 @@ fn resumes_from_grant(request: &GlobalRequest) -> bool {
 pub(crate) fn cap_timeslice_at_deadline<G, T>(guest: &mut G, deadline: Option<Duration>)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let Some(remaining) = deadline else {
         return;
@@ -12089,7 +13260,7 @@ where
 pub(crate) fn publish_request_guest_mask<G, T>(guest: &G, r: &Resources) -> Option<u64>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     if !guest.config().in_guest_signal_delivery || r.blocked_signal_mask_unknown {
         return None;
@@ -12116,7 +13287,7 @@ where
 pub async fn resource_request<G, T>(guest: &mut G, mut r: Resources) -> ResumeStatus
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     // A request made while handling a syscall whose cost the bootstrap window
     // withholds carries that fact to the scheduler, which then withholds the
@@ -12210,7 +13381,7 @@ where
 pub async fn resource_release_all<G, T>(guest: &mut G)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     if guest.config().sequentialize_threads {
         // This bookkeeping RPC does not release the scheduler turn:
@@ -12225,21 +13396,48 @@ where
     }
 }
 
+/// The run's choice-session handle, asked of the global state directly: no
+/// signal-state publication, no time update and no scheduler request (the
+/// global state answers it before any of them), so it consumes no choice and
+/// moves no state. `ControlledChoices::init_thread` sends it for a thread
+/// that registers itself, whose first draw precedes its start grant.
+pub(crate) async fn request_choice_session<G, T>(guest: &G) -> Option<crate::choice::ChoiceHandle>
+where
+    G: Guest<Detcore<T>>,
+    T: RunMode,
+{
+    let time = guest.thread_state().thread_logical_time.clone();
+    let mm = guest.thread_state().mm_id;
+    match guest
+        .send_rpc((time, mm, GlobalRequest::ChoiceSession))
+        .await
+        .1
+    {
+        GlobalResponse::ChoiceSession(handle) => handle,
+        _ => unreachable!("a ChoiceSession request has a ChoiceSession answer"),
+    }
+}
+
 /// Global method RPC to allow a new thread to begin execution, called from the child thread.
 ///
 /// Blocking: future returns only when the thread execution is truly ready to proceed.
 ///
-/// Returns: a history of the thread preemptions, for it to play back when --replay-preemptions-from
-/// is used, and the length of the thread's first timeslice when its start grant names one: a
+/// Installs what the start grant carries for the thread itself: the offset
+/// beside its first slice, and the history of its preemptions, for it to
+/// play back when --replay-preemptions-from is used (`preemption_points`,
+/// none without a grant), which its startup reset reads
+/// (`finish_thread_start`).
+///
+/// Returns: the length of the thread's first timeslice when its start grant names one: a
 /// schedule replay's recorded first slice, which `finish_thread_start` installs.
 pub async fn thread_start_request<G, T>(
     cfg: &Config,
     guest: &mut G,
     detpid: DetPid,
-) -> (Option<ThreadHistory>, Option<LogicalTime>)
+) -> Option<LogicalTime>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let dettid = guest.thread_state().dettid;
     if cfg.sequentialize_threads {
@@ -12257,28 +13455,39 @@ where
         .await;
         let (start, first_slice_offset) = match resp.1 {
             GlobalResponse::WithReplayInstructionOffset(offset, response) => match *response {
-                GlobalResponse::StartNewThread(preempts, first_slice) => {
-                    ((preempts, first_slice), Some(offset))
+                GlobalResponse::StartNewThread(preempts, first_slice, choices) => {
+                    ((preempts, first_slice, choices), Some(offset))
                 }
                 _ => unreachable!(),
             },
-            GlobalResponse::StartNewThread(preempts, first_slice) => {
-                ((preempts, first_slice), None)
+            GlobalResponse::StartNewThread(preempts, first_slice, choices) => {
+                ((preempts, first_slice, choices), None)
             }
             _ => unreachable!(),
         };
         if let Some(offset) = first_slice_offset {
             guest.thread_state_mut().replay_instruction_offset = Some(offset);
         }
-        let (preempts, first_slice) = start;
+        let (preempts, first_slice, choices) = start;
+        // Before the thread's first draw (its startup reset, in
+        // `finish_thread_start`): a seeded run's policy ignores this, and a
+        // controlled one takes the run's session or refuses by name.
+        guest.thread_state_mut().choices.attach(choices, dettid);
         // Publish only after the deterministic start grant. Before
         // it, parent registration and this RPC can race in host time.
         publish_runtime_private_memory(guest).await;
         crate::reserved_input::granted(guest, reverie::reserved_input::InputGrantKind::Ordinary);
+        guest.thread_state_mut().preemption_points = preempts.map(|history| history.into_iter());
         trace!("[detcore, dtid {}] new thread UNBLOCKED (post-rpc)", dettid);
-        (preempts, first_slice)
+        first_slice
     } else {
-        (None, None)
+        // No start grant, so no session handle: only a seeded run gets here
+        // (the choice options imply --chaos, which sequentializes threads),
+        // and a controlled one is refused by name, never run seeded.
+        let thread = guest.thread_state_mut();
+        thread.choices.attach(None, dettid);
+        thread.preemption_points = None;
+        None
     }
 }
 
@@ -12295,22 +13504,19 @@ where
 pub(crate) fn finish_thread_start<G, T>(
     cfg: &Config,
     guest: &mut G,
-    history: Option<ThreadHistory>,
     first_slice: Option<LogicalTime>,
 ) where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     // The start grant's offset, installed by `thread_start_request` beside
     // its first slice: the startup reset clears it (`next_timeslice`), so it
     // is carried across the reset and restored with the slice it belongs to.
+    // The grant's preemption history, installed there too, is what the reset
+    // replays.
     let start_offset = guest.thread_state().replay_instruction_offset;
-    let reset = {
-        let thread = guest.thread_state_mut();
-        thread.preemption_points = history.map(|history| history.into_iter());
-        crate::slice_boundary::grant::reset_start(thread, cfg)
-            .unwrap_or_else(|error| crate::scheduler::exit_on_scheduler_refusal(&error))
-    };
+    let reset = crate::slice_boundary::grant::reset_start(guest.thread_state_mut(), cfg)
+        .unwrap_or_else(|error| crate::scheduler::exit_on_scheduler_refusal(&error));
     let deadline = guest.thread_state_mut().last_grant_deadline.take();
     cap_timeslice_at_deadline(guest, deadline);
     if let Some(length) = first_slice {
@@ -12348,7 +13554,7 @@ fn is_start_answer(response: &GlobalResponse) -> bool {
 /// A start answer without callback history (`is_start_answer`) finds none
 /// active in the thread: the coordinator activates it only by sending one
 /// (`GlobalResponse::WithCallbackHistory`).
-fn check_start_without_callback_history<T>(
+fn check_start_without_callback_history<T: RunMode>(
     thread: &crate::ThreadState<T>,
     response: &GlobalResponse,
 ) {
@@ -12357,6 +13563,42 @@ fn check_start_without_callback_history<T>(
             !thread.callback_history.is_active(),
             "preserved callback activation matches coordinator startup"
         );
+    }
+}
+
+/// The startup reset after a thread's start grant ([`finish_thread_start`]),
+/// made by the run mode's choice boundary ([`crate::run_mode::ChoiceDraw`]):
+/// it draws the thread's first slice, a choice point, unless the preemption
+/// history the grant installed replays one
+/// ([`crate::tool_local::ThreadState::draws_next_timeslice`]). It owns the
+/// grant's first slice (`thread_start_request`); the grant's history is
+/// already the thread's, so nothing the reset owns needs dropping while the
+/// boundary runs.
+pub(crate) struct StartupReset<'a> {
+    cfg: &'a Config,
+    first_slice: Option<LogicalTime>,
+}
+
+impl<'a> StartupReset<'a> {
+    /// The reset after a start grant that carried `first_slice`.
+    pub(crate) fn new(cfg: &'a Config, first_slice: Option<LogicalTime>) -> Self {
+        Self { cfg, first_slice }
+    }
+}
+
+impl<T: RunMode, G: Guest<Detcore<T>>> crate::run_mode::ChoiceDraw<T, G> for StartupReset<'_> {
+    type Output = ();
+
+    fn draws(&self, guest: &G) -> bool {
+        guest.thread_state().draws_next_timeslice(self.cfg)
+    }
+
+    /// Inlined, so that a boundary that draws at once (the ordinary run's)
+    /// hands the grant's first slice straight to `finish_thread_start`,
+    /// never through a copy of this aggregate.
+    #[inline(always)]
+    fn draw(self, guest: &mut G, _announcement: crate::run_mode::Announcement<T::Choices>) {
+        finish_thread_start(self.cfg, guest, self.first_slice);
     }
 }
 
@@ -12415,7 +13657,7 @@ pub async fn create_child_thread<G, T>(
 ) -> Option<MmId>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     // Random (or replayed) starting priority in chaos mode, constant priority otherwise.
     let starting_priority = if guest.config().replay_preemptions_from.is_some() {
@@ -12425,10 +13667,10 @@ where
     } else if guest.config().replay_schedule_from.is_some() {
         Some(replay_starting_priority(guest.config(), child_dettid))
     } else if guest.config().chaos {
-        let entropy = guest
-            .thread_state_mut()
-            .chaos_prng_next_u64("child_priority");
         if guest.config().chaos_target_races {
+            let entropy = guest
+                .thread_state_mut()
+                .chaos_prng_next_u64("child_priority");
             // Targeted chaos: bias a freshly created child to an extreme priority
             // so it either runs before the parent resumes or strictly after it,
             // instead of landing at a uniformly random priority. This maximizes
@@ -12440,7 +13682,13 @@ where
                 Some(LAST_PRIORITY)
             }
         } else {
-            Some(entropy_to_priority(entropy))
+            Some(crate::run_mode::choose!(
+                T,
+                G,
+                guest,
+                crate::choice::ChoiceSite::ChildPriority,
+                crate::tool_local::PriorityDraw(crate::choice::ChoiceSite::ChildPriority),
+            ))
         }
     } else {
         Some(DEFAULT_PRIORITY)
@@ -12502,16 +13750,19 @@ pub async fn create_vfork_child_thread<G, T>(
     vfork: crate::tool_local::PendingVfork,
 ) where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let starting_priority = if guest.config().replay_preemptions_from.is_some() {
         None
     } else if guest.config().replay_schedule_from.is_some() {
         Some(replay_starting_priority(guest.config(), child_dettid))
     } else if guest.config().chaos {
-        Some(entropy_to_priority(vfork.child_priority_entropy.expect(
-            "vfork child priority entropy missing in chaos mode",
-        )))
+        Some(
+            vfork
+                .child_priority
+                .expect("vfork child priority missing in chaos mode")
+                .into_priority(),
+        )
     } else {
         // An ordinary clone child's priority. POSIX vfork suspends the parent
         // until the child execs or _exits, and inside that interval the vfork
@@ -12754,7 +14005,7 @@ pub(crate) async fn robust_list_wakes_after_exec<G, T>(
 ) -> Vec<u64>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     if wakes.is_empty() {
         return Vec::new();
@@ -12782,8 +14033,9 @@ pub enum FutexAction {
     /// that reports the kernel's signal state, the waiter's mask and where the
     /// scheduler reads its dispositions when it commits a wake. With `None`, as
     /// before, a scheduler-sent signal wakes the waiter and a cross-task signal
-    /// does not.
-    WaitRequest(Option<LogicalTime>, Option<FutexSignalWatch>),
+    /// does not. Under `hermit record` with real time, and its replay, a
+    /// timeout also carries its host deadline (`Resources::host_deadline`).
+    WaitRequest(Option<LogicalTime>, Option<FutexSignalWatch>, Option<u64>),
     /// Check in after a FUTEX_WAIT
     WaitFinished,
     /// Check in before a FUTEX_WAKE, parameterized by the number of threads woken.
@@ -12804,8 +14056,14 @@ pub enum FutexAction {
     PiState(u32),
     /// Park as a FUTEX_LOCK_PI waiter behind the given owner, found in this
     /// turn by `PiState`, with an optional deadline and signal watch as
-    /// `WaitRequest` has (`Scheduler::sleep_pi_futex_waiter`).
-    PiLockWait(Option<LogicalTime>, Option<FutexSignalWatch>, DetTid),
+    /// `WaitRequest` has (`Scheduler::sleep_pi_futex_waiter`), and its host
+    /// deadline as `WaitRequest` carries one.
+    PiLockWait(
+        Option<LogicalTime>,
+        Option<FutexSignalWatch>,
+        DetTid,
+        Option<u64>,
+    ),
     /// A woken FUTEX_LOCK_PI waiter takes the lock if it was handed it, and
     /// learns how (`Scheduler::take_handed_pi_futex`).
     PiTake,
@@ -12825,7 +14083,7 @@ pub async fn futex_action<G, T>(
 ) -> Option<SchedValue>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     assert!(guest.config().sequentialize_threads);
     let dettid = guest.thread_state().dettid;
@@ -12853,25 +14111,26 @@ where
 }
 
 /// track a (possibly new) inode, by returning a deterministic inode.
-/// Also return the logical mtime for the inode, though this is only
+/// Also return the virtual mtime for the inode, though this is only
 /// used if `virtualize_metadata` is set.
 ///
 /// For callers that have not read the file's metadata. A stat must use
 /// [`determinize_inode_observing_mtime`] so the first-seen mtime policy sees
 /// the host mtime.
-pub async fn determinize_inode<G, T>(guest: &mut G, inode: RawInode) -> (DetInode, LogicalTime)
+pub async fn determinize_inode<G, T>(guest: &mut G, inode: RawInode) -> (DetInode, FileTime)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
-    determinize_inode_observing_mtime(
+    let (dino, mtime, _atime) = determinize_inode_observing_mtime(
         guest,
         inode,
         None,
         ObservedMtime::Unobserved,
         InodeSighting::Descriptor,
     )
-    .await
+    .await;
+    (dino, mtime)
 }
 
 /// [`determinize_inode`] for a directory entry, which names a linked file
@@ -12881,19 +14140,20 @@ pub async fn determinize_named_inode<G, T>(
     guest: &mut G,
     inode: RawInode,
     procfs: Option<ProcfsName>,
-) -> (DetInode, LogicalTime)
+) -> (DetInode, FileTime)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
-    determinize_inode_observing_mtime(
+    let (dino, mtime, _atime) = determinize_inode_observing_mtime(
         guest,
         inode,
         procfs,
         ObservedMtime::Unobserved,
         InodeSighting::Name,
     )
-    .await
+    .await;
+    (dino, mtime)
 }
 
 /// Like [`determinize_inode`], for a caller that observed the file's host
@@ -12907,10 +14167,10 @@ pub async fn determinize_inode_observing_mtime<G, T>(
     procfs: Option<ProcfsName>,
     observed: ObservedMtime,
     sighting: InodeSighting,
-) -> (DetInode, LogicalTime)
+) -> (DetInode, FileTime, FileTime)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let resp = send_and_update_time(
         guest,
@@ -12923,6 +14183,60 @@ where
     }
 }
 
+/// Capture descriptor `targetfd` from the live descriptor table of the
+/// process `target` names, for the calling task's `pidfd_getfd`
+/// (`GlobalRequest::CaptureForeignFd`): sent as it is, outside the
+/// scheduler, like a held table, so the capture happens in the caller's
+/// serialized turn. `ESRCH` where the target's exit is recorded,
+/// `EBADF` where it holds no such descriptor, `EOPNOTSUPP` where no
+/// table channel serves the live target or the capture crossed an
+/// encoding transport (the handler turns that one into the named
+/// unsupported-operation refusal); never a guessed alias.
+///
+/// The coordinator answers first, so its gone/exiting/incarnation
+/// decisions stand. Only its `EOPNOTSUPP` transport/no-channel answer
+/// retries against this process's run-scoped registry
+/// (`capture_in_process_table_for_run`): on an encoding transport the
+/// coordinator's own in-process capture decodes as no capture, and the
+/// caller, in the same serialized turn and after the handler's
+/// pinned-incarnation check, recaptures the same descriptor here
+/// instead. The retry keys by this run's token, so a table leaked by an
+/// earlier run in this process never answers.
+pub(crate) async fn capture_foreign_fd<G, T>(
+    guest: &mut G,
+    target: DetPid,
+    targetfd: RawFd,
+) -> Result<crate::tool_local::CapturedDetFd, crate::Errno>
+where
+    G: Guest<Detcore<T>>,
+    T: RunMode,
+{
+    let state = guest.thread_state();
+    let request = (
+        state.thread_logical_time.clone(),
+        state.mm_id,
+        GlobalRequest::CaptureForeignFd(target, targetfd),
+    );
+    let coordinator = match guest.send_rpc(request).await {
+        (None, GlobalResponse::CaptureForeignFd(Ok(mut capture))) => {
+            capture.take().ok_or(crate::Errno::EOPNOTSUPP)
+        }
+        (None, GlobalResponse::CaptureForeignFd(Err(raw))) => Err(crate::Errno::new(raw)),
+        other => panic!("unexpected answer to a foreign capture: {other:?}"),
+    };
+    match coordinator {
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(D133799643): run-scoped caller retry after the coordinator.
+        Err(errno) if errno == crate::Errno::EOPNOTSUPP => {
+            match capture_in_process_table_for_run(target, targetfd, current_run_token()) {
+                Some(result) => result,
+                None => Err(crate::Errno::EOPNOTSUPP),
+            }
+        }
+        other => other,
+    }
+}
+
 /// Determinize the inode of every file-backed line of one `/proc/*/maps` read.
 /// `inodes` holds one entry per line, in line order, with repeats: each entry
 /// is one numbering request, so how many requests a read makes depends on the
@@ -12932,7 +14246,7 @@ where
 pub async fn determinize_mapping_inodes<G, T>(guest: &mut G, inodes: Vec<RawInode>) -> Vec<DetInode>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let resp = send_and_update_time(guest, GlobalRequest::DeterminizeMappingInodes(inodes)).await;
     match resp.1 {
@@ -12947,7 +14261,7 @@ where
 pub async fn determinize_device<G, T>(guest: &mut G, raw_device: u64) -> u64
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let resp = send_and_update_time(guest, GlobalRequest::DeterminizeDevice(raw_device)).await;
     match resp.1 {
@@ -12964,7 +14278,7 @@ pub async fn determinize_mount_id<G, T>(
 ) -> Option<u64>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let resp = send_and_update_time(
         guest,
@@ -12988,7 +14302,7 @@ pub async fn resolve_mountinfo_identities<G, T>(
 ) -> Option<Vec<u64>>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let resp = send_and_update_time(
         guest,
@@ -13005,7 +14319,7 @@ where
 pub async fn retire_inode<G, T>(guest: &mut G, inode: RawInode)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let resp = send_and_update_time(guest, GlobalRequest::RetireInode(inode)).await;
     match resp.1 {
@@ -13019,7 +14333,7 @@ where
 pub async fn directory_snapshot_mark<G, T>(guest: &mut G) -> SnapshotMark
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let resp = send_and_update_time(guest, GlobalRequest::DirectorySnapshotMark).await;
     match resp.1 {
@@ -13037,7 +14351,7 @@ pub async fn ready_channel<G, T>(
 ) -> crate::pipe_wake::ReadyOutcome
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let resp = send_and_update_time(guest, GlobalRequest::ReadyChannel(channel, wants)).await;
     match resp.1 {
@@ -13052,7 +14366,7 @@ where
 pub async fn hand_off_turn<G, T>(guest: &mut G) -> bool
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let resp = send_and_update_time(guest, GlobalRequest::HandOffTurn).await;
     match resp.1 {
@@ -13068,7 +14382,7 @@ where
 pub async fn commit_fatal_delivery<G, T>(guest: &mut G, retire_others: bool) -> bool
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     matches!(
         send_and_update_time(guest, GlobalRequest::CommitFatalDelivery(retire_others))
@@ -13086,19 +14400,20 @@ pub async fn determinize_listed_inode<G, T>(
     inode: RawInode,
     procfs: Option<ProcfsName>,
     mark: SnapshotMark,
-) -> (DetInode, LogicalTime)
+) -> (DetInode, FileTime)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
-    determinize_inode_observing_mtime(
+    let (dino, mtime, _atime) = determinize_inode_observing_mtime(
         guest,
         inode,
         procfs.map(|name| name.in_snapshot(mark.threads_counted)),
         ObservedMtime::Unobserved,
         InodeSighting::Listed(mark.retirements),
     )
-    .await
+    .await;
+    (dino, mtime)
 }
 
 /// An `open` found `inode` linked or freshly created (see
@@ -13108,7 +14423,7 @@ where
 pub async fn forget_retired_inode<G, T>(guest: &mut G, inode: RawInode, procfs: Option<ProcfsName>)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let resp = send_and_update_time(guest, GlobalRequest::ForgetRetiredInode(inode, procfs)).await;
     match resp.1 {
@@ -13122,7 +14437,7 @@ where
 pub async fn touch_file<G, T>(guest: &mut G, inode: RawInode)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let resp = send_and_update_time(guest, GlobalRequest::TouchFile(inode)).await;
     match resp.1 {
@@ -13131,15 +14446,21 @@ where
     }
 }
 
-/// Set a file's virtual mtime to a guest-requested time.
-pub async fn set_file_mtime<G, T>(guest: &mut G, inode: RawInode, mtime: LogicalTime)
-where
+/// Set a file's virtual atime and/or mtime as one `utimensat` decided
+/// them; `None` leaves that field unchanged, and `FileTimeUpdate::Now`
+/// is resolved on the global side (see [`FileTimeUpdate`]).
+pub async fn set_file_times<G, T>(
+    guest: &mut G,
+    inode: RawInode,
+    atime: Option<FileTimeUpdate>,
+    mtime: Option<FileTimeUpdate>,
+) where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
-    let resp = send_and_update_time(guest, GlobalRequest::SetFileMtime(inode, mtime)).await;
+    let resp = send_and_update_time(guest, GlobalRequest::SetFileTimes(inode, atime, mtime)).await;
     match resp.1 {
-        GlobalResponse::SetFileMtime(x) => x,
+        GlobalResponse::SetFileTimes(x) => x,
         _ => unreachable!(),
     }
 }
@@ -13148,7 +14469,7 @@ where
 pub async fn global_time_lower_bound<G, T>(guest: &mut G) -> LogicalTime
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let resp = send_and_update_time(guest, GlobalRequest::GlobalTimeLowerBound).await;
     match resp.1 {
@@ -13163,7 +14484,7 @@ where
 pub async fn thread_observe_time<G, T>(guest: &mut G) -> LogicalTime
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     global_time_lower_bound(guest).await
 }
@@ -13172,7 +14493,7 @@ where
 fn write_backtrace<G, T>(guest: &mut G, m_path: Option<&PathBuf>)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     if let Some(backtrace) = guest.backtrace() {
         if let Some(path) = m_path {
@@ -13256,7 +14577,7 @@ impl std::fmt::Debug for SchedEventForLog<'_> {
 pub async fn trace_schedevent<G, T>(guest: &mut G, ev: SchedEvent, tag_end_rip: bool)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     trace_schedevent_with_access(guest, ev, tag_end_rip, None).await
 }
@@ -13271,7 +14592,7 @@ pub async fn trace_schedevent_with_access<G, T>(
     access: Option<crate::access_trace::AccessPayload>,
 ) where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     assert!(guest.config().sequentialize_threads);
 
@@ -13412,7 +14733,7 @@ pub async fn trace_schedevent_with_access<G, T>(
 fn install_replayed_timeslice<G, T>(guest: &mut G, length: LogicalTime)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     if !guest.thread_state().past_global_first_execve {
         // Before the first execve no slice is replayed: the recording starts
@@ -13441,42 +14762,61 @@ where
 // TODO-HUMAN-REVIEW(#663)
 // TODO-HUMAN-REVIEW(#869)
 /// Register an alarm (delayed signal delivery) with the global scheduler.
-/// Returns the logical duration remaining until any previously scheduled alarm.
+/// Returns the logical duration remaining until any previously scheduled
+/// alarm and its interval, with the old alarm's host-clock reading when it
+/// was armed on the host clock.
 pub async fn register_alarm<G, T>(
     guest: &mut G,
     duration: LogicalTime,
     interval: LogicalTime,
     sig: Signal,
-) -> (LogicalTime, LogicalTime)
+    host_deadline: Option<u64>,
+) -> (
+    (LogicalTime, LogicalTime),
+    Option<crate::scheduler::timed_waiters::HostTimerReading>,
+)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let dettid = guest.thread_state().dettid;
     let detpid = guest.thread_state().detpid.expect("detpid unset");
     let resp = send_and_update_time(
         guest,
-        GlobalRequest::RegisterAlarm(detpid, dettid, duration, interval, SigWrapper::from(sig)),
+        GlobalRequest::RegisterAlarm(
+            detpid,
+            dettid,
+            duration,
+            interval,
+            SigWrapper::from(sig),
+            host_deadline,
+        ),
     )
     .await;
     match resp.1 {
-        GlobalResponse::RegisterAlarm(x) => x,
+        GlobalResponse::RegisterAlarm(x, host) => (x, host),
         _ => unreachable!(),
     }
 }
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-841): Review logical alarm query API.
-/// Return the logical duration remaining on the process's one-shot alarm.
-pub async fn alarm_remaining<G, T>(guest: &mut G) -> ItimerSnapshot
+/// Return the logical duration remaining on the process's one-shot alarm,
+/// with its host-clock reading when it is armed on the host clock.
+pub async fn alarm_remaining<G, T>(
+    guest: &mut G,
+) -> (
+    ItimerSnapshot,
+    Option<crate::scheduler::timed_waiters::HostTimerReading>,
+)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let detpid = guest.thread_state().detpid.expect("detpid unset");
     let resp = send_and_update_time(guest, GlobalRequest::AlarmRemaining(detpid)).await;
     match resp.1 {
-        GlobalResponse::AlarmRemaining(remaining) => remaining,
+        GlobalResponse::AlarmRemaining(remaining, host) => (remaining, host),
         _ => unreachable!(),
     }
 }
@@ -13487,7 +14827,7 @@ where
 pub async fn note_sigalrm_event<G, T>(guest: &mut G, request: GlobalRequest)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let resp = send_and_update_time(guest, request).await;
     match resp.1 {
@@ -13503,7 +14843,7 @@ where
 pub async fn reconcile_alarm<G, T>(guest: &mut G)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let detpid = guest.thread_state().detpid.expect("detpid unset");
     let resp = send_and_update_time(guest, GlobalRequest::ReconcileAlarm(detpid)).await;
@@ -13523,9 +14863,10 @@ pub async fn register_posix_timer<G, T>(
     deadline: Option<LogicalTime>,
     interval: LogicalTime,
     notification: PosixTimerNotification,
+    host_deadline: Option<u64>,
 ) where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let dettid = guest.thread_state().dettid;
     let detpid = guest.thread_state().detpid.expect("detpid unset");
@@ -13538,6 +14879,7 @@ pub async fn register_posix_timer<G, T>(
             deadline,
             interval,
             notification,
+            host_deadline,
         ),
     )
     .await;
@@ -13559,7 +14901,7 @@ pub async fn register_posix_timer<G, T>(
 pub async fn thread_is_live<G, T>(guest: &mut G, dettid: DetTid) -> bool
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::ThreadIsLive(dettid)).await;
     match response.1 {
@@ -13574,7 +14916,7 @@ where
 pub(crate) async fn next_guest_id<G, T>(guest: &mut G) -> Option<i32>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::NextGuestId).await;
     match response.1 {
@@ -13588,7 +14930,7 @@ where
 pub(crate) async fn note_host_id_task<G, T>(guest: &mut G)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::GaveHostId).await;
     assert_eq!(response.1, GlobalResponse::GaveHostId(()));
@@ -13610,7 +14952,7 @@ where
 pub(crate) async fn thread_id_refused<G, T>(guest: &mut G, dettid: DetTid) -> bool
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::ThreadIdRefused(dettid)).await;
     match response.1 {
@@ -13626,7 +14968,7 @@ where
 pub(crate) async fn names_a_retired_exited_leader<G, T>(guest: &mut G, named: DetTid) -> bool
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response =
         send_and_update_time(guest, GlobalRequest::NamesARetiredExitedLeader(named)).await;
@@ -13644,7 +14986,7 @@ where
 pub(crate) async fn parent_death_signal<G, T>(guest: &mut G, arm: Option<i32>) -> i32
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::ParentDeathSignal(arm)).await;
     let signal = match response.1 {
@@ -13666,7 +15008,7 @@ where
 pub(crate) async fn pending_real_time_expirations<G, T>(guest: &mut G, detpid: DetPid) -> u64
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response =
         send_and_update_time(guest, GlobalRequest::PendingRealTimeExpirations(detpid)).await;
@@ -13683,7 +15025,7 @@ where
 pub(crate) async fn record_handler_restore_mask<G, T>(guest: &mut G, detpid: DetPid, unblocked: u64)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(
         guest,
@@ -13705,7 +15047,7 @@ where
 pub(crate) async fn register_signalfd<G, T>(guest: &mut G, detpid: DetPid, mask: u64)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::RegisterSignalfd(detpid, mask)).await;
     assert!(
@@ -13724,7 +15066,7 @@ where
 pub(crate) async fn descriptors_replaced<G, T>(guest: &mut G, first: u32, last: u32)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     if !guest.config().recordreplay_modes {
         return;
@@ -13753,7 +15095,7 @@ pub(crate) async fn discard_pending_real_time_expirations<G, T>(
     signals: u64,
 ) where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(
         guest,
@@ -13781,7 +15123,7 @@ pub async fn record_host_timed_signals<G, T>(
 ) -> u64
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let dettid = guest.thread_state().dettid;
     let response = send_and_update_time(
@@ -13801,12 +15143,30 @@ where
 pub async fn host_timed_signals<G, T>(guest: &mut G) -> u64
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let dettid = guest.thread_state().dettid;
     let response = send_and_update_time(guest, GlobalRequest::HostTimedSignals(dettid)).await;
     match response.1 {
         GlobalResponse::HostTimedSignals(signals) => signals,
+        _ => unreachable!(),
+    }
+}
+
+/// Which of `shared`'s bits the calling thread may itself take, with
+/// copies claimed for another thread of its process subtracted
+/// (`Scheduler::shared_pending_eligible`). Read it in the waiting
+/// thread's turn.
+pub(crate) async fn shared_pending_eligible<G, T>(guest: &mut G, shared: u64) -> u64
+where
+    G: Guest<Detcore<T>>,
+    T: RunMode,
+{
+    let dettid = guest.thread_state().dettid;
+    let response =
+        send_and_update_time(guest, GlobalRequest::SharedPendingEligible(dettid, shared)).await;
+    match response.1 {
+        GlobalResponse::SharedPendingEligible(eligible) => eligible,
         _ => unreachable!(),
     }
 }
@@ -13818,7 +15178,7 @@ where
 pub(crate) async fn host_timed_and_private_sigchld<G, T>(guest: &mut G) -> (u64, u64)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let dettid = guest.thread_state().dettid;
     let response =
@@ -13838,7 +15198,7 @@ pub(crate) async fn child_exit_sigchld<G, T>(
 ) -> crate::scheduler::child_exit_sigchld::ChildExitSigchldAnswer
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::ChildExitSigchld(control)).await;
     match response.1 {
@@ -13856,7 +15216,7 @@ pub(crate) async fn discarded_signal<G, T>(
 ) -> crate::scheduler::discarded_at_send::DiscardedSignalAnswer
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::DiscardedSignal(control)).await;
     match response.1 {
@@ -13871,7 +15231,7 @@ where
 pub async fn sigalrm_refuses<G, T>(guest: &mut G, control: SigalrmControl) -> bool
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::Sigalrm(control)).await;
     match response.1 {
@@ -13888,7 +15248,7 @@ pub async fn refuse_sigalrm<G, T>(
 ) -> Result<(), nix::errno::Errno>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     if sigalrm_refuses(guest, control).await {
         Err(nix::errno::Errno::EPERM)
@@ -13901,7 +15261,7 @@ where
 pub async fn exact_child_wait_state<G, T>(guest: &mut G, child: DetPid) -> ExactChildWaitState
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let parent = guest.thread_state().detpid.expect("detpid unset");
     let response =
@@ -13919,7 +15279,7 @@ pub async fn await_exact_child_physical_exit<G, T>(
 ) -> ExactChildWaitState
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let mut state = exact_child_wait_state(guest, child).await;
     if matches!(
@@ -13940,7 +15300,7 @@ where
 pub async fn wait_for_child_lifecycle<G, T>(guest: &mut G, spec: ChildWaitSpec) -> ResumeStatus
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let dettid = guest.thread_state().dettid;
     let parent = guest.thread_state().detpid.expect("detpid unset");
@@ -13953,7 +15313,7 @@ where
 pub async fn ready_child_wait<G, T>(guest: &mut G, spec: ChildWaitSpec) -> (Option<DetPid>, bool)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let parent = guest.thread_state().detpid.expect("detpid unset");
     let response = send_and_update_time(guest, GlobalRequest::ReadyChildWait(parent, spec)).await;
@@ -13966,7 +15326,7 @@ where
 pub async fn process_group<G, T>(guest: &mut G, process: DetPid) -> Option<DetPid>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::ProcessGroup(process)).await;
     match response.1 {
@@ -13980,7 +15340,7 @@ where
 pub async fn setsid_decision<G, T>(guest: &mut G, process: DetPid) -> Result<(), reverie::Errno>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::SetsidDecision(process)).await;
     match response.1 {
@@ -13999,7 +15359,7 @@ pub async fn setpgid_decision<G, T>(
 ) -> Result<(DetPid, DetPid), reverie::Errno>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response =
         send_and_update_time(guest, GlobalRequest::SetpgidDecision(caller, pid, pgid)).await;
@@ -14015,7 +15375,7 @@ where
 pub async fn group_or_session_of<G, T>(guest: &mut G, pid: DetPid, session: bool) -> Option<DetPid>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::GroupOrSession(pid, session)).await;
     match response.1 {
@@ -14033,7 +15393,7 @@ pub(crate) async fn process_image<G, T>(
 ) -> Option<crate::exec_record::ExecRecord>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(guest, GlobalRequest::ProcessImage(process))
         .await
@@ -14047,7 +15407,7 @@ where
 pub async fn set_process_group<G, T>(guest: &mut G, process: DetPid, group: DetPid) -> bool
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response =
         send_and_update_time(guest, GlobalRequest::SetProcessGroup(process, group)).await;
@@ -14062,7 +15422,7 @@ where
 pub async fn registered_process_of<G, T>(guest: &mut G, dettid: DetTid) -> Option<DetPid>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::RegisteredProcessOf(dettid)).await;
     match response.1 {
@@ -14080,7 +15440,7 @@ pub async fn reserve_sigkill<G, T>(
 ) -> Option<crate::scheduler::sigkill_retirement::SigkillReservation>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     // Backends that cannot retire at the kill turn send no extra RPC.
     if !crate::scheduler::sigkill_retirement::retires_sigkill_at_the_kill_turn(
@@ -14105,7 +15465,7 @@ where
 pub async fn set_child_subreaper<G, T>(guest: &mut G, process: DetPid, on: bool)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::SetChildSubreaper(process, on)).await;
     match response.1 {
@@ -14119,7 +15479,7 @@ where
 pub async fn child_subreaper<G, T>(guest: &mut G, process: DetPid) -> bool
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::ChildSubreaper(process)).await;
     match response.1 {
@@ -14133,7 +15493,7 @@ where
 pub async fn posix_timer_thread<G, T>(guest: &mut G, named: i32) -> PosixTimerThread
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let process = guest.thread_state().detpid.expect("detpid unset");
     let response =
@@ -14149,7 +15509,7 @@ where
 pub async fn forget_thread_timer_copies<G, T>(guest: &mut G, signo: i32)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let process = guest.thread_state().detpid.expect("detpid unset");
     let response = send_and_update_time(
@@ -14171,7 +15531,7 @@ pub async fn exec_timer_flush<G, T>(
 ) -> Result<crate::scheduler::ExecTimerFlush, String>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let process = guest.thread_state().detpid.expect("detpid unset");
     let response = send_and_update_time(guest, GlobalRequest::ExecTimerFlush(process)).await;
@@ -14187,7 +15547,7 @@ where
 pub async fn retire_exited_leader<G, T>(guest: &mut G) -> bool
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::RetireExitedLeader).await;
     match response.1 {
@@ -14205,7 +15565,7 @@ pub async fn guest_pid<G, T>(
 ) -> crate::scheduler::pid_namespaces::GuestPidAnswer
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let caller = guest.thread_state().dettid;
     let response = send_and_update_time(guest, GlobalRequest::GuestPid(caller, pid)).await;
@@ -14224,7 +15584,7 @@ pub async fn procfs_listing<G, T>(
 ) -> crate::procfs::listing::ListingFacts
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::ProcfsListing(process)).await;
     match response.1 {
@@ -14241,7 +15601,7 @@ pub async fn procfs_task<G, T>(
 ) -> crate::procfs::listing::ProcfsTaskAnswer
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let request = GlobalRequest::ProcfsTask(
         DetTid::from_raw(task.process),
@@ -14262,7 +15622,7 @@ pub(crate) async fn task_stat_facts<G, T>(
 ) -> crate::procfs::task_stat::TaskStatFacts
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let request = GlobalRequest::TaskStatFacts(
         DetTid::from_raw(task.process),
@@ -14281,7 +15641,7 @@ pub(crate) async fn set_task_comm<G, T>(
     comm: crate::procfs::task_stat::TaskComm,
 ) where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::SetTaskComm(tid, comm))
         .await
@@ -14294,7 +15654,7 @@ pub(crate) async fn set_task_comm<G, T>(
 pub(crate) async fn record_external_parent<G, T>(guest: &mut G, process: DetPid, parent: i32)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response =
         send_and_update_time(guest, GlobalRequest::RecordExternalParent(process, parent))
@@ -14313,7 +15673,7 @@ pub(crate) async fn register_placeholder<G, T>(
 ) -> Option<u64>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(
         guest,
@@ -14338,7 +15698,7 @@ pub(crate) async fn placeholder<G, T>(
 )>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(guest, GlobalRequest::Placeholder(tag))
         .await
@@ -14357,7 +15717,7 @@ pub(crate) async fn placeholder_flock<G, T>(
 ) -> crate::procfs::locks::PlaceholderFlockOutcome
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(guest, GlobalRequest::PlaceholderFlock(request))
         .await
@@ -14376,7 +15736,7 @@ pub(crate) async fn flock<G, T>(
 ) -> crate::procfs::locks::FlockOutcome
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(guest, GlobalRequest::Flock(request))
         .await
@@ -14392,7 +15752,7 @@ where
 pub(crate) async fn flock_poll<G, T>(guest: &mut G) -> crate::procfs::locks::FlockPoll
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(guest, GlobalRequest::FlockPoll)
         .await
@@ -14408,7 +15768,7 @@ where
 pub(crate) async fn flock_cancel<G, T>(guest: &mut G)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(guest, GlobalRequest::FlockCancel)
         .await
@@ -14430,7 +15790,7 @@ pub(crate) async fn flock_close_check<G, T>(
 ) -> Option<String>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(
         guest,
@@ -14452,7 +15812,7 @@ pub(crate) async fn flock_host_decided<G, T>(
     object: String,
 ) where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::FlockHostDecided(key, object))
         .await
@@ -14465,7 +15825,7 @@ pub(crate) async fn flock_host_decided<G, T>(
 pub(crate) async fn flock_mapped<G, T>(guest: &mut G, open_file: OpenFileId)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::FlockMapped(open_file))
         .await
@@ -14478,7 +15838,7 @@ where
 pub(crate) async fn flock_unfollowable<G, T>(guest: &mut G, open_files: Vec<OpenFileId>)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::FlockUnfollowable(open_files))
         .await
@@ -14491,7 +15851,7 @@ where
 pub(crate) async fn flock_held_by<G, T>(guest: &mut G, open_file: OpenFileId) -> Option<(bool, i64)>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(guest, GlobalRequest::FlockHeldBy(open_file))
         .await
@@ -14507,7 +15867,7 @@ where
 pub(crate) async fn flock_teardown_pending<G, T>(guest: &mut G, processes: Vec<DetPid>) -> bool
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(guest, GlobalRequest::FlockTeardownPending(processes))
         .await
@@ -14528,7 +15888,7 @@ pub(crate) async fn placeholder_copies<G, T>(
 ) -> Result<(), OpenFileId>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(guest, GlobalRequest::PlaceholderCopies(change))
         .await
@@ -14550,7 +15910,7 @@ pub(crate) async fn hold_table<G, T>(
     table: Arc<Mutex<crate::tool_local::FileMetadata>>,
 ) where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let state = guest.thread_state();
     let request = (
@@ -14580,7 +15940,7 @@ pub(crate) async fn placeholder_write_hint<G, T>(
 ) -> u64
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(guest, GlobalRequest::PlaceholderWriteHint(key, hint))
         .await
@@ -14599,7 +15959,7 @@ where
 pub(crate) async fn take_sleep_interruption<G, T>(guest: &mut G) -> Option<LogicalTime>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let (_, response) = guest
         .send_rpc((
@@ -14619,7 +15979,7 @@ where
 pub(crate) async fn cpu_affinity<G, T>(guest: &mut G, tid: DetTid) -> crate::cpu_set::TaskAffinity
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(guest, GlobalRequest::CpuAffinity(tid))
         .await
@@ -14639,7 +15999,7 @@ pub(crate) async fn set_cpu_affinity<G, T>(
 ) -> crate::cpu_set::TaskAffinity
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(guest, GlobalRequest::SetCpuAffinity(tid, cpus))
         .await
@@ -14655,7 +16015,7 @@ where
 pub(crate) async fn set_rss_limit<G, T>(guest: &mut G, process: DetPid, limit: u64)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::SetRssLimit(process, limit))
         .await
@@ -14673,7 +16033,7 @@ pub(crate) async fn record_process_auxv<G, T>(
     cmdline: Option<crate::procfs::CmdlineArea>,
 ) where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::RecordProcessAuxv(bytes, cmdline))
         .await
@@ -14690,7 +16050,7 @@ pub(crate) async fn process_cmdline<G, T>(
 ) -> (DetPid, Option<crate::procfs::CmdlineArea>)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(guest, GlobalRequest::ProcessCmdline(process))
         .await
@@ -14707,7 +16067,7 @@ where
 pub(crate) async fn process_auxv<G, T>(guest: &mut G, process: DetPid) -> Option<ProcessAuxv>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(guest, GlobalRequest::ProcessAuxv(process))
         .await
@@ -14723,7 +16083,7 @@ where
 pub(crate) async fn mark_changed_root<G, T>(guest: &mut G)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::MarkChangedRoot)
         .await
@@ -14736,7 +16096,7 @@ where
 pub(crate) async fn root_changed<G, T>(guest: &mut G, task: DetPid) -> bool
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(guest, GlobalRequest::RootChanged(task))
         .await
@@ -14759,7 +16119,7 @@ pub(crate) async fn note_description_locks<G, T>(
     slots: u32,
 ) where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(
         guest,
@@ -14784,7 +16144,7 @@ pub(crate) async fn note_description_locks_taken<G, T>(
     identity: crate::procfs::locks::LedgerIdentity,
 ) where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(
         guest,
@@ -14806,7 +16166,7 @@ pub(crate) async fn note_second_identity_locks<G, T>(
     slots: u32,
 ) where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(
         guest,
@@ -14829,7 +16189,7 @@ pub(crate) async fn fdinfo_lock_owners<G, T>(
 ) -> Result<Vec<i64>, String>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(
         guest,
@@ -14853,7 +16213,7 @@ pub(crate) async fn note_description_lease<G, T>(
     slots: u32,
 ) where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(
         guest,
@@ -14873,7 +16233,7 @@ pub(crate) async fn note_description_lease<G, T>(
 pub(crate) async fn pty_reader<G, T>(guest: &mut G, control: PtyReaderControl) -> bool
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(guest, GlobalRequest::PtyReader(control))
         .await
@@ -14896,7 +16256,7 @@ pub(crate) async fn lock_owners<G, T>(
 ) -> Result<Vec<i64>, String>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(guest, GlobalRequest::LockOwners(open_file, locks))
         .await
@@ -14915,7 +16275,7 @@ pub(crate) async fn ledger_lock_rows<G, T>(
 ) -> Result<Vec<crate::procfs::locks::RenderedLockRow>, String>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(guest, GlobalRequest::LedgerLockRows)
         .await
@@ -14931,7 +16291,7 @@ where
 pub(crate) async fn note_table_released<G, T>(guest: &mut G, open_file: OpenFileId, remaining: u32)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::TableReleased(open_file, remaining))
         .await
@@ -14945,7 +16305,7 @@ where
 pub(crate) async fn note_table_exec<G, T>(guest: &mut G, surviving: Vec<(OpenFileId, u32)>)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::TableExec(surviving))
         .await
@@ -14959,7 +16319,7 @@ where
 pub(crate) async fn note_aliased_inode<G, T>(guest: &mut G, inode: Option<String>)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::AliasedInode(inode))
         .await
@@ -14972,7 +16332,7 @@ where
 pub(crate) async fn note_lock_ledger_refused<G, T>(guest: &mut G, reason: String)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::LockLedgerRefused(reason))
         .await
@@ -14986,7 +16346,7 @@ where
 pub(crate) async fn note_record_locks_held_as_ofd<G, T>(guest: &mut G, objects: Option<Vec<String>>)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::RecordLocksHeldAsOfd(objects))
         .await
@@ -15005,7 +16365,7 @@ pub(crate) async fn guest_lock_rows<G, T>(
 ) -> Result<(Vec<bool>, Vec<String>), String>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(guest, GlobalRequest::GuestLockRows(rows))
         .await
@@ -15029,7 +16389,7 @@ pub(crate) async fn auxv_from_kernel<G, T>(
 ) -> bool
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     match send_and_update_time(guest, GlobalRequest::AuxvFromKernel(why, cmdline))
         .await
@@ -15049,12 +16409,35 @@ pub async fn rendered_file_state<G, T>(
 ) -> crate::procfs::listing::RenderedFileState
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response =
         send_and_update_time(guest, GlobalRequest::RenderedFileState(inode, change)).await;
     match response.1 {
         GlobalResponse::RenderedFileState(state) => state,
+        _ => unreachable!(),
+    }
+}
+
+/// Whether the caller's process lives in the container's user namespace, as
+/// Detcore's record of user namespaces has it (`scheduler::user_namespaces`):
+/// the namespace of the run's first process, which nothing moves. Detcore
+/// refuses `unshare` and `setns` of a user namespace, so only a clone's child
+/// enters a new one, and the first process is no clone's child. One existing
+/// `UserNamespaceRelation` request, with the first process as the reader.
+pub(crate) async fn caller_in_containers_user_namespace<G, T>(guest: &mut G) -> bool
+where
+    G: Guest<Detcore<T>>,
+    T: RunMode,
+{
+    let caller = guest.thread_state().dettid;
+    let first = DetTid::from_raw(crate::consts::ROOT_DETPID.as_raw());
+    let response =
+        send_and_update_time(guest, GlobalRequest::UserNamespaceRelation(first, caller)).await;
+    match response.1 {
+        GlobalResponse::UserNamespaceRelation(relation, _) => {
+            relation == crate::scheduler::user_namespaces::UserNamespaceRelation::Same
+        }
         _ => unreachable!(),
     }
 }
@@ -15072,7 +16455,7 @@ pub(crate) async fn user_namespace_relation<G, T>(
 )
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let reader = guest.thread_state().dettid;
     let response =
@@ -15092,7 +16475,7 @@ where
 pub(crate) async fn note_user_namespace_owner_may_differ<G, T>(guest: &mut G, process: DetTid)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response =
         send_and_update_time(guest, GlobalRequest::UserNamespaceOwnerMayDiffer(process)).await;
@@ -15108,7 +16491,7 @@ where
 pub async fn procfs_ids<G, T>(guest: &mut G, to_kernel: bool, ids: Vec<i32>) -> Vec<Option<i32>>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::ProcfsIds(to_kernel, ids)).await;
     match response.1 {
@@ -15123,10 +16506,25 @@ where
 pub async fn local_pid<G, T>(guest: &mut G, task: DetTid) -> Result<Option<i32>, String>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let caller = guest.thread_state().dettid;
-    let response = send_and_update_time(guest, GlobalRequest::LocalPid(caller, task)).await;
+    local_pid_for(guest, caller, task).await
+}
+
+/// The pid `viewer`, in its PID namespace, sees for `task`, as
+/// [`local_pid`] answers for the calling thread: `Ok(None)` when `task` is
+/// not visible there.
+pub async fn local_pid_for<G, T>(
+    guest: &mut G,
+    viewer: DetTid,
+    task: DetTid,
+) -> Result<Option<i32>, String>
+where
+    G: Guest<Detcore<T>>,
+    T: RunMode,
+{
+    let response = send_and_update_time(guest, GlobalRequest::LocalPid(viewer, task)).await;
     match response.1 {
         GlobalResponse::LocalPid(answer) => answer,
         _ => unreachable!(),
@@ -15139,7 +16537,7 @@ where
 pub async fn signal_target_process<G, T>(guest: &mut G, named: DetPid) -> Option<DetPid>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::SignalTargetProcess(named)).await;
     match response.1 {
@@ -15153,7 +16551,7 @@ where
 pub(crate) async fn cpu_clock_process<G, T>(guest: &mut G, named: DetPid) -> Option<(DetPid, u32)>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::CpuClockProcess(named)).await;
     match response.1 {
@@ -15172,7 +16570,7 @@ pub(crate) async fn suspend_holds_discarded<G, T>(
 ) -> bool
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response =
         send_and_update_time(guest, GlobalRequest::SuspendHoldsDiscarded(process, signal)).await;
@@ -15191,7 +16589,7 @@ pub async fn set_sigchld_disposition<G, T>(
     nocldwait: bool,
 ) where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(
         guest,
@@ -15213,7 +16611,7 @@ pub async fn reserve_sigkill_group<G, T>(
 ) -> Option<crate::scheduler::sigkill_retirement::SigkillReservation>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     // Backends that cannot retire at the kill turn send no extra RPC.
     if !crate::scheduler::sigkill_retirement::retires_sigkill_at_the_kill_turn(
@@ -15237,7 +16635,7 @@ where
 pub(crate) async fn sigkill_dying_threads<G, T>(guest: &mut G, token: u64) -> Vec<(DetTid, MmId)>
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::SigkillDyingThreads(token)).await;
     match response.1 {
@@ -15258,7 +16656,7 @@ pub(crate) async fn record_sigkill_robust_lists<G, T>(
     )>,
 ) where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response =
         send_and_update_time(guest, GlobalRequest::RecordSigkillRobustLists(token, lists)).await;
@@ -15291,7 +16689,7 @@ where
 pub async fn commit_sigkill<G, T>(guest: &mut G, token: u64, sent: bool)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::CommitSigkill(token, sent)).await;
     match response.1 {
@@ -15303,7 +16701,7 @@ where
 pub async fn create_session<G, T>(guest: &mut G, process: DetPid) -> bool
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::CreateSession(process)).await;
     match response.1 {
@@ -15315,7 +16713,7 @@ where
 pub async fn consume_child_wait<G, T>(guest: &mut G, child: DetPid) -> bool
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let parent = guest.thread_state().detpid.expect("detpid unset");
     let response =
@@ -15334,7 +16732,7 @@ pub async fn resolve_kill_targets_and_exit<G, T>(
 ) -> (Vec<DetTid>, Option<bool>)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::ResolveKillTargets(detpid)).await;
     match response.1 {
@@ -15349,7 +16747,7 @@ where
 pub async fn names_hermit_task<G, T>(guest: &mut G, tgid: Option<i32>, tid: i32) -> bool
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let caller = guest.thread_state().dettid;
     let response =
@@ -15437,7 +16835,7 @@ fn descends_from(task: i32, ancestor: i32) -> bool {
 pub async fn notify_unresolved_sigkill<G, T>(guest: &mut G, group: Option<DetPid>)
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::NotifyUnresolvedSigkill(group)).await;
     match response.1 {
@@ -15471,7 +16869,7 @@ fn alarm_signal(sig: SigWrapper) -> Signal {
 pub async fn hold_turn_for_group_exit<G, T>(guest: &mut G, dettid: DetTid) -> bool
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(guest, GlobalRequest::HoldTurnForGroupExit(dettid)).await;
     match response.1 {
@@ -15488,7 +16886,7 @@ pub async fn notify_signal_pending<G, T>(
     scope: SignalScope,
 ) where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     let response = send_and_update_time(
         guest,
@@ -15519,7 +16917,7 @@ pub async fn notify_signal_pending<G, T>(
 pub async fn unrecoverable_shutdown<G, T>(guest: &G, status: i32) -> !
 where
     G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
+    T: RunMode,
 {
     // The process ends here (`crate::guest_log`).
     crate::guest_log::flush_unsent();
@@ -15581,7 +16979,7 @@ mod tests {
             let start = case != 0;
             let (config, state, tid, process) = cancellation_test_state();
             install_test_registration(&state, tid, Ivar::new());
-            let mut thread = crate::ThreadState::new(tid, &config, ());
+            let mut thread = crate::ThreadState::<crate::SeededMode>::new(tid, &config, ());
             thread.detpid = Some(process);
             if !start {
                 thread.next_timeslice(&config);
@@ -15602,9 +17000,10 @@ mod tests {
             };
             let mut request = Box::pin(async {
                 if start {
-                    let (history, first_slice) =
+                    let first_slice =
                         super::thread_start_request(&config, &mut guest, process).await;
-                    assert_eq!(history, None);
+                    // The grant carried no preemption history to install.
+                    assert!(guest.thread.preemption_points.is_none());
                     // The guest installs the offset beside the first slice.
                     assert_eq!(
                         guest.thread.replay_instruction_offset,
@@ -15699,7 +17098,7 @@ mod tests {
         };
         let slice = LogicalTime::from_rcbs(123);
         let (config, state, tid, process) = cancellation_test_state();
-        let mut thread = crate::ThreadState::new(tid, &config, ());
+        let mut thread = crate::ThreadState::<crate::SeededMode>::new(tid, &config, ());
         thread.detpid = Some(process);
         thread.replay_instruction_offset = Some(offset);
         let mut guest = ExternalRegistrationGuest {
@@ -15711,7 +17110,7 @@ mod tests {
             ppid: None,
             private_memory: None,
         };
-        super::finish_thread_start(&config, &mut guest, None, Some(slice));
+        super::finish_thread_start(&config, &mut guest, Some(slice));
         assert_eq!(guest.thread.replay_instruction_offset, None);
         let reset_end = guest.thread.end_of_timeslice;
         assert_ne!(
@@ -15723,7 +17122,7 @@ mod tests {
         // Real schedule startup (past the first execve): the first slice's
         // duration is installed and its offset survives beside it.
         let (config, state, tid, process) = cancellation_test_state();
-        let mut thread = crate::ThreadState::new(tid, &config, ());
+        let mut thread = crate::ThreadState::<crate::SeededMode>::new(tid, &config, ());
         thread.detpid = Some(process);
         thread.past_global_first_execve = true;
         thread.replay_instruction_offset = Some(offset);
@@ -15736,7 +17135,7 @@ mod tests {
             ppid: None,
             private_memory: None,
         };
-        super::finish_thread_start(&config, &mut guest, None, Some(slice));
+        super::finish_thread_start(&config, &mut guest, Some(slice));
         assert_eq!(guest.thread.replay_instruction_offset, Some(offset));
         assert_eq!(
             guest.thread.end_of_timeslice,
@@ -15746,7 +17145,7 @@ mod tests {
         // History startup (no schedule first slice): the reset installs
         // the first row's offset itself, and it survives.
         let (config, state, tid, process) = cancellation_test_state();
-        let probe = crate::ThreadState::new(tid, &config, ());
+        let probe = crate::ThreadState::<crate::SeededMode>::new(tid, &config, ());
         let at = LogicalTime::from_nanos(probe.thread_logical_time.as_nanos().as_nanos() + 1_000);
         let mut writer = crate::preemptions::PreemptionWriter::new(None);
         writer.register_thread(tid, crate::scheduler::runqueue::DEFAULT_PRIORITY);
@@ -15768,7 +17167,7 @@ mod tests {
             rcb_target: 18,
             instructions: 4,
         });
-        let mut thread = crate::ThreadState::new(tid, &config, ());
+        let mut thread = crate::ThreadState::<crate::SeededMode>::new(tid, &config, ());
         thread.detpid = Some(process);
         let mut guest = ExternalRegistrationGuest {
             global: &state,
@@ -15779,7 +17178,9 @@ mod tests {
             ppid: None,
             private_memory: None,
         };
-        super::finish_thread_start(&config, &mut guest, Some(history), None);
+        // As the start grant installs it (`thread_start_request`).
+        guest.thread.preemption_points = Some(history.into_iter());
+        super::finish_thread_start(&config, &mut guest, None);
         assert_eq!(guest.thread.replay_instruction_offset, row_offset);
         assert!(row_offset.is_some());
     }
@@ -15841,6 +17242,389 @@ mod tests {
             false,
         );
         panic!("GlobalState::initialize admitted a debugger with a virtual bound");
+    }
+
+    /// Only a run with a choice source allocates a session: the seeded run's
+    /// global state holds none, so its start grants carry none, and a run
+    /// with a tape holds one, which every start grant clones.
+    #[test]
+    fn only_a_run_with_a_choice_source_holds_a_session() {
+        let seeded = GlobalState::initialize(&Config::default(), false);
+        assert!(seeded.choice_session.is_none());
+        let tape = tempfile::NamedTempFile::new().unwrap();
+        let config = Config {
+            choice_tape: Some(tape.path().to_path_buf()),
+            ..Config::default()
+        };
+        let controlled = GlobalState::initialize(&config, false);
+        assert!(controlled.choice_session.is_some());
+    }
+
+    /// A controlled thread whose start grant carries no session handle (a
+    /// backend whose responses cross a serialization boundary drops it) is
+    /// refused by name with the policy-refusal exit, never run on the seeded
+    /// draws.
+    #[test]
+    fn a_controlled_thread_without_a_session_handle_is_refused() {
+        if !in_child_expecting_refusal(
+            "a_controlled_thread_without_a_session_handle_is_refused",
+            "has no handle to the run's choice session",
+        ) {
+            return;
+        }
+        let mut choices = crate::choice::ControlledChoices::default();
+        crate::choice::SchedulingChoices::attach(&mut choices, None, DetTid::from_raw(7));
+        panic!("a controlled thread attached without a session handle");
+    }
+
+    /// `GlobalRequest::ChoiceSession` answers the run's own handle, with no
+    /// logical time, and consumes no choice: the session's next request is
+    /// still its first. A run without a choice source answers none.
+    #[tokio::test]
+    async fn a_choice_session_request_answers_the_runs_handle_and_consumes_no_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let tape = dir.path().join("t.tape");
+        std::fs::write(&tape, [0u8]).unwrap();
+        let record = dir.path().join("r.jsonl");
+        let root = DetTid::from_raw(3);
+        let ask = |config: &Config| {
+            (
+                crate::ThreadState::<crate::SeededMode>::new(root, config, ())
+                    .thread_logical_time
+                    .clone(),
+                MmId::initial(root),
+                GlobalRequest::ChoiceSession,
+            )
+        };
+
+        let seeded = GlobalState::initialize(&Config::default(), false);
+        let (time, response) = seeded
+            .receive_rpc(Tid::from_raw(3), ask(&Config::default()))
+            .await;
+        assert!(time.is_none());
+        assert!(matches!(response, GlobalResponse::ChoiceSession(None)));
+
+        let config = Config {
+            choice_tape: Some(tape),
+            choice_record: Some(record.clone()),
+            ..Config::default()
+        };
+        let controlled = GlobalState::initialize(&config, false);
+        let (time, response) = controlled.receive_rpc(Tid::from_raw(3), ask(&config)).await;
+        assert!(time.is_none());
+        let GlobalResponse::ChoiceSession(Some(handle)) = response else {
+            panic!("a run with a tape answered no handle");
+        };
+        assert_eq!(Some(handle.clone()), controlled.choice_session);
+        assert_eq!(
+            handle.announce(root, crate::choice::ChoiceSite::ChildPriority),
+            0,
+            "the session's next request is still its first"
+        );
+        handle.choose(crate::choice::ChoicePoint {
+            kind: crate::choice::ChoiceKind::SchedPriority,
+            lo: 1,
+            hi: 9,
+            default: 5,
+            scale: 0,
+            dtid: root,
+            thread_rcbs: 0,
+            site: crate::choice::ChoiceSite::ChildPriority,
+        });
+        let first = std::fs::read_to_string(&record).unwrap();
+        assert!(first.contains("\"i\":0,"), "{first}");
+    }
+
+    /// A thread offered a second session while it holds one is refused by
+    /// name: a run has one session.
+    #[test]
+    fn a_thread_offered_another_session_is_refused() {
+        if !in_child_expecting_refusal(
+            "a_thread_offered_another_session_is_refused",
+            "was offered a choice session other than the one it holds",
+        ) {
+            return;
+        }
+        let session = || {
+            crate::choice::ChoiceHandle::new(crate::choice::ChoiceSession::new(
+                Box::new(crate::choice::TapeSource::new(vec![])),
+                None,
+            ))
+        };
+        let mut choices = crate::choice::ControlledChoices::default();
+        let tid = DetTid::from_raw(3);
+        crate::choice::SchedulingChoices::attach(&mut choices, Some(session()), tid);
+        crate::choice::SchedulingChoices::attach(&mut choices, Some(session()), tid);
+        panic!("a thread took a second session");
+    }
+
+    /// A run with a choice source finishes its session when its global state
+    /// cleans up (`ChoiceSession::finish`): an announcement left without its
+    /// draw ends the run there as Hermit's own fault, with the
+    /// internal-failure exit.
+    #[tokio::test]
+    async fn cleanup_finishes_the_choice_session() {
+        if !in_child_expecting_internal_failure(
+            "cleanup_finishes_the_choice_session",
+            "HERMIT_INTERNAL_FAILURE class=choice-internal choice 0: internal: boundary \
+             announcement without its draw when the run finished (announced: request 0, site \
+             priority, thread 3)",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let tape = dir.path().join("t.tape");
+        std::fs::write(&tape, []).unwrap();
+        let config = Config {
+            choice_tape: Some(tape),
+            ..Config::default()
+        };
+        let state = GlobalState::initialize(&config, false);
+        let handle = state.choice_session.clone().unwrap();
+        handle.announce(DetTid::from_raw(3), crate::choice::ChoiceSite::Priority);
+        let _ = state.clean_up(false, &None).await;
+        panic!("cleanup finished a session with an announcement undrawn");
+    }
+
+    /// A run whose every announced draw was made cleans up as before.
+    #[tokio::test]
+    async fn cleanup_finishes_a_choice_session_whose_draws_were_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let tape = dir.path().join("t.tape");
+        std::fs::write(&tape, []).unwrap();
+        let config = Config {
+            choice_tape: Some(tape),
+            ..Config::default()
+        };
+        let state = GlobalState::initialize(&config, false);
+        let handle = state.choice_session.clone().unwrap();
+        let root = DetTid::from_raw(3);
+        handle.announce(root, crate::choice::ChoiceSite::Priority);
+        let answer = handle.choose(crate::choice::ChoicePoint {
+            kind: crate::choice::ChoiceKind::SchedPriority,
+            lo: 1,
+            hi: 9,
+            default: 5,
+            scale: 0,
+            dtid: root,
+            thread_rcbs: 0,
+            site: crate::choice::ChoiceSite::Priority,
+        });
+        assert_eq!(answer, 5, "an empty tape takes the default");
+        state.clean_up(false, &None).await.unwrap();
+        assert_eq!(handle.next_index(), 1);
+    }
+
+    /// A controlled thread that has left its turn, here for a backgrounded
+    /// external call, and draws a timeslice before it rejoins is refused by
+    /// name: its request would take the shared session's next index in
+    /// host-time order.
+    #[test]
+    fn a_controlled_draw_outside_the_turn_is_refused() {
+        if !in_child_expecting_refusal(
+            "a_controlled_draw_outside_the_turn_is_refused",
+            "asked for a scheduling choice outside its turn, during a backgrounded external call \
+             or rt_sigsuspend;",
+        ) {
+            return;
+        }
+        let mut choices = crate::choice::ControlledChoices::default();
+        let tid = DetTid::from_raw(3);
+        let session = crate::choice::ChoiceSession::new(
+            Box::new(crate::choice::TapeSource::new(vec![])),
+            None,
+        );
+        crate::choice::SchedulingChoices::attach(
+            &mut choices,
+            Some(crate::choice::ChoiceHandle::new(session)),
+            tid,
+        );
+        crate::choice::SchedulingChoices::leave_turn(
+            &mut choices,
+            crate::choice::OffTurn::BackgroundedCall,
+        );
+        let ctx = crate::choice::DrawContext {
+            dettid: tid,
+            thread_rcbs: 0,
+        };
+        crate::choice::SchedulingChoices::slice(&choices, ctx, 1234, 1e6);
+        panic!("a thread out of its turn was answered");
+    }
+
+    /// The same for a priority, from a vfork parent waiting for its child.
+    #[test]
+    fn a_controlled_priority_outside_the_turn_is_refused() {
+        if !in_child_expecting_refusal(
+            "a_controlled_priority_outside_the_turn_is_refused",
+            "asked for a scheduling choice outside its turn, during a vfork parent's wait",
+        ) {
+            return;
+        }
+        let mut choices = crate::choice::ControlledChoices::default();
+        let tid = DetTid::from_raw(3);
+        let session = crate::choice::ChoiceSession::new(
+            Box::new(crate::choice::TapeSource::new(vec![])),
+            None,
+        );
+        crate::choice::SchedulingChoices::attach(
+            &mut choices,
+            Some(crate::choice::ChoiceHandle::new(session)),
+            tid,
+        );
+        crate::choice::SchedulingChoices::leave_turn(
+            &mut choices,
+            crate::choice::OffTurn::VforkWait,
+        );
+        let ctx = crate::choice::DrawContext {
+            dettid: tid,
+            thread_rcbs: 0,
+        };
+        crate::choice::SchedulingChoices::priority(
+            &choices,
+            ctx,
+            crate::choice::ChoiceSite::Priority,
+            77,
+        );
+        panic!("a thread out of its turn was answered");
+    }
+
+    /// The same for an announcement, which a controlled draw's boundary makes
+    /// just before the draw (`SchedulingChoices::announce`): it goes through
+    /// the same guard, so it is refused by name before it reaches the
+    /// session.
+    #[test]
+    fn a_controlled_announcement_outside_the_turn_is_refused() {
+        if !in_child_expecting_refusal(
+            "a_controlled_announcement_outside_the_turn_is_refused",
+            "asked for a scheduling choice outside its turn, during a vfork parent's wait",
+        ) {
+            return;
+        }
+        let mut choices = crate::choice::ControlledChoices::default();
+        let tid = DetTid::from_raw(3);
+        let session = crate::choice::ChoiceSession::new(
+            Box::new(crate::choice::TapeSource::new(vec![])),
+            None,
+        );
+        crate::choice::SchedulingChoices::attach(
+            &mut choices,
+            Some(crate::choice::ChoiceHandle::new(session)),
+            tid,
+        );
+        crate::choice::SchedulingChoices::leave_turn(
+            &mut choices,
+            crate::choice::OffTurn::VforkWait,
+        );
+        let ctx = crate::choice::DrawContext {
+            dettid: tid,
+            thread_rcbs: 0,
+        };
+        crate::choice::SchedulingChoices::announce(
+            &choices,
+            ctx,
+            crate::choice::ChoiceSite::ChildPriority,
+        );
+        panic!("a thread out of its turn announced a draw");
+    }
+
+    /// A seeded thread whose start grant carries a session is refused by
+    /// name: its run has a choice source that its seeded draws would never
+    /// ask, so the runner built the wrong mode for its configuration.
+    #[test]
+    fn a_seeded_thread_offered_a_session_is_refused() {
+        if !in_child_expecting_refusal(
+            "a_seeded_thread_offered_a_session_is_refused",
+            "of a seeded run was offered a choice session",
+        ) {
+            return;
+        }
+        let session = crate::choice::ChoiceSession::new(
+            Box::new(crate::choice::TapeSource::new(vec![])),
+            None,
+        );
+        let mut choices = crate::choice::SeededChoices;
+        crate::choice::SchedulingChoices::attach(
+            &mut choices,
+            Some(crate::choice::ChoiceHandle::new(session)),
+            DetTid::from_raw(3),
+        );
+        panic!("a seeded thread took a session");
+    }
+
+    /// The refusal of a seeded first thread whose configuration has a choice
+    /// source, as `refuse_seeded_session` words it for the test guest's
+    /// thread, 4242.
+    const SEEDED_ROOT_REFUSAL: &str = "thread 4242 of a seeded run has a choice source in its \
+         configuration; a run with a choice source runs in the controlled mode";
+
+    /// Starts a seeded root thread (thread 4242, the test guest's) through
+    /// Detcore's own thread start, `Tool::handle_thread_start`, as a library
+    /// caller's run does, with `source` applied to a chaos configuration. The
+    /// root registers itself there, calling the run mode's `init_thread` and
+    /// then sending its registration request, which the test guest answers
+    /// with a panic; a start that gets past the policy returns that panic's
+    /// message.
+    fn start_seeded_root(source: impl FnOnce(&mut Config)) -> String {
+        let mut config = Config {
+            chaos: true,
+            ..Config::default()
+        };
+        source(&mut config);
+        let tool = <crate::Detcore as reverie::Tool>::new(Tid::from_raw(4242), &config);
+        let mut guest = crate::syscall_hot_path_tests::InjectGuest::<crate::SeededMode>::new(Ok(0));
+        guest.config = config;
+        let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            futures::executor::block_on(<crate::Detcore as reverie::Tool>::handle_thread_start(
+                &tool, &mut guest,
+            ))
+        }));
+        match started {
+            Ok(result) => format!("the start returned {result:?}"),
+            Err(panic) => panic
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_else(|| "a panic without a message".to_owned()),
+        }
+    }
+
+    /// A seeded root (the only thread of a one-thread guest) meets no start
+    /// grant and so no offered session: with a tape in its configuration,
+    /// Detcore's own thread start refuses it by name, before its first draw
+    /// (`handle_thread_start`'s call of the run mode's `init_thread`). A start
+    /// that skipped that call would reach the root's registration request
+    /// instead, and the child would not be refused. The control, in the
+    /// parent: the same start without a source passes the call and reaches
+    /// that request.
+    #[test]
+    fn a_seeded_first_thread_with_a_choice_source_is_refused() {
+        if in_child_expecting_refusal(
+            "a_seeded_first_thread_with_a_choice_source_is_refused",
+            SEEDED_ROOT_REFUSAL,
+        ) {
+            let reached = start_seeded_root(|config| {
+                config.choice_tape = Some(std::path::PathBuf::from("never-read.tape"));
+            });
+            panic!("a seeded first thread with a tape went ahead: {reached}");
+        }
+        let reached = start_seeded_root(|_| {});
+        assert!(
+            reached.contains("sent an RPC: CreateChildThread("),
+            "the control did not reach the root's registration: {reached}"
+        );
+    }
+
+    /// The same for the other choice source, a controller socket, alone.
+    #[test]
+    fn a_seeded_first_thread_with_a_controller_is_refused() {
+        if in_child_expecting_refusal(
+            "a_seeded_first_thread_with_a_controller_is_refused",
+            SEEDED_ROOT_REFUSAL,
+        ) {
+            let reached = start_seeded_root(|config| {
+                config.choice_controller = Some(std::path::PathBuf::from("no-listener.sock"));
+            });
+            panic!("a seeded first thread with a controller went ahead: {reached}");
+        }
     }
 
     /// The last positive candidate may be taken only once. Exhaustion stays
@@ -15923,7 +17707,7 @@ mod tests {
             ..Config::default()
         };
         let state = GlobalState::initialize(&config, false);
-        let hold = |tid: DetTid, thread: &crate::ThreadState<()>| {
+        let hold = |tid: DetTid, thread: &crate::ThreadState<crate::SeededMode>| {
             assert_eq!(
                 state.hold_table(
                     Tid::from_raw(tid.as_raw()),
@@ -15937,7 +17721,7 @@ mod tests {
         // holds, and closes its own descriptor of it.
         let parent_id = DetTid::from_raw(9060);
         let child_id = DetTid::from_raw(9061);
-        let parent = crate::ThreadState::new(parent_id, &config, ());
+        let parent = crate::ThreadState::<crate::SeededMode>::new(parent_id, &config, ());
         parent
             .add_fd(3, OFlag::empty(), FdType::Socket, None)
             .unwrap();
@@ -15948,7 +17732,7 @@ mod tests {
         let right = parent.with_detfd(4, |detfd| detfd.clone()).unwrap();
         left.pair_sockets(&right, false);
         drop(right);
-        let child = crate::ThreadState::new(child_id, &config, ());
+        let child = crate::ThreadState::<crate::SeededMode>::new(child_id, &config, ());
         let mut copy = parent.file_metadata.lock().unwrap().fork_for(child_id);
         copy.hold_alone(child_id);
         *child.file_metadata.lock().unwrap() = copy;
@@ -16005,7 +17789,7 @@ mod tests {
         // A thread that named no table beside one that named the process's.
         let shared_id = DetTid::from_raw(9062);
         let unnamed_id = DetTid::from_raw(9063);
-        let shared = crate::ThreadState::new(shared_id, &config, ());
+        let shared = crate::ThreadState::<crate::SeededMode>::new(shared_id, &config, ());
         shared.file_metadata.lock().unwrap().join_holder(shared_id);
         hold(shared_id, &shared);
         assert_eq!(
@@ -17339,6 +19123,7 @@ mod tests {
     use reverie::syscalls::CloneFlags;
     use reverie::syscalls::Sysno;
 
+    use super::FileTime;
     use super::FutexAction;
     use super::GlobalRequest;
     use super::GlobalResponse;
@@ -17366,6 +19151,7 @@ mod tests {
     use crate::scheduler::SchedResponse;
     use crate::scheduler::SchedValue;
     use crate::scheduler::ThreadNextTurn;
+    use crate::tool_global::run_token_test_guard;
     use crate::tool_local::ExecFdBlockingOverrides;
     use crate::tool_local::ExecFdState;
     use crate::types::DetPid;
@@ -19092,7 +20878,7 @@ mod tests {
             cancellation_test_state()
         };
         install_test_registration(&state, tid, Ivar::new());
-        let mut thread = crate::ThreadState::new(tid, &config, ());
+        let mut thread = crate::ThreadState::<crate::SeededMode>::new(tid, &config, ());
         thread.detpid = Some(process);
         thread.next_timeslice(&config);
         if enabled {
@@ -19279,7 +21065,7 @@ mod tests {
                 .with_backend(|backend| backend.needs_killed_thread_rpc_cancellation = true),
             ));
         install_test_registration(&state, tid, Ivar::new());
-        let mut thread = crate::ThreadState::new(tid, &config, ());
+        let mut thread = crate::ThreadState::<crate::SeededMode>::new(tid, &config, ());
         thread.detpid = Some(process);
         thread.next_timeslice(&config);
         let initial_slices = thread.stats.timeslice_count;
@@ -19566,7 +21352,7 @@ mod tests {
     fn boundary_resource_union_refuses_either_annotated_operand_before_mutation() {
         let tid = DetTid::from_raw(17);
         let config = Config::default();
-        let mut thread = crate::ThreadState::new(tid, &config, ());
+        let mut thread = crate::ThreadState::<crate::SeededMode>::new(tid, &config, ());
         let mut observed = crate::slice_boundary::Observations::new(&thread, 0);
         observed
             .callback(
@@ -19575,7 +21361,7 @@ mod tests {
                 detcore_model::schedule::boundary::Phase::Prehook,
             )
             .unwrap();
-        let boundary = observed
+        let boundary = *observed
             .close_slice(&mut thread, &config, false, None)
             .unwrap()
             .boundary;
@@ -19657,7 +21443,7 @@ mod tests {
             cancellation_test_state()
         };
         install_test_registration(&state, tid, Ivar::new());
-        let mut thread = crate::ThreadState::new(tid, &config, ());
+        let mut thread = crate::ThreadState::<crate::SeededMode>::new(tid, &config, ());
         thread.detpid = Some(process);
         if route != 1 {
             thread.next_timeslice(&config);
@@ -19708,10 +21494,13 @@ mod tests {
                         ResumeStatus::Normal
                     );
                 }
-                1 => assert_eq!(
-                    super::thread_start_request(&config, &mut guest, process).await,
-                    (None, None)
-                ),
+                1 => {
+                    assert_eq!(
+                        super::thread_start_request(&config, &mut guest, process).await,
+                        None
+                    );
+                    assert!(guest.thread.preemption_points.is_none());
+                }
                 2 => {
                     let response =
                         super::send_and_update_time(&mut guest, GlobalRequest::ResumeExec(process))
@@ -19754,7 +21543,7 @@ mod tests {
             // pending here, not armed and then erased by next_timeslice.
             assert_eq!(guest.thread.replay_rcb_end, None);
             assert_eq!(guest.thread.stats.timeslice_count, original_slices);
-            super::finish_thread_start(&config, &mut guest, None, None);
+            super::finish_thread_start(&config, &mut guest, None);
         }
         assert_eq!(guest.thread.replay_rcb_end, with_budget.then_some(91));
         assert_eq!(
@@ -19804,7 +21593,7 @@ mod tests {
     struct ExternalRegistrationGuest<'a> {
         global: &'a GlobalState,
         config: &'a Config,
-        thread: crate::ThreadState<()>,
+        thread: crate::ThreadState<crate::SeededMode>,
         requests: Mutex<Vec<GlobalRequest>>,
         post_exec: bool,
         ppid: Option<reverie::Pid>,
@@ -19940,11 +21729,11 @@ mod tests {
             panic!("external registration must not access guest memory")
         }
 
-        fn thread_state_mut(&mut self) -> &mut crate::ThreadState<()> {
+        fn thread_state_mut(&mut self) -> &mut crate::ThreadState<crate::SeededMode> {
             &mut self.thread
         }
 
-        fn thread_state(&self) -> &crate::ThreadState<()> {
+        fn thread_state(&self) -> &crate::ThreadState<crate::SeededMode> {
             &self.thread
         }
 
@@ -19999,7 +21788,7 @@ mod tests {
     struct RetirementGuest<'a> {
         global: &'a GlobalState,
         config: &'a Config,
-        thread: crate::ThreadState<()>,
+        thread: crate::ThreadState<crate::SeededMode>,
         requests: Mutex<Vec<GlobalRequest>>,
         retired: std::sync::atomic::AtomicBool,
         hold_private_memory_publication: bool,
@@ -20064,11 +21853,11 @@ mod tests {
             reverie::syscalls::LocalMemory::new()
         }
 
-        fn thread_state_mut(&mut self) -> &mut crate::ThreadState<()> {
+        fn thread_state_mut(&mut self) -> &mut crate::ThreadState<crate::SeededMode> {
             &mut self.thread
         }
 
-        fn thread_state(&self) -> &crate::ThreadState<()> {
+        fn thread_state(&self) -> &crate::ThreadState<crate::SeededMode> {
             &self.thread
         }
 
@@ -20175,7 +21964,7 @@ mod tests {
         let reader = DetTid::from_raw(3);
         let sender = DetTid::from_raw(5);
         let tool: Detcore = Detcore::new(Tid::from_raw(sender.as_raw()), &config);
-        let mut thread = crate::ThreadState::new(sender, &config, ());
+        let mut thread = crate::ThreadState::<crate::SeededMode>::new(sender, &config, ());
         thread.detpid = Some(sender);
         thread.passed_descriptors_out_unreported = true;
         {
@@ -20251,7 +22040,7 @@ mod tests {
             let state = GlobalState::initialize(&config, false);
             let reader = DetTid::from_raw(3);
             let sender = DetTid::from_raw(5);
-            let mut thread = crate::ThreadState::new(sender, &config, ());
+            let mut thread = crate::ThreadState::<crate::SeededMode>::new(sender, &config, ());
             thread.detpid = Some(sender);
             thread.passed_descriptors_out_unreported = exported;
             {
@@ -20287,6 +22076,7 @@ mod tests {
                             pid: sender.as_raw(),
                             tid: sender.as_raw(),
                         }),
+                        None,
                     ),
                     &futex,
                     0,
@@ -20399,6 +22189,301 @@ mod tests {
                 .all(|request| matches!(request, GlobalRequest::Sigalrm(_))),
             "{requests:?}"
         );
+    }
+
+    /// Handler-level (D133765134): `handle_prctl` decides the capability
+    /// argument-validation cases that are a pure function of the
+    /// arguments itself, with Linux's EINVAL, before any set answer
+    /// reaches the provider. The guest panics on injection, memory
+    /// access and registers, so reaching the provider on any of these
+    /// calls fails the test outright; no RPC may be sent either.
+    /// `PR_CAPBSET_DROP` is not one of them: its `CAP_SETPCAP` check
+    /// precedes its range check, so it is decided from the caller's
+    /// effective set by
+    /// `prctl_capbset_drop_checks_setpcap_before_the_capability_range`
+    /// below. Linux: `cap_task_prctl`, security/commoncap.c:1298-1301
+    /// and the ambient block at 1390-1392, 1401-1402 and 1404-1408,
+    /// at v6.17.
+    #[tokio::test]
+    async fn prctl_capability_argument_validation_is_einval_before_the_provider() {
+        use reverie::Tool;
+        use reverie::syscalls;
+
+        let (config, state, tid, pid) = cancellation_test_state();
+        install_test_registration(&state, tid, Ivar::new());
+        let tool: Detcore = Detcore::new(Tid::from_raw(tid.as_raw()), &config);
+        let mut thread = tool.init_thread_state(Tid::from_raw(tid.as_raw()), None);
+        thread.detpid = Some(pid);
+        let mut guest = RetirementGuest {
+            global: &state,
+            config: &config,
+            thread,
+            requests: Mutex::new(Vec::new()),
+            retired: std::sync::atomic::AtomicBool::new(false),
+            hold_private_memory_publication: false,
+            local_memory: false,
+            runs_syscalls: false,
+        };
+        let einval = |result: Result<i64, reverie::Error>, what: &str| {
+            assert!(
+                matches!(result, Err(reverie::Error::Errno(errno)) if errno == reverie::Errno::EINVAL),
+                "{what}: {result:?}"
+            );
+        };
+        // PR_CAPBSET_READ above CAP_LAST_CAP (40), at full width and in a
+        // form that only truncates to a valid capability.
+        for arg2 in [41_u64, (1_u64 << 32) | 21] {
+            let call = syscalls::Prctl::new()
+                .with_option(libc::PR_CAPBSET_READ)
+                .with_arg2(arg2 as libc::c_ulong);
+            einval(tool.handle_prctl(&mut guest, call).await, "PR_CAPBSET_READ");
+        }
+        // PR_CAP_AMBIENT, the whole validation: IS_SET/RAISE/LOWER with
+        // an invalid capability at full width or a nonzero arg4/arg5,
+        // CLEAR_ALL with any nonzero trailing argument, and an unknown
+        // sub-operation are EINVAL before the set is consulted
+        // (security/commoncap.c:1390-1392, 1401-1402, 1404-1408).
+        for (arg2, arg3, arg4, arg5) in [
+            (libc::PR_CAP_AMBIENT_IS_SET as u64, (1_u64 << 32) | 21, 0, 0),
+            (libc::PR_CAP_AMBIENT_RAISE as u64, 21, 1, 0),
+            (libc::PR_CAP_AMBIENT_IS_SET as u64, 21, 0, 1),
+            (libc::PR_CAP_AMBIENT_RAISE as u64, 41, 0, 0),
+            (libc::PR_CAP_AMBIENT_LOWER as u64, 41, 0, 0),
+            (libc::PR_CAP_AMBIENT_LOWER as u64, 21, 1, 0),
+            (libc::PR_CAP_AMBIENT_CLEAR_ALL as u64, 1, 0, 0),
+            (libc::PR_CAP_AMBIENT_CLEAR_ALL as u64, 0, 1, 0),
+            (libc::PR_CAP_AMBIENT_CLEAR_ALL as u64, 0, 0, 1),
+            (99_u64, 21, 0, 0),
+            (99_u64, 41, 0, 0),
+        ] {
+            let call = syscalls::Prctl::new()
+                .with_option(libc::PR_CAP_AMBIENT)
+                .with_arg2(arg2 as libc::c_ulong)
+                .with_arg3(arg3 as libc::c_ulong)
+                .with_arg4(arg4 as libc::c_ulong)
+                .with_arg5(arg5 as libc::c_ulong);
+            einval(tool.handle_prctl(&mut guest, call).await, "PR_CAP_AMBIENT");
+        }
+        assert!(guest.requests.lock().unwrap().is_empty());
+    }
+
+    /// A guest for `PR_CAPBSET_DROP` handler tests: an injected
+    /// `capget` is answered from the scripted effective set (or fails
+    /// with the scripted errno), an injected `prctl` is the provider
+    /// the handler deferred to and answers the sentinel 42, and every
+    /// other injection is a test failure. Its memory is this process's
+    /// own, as the `capget` scratch protocol needs.
+    struct PrctlCapgetGuest<'a> {
+        global: &'a GlobalState,
+        config: &'a Config,
+        thread: crate::ThreadState,
+        requests: Mutex<Vec<GlobalRequest>>,
+        capget: Result<u64, reverie::syscalls::Errno>,
+        seen: Vec<reverie::syscalls::Sysno>,
+    }
+
+    #[reverie::tool]
+    impl GlobalRPC<GlobalState> for PrctlCapgetGuest<'_> {
+        async fn send_rpc(
+            &self,
+            message: <GlobalState as GlobalTool>::Request,
+        ) -> <GlobalState as GlobalTool>::Response {
+            self.requests.lock().unwrap().push(message.2.clone());
+            self.global
+                .receive_rpc(Tid::from_raw(self.thread.dettid.as_raw()), message)
+                .await
+        }
+
+        fn config(&self) -> &Config {
+            self.config
+        }
+    }
+
+    #[reverie::tool]
+    impl Guest<Detcore> for PrctlCapgetGuest<'_> {
+        type Memory = reverie::syscalls::LocalMemory;
+        type Stack = LocalScratchStack;
+
+        fn tid(&self) -> reverie::Pid {
+            reverie::Pid::from_raw(self.thread.dettid.as_raw())
+        }
+
+        fn pid(&self) -> reverie::Pid {
+            reverie::Pid::from_raw(self.thread.detpid.unwrap().as_raw())
+        }
+
+        fn ppid(&self) -> Option<reverie::Pid> {
+            None
+        }
+
+        fn memory(&self) -> Self::Memory {
+            reverie::syscalls::LocalMemory::new()
+        }
+
+        fn thread_state_mut(&mut self) -> &mut crate::ThreadState {
+            &mut self.thread
+        }
+
+        fn thread_state(&self) -> &crate::ThreadState {
+            &self.thread
+        }
+
+        async fn regs(&mut self) -> libc::user_regs_struct {
+            // SAFETY: every field is an integer register word.
+            unsafe { std::mem::zeroed() }
+        }
+
+        async fn stack(&mut self) -> Self::Stack {
+            LocalScratchStack::default()
+        }
+
+        async fn daemonize(&mut self) {
+            panic!("a prctl handler test must not daemonize")
+        }
+
+        async fn inject<S: reverie::syscalls::SyscallInfo>(
+            &mut self,
+            syscall: S,
+        ) -> Result<i64, reverie::syscalls::Errno> {
+            use reverie::syscalls::MemoryAccess as _;
+            use reverie::syscalls::Sysno;
+            let (sysno, args) = syscall.into_parts();
+            self.seen.push(sysno);
+            match sysno {
+                Sysno::capget => {
+                    let effective = self.capget?;
+                    // Two `__user_cap_data_struct` words: effective,
+                    // permitted, inheritable, low then high. The
+                    // permitted set mirrors the scripted effective one;
+                    // only the effective set decides this handler.
+                    let mut bytes = [0_u8; 24];
+                    for (index, word) in [
+                        effective as u32,
+                        effective as u32,
+                        0,
+                        (effective >> 32) as u32,
+                        (effective >> 32) as u32,
+                        0,
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        bytes[index * 4..index * 4 + 4].copy_from_slice(&word.to_ne_bytes());
+                    }
+                    let data =
+                        reverie::syscalls::AddrMut::<u8>::from_raw(args.arg1).expect("capget data");
+                    self.memory()
+                        .write_exact(data, &bytes)
+                        .map_err(|_| reverie::syscalls::Errno::EFAULT)?;
+                    Ok(0)
+                }
+                Sysno::prctl => Ok(42),
+                other => panic!("unexpected injection in a prctl handler test: {other:?}"),
+            }
+        }
+
+        async fn tail_inject<S: reverie::syscalls::SyscallInfo>(
+            &mut self,
+            _syscall: S,
+        ) -> reverie::Never {
+            panic!("a prctl handler test must return through the handler")
+        }
+
+        fn set_timer(&mut self, _schedule: reverie::TimerSchedule) -> Result<(), reverie::Error> {
+            panic!("a prctl handler test must not set a timer")
+        }
+
+        fn set_timer_precise(
+            &mut self,
+            _schedule: reverie::TimerSchedule,
+        ) -> Result<(), reverie::Error> {
+            panic!("a prctl handler test must not set a timer")
+        }
+
+        fn read_clock(&mut self) -> Result<u64, reverie::Error> {
+            panic!("a prctl handler test must not read a host clock")
+        }
+    }
+
+    /// Handler-level (D133765134): `handle_prctl` decides
+    /// `PR_CAPBSET_DROP` in `cap_prctl_drop`'s order from the caller's
+    /// effective set (security/commoncap.c:1264-1267 at v6.17): a
+    /// caller without `CAP_SETPCAP` gets `EPERM` for a valid and an
+    /// invalid capability alike, a privileged caller gets `EINVAL`
+    /// only above `CAP_LAST_CAP` at full width, and a privileged valid
+    /// drop proceeds to the provider (the sentinel 42). Where the
+    /// effective set cannot be read (`capget` fails, so
+    /// `inject_effective_capabilities` is `Ok(None)`), the whole call
+    /// defers to the provider exactly as before. A Detcore refusal
+    /// must show no injected `prctl` in the guest's record.
+    #[tokio::test]
+    async fn prctl_capbset_drop_checks_setpcap_before_the_capability_range() {
+        use reverie::Tool;
+        use reverie::syscalls;
+        use reverie::syscalls::Sysno;
+
+        async fn capbset_drop(
+            capget: Result<u64, reverie::syscalls::Errno>,
+            arg2: u64,
+        ) -> (Result<i64, reverie::Error>, Vec<Sysno>) {
+            let (config, state, tid, pid) = cancellation_test_state();
+            install_test_registration(&state, tid, Ivar::new());
+            let tool: Detcore = Detcore::new(Tid::from_raw(tid.as_raw()), &config);
+            let mut thread = tool.init_thread_state(Tid::from_raw(tid.as_raw()), None);
+            thread.detpid = Some(pid);
+            let mut guest = PrctlCapgetGuest {
+                global: &state,
+                config: &config,
+                thread,
+                requests: Mutex::new(Vec::new()),
+                capget,
+                seen: Vec::new(),
+            };
+            let call = syscalls::Prctl::new()
+                .with_option(libc::PR_CAPBSET_DROP)
+                .with_arg2(arg2 as libc::c_ulong);
+            let result = tool.handle_prctl(&mut guest, call).await;
+            (result, guest.seen)
+        }
+
+        let setpcap = 1_u64 << crate::syscall_classification::CAP_SETPCAP;
+        // A privileged caller, a capability above CAP_LAST_CAP (40),
+        // at full width and in a form that only truncates to a valid
+        // capability: EINVAL, decided by Detcore (no prctl injection).
+        for arg2 in [41_u64, (1_u64 << 32) | 21] {
+            let (result, seen) = capbset_drop(Ok(u64::MAX), arg2).await;
+            assert!(
+                matches!(result, Err(reverie::Error::Errno(errno)) if errno == reverie::Errno::EINVAL),
+                "privileged invalid capability {arg2} should be refused with EINVAL: {result:?}"
+            );
+            assert_eq!(seen, [Sysno::capget], "invalid drop {arg2}");
+        }
+        // A caller without CAP_SETPCAP: EPERM first, for an invalid
+        // capability exactly as for a valid one.
+        for (effective, arg2) in [(!setpcap, 41_u64), (0, 21)] {
+            let (result, seen) = capbset_drop(Ok(effective), arg2).await;
+            assert!(
+                matches!(result, Err(reverie::Error::Errno(errno)) if errno == reverie::Errno::EPERM),
+                "unprivileged drop of {arg2} with effective {effective:#x} should be refused with EPERM: {result:?}"
+            );
+            assert_eq!(seen, [Sysno::capget], "unprivileged drop {arg2}");
+        }
+        // A privileged valid drop proceeds to the provider.
+        let (result, seen) = capbset_drop(Ok(u64::MAX), 21).await;
+        assert_eq!(
+            result.ok(),
+            Some(42),
+            "valid drop should reach the provider"
+        );
+        assert_eq!(seen, [Sysno::capget, Sysno::prctl]);
+        // An unreadable effective set defers the whole call, as before.
+        let (result, seen) = capbset_drop(Err(reverie::syscalls::Errno::ESRCH), 41).await;
+        assert_eq!(
+            result.ok(),
+            Some(42),
+            "unreadable effective set should defer to the provider, not a Detcore refusal"
+        );
+        assert_eq!(seen, [Sysno::capget, Sysno::prctl]);
     }
 
     /// In a process that handles SIGALRM, signal phase 1's gate refuses what
@@ -21535,6 +23620,195 @@ mod tests {
         }
     }
 
+    /// Detcore's one-message rule, as a backend that hands the Tool a
+    /// `sendmmsg` one message at a time meets it: two one-message dispatches,
+    /// in order. Neither is a batch (`batch_results_may_feed_control`: one
+    /// message has no earlier result its control data could read), so each
+    /// untracks only the pipe its own control data names. The named pipe is
+    /// refused, and the unnamed one, which no message passes, stays admitted,
+    /// as on Linux, whose read of it returns EINTR after the handler. The first
+    /// message is plain and the second passes the named pipe, the shape of the
+    /// `scmswitch_other` fixture mode, under the in-guest backend's tool
+    /// placement (`BackendCapabilities::LITEINST_IN_GUEST`), where the same two
+    /// messages as one whole vector untrack every pipe. Mutation "one message
+    /// is a batch": the unnamed pipe is refused too.
+    ///
+    /// This pins Detcore's rule only: the test hands Detcore the one-message
+    /// dispatches itself and never runs Reverie. The end-to-end guard for the
+    /// dispatch shape, reverie-inguest's per-message copy dispatch, is the
+    /// `scmswitch_other` row of the hermit-cli test
+    /// `in_guest_trap_sigalrm_interrupts_a_guest_held_pipe_read_as_ptrace_does`.
+    #[tokio::test]
+    async fn one_message_dispatches_untrack_only_the_pipe_each_names() {
+        use std::os::unix::net::UnixStream;
+
+        use nix::fcntl::OFlag;
+
+        let in_guest = reverie::BackendCapabilities::LITEINST_IN_GUEST;
+        assert!(crate::syscalls::tool_runs_in_guest_process(&in_guest));
+        let read =
+            |fd: i32| reverie::syscalls::Syscall::Read(reverie::syscalls::Read::new().with_fd(fd));
+        // SAFETY: arithmetic on lengths, with no memory access.
+        let (item_len, item_space) = unsafe {
+            (
+                libc::CMSG_LEN(std::mem::size_of::<i32>() as u32) as usize,
+                libc::CMSG_SPACE(std::mem::size_of::<i32>() as u32) as usize,
+            )
+        };
+        let (config, state, tid, pid) = cancellation_test_state_with_config(
+            sigalrm_pipe_status_config().with_backend(|backend| {
+                backend.promotes_open_files_before_native_lifecycle =
+                    in_guest.promotes_open_files_before_native_lifecycle;
+                backend.runs_guest_code_between_injections =
+                    in_guest.runs_guest_code_between_injections;
+            }),
+        );
+        install_test_registration(&state, tid, Ivar::new());
+        let (named_reader, _named_writer) = nix::unistd::pipe2(OFlag::O_NONBLOCK).unwrap();
+        let (other_reader, _other_writer) = nix::unistd::pipe2(OFlag::O_NONBLOCK).unwrap();
+        let (channel, _peer) = UnixStream::pair().unwrap();
+        let (named, other) = (named_reader.as_raw_fd(), other_reader.as_raw_fd());
+        let (tool, mut guest) = sigalrm_pipe_status_guest(
+            &state,
+            &config,
+            tid,
+            pid,
+            &[named, other],
+            channel.as_raw_fd(),
+        );
+        // SAFETY: plain C structs, all zero; the messages and their control
+        // buffer are private, on this stack, and apart.
+        let mut batch: [libc::mmsghdr; 2] = unsafe { std::mem::zeroed() };
+        let mut control = [0_u64; 3];
+        unsafe {
+            let cmsg = control.as_mut_ptr().cast::<libc::cmsghdr>();
+            (*cmsg).cmsg_len = item_len;
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<i32>(), named);
+        }
+        let second = &mut batch[1].msg_hdr;
+        second.msg_control = control.as_mut_ptr().cast();
+        second.msg_controllen = item_space;
+        let headers = [
+            (&raw const batch[0]) as usize,
+            (&raw const batch[1]) as usize,
+        ];
+        for dispatch in headers.chunks(1) {
+            tool.untrack_sent_pipe_status(&mut guest, dispatch, false)
+                .await;
+        }
+        guest.thread.sigalrm_handled = true;
+        assert_eq!(
+            tool.sigalrm_phase1_gate(&mut guest, read(named)).await,
+            Some(nix::errno::Errno::EOPNOTSUPP),
+            "the named pipe"
+        );
+        assert_eq!(
+            tool.sigalrm_phase1_gate(&mut guest, read(other)).await,
+            None,
+            "the unnamed pipe, which no message passes, stays admitted"
+        );
+    }
+
+    /// Pins today's batch rule (`batch_results_may_feed_control`) for a
+    /// two-message vector in private memory, with the control data on its
+    /// second entry or on its first, by where the backend runs its tool
+    /// (`tool_runs_in_guest_process`, with the flags of the real capability
+    /// sets):
+    /// - ptrace's placement (the tool outside the guest): false either way,
+    ///   each `msg_len` being private;
+    /// - the in-guest backend's placement: true when the later entry reads
+    ///   control data, false when only the first does (as
+    ///   `a_tool_in_the_guest_proves_no_batch_private` also requires);
+    /// - one message per dispatch: false for both placements and both entries.
+    #[tokio::test]
+    async fn the_batch_rule_by_tool_placement_and_message_count() {
+        use std::os::unix::net::UnixStream;
+
+        use nix::fcntl::OFlag;
+
+        // SAFETY: arithmetic on lengths, with no memory access.
+        let (item_len, item_space) = unsafe {
+            (
+                libc::CMSG_LEN(std::mem::size_of::<i32>() as u32) as usize,
+                libc::CMSG_SPACE(std::mem::size_of::<i32>() as u32) as usize,
+            )
+        };
+        // (name, capability set, whole vector with control on entry 1 and on
+        // entry 0)
+        let cases = [
+            (
+                "ptrace placement",
+                reverie::BackendCapabilities::PTRACE,
+                [false, false],
+            ),
+            (
+                "in-guest placement",
+                reverie::BackendCapabilities::LITEINST_IN_GUEST,
+                [true, false],
+            ),
+        ];
+        for (name, capabilities, whole) in cases {
+            for (carrier, expected) in [(1_usize, whole[0]), (0_usize, whole[1])] {
+                let (config, state, tid, pid) = cancellation_test_state_with_config(
+                    sigalrm_pipe_status_config().with_backend(|backend| {
+                        backend.promotes_open_files_before_native_lifecycle =
+                            capabilities.promotes_open_files_before_native_lifecycle;
+                        backend.runs_guest_code_between_injections =
+                            capabilities.runs_guest_code_between_injections;
+                    }),
+                );
+                install_test_registration(&state, tid, Ivar::new());
+                let (reader, _writer) = nix::unistd::pipe2(OFlag::O_NONBLOCK).unwrap();
+                let (channel, _peer) = UnixStream::pair().unwrap();
+                let named = reader.as_raw_fd();
+                let (_tool, guest) = sigalrm_pipe_status_guest(
+                    &state,
+                    &config,
+                    tid,
+                    pid,
+                    &[named],
+                    channel.as_raw_fd(),
+                );
+                // SAFETY: plain C structs, all zero; the batch and its control
+                // buffer are private, on this stack, and apart.
+                let mut batch: [libc::mmsghdr; 2] = unsafe { std::mem::zeroed() };
+                let mut control = [0_u64; 3];
+                unsafe {
+                    let cmsg = control.as_mut_ptr().cast::<libc::cmsghdr>();
+                    (*cmsg).cmsg_len = item_len;
+                    (*cmsg).cmsg_level = libc::SOL_SOCKET;
+                    (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+                    std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<i32>(), named);
+                }
+                let message = &mut batch[carrier].msg_hdr;
+                message.msg_control = control.as_mut_ptr().cast();
+                message.msg_controllen = item_space;
+                let headers = [
+                    (&raw const batch[0]) as usize,
+                    (&raw const batch[1]) as usize,
+                ];
+                assert_eq!(
+                    crate::syscalls::batch_results_may_feed_control(&guest, &headers),
+                    expected,
+                    "{name}, control on entry {carrier}: the whole vector"
+                );
+                let one_message: Vec<bool> = headers
+                    .chunks(1)
+                    .map(|dispatch| {
+                        crate::syscalls::batch_results_may_feed_control(&guest, dispatch)
+                    })
+                    .collect();
+                assert_eq!(
+                    one_message,
+                    [false, false],
+                    "{name}, control on entry {carrier}: one message per dispatch"
+                );
+            }
+        }
+    }
+
     /// B1 of coord7's review of 4d17d5ab, through the real receive path: a
     /// pipe read end received over SCM_RIGHTS on a guest-held channel, by a
     /// process that already holds the same pipe (as after a fork), is
@@ -21901,6 +24175,32 @@ mod tests {
         false
     }
 
+    /// [`in_child_expecting_refusal`] for a fault of Hermit's own: the child
+    /// must end with the internal-failure status and print `expected`.
+    fn in_child_expecting_internal_failure(name: &str, expected: &str) -> bool {
+        const CHILD: &str = "HERMIT_TEST_INTERNAL_FAILURE_CHILD";
+        let test = format!("{}::{name}", module_path!().split_once("::").unwrap().1);
+        if std::env::var(CHILD).as_deref() == Ok(test.as_str()) {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env(CHILD, &test)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(detcore_model::HERMIT_INTERNAL_FAILURE_EXIT),
+            "{test}: the child did not end as an internal failure\n{stderr}"
+        );
+        assert!(
+            stderr.contains(expected),
+            "{test}: missing {expected:?}\n{stderr}"
+        );
+        false
+    }
+
     /// Sends the DBT SIGKILL notice for process 3, from process 1, with a
     /// 20 ms fence valve. Process 3's thread is registered on the host as
     /// `victim`'s, when given, and otherwise only modelled.
@@ -21937,7 +24237,7 @@ mod tests {
         let rpc = state.receive_rpc(
             Tid::from_raw(root.as_raw()),
             (
-                crate::ThreadState::<()>::new(root, &config, ())
+                crate::ThreadState::<crate::SeededMode>::new(root, &config, ())
                     .thread_logical_time
                     .clone(),
                 MmId::initial(root),
@@ -22044,7 +24344,7 @@ mod tests {
         let rpc = state.receive_rpc(
             Tid::from_raw(sender.as_raw()),
             (
-                crate::ThreadState::<()>::new(sender, &config, ())
+                crate::ThreadState::<crate::SeededMode>::new(sender, &config, ())
                     .thread_logical_time
                     .clone(),
                 MmId::initial(sender),
@@ -22115,7 +24415,7 @@ mod tests {
                         },
                     );
                     sched.priorities.insert(tid, DEFAULT_PRIORITY);
-                    sched.sleep_futex_waiter(&tid, *futex, None, u32::MAX, None);
+                    sched.sleep_futex_waiter(&tid, *futex, None, u32::MAX, None, None);
                 }
             }
             {
@@ -22132,7 +24432,7 @@ mod tests {
                     .receive_rpc(
                         Tid::from_raw(victim.as_raw()),
                         (
-                            crate::ThreadState::<()>::new(victim, &config, ())
+                            crate::ThreadState::<crate::SeededMode>::new(victim, &config, ())
                                 .thread_logical_time
                                 .clone(),
                             MmId::initial(victim),
@@ -22173,7 +24473,7 @@ mod tests {
                         .receive_rpc(
                             Tid::from_raw(victim.as_raw()),
                             (
-                                crate::ThreadState::<()>::new(victim, &config, ())
+                                crate::ThreadState::<crate::SeededMode>::new(victim, &config, ())
                                     .thread_logical_time
                                     .clone(),
                                 MmId::initial(victim),
@@ -23150,7 +25450,10 @@ mod tests {
         if child_first {
             assert_eq!(
                 startup.as_mut().await,
-                (None, granted(GlobalResponse::StartNewThread(None, None)))
+                (
+                    None,
+                    granted(GlobalResponse::StartNewThread(None, None, None))
+                )
             );
         } else {
             assert_eq!(
@@ -23204,7 +25507,10 @@ mod tests {
         } else {
             assert_eq!(
                 startup.await,
-                (None, granted(GlobalResponse::StartNewThread(None, None)))
+                (
+                    None,
+                    granted(GlobalResponse::StartNewThread(None, None, None))
+                )
             );
         }
         let mut scheduler = state.sched.lock().unwrap();
@@ -23381,7 +25687,11 @@ mod tests {
             startup.await,
             (
                 None,
-                granted(GlobalResponse::StartNewThread(None, Some(first_slice)))
+                granted(GlobalResponse::StartNewThread(
+                    None,
+                    Some(first_slice),
+                    None
+                ))
             )
         );
         assert!(!state.sched.lock().unwrap().timeslices.contains_key(&child));
@@ -23418,7 +25728,7 @@ mod tests {
         assert!(config.max_timeslice.is_some());
         let length = LogicalTime::from_rcbs(83);
         let start = |first_slice: Option<LogicalTime>, past_global_first_execve: bool| {
-            let mut thread = crate::ThreadState::new(tid, &config, ());
+            let mut thread = crate::ThreadState::<crate::SeededMode>::new(tid, &config, ());
             thread.detpid = Some(process);
             thread.past_global_first_execve = past_global_first_execve;
             thread.last_grant_deadline = Some(Duration::from_nanos(1));
@@ -23431,7 +25741,7 @@ mod tests {
                 ppid: None,
                 private_memory: None,
             };
-            super::finish_thread_start(&config, &mut guest, None, first_slice);
+            super::finish_thread_start(&config, &mut guest, first_slice);
             guest.thread
         };
 
@@ -23485,7 +25795,7 @@ mod tests {
         );
         let length = LogicalTime::from_nanos(1_000);
         for first_slice in [Some(length), None] {
-            let mut thread = crate::ThreadState::new(tid, &config, ());
+            let mut thread = crate::ThreadState::<crate::SeededMode>::new(tid, &config, ());
             thread.detpid = Some(process);
             thread.past_global_first_execve = true;
             thread.last_grant_deadline = Some(Duration::from_nanos(1));
@@ -23500,7 +25810,7 @@ mod tests {
                 ppid: None,
                 private_memory: None,
             };
-            super::finish_thread_start(&config, &mut guest, None, first_slice);
+            super::finish_thread_start(&config, &mut guest, first_slice);
             let thread = &mut guest.thread;
             let initial_end = initial_time + length;
             assert_eq!(thread.thread_logical_time.as_nanos(), initial_time);
@@ -23569,7 +25879,7 @@ mod tests {
         for (first_slice, past_global_first_execve) in
             [(Some(length), true), (None, true), (Some(length), false)]
         {
-            let mut thread = crate::ThreadState::new(tid, &config, ());
+            let mut thread = crate::ThreadState::<crate::SeededMode>::new(tid, &config, ());
             thread.detpid = Some(process);
             thread.past_global_first_execve = past_global_first_execve;
             thread.last_grant_deadline = Some(Duration::from_nanos(1));
@@ -23585,7 +25895,7 @@ mod tests {
                 ppid: None,
                 private_memory: None,
             };
-            super::finish_thread_start(&config, &mut guest, None, first_slice);
+            super::finish_thread_start(&config, &mut guest, first_slice);
             let recorded = first_slice.is_some() && past_global_first_execve;
             let expected_end = if recorded {
                 initial_time + length
@@ -23618,7 +25928,7 @@ mod tests {
             rcb_target: 120,
             instructions: 6,
         };
-        let start = GlobalResponse::StartNewThread(None, Some(LogicalTime::from_rcbs(83)));
+        let start = GlobalResponse::StartNewThread(None, Some(LogicalTime::from_rcbs(83)), None);
         let wrapped = GlobalResponse::WithReplayInstructionOffset(offset, Box::new(start.clone()));
         let resume = GlobalResponse::ResumeExec(ResumeStatus::Normal, None);
         let wrapped_resume =
@@ -23629,8 +25939,10 @@ mod tests {
         assert!(!super::is_start_answer(&wrapped_resume));
 
         let config = Config::default();
-        let inactive = crate::ThreadState::new(DetTid::from_raw(3), &config, ());
-        let mut active = crate::ThreadState::new(DetTid::from_raw(3), &config, ());
+        let inactive =
+            crate::ThreadState::<crate::SeededMode>::new(DetTid::from_raw(3), &config, ());
+        let mut active =
+            crate::ThreadState::<crate::SeededMode>::new(DetTid::from_raw(3), &config, ());
         active
             .callback_history
             .install(crate::preemptions::callback_history::Startup::default());
@@ -23657,7 +25969,7 @@ mod tests {
     /// operation fails.
     struct CannedAnswerGuest<'a> {
         config: &'a Config,
-        thread: crate::ThreadState<()>,
+        thread: crate::ThreadState<crate::SeededMode>,
         answer: GlobalResponse,
         requests: Mutex<Vec<GlobalRequest>>,
     }
@@ -23698,11 +26010,11 @@ mod tests {
             panic!("a canned answer must not access guest memory")
         }
 
-        fn thread_state_mut(&mut self) -> &mut crate::ThreadState<()> {
+        fn thread_state_mut(&mut self) -> &mut crate::ThreadState<crate::SeededMode> {
             &mut self.thread
         }
 
-        fn thread_state(&self) -> &crate::ThreadState<()> {
+        fn thread_state(&self) -> &crate::ThreadState<crate::SeededMode> {
             &self.thread
         }
 
@@ -23760,7 +26072,7 @@ mod tests {
             rcb_target: 120,
             instructions: 6,
         };
-        let start = GlobalResponse::StartNewThread(None, Some(LogicalTime::from_rcbs(83)));
+        let start = GlobalResponse::StartNewThread(None, Some(LogicalTime::from_rcbs(83)), None);
         let wrapped = GlobalResponse::WithReplayInstructionOffset(offset, Box::new(start.clone()));
         let config = Config {
             sequentialize_threads: true,
@@ -23774,7 +26086,7 @@ mod tests {
             (&start, false),
             (&wrapped, false),
         ] {
-            let mut thread = crate::ThreadState::new(tid, &config, ());
+            let mut thread = crate::ThreadState::<crate::SeededMode>::new(tid, &config, ());
             thread.detpid = Some(process);
             if active {
                 thread
@@ -23902,7 +26214,10 @@ mod tests {
         assert_eq!(first.tid, child);
         assert_eq!(
             startup.await,
-            (None, granted(GlobalResponse::StartNewThread(None, None)))
+            (
+                None,
+                granted(GlobalResponse::StartNewThread(None, None, None))
+            )
         );
         assert_eq!(state.global_time.lock().unwrap().as_nanos(), before_child);
     }
@@ -24016,7 +26331,10 @@ mod tests {
         assert_eq!(first.tid, child);
         assert_eq!(
             startup.await,
-            (None, granted(GlobalResponse::StartNewThread(None, None)))
+            (
+                None,
+                granted(GlobalResponse::StartNewThread(None, None, None))
+            )
         );
     }
 
@@ -24077,7 +26395,10 @@ mod tests {
         assert_eq!(first.tid, child);
         assert_eq!(
             startup.await,
-            (None, granted(GlobalResponse::StartNewThread(None, None)))
+            (
+                None,
+                granted(GlobalResponse::StartNewThread(None, None, None))
+            )
         );
     }
 
@@ -24128,7 +26449,10 @@ mod tests {
         assert_eq!(first.tid, child);
         assert_eq!(
             startup.await,
-            (None, granted(GlobalResponse::StartNewThread(None, None)))
+            (
+                None,
+                granted(GlobalResponse::StartNewThread(None, None, None))
+            )
         );
     }
 
@@ -24180,7 +26504,10 @@ mod tests {
         assert_eq!(first_turn.tid, child);
         assert_eq!(
             first_start.await,
-            (None, granted(GlobalResponse::StartNewThread(None, None)))
+            (
+                None,
+                granted(GlobalResponse::StartNewThread(None, None, None))
+            )
         );
         first_holder.advance_to(first_holder.as_nanos() + LogicalTime::from_nanos(500));
         let deregistered = state
@@ -24259,7 +26586,10 @@ mod tests {
         assert_eq!(second_turn.tid, child);
         assert_eq!(
             startup.await,
-            (None, granted(GlobalResponse::StartNewThread(None, None)))
+            (
+                None,
+                granted(GlobalResponse::StartNewThread(None, None, None))
+            )
         );
     }
 
@@ -24514,7 +26844,10 @@ mod tests {
         assert_eq!(first.tid, leader);
         assert_eq!(
             startup.await,
-            (None, granted(GlobalResponse::StartNewThread(None, None)))
+            (
+                None,
+                granted(GlobalResponse::StartNewThread(None, None, None))
+            )
         );
         assert_eq!(state.global_time.lock().unwrap().as_nanos(), total);
 
@@ -24685,7 +27018,7 @@ mod tests {
             start_response,
             (
                 Some(thread_before),
-                GlobalResponse::StartNewThread(None, None)
+                GlobalResponse::StartNewThread(None, None, None)
             )
         );
 
@@ -24720,7 +27053,7 @@ mod tests {
             .add_child(waiter, waiter, true);
         install_test_registration(state, waiter, Ivar::new());
         let mut scheduler = state.sched.lock().unwrap();
-        scheduler.sleep_futex_waiter(&waiter, futex, None, u32::MAX, None);
+        scheduler.sleep_futex_waiter(&waiter, futex, None, u32::MAX, None, None);
         assert!(scheduler.run_queue.remove_tid(waiter));
         waiter
     }
@@ -25161,7 +27494,7 @@ mod tests {
             start_response,
             (
                 Some(worker_clock.as_nanos()),
-                granted(GlobalResponse::StartNewThread(None, None))
+                granted(GlobalResponse::StartNewThread(None, None, None))
             )
         );
         {
@@ -25287,10 +27620,10 @@ mod tests {
         fn memory(&self) -> Self::Memory {
             self.inner.memory()
         }
-        fn thread_state_mut(&mut self) -> &mut crate::ThreadState<()> {
+        fn thread_state_mut(&mut self) -> &mut crate::ThreadState<crate::SeededMode> {
             &mut self.inner.thread
         }
-        fn thread_state(&self) -> &crate::ThreadState<()> {
+        fn thread_state(&self) -> &crate::ThreadState<crate::SeededMode> {
             &self.inner.thread
         }
         async fn regs(&mut self) -> libc::user_regs_struct {
@@ -25554,7 +27887,7 @@ mod tests {
         assert!(!super::registers_own_image(root, &vfork));
         assert!(super::registers_own_image(DetTid::from_raw(17), &vfork));
 
-        let mut thread = crate::ThreadState::new(root, &Config::default(), ());
+        let mut thread = crate::ThreadState::<crate::SeededMode>::new(root, &Config::default(), ());
         let owner = crate::slice_boundary::lifecycle::Registry::default()
             .fresh(root, thread.mm_id)
             .unwrap();
@@ -25962,9 +28295,27 @@ mod tests {
         let t = LogicalTime::from_nanos;
         let [periodic, disarmed, silent] = {
             let mut timers = guest.thread.posix_timers.lock().unwrap();
-            let periodic = timers.create(Some(libc::SIGUSR2), None, None, None);
-            let disarmed = timers.create(Some(libc::SIGALRM), None, None, None);
-            let silent = timers.create(None, None, None, None);
+            let periodic = timers.create(
+                Some(libc::SIGUSR2),
+                None,
+                None,
+                None,
+                crate::tool_local::PosixTimerClock::Monotonic,
+            );
+            let disarmed = timers.create(
+                Some(libc::SIGALRM),
+                None,
+                None,
+                None,
+                crate::tool_local::PosixTimerClock::Monotonic,
+            );
+            let silent = timers.create(
+                None,
+                None,
+                None,
+                None,
+                crate::tool_local::PosixTimerClock::Monotonic,
+            );
             timers.settime(periodic, 50, Some(t(100)), t(0));
             timers.settime(silent, 0, Some(t(200)), t(0));
             [periodic, disarmed, silent]
@@ -25997,7 +28348,13 @@ mod tests {
             }
         }
         let mut timers = guest.thread.posix_timers.lock().unwrap();
-        let new = timers.create(Some(libc::SIGUSR1), None, None, None);
+        let new = timers.create(
+            Some(libc::SIGUSR1),
+            None,
+            None,
+            None,
+            crate::tool_local::PosixTimerClock::Monotonic,
+        );
         assert_eq!(new, 3);
         assert_eq!(timers.settime(new, 0, Some(t(300)), t(10)), Some((0, 0)));
         assert_eq!(timers.gettime(new, t(20)), Some((280, 0)));
@@ -26361,6 +28718,7 @@ mod tests {
                 deadline,
                 LogicalTime::ZERO,
                 Signal::SIGALRM,
+                None,
             );
             sched.register_posix_timer(
                 detpid,
@@ -26369,6 +28727,7 @@ mod tests {
                 Some(deadline),
                 deadline,
                 Signal::SIGUSR2.into(),
+                None,
             );
         }
         let before: Vec<_> = state
@@ -26752,7 +29111,7 @@ mod tests {
                     dettid,
                     mm: MmId::initial(detpid),
                 },
-                FutexAction::WaitRequest(None, None),
+                FutexAction::WaitRequest(None, None, None),
                 FutexID::private(MmId::initial(detpid), 0x1000),
                 0,
                 u32::MAX,
@@ -26819,7 +29178,7 @@ mod tests {
                     dettid: detpid,
                     mm: MmId::initial(detpid),
                 },
-                FutexAction::WaitRequest(None, None),
+                FutexAction::WaitRequest(None, None, None),
                 futex,
                 child.as_raw(),
                 u32::MAX,
@@ -27309,6 +29668,7 @@ mod tests {
                 LogicalTime::from_nanos(10),
                 LogicalTime::ZERO,
                 SigWrapper::from(Signal::SIGALRM),
+                None,
             )
             .await;
         assert_eq!(alarm, SchedulerRpcResult::ThreadExited);
@@ -27329,6 +29689,7 @@ mod tests {
                     value: 1,
                     deleted: false,
                 },
+                None,
             )
             .await;
         assert_eq!(posix, SchedulerRpcResult::ThreadExited);
@@ -27346,7 +29707,7 @@ mod tests {
                 MmId::initial(dettid),
                 GlobalRequest::FutexAction(
                     dettid,
-                    FutexAction::WaitRequest(None, None),
+                    FutexAction::WaitRequest(None, None, None),
                     FutexID::private(MmId::initial(detpid), 0x1000),
                     0,
                     u32::MAX,
@@ -27436,7 +29797,15 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "run-token guard serializes registry tests; held deliberately across await points under test"
+    )]
     async fn abnormal_cleanup_cancels_an_unstarted_scheduler() {
+        // `initialize(_, true)` publishes the process-wide run token:
+        // serialize it with the capture tests' setters (same lock), so a
+        // parallel registration cannot be stamped with this token.
+        let _run_token_guard = run_token_test_guard();
         let config = Config {
             sequentialize_threads: true,
             ..Config::default()
@@ -27456,7 +29825,14 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "run-token guard serializes registry tests; held deliberately across await points under test"
+    )]
     async fn abnormal_cleanup_cancels_a_registered_scheduler() {
+        // See `abnormal_cleanup_cancels_an_unstarted_scheduler`: the
+        // initializer's token publication takes the same test lock.
+        let _run_token_guard = run_token_test_guard();
         let config = Config {
             sequentialize_threads: true,
             ..Config::default()
@@ -27599,17 +29975,17 @@ mod tests {
         let seen = super::ObservedMtime::Unobserved;
         let raw = RawInode::new(2049, 12);
         let mut pool = super::InodePool::new();
-        let (number, _) = pool.add_sighted_inode(raw, seen, t, Name);
+        let (number, _, _) = pool.add_sighted_inode(raw, seen, t, Name);
         pool.retire(raw);
         assert_eq!(pool.add_sighted_inode(raw, seen, t, Descriptor).0, number);
-        let written = LogicalTime::from_nanos(7_000);
+        let written = FileTime::from_logical(LogicalTime::from_nanos(7_000));
         pool.set_mtime(raw, written);
         assert_eq!(
             pool.add_sighted_inode(raw, seen, t, Descriptor),
-            (number, written),
+            (number, written, FileTime::from_logical(t)),
             "a write through the descriptor reached the retired file"
         );
-        let (reused, _) = pool.add_sighted_inode(raw, seen, t, Name);
+        let (reused, _, _) = pool.add_sighted_inode(raw, seen, t, Name);
         assert_ne!(reused, number, "a name of a retired inode is another file");
         assert_eq!(
             pool.add_sighted_inode(raw, seen, t, Descriptor).0,
@@ -27618,8 +29994,151 @@ mod tests {
         );
         // Without a retire, a name finds the live mapping, as before.
         let other = RawInode::new(2049, 99);
-        let (live, _) = pool.add_sighted_inode(other, seen, t, Descriptor);
+        let (live, _, _) = pool.add_sighted_inode(other, seen, t, Descriptor);
         assert_eq!(pool.add_sighted_inode(other, seen, t, Name).0, live);
+    }
+
+    // Virtual-atime pool cases, mirroring the pending-mtime cases above name
+    // for name: a pending atime is taken by the first numbering, setting one
+    // does not number the file, it stays with its file after the last name
+    // goes, and atime and mtime are set independently.
+
+    /// The canonical test epoch as a `LogicalTime` (2026-01-01T00:00:00Z).
+    fn atime_epoch() -> LogicalTime {
+        LogicalTime::from_secs(1_767_225_600)
+    }
+
+    /// Mirror of the pending-mtime invariant: an atime set before anything
+    /// numbers the file is taken by its first numbering request, and an
+    /// unresolved atime reads as the epoch.
+    #[test]
+    fn a_pending_atime_is_taken_by_the_first_numbering() {
+        use super::InodeSighting::Descriptor;
+        use crate::types::RawInode;
+
+        let epoch = atime_epoch();
+        let unset = FileTime::from_logical(epoch);
+        let seen = super::ObservedMtime::Unobserved;
+        let raw = RawInode::new(2049, 12);
+        let set = FileTime::from_logical(LogicalTime::from_secs(10));
+
+        let mut pool = super::InodePool::new();
+        pool.set_atime(raw, set);
+        let (number, _mtime, atime) = pool.add_sighted_inode(raw, seen, epoch, Descriptor);
+        assert_eq!(atime, set, "first numbering must take the pending atime");
+        // Stable afterwards: later sightings report the same value.
+        assert_eq!(
+            pool.add_sighted_inode(raw, seen, epoch, Descriptor),
+            (number, unset, set)
+        );
+
+        // Without a set, the same sighting reports the epoch for both times.
+        let mut pool = super::InodePool::new();
+        let (_number, mtime, atime) = pool.add_sighted_inode(raw, seen, epoch, Descriptor);
+        assert_eq!((mtime, atime), (unset, unset));
+    }
+
+    /// Setting an atime must not number the file (same rule as `set_mtime`,
+    /// tool_global.rs:736-742): whether the set reaches the pool depends on
+    /// host state, so it must not consume a counter value.
+    #[test]
+    fn an_atime_update_does_not_number_files() {
+        use super::InodeSighting::Descriptor;
+        use crate::types::RawInode;
+
+        let epoch = atime_epoch();
+        let seen = super::ObservedMtime::Unobserved;
+        let raw = RawInode::new(2049, 12);
+
+        let mut with_set = super::InodePool::new();
+        with_set.set_atime(raw, FileTime::from_logical(LogicalTime::from_secs(10)));
+        let numbered_after_set = with_set.add_sighted_inode(raw, seen, epoch, Descriptor).0;
+
+        let mut without_set = super::InodePool::new();
+        let numbered_directly = without_set
+            .add_sighted_inode(raw, seen, epoch, Descriptor)
+            .0;
+
+        assert_eq!(
+            numbered_after_set, numbered_directly,
+            "a pending atime must not shift the minted inode"
+        );
+    }
+
+    /// Mirror of `a_pending_mtime_stays_with_its_file_after_the_last_name_goes`
+    /// (tool_global.rs:26549 at slot HEAD) for atime: the pending value stays
+    /// with its file through retirement, is reachable by descriptor, and never
+    /// leaks into the next file the host gives the inode.
+    #[test]
+    fn a_pending_atime_stays_with_its_file_after_the_last_name_goes() {
+        use super::InodeSighting::Descriptor;
+        use super::InodeSighting::Name;
+        use crate::types::RawInode;
+
+        let epoch = atime_epoch();
+        let unset = FileTime::from_logical(epoch);
+        let seen = super::ObservedMtime::Unobserved;
+        let old = RawInode::new(2049, 12);
+        let fresh = RawInode::new(2049, 13);
+        let written = FileTime::from_logical(LogicalTime::from_secs(10));
+
+        let next_file = |new: RawInode, opened: bool| {
+            let mut pool = super::InodePool::new();
+            pool.set_atime(old, written);
+            pool.retire(old);
+            if opened {
+                pool.forget_retired(new);
+            }
+            pool.add_sighted_inode(new, seen, epoch, Name)
+        };
+        for opened in [true, false] {
+            assert_eq!(
+                next_file(old, opened),
+                next_file(fresh, opened),
+                "opened={opened}: the reused inode inherited the removed file's atime"
+            );
+        }
+
+        // Through a remaining descriptor the removed file keeps its atime, and
+        // a later set through that descriptor still reaches it.
+        let mut pool = super::InodePool::new();
+        pool.set_atime(old, written);
+        pool.retire(old);
+        let (number, _mtime, atime) = pool.add_sighted_inode(old, seen, epoch, Descriptor);
+        assert_eq!(atime, written);
+        let rewritten = FileTime::from_logical(LogicalTime::from_secs(11));
+        pool.set_atime(old, rewritten);
+        assert_eq!(
+            pool.add_sighted_inode(old, seen, epoch, Descriptor),
+            (number, unset, rewritten)
+        );
+        // Numbered as retired: a name is another file, with no atime.
+        let (other, _mtime, atime) = pool.add_sighted_inode(old, seen, epoch, Name);
+        assert_ne!(other, number);
+        assert_eq!(atime, unset);
+    }
+
+    /// Atime and mtime are independent fields: setting one never moves the
+    /// other (the pool-level form of the per-field UTIME_OMIT rule).
+    #[test]
+    fn atime_and_mtime_are_set_independently() {
+        use super::InodeSighting::Descriptor;
+        use crate::types::RawInode;
+
+        let epoch = atime_epoch();
+        let seen = super::ObservedMtime::Unobserved;
+        let raw = RawInode::new(2049, 12);
+        let twenty = FileTime::from_logical(LogicalTime::from_secs(20));
+        let ten = FileTime::from_logical(LogicalTime::from_secs(10));
+
+        let mut pool = super::InodePool::new();
+        pool.set_mtime(raw, twenty);
+        let (_n, mtime, atime) = pool.add_sighted_inode(raw, seen, epoch, Descriptor);
+        assert_eq!((mtime, atime), (twenty, FileTime::from_logical(epoch)));
+
+        pool.set_atime(raw, ten);
+        let (_n, mtime, atime) = pool.add_sighted_inode(raw, seen, epoch, Descriptor);
+        assert_eq!((mtime, atime), (twenty, ten));
     }
 
     /// A write's mtime update can reach a file before anything numbers it
@@ -27637,7 +30156,7 @@ mod tests {
         let seen = super::ObservedMtime::Unobserved;
         let old = RawInode::new(2049, 12);
         let fresh = RawInode::new(2049, 13);
-        let written = LogicalTime::from_nanos(7_000);
+        let written = FileTime::from_logical(LogicalTime::from_nanos(7_000));
         // The next file is created by an open, or first seen in a listing.
         let next_file = |new: RawInode, opened: bool| {
             let mut pool = super::InodePool::new();
@@ -27661,16 +30180,16 @@ mod tests {
         let mut pool = super::InodePool::new();
         pool.set_mtime(old, written);
         pool.retire(old);
-        let (number, mtime) = pool.add_sighted_inode(old, seen, t, Descriptor);
+        let (number, mtime, _) = pool.add_sighted_inode(old, seen, t, Descriptor);
         assert_eq!(mtime, written);
-        let rewritten = LogicalTime::from_nanos(9_000);
+        let rewritten = FileTime::from_logical(LogicalTime::from_nanos(9_000));
         pool.set_mtime(old, rewritten);
         assert_eq!(
             pool.add_sighted_inode(old, seen, t, Descriptor),
-            (number, rewritten)
+            (number, rewritten, FileTime::from_logical(t))
         );
         // It was numbered as retired: a name is another file.
-        let (other, _) = pool.add_sighted_inode(old, seen, t, Name);
+        let (other, _, _) = pool.add_sighted_inode(old, seen, t, Name);
         assert_ne!(other, number);
     }
 
@@ -27691,7 +30210,7 @@ mod tests {
         let seen = super::ObservedMtime::Unobserved;
         let raw = RawInode::new(2049, 12);
         let mut pool = super::InodePool::new();
-        let (number, _) = pool.add_sighted_inode(raw, seen, t, Name);
+        let (number, _, _) = pool.add_sighted_inode(raw, seen, t, Name);
         let before = pool.retirements;
         pool.retire(raw);
         assert_eq!(
@@ -27700,7 +30219,7 @@ mod tests {
         );
         assert_eq!(pool.add_sighted_inode(raw, seen, t, Descriptor).0, number);
         let after = pool.retirements;
-        let (reused, _) = pool.add_sighted_inode(raw, seen, t, Listed(after));
+        let (reused, _, _) = pool.add_sighted_inode(raw, seen, t, Listed(after));
         assert_ne!(
             reused, number,
             "a snapshot taken after the retirement shows a new file"
@@ -27778,16 +30297,19 @@ mod tests {
         let fresh = RawInode::new(2049, 13);
         let cached = |g: RawInode| {
             let mut pool = super::InodePool::new();
-            pool.set_mtime(f, LogicalTime::from_nanos(1_000));
+            pool.set_mtime(f, FileTime::from_logical(LogicalTime::from_nanos(1_000)));
             let snapshot = pool.retirements;
             pool.retire(f);
-            pool.set_mtime(f, LogicalTime::from_nanos(2_000));
+            pool.set_mtime(f, FileTime::from_logical(LogicalTime::from_nanos(2_000)));
             pool.forget_retired(g);
             pool.add_sighted_inode(g, seen, t, Name);
             pool.add_sighted_inode(f, seen, t, Listed(snapshot))
         };
         assert_eq!(cached(f), cached(fresh));
-        assert_eq!(cached(f).1, LogicalTime::from_nanos(2_000));
+        assert_eq!(
+            cached(f).1,
+            FileTime::from_logical(LogicalTime::from_nanos(2_000))
+        );
     }
 
     /// Ordinary churn reuses one host inode many times. A snapshot lookup
@@ -27943,7 +30465,7 @@ mod tests {
         use crate::types::RawInode;
 
         let epoch = LogicalTime::from_nanos(0);
-        let set = LogicalTime::from_nanos(5_000_000_000);
+        let set = FileTime::from_logical(LogicalTime::from_nanos(5_000_000_000));
         let seen = super::ObservedMtime::Unobserved;
         let touched = RawInode::new(2049, 77);
         let later_files = |pool: &mut super::InodePool| -> Vec<DetInode> {
@@ -28790,15 +31312,13 @@ mod tests {
         let sysfs = crate::types::RawInode::new(23, 76_927);
         let rootfs = crate::types::RawInode::new(33, 76_927);
 
+        let one = FileTime::from_logical(LogicalTime::from_secs(1));
         let (on_sysfs, sysfs_mtime) = pool.add_inode(sysfs, ObservedMtime::HostSpecific, epoch);
-        let (on_rootfs, rootfs_mtime) = pool.add_inode(
-            rootfs,
-            ObservedMtime::Canonical(LogicalTime::from_secs(1)),
-            epoch,
-        );
+        let (on_rootfs, rootfs_mtime) =
+            pool.add_inode(rootfs, ObservedMtime::Canonical(one), epoch);
         assert_ne!(on_sysfs, on_rootfs, "different files, different det inodes");
-        assert_eq!(sysfs_mtime, epoch);
-        assert_eq!(rootfs_mtime, LogicalTime::from_secs(1), "its own mtime");
+        assert_eq!(sysfs_mtime, FileTime::from_logical(epoch));
+        assert_eq!(rootfs_mtime, one, "its own mtime");
         assert_eq!(
             pool.add_inode(sysfs, ObservedMtime::Unobserved, epoch).0,
             on_sysfs
@@ -28929,7 +31449,7 @@ mod tests {
         use crate::procfs_inode::path_inode;
 
         let t = LogicalTime::from_nanos(0);
-        let written = LogicalTime::from_secs(7);
+        let written = FileTime::from_logical(LogicalTime::from_secs(7));
         let seen = super::ObservedMtime::Unobserved;
         let device = libc::makedev(0, 23);
         let host = |ino| crate::types::RawInode::new(device, ino);
@@ -29062,6 +31582,20 @@ mod tests {
         );
     }
 
+    /// A rendered file keeps the atime a guest set beside its mtime, each
+    /// field independent of the other.
+    #[test]
+    fn a_rendered_atime_is_kept_with_its_mtime() {
+        use crate::procfs::listing::RenderedFileChange;
+        let mut pool = super::InodePool::new();
+        let set = pool.rendered_file_state(5, RenderedFileChange::Atime(10, 5));
+        assert_eq!(set.atime, Some((10, 5)));
+        assert_eq!(set.mtime, None);
+        let set = pool.rendered_file_state(5, RenderedFileChange::Mtime(20, 6));
+        assert_eq!((set.atime, set.mtime), (Some((10, 5)), Some((20, 6))));
+        assert_eq!(pool.rendered_file_state(5, RenderedFileChange::Read), set);
+    }
+
     /// A directory snapshot returns its entries after it was taken, and a
     /// task it lists can exit, and a new thread take its ID, in between. The
     /// entry still names the task the snapshot listed: an entry of the old
@@ -29114,11 +31648,11 @@ mod tests {
 
         assert_eq!(
             ObservedMtime::from_host_mtime(1, 0),
-            ObservedMtime::Canonical(LogicalTime::from_secs(1))
+            ObservedMtime::Canonical(FileTime { sec: 1, nsec: 0 })
         );
         assert_eq!(
             ObservedMtime::from_host_mtime(0, 0),
-            ObservedMtime::Canonical(LogicalTime::from_secs(0))
+            ObservedMtime::Canonical(FileTime { sec: 0, nsec: 0 })
         );
         for (secs, nanos) in [(1, 5), (0, 1), (2, 0), (-1, 0), (1_600_000_000, 0)] {
             assert_eq!(
@@ -29136,7 +31670,9 @@ mod tests {
         use super::ObservedMtime;
 
         let epoch = LogicalTime::from_secs(1_798_761_600);
-        let canonical = ObservedMtime::Canonical(LogicalTime::from_secs(1));
+        let epoch_time = FileTime::from_logical(epoch);
+        let one = FileTime::from_logical(LogicalTime::from_secs(1));
+        let canonical = ObservedMtime::Canonical(one);
         let mut pool = super::InodePool::new();
 
         // An ordinary file reports the epoch.
@@ -29145,10 +31681,10 @@ mod tests {
             ObservedMtime::HostSpecific,
             epoch,
         );
-        assert_eq!(mtime, epoch);
+        assert_eq!(mtime, epoch_time);
         // A canonical file keeps its mtime.
         let (_, mtime) = pool.add_inode(crate::types::RawInode::new(1, 11), canonical, epoch);
-        assert_eq!(mtime, LogicalTime::from_secs(1));
+        assert_eq!(mtime, one);
 
         // A read or getdents mints the inode first; the later stat decides.
         let (_, mtime) = pool.add_inode(
@@ -29156,19 +31692,196 @@ mod tests {
             ObservedMtime::Unobserved,
             epoch,
         );
-        assert_eq!(mtime, epoch, "an unresolved mtime reads as the epoch");
+        assert_eq!(mtime, epoch_time, "an unresolved mtime reads as the epoch");
         let (_, mtime) = pool.add_inode(crate::types::RawInode::new(1, 12), canonical, epoch);
-        assert_eq!(mtime, LogicalTime::from_secs(1));
+        assert_eq!(mtime, one);
 
         // Once resolved, a later observation does not change it.
         let (_, mtime) = pool.add_inode(crate::types::RawInode::new(1, 10), canonical, epoch);
-        assert_eq!(mtime, epoch);
+        assert_eq!(mtime, epoch_time);
         let (_, mtime) = pool.add_inode(
             crate::types::RawInode::new(1, 11),
             ObservedMtime::HostSpecific,
             epoch,
         );
-        assert_eq!(mtime, LogicalTime::from_secs(1));
+        assert_eq!(mtime, one);
+    }
+
+    /// A logical time reads as a file time at its full nanosecond precision:
+    /// whole seconds and the nanoseconds after them, nothing rounded.
+    #[test]
+    fn a_file_time_from_a_logical_time_keeps_every_nanosecond() {
+        assert_eq!(
+            FileTime::from_logical(LogicalTime::from_nanos(1_234_567_891)),
+            FileTime {
+                sec: 1,
+                nsec: 234_567_891,
+            }
+        );
+        assert_eq!(
+            FileTime::from_logical(LogicalTime::ZERO),
+            FileTime { sec: 0, nsec: 0 }
+        );
+        // The clock's largest value, 18_446_744_073.709_551_615 s, fits.
+        assert_eq!(
+            FileTime::from_logical(LogicalTime::MAX),
+            FileTime {
+                sec: 18_446_744_073,
+                nsec: 709_551_615,
+            }
+        );
+    }
+
+    /// A stored time is kept as the kernel stored it, before 1970 or past
+    /// the logical clock's range, and only a nanosecond part outside one
+    /// second is refused.
+    #[test]
+    fn a_stored_file_time_keeps_its_signed_seconds() {
+        assert_eq!(
+            FileTime::from_stored(-1, 500_000_000),
+            Some(FileTime {
+                sec: -1,
+                nsec: 500_000_000,
+            })
+        );
+        assert_eq!(
+            FileTime::from_stored(20_000_000_000, 123),
+            Some(FileTime {
+                sec: 20_000_000_000,
+                nsec: 123,
+            })
+        );
+        assert_eq!(
+            FileTime::from_stored(i64::MIN, 999_999_999),
+            Some(FileTime {
+                sec: i64::MIN,
+                nsec: 999_999_999,
+            })
+        );
+        for nsec in [-1, 1_000_000_000, i64::from(u32::MAX) + 1] {
+            assert_eq!(
+                FileTime::from_stored(0, nsec),
+                None,
+                "{nsec} is not a stored nanosecond part"
+            );
+        }
+        let stat_time: reverie::syscalls::Timespec = FileTime {
+            sec: -1,
+            nsec: 500_000_000,
+        }
+        .into();
+        assert_eq!(
+            stat_time,
+            reverie::syscalls::Timespec {
+                tv_sec: -1,
+                tv_nsec: 500_000_000,
+            }
+        );
+    }
+
+    /// An explicit stored time before 1970 or past the logical clock's range
+    /// is set on a file and read back exactly, each field independent of the
+    /// other: setting the atime leaves the mtime as it was, and the reverse.
+    #[test]
+    fn explicit_stored_times_are_kept_exactly() {
+        use super::InodeSighting::Descriptor;
+        use crate::types::RawInode;
+
+        let epoch = atime_epoch();
+        let unset = FileTime::from_logical(epoch);
+        let seen = super::ObservedMtime::Unobserved;
+        let before_1970 = FileTime::from_stored(-1, 500_000_000).expect("a stored time");
+        let far_future = FileTime::from_stored(20_000_000_000, 123).expect("a stored time");
+
+        // The atime is set, the mtime omitted.
+        let raw = RawInode::new(2049, 12);
+        let mut pool = super::InodePool::new();
+        pool.set_times(raw, Some(before_1970), None);
+        let (number, mtime, atime) = pool.add_sighted_inode(raw, seen, epoch, Descriptor);
+        assert_eq!(
+            (mtime, atime),
+            (unset, before_1970),
+            "a pending pre-1970 atime"
+        );
+        pool.set_times(raw, Some(far_future), None);
+        assert_eq!(
+            pool.add_sighted_inode(raw, seen, epoch, Descriptor),
+            (number, unset, far_future),
+            "a far-future atime is not saturated"
+        );
+
+        // The mtime is set, the atime omitted.
+        let raw = RawInode::new(2049, 13);
+        let mut pool = super::InodePool::new();
+        pool.set_times(raw, None, Some(before_1970));
+        let (number, mtime, atime) = pool.add_sighted_inode(raw, seen, epoch, Descriptor);
+        assert_eq!(
+            (mtime, atime),
+            (before_1970, unset),
+            "a pending pre-1970 mtime"
+        );
+        pool.set_times(raw, None, Some(far_future));
+        assert_eq!(
+            pool.add_sighted_inode(raw, seen, epoch, Descriptor),
+            (number, far_future, unset),
+            "a far-future mtime is not saturated"
+        );
+    }
+
+    /// A `SetFileTimes` request reads the now at most once, and only for a
+    /// `Now` field, and both fields of a UTIME_NOW pair take that one
+    /// reading, even from a clock whose every reading differs, as the host
+    /// clock's do without virtual time. Explicit and omitted fields are kept.
+    #[test]
+    fn a_utime_now_pair_takes_one_reading_of_the_now() {
+        use std::cell::Cell;
+
+        use super::FileTimeUpdate::Explicit;
+        use super::FileTimeUpdate::Now;
+        use super::resolve_file_times;
+
+        // A clock one nanosecond later on every reading, counting them.
+        let readings = Cell::new(0u32);
+        let clock = || {
+            readings.set(readings.get() + 1);
+            FileTime {
+                sec: 1_700_000_000,
+                nsec: readings.get(),
+            }
+        };
+        let first = FileTime {
+            sec: 1_700_000_000,
+            nsec: 1,
+        };
+        let set = FileTime::from_stored(-1, 500_000_000).expect("a stored time");
+
+        assert_eq!(
+            resolve_file_times(Some(Now), Some(Now), clock),
+            (Some(first), Some(first)),
+            "both fields take the first reading"
+        );
+        assert_eq!(readings.get(), 1, "one reading for the pair");
+
+        readings.set(0);
+        assert_eq!(
+            resolve_file_times(Some(Now), Some(Explicit(set)), clock),
+            (Some(first), Some(set))
+        );
+        assert_eq!(readings.get(), 1);
+
+        readings.set(0);
+        assert_eq!(
+            resolve_file_times(None, Some(Now), clock),
+            (None, Some(first))
+        );
+        assert_eq!(readings.get(), 1);
+
+        readings.set(0);
+        assert_eq!(
+            resolve_file_times(Some(Explicit(set)), None, clock),
+            (Some(set), None)
+        );
+        assert_eq!(readings.get(), 0, "no reading without a Now field");
     }
     include!("tool_global/callback_history_tests.rs");
 }
@@ -29309,7 +32022,7 @@ mod robust_exit_clock_tests {
             let reader = DetTid::from_raw(3);
             let sender = DetTid::from_raw(5);
             let tool: Detcore = Detcore::new(Tid::from_raw(sender.as_raw()), &config);
-            let mut thread = ThreadState::new(sender, &config, ());
+            let mut thread = ThreadState::<crate::SeededMode>::new(sender, &config, ());
             thread.detpid = Some(sender);
             thread.passed_descriptors_out_unreported = exported;
             {
@@ -29432,7 +32145,7 @@ mod robust_exit_clock_tests {
     struct Fixture {
         state: GlobalState,
         tool: Detcore,
-        owners: [ThreadState<()>; 2],
+        owners: [ThreadState<crate::SeededMode>; 2],
         initial_clocks: [DetTime; 2],
         waiters: [DetTid; 2],
         peer: DetTid,
@@ -29461,7 +32174,7 @@ mod robust_exit_clock_tests {
             let waiters = [DetTid::from_raw(21), DetTid::from_raw(23)];
             let peer = DetTid::from_raw(25);
             let mm = MmId::initial(leader);
-            let mut first = ThreadState::new(leader, &config, ());
+            let mut first = ThreadState::<crate::SeededMode>::new(leader, &config, ());
             first.detpid = Some(leader);
             let mut second = first.clone();
             second.dettid = worker;
@@ -29541,7 +32254,7 @@ mod robust_exit_clock_tests {
                 sched.runqueue_push_back(peer);
                 sched.next_turns[&peer].req.put(Ok(Resources::new(peer)));
                 for (waiter, futex) in waiters.into_iter().zip(futexes) {
-                    sched.sleep_futex_waiter(&waiter, futex, None, u32::MAX, None);
+                    sched.sleep_futex_waiter(&waiter, futex, None, u32::MAX, None, None);
                 }
             }
             {
@@ -29594,7 +32307,7 @@ mod robust_exit_clock_tests {
             self.exit_thread(self.owners[index].clone(), status).await;
         }
 
-        async fn exit_thread(&self, thread: ThreadState<()>, status: ExitStatus) {
+        async fn exit_thread(&self, thread: ThreadState<crate::SeededMode>, status: ExitStatus) {
             let rpc = ExitRpc {
                 state: &self.state,
                 sender: thread.dettid,
@@ -30139,6 +32852,602 @@ mod replay_departure_tests {
                 panic!("a legacy recording writes a legacy record");
             };
             assert_eq!(written.replay_departed_at(), marker);
+        }
+    }
+}
+
+#[cfg(test)]
+mod foreign_capture_tests {
+    use super::*;
+    use crate::fd::FdType;
+    use crate::tool_local::FileMetadata;
+
+    fn table_with_fd(owner: DetTid, fd: RawFd) -> std::sync::Arc<Mutex<FileMetadata>> {
+        let thread = crate::ThreadState::<crate::SeededMode>::new(owner, &Config::default(), ());
+        thread
+            .add_fd(fd, nix::fcntl::OFlag::empty(), FdType::Regular, None)
+            .expect("source should be inserted");
+        std::sync::Arc::clone(&thread.file_metadata)
+    }
+
+    fn capture_errno(state: &GlobalState, target: DetPid, targetfd: RawFd) -> i32 {
+        match state.capture_foreign_fd(target, targetfd).1 {
+            GlobalResponse::CaptureForeignFd(Err(raw)) => raw,
+            other => panic!("expected an errno capture answer, got {other:?}"),
+        }
+    }
+
+    /// The running coordinator decision: a live held table answers
+    /// before a registered in-process table. The in-process table holds
+    /// no such descriptor, so consulting it first would answer `EBADF`.
+    #[test]
+    fn coordinator_capture_prefers_a_held_table_on_the_real_path() {
+        let owner = DetTid::from_raw(8101);
+        let target = DetPid::from_raw(8101);
+        let state = GlobalState::for_tests(&Config::default());
+        let held = table_with_fd(owner, 3);
+        state
+            .held_tables
+            .lock()
+            .unwrap()
+            .insert(owner, std::sync::Arc::downgrade(&held));
+        let empty_thread =
+            crate::ThreadState::<crate::SeededMode>::new(owner, &Config::default(), ());
+        let empty = std::sync::Arc::clone(&empty_thread.file_metadata);
+        register_table_in_process(owner, &empty);
+        let answer = state.capture_foreign_fd(target, 3);
+        deregister_table_in_process(owner);
+        match answer.1 {
+            GlobalResponse::CaptureForeignFd(Ok(_)) => {}
+            other => panic!("expected the held table to answer, got {other:?}"),
+        }
+    }
+
+    /// With no table anywhere, a target whose exit was granted but not
+    /// yet reaped still exists, so the coordinator marks it exiting
+    /// (`PIDFD_TARGET_EXITING`): the handler owes the access decision
+    /// (`EPERM`) before the missing-files `ESRCH` for such a task
+    /// (kernel/pid.c v6.17:837-860). Only a reaped, gone incarnation
+    /// answers plain `ESRCH` at this layer.
+    #[test]
+    fn coordinator_capture_marks_a_granted_exit_exiting_before_a_reap() {
+        let leader = DetTid::from_raw(8201);
+        let target = DetPid::from_raw(8201);
+        let state = GlobalState::for_tests(&Config::default());
+        {
+            let mut sched = state.sched.lock().unwrap();
+            sched.thread_tree.set_test_thread_leader(leader, target);
+            sched.grant_exit_for_test(target);
+        }
+        assert_eq!(
+            capture_errno(&state, target, 3),
+            PIDFD_TARGET_EXITING,
+            "an unreaped exited target is exiting, not gone"
+        );
+    }
+
+    /// The exit record answers before a still-registered live table:
+    /// a target whose exit was granted is marked exiting even while
+    /// its table is registered and holds the descriptor (the window
+    /// the host-timed deregistration used to leave open); the handler
+    /// turns that mark into `ESRCH` after the access decision.
+    #[test]
+    fn coordinator_capture_marks_exiting_before_a_live_table_after_exit() {
+        let _run_token_guard = run_token_test_guard();
+        let owner = DetTid::from_raw(8601);
+        let target = DetPid::from_raw(8601);
+        let state = GlobalState::for_tests(&Config::default());
+        set_current_run_token_for_test(state.run_token);
+        let table = table_with_fd(owner, 3);
+        register_table_in_process(owner, &table);
+        {
+            let mut sched = state.sched.lock().unwrap();
+            sched.thread_tree.set_test_thread_leader(owner, target);
+            sched.grant_exit_for_test(target);
+        }
+        let errno = capture_errno(&state, target, 3);
+        deregister_table_in_process(owner);
+        assert_eq!(
+            errno, PIDFD_TARGET_EXITING,
+            "an exited target is marked exiting before its live table \
+             (kernel/pid.c v6.17:837-860)"
+        );
+    }
+
+    /// A leader retired at its own exit (the real
+    /// `retire_test_exited_leader` setup, not only an exit grant),
+    /// whose CLONE_FILES sibling keeps the shared table registered, is
+    /// marked exiting, not answered from the table's `EBADF` for an
+    /// absent descriptor.
+    #[test]
+    fn coordinator_capture_marks_a_retired_leader_exiting_with_a_live_table() {
+        let _run_token_guard = run_token_test_guard();
+        let owner = DetTid::from_raw(8701);
+        let target = DetPid::from_raw(8701);
+        let state = GlobalState::for_tests(&Config::default());
+        set_current_run_token_for_test(state.run_token);
+        let table = table_with_fd(owner, 3);
+        register_table_in_process(owner, &table);
+        {
+            let mut sched = state.sched.lock().unwrap();
+            sched.thread_tree.set_test_thread_leader(owner, target);
+            sched.retire_test_exited_leader(owner, crate::types::MmId::initial(target));
+        }
+        let errno = capture_errno(&state, target, 99);
+        deregister_table_in_process(owner);
+        assert_eq!(errno, PIDFD_TARGET_EXITING);
+    }
+
+    /// Exit evidence in the incarnation ledger answers `ESRCH` after
+    /// the scheduler's own records are gone: no table, no scheduler
+    /// exit record, still `ESRCH`, never the named refusal.
+    #[test]
+    fn coordinator_capture_answers_esrch_from_the_ledger_without_scheduler_records() {
+        let target = DetPid::from_raw(930_311);
+        let state = GlobalState::for_tests(&Config::default());
+        record_pidfd_exit(target);
+        assert_eq!(
+            capture_errno(&state, target, 3),
+            libc::ESRCH,
+            "ledger exit evidence survives reap-consumption"
+        );
+        forget_pidfd_state_for_test(target);
+    }
+
+    /// A reap through the scheduler after a test exit grant
+    /// (`grant_exit_for_test`, which only inserts `granted_exits`)
+    /// plus its logical kill, then `consume_child_wait` (not a
+    /// hand-written ledger entry): before the reap the coordinator
+    /// marks the target exiting; after it, the answer is plain
+    /// `ESRCH` with no access probe in between. The production
+    /// `commit_own_exit` grant path is covered separately in
+    /// scheduler tests. (Doc corrected: this is not a real Exit grant.)
+    #[test]
+    fn coordinator_capture_answers_esrch_after_an_actual_reap() {
+        let parent = DetPid::from_raw(930_351);
+        let target = DetPid::from_raw(930_352);
+        forget_pidfd_state_for_test(target);
+        let state = GlobalState::for_tests(&Config::default());
+        {
+            let mut sched = state.sched.lock().unwrap();
+            sched.thread_tree.add_child(
+                DetTid::from_raw(parent.as_raw()),
+                DetTid::from_raw(parent.as_raw()),
+                true,
+            );
+            sched.thread_tree.add_child(
+                DetTid::from_raw(parent.as_raw()),
+                DetTid::from_raw(target.as_raw()),
+                true,
+            );
+            sched
+                .thread_tree
+                .set_test_thread_leader(DetTid::from_raw(target.as_raw()), target);
+            sched.grant_exit_for_test(target);
+            // The granted exit's logical kill, as the Exit grant path
+            // performs it: without it no reap can consume the child.
+            let leader = DetTid::from_raw(target.as_raw());
+            sched.logically_kill_thread(&leader, &target, crate::types::MmId::initial(target));
+        }
+        assert_eq!(capture_errno(&state, target, 3), PIDFD_TARGET_EXITING);
+        {
+            let mut sched = state.sched.lock().unwrap();
+            assert!(
+                sched.consume_child_wait(parent, target),
+                "the reap succeeds"
+            );
+        }
+        assert_eq!(
+            capture_errno(&state, target, 3),
+            libc::ESRCH,
+            "a reaped target answers ESRCH before any probe"
+        );
+        forget_pidfd_state_for_test(target);
+    }
+
+    /// The namespace-owner shortcut through the ancestor walk: a caller
+    /// in the parent namespace of the target's namespace (or of an
+    /// ancestor of it) is authorized with no capability bit, while a
+    /// caller in a descendant namespace is not (commoncap.c v6.17:95).
+    #[test]
+    fn userns_owner_authorizes_through_ancestors_without_a_capability_bit() {
+        let root = DetPid::from_raw(930_441);
+        let child = DetPid::from_raw(930_442);
+        let grandchild = DetPid::from_raw(930_443);
+        forget_pidfd_state_for_test(root);
+        forget_pidfd_state_for_test(child);
+        forget_pidfd_state_for_test(grandchild);
+        note_task_clone_access_facts(child, root, true);
+        note_task_clone_access_facts(grandchild, child, true);
+        let child_ns = task_access_facts(child)
+            .expect("child facts recorded")
+            .user_namespace;
+        let grandchild_ns = task_access_facts(grandchild)
+            .expect("grandchild facts recorded")
+            .user_namespace;
+        assert!(userns_owner_authorizes(INITIAL_USER_NAMESPACE, child_ns));
+        assert!(
+            userns_owner_authorizes(INITIAL_USER_NAMESPACE, grandchild_ns),
+            "the owner rule applies at the owned ancestor, not only the target ns"
+        );
+        assert!(userns_owner_authorizes(child_ns, grandchild_ns));
+        assert!(!userns_owner_authorizes(grandchild_ns, child_ns));
+        assert!(!userns_owner_authorizes(child_ns, INITIAL_USER_NAMESPACE));
+        forget_pidfd_state_for_test(root);
+        forget_pidfd_state_for_test(child);
+        forget_pidfd_state_for_test(grandchild);
+    }
+
+    /// Parallel token setters cannot cross-stamp a registration: each
+    /// setter holds the token lock for its whole set/register/capture
+    /// scope, so a registration is stamped with its own run's token
+    /// and only that run's capture answers it.
+    #[test]
+    fn parallel_run_token_setters_do_not_cross_stamp_registrations() {
+        let handles: Vec<_> = (0..4)
+            .map(|run| {
+                std::thread::spawn(move || {
+                    for round in 0..25 {
+                        let _guard = run_token_test_guard();
+                        let token = 930_900_u64 + run as u64 * 100 + round as u64;
+                        let owner = DetTid::from_raw(931_000 + run * 100 + round);
+                        let target = DetPid::from_raw(owner.as_raw());
+                        set_current_run_token_for_test(token);
+                        assert_eq!(current_run_token(), token);
+                        let table = table_with_fd(owner, 3);
+                        register_table_in_process(owner, &table);
+                        assert!(
+                            matches!(
+                                capture_in_process_table_for_run(target, 3, token),
+                                Some(Ok(_))
+                            ),
+                            "its own run answers its registration"
+                        );
+                        assert!(
+                            capture_in_process_table_for_run(target, 3, token + 50_000).is_none(),
+                            "another run never answers it"
+                        );
+                        deregister_table_in_process(owner);
+                        forget_pidfd_state_for_test(target);
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("setter thread completes");
+        }
+    }
+
+    /// A retired leader's incarnation stays `ESRCH` through its live
+    /// CLONE_FILES sibling's table, and a numeric reuse of the same pid
+    /// starts a new incarnation whose present descriptor captures: an
+    /// old pidfd (pinned incarnation) still answers `ESRCH` while a
+    /// new one reaches the new task.
+    #[test]
+    fn coordinator_capture_distinguishes_a_reused_pid_by_incarnation() {
+        let _run_token_guard = run_token_test_guard();
+        let owner = DetTid::from_raw(930_321);
+        let target = DetPid::from_raw(930_321);
+        let state = GlobalState::for_tests(&Config::default());
+        set_current_run_token_for_test(state.run_token);
+        let table = table_with_fd(owner, 3);
+        register_table_in_process(owner, &table);
+        record_pidfd_exit(target);
+        let errno = capture_errno(&state, target, 99);
+        assert_eq!(
+            errno,
+            libc::ESRCH,
+            "exited incarnation precedes the live table"
+        );
+        assert!(pidfd_target_exited(target, 0));
+        // Numeric reuse: re-registration advances the incarnation.
+        register_table_in_process(owner, &table);
+        assert_eq!(pidfd_incarnation_of(target), 1);
+        assert!(!pidfd_target_exited(target, 1));
+        let answer = state.capture_foreign_fd(target, 3);
+        deregister_table_in_process(owner);
+        match answer.1 {
+            GlobalResponse::CaptureForeignFd(Ok(_)) => {}
+            other => panic!("expected the reused task to capture, got {other:?}"),
+        }
+        forget_pidfd_state_for_test(target);
+    }
+
+    /// `set_task_dumpable` called twice updates dumpability both
+    /// times (before the fix, the second lock acquisition deadlocked
+    /// the handler), retains the namespace token, and an exec refresh
+    /// restores the default afterwards.
+    #[test]
+    fn set_task_dumpable_updates_twice_and_exec_restores_the_default() {
+        let process = DetPid::from_raw(930_411);
+        forget_pidfd_state_for_test(process);
+        set_task_dumpable(process, false);
+        assert_eq!(
+            task_access_facts(process).map(|facts| facts.dumpable),
+            Some(false)
+        );
+        set_task_dumpable(process, true);
+        assert_eq!(
+            task_access_facts(process).map(|facts| facts.dumpable),
+            Some(true)
+        );
+        set_task_dumpable(process, false);
+        reset_task_dumpable_for_exec(process);
+        assert_eq!(
+            task_access_facts(process).map(|facts| facts.dumpable),
+            Some(true),
+            "an exec restores SUID_DUMP_USER (fs/exec.c v6.17:1218-1223)"
+        );
+        forget_pidfd_state_for_test(process);
+    }
+
+    /// Ancestor user namespaces cover descendant targets; descendant
+    /// namespaces never cover their ancestors (`cap_capable`,
+    /// security/commoncap.c v6.17:68-103).
+    #[test]
+    fn userns_covers_ancestors_but_not_descendants() {
+        let root = DetPid::from_raw(930_421);
+        let child = DetPid::from_raw(930_422);
+        let grandchild = DetPid::from_raw(930_423);
+        forget_pidfd_state_for_test(root);
+        forget_pidfd_state_for_test(child);
+        forget_pidfd_state_for_test(grandchild);
+        note_task_clone_access_facts(child, root, true);
+        note_task_clone_access_facts(grandchild, child, true);
+        let child_ns = task_access_facts(child)
+            .expect("child facts recorded")
+            .user_namespace;
+        let grandchild_ns = task_access_facts(grandchild)
+            .expect("grandchild facts recorded")
+            .user_namespace;
+        assert!(userns_covers(INITIAL_USER_NAMESPACE, grandchild_ns));
+        assert!(userns_covers(child_ns, grandchild_ns));
+        assert!(!userns_covers(grandchild_ns, child_ns));
+        assert!(!userns_covers(child_ns, INITIAL_USER_NAMESPACE));
+        forget_pidfd_state_for_test(root);
+        forget_pidfd_state_for_test(child);
+        forget_pidfd_state_for_test(grandchild);
+    }
+
+    /// Per-pid incarnation state needs no eviction: an exited
+    /// incarnation stays exited after a registration advances the
+    /// pid, and the new incarnation starts un-exited.
+    #[test]
+    fn pidfd_state_marks_reuse_without_losing_the_old_exit() {
+        let target = DetPid::from_raw(930_431);
+        forget_pidfd_state_for_test(target);
+        record_pidfd_exit(target);
+        assert!(pidfd_target_exited(target, 0));
+        note_pidfd_pid_registered(target);
+        assert_eq!(pidfd_incarnation_of(target), 1);
+        assert!(
+            pidfd_target_exited(target, 0),
+            "the old incarnation stays gone"
+        );
+        assert!(!pidfd_target_exited(target, 1));
+        forget_pidfd_state_for_test(target);
+    }
+
+    /// An exec identity transfer continues the same incarnation: the
+    /// old leader's exit stops describing the pid, with no advance,
+    /// while a later real exit records again.
+    #[test]
+    fn exec_transfer_keeps_the_incarnation_and_clears_the_exit() {
+        let target = DetPid::from_raw(930_461);
+        forget_pidfd_state_for_test(target);
+        record_pidfd_exit(target);
+        assert!(pidfd_target_exited(target, 0));
+        forget_pidfd_exit_for_exec_transfer(target);
+        assert_eq!(pidfd_incarnation_of(target), 0, "no reuse advance");
+        assert!(
+            !pidfd_target_exited(target, 0),
+            "the transferred process still exists under its pidfd"
+        );
+        record_pidfd_exit(target);
+        assert!(pidfd_target_exited(target, 0));
+        forget_pidfd_state_for_test(target);
+    }
+
+    /// The namespace predicates authorize ancestors, not descendants:
+    /// a caller in a descendant namespace holds no cover or owner
+    /// authority in its ancestor, while the ancestor owner does.
+    /// This tests the predicates only; it does not by itself prove
+    /// the handler cannot restore a bare creator-pid shortcut (see
+    /// `pidfd_namespace_authority_ignores_a_reused_creator_pid`).
+    /// (Renamed from `namespace_authority_never_follows_a_bare_creator_pid`.)
+    #[test]
+    fn namespace_predicates_authorize_ancestors_not_descendants() {
+        let root = DetPid::from_raw(930_471);
+        let child = DetPid::from_raw(930_472);
+        forget_pidfd_state_for_test(root);
+        forget_pidfd_state_for_test(child);
+        note_task_clone_access_facts(child, root, true);
+        let child_ns = task_access_facts(child)
+            .expect("child facts recorded")
+            .user_namespace;
+        assert!(!userns_covers(child_ns, INITIAL_USER_NAMESPACE));
+        assert!(!userns_owner_authorizes(child_ns, INITIAL_USER_NAMESPACE));
+        assert!(userns_owner_authorizes(INITIAL_USER_NAMESPACE, child_ns));
+        forget_pidfd_state_for_test(root);
+        forget_pidfd_state_for_test(child);
+    }
+
+    /// The handler's namespace authority ignores a reused creator
+    /// pid: a caller in the descendant namespace the root created,
+    /// even holding a capability bit in that descendant namespace,
+    /// is not authorized over the ancestor; the ancestor owner is.
+    /// The handler calls `pidfd_namespace_authority`, so restoring
+    /// a bare creator-pid OR inside that predicate (the old bypass,
+    /// where authority followed the creator's pid number and a
+    /// reused pid fabricated it) makes this test fail. Mutation
+    /// check is by temporary local revert of that predicate only;
+    /// no revert is left in the tree.
+    #[test]
+    fn pidfd_namespace_authority_ignores_a_reused_creator_pid() {
+        let root = DetPid::from_raw(930_481);
+        let child = DetPid::from_raw(930_482);
+        forget_pidfd_state_for_test(root);
+        forget_pidfd_state_for_test(child);
+        note_task_clone_access_facts(child, root, true);
+        let child_ns = task_access_facts(child)
+            .expect("child facts recorded")
+            .user_namespace;
+        // Descendant caller (the reused-creator scenario: its pid
+        // could equal a former creator's, which must not matter).
+        assert!(
+            !pidfd_namespace_authority(child_ns, INITIAL_USER_NAMESPACE, true),
+            "a descendant caller with a bit in its own namespace gains no ancestor authority"
+        );
+        assert!(!pidfd_namespace_authority(
+            child_ns,
+            INITIAL_USER_NAMESPACE,
+            false
+        ));
+        // Ancestor owner: authorized with no bit (owner shortcut),
+        // and with a covering bit.
+        assert!(pidfd_namespace_authority(
+            INITIAL_USER_NAMESPACE,
+            child_ns,
+            false
+        ));
+        assert!(pidfd_namespace_authority(
+            INITIAL_USER_NAMESPACE,
+            child_ns,
+            true
+        ));
+        // Same namespace needs the bit unless the owner shortcut applies.
+        assert!(pidfd_namespace_authority(child_ns, child_ns, true));
+        forget_pidfd_state_for_test(root);
+        forget_pidfd_state_for_test(child);
+    }
+
+    /// The run-scoped registry answers its own run (positive pair of
+    /// the other-run refusal).
+    #[test]
+    fn coordinator_capture_answers_its_own_run_through_the_scoped_registry() {
+        let _run_token_guard = run_token_test_guard();
+        let owner = DetTid::from_raw(930_331);
+        let target = DetPid::from_raw(930_331);
+        let state = GlobalState::for_tests(&Config::default());
+        set_current_run_token_for_test(state.run_token);
+        let table = table_with_fd(owner, 3);
+        register_table_in_process(owner, &table);
+        let answer = state.capture_foreign_fd(target, 3);
+        deregister_table_in_process(owner);
+        match answer.1 {
+            GlobalResponse::CaptureForeignFd(Ok(_)) => {}
+            other => panic!("expected its own run to capture, got {other:?}"),
+        }
+    }
+
+    /// A registration stamped with another run's token never answers.
+    #[test]
+    fn coordinator_capture_ignores_a_table_from_another_run() {
+        let _run_token_guard = run_token_test_guard();
+        let owner = DetTid::from_raw(8801);
+        let target = DetPid::from_raw(8801);
+        let state = GlobalState::for_tests(&Config::default());
+        set_current_run_token_for_test(state.run_token + 1);
+        let table = table_with_fd(owner, 3);
+        register_table_in_process(owner, &table);
+        let errno = capture_errno(&state, target, 3);
+        assert_eq!(errno, libc::EOPNOTSUPP);
+    }
+
+    /// A live target with no table still fails closed.
+    #[test]
+    fn coordinator_capture_fails_closed_for_a_live_target_without_a_table() {
+        let leader = DetTid::from_raw(8301);
+        let target = DetPid::from_raw(8301);
+        let state = GlobalState::for_tests(&Config::default());
+        state
+            .sched
+            .lock()
+            .unwrap()
+            .thread_tree
+            .set_test_thread_leader(leader, target);
+        assert_eq!(
+            capture_errno(&state, target, 3),
+            libc::EOPNOTSUPP,
+            "a live target with no live table fails closed"
+        );
+    }
+
+    /// A registered table answers a present descriptor and `EBADF` for
+    /// an absent one; deregistration prunes it.
+    #[test]
+    fn registered_table_answers_and_deregistration_prunes() {
+        let owner = DetTid::from_raw(8401);
+        let target = DetPid::from_raw(8401);
+        let table = table_with_fd(owner, 3);
+        register_table_in_process(owner, &table);
+        assert!(
+            matches!(capture_in_process_table(target, 3), Some(Ok(_))),
+            "a registered table answers"
+        );
+        match capture_in_process_table(target, 99) {
+            Some(Err(errno)) => assert_eq!(errno.into_raw(), libc::EBADF),
+            other => panic!("an absent descriptor should be EBADF, got {other:?}"),
+        }
+        deregister_table_in_process(owner);
+        assert_eq!(
+            capture_in_process_table(target, 3).map(|_| ()),
+            None,
+            "a deregistered thread's table no longer answers"
+        );
+    }
+
+    /// A capture crosses an encoding transport as no capture, and the
+    /// decode must not fail on that transport: bincode rejects
+    /// `IgnoredAny`, so the decoder reads a unit.
+    #[test]
+    fn foreign_capture_decodes_as_none_through_bincode() {
+        let none = ForeignCapture(None);
+        let encoded = bincode::serde::encode_to_vec(&none, bincode::config::legacy()).unwrap();
+        let (decoded, _): (ForeignCapture, usize) =
+            bincode::serde::decode_from_slice(&encoded, bincode::config::legacy()).unwrap();
+        assert_eq!(decoded, ForeignCapture(None));
+
+        // A capture holding a descriptor encodes the same way.
+        let owner = DetTid::from_raw(8501);
+        let target = DetPid::from_raw(8501);
+        let table = table_with_fd(owner, 3);
+        register_table_in_process(owner, &table);
+        let captured = capture_in_process_table(target, 3)
+            .expect("registered")
+            .expect("captured");
+        deregister_table_in_process(owner);
+        let some = ForeignCapture(Some(captured));
+        assert_eq!(some, some, "a capture equals itself");
+        assert_eq!(
+            some.clone(),
+            ForeignCapture(None),
+            "a clone holds no capture"
+        );
+        let encoded = bincode::serde::encode_to_vec(&some, bincode::config::legacy()).unwrap();
+        let (decoded, _): (ForeignCapture, usize) =
+            bincode::serde::decode_from_slice(&encoded, bincode::config::legacy()).unwrap();
+        assert_eq!(
+            decoded,
+            ForeignCapture(None),
+            "no capture crosses the encoding"
+        );
+    }
+
+    /// Table naming is gated on the transport carrying live tables, not
+    /// on signal control: ptrace (including its debug builds, which
+    /// encode) and the in-guest LiteInst backend name none here, KVM
+    /// does. Naming a table on an encoding transport would stop the run
+    /// at the first thread start.
+    #[test]
+    fn table_naming_gate_is_the_transport_capability() {
+        assert!(!Config::default().backend.global_rpc_carries_live_tables);
+        const {
+            assert!(!reverie::BackendCapabilities::PTRACE.global_rpc_carries_live_tables);
+            assert!(
+                !reverie::BackendCapabilities::LITEINST_IN_GUEST.global_rpc_carries_live_tables
+            );
+            assert!(reverie::BackendCapabilities::KVM.global_rpc_carries_live_tables);
         }
     }
 }

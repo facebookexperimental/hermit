@@ -155,7 +155,7 @@ use super::procfs_levels::looked_up;
 use super::rendered_procfs::legacy_times_error;
 use super::rendered_procfs::read_guest_string;
 use crate::procfs::BoundTask;
-use crate::record_or_replay::RecordOrReplay;
+use crate::run_mode::RunMode;
 use crate::syscalls::helpers::report_refusal_reason;
 use crate::syscalls::namespace::decimal_fd;
 use crate::tool_local::Detcore;
@@ -706,7 +706,7 @@ fn respelled_call(sysno: Sysno, values: [usize; 6], path: usize) -> (Sysno, [usi
     }
 }
 
-impl<T: RecordOrReplay> Detcore<T> {
+impl<T: RunMode> Detcore<T> {
     /// The answer, where Detcore must give it, to a call that looks up
     /// another guest process's `cmdline`, descriptor link, `fdinfo` or
     /// descriptor directory ([`named_task_file`]) on a backend whose
@@ -1004,6 +1004,8 @@ enum Verdict {
 
 #[cfg(test)]
 mod tests {
+    use reverie::syscalls::RemoteIoVec;
+
     use super::*;
 
     fn task(process: i32, thread: Option<i32>) -> BoundTask {
@@ -1292,19 +1294,38 @@ mod tests {
     }
 
     impl MemoryAccess for Pages {
+        const NUMERIC_VECTORED: bool = true;
+
         fn read_vectored(
             &self,
-            from: &[std::io::IoSlice],
+            read_from: &[std::io::IoSlice],
+            write_to: &mut [std::io::IoSliceMut],
+        ) -> Result<usize, Errno> {
+            reverie::syscalls::read_vectored_by_number(self, read_from, write_to)
+        }
+
+        fn write_vectored(
+            &mut self,
+            read_from: &[std::io::IoSlice],
+            write_to: &mut [std::io::IoSliceMut],
+        ) -> Result<usize, Errno> {
+            reverie::syscalls::write_vectored_by_number(self, read_from, write_to)
+        }
+
+        fn read_remote_vectored(
+            &self,
+            from: &[RemoteIoVec],
             to: &mut [std::io::IoSliceMut],
         ) -> Result<usize, Errno> {
             let ([from], [to]) = (from, to) else {
                 panic!("one remote extent into one buffer");
             };
             let readable = 2 * PAGE_SIZE;
-            let start = (from.as_ptr() as usize)
-                .checked_sub(BASE)
-                .ok_or(Errno::EFAULT)?;
-            let count = from.len().min(to.len()).min(readable.saturating_sub(start));
+            let start = from.address().checked_sub(BASE).ok_or(Errno::EFAULT)?;
+            let count = from
+                .length()
+                .min(to.len())
+                .min(readable.saturating_sub(start));
             if count == 0 {
                 return Err(Errno::EFAULT);
             }
@@ -1312,10 +1333,10 @@ mod tests {
             Ok(count)
         }
 
-        fn write_vectored(
+        fn write_remote_vectored(
             &mut self,
             _: &[std::io::IoSlice],
-            _: &mut [std::io::IoSliceMut],
+            _: &[RemoteIoVec],
         ) -> Result<usize, Errno> {
             panic!("the argument checks never write")
         }

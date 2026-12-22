@@ -358,7 +358,12 @@ async fn held_masks_and_r2_are_per_queue_in_both_orders() {
                 "/proc/thread-self/status",
             ))
             .expect("a status file");
-            file.bind_thread_identity(THREAD.as_raw(), THREAD.as_raw(), 1);
+            file.bind_thread_identity(
+                THREAD.as_raw(),
+                THREAD.as_raw(),
+                1,
+                crate::types::DetTid::from_raw(THREAD.as_raw()),
+            );
             file.initialize(
                 status.into_bytes(),
                 crate::procfs::ProcfsSnapshotContext {

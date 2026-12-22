@@ -34,8 +34,9 @@ include_workspace_members = false
 # dependencies (reverie-inguest with `exec-stop` and
 # `loader-private-runtime`, reverie-loader and sha2), so resolving with it
 # can change the generated graph.
-# With `default` alone, liteinst2 and reverie-liteinst get no
-# target and the shared-cell alias step fails. (The third-party backends and
+# With `default` alone, the walk never reaches reverie-liteinst or the
+# liteinst crates beside it, so the third-party crates only they use, and
+# the features they enable on shared ones such as iced-x86, get no target. (The third-party backends and
 # their `third-party-backends` feature left core with the split.) A platform table here replaces
 # Reindeer's whole default list, so all six of its platforms are repeated.
 # scripts/check-buck-reindeer-features.rs refuses a cargo feature that a Buck

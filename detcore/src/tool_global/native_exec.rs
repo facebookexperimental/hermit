@@ -1293,6 +1293,7 @@ mod control_tests {
                 LogicalTime::from_nanos(5000),
                 LogicalTime::ZERO,
                 nix::sys::signal::Signal::SIGALRM,
+                None,
             );
             sched.note_arming_hint(owner, now);
         }

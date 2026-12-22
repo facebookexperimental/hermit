@@ -105,10 +105,10 @@ use super::io::select_timeout_duration;
 use super::io::write_pselect6_fd_set;
 use crate::fd::FdType;
 use crate::fd::NetworkSocketKind;
-use crate::record_or_replay::RecordOrReplay;
 use crate::resources::Permission;
 use crate::resources::ResourceID;
 use crate::resources::Resources;
+use crate::run_mode::RunMode;
 use crate::syscalls::helpers::NonblockableSyscall;
 use crate::syscalls::helpers::PollProbe;
 use crate::syscalls::helpers::RestartBlock;
@@ -130,6 +130,7 @@ use crate::tool_global::thread_observe_time;
 use crate::tool_global::unrecoverable_shutdown;
 use crate::tool_local::Detcore;
 use crate::types::LogicalTime;
+use crate::r#unsafe::GuestCopies;
 
 /// How long record mode waits for the host to finish a TCP handshake.
 const CONNECT_WAIT_MILLIS: i32 = 60_000;
@@ -611,7 +612,7 @@ fn arrival_from_pull(result: Result<i64, Errno>, buffer: &[u8]) -> Option<Networ
     }
 }
 
-impl<T: RecordOrReplay> Detcore<T> {
+impl<T: RunMode> Detcore<T> {
     fn network_mode(&self) -> NetworkTraceMode {
         self.cfg.network_trace.mode
     }
@@ -715,7 +716,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 && names_abstract_unix_address(prefix, length, binding)
         };
         let message_names = |guest: &mut G, header: Option<Addr<'_, Msghdr>>| {
-            let Some(header) = header.and_then(|header| guest.memory().read_value(header).ok())
+            let Some(header) = header.and_then(|header| guest.memory().read_plain(header).ok())
             else {
                 return false;
             };
@@ -1117,7 +1118,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             .iter()
             .map(|header| {
                 let header = Addr::<Msghdr>::from_raw(*header)?;
-                let header: Msghdr = guest.memory().read_value(header).ok()?;
+                let header: Msghdr = guest.memory().read_plain(header).ok()?;
                 Some((header.msg_control as usize, header.msg_controllen))
             })
             .collect();
@@ -1138,7 +1139,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             };
             let delivered = Addr::<Msghdr>::from_raw(header)
                 .ok_or(Errno::EFAULT)
-                .and_then(|header| guest.memory().read_value(header))
+                .and_then(|header| guest.memory().read_plain(header))
                 .map(|header: Msghdr| header.msg_controllen.min(capacity).min(MAX_CONTROL_BYTES));
             let mut bytes = vec![0; *delivered.as_ref().unwrap_or(&0)];
             let readable = delivered.is_ok()
@@ -1228,7 +1229,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         let pollfd: AddrMut<libc::pollfd> = stack.reserve();
         let probe = PollProbe::reserve(&mut stack);
         let _guard = stack.commit()?;
-        guest.memory().write_value(
+        guest.memory().write_plain(
             pollfd,
             &libc::pollfd {
                 fd,
@@ -1241,7 +1242,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             match guest.inject(call).await {
                 Ok(0) => return Ok(None),
                 Ok(_) => {
-                    let pollfd: libc::pollfd = guest.memory().read_value(pollfd)?;
+                    let pollfd: libc::pollfd = guest.memory().read_plain(pollfd)?;
                     return Ok(Some(pollfd.revents));
                 }
                 Err(Errno::EINTR) => continue,
@@ -1515,7 +1516,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             && TIMEOUT_OPTIONS.contains(&call.optname())
             && call.optlen() as usize >= size_of::<libc::timeval>()
             && let Some(value) = call.optval()
-            && let Ok(timeout) = guest.memory().read_value::<_, libc::timeval>(value.cast())
+            && let Ok(timeout) = guest.memory().read_plain::<_, libc::timeval>(value.cast())
             && sets_a_timeout(timeout)
         {
             self.network_refuse(
@@ -1940,7 +1941,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         ];
         guest
             .memory()
-            .read_values(address.into(), &mut pollfds)
+            .read_plain_values(address.into(), &mut pollfds)
             .ok()?;
         let channels: Vec<_> = pollfds
             .iter()
@@ -1974,7 +1975,7 @@ impl<T: RecordOrReplay> Detcore<T> {
     ) -> Result<i64, Error> {
         guest
             .memory()
-            .write_values(address, pollfds)
+            .write_plain_values(address, pollfds)
             .map_err(|_| Errno::EFAULT)?;
         Ok(pollfds.iter().filter(|pollfd| pollfd.revents != 0).count() as i64)
     }
@@ -2089,7 +2090,7 @@ impl<T: RecordOrReplay> Detcore<T> {
     ) -> Result<i64, Error> {
         let timeout = match call.timeout() {
             Some(address) => Some(select_timeout_duration(
-                guest.memory().read_value(address)?,
+                guest.memory().read_plain(address)?,
             )?),
             None => None,
         };
@@ -2327,7 +2328,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             if probe_host {
                 guest
                     .memory()
-                    .write_values(probe_address, &probe)
+                    .write_plain_values(probe_address, &probe)
                     .map_err(|_| Errno::EFAULT)?;
                 let call = poll_probe.call(
                     guest.memory(),
@@ -2337,12 +2338,14 @@ impl<T: RecordOrReplay> Detcore<T> {
                 )?;
                 let probed = guest.inject(call).await;
                 let mut after = probe.clone();
-                let read = guest.memory().read_values(probe_address.into(), &mut after);
+                let read = guest
+                    .memory()
+                    .read_plain_values(probe_address.into(), &mut after);
                 // Restore the guest's descriptors before reporting anything.
                 if let Some(address) = address {
                     guest
                         .memory()
-                        .write_values(address, &pollfds)
+                        .write_plain_values(address, &pollfds)
                         .map_err(|_| Errno::EFAULT)?;
                 }
                 probed?;

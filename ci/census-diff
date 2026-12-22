@@ -6,8 +6,11 @@ Every base ID must have a recorded outcome in the candidate
 record (Test-Dropped: <id> -- <reason>). A disappearance with no record
 fails naming the missing IDs. Additions are reported and pass, but
 every candidate outcome is validated whether or not its ID was in the
-base: an unknown outcome value, or a skipped/omitted outcome without
-a reason, fails naming the ID. Totals are reported, never asserted.
+base: an unknown outcome value fails naming the ID, an omitted outcome
+needs a reason, and a skipped outcome is accepted ONLY with a typed
+host-capability label record beside it (see candidate_labels): the
+capability check decided it up front, by test and host fact. A reason
+alone never accepts a skip. Totals are reported, never asserted.
 
 Usage:
   ci/census-diff --base DIR --candidate DIR [--dropped FILE] [--report-only]
@@ -34,6 +37,15 @@ import sys
 from pathlib import Path
 
 OUTCOMES = {"passed", "failed", "skipped", "omitted"}
+
+# The typed host-capability label a skipped outcome must carry.
+# Kind, check and fact vocabularies mirror host_fact_v3.rs
+# (LABEL_KIND_HOST_CAPABILITY, LABEL_CHECK_X86_64_V3, FACT_*):
+# the writer mints them, this gate only accepts known values.
+LABEL_KINDS = {"host-capability"}
+LABEL_CHECKS = {"x86-64-v3-qualification"}
+LABEL_FACTS = {"xinuse-unstable", "xstate-pre-5.16", "xcr0-coverage"}
+LABEL_FIELDS = ("id", "kind", "check", "fact", "bead")
 
 # The census ID the listed-ids writer makes (ci/manifest-plan/src/
 # nextest_cpu.rs, listed_identities): <package>/<binary-id>/<test>, where
@@ -80,6 +92,65 @@ def base_populations(base: Path) -> dict[str, list[str]]:
                 seen.add(ident)
             pops[suite] = ids
     return pops
+
+
+def candidate_labels(cand: Path) -> dict[str, dict[str, dict[str, str]]]:
+    """Suite -> id -> typed label record, from <suite>.labels.json.
+
+    The labels sidecar the results writer emits beside its results
+    file, copied here byte-wise by census-check.sh. A malformed
+    labels file is a named input error, never a silent no-label.
+    """
+    out: dict[str, dict[str, dict[str, str]]] = {}
+    for f in sorted(cand.iterdir()):
+        if not f.name.endswith(".labels.json"):
+            continue
+        suite = f.name[: -len(".labels.json")]
+        try:
+            rows = json.loads(f.read_text())
+        except json.JSONDecodeError as e:
+            raise CensusInputError(
+                f"{suite}: malformed labels JSON in {f.name}: {e}"
+            ) from e
+        if not isinstance(rows, list):
+            raise CensusInputError(f"{suite}: labels {f.name} is not a list")
+        suite_out: dict[str, dict[str, str]] = {}
+        for r in rows:
+            if not isinstance(r, dict) or any(k not in r for k in LABEL_FIELDS):
+                raise CensusInputError(
+                    f"{suite}: malformed label record in {f.name}: {r!r}"
+                )
+            ident = str(r["id"])
+            if ident in suite_out:
+                raise CensusInputError(
+                    f"{suite}: duplicate label id {ident!r} in {f.name}"
+                )
+            suite_out[ident] = {k: str(r[k]) for k in LABEL_FIELDS}
+        out[suite] = suite_out
+    return out
+
+
+def label_problem(label: dict[str, str] | None) -> str | None:
+    """Why this label does not accept a skip, or None if it does.
+
+    The label must be the capability check's own typed record:
+    known kind, check and fact, every field nonempty and trimmed.
+    Anything else — absent, unknown vocabulary, a missing field —
+    is named here so the caller fails the skip by name.
+    """
+    if label is None:
+        return "skipped without a host-capability label record"
+    for field in LABEL_FIELDS:
+        value = label.get(field, "")
+        if not value or value.strip() != value:
+            return f"skipped with a malformed label (field {field!r} empty or untrimmed)"
+    if label["kind"] not in LABEL_KINDS:
+        return f"skipped with an unknown label kind {label['kind']!r}"
+    if label["check"] not in LABEL_CHECKS:
+        return f"skipped with an unknown label check {label['check']!r}"
+    if label["fact"] not in LABEL_FACTS:
+        return f"skipped with an unknown label fact {label['fact']!r}"
+    return None
 
 
 def candidate_outcomes(cand: Path) -> dict[str, dict[str, tuple[str, str]]]:
@@ -185,6 +256,7 @@ def main(argv: list[str]) -> int:
     failures: list[str] = [malformed_drop_failure(raw) for raw in malformed]
     try:
         base, cand = base_populations(Path(base_s)), candidate_outcomes(Path(cand_s))
+        labels = candidate_labels(Path(cand_s))
     except CensusInputError as e:
         failures.insert(0, str(e))
         for f in failures:
@@ -203,7 +275,9 @@ def main(argv: list[str]) -> int:
                 outcome, reason = c[ident]
                 if outcome not in OUTCOMES:
                     failures.append(f"{suite}: {ident}: unknown outcome {outcome!r}")
-                elif outcome in ("skipped", "omitted") and not reason.strip():
+                elif outcome == "skipped" and (problem := label_problem(labels.get(suite, {}).get(ident))):
+                    failures.append(f"{suite}: {ident}: {problem}")
+                elif outcome == "omitted" and not reason.strip():
                     failures.append(f"{suite}: {ident}: {outcome} without a reason")
                 else:
                     totals[outcome] += 1
@@ -216,7 +290,9 @@ def main(argv: list[str]) -> int:
             outcome, reason = c[ident]
             if outcome not in OUTCOMES:
                 failures.append(f"{suite}: {ident}: unknown outcome {outcome!r}")
-            elif outcome in ("skipped", "omitted") and not reason.strip():
+            elif outcome == "skipped" and (problem := label_problem(labels.get(suite, {}).get(ident))):
+                failures.append(f"{suite}: {ident}: {problem}")
+            elif outcome == "omitted" and not reason.strip():
                 failures.append(f"{suite}: {ident}: {outcome} without a reason")
         totals["added"] += len(added)
         parts = [f"{k}={v}" for k, v in

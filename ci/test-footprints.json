@@ -141,7 +141,7 @@
       ]
     },
     {
-      "_why": "@generated: Cargo package `hermit-detcore`; reverse-dependent closure: detcore-liteinst, detcore-testutils, hermetic_infra_hermit_tests, hermit-cdylib, hermit-detcore, hermit-detcore-tests, hermit-inguest-engine, hermit-record, hermit-record-format, hermit-replay, hermit-run, hermit-run-kvm, hermit-run-ptrace, hermit-verify.",
+      "_why": "@generated: Cargo package `hermit-detcore`; reverse-dependent closure: detcore-liteinst, detcore-testutils, hermetic_infra_hermit_tests, hermit-cdylib, hermit-detcore, hermit-detcore-tests, hermit-inguest-engine, hermit-record, hermit-record-format, hermit-replay, hermit-run, hermit-run-choices, hermit-run-kvm, hermit-run-ptrace, hermit-verify.",
       "e2e_all": true,
       "nodes": [
         "build.workspace_on_host",
@@ -206,7 +206,7 @@
       ]
     },
     {
-      "_why": "@generated: Cargo package `detcore-model`; reverse-dependent closure: detcore-liteinst, detcore-model, detcore-testutils, hermetic_infra_hermit_tests, hermit-cdylib, hermit-detcore, hermit-detcore-tests, hermit-inguest-engine, hermit-manifest-plan, hermit-record, hermit-record-format, hermit-replay, hermit-run, hermit-run-kvm, hermit-run-ptrace, hermit-verify.",
+      "_why": "@generated: Cargo package `detcore-model`; reverse-dependent closure: detcore-liteinst, detcore-model, detcore-testutils, hermetic_infra_hermit_tests, hermit-cdylib, hermit-detcore, hermit-detcore-tests, hermit-inguest-engine, hermit-manifest-plan, hermit-record, hermit-record-format, hermit-replay, hermit-run, hermit-run-choices, hermit-run-kvm, hermit-run-ptrace, hermit-verify.",
       "e2e_all": true,
       "nodes": [
         "build.workspace_on_host",
@@ -604,6 +604,30 @@
       "paths": [
         "hermit-resources/**/*.rs",
         "hermit-resources/Cargo.toml"
+      ]
+    },
+    {
+      "_why": "@generated: Cargo package `hermit-run-choices`; reverse-dependent closure: hermit-cdylib, hermit-run, hermit-run-choices, hermit-run-ptrace.",
+      "nodes": [
+        "build.workspace_on_host",
+        "doc.doctests_on_host",
+        "doc.rustdoc_on_host",
+        "lint.clippy_on_host",
+        "lint.rustfmt",
+        "test.app_strict_verify_on_host",
+        "test.arbitrary_binaries_on_host",
+        "test.cli_on_host",
+        "test.command_strict_verify_on_host",
+        "test.hermit_integration_on_host",
+        "test.hermit_modes_on_host",
+        "test.hermit_unit_on_host",
+        "test.ignored_syscall_regressions_on_host",
+        "test.regular_crates_on_host",
+        "test.rr_suite_contract_on_host"
+      ],
+      "paths": [
+        "hermit-run-choices/**/*.rs",
+        "hermit-run-choices/Cargo.toml"
       ]
     },
     {
@@ -1120,6 +1144,7 @@
       "super.random_source_determinism_diagnostic",
       "super.record_replay_matrix_diagnostic",
       "super.relaxed_hermit_flag_matrix",
+      "super.release_barrier_held_past_thirty_seconds",
       "super.sqlite_veryquick_strict_determinism",
       "super.threaded_integration_matrix_diagnostic",
       "super.weekly_ignored_portable_chaos_cases",
@@ -1155,7 +1180,8 @@
       "super.build_pinned_leveldb_super_fixture",
       "super.build_release_hermit",
       "super.build_workspace",
-      "super.musl_full_build_detcore"
+      "super.musl_full_build_detcore",
+      "super.release_barrier_held_past_thirty_seconds"
     ]
   },
   "version": 2

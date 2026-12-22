@@ -150,13 +150,15 @@ const PROCESS_UNDECIDED_BELOW: &[&str] = &["cwd", "exe", "fd", "fdinfo", "net", 
 /// kernel's answer and Detcore does not serve one yet:
 /// - `mem`: Detcore's guard on writes through it, and its test
 ///   (`verify_claim_names_its_limit`), rr's suite and debuggers;
-/// - `uid_map`: the DBT isolation test reads it in the guest
-///   (`run_dbt_binds_in_a_user_namespace_of_its_own`);
-/// - `gid_map`, `setgroups`: kept with `uid_map`, the files a user-namespace
-///   setup writes together, until Detcore models user namespaces. Their
-///   writers in this repository run before Hermit or stop at Detcore's
-///   refusal of `unshare` before writing, so nothing intercepted needs them
-///   yet (https://github.com/rrnewton/hermit/issues/4263).
+/// - `uid_map` and `gid_map`: the kernel opens them and keeps their writes,
+///   which a guest that makes a user namespace (`clone(CLONE_NEWUSER)`)
+///   makes to its child's maps, and the DBT isolation test reads `uid_map` in
+///   the guest (`run_dbt_binds_in_a_user_namespace_of_its_own`). Detcore
+///   serves their reads, dropping the host's id from the container
+///   namespace's own map (`ProcfsKind::IdMap`,
+///   https://github.com/facebookexperimental/hermit/issues/439);
+/// - `setgroups`: kept with the maps, the files a user-namespace setup
+///   writes together (https://github.com/rrnewton/hermit/issues/4263).
 const PROCESS_KERNEL: &[&str] = &["gid_map", "mem", "setgroups", "uid_map"];
 
 /// The names of a process's directory in Linux's order, `tgid_base_stuff`

@@ -339,6 +339,14 @@ impl DiscardedAtSend {
             || self.is_discarded(queue, signal)
     }
 
+    /// The standard signals of `queue` whose pending copy an existing
+    /// recorded send left, kept or discarded: [`Self::has_recorded_copy`]
+    /// for every signal at once. A clear bit is NOT proof that no physical
+    /// copy is pending; it says that no send the schedule knows put one there.
+    pub(crate) fn recorded(&self, queue: QueueId) -> u64 {
+        (self.kept.get(&queue).copied().unwrap_or(0) | self.discarded(queue)) & STANDARD_SIGNALS
+    }
+
     /// The caller has proved the exact queue of this already-dequeued copy,
     /// and that it is not an already-canonical SI_KERNEL requeue. Claim the
     /// timer BEFORE pre_handler_hook or another send. Never guess a shared
@@ -982,10 +990,13 @@ pub enum DiscardedSignalAnswer {
     ItimerReal(bool),
     Delivery(super::posix_timer_coalesce::DeliveryAnswer),
     /// The remaining time (`None`: the caller's own answer stands) and the
-    /// overrun of a POSIX timer.
+    /// overrun of a POSIX timer, with its host-clock reading when it is
+    /// armed on the host clock, which a recorded host read turns into the
+    /// remaining time under record and its replay.
     TimerReadout {
         remaining: Option<crate::types::LogicalTime>,
         overrun: i32,
+        host: Option<super::timed_waiters::HostTimerReading>,
     },
     /// What a take does with the copy it took (`DiscardedSignalControl::Take`).
     Taken(super::posix_timer_coalesce::TakeOutcome),
@@ -1491,6 +1502,8 @@ impl Scheduler {
                 DiscardedSignalAnswer::Recorded
             }
             DiscardedSignalControl::Take { signal, at, after } => {
+                // Before the take retires the record of the copy it took.
+                self.check_host_clock_wait_take(dtid, signal);
                 DiscardedSignalAnswer::Taken(self.timer_signal_take(dtid, signal, at, after))
             }
             DiscardedSignalControl::TakeFaulted {
@@ -1666,6 +1679,7 @@ impl Scheduler {
                 DiscardedSignalAnswer::TimerReadout {
                     remaining: self.posix_timer_remaining(process, timer, now),
                     overrun: self.posix_timer_overrun(process, timer),
+                    host: self.posix_timer_host_reading(process, timer),
                 }
             }
         }

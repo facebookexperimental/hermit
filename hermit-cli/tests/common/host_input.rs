@@ -275,12 +275,52 @@ fn stderr_tail(path: &Path) -> std::io::Result<(Vec<u8>, u64)> {
     Ok((tail, total))
 }
 
+/// The label a host-fact refusal of one of these verify runs is recorded
+/// under.
+const V3_SKIP_LABEL: &str = "verify run across a host action";
+
+/// Start the Hermit `command` (a launch after `timeout`), with the bead its
+/// host-fact x86-64-v3 refusal would name: decided before spawning, as the
+/// shared hook's other funnel callers decide it, and `None` where the hook
+/// cannot act for this launch.
+fn spawn_hermit(command: &mut Command) -> (std::process::Child, Option<&'static str>) {
+    let bead = if super::hermit_test::v3_skip_enabled_for(command) {
+        super::hermit_test::v3_skip_bead(command)
+    } else {
+        None
+    };
+    let child = command.spawn().expect("failed to start hermit");
+    (child, bead)
+}
+
+/// Where `child` has exited, hand its status and the stderr it wrote to
+/// `stderr_path` to the shared hook for `bead`, which ends this test at a
+/// host-fact x86-64-v3 refusal and otherwise returns. A refused run ends
+/// before its guest starts, so the harness calls this while it waits on the
+/// guest, rather than meet the refusal only at that wait's deadline.
+fn classify_if_exited(child: &mut std::process::Child, stderr_path: &Path, bead: Option<&str>) {
+    let Some(bead) = bead else {
+        return;
+    };
+    let Ok(Some(status)) = child.try_wait() else {
+        return;
+    };
+    let output = std::process::Output {
+        status,
+        stdout: Vec::new(),
+        stderr: std::fs::read(stderr_path).unwrap_or_default(),
+    };
+    super::hermit_test::abort_on_host_fact_v3_refusal_with_bead(V3_SKIP_LABEL, bead, &output);
+}
+
 /// Open `fifo` for writing once a reader has it open, or panic at `deadline`.
+/// A `child` that exits first is handed to [`classify_if_exited`] for `bead`.
 fn open_fifo_writer(
     fifo: &Path,
     deadline: std::time::Instant,
     child: &mut std::process::Child,
     stderr_path: &Path,
+    bead: Option<&str>,
 ) -> std::fs::File {
     use std::os::unix::fs::OpenOptionsExt;
     loop {
@@ -291,6 +331,7 @@ fn open_fifo_writer(
         {
             Ok(file) => return file,
             Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                classify_if_exited(child, stderr_path, bead);
                 assert!(
                     std::time::Instant::now() < deadline,
                     "the guest never opened {} for reading\n{}",
@@ -306,7 +347,12 @@ fn open_fifo_writer(
 
 /// Run `guest` ([`HOST_INPUT_GUEST`] or [`SELF_REPLACING_GUEST`]) under
 /// `hermit` with `global_args` (such as `--backend=sabre`) and `envs`, as
-/// `run --strict --verify --verify-strict`. The host sends `lines[0]` to run
+/// `run --strict --max-timeslice=disabled --verify --verify-strict`:
+/// preemption is no part of what these cases check (the guest blocks on
+/// the FIFO and on its child's exit), and a disabled timeslice keeps a
+/// strict run off the retired-branch counter, so a worker whose counter
+/// is inexact runs the case rather than refusing it. The host sends
+/// `lines[0]` to run
 /// 1 and `lines[1]` to run 2; before sending to run 1, it replaces `F` with
 /// an identical copy when `replace_in_run1` is set. Returns the input
 /// directory, stderr, and the typed report.
@@ -326,7 +372,7 @@ pub fn verify_across_host_action(
     verify_across_host_action_with(
         hermit,
         global_args,
-        &["--strict"],
+        &["--strict", "--max-timeslice=disabled"],
         envs,
         name,
         guest,
@@ -369,7 +415,8 @@ pub fn verify_across_host_action_with(
     let report_path = root.join("verify.json");
     let stderr_path = root.join("stderr");
     let stderr_file = std::fs::File::create(&stderr_path).expect("create stderr file");
-    let mut child = Command::new("timeout")
+    let mut command = Command::new("timeout");
+    command
         .args(["--kill-after", "5s", "180s"])
         .arg(hermit)
         .args(global_args)
@@ -395,13 +442,12 @@ pub fn verify_across_host_action_with(
         .envs(envs.iter().copied())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(stderr_file)
-        .spawn()
-        .expect("failed to start hermit");
+        .stderr(stderr_file);
+    let (mut child, bead) = spawn_hermit(&mut command);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(170);
 
     // Run 1: once its guest waits on the FIFO it has opened F once.
-    let mut writer = open_fifo_writer(&fifo, deadline, &mut child, &stderr_path);
+    let mut writer = open_fifo_writer(&fifo, deadline, &mut child, &stderr_path, bead);
     if replace_in_run1 {
         let copy = root.join("F.new");
         std::fs::copy(root.join("F"), &copy).expect("copy F");
@@ -422,7 +468,7 @@ pub fn verify_across_host_action_with(
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    let mut writer = open_fifo_writer(&fifo, deadline, &mut child, &stderr_path);
+    let mut writer = open_fifo_writer(&fifo, deadline, &mut child, &stderr_path, bead);
     writeln!(writer, "{}", lines[1]).expect("send run 2 its line");
     drop(writer);
 
@@ -477,7 +523,8 @@ pub fn verify_across_attempts(
     let report_path = root.join("verify.json");
     let stderr_path = root.join("stderr");
     let stderr_file = std::fs::File::create(&stderr_path).expect("create stderr file");
-    let mut child = Command::new("timeout")
+    let mut command = Command::new("timeout");
+    command
         .args(["--kill-after", "5s", "300s"])
         .arg(hermit)
         .arg("run")
@@ -497,9 +544,8 @@ pub fn verify_across_attempts(
         .arg(&root)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(stderr_file)
-        .spawn()
-        .expect("failed to start hermit");
+        .stderr(stderr_file);
+    let (mut child, bead) = spawn_hermit(&mut command);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(290);
 
     for (attempt, (replace_in_run1, lines)) in attempts.iter().enumerate() {
@@ -515,6 +561,7 @@ pub fn verify_across_attempts(
             .count()
             <= attempt
         {
+            classify_if_exited(&mut child, &stderr_path, bead);
             assert!(
                 std::time::Instant::now() < deadline,
                 "run 1 of attempt {} never started\n{}",
@@ -525,7 +572,7 @@ pub fn verify_across_attempts(
         }
         // Run 1 of this attempt: once its guest waits on the FIFO it has
         // opened F once.
-        let mut writer = open_fifo_writer(&fifo, deadline, &mut child, &stderr_path);
+        let mut writer = open_fifo_writer(&fifo, deadline, &mut child, &stderr_path, bead);
         if *replace_in_run1 {
             let copy = root.join("F.new");
             std::fs::copy(root.join("F"), &copy).expect("copy F");
@@ -549,7 +596,7 @@ pub fn verify_across_attempts(
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let mut writer = open_fifo_writer(&fifo, deadline, &mut child, &stderr_path);
+        let mut writer = open_fifo_writer(&fifo, deadline, &mut child, &stderr_path, bead);
         writeln!(writer, "{}", lines[1]).expect("send run 2 its line");
         drop(writer);
     }
@@ -593,7 +640,8 @@ pub fn verify_ended_in_run_1(
     let report_path = root.join("verify.json");
     let stderr_path = root.join("stderr");
     let stderr_file = std::fs::File::create(&stderr_path).expect("create stderr file");
-    let mut child = Command::new("timeout")
+    let mut command = Command::new("timeout");
+    command
         .args(["--kill-after", "5s", "180s"])
         .arg(hermit)
         .arg("run")
@@ -616,11 +664,10 @@ pub fn verify_ended_in_run_1(
         .arg(&root)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(stderr_file)
-        .spawn()
-        .expect("failed to start hermit");
+        .stderr(stderr_file);
+    let (mut child, bead) = spawn_hermit(&mut command);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(170);
-    let mut writer = open_fifo_writer(&fifo, deadline, &mut child, &stderr_path);
+    let mut writer = open_fifo_writer(&fifo, deadline, &mut child, &stderr_path, bead);
     writeln!(writer, "{line}").expect("send run 1 its line");
     drop(writer);
     let status = loop {
@@ -714,7 +761,8 @@ pub fn verify_across_a_host_cache_rename(hermit: &Path, name: &str) -> HostCache
     let report_path = root.join("verify.json");
     let stderr_path = root.join("stderr");
     let stderr_file = std::fs::File::create(&stderr_path).expect("create stderr file");
-    let mut child = Command::new("timeout")
+    let mut command = Command::new("timeout");
+    command
         .args(["--kill-after", "5s", "300s"])
         .args(["unshare", "-rm", "/bin/sh", "-c"])
         .arg(r#"mount --bind "$1/etc" /etc || exit 9; shift; exec "$@""#)
@@ -740,9 +788,8 @@ pub fn verify_across_a_host_cache_rename(hermit: &Path, name: &str) -> HostCache
         .arg(&root)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(stderr_file)
-        .spawn()
-        .expect("failed to start hermit");
+        .stderr(stderr_file);
+    let (mut child, bead) = spawn_hermit(&mut command);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(290);
 
     'attempts: for attempt in 0..2 {
@@ -754,6 +801,7 @@ pub fn verify_across_a_host_cache_rename(hermit: &Path, name: &str) -> HostCache
             .count()
             <= attempt
         {
+            classify_if_exited(&mut child, &stderr_path, bead);
             // A hermit that ended after the first pair did not rerun it.
             if attempt > 0 && child.try_wait().expect("poll hermit").is_some() {
                 break 'attempts;
@@ -766,7 +814,7 @@ pub fn verify_across_a_host_cache_rename(hermit: &Path, name: &str) -> HostCache
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let mut writer = open_fifo_writer(&fifo, deadline, &mut child, &stderr_path);
+        let mut writer = open_fifo_writer(&fifo, deadline, &mut child, &stderr_path, bead);
         if attempt == 0 {
             std::fs::rename(&new, etc.join("ld.so.cache")).expect("replace the cache");
         }
@@ -787,7 +835,7 @@ pub fn verify_across_a_host_cache_rename(hermit: &Path, name: &str) -> HostCache
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let mut writer = open_fifo_writer(&fifo, deadline, &mut child, &stderr_path);
+        let mut writer = open_fifo_writer(&fifo, deadline, &mut child, &stderr_path, bead);
         writeln!(writer, "go").expect("send run 2 its line");
         drop(writer);
     }

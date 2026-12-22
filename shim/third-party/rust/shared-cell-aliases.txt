@@ -11,7 +11,11 @@
 # for Reverie's. That gap is the only thing that stopped one cell from serving
 # both; there is no version conflict behind it.
 #
-# Never list a crate Reindeer already aliases. bootstrap/regenerate-rust-deps
+# Never list a path crate, such as the liteinst crates inside the Reverie
+# submodule: Reindeer walks path crates for their dependencies but emits no
+# rules for them, because the cell that holds them builds them, so there is
+# no versioned target to alias. Never list a crate Reindeer already aliases
+# either. bootstrap/regenerate-rust-deps
 # refuses such an entry after vendoring ("already exists in the generated
 # BUCK"); scripts/check-buck-graph-drift.rs applies the rule above statically,
 # from Cargo.lock, and refuses it before then.
@@ -30,9 +34,6 @@ kvm-bindings
 kvm-ioctls
 linked-hash-map
 linux-raw-sys
-liteinst
-liteinst-aarch64
-liteinst-aarch64-patch
 memmap2
 never-say-never
 num-traits
@@ -43,4 +44,3 @@ quickcheck
 tokio-stream
 typed-arena
 unwind
-zerocopy

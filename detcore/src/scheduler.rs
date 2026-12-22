@@ -20,6 +20,7 @@ mod cpu_affinity_tests;
 pub(crate) mod discarded_at_send;
 #[cfg(test)]
 pub(crate) mod exec_teardown_tests;
+pub(crate) mod expiry_log;
 mod fair_continuation;
 #[cfg(test)]
 mod gated_wait_tests;
@@ -30,6 +31,7 @@ pub(crate) mod guest_send_admission;
 #[cfg(test)]
 mod guest_send_admission_tests;
 pub(crate) mod itimer_coalesce;
+pub(crate) mod outside_signal_refusal;
 pub(crate) mod parked;
 #[cfg(test)]
 pub(crate) mod parked_tests;
@@ -140,6 +142,12 @@ use crate::resources::LOOPBACK_POLL_YIELD_FYI;
 use crate::resources::Permission;
 use crate::resources::ResourceID;
 use crate::resources::Resources;
+use crate::resources::SignalWakeContract;
+use crate::scheduler::expiry_log::Expiry;
+use crate::scheduler::expiry_log::ExpiryKind;
+use crate::scheduler::expiry_log::ExpiryRefusal;
+use crate::scheduler::expiry_log::ExpiryWriter;
+use crate::scheduler::expiry_log::LogLine;
 use crate::scheduler::rejoin_log::PoppedEvent;
 use crate::scheduler::rejoin_log::Rejoin;
 use crate::scheduler::rejoin_log::RejoinRefusal;
@@ -213,6 +221,9 @@ pub enum SchedResponse {
     /// The guest was interrupted by a signal while waiting on the scheduler, and will now execute
     /// the handler.
     Signaled(Option<Vec<SigWrapper>>),
+    /// A polling wait's host deadline passed: the loop makes one final
+    /// attempt, then ends with its timeout result.
+    Expired,
     ObserveSignal(Box<parked::AlarmControl>),
     /// The original qualified in-guest sleep must stage its consumed SIGALRM.
     InGuestFatalAlarm,
@@ -318,6 +329,10 @@ struct ExecTeardown {
 /// OR the thread might "park" because it's really exited.
 pub type SchedRequest = Result<Resources, ThreadExited>;
 
+/// A polling wait due at the pass's host-time read: thread, host
+/// deadline, kind, sequence and virtual twin.
+type DueHostPoller = (DetTid, u64, ExpiryKind, u64, LogicalTime);
+
 /// Unit value to signal that the thread has exited.
 // TODO: could put an exit status here.
 #[derive(Debug, Clone)]
@@ -349,6 +364,11 @@ pub struct FutexWaiter {
     /// no signal it sleeps again where it was (`Scheduler::park_futex_waiter`).
     /// It leaves the queue when its call ends (`Scheduler::leave_pi_futex_queue`).
     woken: bool,
+    /// Under `hermit record` with real time and its replay, the sequence of
+    /// the host-clock wait this waiter's timeout filed (`HostWait::sequence`);
+    /// `None` for an untimed wait. It binds a filed host wait to the
+    /// thread's current wait (`Scheduler::a_current_host_wait_can_wake`).
+    timed_sequence: Option<u64>,
 }
 
 /// The owner of a contended priority-inheritance futex: the thread that holds
@@ -626,7 +646,7 @@ fn poll_wake_signals(state: &KernelSignalState, records: bool) -> u64 {
 pub enum DrainWokenWaiter {
     /// A parked precise-mode futex waiter.
     FutexWaiter,
-    /// A restartable internal IO poll (`restartable_internal_io_signals`).
+    /// An internal IO poll with a wake contract (`internal_io_wake_signals`).
     Poll,
 }
 
@@ -683,6 +703,11 @@ pub struct BlockedPool {
     /// Futex waiters whose deadlines expired and must receive `ETIMEDOUT` when scheduled.
     /// Timed-out waiters are removed from `futex_waiters` before entering the run queue.
     pub timed_out_futex_waiters: HashSet<DetTid>,
+
+    /// Polling waits whose host deadline step2b found due and logged: their
+    /// next grant answers Expired, and the loop makes one final attempt.
+    /// Sorted, so group order never depends on hash iteration.
+    pub expired_pollers: BTreeSet<DetTid>,
 
     /// Threads whose next event is waiting on a point in time to proceed.
     ///
@@ -1022,7 +1047,7 @@ struct HbRuntime {
     /// [`Scheduler::hb_flush_wakes`] re-admits parked threads at the next
     /// `step3` boundary. Re-admission is *deferred* to that boundary because it
     /// pushes to the run queue, which is illegal while a `tentative_pop`
-    /// selection is in progress (as it is inside `block_for_one_resource`,
+    /// selection is in progress (as it is inside `block_for_one_resource_with`,
     /// where anchors fire).
     wake_pending: bool,
     /// For each parked thread, the anchors it is held at (those whose gate was
@@ -1298,6 +1323,22 @@ impl HbRuntime {
     }
 }
 
+/// The `pidfd_getfd` lifecycle of one process incarnation, decided
+/// once from scheduler records (`Scheduler::pidfd_target_state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PidfdTargetState {
+    /// No exit recorded: the task lives.
+    Live,
+    /// Exit recorded but not yet consumed by a reap: the task still
+    /// exists (an unreaped zombie or a retiring leader), so the access
+    /// decision precedes the missing-files `ESRCH`.
+    Exiting,
+    /// The exit was consumed (ordinary reap, autoreap, or init-orphan
+    /// reap): Linux already released the task, so `ESRCH` precedes any
+    /// access check.
+    Gone,
+}
+
 /// Which end of a thread's priority band a run-queue admission targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AdmitSide {
@@ -1422,6 +1463,13 @@ struct PendingTimeSkip {
     /// waits in an idle guest-state poll and that nothing else can run
     /// (`revalidated_idle_poll_jump`).
     requester: DetTid,
+    /// Whether the alone proof that formed this request counted any filed
+    /// request carrying `poll_has_no_descriptors` (the requester or an idle
+    /// other), computed as a superset scan at request time. Such a jump
+    /// additionally requires the ready-work barrier where it is made
+    /// (`fast_forward_to_next_finite_deadline`); a jump with no filed
+    /// no-descriptor request is unchanged from before that classification.
+    counts_no_descriptor_poller: bool,
 }
 
 /// Where the scheduler's jumps of global time come from.
@@ -1663,6 +1711,28 @@ pub struct Scheduler {
     /// never part of a deadlock. An entry is dropped when its process is
     /// reaped.
     sigkilled_processes: BTreeSet<DetPid>,
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(D133876930): committed-only SIGKILL pidfd evidence.
+    /// Processes a SIGKILL commit (never a pre-send group notice) has
+    /// doomed, for `pidfd_getfd` exit evidence alone: a group notice
+    /// before its send may survive a failed kill, so its members still
+    /// exist until a commit records them here. Cleared with
+    /// `sigkilled_processes` at a reap or re-registration.
+    committed_sigkilled_processes: BTreeSet<DetPid>,
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(D133876930): consumed pidfd gone and retire-guard records.
+    /// Processes whose exit a reap consumed (`consume_child_wait`):
+    /// gone for `pidfd_getfd` from that deterministic consumption
+    /// until the pid registers a new process. Kept apart from the
+    /// unreaped records a reap clears, so a reaped target is never
+    /// classified still-existing or unreaped again.
+    pidfd_gone_processes: BTreeSet<DetPid>,
+    /// Leaders whose committed/retired exit a reap already consumed
+    /// but whose host-timed deregistration has not yet accounted
+    /// them: that deregistration must change nothing more (no second
+    /// process end, no re-zombification). Cleared when the
+    /// deregistration accounts the thread or the tid registers again.
+    consumed_exit_guards: BTreeSet<DetTid>,
     /// Processes a SIGKILL was committed against, for priority-inheritance
     /// futexes (`Scheduler::pi_futex_thread_doomed`): recorded by
     /// `record_committed_sigkill` alone, after the send or at a reserved
@@ -1717,6 +1787,12 @@ pub struct Scheduler {
     /// Task states `read_task_state` reports in unit tests.
     #[cfg(test)]
     test_task_states: BTreeMap<DetTid, char>,
+    /// Threads whose state `read_task_state` fails to read in unit tests.
+    #[cfg(test)]
+    test_task_state_errors: BTreeSet<DetTid>,
+    /// How many times `read_task_state` was called, in unit tests.
+    #[cfg(test)]
+    test_task_state_reads: std::sync::atomic::AtomicU32,
     /// Set by a SIGKILL whose victim the scheduler cannot name (a pidfd with
     /// no recorded process): from then on no child wait counts as part of a
     /// deadlock ([`Scheduler::record_unresolved_sigkill`]).
@@ -2030,9 +2106,29 @@ pub struct Scheduler {
     /// waiting for the threads in `blocked.signaled_background` to post their
     /// continuations; `None` while the set is empty.
     signaled_background_since: Option<std::time::Instant>,
-    /// Set when the release barrier's watchdog expires; the scheduler loop
-    /// ends the run with it (`exit_on_scheduler_refusal`).
+    /// Set when one of the release barrier's limits is reached; the scheduler
+    /// loop ends the run with it (`exit_on_scheduler_refusal`).
     signaled_background_refusal: Option<SignaledBackgroundRefusal>,
+    /// The most sampled sleep one armed thread may accumulate at the release
+    /// barrier (`Config::release_barrier_sleep_limit`).
+    release_barrier_sleep_limit: Duration,
+    /// The most host time the release barrier may wait in all
+    /// (`Config::release_barrier_backstop`).
+    release_barrier_backstop: Duration,
+    /// The release barrier's sleep accounting for each armed thread it has
+    /// found with its continuation unposted, from that pass until the armed
+    /// set is released or the thread departs.
+    release_member_sleep: BTreeMap<DetTid, ReleaseMemberSleep>,
+    /// The release-barrier refusals this scheduler recorded, by kind.
+    release_valve_refusals: ReleaseValveRefusals,
+    /// The host time the release barrier reads in unit tests, in place of the
+    /// monotonic clock (`Scheduler::host_now`).
+    #[cfg(test)]
+    test_host_now: Option<std::time::Instant>,
+    /// A unit test's shut epoch gate, in place of the race probe
+    /// (`Scheduler::release_epoch_gate_shut`).
+    #[cfg(test)]
+    test_epoch_gate_shut: bool,
     /// When step2a began skipping turns for vfork barriers that wait for a
     /// backend event (`Pending` or `Released` ones); `None` while none waits.
     vfork_barrier_wait_since: Option<std::time::Instant>,
@@ -2134,6 +2230,70 @@ pub struct Scheduler {
     /// The timed events popped in turn `.0`, in order, with their deadlines:
     /// a readmission logs those of its own turn (`log_rejoin`).
     turn_pops: (u64, Vec<PoppedEvent>),
+    /// `hermit record` with time not virtualized
+    /// (`RECORD_REPLAY_VIRTUALIZES_TIME` is false): a timed wait filed with a
+    /// host deadline runs on the host clock (`TimedEvents::insert_host`), and
+    /// `step2b_process_timed` ends it once the host clock passes it, logging
+    /// where (`expiry_writer`).
+    host_clock_record: bool,
+    /// `hermit replay` of such a recording: a host-clock wait ends only where
+    /// the expiry log says (`expiry_replay`), and no clock is read.
+    host_clock_replay: bool,
+    /// `hermit record`: where `step2b_process_timed` logs each host-clock
+    /// expiry (see `expiry_log`).
+    expiry_writer: Option<ExpiryWriter>,
+    /// `hermit replay`: the logged lines not yet replayed. A log that
+    /// cannot be read is refused when the scheduler is made.
+    expiry_replay: Option<std::collections::VecDeque<LogLine>>,
+    /// Set when replay cannot follow the expiry log; the scheduler loop ends
+    /// the run with it (`exit_on_scheduler_refusal`).
+    expiry_refusal: Option<ExpiryRefusal>,
+    /// `hermit record`: the state and refusal of the pending and take checks
+    /// (`outside_signal_refusal`).
+    outside_signals: outside_signal_refusal::OutsideSignalWatch,
+    /// Per thread, how many host-clock waits and timer armings it has filed;
+    /// each carries its count, which the expiry log names. Timer armings
+    /// draw from their key thread's count (the arming thread, or the named
+    /// thread for `SIGEV_THREAD_ID`); periodic forwards draw fresh at pop.
+    host_wait_sequence: BTreeMap<DetTid, u64>,
+    /// The (turn, wakes) point the last expiry-log line was written or
+    /// applied at, and the pass ordinal within it. A point spans passes
+    /// when step3 selects nothing; the ordinal counts step2b executions
+    /// at the point, so record and replay number pops alike. Under the
+    /// controlled model, maintenance refreshes also run step2b; host-clock
+    /// expiry logging there is future KVM work. The point starts past any
+    /// real one, so the first pass numbers itself zero.
+    expiry_log_point: (u64, u64),
+    expiry_log_pass: u64,
+    /// `hermit record`: the readmissions written to the rejoin log so far,
+    /// which each expiry line carries (`Expiry::rejoins`).
+    rejoins_logged: u64,
+    /// `hermit replay`: how many readmissions the rejoin log held at the
+    /// start, so that those replayed so far are this less the ones left.
+    rejoin_replay_total: u64,
+    /// `hermit record`: host-clock reads that decided whether a host-clock
+    /// wait ended, and backoff sleeps capped at a host deadline. Replay makes
+    /// neither. They are reported at the end of the run outside the INFO
+    /// summary, which `--verify` compares between record and replay.
+    host_clock_reads: u64,
+    capped_sleeps: u64,
+    /// Host-clock waits ended (`end_host_wait`): logged in record, replayed
+    /// in replay.
+    expiries_seen: u64,
+    /// `hermit replay`: since when the run has waited with only host-clock
+    /// waits pending and no logged expiry due (`step2d_wait_for_host_clock`);
+    /// `None` otherwise.
+    host_wait_stalled_since: Option<std::time::Instant>,
+    /// `hermit record`: whether the open-idle notice has been printed: every
+    /// thread waits in a wait only a signal can end, and the recording waits
+    /// as Linux would. Once per run.
+    open_idle_noticed: bool,
+    /// The threads whose host-clock sleep ended (`end_host_wait`), each with
+    /// its sleep's virtual target: the pending request for that target is
+    /// granted when the thread is next chosen (`block_for_one_resource`),
+    /// where virtual time alone would never grant it, and parks again
+    /// otherwise.
+    host_waits_ended: BTreeMap<DetTid, LogicalTime>,
     /// Work and span of the schedule (`--work-span-report`, [`work_span`]);
     /// empty when off.
     work_span: work_span::WorkSpanState,
@@ -2145,6 +2305,12 @@ pub struct Scheduler {
     /// Passes of the controlled loop that waited (`Action::Wait`).
     #[cfg(test)]
     controlled_turn_waits: u64,
+    /// Count calls, including those with no pending request. Record the
+    /// count at the IO stage only if the turn marked the pass complete.
+    #[cfg(test)]
+    time_skip_passes: u64,
+    #[cfg(test)]
+    skips_at_stage_two: Option<u64>,
     /// While set and not yet released, each pass of the controlled loop that
     /// finds a parked observation open first pauses with the scheduler
     /// unlocked, before it drains control intents and checks quiescence
@@ -2964,6 +3130,17 @@ pub struct Scheduler {
     /// preemption replay's change points carry the recorded priorities, which
     /// already hold any bound applied when they were recorded.
     chaos_bounds_starvation: bool,
+    /// A cached copy of the same (immutable) field in Config: how many
+    /// chaos timer-slice change points may pass a runnable thread over,
+    /// since its last committed turn, before the changing thread moves
+    /// behind it ([`Self::bound_chaos_starvation`]). Each pass ends a
+    /// slice, capped by `--max-timeslice` of the thread's own time and, for
+    /// a thread that takes many turns, by `chaos_turns_per_slice` of its
+    /// turns (`Self::chaos_slice_spent_in_turns`), or at once while a thread
+    /// that has not yet run is overdue (`Self::chaos_first_turn_overdue`),
+    /// so a passed-over thread waits at most this many slices of a thread
+    /// that never blocks.
+    chaos_passover_bound: u32,
     /// Under chaos, how many timer-slice change points have passed each runnable
     /// thread over since its last committed turn
     /// ([`Self::bound_chaos_starvation`]).
@@ -3076,6 +3253,17 @@ pub struct ThreadTree {
     /// (`ProcessWaitMetadata::parent_exec_generation`).
     exec_generations: HashMap<DetPid, u64>,
 
+    /// The image each process runs now, as a serial the tree hands out when
+    /// the process is created and at each of its successful execs
+    /// (`process_image_id`). No two images of a run share a serial, so a reused
+    /// pid names a new image too, which `exec_generations` alone would not. An
+    /// entry goes when its process's terminal status is consumed
+    /// (`Scheduler::consume_child_wait`), with its `process_parent` entry.
+    process_images: HashMap<DetPid, u64>,
+
+    /// The last serial `process_images` handed out; 0 before the first.
+    last_image_serial: u64,
+
     /// Processes that made themselves child subreapers with
     /// `prctl(PR_SET_CHILD_SUBREAPER)` (Linux's
     /// `signal_struct::is_child_subreaper`). The flag survives exec, because
@@ -3169,6 +3357,16 @@ pub struct ThreadTree {
     cpu_homes: HashMap<DetTid, u32>,
     /// How many tasks the run has created, the next task's home.
     cpu_homes_given: u32,
+    /// Each task's start, Linux's `task_struct::start_boottime`, which
+    /// `copy_process` sets as it creates the task: the run's global virtual
+    /// time when Detcore registered it, in its creator's turn
+    /// (`Self::record_task_start`), which a rendered `/proc/<pid>/stat`
+    /// shows as its start time (field 22). Exec keeps it: a thread that
+    /// execs takes its leader's (`de_thread`), which stays under the
+    /// leader's number. Like `task_comms`, entries are kept for the run, and
+    /// a number given out again starts with none until its registration
+    /// records the new task's.
+    task_starts: HashMap<DetTid, LogicalTime>,
     /// The guest-visible parent of each process whose real parent is outside
     /// the guest's process tree, its own `getppid` answer
     /// (`Scheduler::record_external_parent`): the run's root process, and a
@@ -3428,12 +3626,18 @@ impl ThreadTree {
         };
         self.cpu_homes.insert(child_dettid, self.cpu_homes_given);
         self.cpu_homes_given = self.cpu_homes_given.wrapping_add(1);
+        // A reused number does not keep the old task's start; the
+        // registration records the new one (`Self::record_task_start`).
+        self.task_starts.remove(&child_dettid);
         // A new task has used no CPU time (`copy_process` zeroes its
         // accounting); a reused number does not keep the old task's.
         self.published_thread_cpu.remove(&child_dettid);
         if is_group_leader {
             self.published_process_cpu.remove(&child_dettid);
             self.exit_codes.remove(&child_dettid);
+            // A new process runs a new image (`process_image_id`), a reused pid
+            // included.
+            self.new_process_image_id(child_dettid);
             // A new process starts with its creator's resource limits
             // (`copy_signal` copies `rlim`) and no recorded outside parent.
             let creator = self.thread_to_leader.get(&parent_dettid).copied();
@@ -3695,6 +3899,13 @@ impl ThreadTree {
         }
     }
 
+    /// Record `start` as the start of the task `tid` just registered
+    /// (`task_starts`): the global virtual time of its registration, in its
+    /// creator's turn.
+    pub fn record_task_start(&mut self, tid: DetTid, start: LogicalTime) {
+        self.task_starts.insert(tid, start);
+    }
+
     /// The parent-death bookkeeping of the exec'ing task `former`, which
     /// survives under the leader's tid `leader` (Linux's `exchange_tids`):
     /// the children whose parent it is keep it, and its own parent-death
@@ -3726,6 +3937,9 @@ impl ThreadTree {
         if let Some(home) = self.cpu_homes.remove(&former) {
             self.cpu_homes.insert(leader, home);
         }
+        // Its start does not move: the leader's stays, which Linux gives the
+        // task that execs (`de_thread`: "we also take its birthdate").
+        self.task_starts.remove(&former);
     }
 
     /// `process`'s successful exec count (`exec_generations`).
@@ -3733,12 +3947,30 @@ impl ThreadTree {
         self.exec_generations.get(&process).copied().unwrap_or(0)
     }
 
+    /// Give `process` a new image serial (`process_images`), one no image of
+    /// the run had before.
+    fn new_process_image_id(&mut self, process: DetPid) {
+        self.last_image_serial += 1;
+        self.process_images.insert(process, self.last_image_serial);
+    }
+
+    /// The image `process` runs now (`process_images`), if the tree knows it:
+    /// a write-served procfs `mem` file names the image of its opener as of
+    /// the open (`crate::fd::proc_mem_writer`).
+    pub fn process_image_id(&self, process: DetPid) -> Option<crate::fd::ProcessImageId> {
+        self.process_images
+            .get(&process)
+            .map(|&serial| crate::fd::ProcessImageId { process, serial })
+    }
+
     /// Apply Linux's exit-signal rules for a successful exec by `process`: its
     /// own exit signal becomes SIGCHLD (so it leaves the clone wait class),
     /// and its exec count advances, which turns the notification of each child
-    /// it created before this exec into SIGCHLD (`notification_signal`).
+    /// it created before this exec into SIGCHLD (`notification_signal`). The
+    /// process now runs a new image (`process_image_id`).
     pub fn record_successful_exec(&mut self, process: DetPid) {
         *self.exec_generations.entry(process).or_insert(0) += 1;
+        self.new_process_image_id(process);
         if self
             .sigchld_autoreap
             .get(&process)
@@ -4078,22 +4310,30 @@ impl Backoff {
         Backoff { count: 0 }
     }
 
-    async fn further(&mut self, blocking: bool) {
+    /// Back off once more: yield for the first rounds, then sleep, doubling
+    /// up to 10 ms. Under `hermit record` a pending host-clock wait passes
+    /// `cap`, the time left to its host deadline, and the sleep is no longer
+    /// than that (`Scheduler::host_wait_backoff_cap`). Returns whether the cap
+    /// shortened the sleep.
+    async fn further(&mut self, blocking: bool, cap: Option<Duration>) -> bool {
         self.count += 1;
         const YIELDS_FIRST: u64 = 10;
-        if blocking {
-            if self.count <= YIELDS_FIRST {
+        if self.count <= YIELDS_FIRST {
+            if blocking {
                 std::thread::yield_now();
             } else {
-                let micros = backoff_sleep_micros(self.count - YIELDS_FIRST);
-                std::thread::sleep(Duration::from_micros(micros));
+                tokio::task::yield_now().await;
             }
-        } else if self.count <= YIELDS_FIRST {
-            tokio::task::yield_now().await;
-        } else {
-            let micros = backoff_sleep_micros(self.count - YIELDS_FIRST);
-            tokio::time::sleep(Duration::from_micros(micros)).await;
+            return false;
         }
+        let backoff = Duration::from_micros(backoff_sleep_micros(self.count - YIELDS_FIRST));
+        let sleep = cap.map_or(backoff, |cap| backoff.min(cap));
+        if blocking {
+            std::thread::sleep(sleep);
+        } else {
+            tokio::time::sleep(sleep).await;
+        }
+        sleep < backoff
     }
 
     fn reset(&mut self) {
@@ -4105,6 +4345,87 @@ impl Backoff {
 /// 10 ms once 2^round would pass 8192 us.
 fn backoff_sleep_micros(round: u64) -> u64 {
     if round > 13 { 10_000 } else { 1 << round }
+}
+
+/// Whether a recording's expiry log fits its rejoin log: a crash can cut one
+/// log short and not the other, and an expiry ordered after more
+/// readmissions than the rejoin log holds (`Expiry::rejoins`) could never be
+/// replayed, so replay refuses such a recording before the guest starts.
+fn expiry_counts_fit_rejoins(
+    lines: &std::collections::VecDeque<LogLine>,
+    rejoin_lines: u64,
+) -> Result<(), ExpiryRefusal> {
+    let last_rejoins = lines.back().map(LogLine::rejoins);
+    match last_rejoins {
+        Some(rejoins) if rejoins > rejoin_lines => Err(ExpiryRefusal {
+            reason: format!(
+                "the recording's expiry log orders an expiry after {rejoins} readmissions, but its \
+                 rejoin log holds {rejoin_lines}"
+            ),
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// The host's `CLOCK_MONOTONIC` in nanoseconds: the clock a host-clock wait's
+/// deadline is on (`Scheduler::file_host_wait`), which under `hermit record`
+/// is also the guest's. Only record reads it; replay never does.
+fn host_monotonic_ns() -> u64 {
+    let now = nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC)
+        .expect("CLOCK_MONOTONIC is always readable");
+    (now.tv_sec() as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(now.tv_nsec() as u64)
+}
+
+/// What [`Scheduler::block_for_one_resource`] reads of the request the turn
+/// acts on (`Resources`): the errno a signal interrupts it with, the signal
+/// mask it blocks under, and, for a sleep under `hermit record` with real
+/// time and its replay, its host deadline (`Resources::host_deadline`).
+/// Taken from that request by the caller (`BlockingRequest::of`), so the
+/// deadline a sleep waits for is its own request's.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct BlockingRequest {
+    signal_interrupt_errno: Option<i32>,
+    blocked_signal_mask: Option<u64>,
+    /// The request's `Resources::blocked_signal_mask_unknown`: the call
+    /// sleeps under a temporary mask its turn could not read faithfully,
+    /// so its grant records no sleeping mask and arms nothing from one.
+    /// Carried here, so no grant can fall back to the thread's own mask
+    /// for such a call.
+    mask_unknown: bool,
+    host_deadline: Option<u64>,
+}
+
+impl BlockingRequest {
+    fn of(request: &Resources) -> Self {
+        Self {
+            signal_interrupt_errno: request.signal_interrupt_errno(),
+            blocked_signal_mask: request.blocked_signal_mask,
+            mask_unknown: request.blocked_signal_mask_unknown,
+            host_deadline: request.host_deadline,
+        }
+    }
+
+    /// A request with these signal facts and no host deadline.
+    #[cfg(test)]
+    fn new(signal_interrupt_errno: Option<i32>, blocked_signal_mask: Option<u64>) -> Self {
+        Self {
+            signal_interrupt_errno,
+            blocked_signal_mask,
+            mask_unknown: false,
+            host_deadline: None,
+        }
+    }
+
+    /// The same request, carrying the host deadline `due`.
+    #[cfg(test)]
+    fn with_host_deadline(self, due: u64) -> Self {
+        Self {
+            host_deadline: Some(due),
+            ..self
+        }
+    }
 }
 
 impl Default for Backoff {
@@ -4278,7 +4599,10 @@ async fn sched_loop_inner(
         // SPINNING below), we need to make sure that other threads can progress so we don't
         // busy-wait too tightly.
         if last_res.is_err() {
-            backoff.further(blocking_backoff).await;
+            let cap = sched.lock().unwrap().host_wait_backoff_cap();
+            if backoff.further(blocking_backoff, cap).await {
+                sched.lock().unwrap().capped_sleeps += 1;
+            }
         } else {
             backoff.reset();
         }
@@ -4345,6 +4669,18 @@ async fn sched_loop_inner(
                         drop(sched);
                         exit_on_scheduler_refusal(&refusal);
                     }
+                }
+                sched.report_host_clock_waits();
+                if let Some(refusal) = sched.unreplayed_expiries() {
+                    drop(sched);
+                    exit_on_scheduler_refusal(&refusal);
+                }
+                // An outside signal that a wait's filing read or a take check
+                // found since the last pass ends the run here too: the run
+                // must not complete as a recording that never saw it.
+                if let Some(refusal) = sched.take_outside_signal_refusal() {
+                    drop(sched);
+                    exit_on_scheduler_refusal(&refusal);
                 }
                 sched.write_work_span_report();
                 if let Some(observer) = &observer {
@@ -4524,11 +4860,17 @@ fn proc_status_signal_mask(pid: DetPid, tid: Option<DetTid>, field: &str) -> Opt
     if crate::syscalls::host_signal_state_reads_refused() {
         return None;
     }
-    let path = match tid {
-        Some(tid) => format!("/proc/{}/task/{}/status", pid.as_raw(), tid.as_raw()),
-        None => format!("/proc/{}/status", pid.as_raw()),
-    };
-    parse_proc_status_signal_mask(&std::fs::read_to_string(path).ok()?, field)
+    // Through the kept-descriptor status cache: the handle is cached,
+    // never the contents, and the bytes are parsed lossily because the
+    // `Name:` line (the thread's comm) need not be UTF-8. That is a
+    // deliberate answer change from the former strict UTF-8 read,
+    // which returned no mask at all for such a task: the kernel's
+    // signal masks do not depend on comm, so a valid mask is read.
+    let status = crate::syscalls::read_proc_status(
+        reverie::Pid::from_raw(pid.as_raw()),
+        tid.map(|tid| reverie::Pid::from_raw(tid.as_raw())),
+    )?;
+    parse_proc_status_signal_mask(&String::from_utf8_lossy(&status), field)
 }
 
 fn parse_proc_status_signal_mask(status: &str, field: &str) -> Option<u64> {
@@ -4542,33 +4884,133 @@ fn parse_proc_status_signal_mask(status: &str, field: &str) -> Option<u64> {
 #[derive(Debug, Clone)]
 pub struct SkipTurn;
 
-/// The release barrier's watchdog expired (`step2_release_signaled_background`):
+/// Which of the release barrier's two limits refused the run
+/// (`step2_release_signaled_background`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseValveKind {
+    /// An armed thread's sampled sleep reached
+    /// `Config::release_barrier_sleep_limit`: `extio-valve-sleep`.
+    Sleep,
+    /// The barrier's host-time wait reached `Config::release_barrier_backstop`:
+    /// `extio-valve-backstop`.
+    Backstop,
+}
+
+impl ReleaseValveKind {
+    /// The refusal's name.
+    pub fn name(self) -> &'static str {
+        match self {
+            ReleaseValveKind::Sleep => "extio-valve-sleep",
+            ReleaseValveKind::Backstop => "extio-valve-backstop",
+        }
+    }
+}
+
+/// The release-barrier refusals this scheduler recorded, by kind, as the
+/// refusal message reports them. The barrier records only its first refusal
+/// and the scheduler loop ends the run there, so each count is 0 or 1: both
+/// are 0 until a refusal, and then exactly the one of its kind is 1. A later
+/// pass that finds a limit reached again (only a unit test makes one) counts
+/// nothing more.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReleaseValveRefusals {
+    /// `extio-valve-sleep` refusals: 0 or 1.
+    pub sleep: u64,
+    /// `extio-valve-backstop` refusals: 0 or 1.
+    pub backstop: u64,
+}
+
+/// The release barrier refused the run (`step2_release_signaled_background`):
 /// committed signals armed these background threads, and they had still not
-/// posted their continuations when it fired. Either the signal reached them
-/// later than the barrier waits, or it never ended their calls (the arming
-/// was wrong). Either way their admission point can no longer be fixed by the
-/// scheduler, so the run is refused instead of being continued with an order
-/// that host timing decides (<https://github.com/rrnewton/hermit/pull/3361>).
+/// posted their continuations when one of its limits was reached, `kind`.
+/// Either the signal reached them later than the barrier waits, or it never
+/// ended their calls (the arming was wrong). Either way their admission point
+/// can no longer be fixed by the scheduler, so the run is refused instead of
+/// being continued with an order that host timing decides
+/// (<https://github.com/rrnewton/hermit/pull/3361>).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignaledBackgroundRefusal {
+    /// The limit that refused the run.
+    pub kind: ReleaseValveKind,
     /// The armed threads that posted no continuation, in `DetTid` order.
     pub unposted: Vec<DetTid>,
+    /// Each unposted thread's counted sleep, in `DetTid` order.
+    pub counted: Vec<(DetTid, Duration)>,
     /// How long, in host time, the barrier had waited when it refused.
     pub waited: Duration,
+    /// The limit `kind` names.
+    pub limit: Duration,
+    /// The scheduler's refusal counts, this refusal included.
+    pub refusals: ReleaseValveRefusals,
 }
 
 impl std::fmt::Display for SignaledBackgroundRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reached = match self.kind {
+            ReleaseValveKind::Sleep => format!(
+                "an armed thread's counted sleep reached --release-barrier-sleep-limit={:?}",
+                self.limit
+            ),
+            ReleaseValveKind::Backstop => format!(
+                "the barrier's wait reached --release-barrier-backstop={:?}",
+                self.limit
+            ),
+        };
         write!(
             f,
-            "hermit refused to continue the run: the signaled background threads {:?} \
-             posted no continuation within {:?} of the release barrier (the signal \
-             that armed them did not end their calls in that time), so their admission \
-             order would depend on host timing",
+            "hermit refused to continue the run ({}): the signaled background threads {:?} \
+             posted no continuation after {:?} of the release barrier, and {reached} (the \
+             signal that armed them did not end their calls in that time), so their admission \
+             order would depend on host timing; counted sleep by thread: {}; release-barrier \
+             refusals: extio-valve-sleep {}, extio-valve-backstop {}",
+            self.kind.name(),
             self.unposted.iter().map(|t| t.as_raw()).collect::<Vec<_>>(),
-            self.waited
+            self.waited,
+            self.counted
+                .iter()
+                .map(|(thread, counted)| format!("{} {counted:?}", thread.as_raw()))
+                .collect::<Vec<_>>()
+                .join(", "),
+            self.refusals.sleep,
+            self.refusals.backstop,
         )
     }
+}
+
+/// One release-barrier sample of an armed thread's host task state
+/// (`Scheduler::sample_release_member`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReleaseSample {
+    /// A successful read showed it runnable (`R`).
+    Runnable,
+    /// A successful read showed it in a stop (`t` or `T`).
+    Stopped,
+    /// A successful read showed it asleep (`S`, `D`) or any other state.
+    Sleeping,
+    /// Its state could not be read; counted as sleeping.
+    ReadError,
+    /// The backend's guest threads are not host tasks, so nothing was read
+    /// (`BackendCapabilities::host_task_reads_reach_guest_threads`); counted.
+    NoHostRead,
+}
+
+impl ReleaseSample {
+    /// Whether the sample shows the thread runnable or stopped: an interval
+    /// between two such samples is not counted.
+    fn awake(self) -> bool {
+        matches!(self, ReleaseSample::Runnable | ReleaseSample::Stopped)
+    }
+}
+
+/// The release barrier's accounting for one armed, unposted thread, from the
+/// first pass that found it so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReleaseMemberSleep {
+    /// The sampled host time counted as sleep.
+    counted: Duration,
+    /// When the last sample was taken, and what it showed.
+    last_at: std::time::Instant,
+    last: ReleaseSample,
 }
 
 impl std::error::Error for SignaledBackgroundRefusal {}
@@ -5039,6 +5481,8 @@ async fn do_ordinary_turn_blocking(
             return Err(SkipTurn);
         }
         let blocked = sched.step2_process_blocked(&global_time);
+        // Between step 2's wakes and step 3's grants.
+        sched.check_host_clock_waits();
         if let Some(refusal) = sched.signaled_background_refusal.take() {
             drop(sched);
             exit_on_scheduler_refusal(&refusal);
@@ -5047,7 +5491,15 @@ async fn do_ordinary_turn_blocking(
             drop(sched);
             exit_on_scheduler_refusal(&refusal);
         }
+        if let Some(refusal) = sched.expiry_refusal.take() {
+            drop(sched);
+            exit_on_scheduler_refusal(&refusal);
+        }
         if let Some(refusal) = sched.take_sigalrm_stop() {
+            drop(sched);
+            exit_on_scheduler_refusal(&refusal);
+        }
+        if let Some(refusal) = sched.take_outside_signal_refusal() {
             drop(sched);
             exit_on_scheduler_refusal(&refusal);
         }
@@ -5100,6 +5552,10 @@ pub async fn do_a_turn_blocking(
         // callbacks may refresh observed time, but must not spend that event
         // budget again and reverse ordinary sleepers' queue-front order.
         let mut timed_event_processed = false;
+        // A refresh after the drain can reach the first timed pop before
+        // stage 1 resumes. Consume the turn's time skips at that first
+        // opportunity, even when no timed event is due yet.
+        let mut refreshed_time_skips = false;
         let mut empty_queue_skip = false;
         loop {
             signal_control::flush_signal_failures(&sched);
@@ -5148,6 +5604,10 @@ pub async fn do_a_turn_blocking(
                         // observation), which the ordinary loop leaves to step 3
                         // or the next pass.
                         state.step2_register_queued_sleeps();
+                        if maintenance == 1 && !refreshed_time_skips {
+                            state.step2_process_time_skips(&global_time);
+                            refreshed_time_skips = true;
+                        }
                         if !timed_event_processed {
                             state.promised_wake_requeued = None;
                             timed_event_processed = state.step2b_process_timed(&global_time);
@@ -5184,6 +5644,10 @@ pub async fn do_a_turn_blocking(
                             if state.replay_waits_before_maintenance() {
                                 return Err(SkipTurn);
                             }
+                            if !refreshed_time_skips {
+                                state.step2_process_time_skips(&global_time);
+                                refreshed_time_skips = true;
+                            }
                             if !timed_event_processed {
                                 state.promised_wake_requeued = None;
                                 timed_event_processed = state.step2b_process_timed(&global_time);
@@ -5201,6 +5665,11 @@ pub async fn do_a_turn_blocking(
                             continue;
                         }
                         2 => {
+                            #[cfg(test)]
+                            {
+                                state.skips_at_stage_two =
+                                    refreshed_time_skips.then_some(state.time_skip_passes);
+                            }
                             state.step2c_process_io_blockers()?;
                             maintenance = 3;
                             continue;
@@ -5684,8 +6153,11 @@ struct ReplayStep {
 /// (`Scheduler::chaos_slice_spent_in_turns`), or at once while a thread that
 /// has not yet run is overdue (`Scheduler::chaos_first_turn_overdue`), so a
 /// passed-over thread that has run waits at most this many slices of a thread
-/// that never blocks.
-const CHAOS_PASSOVER_BOUND: u32 = 2;
+/// that never blocks. This is the default base;
+/// `--chaos-passover-bound` replaces it for the run
+/// (`Config::chaos_passover_bound`), and the new-thread scaling below
+/// scales with that base, so the default run is unchanged.
+const CHAOS_PASSOVER_BOUND: u32 = detcore_model::config::DEFAULT_CHAOS_PASSOVER_BOUND;
 
 /// The slices a runnable thread that has NOT YET RUN may be passed over
 /// through, in virtual nanoseconds of the changing thread's effective maximum
@@ -5742,12 +6214,18 @@ const CHAOS_PASSOVER_NEW_THREAD_CAP: u32 = 40;
 /// while a schedule replay dictates the turns, which follow their recorded
 /// priorities, and under `hermit record`/`hermit replay`, whose maximum is
 /// never below 1 ms, it is 2.
-fn chaos_passover_bound_for(max_timeslice: Option<std::num::NonZeroU64>) -> u32 {
-    max_timeslice.map_or(CHAOS_PASSOVER_BOUND, |max| {
-        let slices = CHAOS_PASSOVER_FLOOR_NANOS.div_ceil(max.get());
-        u32::try_from(slices)
-            .unwrap_or(u32::MAX)
-            .clamp(CHAOS_PASSOVER_BOUND, CHAOS_PASSOVER_NEW_THREAD_CAP)
+fn chaos_passover_bound_for(max_timeslice: Option<std::num::NonZeroU64>, base: u32) -> u32 {
+    // The floor and cap above are stated at the default base of 2 (2 ms,
+    // 40 slices); a configured base scales both in proportion, so a
+    // larger bound really holds a new thread back longer under short
+    // slices too, and a bound of 1 lowers them.
+    let scale = |value: u64| value / u64::from(CHAOS_PASSOVER_BOUND) * u64::from(base);
+    let cap = u32::try_from(scale(u64::from(CHAOS_PASSOVER_NEW_THREAD_CAP)))
+        .unwrap_or(u32::MAX)
+        .max(base);
+    max_timeslice.map_or(base, |max| {
+        let slices = scale(CHAOS_PASSOVER_FLOOR_NANOS).div_ceil(max.get());
+        u32::try_from(slices).unwrap_or(u32::MAX).clamp(base, cap)
     })
 }
 
@@ -6385,6 +6863,38 @@ impl Scheduler {
         };
 
         let (backend_failure_sender, backend_failure_wake) = oneshot::channel();
+        let rejoin_replay = match &cfg.replay_data {
+            Some(dir) if cfg.recordreplay_modes && cfg.replaying => {
+                Some(rejoin_log::read(dir).unwrap_or_else(|err| {
+                    exit_on_scheduler_refusal(&RejoinRefusal {
+                        reason: format!("the recording's rejoin log cannot be read ({err})"),
+                    })
+                }))
+            }
+            // A replayed preemption record carries its own readmissions.
+            // A record without them replays as before, with no log.
+            _ => replayed_rejoins(cfg),
+        };
+        let rejoin_replay_total = rejoin_replay
+            .as_ref()
+            .map_or(0, |rejoins: &std::collections::VecDeque<Rejoin>| {
+                rejoins.len() as u64
+            });
+        let expiry_replay = match &cfg.replay_data {
+            Some(dir) if cfg.recordreplay_modes && !cfg.virtualize_time && cfg.replaying => {
+                let parsed = expiry_log::read(dir).unwrap_or_else(|err| {
+                    exit_on_scheduler_refusal(&ExpiryRefusal {
+                        reason: format!("the recording's expiry log cannot be read ({err})"),
+                    })
+                });
+                if let Err(refusal) = expiry_counts_fit_rejoins(&parsed.lines, rejoin_replay_total)
+                {
+                    exit_on_scheduler_refusal(&refusal);
+                }
+                Some(parsed.lines)
+            }
+            _ => None,
+        };
         Self {
             preemption_writer,
             access_trace,
@@ -6512,6 +7022,9 @@ impl Scheduler {
             released_vfork_barriers: Default::default(),
             vfork_rejoin_edges: Default::default(),
             sigkilled_processes: Default::default(),
+            committed_sigkilled_processes: Default::default(),
+            pidfd_gone_processes: Default::default(),
+            consumed_exit_guards: Default::default(),
             pi_doomed_processes: Default::default(),
             complete_child_lineage: cfg.backend.tracks_process_children,
             committed_exits: Default::default(),
@@ -6521,6 +7034,10 @@ impl Scheduler {
             exited_leader_valve: Duration::from_secs(30),
             #[cfg(test)]
             test_task_states: Default::default(),
+            #[cfg(test)]
+            test_task_state_errors: Default::default(),
+            #[cfg(test)]
+            test_task_state_reads: Default::default(),
             unresolved_sigkill: false,
             pipe_handoff_pending: Default::default(),
             fatal_signal_doomed: Default::default(),
@@ -6579,6 +7096,14 @@ impl Scheduler {
             refuses_parent_death_firing: cfg.in_guest_refuses_host_timed_producers,
             signaled_background_since: None,
             signaled_background_refusal: None,
+            release_barrier_sleep_limit: cfg.release_barrier_sleep_limit,
+            release_barrier_backstop: cfg.release_barrier_backstop,
+            release_member_sleep: Default::default(),
+            release_valve_refusals: Default::default(),
+            #[cfg(test)]
+            test_host_now: None,
+            #[cfg(test)]
+            test_epoch_gate_shut: false,
             vfork_barrier_wait_since: None,
             vfork_barrier_refusal: None,
             kernel_run_requests: Default::default(),
@@ -6597,18 +7122,7 @@ impl Scheduler {
                 }
                 _ => None,
             },
-            rejoin_replay: match &cfg.replay_data {
-                Some(dir) if cfg.recordreplay_modes && cfg.replaying => {
-                    Some(rejoin_log::read(dir).unwrap_or_else(|err| {
-                        exit_on_scheduler_refusal(&RejoinRefusal {
-                            reason: format!("the recording's rejoin log cannot be read ({err})"),
-                        })
-                    }))
-                }
-                // A replayed preemption record carries its own readmissions.
-                // A record without them replays as before, with no log.
-                _ => replayed_rejoins(cfg),
-            },
+            rejoin_replay,
             rejoin_from_preemption_record: !cfg.recordreplay_modes
                 && (cfg.replay_preemptions_from.is_some() || cfg.replay_schedule_from.is_some()),
             rejoin_refusal: None,
@@ -6618,6 +7132,30 @@ impl Scheduler {
             replay_gated_since: None,
             empty_queue_wakes: 0,
             turn_pops: (0, Vec::new()),
+            host_clock_record: cfg.recordreplay_modes && !cfg.virtualize_time && !cfg.replaying,
+            host_clock_replay: cfg.recordreplay_modes && !cfg.virtualize_time && cfg.replaying,
+            expiry_writer: match &cfg.replay_data {
+                Some(dir) if cfg.recordreplay_modes && !cfg.virtualize_time && !cfg.replaying => {
+                    Some(ExpiryWriter::create(dir).unwrap_or_else(|err| {
+                        panic!("cannot create the expiry log in {}: {err}", dir.display())
+                    }))
+                }
+                _ => None,
+            },
+            expiry_replay,
+            expiry_refusal: None,
+            outside_signals: Default::default(),
+            host_wait_sequence: BTreeMap::new(),
+            expiry_log_point: (u64::MAX, u64::MAX),
+            expiry_log_pass: 0,
+            rejoins_logged: 0,
+            rejoin_replay_total,
+            host_clock_reads: 0,
+            capped_sleeps: 0,
+            expiries_seen: 0,
+            host_wait_stalled_since: None,
+            open_idle_noticed: false,
+            host_waits_ended: BTreeMap::new(),
             work_span: work_span::WorkSpanState::new(cfg),
             #[cfg(test)]
             host_signal_attempts: 0,
@@ -6625,6 +7163,10 @@ impl Scheduler {
             controlled_turn_entries: 0,
             #[cfg(test)]
             controlled_turn_waits: 0,
+            #[cfg(test)]
+            time_skip_passes: 0,
+            #[cfg(test)]
+            skips_at_stage_two: None,
             #[cfg(test)]
             observation_gate_pause: None,
             real_timers: Default::default(),
@@ -6738,6 +7280,7 @@ impl Scheduler {
                 && cfg.max_timeslice.is_some()
                 && cfg.sched_heuristic == crate::config::SchedHeuristic::None
                 && cfg.replay_preemptions_from.is_none(),
+            chaos_passover_bound: cfg.chaos_passover_bound,
             chaos_passed_over: Default::default(),
             chaos_max_timeslice: cfg.max_timeslice,
             chaos_turns_in_slice: Default::default(),
@@ -6916,6 +7459,75 @@ impl Scheduler {
         self.thread_tree.granted_exits.insert(detpid);
     }
 
+    /// Whether the scheduler's own exit record says process `detpid`'s
+    /// leader has exited: its whole-group (or last-thread) exit was
+    /// granted (`thread_tree.granted_exits`), it is a logically exited
+    /// child no wait has consumed (`logically_exited_processes`) or its leader
+    /// was retired at its own exit while siblings ran
+    /// (`retired_exited_leaders`), or the leader's own exit was
+    /// committed (`committed_exits`). This is the deterministic record
+    /// a `pidfd_getfd` on an exiting (recorded, not yet reaped) target
+    /// answers from: the target still exists, so access is decided
+    /// first and only an allowed caller then meets the missing-files
+    /// `ESRCH` (kernel/pid.c v6.17:837-860); only a gone (reaped)
+    /// incarnation answers `ESRCH` before access (872-874). Membership in
+    /// `thread_to_leader`/`leader_threads` is live-or-exited and never
+    /// answers this. Every record here is cleared when the pid is
+    /// registered to a new process, so a reused pid is not gone.
+    pub(crate) fn process_exit_recorded(&self, detpid: DetPid) -> bool {
+        let leader = DetTid::from_raw(detpid.as_raw());
+        self.thread_tree.granted_exits.contains(&detpid)
+            || self.logically_exited_processes.contains(&detpid)
+            || self.retired_exited_leaders.contains(&leader)
+            || self.committed_exits.contains(&leader)
+            || self.fatal_signal_doomed.contains(&detpid)
+            // AUTONOMOUS-BOT-IMPLEMENTED
+            // TODO-HUMAN-REVIEW(D133876930): committed SIGKILL counts as a recorded exit.
+            // A committed SIGKILL has doomed the process in the sender's
+            // turn; counting only its later host-timed retirement would
+            // leave a window where a foreign `pidfd_getfd` meets the
+            // named refusal instead of Linux's `ESRCH`. Only the
+            // committed set counts: a pre-send group notice
+            // (`sigkilled_processes`) may survive a failed kill, whose
+            // surviving members still exist.
+            || self.committed_sigkilled_processes.contains(&detpid)
+    }
+
+    /// Whether process `detpid` is gone for `pidfd_getfd`: its parent
+    /// reaped it automatically (`autoreaped_exits`), so Linux already
+    /// released the task in `exit_notify` (kernel/exit.c v6.17:751-778)
+    /// and `get_pid_task` fails with `ESRCH` before any access check
+    /// (kernel/pid.c v6.17:872-874). An autoreaped target is never an
+    /// unreaped zombie, so it never takes the exiting/access-first path.
+    pub(crate) fn process_gone_for_pidfd(&self, detpid: DetPid) -> bool {
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(D133876930): gone covers every deterministic reap.
+        // Gone means the exit was consumed deterministically: an autoreap
+        // decided at the logical exit (SA_NOCLDWAIT / SIGCHLD ignored), an
+        // init orphan the namespace init reaps at exit, or an ordinary reap
+        // whose `consume_child_wait` already cleared the exit records
+        // below. Each is decided from scheduler records in a committed
+        // turn, never from whether the host still exposes the task.
+        self.autoreaped_exits.contains(&detpid)
+            || self.pidfd_gone_processes.contains(&detpid)
+            || self.exited_process_is_zombie(detpid) == Some(false)
+    }
+
+    /// The one `pidfd_getfd` lifecycle answer for `detpid`, decided once
+    /// from the scheduler's own records under the caller's one lock:
+    /// `Gone` (reaped or autoreaped: `ESRCH` before any access check),
+    /// `Exiting` (exit recorded but not yet consumed: the task still
+    /// exists, so access is decided first), or `Live`.
+    pub(crate) fn pidfd_target_state(&self, detpid: DetPid) -> PidfdTargetState {
+        if self.process_gone_for_pidfd(detpid) {
+            PidfdTargetState::Gone
+        } else if self.process_exit_recorded(detpid) {
+            PidfdTargetState::Exiting
+        } else {
+            PidfdTargetState::Live
+        }
+    }
+
     /// The registered thread through which a SIGKILL's victim `detpid` is
     /// known on the host: `named`, the thread the kill named, when it is
     /// registered, or else, for a kill that named the process
@@ -7003,7 +7615,11 @@ impl Scheduler {
         match process {
             Some(process) => {
                 self.sigkilled_processes.insert(process);
+                self.committed_sigkilled_processes.insert(process);
                 self.pi_doomed_processes.insert(process);
+                // AUTONOMOUS-BOT-IMPLEMENTED
+                // TODO-HUMAN-REVIEW(D133876930): committed SIGKILL exit ledger.
+                crate::tool_global::record_pidfd_exit(process);
                 self.release_pi_futexes_of_killed(process);
             }
             None => self.unresolved_sigkill = true,
@@ -7029,6 +7645,12 @@ impl Scheduler {
             .collect();
         for thread in threads {
             self.release_pi_futexes_of(thread);
+            // AUTONOMOUS-BOT-IMPLEMENTED
+            // TODO-HUMAN-REVIEW(D133876930): kill-grant in-process table deregistration.
+            // A doomed thread runs no more guest code, so its in-process
+            // table registration goes at the kill's commit too, as at an
+            // own-exit grant (`commit_own_exit`).
+            crate::tool_global::deregister_table_in_process(thread);
         }
     }
 
@@ -7047,7 +7669,15 @@ impl Scheduler {
                     .filter(|(_, metadata)| metadata.process_group == group)
                     .map(|(process, _)| *process)
                     .collect();
-                self.sigkilled_processes.extend(members);
+                self.sigkilled_processes.extend(members.iter().copied());
+                // AUTONOMOUS-BOT-IMPLEMENTED
+                // TODO-HUMAN-REVIEW(D133876930): pre-send group notice is not pidfd evidence.
+                // This notice is published before its send and may
+                // survive a failed kill (its contract: a failure only
+                // suppresses a deadlock report), so it records no
+                // pidfd exit here: surviving members still exist.
+                // Each victim's exit is recorded at its kill commit
+                // (`record_committed_sigkill`) or its own exit grant.
             }
             None => self.unresolved_sigkill = true,
         }
@@ -7135,13 +7765,46 @@ impl Scheduler {
     // at its committed Exit grant.
     fn commit_own_exit(&mut self, dettid: DetTid) {
         self.committed_exits.insert(dettid);
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(D133876930): own-exit grant exit ledger.
+        // Only the leader's own commit completes the process's exit
+        // (a nonleader `exit` leaves its group alive; an `exit_group`
+        // commits the leader's own exit as part of the group exit).
+        if self.thread_tree.thread_to_leader.get(&dettid) == Some(&dettid) {
+            crate::tool_global::record_pidfd_exit(DetPid::from_raw(dettid.as_raw()));
+        }
         self.release_pi_futexes_of(dettid);
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(D133876930): exit-grant in-process table deregistration.
+        // The thread's in-process descriptor-table registration goes at
+        // the same grant, for the same reason as its PI futexes: Linux
+        // releases the table in the exiting thread's own context
+        // (`exit_files`), and leaving deregistration to the host-timed
+        // `DeregisterThread` would let a foreign `pidfd_getfd` answer
+        // from a live table after the exit was already granted.
+        crate::tool_global::deregister_table_in_process(dettid);
     }
 
     /// A thread is being registered on `dettid`: any committed exit recorded
     /// for an earlier thread with that tid no longer applies.
     pub(crate) fn forget_committed_exit(&mut self, dettid: DetTid) {
         self.forget_sigkill_receipt(dettid);
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(D133876930): pidfd incarnation advance at registration.
+        // A task registering on this id starts a new incarnation of
+        // the numeric pid in every configuration, including backends
+        // that never register a descriptor table.
+        crate::tool_global::note_pidfd_pid_registered(DetPid::from_raw(dettid.as_raw()));
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(D133876930): reuse clears the gone and guard records.
+        // A registration on this id starts a new incarnation: it is
+        // not the reaped one, and no consumed-exit guard of the old
+        // incarnation may swallow its deregistration.
+        self.pidfd_gone_processes
+            .remove(&DetPid::from_raw(dettid.as_raw()));
+        self.consumed_exit_guards.remove(&dettid);
+        self.committed_sigkilled_processes
+            .remove(&DetPid::from_raw(dettid.as_raw()));
         self.committed_exits.remove(&dettid);
         // A leader registering on a pid names a new process.
         self.pi_doomed_processes
@@ -7359,7 +8022,7 @@ impl Scheduler {
                 "[happens-before] dettid {} fired anchor(s) {:?} at syscall count {}",
                 dettid, reached, count
             );
-            // Defer the actual re-admission: we are inside `block_for_one_resource`
+            // Defer the actual re-admission: we are inside `block_for_one_resource_with`
             // with a `tentative_pop` selection live, and pushing to the run queue
             // now would trip the queue's transaction assertion. The next
             // `step2_drain_prefix` flushes (`step3_peek` as a backstop).
@@ -7378,7 +8041,7 @@ impl Scheduler {
     /// admissions and before step2c and step2d look at the queue, and from
     /// `step3_peek` *before* the turn's `tentative_pop`. Both are points with no
     /// live selection transaction: anchors fire deep inside
-    /// `block_for_one_resource` while a selection is live, so the actual
+    /// `block_for_one_resource_with` while a selection is live, so the actual
     /// re-admission must be deferred to one of them.
     fn hb_flush_wakes(&mut self) {
         match self.happens_before.as_mut() {
@@ -8302,7 +8965,7 @@ impl Scheduler {
         }
         self.real_timers.retire_task(*detpid, *dtid);
         self.retire_parked_requests(*dtid);
-        self.parked.observed_timer_dequeues.remove(dtid);
+        self.parked.observed_due_dequeues.remove(dtid);
         self.blocked.sleep_interruptions.remove(dtid);
 
         let _ = self.priorities.remove(dtid);
@@ -8379,6 +9042,9 @@ impl Scheduler {
             self.reparent_orphans(*detpid);
             self.work_span_parent_gone(*detpid);
             self.logically_exited_processes.insert(*detpid);
+            // AUTONOMOUS-BOT-IMPLEMENTED
+            // TODO-HUMAN-REVIEW(D133876930): logical-exit pidfd evidence backstop.
+            crate::tool_global::record_pidfd_exit(*detpid);
             // The kill a namespace's end or a fatal signal owed it has arrived.
             self.namespace_zap_victims.remove(detpid);
             self.signal_death_victims.remove(detpid);
@@ -9162,6 +9828,16 @@ impl Scheduler {
         // The new incarnation has not exited; whether the old one's exit was
         // granted decides its run-queue hand-over below.
         let old_leader_exit_granted = self.committed_exits.remove(&new_leader);
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(D133876930): exec identity transfer keeps the pidfd incarnation.
+        // `de_thread` transfers the leader's pid to the survivor: the
+        // process identity (and every pidfd naming it) continues, so
+        // the old leader's exit evidence must not answer `ESRCH` for
+        // it. This is not numeric reuse: the incarnation does not
+        // advance and no gone/guard record of the old leader remains.
+        crate::tool_global::forget_pidfd_exit_for_exec_transfer(detpid);
+        self.pidfd_gone_processes.remove(&detpid);
+        self.consumed_exit_guards.remove(&new_leader);
         self.pending_physical_process_exits.remove(&detpid);
         assert!(
             self.next_turns
@@ -9965,6 +10641,15 @@ impl Scheduler {
         mm: MmId,
     ) -> bool {
         self.post_crash.forget(dettid);
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(D133876930): reap-consumed leaders stay retired.
+        // A reap already consumed this leader's exit
+        // (`consumed_exit_guards`): this host-timed deregistration
+        // only accounts it. Running the ordinary path would end its
+        // process a second time and re-zombify a reaped pid.
+        if self.consumed_exit_guards.remove(&dettid) {
+            return false;
+        }
         if self.take_retired_exited_leader(dettid) {
             return false;
         }
@@ -10159,6 +10844,11 @@ impl Scheduler {
         released
     }
 
+    /// The image `process` runs now (`ThreadTree::process_image_id`).
+    pub(crate) fn process_image_id(&self, process: DetPid) -> Option<crate::fd::ProcessImageId> {
+        self.thread_tree.process_image_id(process)
+    }
+
     /// A successful exec by `process`, for the exit-signal rules it applies
     /// (`ThreadTree::record_successful_exec`).
     pub(crate) fn record_successful_exec(&mut self, process: DetPid) {
@@ -10228,7 +10918,7 @@ impl Scheduler {
     /// earlier record when it is any other request. A rejoin, which host
     /// timing files while the thread is still outside the schedule, changes
     /// nothing: the record holds until the continuation is granted
-    /// (`block_for_one_resource`). Returns whether a record is held.
+    /// (`block_for_one_resource_with`). Returns whether a record is held.
     pub(crate) fn record_request_kernel_run(&mut self, dettid: DetTid, rs: &Resources) -> bool {
         if !self.in_guest_signal_delivery || rs.is_rejoin() {
             return self.kernel_run_requests.contains_key(&dettid);
@@ -10559,6 +11249,10 @@ impl Scheduler {
     /// signals, a futex timeout) consumes no replay timeslice, so the staged
     /// pair stays together, timeslice and offset, for the thread's next
     /// grant; a plain grant then moves both.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the answer flags mirror the control-answer variants one by one"
+    )]
     fn grant_answer(
         &mut self,
         dtid: DetTid,
@@ -10566,6 +11260,7 @@ impl Scheduler {
         signaled: bool,
         signals: Vec<SigWrapper>,
         futex_timed_out: bool,
+        expired_poll: bool,
         alone: bool,
     ) -> SchedResponse {
         if fatal_alarm {
@@ -10574,6 +11269,8 @@ impl Scheduler {
             SchedResponse::Signaled(Some(signals))
         } else if futex_timed_out {
             SchedResponse::Go(Some(SchedValue::TimeOut))
+        } else if expired_poll {
+            SchedResponse::Expired
         } else {
             let timeslice = self.grant_replay_timeslice(dtid);
             // TODO(T137799529): use a more strongly typed representation rather than reusing
@@ -11064,6 +11761,8 @@ impl Scheduler {
         self.blocked.drain_woken_waiters.remove(dtid);
         self.child_exit_sigchld.attributed.remove(dtid);
         self.blocked.signaled_background.remove(dtid);
+        // The release barrier's accounting goes with the arm it belongs to.
+        self.release_member_sleep.remove(dtid);
         let _ = self.blocked.signaled_sigsuspend_requests.remove(dtid);
         self.blocked.child_waiters.remove(dtid);
         self.blocked.physical_child_ready.remove(dtid);
@@ -11105,19 +11804,30 @@ impl Scheduler {
         maybe_timeout: Option<LogicalTime>,
         bitset: u32,
         signal_watch: Option<FutexSignalWatch>,
+        host_deadline: Option<u64>,
     ) {
-        self.park_futex_waiter(dettid, futexid, maybe_timeout, bitset, signal_watch, false);
+        self.park_futex_waiter(
+            dettid,
+            futexid,
+            maybe_timeout.map(|deadline| (deadline, host_deadline)),
+            bitset,
+            signal_watch,
+            false,
+        );
     }
 
     /// Park `dettid` in the futex waiter pool, as a PI waiter when `pi`. A PI
     /// waiter still queued from a wake for a signal it did not find
     /// (`FutexWaiter::woken`) sleeps again in its place; any other joins the
     /// tail.
+    /// `timeout` is the wait's virtual deadline, with its host deadline under
+    /// `hermit record` with real time and its replay
+    /// (`Resources::host_deadline`).
     fn park_futex_waiter(
         &mut self,
         dettid: &DetTid,
         futexid: FutexID,
-        maybe_timeout: Option<LogicalTime>,
+        timeout: Option<(LogicalTime, Option<u64>)>,
         bitset: u32,
         signal_watch: Option<FutexSignalWatch>,
         pi: bool,
@@ -11134,6 +11844,7 @@ impl Scheduler {
             signal_watch,
             pi,
             woken: false,
+            timed_sequence: None,
         };
         match entry
             .iter_mut()
@@ -11157,8 +11868,25 @@ impl Scheduler {
             nxt.resp,
         );
         // A futex with timeout waits in both the futex_waiters and timed_events structures:
-        if let Some(target_time) = maybe_timeout {
-            self.file_timed_wait(*dettid, target_time);
+        if let Some((target_time, host_deadline)) = timeout {
+            // A PI lock wait logs its own kind.
+            let kind = if pi {
+                ExpiryKind::Pilock
+            } else {
+                ExpiryKind::Futex
+            };
+            self.file_timed_wait(*dettid, target_time, host_deadline.map(|due| (due, kind)));
+            // Bind the filed host wait to this waiter, so that the wait is
+            // known to be the thread's current one.
+            if let Some(wait) = self.blocked.timed_waiters.host_wait(*dettid)
+                && let Some(waiter) = self
+                    .blocked
+                    .futex_waiters
+                    .get_mut(&futexid)
+                    .and_then(|waiters| waiters.iter_mut().find(|w| w.dettid == *dettid))
+            {
+                waiter.timed_sequence = Some(wait.sequence);
+            }
         }
     }
 
@@ -11168,7 +11896,31 @@ impl Scheduler {
     /// before the deadline is promised the deadline, which
     /// `Scheduler::reach_promised_deadline` makes the clock reach before the
     /// waiter runs.
-    fn file_timed_wait(&mut self, dettid: DetTid, deadline: LogicalTime) {
+    fn file_timed_wait(
+        &mut self,
+        dettid: DetTid,
+        deadline: LogicalTime,
+        host: Option<(u64, ExpiryKind)>,
+    ) {
+        // A thread files one timed wait at a time, and the end of its last
+        // one dropped that wait's host-clock entry. One still filed would
+        // trip the filing's assert, either clock's: refused by name instead.
+        if let Some(stale) = self.blocked.timed_waiters.host_wait(dettid) {
+            self.refuse_stale_host_wait(
+                dettid,
+                &stale,
+                "when the thread files its next timed wait",
+            );
+        }
+        // Under `hermit record` with real time, and its replay, a wait that
+        // came with a host deadline runs on the host clock.
+        if (self.host_clock_record || self.host_clock_replay)
+            && let Some((host_deadline, kind)) = host
+            && !deadline.is_indefinite()
+        {
+            self.file_host_wait(dettid, deadline, host_deadline, kind);
+            return;
+        }
         // A schedule replay spreads the waits its schedule covers, as its
         // recording did, and no wait filed after the schedule has run out:
         // the run then continues without chaos decisions, as `hermit analyze`
@@ -11196,6 +11948,333 @@ impl Scheduler {
         self.blocked
             .timed_waiters
             .insert_spread(wake, deadline, dettid);
+    }
+
+    /// Commit a child-exit SIGCHLD at `deadline`, and under record note its
+    /// commit time C: one host CLOCK_MONOTONIC read, taken after the child's
+    /// last instruction, so C is at or after every clock read the child
+    /// made. An expiry pass merges its SIGCHLDs with its due expiries by
+    /// host time; replay follows the `sigchld` lines and never reads C.
+    fn commit_child_exit(
+        &mut self,
+        deadline: LogicalTime,
+        child: DetPid,
+        parent: DetPid,
+        parent_tid: DetTid,
+    ) {
+        self.blocked
+            .timed_waiters
+            .insert_child_exit(deadline, child, parent, parent_tid);
+        if self.host_clock_record {
+            let commit = host_monotonic_ns();
+            self.host_clock_reads += 1;
+            self.blocked
+                .timed_waiters
+                .note_child_exit_commit(child, commit);
+        }
+    }
+
+    /// File `dettid`'s timed wait on the host clock (`TimedEvents::insert_host`):
+    /// record ends it once the host clock passes `host_deadline`
+    /// (`step2b_process_host_waits`), and replay where the expiry log says,
+    /// so replay keeps no host deadline. Each wait is numbered per thread,
+    /// so the log names exactly which wait ended.
+    fn file_host_wait(
+        &mut self,
+        dettid: DetTid,
+        deadline: LogicalTime,
+        host_deadline: u64,
+        kind: ExpiryKind,
+    ) {
+        let sequence = self.host_wait_sequence.entry(dettid).or_insert(0);
+        *sequence += 1;
+        let wait = timed_waiters::HostWait {
+            virtual_deadline: deadline,
+            host_deadline: self.host_clock_record.then_some(host_deadline),
+            sequence: *sequence,
+            kind,
+        };
+        detlog!(
+            "[sched] HOSTWAIT dtid {} {:?} #{} virtual deadline {}",
+            dettid,
+            kind,
+            wait.sequence,
+            deadline
+        );
+        self.blocked.timed_waiters.insert_host(dettid, wait);
+        // Under record: the wait's first read for an outside signal.
+        self.watch_filed_host_wait(dettid, kind, wait.sequence);
+    }
+
+    /// End host-clock wait `wait` of `dettid`, in record at the pass whose
+    /// host-clock read found it due, in replay at the logged point: virtual
+    /// time becomes the later of now and the wait's virtual deadline, as the
+    /// empty-queue jump makes it today, so the guest's virtual clocks move
+    /// across the wait and never stand still; then the thread wakes as at any
+    /// timed event.
+    fn end_host_wait(
+        &mut self,
+        global_time: &Mutex<GlobalTime>,
+        dettid: DetTid,
+        wait: timed_waiters::HostWait,
+    ) {
+        // Record's host-time pop and replay's logged line both end the wait
+        // here, so both refuse an entry that is not the thread's wait.
+        if !self.host_wait_is_current(dettid, &wait) {
+            self.refuse_stale_host_wait(dettid, &wait, "at its expiry");
+        }
+        {
+            let mut gtime = global_time.lock().unwrap();
+            let now = gtime.as_nanos();
+            if wait.virtual_deadline > now {
+                gtime.add_extra_time(wait.virtual_deadline.duration_since(now));
+            }
+        }
+        self.host_wait_stalled_since = None;
+        self.expiries_seen += 1;
+        if wait.kind == ExpiryKind::Sleep {
+            // Its pending sleep request is granted when the thread is next
+            // chosen (`block_for_one_resource`), whatever virtual time says.
+            self.host_waits_ended.insert(dettid, wait.virtual_deadline);
+        }
+        self.note_timed_pop(wait.virtual_deadline, TimedEvent::ThreadEvt(dettid));
+        self.wake_timed_event(wait.virtual_deadline, dettid);
+    }
+
+    /// Replay: the rejoin-log lines replayed so far, the count each expiry
+    /// line is ordered by (`Expiry::rejoins`).
+    fn rejoins_replayed(&self) -> u64 {
+        self.rejoin_replay_total
+            - self
+                .rejoin_replay
+                .as_ref()
+                .map_or(0, |rejoins| rejoins.len() as u64)
+    }
+
+    /// Replay: whether the next logged line comes before the next
+    /// readmission. Record made it at or before this point, after exactly
+    /// the readmissions replayed so far, so a readmission due now must
+    /// wait for it; otherwise the expiry's count would never match again.
+    /// Compared by point, not pass: a later pass's pops at this point
+    /// still precede it. Readmission steps ask this before they apply a
+    /// logged readmission (`step2c_replay_rejoin`, `vfork_rejoin_readmit`).
+    fn expiry_precedes_next_rejoin(&self) -> bool {
+        self.host_clock_replay
+            && self
+                .expiry_replay
+                .as_ref()
+                .and_then(|lines| lines.front())
+                .is_some_and(|next| {
+                    let (turn, wakes, _) = next.full_point();
+                    (turn, wakes) <= (self.turn, self.empty_queue_wakes)
+                        && next.rejoins() == self.rejoins_replayed()
+                })
+    }
+
+    /// This pass's (turn, wakes, pass) point for the expiry log: the pass
+    /// ordinal counts step2b executions at the (turn, wakes) point, so a
+    /// point spanning passes numbers each.
+    fn expiry_point_pass(&self) -> (u64, u64, u64) {
+        (self.turn, self.empty_queue_wakes, self.expiry_log_pass)
+    }
+
+    /// Advance the pass ordinal for a step2b execution: reset when the
+    /// (turn, wakes) point moved, else count up.
+    fn begin_expiry_pass(&mut self) {
+        let point = (self.turn, self.empty_queue_wakes);
+        if point != self.expiry_log_point {
+            self.expiry_log_point = point;
+            self.expiry_log_pass = 0;
+        } else {
+            self.expiry_log_pass += 1;
+        }
+    }
+
+    /// The empty-queue step with only host-clock waits pending
+    /// (`step2d_decide_empty_queue`): no jump of virtual time can end one.
+    /// Record waits, as the scheduler loop's backoff sleeps toward the
+    /// earliest host deadline (`host_wait_backoff_cap`). Replay waits while
+    /// the expiry log or a call still out can move it on; with neither, the
+    /// recording was cut short while these threads were parked, and replay
+    /// refuses by name rather than hang.
+    fn step2d_wait_for_host_clock(&mut self, external_waits_empty: bool) -> SkipTurn {
+        if self.host_clock_replay {
+            // A mark at here means the pass pops (step2b consumes marks
+            // first, so this only fires when step2b held pops for
+            // readmissions); an expiry line at here likewise. A line at a
+            // later pass of this same point still arrives: every loop
+            // iteration advances the pass, so replay spins toward it as
+            // record's backoff did. Only a line at a later point needs a
+            // readmission to move the run on.
+            let here = self.expiry_point_pass();
+            let front = self.expiry_replay.as_ref().and_then(|lines| lines.front());
+            let expiry_here = front.is_some_and(|next| next.full_point() == here);
+            let expiry_later_this_point = front.is_some_and(|next| {
+                let (turn, wakes, pass) = next.full_point();
+                (turn, wakes) == (here.0, here.1) && pass > here.2
+            });
+            // A call still out may yet readmit and move the run on, but
+            // never for longer than the readmission valve, so replay cannot
+            // idle forever on a recording cut short.
+            let since = *self
+                .host_wait_stalled_since
+                .get_or_insert_with(std::time::Instant::now);
+            let stalled = !external_waits_empty && since.elapsed() >= Self::REJOIN_STALL_VALVE;
+            if !expiry_here && !expiry_later_this_point && (external_waits_empty || stalled) {
+                let parked: Vec<String> = self
+                    .blocked
+                    .timed_waiters
+                    .iter()
+                    .filter_map(|(_, event)| match event {
+                        TimedEvent::ThreadEvt(dettid) => self
+                            .blocked
+                            .timed_waiters
+                            .host_wait(dettid)
+                            .map(|wait| format!("thread {}'s {:?}", dettid.as_raw(), wait.kind)),
+                        TimedEvent::SignalEvt(..) => None,
+                    })
+                    .collect();
+                let why = if external_waits_empty {
+                    "with nothing else to run".to_string()
+                } else {
+                    format!(
+                        "and no call still out came back within {} s",
+                        Self::REJOIN_STALL_VALVE.as_secs()
+                    )
+                };
+                self.expiry_refusal = Some(ExpiryRefusal {
+                    reason: format!(
+                        "the expiry log has nothing more at turn {} (empty-queue wake {}) for {} \
+                         still parked on the host clock, {why}: the recording ended before \
+                         those waits did",
+                        here.0,
+                        here.1,
+                        parked.join(", ")
+                    ),
+                });
+            }
+            if expiry_here || expiry_later_this_point {
+                self.host_wait_stalled_since = None;
+            }
+        }
+        std::thread::yield_now();
+        SkipTurn
+    }
+
+    /// Whether replay has no logged line left in either log: every expiry
+    /// and `sigchld` line applied, every readmission replayed.
+    fn replay_logs_exhausted(&self) -> bool {
+        self.expiry_replay
+            .as_ref()
+            .is_none_or(|lines| lines.is_empty())
+            && self
+                .rejoin_replay
+                .as_ref()
+                .is_none_or(|rejoins| rejoins.is_empty())
+    }
+
+    /// A wake source still pending in replay, if any: external I/O that has
+    /// not finished, a child that can still exit, or an open wait.
+    /// Host-clock waits never reach here: the host-activity arm above runs
+    /// first.
+    fn pending_wake_source(&self) -> Option<&'static str> {
+        if !self.blocked.external_io_blockers.is_empty() {
+            Some("external I/O still unfinished")
+        } else if (!self.blocked.child_waiters.is_empty()
+            && !self.child_waits_wait_only_on_stuck_children())
+            || !self.blocked.physical_child_waiters.is_empty()
+        {
+            Some("a child that can still exit")
+        } else if self.has_open_wait() {
+            Some("an open wait")
+        } else {
+            None
+        }
+    }
+
+    /// Whether some thread waits where only another guest thread could end
+    /// the wait: a futex waiter, an `rt_sigsuspend` waiter, or a thread held
+    /// at a happens-before gate. Record's verdict test and replay's share it,
+    /// so a recorded verdict replays to the same verdict.
+    fn has_guest_only_waiter(&self) -> bool {
+        !self.blocked.no_futex_waiters()
+            || !self.blocked.rt_sigsuspend_blockers.is_empty()
+            || self
+                .happens_before
+                .as_ref()
+                .is_some_and(|hb| !hb.parked.is_empty())
+    }
+
+    /// Replay's terminal check: maintenance (the jump above, the
+    /// physical-exit wait at entry) runs first, and only with no logged line
+    /// left in either log does the verdict test apply, with every wake-source
+    /// guard kept. A recorded guest-only deadlock thus replays faithfully to
+    /// its verdict; a pending wake source with no line left means the
+    /// recording was stopped from outside, and replay refuses by name. It
+    /// never waits.
+    fn step2d_replay_terminal(&mut self, external_waits_empty: bool) -> Result<(), SkipTurn> {
+        let settled = self.external_waits_settled(external_waits_empty);
+        let stuck = self.has_guest_only_waiter();
+        // The verdict test, but never for an open wait alone: an indefinite
+        // event, or a wait parked in `rt_sigsuspend`, is an input source in
+        // record, so its replay refuses below instead of verdicting.
+        let verdict_state = settled
+            && (self.blocked.timed_waiters.has_indefinite_thread_event() || stuck)
+            && !self.has_open_wait();
+        if self.replay_logs_exhausted() {
+            if verdict_state {
+                return Err(self.report_terminal_deadlock_unless_zap_pending());
+            }
+            if let Some(source) = self.pending_wake_source() {
+                self.expiry_refusal = Some(ExpiryRefusal {
+                    reason: format!(
+                        "the recording stopped with {source} still pending and no logged line left: \
+                         it was stopped from outside, so replay cannot go on"
+                    ),
+                });
+            }
+            return Err(SkipTurn);
+        }
+        if verdict_state {
+            // Record verdicts here, so no line is left; lines left mean
+            // replay diverged from the recording: record went on where
+            // replay cannot run.
+            self.expiry_refusal = Some(ExpiryRefusal {
+                reason: format!(
+                    "replay is stuck at turn {} with lines still logged: it diverged from the recording",
+                    self.turn
+                ),
+            });
+            return Err(SkipTurn);
+        }
+        // Lines left in a non-verdict state: a later pass applies them, or
+        // refuses a desync, as today.
+        std::thread::yield_now();
+        Err(SkipTurn)
+    }
+
+    /// Under record, how long the scheduler loop's backoff may sleep before
+    /// the next pass: until the earliest host deadline, so that a host-clock
+    /// wait ends within one pass of its deadline. `None` with no host-clock
+    /// wait, and always in replay, which reads no clock.
+    fn host_wait_backoff_cap(&mut self) -> Option<Duration> {
+        if !self.host_clock_record {
+            return None;
+        }
+        // The earliest host deadline across filed waits, armed timers and
+        // polling requests: the loop must not sleep past any of them.
+        let waits = self.blocked.timed_waiters.earliest_host_deadline();
+        let timers = self.blocked.timed_waiters.earliest_host_timer_deadline();
+        let pollers = self
+            .next_turns
+            .values()
+            .filter_map(|turn| turn.req.try_read())
+            .filter_map(Result::ok)
+            .filter_map(|request| request.host_deadline);
+        let deadline = waits.into_iter().chain(timers).chain(pollers).min()?;
+        Some(Duration::from_nanos(
+            deadline.saturating_sub(host_monotonic_ns()),
+        ))
     }
 
     /// A spread wait's threshold `wake` came due before its `deadline`
@@ -11727,11 +12806,19 @@ impl Scheduler {
         maybe_timeout: Option<LogicalTime>,
         signal_watch: Option<FutexSignalWatch>,
         owner: DetTid,
+        host_deadline: Option<u64>,
     ) {
         if self.live_pi_futex_owner(futex).is_none() {
             self.set_pi_futex_owner(futex, owner, None);
         }
-        self.park_futex_waiter(&dettid, futex, maybe_timeout, u32::MAX, signal_watch, true);
+        self.park_futex_waiter(
+            &dettid,
+            futex,
+            maybe_timeout.map(|deadline| (deadline, host_deadline)),
+            u32::MAX,
+            signal_watch,
+            true,
+        );
     }
 
     /// Take `dettid` off its futex queue if it is parked there as a
@@ -12214,6 +13301,13 @@ impl Scheduler {
     /// `/proc/<pid>/task/<tid>/stat` (the field after the command name).
     fn read_task_state(&self, thread: DetTid) -> Result<char, Errno> {
         #[cfg(test)]
+        self.test_task_state_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        if self.test_task_state_errors.contains(&thread) {
+            return Err(Errno::ESRCH);
+        }
+        #[cfg(test)]
         if let Some(state) = self.test_task_states.get(&thread) {
             return Ok(*state);
         }
@@ -12354,13 +13448,7 @@ impl Scheduler {
         if self.replay_waits_before_maintenance() {
             return Err(SkipTurn);
         }
-        self.check_unconfirmed_time_skip();
-        self.end_time_skip_replay_once_exhausted(global_time);
-        if matches!(self.time_skip_mode, TimeSkipMode::Driven(_)) {
-            self.drive_recorded_time_skips(global_time);
-        } else if let Some(pending) = self.pending_time_skip.take() {
-            self.fast_forward_to_next_finite_deadline(global_time, pending);
-        }
+        self.step2_process_time_skips(global_time);
         // No thread runs until the replayed thread wakes: committed time
         // catches up in the next pass's step 1 (a replay with callback
         // checkpoints holds only once the wake is due), and each pass then
@@ -12396,6 +13484,23 @@ impl Scheduler {
         self.step2c_process_io_blockers()?;
         self.step2e_process_signal_deferred();
         self.step2d_handle_empty_queue(global_time)
+    }
+
+    /// After the drain and replay barrier, before the first timed pop.
+    /// Both turn loops use the same recorded jumps and the same recheck
+    /// of a computed jump against the latest requests and deadlines.
+    fn step2_process_time_skips(&mut self, global_time: &Arc<Mutex<GlobalTime>>) {
+        #[cfg(test)]
+        {
+            self.time_skip_passes += 1;
+        }
+        self.check_unconfirmed_time_skip();
+        self.end_time_skip_replay_once_exhausted(global_time);
+        if matches!(self.time_skip_mode, TimeSkipMode::Driven(_)) {
+            self.drive_recorded_time_skips(global_time);
+        } else if let Some(pending) = self.pending_time_skip.take() {
+            self.fast_forward_to_next_finite_deadline(global_time, pending);
+        }
     }
 
     /// Under `--replay-schedule-from`, when the next recorded event belongs to a
@@ -12488,6 +13593,37 @@ impl Scheduler {
         deadline > self.committed_time || another_pops_first
     }
 
+    /// The ready-work barrier a jump that counted a no-descriptor poller
+    /// must additionally pass where it is made: no filed, ready, deferred
+    /// or merely unfinished outside work, no unresolved host kill, and
+    /// nothing a pass would act on by itself. Deliberately stronger than
+    /// "no ready member", so no ready-check race is introduced; refusal
+    /// only drops this jump, and a later commit may request a fresh one.
+    fn no_descriptor_barrier_clear(&self) -> bool {
+        self.blocked.external_io_blockers.is_empty()
+            && self.blocked.rt_sigsuspend_blockers.is_empty()
+            && self
+                .blocked
+                .physical_child_waiters
+                .values()
+                .all(|waiters| waiters.is_empty())
+            && self.blocked.physical_child_ready.is_empty()
+            && self.blocked.sigchld_deferred.is_empty()
+            && self
+                .blocked
+                .sigchld_deferred_behind
+                .values()
+                .all(|behind| behind.is_empty())
+            && self.pending_physical_process_exits.is_empty()
+            && self.pending_run_queue_admissions.is_empty()
+            && self.alarm_exec_deferred.is_empty()
+            && !self.unresolved_sigkill
+            && self.signal_death_victims.is_empty()
+            && self.namespace_zap_victims.is_empty()
+            && !self.doomed_process_pending()
+            && !self.pass_has_pending_work()
+    }
+
     /// Move global time to the earliest finite deadline, if it lies ahead: a
     /// timer's (`timed_waiters`), or the timeout of a poll that the commit
     /// counted as idle (`PendingTimeSkip::poll_deadline`). `step2b_process_timed`
@@ -12500,7 +13636,10 @@ impl Scheduler {
     /// the deadline. An idle poller's jump is checked again here, where it is
     /// made (`revalidated_idle_poll_jump`): between the commit and this pass
     /// the requester's attempt ran, and a signal, say, may have ended its
-    /// wait. The target is the deadline itself, to the nanosecond, and the
+    /// wait. A counted FIFO jump is likewise reproven here
+    /// (`reproven_fifo_counted_target`): the drain between the request
+    /// and this pass may have admitted work the alone proof did not see.
+    /// The target is the deadline itself, to the nanosecond, and the
     /// jump is recorded where it is made, at the recorded stream's position
     /// now (`TimeSkip::event`): a replay reaches that position at the same
     /// point, after the requester's attempt.
@@ -12509,7 +13648,30 @@ impl Scheduler {
         global_time: &Arc<Mutex<GlobalTime>>,
         pending: PendingTimeSkip,
     ) {
+        if pending.counts_no_descriptor_poller
+            && matches!(self.time_skip_mode, TimeSkipMode::Compute)
+            && !self.no_descriptor_barrier_clear()
+        {
+            trace!(
+                "[scheduler] dettid {} jump counted a no-descriptor poller but outside work remains; no jump",
+                pending.requester
+            );
+            return;
+        }
         let poll_deadline = match pending.reason {
+            TimeSkipReason::FifoOpenAlone
+                if pending.counts_no_descriptor_poller
+                    && matches!(self.time_skip_mode, TimeSkipMode::Compute) =>
+            {
+                let Some(poll_deadline) = self.reproven_fifo_counted_target(&pending) else {
+                    trace!(
+                        "[scheduler] dettid {} FIFO jump counted a no-descriptor poller but alone no longer holds; no jump",
+                        pending.requester
+                    );
+                    return;
+                };
+                poll_deadline
+            }
             TimeSkipReason::FifoOpenAlone => pending.poll_deadline,
             TimeSkipReason::IdleGuestPollers => {
                 let Some(poll_deadline) = self.revalidated_idle_poll_jump(pending.requester) else {
@@ -12522,11 +13684,18 @@ impl Scheduler {
                 poll_deadline
             }
         };
-        let timer = self
-            .blocked
-            .timed_waiters
-            .next_deadline()
-            .filter(|deadline| !deadline.is_indefinite());
+        let timer = if self.host_clock_record || self.host_clock_replay {
+            // Host-clock jumps target child-exit SIGCHLDs (and finite
+            // thread events) only: host-clock timers pop on the host
+            // clock in step2b, and a CPU-clock timer is never jumped to
+            // ahead of a host-clock wait.
+            self.blocked.timed_waiters.next_host_jump_target()
+        } else {
+            self.blocked
+                .timed_waiters
+                .next_deadline()
+                .filter(|deadline| !deadline.is_indefinite())
+        };
         let Some(target) = timer.into_iter().chain(poll_deadline).min() else {
             return;
         };
@@ -12568,6 +13737,35 @@ impl Scheduler {
             .filter(|rs| self.is_idle_guest_poll(rs))?;
         let others = self.alone_until(requester, self.last_commit_at.get(&requester).copied())?;
         Some(others.into_iter().chain(own.poll_deadline).min())
+    }
+
+    /// A counted FIFO jump's proof, rechecked where the jump is made.
+    /// Both halves are re-read now, not carried from the request commit:
+    /// the requester must still be the same FIFO-open wait
+    /// (`polls_guest_state_only` with
+    /// `waits_until_nothing_else_can_run`, exactly as its handler stamps
+    /// it), and alone must still hold. The drain between the request
+    /// commit and this pass may have admitted work that was not filed
+    /// when the alone proof counted the no-descriptor poller, or ended
+    /// the requester's own wait; either way there is no jump. Returns
+    /// the jump's poll bound - the earliest of the request-time bound
+    /// and the reproved alone bound - or `None` when either half no
+    /// longer holds. The caller still refuses a bound at or behind now.
+    fn reproven_fifo_counted_target(
+        &self,
+        pending: &PendingTimeSkip,
+    ) -> Option<Option<LogicalTime>> {
+        let _own = self
+            .next_turns
+            .get(&pending.requester)
+            .and_then(|turn| turn.req.try_read())
+            .and_then(Result::ok)
+            .filter(|rs| rs.polls_guest_state_only && rs.waits_until_nothing_else_can_run)?;
+        let others = self.alone_until(
+            pending.requester,
+            self.last_commit_at.get(&pending.requester).copied(),
+        )?;
+        Some(others.into_iter().chain(pending.poll_deadline).min())
     }
 
     /// End a schedule replay's control of the jumps of global time once the
@@ -12786,14 +13984,16 @@ impl Scheduler {
         }
     }
 
-    /// How long the release barrier waits for an armed thread's continuation
-    /// before it refuses the run (see `step2_release_signaled_background`).
-    const SIGNALED_BACKGROUND_VALVE: Duration = Duration::from_secs(30);
+    /// How often, at most, the release barrier samples an armed thread's host
+    /// task state (`step2_release_signaled_background`). Also the shortest
+    /// limit a run accepts (`MIN_RELEASE_BARRIER_LIMIT`).
+    const RELEASE_SAMPLE_INTERVAL: Duration = detcore_model::config::MIN_RELEASE_BARRIER_LIMIT;
 
     /// How long step2a skips turns for a vfork barrier that waits for a
     /// backend event before it refuses the run (see
     /// `step2a_wait_for_vfork_barrier`). The same bound as the release
-    /// barrier's.
+    /// barrier's default sleep limit
+    /// (`detcore_model::config::DEFAULT_RELEASE_BARRIER_SLEEP_LIMIT`).
     const VFORK_BARRIER_VALVE: Duration = Duration::from_secs(30);
 
     /// How long, in host time, the SIGKILL fence and a sender's `kill` wait
@@ -12811,6 +14011,46 @@ impl Scheduler {
     /// forever. Like the other valves, it decides no turn.
     pub(crate) const NAMESPACE_ZAP_VALVE: Duration = Duration::from_secs(30);
 
+    /// The release barrier's host time: the monotonic clock, or in a unit
+    /// test the time it set (`test_host_now`).
+    fn host_now(&self) -> std::time::Instant {
+        #[cfg(test)]
+        if let Some(now) = self.test_host_now {
+            return now;
+        }
+        std::time::Instant::now()
+    }
+
+    /// Whether a test keeps the release barrier's measured epoch from
+    /// starting on this pass: the race probe's gate
+    /// (`race_probe::RELEASE_BARRIER_EPOCH`, open unless `HERMIT_RACE_PROBE`
+    /// holds it with an existing hold directory), or in a unit test the gate
+    /// it shut (`test_epoch_gate_shut`).
+    fn release_epoch_gate_shut(&self) -> bool {
+        #[cfg(test)]
+        if self.test_epoch_gate_shut {
+            return true;
+        }
+        crate::race_probe::gate_closed(crate::race_probe::RELEASE_BARRIER_EPOCH)
+    }
+
+    /// One release-barrier sample of armed thread `dtid`'s host task state.
+    /// Only where the guest's threads are host tasks
+    /// (`BackendCapabilities::host_task_reads_reach_guest_threads`) is a state
+    /// read at all; elsewhere (KVM) every sample is `NoHostRead`, and
+    /// `read_task_state` is never called.
+    fn sample_release_member(&self, dtid: DetTid) -> ReleaseSample {
+        if !self.backend.host_task_reads_reach_guest_threads {
+            return ReleaseSample::NoHostRead;
+        }
+        match self.read_task_state(dtid) {
+            Ok('R') => ReleaseSample::Runnable,
+            Ok('t' | 'T') => ReleaseSample::Stopped,
+            Ok(_) => ReleaseSample::Sleeping,
+            Err(_) => ReleaseSample::ReadError,
+        }
+    }
+
     /// Requeue, at a fixed point, the background-pool threads that a committed
     /// signal armed (`BlockedPool::signaled_background`, set by
     /// `arm_signaled_background`).
@@ -12821,23 +14061,54 @@ impl Scheduler {
     /// the pass does nothing else: it returns `SkipTurn`. Once every armed
     /// thread has posted its continuation (or left its pool, or exited), all of
     /// them are requeued in `DetTid` order exactly as
-    /// `step2c_process_io_blockers` requeues a ready backgrounded call. No
-    /// guest turn and no other scheduler event can commit between the signal
-    /// and the requeue, so host delivery time decides only how many empty
-    /// passes spin, never where the threads enter the run queue.
+    /// `step2c_process_io_blockers` requeues a ready backgrounded call. A
+    /// thread that has posted keeps its arm until then. No guest turn and no
+    /// other scheduler event can commit between the signal and the requeue, so
+    /// host delivery time decides only how many empty passes spin, never where
+    /// the threads enter the run queue.
     ///
-    /// The watchdog (`SIGNALED_BACKGROUND_VALVE`) only bounds how long the
-    /// barrier waits; it never decides an admission. An armed thread is woken
-    /// because its recorded mask does not block the signal and a traced thread
-    /// is never spared a signal at generation, so it always stops and posts. If
-    /// that ever fails to happen before the watchdog fires, the barrier keeps
-    /// every arm, records a `SignaledBackgroundRefusal`, and the scheduler loop
-    /// ends the run with `HERMIT_POLICY_REFUSAL_EXIT`. Dropping the arms instead
-    /// would leave the threads for `step2c` to harvest behind runnable siblings:
-    /// an admission order that host delivery time decides.
+    /// Two limits bound the wait; neither ever decides an admission. An armed
+    /// thread is woken because its recorded mask does not block the signal and
+    /// a traced thread is never spared a signal at generation, so it always
+    /// stops and posts. Should that not happen, the barrier keeps every arm,
+    /// records a `SignaledBackgroundRefusal`, and the scheduler loop ends the
+    /// run with `HERMIT_POLICY_REFUSAL_EXIT`. Dropping the arms instead would
+    /// leave the threads for `step2c` to harvest behind runnable siblings: an
+    /// admission order that host delivery time decides.
+    ///
+    /// - The backstop (`Config::release_barrier_backstop`) is host time from
+    ///   `signaled_background_since`, the first pass that found an armed
+    ///   thread unposted; a thread posting does not restart it.
+    /// - The sleep limit (`Config::release_barrier_sleep_limit`) is each armed
+    ///   thread's sampled sleep. The first pass that finds a thread armed and
+    ///   unposted samples it at once (`sample_release_member`), with that
+    ///   pass's time. A later pass samples it again once
+    ///   `RELEASE_SAMPLE_INTERVAL` has passed since its last sample, and the
+    ///   interval between the two counts unless both show it runnable or
+    ///   stopped; a sparse gap between passes is one interval, classified by
+    ///   its two ends. A state that cannot be read, or that is not read
+    ///   because the backend's threads are not host tasks, counts. So a thread
+    ///   the tracer holds in a stop under a loaded host does not count, and
+    ///   one that stays asleep does. The count is sampled host residency, not
+    ///   an exact measure of how long the task slept. A thread's count stops
+    ///   when it posts; a departure, or the release of the armed set, ends it.
+    /// - When both are reached on one pass, the backstop refuses, and the
+    ///   refusal states every unposted thread's counted sleep.
+    ///
+    /// A test can hold the epoch's start with a race probe
+    /// (`release_epoch_gate_shut`): until it opens the gate, a pass that
+    /// would start the epoch waits instead, taking no sample, and neither
+    /// limit runs. So the gate takes only a hold its test can release, and
+    /// Hermit refuses to start a guest under any other setting of it
+    /// (`race_probe::GATES`). Off, it is one read of an initialized
+    /// `OnceLock`.
+    ///
+    /// The host clock never advances guest time, releases part of an armed
+    /// set, or chooses a readmission.
     fn step2_release_signaled_background(&mut self) -> Result<(), SkipTurn> {
         if self.blocked.signaled_background.is_empty() {
             self.signaled_background_since = None;
+            self.release_member_sleep.clear();
             return Ok(());
         }
         let armed: Vec<DetTid> = self.blocked.signaled_background.iter().copied().collect();
@@ -12851,26 +14122,107 @@ impl Scheduler {
                 // Left its pool, exited, or unregistered: nothing to order.
                 _ => {
                     self.blocked.signaled_background.remove(&dtid);
+                    self.release_member_sleep.remove(&dtid);
                 }
             }
         }
         if !unposted.is_empty() {
-            let since = *self
-                .signaled_background_since
-                .get_or_insert_with(std::time::Instant::now);
-            let waited = since.elapsed();
-            if waited < Self::SIGNALED_BACKGROUND_VALVE {
+            if self.signaled_background_since.is_none() && self.release_epoch_gate_shut() {
+                trace!(
+                    "[step2] release barrier epoch held by its gate; dtids {:?} unposted",
+                    unposted
+                );
+                std::thread::yield_now();
+                return Err(SkipTurn);
+            }
+            let now = self.host_now();
+            let since = *self.signaled_background_since.get_or_insert(now);
+            let waited = now.saturating_duration_since(since);
+            for &dtid in &unposted {
+                let member = self.release_member_sleep.get(&dtid).copied();
+                if member.is_some_and(|member| {
+                    now.saturating_duration_since(member.last_at) < Self::RELEASE_SAMPLE_INTERVAL
+                }) {
+                    continue;
+                }
+                let sample = self.sample_release_member(dtid);
+                let counted = match member {
+                    None => Duration::ZERO,
+                    Some(member) if member.last.awake() && sample.awake() => member.counted,
+                    Some(member) => member.counted + now.saturating_duration_since(member.last_at),
+                };
+                self.release_member_sleep.insert(
+                    dtid,
+                    ReleaseMemberSleep {
+                        counted,
+                        last_at: now,
+                        last: sample,
+                    },
+                );
+                // At DEBUG: how often this line appears depends on host
+                // timing, so it stays out of the INFO records `--verify`
+                // compares. Each one says that this pass, with the thread
+                // still unposted, saw the barrier's wait at `waited_ms`.
+                debug!(
+                    "[step2] release barrier sample: dtid {} unposted, waited_ms={} counted_ms={} \
+                     sample={:?}",
+                    dtid,
+                    waited.as_millis(),
+                    counted.as_millis(),
+                    sample
+                );
+            }
+            let kind = if waited >= self.release_barrier_backstop {
+                Some(ReleaseValveKind::Backstop)
+            } else if self
+                .release_member_sleep
+                .values()
+                .any(|member| member.counted >= self.release_barrier_sleep_limit)
+            {
+                Some(ReleaseValveKind::Sleep)
+            } else {
+                None
+            };
+            let Some(kind) = kind else {
                 trace!(
                     "[step2] waiting for signaled background dtids {:?} to post their continuations",
                     unposted
                 );
                 std::thread::yield_now();
                 return Err(SkipTurn);
-            }
+            };
             // Fail closed: keep every arm, so nothing is admitted at a
-            // host-timed point, and refuse the run.
+            // host-timed point, and refuse the run. The scheduler loop ends
+            // the run at the first refusal, so only that one is counted.
             if self.signaled_background_refusal.is_none() {
-                let refusal = SignaledBackgroundRefusal { unposted, waited };
+                if self.release_valve_refusals == ReleaseValveRefusals::default() {
+                    match kind {
+                        ReleaseValveKind::Sleep => self.release_valve_refusals.sleep += 1,
+                        ReleaseValveKind::Backstop => self.release_valve_refusals.backstop += 1,
+                    }
+                }
+                let counted = unposted
+                    .iter()
+                    .map(|dtid| {
+                        let counted = self
+                            .release_member_sleep
+                            .get(dtid)
+                            .map_or(Duration::ZERO, |member| member.counted);
+                        (*dtid, counted)
+                    })
+                    .collect();
+                let limit = match kind {
+                    ReleaseValveKind::Sleep => self.release_barrier_sleep_limit,
+                    ReleaseValveKind::Backstop => self.release_barrier_backstop,
+                };
+                let refusal = SignaledBackgroundRefusal {
+                    kind,
+                    unposted,
+                    counted,
+                    waited,
+                    limit,
+                    refusals: self.release_valve_refusals,
+                };
                 tracing::error!("[step2] {}", refusal);
                 self.signaled_background_refusal = Some(refusal);
             }
@@ -12878,6 +14230,7 @@ impl Scheduler {
         }
         let ready = std::mem::take(&mut self.blocked.signaled_background);
         self.signaled_background_since = None;
+        self.release_member_sleep.clear();
         for dtid in ready {
             info!(
                 "[step2] Reschedule signaled background dtid {:?} at its fixed point",
@@ -13059,7 +14412,7 @@ impl Scheduler {
     }
 
     /// Re-admit parents whose host-async `SIGCHLD` was parked in
-    /// `blocked.sigchld_deferred` (see `block_for_one_resource`). Uses the same
+    /// `blocked.sigchld_deferred` (see `block_for_one_resource_with`). Uses the same
     /// deterministic-work-first gate as `step2c_process_io_blockers`: a deferred
     /// signal is delivered once the run queue holds no ordinary (non-poller)
     /// guest work, so its commit order is fixed by the scheduler rather than by
@@ -13181,6 +14534,12 @@ impl Scheduler {
                     self.rejoin_place(next) == RejoinPlace::Due
                         && next.calls == [(parent, op_id.sequence)]
                 });
+            if due_here && self.expiry_precedes_next_rejoin() {
+                // The recording ended a host-clock wait at this point before
+                // this readmission (`expiry_log`); `step2b_process_host_waits`
+                // takes it first, and a later pass readmits the parent.
+                return;
+            }
             if due_here {
                 if let Some(rejoins) = self.rejoin_replay.as_mut() {
                     rejoins.pop_front();
@@ -13469,8 +14828,9 @@ impl Scheduler {
     /// spinner's slices, 10 to 20 s of virtual time, for its next retry. Now, at the end of the
     /// slice in which the period runs out, such a poller is runnable at its
     /// normal priority. Without chaos it retries next. Under chaos it competes
-    /// by priority, and once passed over at two change points the starvation
-    /// bound puts the changing thread behind it (`bound_chaos_starvation`).
+    /// by priority, and once passed over at `chaos_passover_bound` change
+    /// points the starvation bound puts the changing thread behind it
+    /// (`bound_chaos_starvation`).
     /// A program whose queueing operations already upgrade within the period
     /// sees no extra upgrade. When one runs, each queued poller costs at most
     /// a skipped and a committed turn.
@@ -13565,11 +14925,11 @@ impl Scheduler {
     /// Register every queued plain sleep (a request for `SleepUntil` alone,
     /// not yet due and not indefinite) as a timed waiter, at the first
     /// quiescent pass that finds it queued, and take its thread out of the run
-    /// queue until the wake pops: what `block_for_one_resource` does to a
+    /// queue until the wake pops: what `block_for_one_resource_with` does to a
     /// sleeper step 3 chooses early.
     ///
     /// A sleep used to become a timed waiter only when step 3 chose its thread
-    /// before its deadline and `block_for_one_resource` skipped it. Whether
+    /// before its deadline and `block_for_one_resource_with` skipped it. Whether
     /// that happened depended on the thread's priority: a sleeper behind a
     /// runnable thread of better priority stayed unregistered until it fell
     /// due, then ran without its wake ever popping. A pass pops one due timed
@@ -13624,8 +14984,10 @@ impl Scheduler {
                 tid, target
             );
             // Through `file_timed_wait`, like a sleep registered when chosen,
-            // so `--chaos-timed-wait-spread` spreads it too.
-            self.file_timed_wait(tid, target);
+            // so `--chaos-timed-wait-spread` spreads it too. Never on the
+            // host clock: no run that registers here records or replays
+            // (`Config::queued_sleeps_registered_at_first_pass`).
+            self.file_timed_wait(tid, target, None);
             assert!(self.run_queue.remove_tid(tid));
         }
     }
@@ -13636,6 +14998,9 @@ impl Scheduler {
     /// Return whether an event was actually consumed, so a control refresh
     /// can distinguish an empty check from a spent maintenance budget.
     fn step2b_process_timed(&mut self, global_time: &Arc<Mutex<GlobalTime>>) -> bool {
+        if self.host_clock_record || self.host_clock_replay {
+            return self.step2b_process_host_clock(global_time);
+        }
         if let Some((time_ns, evt)) = self
             .blocked
             .timed_waiters
@@ -13660,6 +15025,709 @@ impl Scheduler {
         } else {
             false
         }
+    }
+
+    /// step2b under `hermit record` with real time and its replay: pops in
+    /// two groups before any turn commits, so no turn commits while a host
+    /// expiry due at the pass's host-time read is still pending. (The
+    /// numbering starts at 2: group 1 would be outside signals, which this
+    /// pass does not handle.)
+    /// Group 2 takes virtual-only events, all committed in an earlier pass
+    /// in an expiry pass and one otherwise; group 3 takes every host expiry
+    /// due, in canonical order. Record logs each pop at its (turn, wakes,
+    /// rejoins) point and pass number; replay applies the logged lines.
+    /// Returns whether anything popped.
+    fn step2b_process_host_clock(&mut self, global_time: &Arc<Mutex<GlobalTime>>) -> bool {
+        self.begin_expiry_pass();
+        let mut popped = false;
+        if self.host_clock_record {
+            let host_now = host_monotonic_ns();
+            self.host_clock_reads += 1;
+            // Whether this pass is an expiry pass is decided on the
+            // pre-pop state, and its mark is written first: a pop can
+            // unpark a waiter, so deciding after the pops would miss the
+            // pass whose only due expiry's waiter takes EINTR first.
+            let expiry_pass = self.host_expiry_due(host_now);
+            if expiry_pass {
+                self.write_expiry_pass_mark();
+            }
+            // Group 2: in an expiry pass the one-pop rule covers other
+            // virtual-only events only (the pass's committed SIGCHLDs merge
+            // below); otherwise today's one pop, SIGCHLDs included.
+            if expiry_pass {
+                if let Some((time_ns, evt)) = self
+                    .blocked
+                    .timed_waiters
+                    .pop_if_before_skipping_host_and_sigchld(self.committed_time)
+                {
+                    self.dispatch_virtual_pop(global_time, time_ns, evt);
+                    popped = true;
+                }
+                popped |= self.pop_merged_expiry_pass(global_time, host_now);
+            } else if let Some((time_ns, evt)) = self
+                .blocked
+                .timed_waiters
+                .pop_if_before_skipping_host(self.committed_time)
+            {
+                self.dispatch_virtual_pop(global_time, time_ns, evt);
+                popped = true;
+            }
+        } else {
+            debug_assert!(self.host_clock_replay);
+            // The pass is an expiry pass exactly when its mark is next.
+            let expiry_pass = self.consume_expiry_pass_mark();
+            if expiry_pass {
+                // Group 2 as in record: other virtual-only events by the
+                // one-pop rule, never a committed SIGCHLD.
+                if let Some((time_ns, evt)) = self
+                    .blocked
+                    .timed_waiters
+                    .pop_if_before_skipping_host_and_sigchld(self.committed_time)
+                {
+                    self.dispatch_virtual_pop(global_time, time_ns, evt);
+                    popped = true;
+                }
+                let here = self.expiry_point_pass();
+                popped |= self.apply_logged_expiries(global_time);
+                // The pass's `sigchld` lines must name exactly the SIGCHLDs
+                // committed in an earlier pass, all of them: record pops
+                // every one. Once no line of this pass is left unapplied,
+                // any SIGCHLD left unpopped is a named desync. Lines still
+                // waiting on readmissions exempt the check: a later pass
+                // applies them.
+                let front_here = self
+                    .expiry_replay
+                    .as_ref()
+                    .and_then(|lines| lines.front())
+                    .is_some_and(|next| next.full_point() == here);
+                if !front_here
+                    && self.expiry_refusal.is_none()
+                    && self.blocked.timed_waiters.child_exit_count() > 0
+                {
+                    self.expiry_refusal = Some(ExpiryRefusal {
+                        reason: format!(
+                            "the expiry log's pass at turn {} pass {} leaves {} committed SIGCHLDs unpopped",
+                            self.turn,
+                            self.expiry_log_pass,
+                            self.blocked.timed_waiters.child_exit_count()
+                        ),
+                    });
+                }
+            } else {
+                if let Some((time_ns, evt)) = self
+                    .blocked
+                    .timed_waiters
+                    .pop_if_before_skipping_host(self.committed_time)
+                {
+                    self.dispatch_virtual_pop(global_time, time_ns, evt);
+                    popped = true;
+                }
+                // A pop line at a pass with no mark is a corrupt log:
+                // record writes every pop under its pass's mark.
+                let here = self.expiry_point_pass();
+                if let Some(next) = self
+                    .expiry_replay
+                    .as_ref()
+                    .and_then(|lines| lines.front())
+                    .copied()
+                    && !matches!(next, LogLine::ExpiryPass { .. })
+                    && next.full_point() == here
+                {
+                    self.line_desync(next, "has no expiry pass at its point");
+                } else {
+                    popped |= self.apply_logged_expiries(global_time);
+                }
+            }
+        }
+        popped
+    }
+
+    /// Dispatch one virtually popped event, as `step2b_process_timed` does.
+    fn dispatch_virtual_pop(
+        &mut self,
+        global_time: &Arc<Mutex<GlobalTime>>,
+        time_ns: LogicalTime,
+        evt: TimedEvent,
+    ) {
+        self.note_timed_pop(time_ns, evt);
+        match evt {
+            TimedEvent::ThreadEvt(tid) => {
+                match self.blocked.timed_waiters.take_promise(tid, time_ns) {
+                    Some(deadline) => {
+                        self.reach_promised_deadline(global_time, tid, time_ns, deadline)
+                    }
+                    None => self.wake_timed_event(time_ns, tid),
+                }
+            }
+            TimedEvent::SignalEvt(id, tid, sig) => {
+                let observed_now = global_time.lock().unwrap().as_nanos();
+                self.dispatch_timed_signal(time_ns, id, tid, sig, true, observed_now)
+            }
+        }
+    }
+
+    /// Whether any host expiry is due at the pass's host-time read: a
+    /// filed host-clock wait, an armed host-clock timer, or a polling
+    /// request carrying one. Decides the expiry pass before group 2 runs.
+    fn host_expiry_due(&self, host_now: u64) -> bool {
+        !self
+            .blocked
+            .timed_waiters
+            .due_host_waits(host_now)
+            .is_empty()
+            || !self
+                .blocked
+                .timed_waiters
+                .due_host_timers(host_now)
+                .is_empty()
+            || self.due_host_pollers(host_now).is_some()
+    }
+
+    /// Polling waits whose live requests carry a host deadline due at
+    /// `host_now`: thread, deadline, kind, sequence and virtual twin, in
+    /// canonical order. At step2b time every live thread has its current
+    /// request pending, so the request is the wait: no filing exists to
+    /// go stale, and a wait that ended has no request to scan.
+    fn due_host_pollers(&self, host_now: u64) -> Option<Vec<DueHostPoller>> {
+        let mut due = Vec::new();
+        for (dtid, turn) in self.next_turns.iter() {
+            let Some(request) = turn.req.try_read().and_then(Result::ok) else {
+                continue;
+            };
+            let (Some(deadline), Some(poll)) = (request.host_deadline, request.host_poll) else {
+                continue;
+            };
+            if deadline <= host_now {
+                due.push((*dtid, deadline, poll.kind, poll.seq, poll.virtual_deadline));
+            }
+        }
+        if due.is_empty() {
+            return None;
+        }
+        due.sort_by_key(|(dtid, deadline, kind, seq, _)| (*deadline, *dtid, *seq, *kind));
+        Some(due)
+    }
+
+    /// Write this pass's `expiry-pass` mark at its point, pass and
+    /// readmission count.
+    fn write_expiry_pass_mark(&mut self) {
+        let (turn, wakes, pass) = self.expiry_point_pass();
+        if let Some(writer) = self.expiry_writer.as_mut() {
+            writer
+                .append_expiry_pass(turn, wakes, self.rejoins_logged, pass)
+                .unwrap_or_else(|err| panic!("cannot write the expiry log: {err}"));
+        }
+    }
+
+    /// Advance virtual time to the later of now and a host expiry's
+    /// virtual twin, and count the pop: every group-3 pop does this,
+    /// waits, timers and pollers alike.
+    fn note_host_expiry(&mut self, global_time: &Mutex<GlobalTime>, virtual_deadline: LogicalTime) {
+        {
+            let mut gtime = global_time.lock().unwrap();
+            let now = gtime.as_nanos();
+            if virtual_deadline > now {
+                gtime.add_extra_time(virtual_deadline.duration_since(now));
+            }
+        }
+        self.host_wait_stalled_since = None;
+        self.expiries_seen += 1;
+    }
+
+    /// Pop every child-exit SIGCHLD committed in an earlier pass and every
+    /// host expiry due at the pass's host-time read, merged in host-time
+    /// order: a SIGCHLD pops before an expiry exactly when its commit time
+    /// C is before the expiry's host deadline D, and at C >= D the expiry
+    /// pops first. The sort is by host time, then kind (an expiry before a
+    /// SIGCHLD at equal times), then dettid, then sequence; a SIGCHLD
+    /// sorts by its exiting child's thread-group leader with sequence 0.
+    /// Each pop writes its line at its merged place. Returns whether any
+    /// popped.
+    fn pop_merged_expiry_pass(
+        &mut self,
+        global_time: &Arc<Mutex<GlobalTime>>,
+        host_now: u64,
+    ) -> bool {
+        enum Merged {
+            Wait(DetTid, u64, ExpiryKind),
+            Timer(timed_waiters::SignalTimerId, DetTid, u64, LogicalTime),
+            Poller(DetTid, ExpiryKind, u64, LogicalTime),
+            Sigchld(DetPid),
+        }
+        // Expiries sort before SIGCHLDs at equal host times.
+        const EXPIRY: u8 = 0;
+        const SIGCHLD: u8 = 1;
+        let mut merged: Vec<(u64, u8, DetTid, u64, Merged)> = Vec::new();
+        for (dtid, wait) in self.blocked.timed_waiters.due_host_waits(host_now) {
+            let deadline = wait.host_deadline.expect("due wait");
+            merged.push((
+                deadline,
+                EXPIRY,
+                dtid,
+                wait.sequence,
+                Merged::Wait(dtid, wait.sequence, wait.kind),
+            ));
+        }
+        for (id, deadline, key, seq, interval) in
+            self.blocked.timed_waiters.due_host_timers(host_now)
+        {
+            merged.push((
+                deadline,
+                EXPIRY,
+                key,
+                seq,
+                Merged::Timer(id, key, seq, interval),
+            ));
+        }
+        if let Some(pollers) = self.due_host_pollers(host_now) {
+            for (dtid, deadline, kind, seq, virtual_deadline) in pollers {
+                merged.push((
+                    deadline,
+                    EXPIRY,
+                    dtid,
+                    seq,
+                    Merged::Poller(dtid, kind, seq, virtual_deadline),
+                ));
+            }
+        }
+        for (child, _, commit) in self.blocked.timed_waiters.committed_sigchlds() {
+            merged.push((
+                commit,
+                SIGCHLD,
+                DetTid::from_raw(child.as_raw()),
+                0,
+                Merged::Sigchld(child),
+            ));
+        }
+        merged.sort_by_key(|(time, kind, dtid, seq, _)| (*time, *kind, *dtid, *seq));
+        let mut popped = false;
+        for (_, _, _, _, which) in merged {
+            match which {
+                Merged::Wait(tid, seq, kind) => {
+                    let Some(wait) = self.blocked.timed_waiters.take_host_wait(tid, seq, kind)
+                    else {
+                        continue;
+                    };
+                    self.end_host_wait(global_time, tid, wait);
+                    self.log_host_expiry(wait.kind, tid, wait.sequence, 0);
+                    popped = true;
+                }
+                Merged::Timer(id, key, seq, interval) => {
+                    if self.fire_logged_timer(global_time, id, key, seq, interval, host_now) {
+                        popped = true;
+                    }
+                }
+                Merged::Poller(tid, kind, seq, virtual_deadline) => {
+                    if self.expire_due_poller(global_time, tid, kind, seq, virtual_deadline) {
+                        popped = true;
+                    }
+                }
+                Merged::Sigchld(child) => {
+                    let Some((time_ns, evt)) = self.blocked.timed_waiters.take_child_exit(child)
+                    else {
+                        continue;
+                    };
+                    // Each pop advances virtual time to the later of now and
+                    // the event's time, monotone and never rounded; a
+                    // child-exit SIGCHLD is scheduled 1 ns past its commit,
+                    // so anything more is a non-SIGCHLD event here.
+                    let now = global_time.lock().unwrap().as_nanos();
+                    if time_ns > now {
+                        let advance_ns = time_ns.as_nanos() - now.as_nanos();
+                        if advance_ns > 1 {
+                            crate::scheduler::exit_on_scheduler_refusal(&format!(
+                                "an expiry pass at turn {} would advance virtual time by \
+                                 {advance_ns} ns at a child-exit SIGCHLD, which is scheduled \
+                                 1 ns past its commit",
+                                self.turn
+                            ));
+                        }
+                        global_time
+                            .lock()
+                            .unwrap()
+                            .add_extra_time(time_ns.duration_since(now));
+                    }
+                    self.dispatch_virtual_pop(global_time, time_ns, evt);
+                    self.log_sigchld_pop(child);
+                    popped = true;
+                }
+            }
+        }
+        popped
+    }
+
+    /// Append one child-exit SIGCHLD line at this pass's point, pass
+    /// number and readmission count, at its merged place.
+    fn log_sigchld_pop(&mut self, child: DetPid) {
+        let (turn, wakes, pass) = self.expiry_point_pass();
+        if let Some(writer) = self.expiry_writer.as_mut() {
+            writer
+                .append_sigchld(turn, wakes, self.rejoins_logged, pass, child)
+                .unwrap_or_else(|err| panic!("cannot write the expiry log: {err}"));
+        }
+    }
+
+    /// Append one expiry line at this pass's point, pass number and
+    /// readmission count. `steps` is a timer firing's count of intervals
+    /// forwarded (0 for a one-shot, and for every other kind).
+    fn log_host_expiry(&mut self, kind: ExpiryKind, thread: DetTid, sequence: u64, steps: u64) {
+        let (turn, wakes, pass) = self.expiry_point_pass();
+        let expiry = Expiry {
+            turn,
+            wakes,
+            rejoins: self.rejoins_logged,
+            pass,
+            kind,
+            thread,
+            sequence,
+            steps,
+        };
+        if let Some(writer) = self.expiry_writer.as_mut() {
+            writer
+                .append(&expiry)
+                .unwrap_or_else(|err| panic!("cannot write the expiry log: {err}"));
+        }
+    }
+
+    /// Fire due host-clock timer `id` keyed `(key, seq)`: dispatch its
+    /// signal, forward a periodic timer past `host_now` with a fresh
+    /// sequence, advance, and log the firing with its step count, which
+    /// replay forwards by. Returns whether it fired.
+    fn fire_logged_timer(
+        &mut self,
+        global_time: &Arc<Mutex<GlobalTime>>,
+        id: timed_waiters::SignalTimerId,
+        key: DetTid,
+        seq: u64,
+        interval: LogicalTime,
+        host_now: u64,
+    ) -> bool {
+        let Some((target, sig, deadline, steps)) = self.fire_armed_timer(
+            id,
+            key,
+            interval,
+            timed_waiters::TimerForward::PastRead(host_now),
+        ) else {
+            return false;
+        };
+        if steps > 1 {
+            trace!(
+                "[scheduler] host timer {:?} fired with {} overruns",
+                id,
+                steps - 1
+            );
+        }
+        self.note_host_expiry(global_time, deadline);
+        self.log_host_expiry(ExpiryKind::Timer, key, seq, steps);
+        self.dispatch_fired_timer(global_time, id, deadline, target, sig);
+        true
+    }
+
+    /// Fire an armed host-clock timer: run its bookkeeping, forwarding a
+    /// periodic timer (`forward`: past record's read, or by replay's logged
+    /// step count) with a fresh sequence from the key thread's count (replay
+    /// draws it at the same logged pop, so the numbers agree; one-shots
+    /// consume none). Shared by record and replay.
+    fn fire_armed_timer(
+        &mut self,
+        id: timed_waiters::SignalTimerId,
+        key: DetTid,
+        interval: LogicalTime,
+        forward: timed_waiters::TimerForward,
+    ) -> Option<(
+        timed_waiters::SignalTarget,
+        timed_waiters::TimerSignal,
+        LogicalTime,
+        u64,
+    )> {
+        let forward_seq = if interval != LogicalTime::ZERO {
+            let count = self.host_wait_sequence.entry(key).or_insert(0);
+            *count += 1;
+            *count
+        } else {
+            0
+        };
+        self.blocked
+            .timed_waiters
+            .fire_host_timer(id, forward, forward_seq)
+    }
+
+    /// Dispatch a fired host-clock timer's signal, as a virtual pop does.
+    fn dispatch_fired_timer(
+        &mut self,
+        global_time: &Arc<Mutex<GlobalTime>>,
+        id: timed_waiters::SignalTimerId,
+        deadline: LogicalTime,
+        target: timed_waiters::SignalTarget,
+        sig: timed_waiters::TimerSignal,
+    ) {
+        let observed_now = global_time.lock().unwrap().as_nanos();
+        self.note_timed_pop(deadline, TimedEvent::SignalEvt(id, target, sig));
+        self.dispatch_timed_signal(deadline, id, target, sig, true, observed_now);
+    }
+
+    /// Record's pop of polling wait `(kind, seq)` of `tid`, which the pass
+    /// found due at its host-time read (`due_host_pollers`): marked expired
+    /// and logged only while `tid`'s live request is still that wait. An
+    /// earlier pop of the same pass can have ended it first: a signal the
+    /// scheduler sent the poller, such as a child-exit `SIGCHLD` committed
+    /// before the deadline, replaces its polling request
+    /// (`wake_signaled_guest_as`), and the wait then ends by the signal, as
+    /// Linux's does when the signal comes first. Replay checks the same live
+    /// request at each logged line (`apply_logged_expiries`), so record logs
+    /// only what replay can match. Returns whether it popped.
+    fn expire_due_poller(
+        &mut self,
+        global_time: &Arc<Mutex<GlobalTime>>,
+        tid: DetTid,
+        kind: ExpiryKind,
+        seq: u64,
+        virtual_deadline: LogicalTime,
+    ) -> bool {
+        if !self.poll_request_matches(tid, kind, seq) {
+            return false;
+        }
+        self.mark_poll_expired(global_time, tid, kind, seq, virtual_deadline);
+        true
+    }
+
+    /// Mark polling wait `(kind, seq)` of `tid` expired: its next grant
+    /// answers Expired. Logs the pop and advances virtual time to its
+    /// twin. Record only; replay marks from the log instead.
+    fn mark_poll_expired(
+        &mut self,
+        global_time: &Arc<Mutex<GlobalTime>>,
+        tid: DetTid,
+        kind: ExpiryKind,
+        seq: u64,
+        virtual_deadline: LogicalTime,
+    ) {
+        self.note_host_expiry(global_time, virtual_deadline);
+        self.note_timed_pop(virtual_deadline, TimedEvent::ThreadEvt(tid));
+        self.log_host_expiry(kind, tid, seq, 0);
+        self.blocked.expired_pollers.insert(tid);
+    }
+
+    /// Consume this pass's `expiry-pass` mark when it is next: the pass is
+    /// an expiry pass exactly then. A mark for a later point stays; a mark
+    /// for a point already passed means replay skipped an expiry pass, and
+    /// fails by name. A pop line here without its mark is a log the parser
+    /// refused.
+    fn consume_expiry_pass_mark(&mut self) -> bool {
+        let here = self.expiry_point_pass();
+        let front = self.expiry_replay.as_ref().and_then(|lines| lines.front());
+        match front {
+            Some(LogLine::ExpiryPass { .. }) if front.expect("checked").full_point() < here => {
+                let (turn, wakes, pass) = front.expect("checked").full_point();
+                self.expiry_refusal = Some(ExpiryRefusal {
+                    reason: format!(
+                        "replay passed turn {turn} pass {pass} (wakes {wakes}) without its expiry pass"
+                    ),
+                });
+                false
+            }
+            Some(LogLine::ExpiryPass { .. }) if front.expect("checked").full_point() == here => {
+                self.expiry_replay.as_mut().expect("checked").pop_front();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Apply every logged expiry and `sigchld` line at this pass's point
+    /// and pass number, in file order: the takes check that the parked
+    /// wait, armed timer, live request or committed SIGCHLD is the one
+    /// record ended, and anything else ends replay with a named desync.
+    /// Returns whether any applied.
+    fn apply_logged_expiries(&mut self, global_time: &Arc<Mutex<GlobalTime>>) -> bool {
+        let mut applied = false;
+        loop {
+            let here = self.expiry_point_pass();
+            let Some(next) = self
+                .expiry_replay
+                .as_ref()
+                .and_then(|lines| lines.front())
+                .copied()
+            else {
+                return applied;
+            };
+            // Marks are consumed before this runs; a later mark stays, and
+            // anything else without a point waits its turn below.
+            let (point, rejoins) = match next {
+                LogLine::Expiry(expiry) => (expiry.full_point(), expiry.rejoins),
+                LogLine::Sigchld {
+                    turn,
+                    wakes,
+                    rejoins,
+                    pass,
+                    ..
+                } => ((turn, wakes, pass), rejoins),
+                LogLine::ExpiryPass { .. } => return applied,
+            };
+            // A line whose pass went by unapplied is a desync. (The replay
+            // gate covers late readmissions: a pass counts only when it
+            // reaches step2b, so a line that waits for readmissions never
+            // overshoots its pass.)
+            if point < here {
+                self.line_desync(next, "was passed without applying it");
+                return applied;
+            }
+            if point != here {
+                return applied;
+            }
+            // Fewer readmissions replayed than the line needs: more are
+            // coming, so wait. More than it needs: its count passed for
+            // good, so refuse by name rather than apply it late.
+            if rejoins > self.rejoins_replayed() {
+                return applied;
+            }
+            if rejoins < self.rejoins_replayed() {
+                self.line_desync(next, "was logged before fewer readmissions than replayed");
+                return applied;
+            }
+            if let LogLine::Sigchld { child, .. } = next {
+                let Some((time_ns, evt)) = self.blocked.timed_waiters.take_child_exit(child) else {
+                    self.line_desync(next, "names a child with no SIGCHLD committed");
+                    return applied;
+                };
+                {
+                    let mut gtime = global_time.lock().unwrap();
+                    let now = gtime.as_nanos();
+                    if time_ns > now {
+                        gtime.add_extra_time(time_ns.duration_since(now));
+                    }
+                }
+                self.dispatch_virtual_pop(global_time, time_ns, evt);
+                self.expiry_replay.as_mut().expect("checked").pop_front();
+                applied = true;
+                continue;
+            }
+            let LogLine::Expiry(next) = next else {
+                unreachable!("marks return above");
+            };
+            match next.kind {
+                ExpiryKind::Sleep | ExpiryKind::Futex | ExpiryKind::Pilock => {
+                    let Some(wait) = self.blocked.timed_waiters.take_host_wait(
+                        next.thread,
+                        next.sequence,
+                        next.kind,
+                    ) else {
+                        match self.blocked.timed_waiters.host_wait(next.thread) {
+                            Some(parked) => self.expire_desync(
+                                next,
+                                &format!(
+                                    "differs from its {:?} wait #{} parked",
+                                    parked.kind, parked.sequence
+                                ),
+                            ),
+                            None => self.expire_desync(next, "is not parked"),
+                        };
+                        return applied;
+                    };
+                    self.end_host_wait(global_time, next.thread, wait);
+                }
+                ExpiryKind::Timer => {
+                    let Some((id, _, _, _, interval)) = self
+                        .blocked
+                        .timed_waiters
+                        .host_timer_by_key(next.thread, next.sequence)
+                    else {
+                        self.expire_desync(next, "is not armed");
+                        return applied;
+                    };
+                    // A periodic firing forwards by at least one interval, a
+                    // one-shot by none; a logged count that fits neither
+                    // timer is a desync.
+                    if (interval == LogicalTime::ZERO) != (next.steps == 0) {
+                        self.expire_desync(next, "logs a step count that does not fit the timer");
+                        return applied;
+                    }
+                    let Some((target, sig, deadline, _)) = self.fire_armed_timer(
+                        id,
+                        next.thread,
+                        interval,
+                        timed_waiters::TimerForward::Logged(next.steps),
+                    ) else {
+                        self.expire_desync(next, "is not armed");
+                        return applied;
+                    };
+                    self.note_host_expiry(global_time, deadline);
+                    self.dispatch_fired_timer(global_time, id, deadline, target, sig);
+                }
+                ExpiryKind::Socket | ExpiryKind::Accept | ExpiryKind::Sigtimedwait => {
+                    if !self.poll_request_matches(next.thread, next.kind, next.sequence) {
+                        self.expire_desync(next, "has no live request for");
+                        return applied;
+                    }
+                    let virtual_deadline = self
+                        .poll_request_virtual(next.thread)
+                        .expect("matched request");
+                    self.note_host_expiry(global_time, virtual_deadline);
+                    self.note_timed_pop(virtual_deadline, TimedEvent::ThreadEvt(next.thread));
+                    self.blocked.expired_pollers.insert(next.thread);
+                }
+            }
+            self.expiry_replay.as_mut().expect("checked").pop_front();
+            applied = true;
+        }
+    }
+
+    /// Fail replay with a named desync: the logged line names a wait,
+    /// timer or SIGCHLD that is not where record left it.
+    fn line_desync(&mut self, next: LogLine, what: &str) {
+        let subject = match next {
+            LogLine::Expiry(expiry) => format!(
+                "thread {}'s {:?} wait #{} at turn {}",
+                expiry.thread.as_raw(),
+                expiry.kind,
+                expiry.sequence,
+                expiry.turn
+            ),
+            LogLine::Sigchld { turn, child, .. } => {
+                format!("the SIGCHLD of child {} at turn {}", child.as_raw(), turn)
+            }
+            LogLine::ExpiryPass { turn, pass, .. } => {
+                format!("an expiry pass at turn {turn} pass {pass}")
+            }
+        };
+        self.expiry_refusal = Some(ExpiryRefusal {
+            reason: format!("the expiry log ends {subject}, which {what}"),
+        });
+    }
+
+    /// Fail replay with a named desync: the logged expiry names a wait
+    /// that is not where record left it.
+    fn expire_desync(&mut self, next: Expiry, what: &str) {
+        self.expiry_refusal = Some(ExpiryRefusal {
+            reason: format!(
+                "the expiry log ends thread {}'s {:?} wait #{} at turn {}, which {}",
+                next.thread.as_raw(),
+                next.kind,
+                next.sequence,
+                next.turn,
+                what,
+            ),
+        });
+    }
+
+    /// Whether `tid`'s live request carries a polling wait `(kind, seq)`.
+    fn poll_request_matches(&self, tid: DetTid, kind: ExpiryKind, seq: u64) -> bool {
+        self.next_turns
+            .get(&tid)
+            .and_then(|turn| turn.req.try_read())
+            .and_then(Result::ok)
+            .and_then(|request| request.host_poll)
+            .is_some_and(|poll| poll.kind == kind && poll.seq == seq)
+    }
+
+    /// The virtual twin of `tid`'s live polling request, if it carries one.
+    fn poll_request_virtual(&self, tid: DetTid) -> Option<LogicalTime> {
+        self.next_turns
+            .get(&tid)
+            .and_then(|turn| turn.req.try_read())
+            .and_then(Result::ok)
+            .and_then(|request| request.host_poll)
+            .map(|poll| poll.virtual_deadline)
     }
 
     /// Publish the actual ITIMER_REAL expiry through the common signal path.
@@ -13814,26 +15882,14 @@ impl Scheduler {
     /// The record and the grant are committed points, and the caught set
     /// changes only in a guest turn, so the arming is a function of the
     /// schedule. The barrier waits with no deadline for the call to post its
-    /// continuation, and refuses the run if it never does
-    /// (`SIGNALED_BACKGROUND_VALVE`).
+    /// continuation, and refuses the run if it never does (its limits,
+    /// `Config::release_barrier_sleep_limit` and
+    /// `Config::release_barrier_backstop`).
     fn arm_for_waiting_scheduler_signal(&mut self, dettid: DetTid, mask: u64) {
         let process = self.sigchld_process(dettid);
-        let recorded = self
-            .shared_queue_scheduler_signals
-            .get(&process)
-            .copied()
-            .unwrap_or(0);
-        if recorded == 0 {
-            return;
-        }
-        // A signal no longer pending in the shared queue was removed
-        // without a delivery: forget it.
-        let Some(pending) = self.read_shared_pending(dettid) else {
+        let Some(recorded) = self.forget_scheduler_signals_no_longer_pending(dettid) else {
             return;
         };
-        let recorded = recorded & pending;
-        self.shared_queue_scheduler_signals
-            .insert(process, recorded);
         let Some(caught) = self.signal_mask_field(process, None, "SigCgt") else {
             return;
         };
@@ -13849,6 +15905,34 @@ impl Scheduler {
             dettid, signo
         );
         self.arm_signaled_background(dettid, SigWrapper(signo));
+    }
+
+    /// The grant's maintenance of the record of scheduler signals left in the
+    /// shared queue of `dettid`'s process (`shared_queue_scheduler_signals`):
+    /// a signal no longer pending there (`ShdPnd`) was removed without a
+    /// delivery, so the record forgets it. Returns what the record keeps;
+    /// `None`, changing nothing, where it holds nothing or the queue cannot be
+    /// read. Every grant outside the schedule under `models_signal_targets`
+    /// runs it, whether or not it may arm: a grant whose sleeping mask is
+    /// unknown arms nothing (`block_for_one_resource_with`), and still forgets
+    /// what has gone, so that a bit it would have dropped does not survive to
+    /// meet a later generation of its signal at the next grant. Ordered as
+    /// `arm_for_waiting_scheduler_signal`'s read is, by the scheduler lock.
+    fn forget_scheduler_signals_no_longer_pending(&mut self, dettid: DetTid) -> Option<u64> {
+        let process = self.sigchld_process(dettid);
+        let recorded = self
+            .shared_queue_scheduler_signals
+            .get(&process)
+            .copied()
+            .unwrap_or(0);
+        if recorded == 0 {
+            return None;
+        }
+        let pending = self.read_shared_pending(dettid)?;
+        let recorded = recorded & pending;
+        self.shared_queue_scheduler_signals
+            .insert(process, recorded);
+        Some(recorded)
     }
 
     /// Whether a call other than `dettid`'s, by another thread of `process`,
@@ -14995,18 +17079,56 @@ impl Scheduler {
         if self.thread_tree.parent_process(&child) != Some(parent) {
             return false;
         }
+        // Captured before any record below is cleared: a reap of a
+        // process with any recorded exit (granted, logically exited,
+        // committed, or retired at its own exit) must leave its leader
+        // guarded until physical deregistration, below.
+        let reaped_had_exit_record = self.process_exit_recorded(child);
+        // The reap consumes the scheduler's exit records below; the
+        // incarnation ledger keeps the exit so a retained pidfd still
+        // answers `ESRCH` for the reaped incarnation (never un-reaped).
+        crate::tool_global::record_pidfd_exit(child);
         self.wake_child_waiters(parent, child);
         self.work_span_forget_exit(parent, child);
         self.completed_physical_process_exits.remove(&child);
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(D133876930): reap consumption marks the target gone.
+        // The reap itself is the deterministic consumption: from here
+        // the incarnation is gone for `pidfd_getfd` (`ESRCH` before
+        // any access check, never a scratch refusal), even though the
+        // unreaped records below are cleared. A later registration
+        // clears this again (`forget_committed_exit`).
+        self.pidfd_gone_processes.insert(child);
         self.sigkilled_processes.remove(&child);
+        self.committed_sigkilled_processes.remove(&child);
         self.pi_doomed_processes.remove(&child);
         self.fatal_signal_doomed.remove(&child);
         self.thread_tree.process_parent.remove(&child);
+        // Its image goes with its parent entry (`process_image_id`).
+        self.thread_tree.process_images.remove(&child);
         self.thread_tree.process_wait.remove(&child);
         self.thread_tree.child_subreapers.remove(&child);
         self.thread_tree.init_orphans.remove(&child);
         self.thread_tree.granted_exits.remove(&child);
         self.autoreaped_exits.remove(&child);
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(D133876930): a reap consumes the own-exit records too.
+        // The leader's own-exit commit and a retired leader are exit
+        // records of this same incarnation: leaving them behind would
+        // keep classifying a reaped (gone) target as still existing, and
+        // the handler would probe a released task instead of answering
+        // `ESRCH`. Consuming is once-only and keyed to this incarnation:
+        // the ledger write above already ran, and a second consume finds
+        // no parent record and changes nothing. The consumed leader
+        // stays guarded (`consumed_exit_guards`) until its host-timed
+        // deregistration accounts it, so that late deregistration
+        // cannot run its process's end a second time.
+        let consumed_leader = DetTid::from_raw(child.as_raw());
+        if reaped_had_exit_record {
+            self.consumed_exit_guards.insert(consumed_leader);
+        }
+        self.committed_exits.remove(&consumed_leader);
+        self.retired_exited_leaders.remove(&consumed_leader);
         self.logically_exited_processes.remove(&child)
     }
 
@@ -15327,6 +17449,7 @@ impl Scheduler {
                 .unwrap_or(crate::procfs::task_stat::RLIM_INFINITY),
             cpu,
             exit_code,
+            start: tree.task_starts.get(&described).copied(),
         }
     }
 
@@ -16243,17 +18366,14 @@ impl Scheduler {
                 // unblocked, and caught or fatal. Only where the
                 // backend reports the guest's signal state (`signal_sleep`):
                 // elsewhere a woken sleep cannot tell, and every wake ends it.
-                // A `nanosleep` whose deadline had passed when the signal was
-                // sent completes at its admission instead, as a parked one does
-                // at its timed pop. A timed signal is judged at its due time
-                // (`signal_sent_at`), not at the later pass that pops it.
-                let is_queued_sleep = match self.signal_sleep(dettid) {
-                    Some(sleep_signal::SignalSleep::Pause) => true,
-                    Some(sleep_signal::SignalSleep::Nanosleep { deadline }) => {
-                        deadline > self.signal_sent_at()
-                    }
-                    None => false,
-                };
+                // A sleep already over when the signal was sent
+                // (`sleep_is_over`) completes at its admission instead, as a
+                // parked one does at its timed pop. A timed signal is judged at
+                // its due time (`signal_sent_at`), not at the later pass that
+                // pops it.
+                let is_queued_sleep = self
+                    .signal_sleep(dettid)
+                    .is_some_and(|sleep| !self.sleep_is_over(dettid, sleep, self.signal_sent_at()));
                 if is_internal_io_polling && !gated_wakes {
                     debug!(
                         "[dtid {}] signal {} is not deliverable to its internal poll; leaving it.",
@@ -16383,23 +18503,29 @@ impl Scheduler {
                 // sibling took the process-directed copy, and a `pause` that
                 // found no signal for itself never returned
                 // (https://github.com/rrnewton/hermit/issues/4333).
-                // A `nanosleep` whose deadline had passed when the signal
-                // was sent is already over: its wake is due and pops at the
-                // next pass, and the sleep returns 0 there. Linux's
-                // `do_nanosleep` returns 0 once the timer has fired (`if
-                // (!t->task) return 0`), and the signal is delivered as the
-                // call returns. Woken here, it answered EINTR with nothing
-                // left to sleep (https://github.com/rrnewton/hermit/pull/4682).
-                // The time is the signal's own (`signal_sent_at`): a timed
-                // signal due before the deadline, popped in a pass whose
-                // committed time is already past it, still ends the sleep.
-                // The deadline is read from the filed request on every
-                // backend, as it needs no signal state.
+                // A `nanosleep` already over when the signal was sent
+                // (`sleep_is_over`) completes at its wake: on virtual time its
+                // wake is due and pops at the next pass, and on the host clock
+                // its host wait has ended and its admission grants it. The
+                // sleep returns 0 there. Linux's `do_nanosleep` returns 0 once
+                // the timer has fired (`if (!t->task) return 0`), and the
+                // signal is delivered as the call returns. Woken here, it
+                // answered EINTR with nothing left to sleep
+                // (https://github.com/rrnewton/hermit/pull/4682). The time is
+                // the signal's own (`signal_sent_at`): a timed signal due
+                // before a virtual deadline, popped in a pass whose committed
+                // time is already past it, still ends the sleep. The deadline
+                // is read from the filed request on every backend, as it needs
+                // no signal state.
                 if let Some(deadline) = self.filed_nanosleep_deadline(dettid)
-                    && deadline <= self.signal_sent_at()
+                    && self.sleep_is_over(
+                        dettid,
+                        sleep_signal::SignalSleep::Nanosleep { deadline },
+                        self.signal_sent_at(),
+                    )
                 {
                     debug!(
-                        "[dtid {}] signal {} sent at {} after its parked sleep's deadline {}; \
+                        "[dtid {}] signal {} sent at {}, its parked sleep (deadline {}) is over; \
                          the sleep completes at its wake.",
                         dettid,
                         signal,
@@ -16485,7 +18611,7 @@ impl Scheduler {
     /// For a thread that `wake_signaled_guest` unblocked (`woken`) to take
     /// `signal`: a `SIGCHLD` the scheduler sent it at this commit point is
     /// placed, so its woken turn is granted at its turn rather than deferred
-    /// behind runnable siblings (`block_for_one_resource`), and it is a
+    /// behind runnable siblings (`block_for_one_resource_with`), and it is a
     /// `sigchld_takers` thread, which step 3 resumes first. Deferred, or
     /// overtaken by a sibling of a higher band, a sibling resumed first and
     /// the kernel, which skips the ptrace-stopped waiter, gave it the signal
@@ -16526,9 +18652,10 @@ impl Scheduler {
     /// (`KernelSignalState::interrupting`) and either the copy is committed to
     /// it by the schedule (`committed_sigchld_pending`, its `PlacedPending`
     /// answer) or `SIGCHLD` is host-timed for it, so the wake itself decides
-    /// (`held_wake_ends_sleep`); and a `nanosleep`'s deadline must not have
-    /// passed. Only such a sleep takes the signal. One that parks again must
-    /// keep no `sigchld_ready` mark that a later, host-timed delivery could use
+    /// (`held_wake_ends_sleep`); and the sleep must not be over
+    /// (`sleep_is_over`). Only such a sleep takes the signal. One that parks
+    /// again must keep no `sigchld_ready` mark that a later, host-timed
+    /// delivery could use
     /// (the Codex reviews of https://github.com/rrnewton/hermit/issues/4333):
     /// a `SIGCHLD` the sleeper blocks or leaves at its ignoring default, or one
     /// with no committed copy (a process whose send window is unusable, a
@@ -16543,13 +18670,9 @@ impl Scheduler {
         if signal.raw() != libc::SIGCHLD {
             return false;
         }
-        let live = match self.signal_sleep(dettid) {
-            Some(sleep_signal::SignalSleep::Pause) => true,
-            Some(sleep_signal::SignalSleep::Nanosleep { deadline }) => {
-                deadline > self.signal_sent_at()
-            }
-            None => false,
-        };
+        let live = self
+            .signal_sleep(dettid)
+            .is_some_and(|sleep| !self.sleep_is_over(dettid, sleep, self.signal_sent_at()));
         let bit = kernel_signal_bit(libc::SIGCHLD);
         let decided =
             self.host_timed_signals(dettid) & bit != 0 || self.committed_sigchld_pending(dettid);
@@ -16704,28 +18827,67 @@ impl Scheduler {
     }
 
     fn restartable_internal_io_signals(&self, dettid: DetTid) -> Option<Vec<SigWrapper>> {
-        // D50 reader 1 (A5 step 3c.1c): the capability, or the in-guest
-        // delivery gate, whose drain decides from the published mask and
-        // `/proc` (`gated_deliverable`); the capability field is unchanged.
-        if !self.backend.supports_parked_write_signal_interruption && !self.in_guest_signal_delivery
-        {
-            return None;
+        match self.internal_io_wake_signals(dettid) {
+            Some((SignalWakeContract::Restartable, signals)) => Some(signals),
+            _ => None,
         }
+    }
+
+    /// The wake contract and already-materialized signal set of `dettid`'s
+    /// internal IO poll, when the scheduler may wake it for a cross-task
+    /// signal. Two contracts, by route (dh-ng607m):
+    /// - `Restartable`: the existing `ERESTARTSYS` path, on a backend that
+    ///   interrupts a parked write (`supports_parked_write_signal_interruption`)
+    ///   or under the in-guest delivery gate, whose drain decides from the
+    ///   published mask and `/proc` (`gated_deliverable`). A registration
+    ///   with the errno marker alone keeps this legacy contract.
+    /// - `Interruptible`: an `EINTR`-class poll (plain `poll`, unmasked
+    ///   `ppoll`) only on the Detcore-owned retry route whose backend owns
+    ///   delivery and restarts a woken call only through `ERESTARTSYS`
+    ///   (`restarts_woken_calls_only_through_erestartsys`, KVM today): its
+    ///   nonblocking probes never observe a pending signal, so without this
+    ///   hint the retry loop spins forever. Routes whose probes already
+    ///   observe deliverable signals (kernel-delivery backends, the in-guest
+    ///   gate) receive no hint, preserving their behavior.
+    fn internal_io_wake_signals(
+        &self,
+        dettid: DetTid,
+    ) -> Option<(SignalWakeContract, Vec<SigWrapper>)> {
         self.next_turns
             .get(&dettid)
             .and_then(|next_turn| next_turn.req.try_read())
             .and_then(Result::ok)
             .and_then(|resources| {
-                if resources.resources.len() != 1
-                    || resources.signal_interrupt_errno() != Some(Errno::ERESTARTSYS.into_raw())
-                {
+                if resources.resources.len() != 1 {
                     return None;
                 }
-                match resources.resources.keys().next() {
-                    Some(ResourceID::InternalIOPolling) => Some(Vec::new()),
-                    Some(ResourceID::WaitidSignals(signals)) => Some(signals.clone()),
-                    _ => None,
-                }
+                let existing = match resources.resources.keys().next() {
+                    Some(ResourceID::InternalIOPolling) => Vec::new(),
+                    Some(ResourceID::WaitidSignals(signals)) => signals.clone(),
+                    _ => return None,
+                };
+                let contract = match (
+                    resources.signal_wake_contract(),
+                    resources.signal_interrupt_errno(),
+                ) {
+                    (Some(SignalWakeContract::Interruptible), Some(errno))
+                        if errno == Errno::EINTR.into_raw()
+                            && crate::syscalls::restarts_woken_calls_only_through_erestartsys(
+                                &self.backend,
+                            ) =>
+                    {
+                        SignalWakeContract::Interruptible
+                    }
+                    (Some(SignalWakeContract::Restartable) | None, Some(errno))
+                        if errno == Errno::ERESTARTSYS.into_raw()
+                            && (self.backend.supports_parked_write_signal_interruption
+                                || self.in_guest_signal_delivery) =>
+                    {
+                        SignalWakeContract::Restartable
+                    }
+                    _ => return None,
+                };
+                Some((contract, existing))
             })
     }
 
@@ -16927,7 +19089,12 @@ impl Scheduler {
     /// deliver, and the guest would see the restart code itself
     /// (<https://github.com/rrnewton/hermit/issues/4187>). When the state
     /// cannot be read, every signal it does not hold is treated as
-    /// interrupting, as before this filter. Where the record of copies Linux
+    /// interrupting, as before this filter: for a Restartable poll the
+    /// woken call returns the restart errno for the backend to resolve,
+    /// and for an Interruptible poll its own turn re-reads the sets
+    /// authoritatively and reruns the call when no handler is delivered
+    /// (`woken_poll_errno`), so no bare EINTR rests on this inference
+    /// (dh-ng607m design R3). Where the record of copies Linux
     /// discarded at send is kept, a standard signal is filtered by the mask
     /// alone (`poll_wake_signals`). The mask is the guest's own while the poll
     /// blocks every blockable signal in place (`saved_guest_sigmasks`), as
@@ -17746,7 +19913,7 @@ impl Scheduler {
             // or one the poll's mask blocks, does not end it either way;
             // refusing it here spares the poll a turn Linux does not have
             // (https://github.com/rrnewton/hermit/issues/4273, R2b-1 rule 1).
-            || (self.restartable_internal_io_signals(dettid).is_some()
+            || (self.internal_io_wake_signals(dettid).is_some()
                 && !self.discarded_when_sent(dettid, signal)
                 && self.poll_mask_admits(dettid, signal))
             || (self
@@ -18086,6 +20253,23 @@ impl Scheduler {
         })
     }
 
+    /// Whether the expiry log's next line is applicable at this point: its
+    /// (turn, wakes) point is reached and its readmission count is met. Its
+    /// pass is not compared. Step2b numbers the passes at a point
+    /// (`begin_expiry_pass`), so a line at a later pass of this point becomes
+    /// due only as the passes that this one lets run go by, as record's
+    /// passes did; and at a point step2b has not run at yet, the pass ordinal
+    /// still belongs to the previous point. A passed line counts as
+    /// applicable, so step2b refuses it by name instead of waiting past it.
+    fn expiry_line_applicable_now(&self) -> bool {
+        let Some(next) = self.expiry_replay.as_ref().and_then(|lines| lines.front()) else {
+            return false;
+        };
+        let (turn, wakes, _) = next.full_point();
+        (turn, wakes) <= (self.turn, self.empty_queue_wakes)
+            && next.rejoins() <= self.rejoins_replayed()
+    }
+
     /// `hermit replay`, or a replayed preemption record that stores
     /// readmissions: whether this scheduler pass must wait, before it pops a
     /// timed event or restores a poller, for calls that replay readmits now
@@ -18107,6 +20291,16 @@ impl Scheduler {
     /// `REJOIN_STALL_VALVE`.
     fn replay_waits_before_maintenance(&mut self) -> bool {
         if self.rejoin_replay.is_none() {
+            return false;
+        }
+        // A logged expiry at this point whose count is met comes first, at
+        // whichever pass of the point record logged it: the due rejoin may
+        // complete only after it (record's timer expiry sent the signal that
+        // ended an `rt_sigsuspend`). So the pass's maintenance runs, step2b
+        // with it, which counts the point's passes up to the line's. Waiting
+        // here instead, no pass would reach step2b, the count would never
+        // advance, and replay would wait for itself until the valve.
+        if self.expiry_line_applicable_now() {
             return false;
         }
         let log_served_waiting = self
@@ -18473,10 +20667,16 @@ impl Scheduler {
                     }
                     // Where record readmits nothing, it goes on to step2d
                     // with no external call left, with a queued thread, or
-                    // with a reachable deadline, and otherwise spins.
+                    // with a reachable deadline, and otherwise spins. Under
+                    // the host clock record also spins while a host-clock
+                    // source is still to end (`host_clock_moves_replay_on`),
+                    // however long that takes on the host, and replay goes on
+                    // toward it rather than spend that time on the
+                    // readmission valve.
                     let moves_on = self.blocked.external_io_blockers.is_empty()
                         || !self.run_queue.is_empty()
-                        || self.next_deadline_is_reachable();
+                        || self.next_deadline_is_reachable()
+                        || self.host_clock_moves_replay_on();
                     return self.step2c_replay_rejoin(&blockers, &ready, requeue_ready, moves_on);
                 }
 
@@ -18688,6 +20888,7 @@ impl Scheduler {
             writer
                 .append(&rejoin)
                 .unwrap_or_else(|err| panic!("cannot write the rejoin log: {err}"));
+            self.rejoins_logged += 1;
         }
     }
 
@@ -18768,6 +20969,13 @@ impl Scheduler {
                 }
                 let due: Vec<DetTid> = next.calls.iter().map(|(dtid, _)| *dtid).collect();
                 if due.iter().all(|dtid| ready.contains(dtid)) {
+                    if self.expiry_precedes_next_rejoin() {
+                        // The recording ended a host-clock wait before this
+                        // readmission (`expiry_log`): the next pass's
+                        // `step2b_process_host_waits` takes it first.
+                        std::thread::yield_now();
+                        return Err(SkipTurn);
+                    }
                     self.rejoin_stalled_since = None;
                     if let Some(rejoins) = self.rejoin_replay.as_mut() {
                         rejoins.pop_front();
@@ -18975,6 +21183,111 @@ impl Scheduler {
         }
     }
 
+    /// Whether a filed host-clock wait can still wake a parked thread: one
+    /// with a finite deadline that is its thread's CURRENT wait
+    /// (`host_wait_is_current`). No path leaves an entry behind its wait, but
+    /// one that outlived it, or a thread the scheduler no longer runs, would
+    /// wake no one, and neither does an entry with no deadline; the places
+    /// that act on an entry refuse such a one by name
+    /// (`refuse_stale_host_wait`). The test reads only filed state, which replay
+    /// files the same way (with no host deadline), so record and replay reach
+    /// the same verdict.
+    fn a_current_host_wait_can_wake(&self) -> bool {
+        self.blocked.timed_waiters.host_waits().any(|(tid, wait)| {
+            !wait.virtual_deadline.is_indefinite() && self.host_wait_is_current(tid, &wait)
+        })
+    }
+
+    /// Whether the host-clock wait `wait`, filed for `tid`, is that thread's
+    /// CURRENT wait: a host sleep whose thread's request is that sleep, or a
+    /// timed futex or PI-lock wait whose parked waiter filed it
+    /// (`FutexWaiter::timed_sequence`). Every path that ends a host-clock
+    /// wait drops its filed entry: its expiry takes it (`take_host_wait`), and
+    /// every other end removes it (`TimedEvents::remove`): a signal's wake and
+    /// the thread's retirement through `remove_blocking_entries`; a futex
+    /// wake (`wake_futex_waiter`, `admit_futex_waiter_after_exit`) and a
+    /// schedule replay's wake (`wake_due_replay_target`) directly.
+    /// So a filed entry is always current. The scheduler still checks it
+    /// where an entry would be acted on, and refuses the run by name if that
+    /// ever breaks (`refuse_stale_host_wait`).
+    fn host_wait_is_current(&self, tid: DetTid, wait: &timed_waiters::HostWait) -> bool {
+        match wait.kind {
+            ExpiryKind::Sleep => self.request_satisfies(tid, |request| {
+                request
+                    .resources
+                    .keys()
+                    .any(|resource| *resource == ResourceID::SleepUntil(wait.virtual_deadline))
+            }),
+            ExpiryKind::Futex | ExpiryKind::Pilock => self
+                .parked_futex_waiter(tid)
+                .is_some_and(|waiter| waiter.timed_sequence == Some(wait.sequence)),
+            _ => false,
+        }
+    }
+
+    /// End the run, refused by name: `tid`'s host-clock wait `wait` is filed
+    /// but is not the thread's current wait (`host_wait_is_current`), and the
+    /// scheduler was about to act on it `when`. Every path that ends such a
+    /// wait drops its entry, so this is a broken invariant. Acting on the
+    /// entry would end a wait the thread is not in: a timeout the wait never
+    /// had, or a futex timeout for a waiter no longer queued, whose
+    /// `wake_timed_event` asserts it is; and the thread's next timed wait
+    /// would trip the filing's asserts. The run ends with the policy-refusal
+    /// exit, as every scheduler refusal does, naming the thread and the wait,
+    /// in record and replay alike: replay files the same entries.
+    fn refuse_stale_host_wait(&self, tid: DetTid, wait: &timed_waiters::HostWait, when: &str) -> ! {
+        exit_on_scheduler_refusal(&format!(
+            "hermit refused to continue: thread {}'s {:?} wait #{} on the host clock is still \
+             filed {when}, but it is not the wait the thread is in; every path that ends such \
+             a wait drops it, so the scheduler's record of the thread's waits is broken",
+            tid.as_raw(),
+            wait.kind,
+            wait.sequence
+        ))
+    }
+
+    /// Refuse the run by name if any filed host-clock wait is not its
+    /// thread's current wait (`refuse_stale_host_wait`), `when` naming where
+    /// the scheduler would act on the filed waits.
+    fn refuse_any_stale_host_wait(&self, when: &str) {
+        if let Some((tid, wait)) = self
+            .blocked
+            .timed_waiters
+            .host_waits()
+            .find(|(tid, wait)| !self.host_wait_is_current(*tid, wait))
+        {
+            self.refuse_stale_host_wait(tid, &wait, when);
+        }
+    }
+
+    /// Host-clock replay: whether something other than a readmission can still
+    /// move the run on from this point: a host-clock wait, timer or polling
+    /// request still to end (`host_activity_pending`), which ends at its
+    /// logged line, or a logged line at this (turn, wakes) point whose
+    /// readmission count is met, which a later pass of the point applies
+    /// (step2b counts the passes). Record spun at this point until the host
+    /// clock ended such a source, however long that took on the host, and
+    /// replay spins toward the line as record's passes did: it goes on to
+    /// step2d, which waits for the host clock under its own check
+    /// (`step2d_wait_for_host_clock`). The readmission valve counts only the
+    /// time replay waits for nothing but a call to come back. Reads only filed
+    /// state and the logs, so it is a function of the schedule.
+    fn host_clock_moves_replay_on(&self) -> bool {
+        if !self.host_clock_replay {
+            return false;
+        }
+        let line_at_this_point = self
+            .expiry_replay
+            .as_ref()
+            .and_then(|lines| lines.front())
+            .is_some_and(|next| {
+                let (turn, wakes, _) = next.full_point();
+                (turn, wakes) == (self.turn, self.empty_queue_wakes)
+                    && next.rejoins() <= self.rejoins_replayed()
+            });
+        line_at_this_point || self.host_activity_pending()
+    }
+
     /// Whether step2d, with the run queue empty, would wake a timed event: one
     /// is pending, and the earliest is not `LogicalTime::INDEFINITE`.
     fn next_deadline_is_reachable(&self) -> bool {
@@ -18982,6 +21295,75 @@ impl Scheduler {
             .timed_waiters
             .next_deadline()
             .is_some_and(|deadline| !deadline.is_indefinite())
+    }
+
+    /// Replay: the refusal for a run that ended with logged expiries not
+    /// replayed, each of which should have ended a host-clock wait
+    /// (`expiry_log`); every logged expiry is consumed once.
+    fn unreplayed_expiries(&self) -> Option<ExpiryRefusal> {
+        let lines = self.expiry_replay.as_ref()?;
+        let next = lines.front()?;
+        let first = match next {
+            LogLine::Expiry(expiry) => format!(
+                "thread {}'s {:?} wait #{} at turn {}",
+                expiry.thread.as_raw(),
+                expiry.kind,
+                expiry.sequence,
+                expiry.turn
+            ),
+            LogLine::ExpiryPass { turn, pass, .. } => {
+                format!("an expiry pass at turn {turn} pass {pass}")
+            }
+            LogLine::Sigchld {
+                turn, pass, child, ..
+            } => {
+                format!(
+                    "the SIGCHLD of child {} at turn {turn} pass {pass}",
+                    child.as_raw()
+                )
+            }
+        };
+        Some(ExpiryRefusal {
+            reason: format!(
+                "the run ended at turn {} with {} logged lines not replayed, the first {}",
+                self.turn,
+                lines.len(),
+                first
+            ),
+        })
+    }
+
+    /// The structural counters of host-clock waits, at the end of a record or
+    /// replay with real time: host-clock reads that decided whether a wait
+    /// ended, backoff sleeps capped at a host deadline, and the expiries
+    /// logged or replayed. Replay must show zero reads and zero capped sleeps.
+    /// At DEBUG, outside the INFO stream that `--verify` compares between the
+    /// two runs, where record's nonzero counts would differ from replay's
+    /// zeros.
+    fn report_host_clock_waits(&self) {
+        if !(self.host_clock_record || self.host_clock_replay) {
+            return;
+        }
+        let expiries = if self.host_clock_record {
+            "logged"
+        } else {
+            "replayed"
+        };
+        let count = self.host_wait_sequence.values().copied().sum::<u64>();
+        debug!(
+            "[scheduler] host-clock waits: role={} host_clock_reads={} capped_sleeps={} \
+             waits_filed={} expiries_{}={}",
+            if self.host_clock_record {
+                "record"
+            } else {
+                "replay"
+            },
+            self.host_clock_reads,
+            self.capped_sleeps,
+            count,
+            expiries,
+            self.expiries_seen
+        );
     }
 
     /// Replay's refusal of a run that ends with logged readmissions it never
@@ -19604,12 +21986,32 @@ impl Scheduler {
     /// all (`external_waits_empty`), or only child waits on children that
     /// cannot exit (`child_waits_wait_only_on_stuck_children`). Called only
     /// where a deadlock verdict needs it, since that analysis walks every
-    /// process.
+    /// process. In record, an open wait counts as unsettled: a later host
+    /// signal can end it, as pending external I/O can complete.
     fn external_waits_settled(&self, external_waits_empty: bool) -> bool {
+        if self.host_clock_record && self.has_open_wait() {
+            return false;
+        }
+        self.external_waits_settled_ignoring_open(external_waits_empty)
+    }
+
+    /// `external_waits_settled` without the open-wait rule: whether the
+    /// waits other than an open one are settled. Decides the open-idle
+    /// notice below.
+    fn external_waits_settled_ignoring_open(&self, external_waits_empty: bool) -> bool {
         external_waits_empty
             || (self.blocked.external_io_blockers.is_empty()
                 && self.blocked.physical_child_waiters.is_empty()
                 && self.child_waits_wait_only_on_stuck_children())
+    }
+
+    /// Whether a thread waits in a wait only a signal ends: `pause()`,
+    /// parked with an indefinite deadline, or `rt_sigsuspend`, waiting in
+    /// the host kernel. Those are the only indefinite filers, so either
+    /// test names the open set exactly.
+    fn has_open_wait(&self) -> bool {
+        self.blocked.timed_waiters.has_indefinite_thread_event()
+            || !self.blocked.rt_sigsuspend_blockers.is_empty()
     }
 
     /// Observe the same logical empty state at step2d or terminal loop exit.
@@ -19701,6 +22103,126 @@ impl Scheduler {
         logically_empty
     }
 
+    /// The empty-queue decision under host-clock record and replay.
+    /// Jump and deadlock-avoidance targets are child-exit SIGCHLDs (and
+    /// finite thread events) only: host-clock timers pop on the host
+    /// clock in step2b, and a CPU-clock timer is never jumped to ahead
+    /// of a host-clock wait, nor holds off the deadlock verdict (a lone
+    /// one with every thread waiting deadlocks, as Linux hangs there).
+    /// Indefinite waits keep today's arms.
+    fn step2d_decide_host_clock(
+        &mut self,
+        global_time: &Arc<Mutex<GlobalTime>>,
+        external_waits_empty: bool,
+        logically_empty: bool,
+    ) -> Result<(), SkipTurn> {
+        if logically_empty {
+            return Err(SkipTurn);
+        }
+        if self.blocked.timed_waiters.next_host_jump_target().is_some() {
+            let (event_ns, evt) = self
+                .blocked
+                .timed_waiters
+                .pop_host_jump_target()
+                .expect("target just found");
+            debug!("[scheduler] Deadlock avoidance! Empty run-queue, so waking next jump target.");
+            self.empty_queue_wakes += 1;
+            self.note_timed_pop(event_ns, evt);
+            let observed_now = {
+                let mut gt = global_time.lock().unwrap();
+                let gt_now_ns = gt.as_nanos();
+                if event_ns > gt_now_ns {
+                    info!("[scheduler] Skipping global time ahead to {}.", event_ns);
+                    gt.add_extra_time(event_ns.duration_since(gt_now_ns));
+                }
+                gt.as_nanos()
+            };
+            match evt {
+                TimedEvent::ThreadEvt(dtid) => {
+                    match self.blocked.timed_waiters.take_promise(dtid, event_ns) {
+                        Some(deadline) => {
+                            self.reach_promised_deadline(global_time, dtid, event_ns, deadline)
+                        }
+                        None => self.wake_timed_event(event_ns, dtid),
+                    }
+                }
+                TimedEvent::SignalEvt(id, dtid, sig) => {
+                    self.dispatch_timed_signal(event_ns, id, dtid, sig, false, observed_now)
+                }
+            }
+            return Err(SkipTurn);
+        }
+        // Waiting is acting on every filed host-clock wait: none may be one
+        // its thread is no longer in.
+        self.refuse_any_stale_host_wait("where the scheduler would wait for the host clock");
+        if self.host_activity_pending() {
+            return Err(self.step2d_wait_for_host_clock(external_waits_empty));
+        }
+        if self.host_clock_replay {
+            return self.step2d_replay_terminal(external_waits_empty);
+        }
+        // In record, an open wait where a deadlock verdict would otherwise
+        // stand: every thread waits in a wait only a signal can end (no
+        // futex or child wait could complete instead), so the recording
+        // waits as Linux would instead of reporting a deadlock. The notice
+        // goes to Hermit's own stderr, once, outside the log stream
+        // `--verify` compares; replay never waits.
+        if self.host_clock_record
+            && self.has_open_wait()
+            && self.external_waits_settled_ignoring_open(external_waits_empty)
+            && self.blocked.no_futex_waiters()
+            && self.blocked.child_waiters.is_empty()
+            && self.blocked.physical_child_waiters.is_empty()
+        {
+            if !self.open_idle_noticed {
+                self.open_idle_noticed = true;
+                eprintln!(
+                    "hermit record: every thread waits in a wait only a signal can end; \
+                     waiting as Linux would"
+                );
+            }
+            trace!("[scheduler] empty run-queue with only open waiters. IDLING!");
+            std::thread::yield_now();
+            return Err(SkipTurn);
+        }
+        if self.blocked.timed_waiters.has_indefinite_thread_event() {
+            if !self.external_waits_settled(external_waits_empty) {
+                trace!(
+                    "[scheduler] empty run-queue with only indefinite waiters, but external IO is outstanding. SPINNING!"
+                );
+                std::thread::yield_now();
+                return Err(SkipTurn);
+            }
+            return Err(self.report_terminal_deadlock_unless_zap_pending());
+        }
+        let stuck = self.has_guest_only_waiter();
+        if stuck && self.external_waits_settled(external_waits_empty) {
+            return Err(self.report_terminal_deadlock_unless_zap_pending());
+        }
+        Ok(())
+    }
+
+    /// Whether something that ends on the host clock at a later pass, and may
+    /// then let a thread act, is pending: a current host-clock wait with a
+    /// finite deadline (`a_current_host_wait_can_wake`), an armed host-clock
+    /// timer, or a live polling request carrying a host deadline
+    /// (`host_poll`). It reads only filed state and live requests, which
+    /// replay files and posts as record does (with no host deadlines), so
+    /// record and replay answer alike. Step2d backs off toward it instead of
+    /// reporting deadlock, a FIFO open beside it keeps polling
+    /// (`unblock_guest`), and replay goes on toward it rather than spend the
+    /// readmission valve (`host_clock_moves_replay_on`).
+    fn host_activity_pending(&self) -> bool {
+        self.a_current_host_wait_can_wake()
+            || self.blocked.timed_waiters.has_armed_host_timers()
+            || self.next_turns.values().any(|turn| {
+                turn.req
+                    .try_read()
+                    .and_then(Result::ok)
+                    .is_some_and(|request| request.host_poll.is_some())
+            })
+    }
+
     fn step2d_decide_empty_queue(
         &mut self,
         global_time: &Arc<Mutex<GlobalTime>>,
@@ -19739,6 +22261,13 @@ impl Scheduler {
                 std::thread::yield_now();
                 return Err(SkipTurn);
             }
+            if self.host_clock_record || self.host_clock_replay {
+                return self.step2d_decide_host_clock(
+                    global_time,
+                    external_waits_empty,
+                    logically_empty,
+                );
+            }
             // When the run queue is empty, we sometimes need to give things a kick.
             if logically_empty {
                 return Err(SkipTurn);
@@ -19757,6 +22286,8 @@ impl Scheduler {
                 // Popping it anyway would jump global virtual time by ~584 years and
                 // grant the sleep as a `ResumeStatus::Normal` wake, which is exactly
                 // the internal violation `Detcore::handle_pause` refuses to accept.
+                // Host-clock waits are filed only under `hermit record` with
+                // real time and its replay, which returned above.
                 let next_deadline = self
                     .blocked
                     .timed_waiters
@@ -20204,10 +22735,16 @@ impl Scheduler {
             // drifted can wait on a poll nothing in the run will satisfy (an
             // epoll or a socket the host can change, whose peer's write the
             // drift skipped), and only the backoff lets another thread run.
+            // A no-descriptor poll (`poll_has_no_descriptors`) is exempt from
+            // that backoff in every loop and mode, with no signal-control
+            // condition: its recorded completion needs no other thread, and
+            // at base its raw guest-state flag was false, so the same retry
+            // kept its turn there too.
             let keeps_turn = self.replayer.as_mut().is_some_and(|replayer| {
                 replayer.next_is_retry_by(dettid)
                     && (replayer.next_is_failed_attempt_by(dettid)
                         || !(rs.polls_guest_state_only
+                            && !rs.poll_has_no_descriptors
                             && Self::retries_its_call_without_progress(rs)))
                     && replayer.keep_retry_turn(dettid)
             });
@@ -20232,12 +22769,11 @@ impl Scheduler {
                 0 => Ok(()),
                 1 => {
                     let (rid, perm) = rs.resources.iter().next().unwrap();
-                    let blocked = self.block_for_one_resource(
+                    let blocked = self.block_for_one_resource_with(
                         dettid,
                         rid,
                         perm,
-                        rs.signal_interrupt_errno(),
-                        rs.blocked_signal_mask,
+                        BlockingRequest::of(rs),
                         resp,
                     );
                     if blocked.is_err() {
@@ -20284,11 +22820,8 @@ impl Scheduler {
                     }
                     if rs.blocked_signal_mask_unknown
                         && matches!(rid, ResourceID::BlockingExternalIO(_))
-                        && let Some(recorded) = self.blocked.out_of_scheduler_masks.get_mut(&dettid)
                     {
-                        // The call sleeps under a mask this turn could not
-                        // read faithfully (`Resources::blocked_signal_mask_unknown`).
-                        *recorded = None;
+                        self.forget_unknown_sleeping_mask(dettid);
                     }
                     blocked
                 }
@@ -20328,17 +22861,105 @@ impl Scheduler {
         self.rebind_parked_request(dettid, &previous, &runnable_req, rs, &retry_rs);
     }
 
-    /// Helper function. Same postcondition as step4_resource_block
+    /// The call `dettid` was granted sleeps under a mask its turn could not
+    /// read faithfully (`Resources::blocked_signal_mask_unknown`), so no mask
+    /// is recorded for it. The grant already records it unknown
+    /// (`block_for_one_resource_with`); this stays in every build, so that a
+    /// grant path that records a mask anyway is still corrected, and a debug
+    /// build says so after correcting it.
+    fn forget_unknown_sleeping_mask(&mut self, dettid: DetTid) {
+        if let Some(recorded) = self.blocked.out_of_scheduler_masks.get_mut(&dettid) {
+            let was = recorded.take();
+            debug_assert!(
+                was.is_none(),
+                "the grant of dettid {dettid}'s call recorded the mask {was:?}, which its \
+                 request says is unknown"
+            );
+        }
+    }
+
+    /// [`Self::block_for_one_resource_with`] for unit tests, with the mask's
+    /// unknown flag taken from the request `dettid` filed, as the controlled
+    /// path read it before the flag became an argument.
+    #[cfg(test)]
     fn block_for_one_resource(
         &mut self,
         dettid: DetTid,
         rid: &ResourceID,
         perm: &Permission,
-        signal_interrupt_errno: Option<i32>,
-        blocked_signal_mask: Option<u64>,
+        request: BlockingRequest,
         resp: &Ivar<SchedResponse>,
     ) -> Result<(), SkipTurn> {
+        let mask_unknown = self
+            .next_turns
+            .get(&dettid)
+            .and_then(|turn| turn.req.try_read())
+            .is_some_and(|filed| filed.is_ok_and(|filed| filed.blocked_signal_mask_unknown));
+        self.block_for_one_resource_with(
+            dettid,
+            rid,
+            perm,
+            BlockingRequest {
+                mask_unknown,
+                ..request
+            },
+            resp,
+        )
+    }
+
+    /// Helper function. Same postcondition as step4_resource_block.
+    fn block_for_one_resource_with(
+        &mut self,
+        dettid: DetTid,
+        rid: &ResourceID,
+        perm: &Permission,
+        request: BlockingRequest,
+        resp: &Ivar<SchedResponse>,
+    ) -> Result<(), SkipTurn> {
+        // Read from the request this turn acts on, never from the thread's
+        // pending-request slot, which the scheduler may have replaced since
+        // (`substitute_request`): a sleep's host deadline is the one its
+        // own request carries.
+        let BlockingRequest {
+            signal_interrupt_errno,
+            blocked_signal_mask,
+            mask_unknown,
+            host_deadline,
+        } = request;
         match rid {
+            ResourceID::SleepUntil(target_ns)
+                if self.sleeps_on_host_clock(*target_ns, host_deadline)
+                    && self.host_sleep_ended(dettid, *target_ns) =>
+            {
+                // Its host-clock wait ended (`end_host_wait`): the sleep is
+                // over (`sleep_is_over`), and its pending request is granted.
+                self.host_waits_ended.remove(&dettid);
+                Ok(())
+            }
+            ResourceID::SleepUntil(target_ns)
+                if self.sleeps_on_host_clock(*target_ns, host_deadline) =>
+            {
+                self.host_waits_ended.remove(&dettid);
+                // A sleep on the host clock always parks, even when its
+                // virtual target has passed (virtual time can run ahead of the
+                // host's under record): only the host clock, read at a pass
+                // and logged, ends it (`step2b_process_host_waits`), so record
+                // and replay decide alike.
+                trace!(
+                    "[dtid {}] sleep registered on the host clock (virtual target {})",
+                    dettid, target_ns
+                );
+                info!(
+                    "[scheduler] >>>>>>>\n\n NONCOMMIT turn {}, SKIP dettid {} which wanted resource {:?} (blocking)",
+                    self.turn, dettid, rid
+                );
+                self.file_timed_wait(
+                    dettid,
+                    *target_ns,
+                    host_deadline.map(|due| (due, ExpiryKind::Sleep)),
+                );
+                self.skip_turn_blocked(dettid)
+            }
             ResourceID::SleepUntil(target_ns) => {
                 if *target_ns <= self.committed_time {
                     trace!(
@@ -20365,7 +22986,7 @@ impl Scheduler {
                     // for one queued after that within the same pass (no such path
                     // is known). Under `when-chosen` registration (race search,
                     // record and replay) this is where a sleep is registered.
-                    self.file_timed_wait(dettid, *target_ns);
+                    self.file_timed_wait(dettid, *target_ns, None);
                     self.skip_turn_blocked(dettid)
                 }
             }
@@ -20455,21 +23076,23 @@ impl Scheduler {
                 let controlled_background_mask = self
                     .signal_control_installed()
                     .then(|| {
-                        let unknown = self
-                            .next_turns
-                            .get(&dettid)
-                            .and_then(|turn| turn.req.try_read())
-                            .is_some_and(|request| {
-                                request.is_ok_and(|request| request.blocked_signal_mask_unknown)
-                            });
-                        if unknown {
+                        if mask_unknown {
                             Some(None)
                         } else {
                             blocked_signal_mask.map(Some)
                         }
                     })
                     .flatten();
-                let sleeping_mask = if self.models_signal_targets {
+                // A mask the call's turn could not read is recorded unknown
+                // here, at the grant, before anything is armed from it: the
+                // thread's own mask is not the one the call sleeps under
+                // (`set_user_sigmask` installs the call's own,
+                // kernel/signal.c).
+                let sleeping_mask = if mask_unknown
+                    && (self.models_signal_targets || self.in_guest_signal_delivery)
+                {
+                    Some(None)
+                } else if self.models_signal_targets {
                     Some(blocked_signal_mask.or(own_mask))
                 } else if self.in_guest_signal_delivery {
                     Some(
@@ -20535,6 +23158,10 @@ impl Scheduler {
                     && let Some(Some(mask)) = sleeping_mask
                 {
                     self.arm_for_waiting_scheduler_signal(dettid, mask);
+                } else if self.models_signal_targets && mask_unknown {
+                    // Nothing is armed from an unknown mask, but the record's
+                    // maintenance is the same as at any other grant.
+                    self.forget_scheduler_signals_no_longer_pending(dettid);
                 }
                 Err(SkipTurn)
             }
@@ -20644,6 +23271,15 @@ impl Scheduler {
                     && (*group || !self.live_process_threads(exiting).any(|tid| tid != dettid))
                 {
                     self.thread_tree.granted_exits.insert(exiting);
+                    // AUTONOMOUS-BOT-IMPLEMENTED
+                    // TODO-HUMAN-REVIEW(D133876930): exit_group pidfd exit evidence.
+                    // A process-ending grant (an `exit_group` from any
+                    // worker, or the last thread's exit) completes the
+                    // process incarnation here, in the granting turn,
+                    // even when the exiting thread is not the leader:
+                    // retained pidfds answer `ESRCH` from this evidence
+                    // after any reap consumes the scheduler's records.
+                    crate::tool_global::record_pidfd_exit(exiting);
                     self.note_pid_namespace_end(exiting);
                 }
                 // An exit_group ends every thread of the group, and on a
@@ -20801,12 +23437,7 @@ impl Scheduler {
                             {
                                 self.child_exit_sigchld.own(parent, *process);
                             }
-                            self.blocked.timed_waiters.insert_child_exit(
-                                deadline,
-                                *process,
-                                parent,
-                                parent_thread,
-                            );
+                            self.commit_child_exit(deadline, *process, parent, parent_thread);
                         }
                     }
                 }
@@ -21292,7 +23923,12 @@ impl Scheduler {
             .iter()
             .filter(|(_, prio)| *prio > drawn)
             .filter_map(|(tid, prio)| {
-                let pass = self.chaos_passed_over.get(tid).copied().unwrap_or(0) + 1;
+                let pass = self
+                    .chaos_passed_over
+                    .get(tid)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(1);
                 if pass >= self.chaos_passover_bound(dettid, *tid) {
                     Some((*tid, *prio, pass))
                 } else {
@@ -21304,7 +23940,8 @@ impl Scheduler {
         let priority = starving.map_or(drawn, |prio| (prio + 1).min(runqueue::LAST_PRIORITY));
         for (tid, prio) in queued {
             if prio > priority {
-                *self.chaos_passed_over.entry(tid).or_insert(0) += 1;
+                let passed_over = self.chaos_passed_over.entry(tid).or_insert(0);
+                *passed_over = passed_over.saturating_add(1);
             }
         }
         if priority != drawn {
@@ -21343,12 +23980,15 @@ impl Scheduler {
     /// state and the committed grants, all deterministic.
     fn chaos_passover_bound(&self, dettid: DetTid, waiter: DetTid) -> u32 {
         if self.chaos_had_turn.contains(&waiter) {
-            return CHAOS_PASSOVER_BOUND;
+            return self.chaos_passover_bound;
         }
-        chaos_passover_bound_for(self.chaos_max_timeslice.map(|max| {
-            self.post_crash_bound_for(dettid)
-                .map_or(max, |post_crash| post_crash.max(max))
-        }))
+        chaos_passover_bound_for(
+            self.chaos_max_timeslice.map(|max| {
+                self.post_crash_bound_for(dettid)
+                    .map_or(max, |post_crash| post_crash.max(max))
+            }),
+            self.chaos_passover_bound,
+        )
     }
 
     /// Helper for priority changepoint logic
@@ -21356,7 +23996,7 @@ impl Scheduler {
     /// Precondition: guest is stopped so that there is no chance the ivars are being used
     /// concurrently while they are being cleared.
     ///
-    /// Postcondition: Same as block_for_one_resource. However, always returns SkipTurn, because the
+    /// Postcondition: Same as block_for_one_resource_with. However, always returns SkipTurn, because the
     /// priority changepoint may not allow the current thread to continue in a regular turn (i.e.
     /// doing actual work).
     fn perform_priority_changepoint(
@@ -21543,6 +24183,11 @@ impl Scheduler {
     fn polls_only_guest_state(&self, rs: &Resources) -> bool {
         rs.polls_guest_state_only
             && !(rs.relies_on_guest_held_marks && self.guest_held_marks_revoked)
+            // A no-descriptor poll's authority is inert under an installed
+            // signal control: that loop makes no idle jump, so the bit must
+            // not change its progress or idle decisions either. (Step-4
+            // keep-turn is not routed through this helper and is not gated.)
+            && !(rs.poll_has_no_descriptors && self.signal_control_installed())
     }
 
     fn is_internal_turn(rsrcs: &Resources) -> bool {
@@ -21990,6 +24635,7 @@ impl Scheduler {
     /// thread ends at once.
     fn stuck_with_only_idle_pollers(&self, external_waits_empty: bool) -> bool {
         !self.next_deadline_is_reachable()
+            && !self.a_current_host_wait_can_wake()
             && self.pending_physical_process_exits.is_empty()
             && !self.unresolved_sigkill
             && self.only_idle_guest_pollers_remain()
@@ -22560,6 +25206,7 @@ impl Scheduler {
         }
         let fatal_alarm = self.in_guest_fatal_alarm_pending(dtid);
         let futex_timed_out = self.blocked.timed_out_futex_waiters.remove(&dtid);
+        let expired_poll = self.blocked.expired_pollers.remove(&dtid);
         let now = self.committed_time;
         let (
             polling_grant,
@@ -22673,11 +25320,20 @@ impl Scheduler {
                     .chain(own_poll_deadline)
                     .min()
             };
+            // Under host-clock record and replay, a host-clock wait, timer or
+            // polling request (`host_activity_pending`) ends on the host
+            // clock at a later pass, and its thread may then act, as one
+            // parked until a virtual deadline may: the open keeps polling.
+            // Answered that nothing else can run, it would wait in the kernel
+            // holding the turn, and that later pass would never come. No jump
+            // is made for it (`fast_forward_to_next_finite_deadline` targets
+            // no host-clock wait).
             let timer_due = self
                 .blocked
                 .timed_waiters
                 .next_deadline()
-                .is_some_and(|deadline| !deadline.is_indefinite());
+                .is_some_and(|deadline| !deadline.is_indefinite())
+                || self.host_activity_pending();
             if timer_due || poll_deadline.is_some() {
                 if matches!(self.time_skip_mode, TimeSkipMode::Driven(_)) {
                     // Where the recording requested its jump, at this commit,
@@ -22685,10 +25341,19 @@ impl Scheduler {
                     // (`drive_recorded_time_skips`).
                     self.jump_request = Some((self.replay_position(), reason));
                 } else {
+                    // Superset at request time: any request still filed
+                    // (the requester's included, until `clear_nextturn`
+                    // below) that the alone proof could have counted.
+                    let counts_no_descriptor_poller = self.next_turns.values().any(|turn| {
+                        turn.req
+                            .try_read()
+                            .is_some_and(|rs| rs.is_ok_and(|r| r.poll_has_no_descriptors))
+                    });
                     self.pending_time_skip = Some(PendingTimeSkip {
                         reason,
                         poll_deadline,
                         requester: dtid,
+                        counts_no_descriptor_poller,
                     });
                 }
             } else {
@@ -22724,8 +25389,15 @@ impl Scheduler {
         }
         self.sigchld_deferrals_pass(dtid, guest_progress);
         self.sigchld_fence_commit(dtid, guest_progress);
-        let answer =
-            self.grant_answer(dtid, fatal_alarm, signaled, signals, futex_timed_out, alone);
+        let answer = self.grant_answer(
+            dtid,
+            fatal_alarm,
+            signaled,
+            signals,
+            futex_timed_out,
+            expired_poll,
+            alone,
+        );
         match self.grant_deadline_hint(dtid) {
             Some(remaining) => self.deadline_hints.insert(dtid, remaining),
             None => self.deadline_hints.remove(&dtid),
@@ -23857,15 +26529,16 @@ impl Scheduler {
                     self.drain_sleep_signals(dettid, sleep, signals);
                 }
                 None => {
-                    let Some(existing) = self.restartable_internal_io_signals(dettid) else {
+                    let Some((wake_contract, existing)) = self.internal_io_wake_signals(dettid)
+                    else {
                         continue;
                     };
-                    // ERESTARTSYS is the existing contract by which the kernel
-                    // decides whether this physically pending signal restarts
-                    // the syscall or interrupts it for a handler. Only a
-                    // signal the kernel would deliver now ends the poll: a
-                    // blocked, ignored or held one leaves it polling, with
-                    // its request and place in the run queue unchanged.
+                    // Only a signal the backend would deliver now ends the
+                    // poll: a blocked, ignored or held one leaves it
+                    // polling, with its request and place in the run queue
+                    // unchanged. Why the unreadable-state case is safe for
+                    // both wake contracts is in the doc of
+                    // `restartable_internal_io_interrupting_signals`.
                     let (task, decides_itself, woken) = self
                         .next_turns
                         .get(&dettid)
@@ -23904,10 +26577,19 @@ impl Scheduler {
                     let mut resources = Resources::new(dettid);
                     // `WaitidSignals` is already the scheduler's one-resource
                     // representation for a complete signal identity set. The
-                    // ERESTARTSYS marker distinguishes this write wakeup from a
-                    // waitid request and survives later notification batches.
+                    // errno marker distinguishes this write wakeup from a
+                    // waitid request and survives later notification batches;
+                    // the wake contract survives beside it, so a later batch
+                    // is classified by the same contract (dh-ng607m). Waking
+                    // an Interruptible poll is not itself an EINTR: its own
+                    // turn settles authoritatively (`woken_poll_errno`), and
+                    // reruns the call when no handler is delivered.
                     resources.insert(ResourceID::WaitidSignals(signals), Permission::W);
-                    resources.set_signal_interrupt_errno(Errno::ERESTARTSYS);
+                    resources.set_signal_interrupt_errno(match wake_contract {
+                        SignalWakeContract::Restartable => Errno::ERESTARTSYS,
+                        SignalWakeContract::Interruptible => Errno::EINTR,
+                    });
+                    resources.set_signal_wake_contract(wake_contract);
                     // A later batch merging into this wake is filtered by the
                     // same thread's state.
                     resources.signal_state_task = task;
@@ -25198,6 +27880,10 @@ impl Scheduler {
     // TODO-HUMAN-REVIEW(#663)
     // TODO-HUMAN-REVIEW(#869)
     // Returns the logical duration until any previously scheduled alarm, if any (zero otherwise).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "timer registration mirrors the RPC variants' flat fields"
+    )]
     pub fn register_alarm(
         &mut self,
         detpid: DetPid,
@@ -25206,6 +27892,7 @@ impl Scheduler {
         duration: LogicalTime,
         interval: LogicalTime,
         sig: Signal,
+        host_deadline: Option<u64>,
     ) -> (LogicalTime, LogicalTime) {
         let was_inactive = matches!(
             self.blocked.timed_waiters.alarm_phase(detpid),
@@ -25221,9 +27908,22 @@ impl Scheduler {
                 self.lose_timer_observability(detpid, sig as libc::c_int);
             }
             let target_time = now + duration;
-            self.blocked
-                .timed_waiters
-                .insert_alarm(target_time, detpid, dettid, sig, interval)
+            // A host-clock arming draws its log key from the arming
+            // thread's count; a re-arm draws anew.
+            let sequence = host_deadline.map(|_| {
+                let count = self.host_wait_sequence.entry(dettid).or_insert(0);
+                *count += 1;
+                *count
+            });
+            self.blocked.timed_waiters.insert_alarm(
+                target_time,
+                detpid,
+                dettid,
+                sig,
+                interval,
+                host_deadline,
+                sequence.unwrap_or(0),
+            )
         };
         if let Some((old_target_time, old_interval)) = old {
             if was_inactive {
@@ -25242,6 +27942,10 @@ impl Scheduler {
 
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(#869)
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "timer registration mirrors the RPC variants' flat fields"
+    )]
     pub fn register_posix_timer(
         &mut self,
         detpid: DetPid,
@@ -25250,6 +27954,7 @@ impl Scheduler {
         deadline: Option<LogicalTime>,
         interval: LogicalTime,
         sig: timed_waiters::TimerSignal,
+        host_deadline: Option<u64>,
     ) {
         // Every set, arming or disarming, and the delete, which comes here
         // with no deadline, makes an earlier expiry stale
@@ -25259,9 +27964,24 @@ impl Scheduler {
             .entry((detpid, timer_id))
             .or_default() += 1;
         if let Some(deadline) = deadline {
-            self.blocked
-                .timed_waiters
-                .insert_posix_timer(deadline, detpid, target, timer_id, sig, interval);
+            // The key thread is the arming thread, or the named thread
+            // for `SIGEV_THREAD_ID`; it keeps the key after exit.
+            let key = target.tid();
+            let sequence = host_deadline.map(|_| {
+                let count = self.host_wait_sequence.entry(key).or_insert(0);
+                *count += 1;
+                *count
+            });
+            self.blocked.timed_waiters.insert_posix_timer(
+                deadline,
+                detpid,
+                target,
+                timer_id,
+                sig,
+                interval,
+                host_deadline,
+                sequence.unwrap_or(0),
+            );
         } else {
             self.blocked
                 .timed_waiters
@@ -25685,6 +28405,7 @@ mod test {
             signal_watch: None,
             pi: false,
             woken: false,
+            timed_sequence: None,
         }
     }
 
@@ -25848,6 +28569,8 @@ mod test {
                 runner,
                 Signal::SIGALRM,
                 LogicalTime::from_nanos(0),
+                None,
+                0,
             );
         }));
         assert!(!alone(&|sched| {
@@ -26331,6 +29054,7 @@ mod test {
             None,
             u32::MAX,
             Some(signal_watch(u64::MAX)),
+            None,
         );
         sched.default_signal_state_for_test(writer);
         sched.thread_tree.add_child(reader, reader, true);
@@ -26426,6 +29150,7 @@ mod test {
             None,
             u32::MAX,
             Some(signal_watch(u64::MAX)),
+            None,
         );
         assert!(sched.is_parked(sibling));
         assert_eq!(sched.latest_progress(None), sibling_grant);
@@ -26646,6 +29371,7 @@ mod test {
             None,
             u32::MAX,
             watch,
+            None,
         );
         sched.test_kernel_signal_states.insert(
             reader,
@@ -26763,6 +29489,180 @@ mod test {
         assert!(polls_on(&mut sched, &global_time));
     }
 
+    /// Under record, a reader polling a pipe beside its writer in a
+    /// host-clock sleep is no deadlock: the sleep ends on the host clock, and
+    /// the writer then runs. The idle-poller check must count a host-clock
+    /// wait as a deadline that can still wake a parked thread, as it counts a
+    /// virtual one. The same fixture with the writer in a futex wait nothing
+    /// can end is the deadlock
+    /// (`a_reader_beside_a_writer_nothing_can_wake_is_a_deadlock`).
+    #[test]
+    fn an_idle_reader_beside_a_host_clock_sleeper_polls_on_under_record() {
+        let (mut sched, global_time) = reader_beside_a_blocked_writer();
+        sched.recordreplay_modes = true;
+        sched.host_clock_record = true;
+        let writer = DetTid::from_raw(5);
+        assert!(sched.remove_futex_waiter(&writer));
+        let deadline = LogicalTime::from_nanos(2_000_000_000);
+        let mut sleep = Resources::new(writer);
+        sleep.insert(ResourceID::SleepUntil(deadline), Permission::W);
+        sched.next_turns.get_mut(&writer).unwrap().req = Ivar::full(Ok(sleep));
+        sched.file_host_wait(writer, deadline, 2_000_000_000, ExpiryKind::Sleep);
+        assert!(sched.is_parked(writer));
+        assert!(sched.blocked.timed_waiters.has_host_waits());
+        assert!(polls_on(&mut sched, &global_time));
+    }
+
+    /// The reader fixture with its writer in a futex wait with a host-clock
+    /// deadline whose signal watch proves that no handler can run, so
+    /// `parked_thread_may_run_external_handler` does not end the idle-poller
+    /// check: under record, or (`replay`) under its replay, where the same
+    /// wait is filed with no host deadline.
+    fn reader_beside_a_timed_host_futex_writer(
+        replay: bool,
+    ) -> (Scheduler, Arc<Mutex<GlobalTime>>) {
+        let (mut sched, global_time) = reader_beside_a_blocked_writer();
+        sched.recordreplay_modes = true;
+        if replay {
+            sched.host_clock_replay = true;
+            sched.expiry_replay = Some(Default::default());
+            replaying(&mut sched, &[]);
+        } else {
+            sched.host_clock_record = true;
+        }
+        let writer = DetTid::from_raw(5);
+        assert!(sched.remove_futex_waiter(&writer));
+        // Parking puts the wait's request: the untimed wait's is still there.
+        sched.next_turns.get_mut(&writer).unwrap().req = Ivar::new();
+        sched.sleep_futex_waiter(
+            &writer,
+            FutexID::private(MmId::initial(writer), 0x404100),
+            Some(LogicalTime::from_nanos(2_000_000_000)),
+            u32::MAX,
+            Some(signal_watch(u64::MAX)),
+            Some(2_000_000_000),
+        );
+        assert!(sched.is_parked_futex_waiter(writer));
+        assert!(sched.blocked.timed_waiters.has_host_waits());
+        assert!(!sched.parked_thread_may_run_external_handler(writer));
+        (sched, global_time)
+    }
+
+    /// The timed-futex form of the case above: the writer's wait still
+    /// ends at its host deadline (it is filed in `host_waits`, with a
+    /// finite virtual deadline), and the writer then runs, so the idle
+    /// reader is no deadlock. The step must make no deadlock report; a
+    /// failure prints the report it made.
+    #[test]
+    fn an_idle_reader_beside_a_host_clock_timed_futex_waiter_polls_on_under_record() {
+        let (mut sched, global_time) = reader_beside_a_timed_host_futex_writer(false);
+        let step = sched.step2d_handle_empty_queue(&global_time);
+        let report = sched.take_terminal_deadlock();
+        assert_eq!(report, None, "a false deadlock report");
+        assert!(step.is_ok());
+    }
+
+    /// The replay of the case above reaches the same verdict: replay files
+    /// the same timed wait, with no host deadline and the same virtual one,
+    /// and the predicate reads only that.
+    #[test]
+    fn an_idle_reader_beside_a_timed_futex_waiter_polls_on_in_replay() {
+        let (mut sched, global_time) = reader_beside_a_timed_host_futex_writer(true);
+        let step = sched.step2d_handle_empty_queue(&global_time);
+        let report = sched.take_terminal_deadlock();
+        assert_eq!(report, None, "a false deadlock report");
+        assert!(step.is_ok());
+    }
+
+    /// Only a host-clock wait with a finite deadline can end a parked
+    /// thread's wait: a stale entry with no deadline beside the untimed
+    /// writer leaves the reader deadlocked, as the writer alone does
+    /// (`a_reader_beside_a_writer_nothing_can_wake_is_a_deadlock`). Mutant:
+    /// counting any filed host wait as a reachable deadline.
+    #[test]
+    fn a_host_wait_with_no_deadline_leaves_the_idle_reader_deadlocked() {
+        let (mut sched, global_time) = reader_beside_a_blocked_writer();
+        sched.recordreplay_modes = true;
+        sched.host_clock_record = true;
+        // Left for a thread the scheduler no longer runs, so only the filed
+        // wait itself is new here.
+        let stale = DetTid::from_raw(9);
+        sched.blocked.timed_waiters.insert_host(
+            stale,
+            timed_waiters::HostWait {
+                virtual_deadline: LogicalTime::INDEFINITE,
+                host_deadline: None,
+                sequence: 1,
+                kind: ExpiryKind::Sleep,
+            },
+        );
+        assert!(sched.step2d_handle_empty_queue(&global_time).is_err());
+        assert!(
+            sched.take_terminal_deadlock().is_some(),
+            "the untimed writer still deadlocks the reader"
+        );
+    }
+
+    /// A live thread whose timed futex wait ENDED, and which now waits in an
+    /// untimed futex wait, beside a filed host wait left from the ended one.
+    /// Every path that ends a futex wait drops that entry, so the state is
+    /// built directly here (where an entry would be acted on, it is refused
+    /// by name: `refuse_stale_host_wait`). That entry is not the thread's
+    /// current wait (`FutexWaiter::timed_sequence` is `None`), so the idle
+    /// reader beside it is still deadlocked. Mutant: binding the entry only
+    /// to a thread the scheduler still runs.
+    #[test]
+    fn a_host_wait_of_an_ended_timed_wait_leaves_the_idle_reader_deadlocked() {
+        let (mut sched, global_time) = reader_beside_a_blocked_writer();
+        sched.recordreplay_modes = true;
+        sched.host_clock_record = true;
+        let writer = DetTid::from_raw(5);
+        sched.blocked.timed_waiters.insert_host(
+            writer,
+            timed_waiters::HostWait {
+                virtual_deadline: LogicalTime::from_nanos(2_000_000_000),
+                host_deadline: Some(2_000_000_000),
+                sequence: 1,
+                kind: ExpiryKind::Futex,
+            },
+        );
+        assert!(sched.is_parked_futex_waiter(writer));
+        assert!(sched.next_turns.contains_key(&writer));
+        assert!(sched.step2d_handle_empty_queue(&global_time).is_err());
+        assert!(
+            sched.take_terminal_deadlock().is_some(),
+            "the untimed writer still deadlocks the reader"
+        );
+    }
+
+    /// A host-clock wait WITH a finite deadline, left by a thread the
+    /// scheduler no longer runs, wakes no one: beside the untimed writer the
+    /// reader is still deadlocked. Mutant: counting a deadline nobody is
+    /// parked on, which turns a real deadlock into an endless poll.
+    #[test]
+    fn a_finite_host_wait_of_a_thread_no_longer_run_leaves_the_idle_reader_deadlocked() {
+        let (mut sched, global_time) = reader_beside_a_blocked_writer();
+        sched.recordreplay_modes = true;
+        sched.host_clock_record = true;
+        // Left for a thread the scheduler no longer runs (no next turn).
+        let gone = DetTid::from_raw(9);
+        sched.blocked.timed_waiters.insert_host(
+            gone,
+            timed_waiters::HostWait {
+                virtual_deadline: LogicalTime::from_nanos(2_000_000_000),
+                host_deadline: Some(2_000_000_000),
+                sequence: 1,
+                kind: ExpiryKind::Sleep,
+            },
+        );
+        assert!(!sched.next_turns.contains_key(&gone));
+        assert!(sched.step2d_handle_empty_queue(&global_time).is_err());
+        assert!(
+            sched.take_terminal_deadlock().is_some(),
+            "the untimed writer still deadlocks the reader"
+        );
+    }
+
     /// No attempt of the reader's can succeed until the writer runs, and
     /// nothing can wake the writer: the run reports the deadlock rather than
     /// let the reader poll forever, each retry moving virtual time on.
@@ -26839,6 +29739,312 @@ mod test {
         let (mut sched, global_time) = reader_beside_a_blocked_writer();
         sched.record_committed_sigkill(DetTid::from_raw(5), Some(DetPid::from_raw(5)));
         assert!(polls_on(&mut sched, &global_time));
+    }
+
+    #[test]
+    fn a_committed_sigkill_is_a_recorded_exit_for_pidfd_getfd() {
+        let (mut sched, _global_time) = reader_beside_a_blocked_writer();
+        let target = DetPid::from_raw(930_501);
+        // The ledger this test writes is process-wide: start and end
+        // clean, so no parallel test inherits pid 5's recorded exit.
+        crate::tool_global::forget_pidfd_state_for_test(target);
+        assert!(!sched.process_exit_recorded(target));
+        sched.record_committed_sigkill(DetTid::from_raw(930_501), Some(target));
+        // The kill's commit, not its host-timed retirement, is the
+        // recorded exit a foreign pidfd_getfd answers ESRCH from.
+        assert!(sched.process_exit_recorded(target));
+        assert!(crate::tool_global::pidfd_target_exited(
+            target,
+            crate::tool_global::pidfd_incarnation_of(target)
+        ));
+        crate::tool_global::forget_pidfd_state_for_test(target);
+    }
+
+    #[test]
+    fn autoreaped_is_gone_and_fatal_doomed_still_exists_for_pidfd() {
+        let (mut sched, _global_time) = reader_beside_a_blocked_writer();
+        let gone = DetPid::from_raw(930_601);
+        let doomed = DetPid::from_raw(930_602);
+        sched.autoreaped_exits.insert(gone);
+        sched.fatal_signal_doomed.insert(doomed);
+        assert!(sched.process_gone_for_pidfd(gone));
+        assert!(!sched.process_exit_recorded(gone));
+        assert!(sched.process_exit_recorded(doomed));
+        assert!(!sched.process_gone_for_pidfd(doomed));
+        // The unified answers: an autoreaped target is gone at its
+        // deterministic consumption, while a doomed-but-unrecorded
+        // fatal victim still exists (access is decided first).
+        sched.logically_exited_processes.insert(gone);
+        assert_eq!(sched.pidfd_target_state(gone), PidfdTargetState::Gone);
+        assert_eq!(
+            sched.pidfd_target_state(doomed),
+            PidfdTargetState::Exiting,
+            "a doomed-fatal target with no consumed exit still exists"
+        );
+        crate::tool_global::forget_pidfd_state_for_test(gone);
+        crate::tool_global::forget_pidfd_state_for_test(doomed);
+    }
+
+    #[test]
+    fn fatal_producer_records_a_pidfd_exit() {
+        let (mut sched, _global_time) = reader_beside_a_blocked_writer();
+        let victim = DetPid::from_raw(930_611);
+        crate::tool_global::forget_pidfd_state_for_test(victim);
+        sched.record_committed_fatal_signal(victim);
+        assert!(sched.process_exit_recorded(victim));
+        assert!(crate::tool_global::pidfd_target_exited(
+            victim,
+            crate::tool_global::pidfd_incarnation_of(victim)
+        ));
+        crate::tool_global::forget_pidfd_state_for_test(victim);
+    }
+
+    /// The group SIGKILL producers with isolated identities: the
+    /// pre-send group notice records no pidfd exit (a failed kill's
+    /// survivors still exist), while each member's kill commit does.
+    /// (Renamed from `group_sigkill_producer_records_pidfd_exits`,
+    /// which claimed the opposite of the first assertion.)
+    /// Unique high pids keep this test's process-global ledger writes
+    /// away from the shared chain pids 1-4, and every write is cleaned.
+    #[test]
+    fn group_sigkill_notice_records_no_exit_but_each_committed_kill_does() {
+        let mut sched = Scheduler::new(&Config::default());
+        let root = DetPid::from_raw(930_701);
+        let member_a = DetPid::from_raw(930_702);
+        let member_b = DetPid::from_raw(930_703);
+        sched.thread_tree.add_child(root, root, true);
+        register_known_thread(&mut sched, DetTid::from_raw(root.as_raw()));
+        for member in [member_a, member_b] {
+            crate::tool_global::forget_pidfd_state_for_test(member);
+            sched.thread_tree.add_child(root, member, true);
+            register_known_thread(&mut sched, member);
+            assert!(!sched.process_exit_recorded(member));
+        }
+        // Put both members in one process group for this test.
+        let group = sched
+            .thread_tree
+            .process_wait
+            .get(&member_a)
+            .map(|metadata| metadata.process_group)
+            .expect("member has a process group");
+        if let Some(metadata) = sched.thread_tree.process_wait.get_mut(&member_b) {
+            metadata.process_group = group;
+        }
+        sched.record_unresolved_sigkill(Some(group));
+        for member in [member_a, member_b] {
+            assert!(
+                !sched.process_exit_recorded(member),
+                "a pre-send notice leaves surviving member {member} existing"
+            );
+            assert!(!crate::tool_global::pidfd_target_exited(
+                member,
+                crate::tool_global::pidfd_incarnation_of(member)
+            ));
+        }
+        for member in [member_a, member_b] {
+            sched.record_committed_sigkill(DetTid::from_raw(member.as_raw()), Some(member));
+            assert!(
+                sched.process_exit_recorded(member),
+                "a committed group SIGKILL records member {member}"
+            );
+            assert!(crate::tool_global::pidfd_target_exited(
+                member,
+                crate::tool_global::pidfd_incarnation_of(member)
+            ));
+            crate::tool_global::forget_pidfd_state_for_test(member);
+        }
+    }
+
+    /// An ordinary exit followed by an ACTUAL reap: the reap consumes
+    /// every exit record of the incarnation, so the target is gone (not
+    /// merely ledger-exited), and a second consume changes nothing.
+    #[test]
+    fn an_actual_reap_makes_the_target_gone_once() {
+        // Unique high pids, not the shared chain pids 1-4: this test
+        // writes the process-wide ledger, which must stay off the
+        // chain other tests reuse (W6).
+        let mut sched = Scheduler::new(&Config::default());
+        let parent = DetPid::from_raw(930_731);
+        let child = DetPid::from_raw(930_732);
+        sched.thread_tree.add_child(
+            DetTid::from_raw(parent.as_raw()),
+            DetTid::from_raw(parent.as_raw()),
+            true,
+        );
+        sched.thread_tree.add_child(
+            DetTid::from_raw(parent.as_raw()),
+            DetTid::from_raw(child.as_raw()),
+            true,
+        );
+        for pid in [parent, child] {
+            register_known_thread(&mut sched, DetTid::from_raw(pid.as_raw()));
+        }
+        crate::tool_global::forget_pidfd_state_for_test(child);
+        exit_process(&mut sched, child);
+        assert_eq!(
+            sched.pidfd_target_state(child),
+            PidfdTargetState::Exiting,
+            "an unreaped exit still exists"
+        );
+        assert!(sched.consume_child_wait(parent, child), "the reap succeeds");
+        assert_eq!(
+            sched.pidfd_target_state(child),
+            PidfdTargetState::Gone,
+            "a reaped target is gone, never still-existing"
+        );
+        assert!(!sched.process_exit_recorded(child));
+        assert!(crate::tool_global::pidfd_target_exited(
+            child,
+            crate::tool_global::pidfd_incarnation_of(child)
+        ));
+        assert!(
+            !sched.consume_child_wait(parent, child),
+            "consuming one incarnation's exit is once-only"
+        );
+        assert_eq!(sched.pidfd_target_state(child), PidfdTargetState::Gone);
+        // A reaped target is historical, never an unreaped zombie.
+        assert_eq!(sched.exited_process_is_zombie(child), None);
+        assert!(!sched.process_is_unreaped_zombie(child));
+        // Its late host-timed deregistration only accounts it: no
+        // second process end and no re-zombification.
+        let leader = DetTid::from_raw(child.as_raw());
+        assert!(
+            !sched.retire_deregistered_thread(leader, child, MmId::initial(child)),
+            "a reap-consumed leader's deregistration retires nothing more"
+        );
+        assert_eq!(sched.pidfd_target_state(child), PidfdTargetState::Gone);
+        assert_eq!(sched.exited_process_is_zombie(child), None);
+        crate::tool_global::forget_pidfd_state_for_test(child);
+    }
+
+    /// Connected production sequence: the leader's own exit is
+    /// committed through `commit_own_exit` (not `grant_exit_for_test`
+    /// or a hand-inserted grant), its deregistration retires it,
+    /// and the parent's reap then makes it Gone exactly once.
+    #[test]
+    fn committed_own_exit_then_retirement_then_reap_makes_the_target_gone() {
+        let mut sched = Scheduler::new(&Config::default());
+        let parent = DetPid::from_raw(930_741);
+        let child = DetPid::from_raw(930_742);
+        let leader = DetTid::from_raw(child.as_raw());
+        crate::tool_global::forget_pidfd_state_for_test(child);
+        sched.thread_tree.add_child(
+            DetTid::from_raw(parent.as_raw()),
+            DetTid::from_raw(parent.as_raw()),
+            true,
+        );
+        sched
+            .thread_tree
+            .add_child(DetTid::from_raw(parent.as_raw()), leader, true);
+        for pid in [parent, child] {
+            register_known_thread(&mut sched, DetTid::from_raw(pid.as_raw()));
+        }
+        // Production grant path: commit_own_exit is what the Exit
+        // grant calls (scheduler grant handling, not a test grant).
+        sched.commit_own_exit(leader);
+        assert_eq!(
+            sched.pidfd_target_state(child),
+            PidfdTargetState::Exiting,
+            "a committed own exit still exists before the reap"
+        );
+        assert!(crate::tool_global::pidfd_target_exited(
+            child,
+            crate::tool_global::pidfd_incarnation_of(child)
+        ));
+        // Retirement at deregistration, then the parent's reap.
+        sched.retire_deregistered_thread(leader, child, MmId::initial(child));
+        assert_eq!(sched.pidfd_target_state(child), PidfdTargetState::Exiting);
+        assert!(
+            sched.consume_child_wait(parent, child),
+            "the parent reaps the committed-exit child"
+        );
+        assert_eq!(
+            sched.pidfd_target_state(child),
+            PidfdTargetState::Gone,
+            "after commit, retirement and reap the target is gone"
+        );
+        assert!(!sched.consume_child_wait(parent, child));
+        assert_eq!(sched.exited_process_is_zombie(child), None);
+        // Late deregistration after the reap retires nothing more.
+        assert!(!sched.retire_deregistered_thread(leader, child, MmId::initial(child)));
+        assert_eq!(sched.pidfd_target_state(child), PidfdTargetState::Gone);
+        crate::tool_global::forget_pidfd_state_for_test(child);
+    }
+
+    /// A retained pidfd survives a non-leader exec: the leader's
+    /// committed exit is recorded, the worker execs and takes the
+    /// leader's pid through the real `reconnect_after_exec`, and
+    /// the incarnation does not advance and the target is Live
+    /// again. This exercises the production reconnect ordering,
+    /// not only `forget_pidfd_exit_for_exec_transfer` directly.
+    /// (Guest-level retained-pidfd exec remains partly covered:
+    /// this is the scheduler production path, not a guest run.)
+    #[test]
+    fn reconnect_after_a_leader_exit_keeps_the_pidfd_incarnation() {
+        let mut sched = Scheduler::new(&Config::default());
+        let leader = DetTid::from_raw(930_751);
+        let worker = DetTid::from_raw(930_752);
+        let detpid = DetPid::from_raw(leader.as_raw());
+        crate::tool_global::forget_pidfd_state_for_test(detpid);
+        let (detpid2, pre_exec_mm, _) = install_runnable_exec_group(&mut sched, leader, worker);
+        assert_eq!(detpid2, detpid);
+        sched.commit_own_exit(leader);
+        assert!(crate::tool_global::pidfd_target_exited(
+            detpid,
+            crate::tool_global::pidfd_incarnation_of(detpid)
+        ));
+        let incarnation_before = crate::tool_global::pidfd_incarnation_of(detpid);
+        reconnect_nonleader_exec(&mut sched, leader, worker, detpid, pre_exec_mm);
+        assert_eq!(
+            crate::tool_global::pidfd_incarnation_of(detpid),
+            incarnation_before,
+            "exec transfer does not advance the incarnation"
+        );
+        assert!(
+            !crate::tool_global::pidfd_target_exited(detpid, incarnation_before),
+            "the transferred process still exists under its pidfd"
+        );
+        assert_eq!(
+            sched.pidfd_target_state(detpid),
+            PidfdTargetState::Live,
+            "after reconnect the retained pidfd names a live process"
+        );
+        crate::tool_global::forget_pidfd_state_for_test(detpid);
+    }
+
+    /// A non-leader thread's own `exit` commit records no process
+    /// exit, while the leader's own commit does record it in the
+    /// ledger (masked as Exiting while siblings live, by
+    /// `committed_exits`). This does not claim only process-ending
+    /// exits are recorded: a leader's plain `exit` with live siblings
+    /// also writes the ledger entry. (Renamed from
+    /// `own_exit_producers_record_only_process_ending_exits`.)
+    #[test]
+    fn own_exit_commit_records_only_for_the_leader_not_a_worker() {
+        let mut sched = Scheduler::new(&Config::default());
+        let leader = DetTid::from_raw(930_721);
+        let worker = DetTid::from_raw(930_722);
+        let process = DetPid::from_raw(930_721);
+        crate::tool_global::forget_pidfd_state_for_test(process);
+        sched.thread_tree.set_test_thread_leader(leader, process);
+        sched.thread_tree.set_test_thread_leader(worker, process);
+        sched.commit_own_exit(worker);
+        assert!(
+            !crate::tool_global::pidfd_target_exited(
+                process,
+                crate::tool_global::pidfd_incarnation_of(process)
+            ),
+            "a non-leader exit leaves its process existing"
+        );
+        sched.commit_own_exit(leader);
+        assert!(
+            crate::tool_global::pidfd_target_exited(
+                process,
+                crate::tool_global::pidfd_incarnation_of(process)
+            ),
+            "the leader's own commit completes the process exit"
+        );
+        crate::tool_global::forget_pidfd_state_for_test(process);
     }
 
     /// A backend that retires a SIGKILL's victims at the kill retires them
@@ -26949,6 +30155,18 @@ mod test {
         sched.last_commit_at.insert(tid, sched.progress_epoch);
     }
 
+    /// The FIFO opener's next request after a granted attempt that still
+    /// found no peer: the same FIFO-open poll, filed again before the
+    /// pass that would make its counted jump.
+    fn repost_fifo_open_retry(sched: &mut Scheduler, tid: DetTid) {
+        let mut resources = Resources::new(tid);
+        resources.insert(ResourceID::InternalIOPolling, Permission::W);
+        resources.poll_attempt = 2;
+        resources.polls_guest_state_only = true;
+        resources.waits_until_nothing_else_can_run = true;
+        sched.next_turns[&tid].req.put(Ok(resources));
+    }
+
     /// A sleeping thread cannot run before its deadline, so it does not keep a
     /// FIFO open polling; the open's commit moves time to the deadline first
     /// rather than answering that nothing else can run (Claude review of
@@ -26973,8 +30191,301 @@ mod test {
                 reason: TimeSkipReason::FifoOpenAlone,
                 poll_deadline: None,
                 requester: opener,
+                counts_no_descriptor_poller: false,
             })
         );
+    }
+
+    /// A counted FIFO jump is reproven where it is made: runnable work
+    /// admitted between the request commit and the pass stops the jump.
+    /// The opener is still waiting, so only the peer condition changes.
+    #[test]
+    fn a_counted_fifo_jump_is_reproven_at_execution() {
+        let config = Config::default();
+        let mut sched = Scheduler::new(&config);
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&config)));
+        let start = global_time.lock().unwrap().as_nanos();
+        let (pending, _sleeper) = counted_fifo_pending(
+            &mut sched,
+            start,
+            DetTid::from_raw(3),
+            DetTid::from_raw(5),
+            Some(start + LogicalTime::from_nanos(500_000_000)),
+        );
+        // The drain admits a runnable thread before the pass executes it.
+        let admitted = DetTid::from_raw(9);
+        register_known_thread(&mut sched, admitted);
+        sched.admit_to_run_queue(admitted, AdmitIntent::Fixed(AdmitSide::Back));
+        sched.step2_drain_prefix_for_test();
+        assert!(sched.run_queue.contains_tid(admitted));
+        sched.fast_forward_to_next_finite_deadline(&global_time, pending);
+        assert_eq!(global_time.lock().unwrap().as_nanos(), start);
+    }
+
+    fn counted_fifo_pending(
+        sched: &mut Scheduler,
+        start: LogicalTime,
+        opener: DetTid,
+        poller: DetTid,
+        poller_deadline: Option<LogicalTime>,
+    ) -> (PendingTimeSkip, DetTid) {
+        fifo_open_poll(sched, opener);
+        queued_poller(sched, poller, true);
+        let mut counted = sched.next_turns[&poller].req.try_read().unwrap().unwrap();
+        counted.poll_has_no_descriptors = true;
+        counted.relies_on_guest_held_marks = false;
+        counted.poll_deadline = poller_deadline;
+        sched.next_turns.get_mut(&poller).unwrap().req = Ivar::full(Ok(counted));
+        let sleeper = DetTid::from_raw(7);
+        register_known_thread(sched, sleeper);
+        sched
+            .blocked
+            .timed_waiters
+            .insert(start + LogicalTime::from_nanos(2_000_000_000), sleeper);
+        let answer = turn_answer(sched, opener);
+        assert!(matches!(answer, Some(SchedResponse::Go(_))), "{answer:?}");
+        let pending = sched.pending_time_skip.take().expect("a jump is requested");
+        assert!(pending.counts_no_descriptor_poller);
+        // The granted attempt found no peer and filed the same wait again,
+        // as the production handler does before the next pass.
+        repost_fifo_open_retry(sched, opener);
+        (pending, sleeper)
+    }
+
+    /// The reproof still lets a genuinely still-waiting counted FIFO jump
+    /// move time: to the sleeper when the counted poller's finite
+    /// deadline is the later one, recording that jump, and to the
+    /// poller's own earlier deadline when
+    /// it has one.
+    #[test]
+    fn a_counted_fifo_jump_still_waiting_moves_time() {
+        let config = Config::default();
+
+        let mut sched = Scheduler::new(&config);
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&config)));
+        let start = global_time.lock().unwrap().as_nanos();
+        let (pending, _sleeper) = counted_fifo_pending(
+            &mut sched,
+            start,
+            DetTid::from_raw(3),
+            DetTid::from_raw(5),
+            Some(start + LogicalTime::from_nanos(3_000_000_000)),
+        );
+        sched.preemption_writer = Some(PreemptionWriter::new(None));
+        sched.fast_forward_to_next_finite_deadline(&global_time, pending);
+        let target = start + LogicalTime::from_nanos(2_000_000_000);
+        assert_eq!(global_time.lock().unwrap().as_nanos(), target);
+        let written = sched.preemption_writer.take().unwrap().into_string();
+        let record: crate::preemptions::PreemptionRecord = serde_json::from_str(&written).unwrap();
+        assert_eq!(
+            record.time_skips(),
+            Some(
+                &[TimeSkip {
+                    event: 0,
+                    target,
+                    reason: TimeSkipReason::FifoOpenAlone,
+                }][..]
+            )
+        );
+
+        let mut sched = Scheduler::new(&config);
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&config)));
+        let start = global_time.lock().unwrap().as_nanos();
+        let (pending, _sleeper) = counted_fifo_pending(
+            &mut sched,
+            start,
+            DetTid::from_raw(3),
+            DetTid::from_raw(5),
+            Some(start + LogicalTime::from_nanos(500_000_000)),
+        );
+        sched.fast_forward_to_next_finite_deadline(&global_time, pending);
+        assert_eq!(
+            global_time.lock().unwrap().as_nanos(),
+            start + LogicalTime::from_nanos(500_000_000)
+        );
+    }
+
+    /// Replacing the FIFO opener's current request with an ordinary one
+    /// after its counted jump was requested stops that jump.
+    #[test]
+    fn a_counted_fifo_jump_requires_the_requester_to_still_wait() {
+        let config = Config::default();
+        let mut sched = Scheduler::new(&config);
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&config)));
+        let start = global_time.lock().unwrap().as_nanos();
+        let opener = DetTid::from_raw(3);
+        let (pending, _sleeper) = counted_fifo_pending(
+            &mut sched,
+            start,
+            opener,
+            DetTid::from_raw(5),
+            Some(start + LogicalTime::from_nanos(500_000_000)),
+        );
+        sched.next_turns.get_mut(&opener).unwrap().req = Ivar::full(Ok(Resources::new(opener)));
+        sched.fast_forward_to_next_finite_deadline(&global_time, pending);
+        assert_eq!(global_time.lock().unwrap().as_nanos(), start);
+    }
+
+    /// A counted jump from an ordinary or B0 requester with a B0 peer
+    /// passes the ready-work barrier with no outside work, and is
+    /// refused by ready admitted work and by merely unfinished
+    /// external work admitted between commit and execution.
+    #[test]
+    fn a_counted_jump_passes_the_barrier_only_with_no_outside_work() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Outside {
+            None,
+            Admission,
+            External,
+        }
+        let config = Config::default();
+        for b0_requester in [false, true] {
+            for outside in [Outside::None, Outside::Admission, Outside::External] {
+                let mut sched = Scheduler::new(&config);
+                let global_time = Arc::new(Mutex::new(GlobalTime::new(&config)));
+                let start = global_time.lock().unwrap().as_nanos();
+                let requester = DetTid::from_raw(3);
+                committing_idle_poller(
+                    &mut sched,
+                    requester,
+                    Some(start + LogicalTime::from_nanos(1_500_000_000)),
+                );
+                {
+                    let mut request = sched.next_turns[&requester]
+                        .req
+                        .try_read()
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        request.poll_deadline,
+                        Some(start + LogicalTime::from_nanos(1_500_000_000)),
+                        "the initial request carries its finite bound at the commit"
+                    );
+                    request.poll_has_no_descriptors = b0_requester;
+                    request.relies_on_guest_held_marks = !b0_requester;
+                    sched.next_turns.get_mut(&requester).unwrap().req = Ivar::full(Ok(request));
+                }
+                let peer = DetTid::from_raw(5);
+                queued_poller(&mut sched, peer, true);
+                let mut counted = sched.next_turns[&peer].req.try_read().unwrap().unwrap();
+                counted.poll_has_no_descriptors = true;
+                counted.relies_on_guest_held_marks = false;
+                counted.poll_deadline = Some(start + LogicalTime::from_nanos(500_000_000));
+                sched.next_turns.get_mut(&peer).unwrap().req = Ivar::full(Ok(counted));
+                let sleeper = DetTid::from_raw(7);
+                register_known_thread(&mut sched, sleeper);
+                sched
+                    .blocked
+                    .timed_waiters
+                    .insert(start + LogicalTime::from_nanos(2_000_000_000), sleeper);
+                let answer = turn_answer(&mut sched, requester);
+                assert!(
+                    matches!(answer, Some(SchedResponse::Go(_))),
+                    "b0_requester={b0_requester}: {answer:?}"
+                );
+                let pending = sched.pending_time_skip.take().expect("a jump is requested");
+                assert!(pending.counts_no_descriptor_poller);
+                repost_idle_retry_with_classification(
+                    &mut sched,
+                    requester,
+                    Some(start + LogicalTime::from_nanos(1_500_000_000)),
+                    b0_requester,
+                );
+                let current = sched.next_turns[&requester]
+                    .req
+                    .try_read()
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(current.poll_has_no_descriptors, b0_requester);
+                assert!(current.polls_guest_state_only);
+                assert_eq!(
+                    current.relies_on_guest_held_marks, !b0_requester,
+                    "b0_requester={b0_requester}: mark provenance at the pass"
+                );
+                assert_eq!(
+                    current.poll_deadline,
+                    Some(start + LogicalTime::from_nanos(1_500_000_000))
+                );
+                let other = DetTid::from_raw(9);
+                match outside {
+                    Outside::None => {}
+                    Outside::Admission => {
+                        register_known_thread(&mut sched, other);
+                        sched.admit_to_run_queue(other, AdmitIntent::Fixed(AdmitSide::Back));
+                        sched.step2_drain_prefix_for_test();
+                        assert!(sched.run_queue.contains_tid(other));
+                    }
+                    Outside::External => {
+                        register_known_thread(&mut sched, other);
+                        sched
+                            .blocked
+                            .external_io_blockers
+                            .insert(other, ExternalOpId::new(other, 1));
+                    }
+                }
+                // Attribute the refusal: the barrier alone refuses the
+                // external case (alone counts its waiter parked), while
+                // the drained admission is refused by the alone re-proof
+                // with the barrier itself clear.
+                assert_eq!(
+                    sched.no_descriptor_barrier_clear(),
+                    outside != Outside::External,
+                    "b0_requester={b0_requester}"
+                );
+                sched.fast_forward_to_next_finite_deadline(&global_time, pending);
+                let expected = if outside == Outside::None {
+                    start + LogicalTime::from_nanos(500_000_000)
+                } else {
+                    start
+                };
+                assert_eq!(
+                    global_time.lock().unwrap().as_nanos(),
+                    expected,
+                    "b0_requester={b0_requester}"
+                );
+            }
+        }
+    }
+
+    /// A B0 requester with no B0 peer still jumps to its own finite
+    /// deadline as an idle guest-state poller, and the jump DOES count
+    /// it: the alone proof excludes the requester when checking other
+    /// threads, but the barrier's superset scan examines every filed
+    /// request including the requester's, so its own tag sets the
+    /// count bit and the ready-work barrier applies (and is clear
+    /// here). Its reposted retry keeps the tag and bound at the pass.
+    #[test]
+    fn a_no_descriptor_requester_alone_jumps_to_its_own_deadline() {
+        let config = Config::default();
+        let mut sched = Scheduler::new(&config);
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&config)));
+        let start = global_time.lock().unwrap().as_nanos();
+        let requester = DetTid::from_raw(3);
+        let own = start + LogicalTime::from_nanos(500_000_000);
+        committing_idle_poller(&mut sched, requester, Some(own));
+        {
+            let mut request = sched.next_turns[&requester]
+                .req
+                .try_read()
+                .unwrap()
+                .unwrap();
+            request.poll_has_no_descriptors = true;
+            sched.next_turns.get_mut(&requester).unwrap().req = Ivar::full(Ok(request));
+        }
+        let sleeper = DetTid::from_raw(7);
+        register_known_thread(&mut sched, sleeper);
+        sched
+            .blocked
+            .timed_waiters
+            .insert(start + LogicalTime::from_nanos(2_000_000_000), sleeper);
+        let answer = turn_answer(&mut sched, requester);
+        assert!(matches!(answer, Some(SchedResponse::Go(_))), "{answer:?}");
+        let pending = sched.pending_time_skip.take().expect("a jump is requested");
+        assert!(pending.counts_no_descriptor_poller);
+        repost_idle_retry_with_classification(&mut sched, requester, Some(own), true);
+        assert!(sched.no_descriptor_barrier_clear());
+        sched.fast_forward_to_next_finite_deadline(&global_time, pending);
+        assert_eq!(global_time.lock().unwrap().as_nanos(), own);
     }
 
     /// Beside a wait no time ends (`pause`), the open falls back at once
@@ -27088,6 +30599,7 @@ mod test {
                 reason: TimeSkipReason::IdleGuestPollers,
                 poll_deadline: None,
                 requester: poller,
+                counts_no_descriptor_poller: false,
             })
         );
     }
@@ -27126,6 +30638,7 @@ mod test {
                     reason: TimeSkipReason::IdleGuestPollers,
                     poll_deadline: None,
                     requester: poller,
+                    counts_no_descriptor_poller: false,
                 }),
                 "record={recordreplay}, replay={replaying}"
             );
@@ -27199,6 +30712,7 @@ mod test {
                     reason: TimeSkipReason::FifoOpenAlone,
                     poll_deadline: None,
                     requester: opener,
+                    counts_no_descriptor_poller: false,
                 };
                 assert_eq!(
                     sched.pending_time_skip,
@@ -27283,6 +30797,26 @@ mod test {
         resources.insert(ResourceID::InternalIOPolling, Permission::W);
         resources.poll_attempt = 3;
         resources.polls_guest_state_only = true;
+        resources.poll_deadline = deadline;
+        sched.next_turns[&tid].req.put(Ok(resources));
+    }
+
+    /// The same repost, carrying the classification its commit had: a
+    /// B0 requester's tag and finite bound, or an ordinary requester's
+    /// guest-held provenance. A fresh plain repost would silently
+    /// untag the variant under test.
+    fn repost_idle_retry_with_classification(
+        sched: &mut Scheduler,
+        tid: DetTid,
+        deadline: Option<LogicalTime>,
+        no_descriptors: bool,
+    ) {
+        let mut resources = Resources::new(tid);
+        resources.insert(ResourceID::InternalIOPolling, Permission::W);
+        resources.poll_attempt = 3;
+        resources.polls_guest_state_only = true;
+        resources.poll_has_no_descriptors = no_descriptors;
+        resources.relies_on_guest_held_marks = !no_descriptors;
         resources.poll_deadline = deadline;
         sched.next_turns[&tid].req.put(Ok(resources));
     }
@@ -27589,6 +31123,154 @@ mod test {
         assert_eq!(sched.time_skip_mode, TimeSkipMode::Compute);
     }
 
+    /// Positive consumption, fresh and old: a nonempty Driven recording
+    /// and a Legacy replay are each consumed to exhaustion with explicit
+    /// remaining-record accounting and zero time-skip desyncs at the END.
+    /// Departures are a preemption-replay finding: schedule replay, the
+    /// only source of Driven and Legacy modes, refuses them
+    /// (`Refusal::Mode` in `validate_replay_departure`), so the departure
+    /// zeros below hold by construction. The preemption-replay section
+    /// at the end proves the counter in its own valid mode. The
+    /// intentional-desync controls in
+    /// `a_replay_drives_the_recorded_jumps_and_checks_them` are untouched.
+    #[test]
+    fn driven_and_legacy_recordings_are_fully_consumed_without_desyncs_or_departures() {
+        let config = Config {
+            lenient_replay: true,
+            ..Config::default()
+        };
+        let mut sched = Scheduler::new(&config);
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&config)));
+        let start = global_time.lock().unwrap().as_nanos();
+        let at = |ns: u64| start + LogicalTime::from_nanos(ns);
+        let skip = |event, target| TimeSkip {
+            event,
+            target,
+            reason: TimeSkipReason::IdleGuestPollers,
+        };
+        // A nonempty event recording: nine prehooks for the poller,
+        // consumed below through the replay observation path, so the
+        // recorded jumps' stream positions (4 and 9) follow actual
+        // consumption and are never assigned.
+        let poller = DetTid::from_raw(3);
+        let recorded: Vec<SchedEvent> = [
+            Sysno::getpid,
+            Sysno::getppid,
+            Sysno::getuid,
+            Sysno::gettid,
+            Sysno::getpid,
+            Sysno::getppid,
+            Sysno::getuid,
+            Sysno::gettid,
+            Sysno::getpid,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, sysno)| {
+            SchedEvent::syscall(poller, sysno, SyscallPhase::Prehook)
+                .with_time(at((i as u64 + 1) * 100_000))
+        })
+        .collect();
+        sched.replayer = Some(crate::scheduler::replayer::Replayer::new(recorded.clone()));
+        assert!(sched.replay_has_records_left());
+        sched.time_skip_mode = TimeSkipMode::Driven(
+            [skip(4, at(1_000_000)), skip(9, at(2_000_000))]
+                .into_iter()
+                .collect(),
+        );
+        let sleeper = DetTid::from_raw(7);
+        register_known_thread(&mut sched, sleeper);
+        sched.blocked.timed_waiters.insert(at(1_000_000), sleeper);
+        for event in &recorded[..4] {
+            let action = sched.replayer.as_mut().unwrap().observe_event(event);
+            assert_ne!(
+                action,
+                crate::scheduler::replayer::ReplayAction::Stop(StopReason::FatalDesync)
+            );
+        }
+        assert_eq!(sched.replayer.as_ref().unwrap().events_popped, 4);
+        assert_eq!(sched.replay_position(), 4);
+        sched.drive_recorded_time_skips(&global_time);
+        assert_eq!(global_time.lock().unwrap().as_nanos(), at(1_000_000));
+        assert_eq!(sched.time_skip_desyncs, 0);
+        sched.blocked.timed_waiters.remove(sleeper);
+        sched.blocked.timed_waiters.insert(at(2_000_000), sleeper);
+        for event in &recorded[4..] {
+            let action = sched.replayer.as_mut().unwrap().observe_event(event);
+            assert_ne!(
+                action,
+                crate::scheduler::replayer::ReplayAction::Stop(StopReason::FatalDesync)
+            );
+        }
+        assert_eq!(sched.replayer.as_ref().unwrap().events_popped, 9);
+        assert_eq!(sched.replay_position(), 9);
+        assert!(!sched.replay_has_records_left());
+        sched.drive_recorded_time_skips(&global_time);
+        assert_eq!(global_time.lock().unwrap().as_nanos(), at(2_000_000));
+        match &sched.time_skip_mode {
+            TimeSkipMode::Driven(rest) => assert!(rest.is_empty(), "recorded jumps remain"),
+            other => panic!("expected Driven, got {other:?}"),
+        }
+        assert_eq!(sched.unconfirmed_time_skip, None);
+        assert_eq!(sched.time_skip_desyncs, 0);
+        assert_eq!(sched.replay_departure(), None);
+        sched.end_time_skip_replay_once_exhausted(&global_time);
+        assert_eq!(sched.time_skip_mode, TimeSkipMode::Compute);
+        assert_eq!(sched.time_skip_desyncs, 0);
+        assert_eq!(sched.replay_departure(), None);
+
+        // Legacy (old-format) exhaustion: a nonempty recording is
+        // consumed through the same observation path, no idle-poller
+        // jump is computed, and ending the replay leaves no desync
+        // and no departure.
+        let mut sched = Scheduler::new(&config);
+        let legacy_recorded: Vec<SchedEvent> = [Sysno::getpid, Sysno::getppid, Sysno::getuid]
+            .into_iter()
+            .enumerate()
+            .map(|(i, sysno)| {
+                SchedEvent::syscall(poller, sysno, SyscallPhase::Prehook)
+                    .with_time(at((i as u64 + 1) * 100_000))
+            })
+            .collect();
+        sched.replayer = Some(crate::scheduler::replayer::Replayer::new(
+            legacy_recorded.clone(),
+        ));
+        assert!(sched.replay_has_records_left());
+        sched.time_skip_mode = TimeSkipMode::Legacy;
+        for event in &legacy_recorded {
+            let action = sched.replayer.as_mut().unwrap().observe_event(event);
+            assert_ne!(
+                action,
+                crate::scheduler::replayer::ReplayAction::Stop(StopReason::FatalDesync)
+            );
+        }
+        assert_eq!(sched.replayer.as_ref().unwrap().events_popped, 3);
+        assert!(!sched.replay_has_records_left());
+        let sleeper = DetTid::from_raw(7);
+        register_known_thread(&mut sched, sleeper);
+        sched
+            .blocked
+            .timed_waiters
+            .insert(at(2_000_000_000), sleeper);
+        let poller = DetTid::from_raw(3);
+        committing_idle_poller(&mut sched, poller, None);
+        let _ = turn_answer(&mut sched, poller);
+        assert_eq!(sched.pending_time_skip, None, "no idle-poller jump");
+        sched.end_time_skip_replay_once_exhausted(&global_time);
+        assert_eq!(sched.time_skip_mode, TimeSkipMode::Compute);
+        assert_eq!(sched.time_skip_desyncs, 0);
+        assert_eq!(sched.replay_departure(), None);
+
+        // The departure counter in its own valid mode: a preemption
+        // replay (the mode departures belong to) detects a planted
+        // second change point and counts exactly one departure.
+        let (mut sched, spinner) = replaying_and_recording_spinner(true);
+        spinner_changepoint(&mut sched, spinner, DEFAULT_PRIORITY + 1, 500);
+        assert_eq!(sched.replay_departure(), None);
+        spinner_changepoint(&mut sched, spinner, DEFAULT_PRIORITY + 2, 500);
+        assert_eq!(sched.replay_departure().unwrap().count, 1);
+    }
+
     /// A run that replays nothing records in the current format, which lists
     /// every jump, also when it made none; a replay of such a record is driven
     /// by its (possibly empty) list, and a replay of a format-1 record keeps the
@@ -27785,6 +31467,7 @@ mod test {
                 reason: TimeSkipReason::FifoOpenAlone,
                 poll_deadline: None,
                 requester: opener,
+                counts_no_descriptor_poller: false,
             })
         );
 
@@ -27836,6 +31519,7 @@ mod test {
                 reason: TimeSkipReason::FifoOpenAlone,
                 poll_deadline: Some(target),
                 requester: DetTid::from_raw(3),
+                counts_no_descriptor_poller: false,
             },
         );
         let written = sched.preemption_writer.take().unwrap().into_string();
@@ -28560,9 +32244,8 @@ mod test {
                         mm,
                     },
                     &Permission::RW,
-                    None,
-                    None,
-                    &Ivar::new(),
+                    BlockingRequest::new(None, None),
+                    &Ivar::new()
                 )
                 .is_ok()
         );
@@ -30392,8 +34075,7 @@ mod test {
                                 exiting,
                                 &exit,
                                 &Permission::RW,
-                                None,
-                                None,
+                                BlockingRequest::new(None, None),
                                 &Ivar::new()
                             )
                             .is_ok()
@@ -31340,6 +35022,7 @@ mod test {
                 deadline,
                 LogicalTime::ZERO,
                 Signal::SIGALRM,
+                None,
             );
             sched.register_posix_timer(
                 detpid,
@@ -31348,6 +35031,7 @@ mod test {
                 Some(deadline),
                 deadline,
                 Signal::SIGUSR2.into(),
+                None,
             );
             sched.reconnect_after_exec(ExecReconnect {
                 caller: if nonleader { sibling } else { leader },
@@ -31462,7 +35146,8 @@ mod test {
         let higher_futex = FutexID::private(mm, 0x404200);
 
         let deliver = |reverse: bool| {
-            let mut first = ThreadState::<()>::new(first_owner, &Config::default(), ());
+            let mut first =
+                ThreadState::<crate::SeededMode>::new(first_owner, &Config::default(), ());
             let mut second = first.clone();
             second.dettid = second_owner;
             first.record_robust_list_head(Some(0x404100));
@@ -31519,8 +35204,8 @@ mod test {
             sched.runqueue_push_back(anchor);
             register_known_thread(&mut sched, lower);
             register_known_thread(&mut sched, higher);
-            sched.sleep_futex_waiter(&lower, lower_futex, None, u32::MAX, None);
-            sched.sleep_futex_waiter(&higher, higher_futex, None, u32::MAX, None);
+            sched.sleep_futex_waiter(&lower, lower_futex, None, u32::MAX, None, None);
+            sched.sleep_futex_waiter(&higher, higher_futex, None, u32::MAX, None, None);
 
             assert_eq!(sched.wake_futex_waiters_after_exit(&request), vec![1, 1]);
 
@@ -34102,9 +37787,8 @@ mod test {
                     caller,
                     &ResourceID::BlockingExternalIO(operation),
                     &Permission::RW,
-                    None,
-                    None,
-                    &Ivar::new(),
+                    BlockingRequest::new(None, None),
+                    &Ivar::new()
                 )
                 .is_err()
         );
@@ -34495,9 +38179,8 @@ mod test {
                     caller,
                     &ResourceID::BlockingVfork(operation),
                     &Permission::RW,
-                    None,
-                    None,
-                    &Ivar::new(),
+                    BlockingRequest::new(None, None),
+                    &Ivar::new()
                 )
                 .is_err()
         );
@@ -34659,9 +38342,8 @@ mod test {
                         mm: MmId::initial(child),
                     },
                     &Permission::RW,
-                    None,
-                    None,
-                    &Ivar::new(),
+                    BlockingRequest::new(None, None),
+                    &Ivar::new()
                 )
                 .is_ok()
         );
@@ -34797,9 +38479,8 @@ mod test {
                         mm: MmId::initial(child),
                     },
                     &Permission::RW,
-                    None,
-                    None,
-                    &Ivar::new(),
+                    BlockingRequest::new(None, None),
+                    &Ivar::new()
                 )
                 .is_ok()
         );
@@ -36674,6 +40355,1994 @@ mod test {
         scheduler.runqueue_push_back(tid);
     }
 
+    /// A scheduler under `hermit record` with real time, writing its expiry
+    /// log into `dir`.
+    fn host_clock_recorder(dir: &std::path::Path) -> Scheduler {
+        let mut scheduler = Scheduler::new(&Config::default());
+        scheduler.recordreplay_modes = true;
+        scheduler.host_clock_record = true;
+        scheduler.expiry_writer = Some(ExpiryWriter::create(dir).unwrap());
+        scheduler
+    }
+
+    /// A scheduler replaying such a recording, with `lines` and `rejoins`
+    /// as its logs.
+    fn host_clock_replayer(lines: &[LogLine], rejoins: &[Rejoin]) -> Scheduler {
+        let mut scheduler = Scheduler::new(&Config::default());
+        scheduler.recordreplay_modes = true;
+        scheduler.host_clock_replay = true;
+        scheduler.expiry_replay = Some(lines.iter().copied().collect());
+        replaying(&mut scheduler, rejoins);
+        scheduler.rejoin_replay_total = rejoins.len() as u64;
+        scheduler
+    }
+
+    /// `tid` parked in a sleep on the host clock until virtual `deadline`:
+    /// its request is that sleep, as a parked thread's is, and its wait is
+    /// filed with `host_deadline` (`file_host_wait`), so the filed wait is the
+    /// thread's current one (`host_wait_is_current`), which the scheduler
+    /// checks before it acts on it. Registers `tid` first if the scheduler
+    /// does not know it.
+    fn park_host_sleep(
+        scheduler: &mut Scheduler,
+        tid: DetTid,
+        deadline: LogicalTime,
+        host_deadline: u64,
+    ) {
+        if !scheduler.next_turns.contains_key(&tid) {
+            register_known_thread(scheduler, tid);
+        }
+        let mut sleep = Resources::new(tid);
+        sleep.insert(ResourceID::SleepUntil(deadline), Permission::W);
+        scheduler.next_turns.get_mut(&tid).unwrap().req = Ivar::full(Ok(sleep));
+        scheduler.file_host_wait(tid, deadline, host_deadline, ExpiryKind::Sleep);
+    }
+
+    fn mark(turn: u64, wakes: u64, rejoins: u64, pass: u64) -> LogLine {
+        LogLine::ExpiryPass {
+            turn,
+            wakes,
+            rejoins,
+            pass,
+        }
+    }
+
+    fn expiry(
+        turn: u64,
+        wakes: u64,
+        rejoins: u64,
+        pass: u64,
+        thread: DetTid,
+        sequence: u64,
+    ) -> LogLine {
+        LogLine::Expiry(Expiry {
+            turn,
+            wakes,
+            rejoins,
+            pass,
+            kind: ExpiryKind::Sleep,
+            thread,
+            sequence,
+            steps: 0,
+        })
+    }
+
+    fn sigchld(turn: u64, wakes: u64, rejoins: u64, pass: u64, child: DetPid) -> LogLine {
+        LogLine::Sigchld {
+            turn,
+            wakes,
+            rejoins,
+            pass,
+            child,
+        }
+    }
+
+    /// Under record, a sleep on the host clock parks even when its virtual
+    /// target has already passed (virtual time can run ahead of the host's),
+    /// and only a pass whose host-clock read finds its host deadline passed
+    /// ends it, logging where; virtual time then moves to its virtual
+    /// deadline. Before the host clock, the passed virtual target granted it
+    /// at once.
+    #[test]
+    fn record_never_grants_a_host_clock_sleep_on_virtual_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler = host_clock_recorder(dir.path());
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        let sleeper = DetTid::from_raw(5);
+        queue_worker(&mut scheduler, sleeper);
+        scheduler.committed_time = LogicalTime::from_nanos(9_000);
+        let target = LogicalTime::from_nanos(1_000);
+        let far = host_monotonic_ns() + 3_600_000_000_000;
+        // Selected for its turn, as step3 selects it.
+        assert_eq!(
+            scheduler.run_queue.tentative_pop_tid(sleeper),
+            Some(sleeper)
+        );
+        assert!(matches!(
+            scheduler.block_for_one_resource(
+                sleeper,
+                &ResourceID::SleepUntil(target),
+                &Permission::W,
+                BlockingRequest::new(None, None).with_host_deadline(far),
+                &Ivar::new()
+            ),
+            Err(SkipTurn)
+        ));
+        assert!(!scheduler.run_queue.contains_tid(sleeper));
+        assert_eq!(
+            scheduler.blocked.timed_waiters.thread_deadline(sleeper),
+            Some(target)
+        );
+        // Its host deadline is an hour away: no pass ends it.
+        assert!(!scheduler.step2b_process_timed(&global_time));
+        assert!(!scheduler.run_queue.contains_tid(sleeper));
+        assert_eq!(scheduler.host_clock_reads, 1);
+        // A host deadline that has passed ends it at the next pass.
+        scheduler.blocked.timed_waiters.remove(sleeper);
+        park_host_sleep(
+            &mut scheduler,
+            sleeper,
+            LogicalTime::from_nanos(20_000),
+            host_monotonic_ns() - 1,
+        );
+        scheduler.turn = 7;
+        assert!(scheduler.step2b_process_timed(&global_time));
+        assert!(scheduler.run_queue.contains_tid(sleeper));
+        assert!(global_time.lock().unwrap().as_nanos() >= LogicalTime::from_nanos(20_000));
+        assert_eq!(
+            expiry_log::read(dir.path()).unwrap().lines,
+            std::collections::VecDeque::from(vec![
+                mark(7, 0, 0, 0),
+                expiry(7, 0, 0, 0, sleeper, 2)
+            ])
+        );
+        // Chosen again with the same pending sleep request, it is granted,
+        // not parked a second time (which would loop forever, its host
+        // deadline long passed).
+        assert_eq!(
+            scheduler.run_queue.tentative_pop_tid(sleeper),
+            Some(sleeper)
+        );
+        assert!(
+            scheduler
+                .block_for_one_resource(
+                    sleeper,
+                    &ResourceID::SleepUntil(LogicalTime::from_nanos(20_000)),
+                    &Permission::W,
+                    BlockingRequest::new(None, None).with_host_deadline(far),
+                    &Ivar::new()
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            scheduler.blocked.timed_waiters.thread_deadline(sleeper),
+            None
+        );
+    }
+
+    /// A sleep waits for the host deadline of the request its turn acts on,
+    /// whatever the thread's pending-request slot holds by then: the
+    /// scheduler may have replaced that slot's request
+    /// (`Scheduler::substitute_request`) with one that carries no host
+    /// deadline, and reading the slot would turn the host-clock sleep into a
+    /// virtual one.
+    #[test]
+    fn a_host_clock_sleep_keeps_its_own_requests_host_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler = host_clock_recorder(dir.path());
+        let sleeper = DetTid::from_raw(5);
+        queue_worker(&mut scheduler, sleeper);
+        let target = LogicalTime::from_nanos(1_000);
+        let far = host_monotonic_ns() + 3_600_000_000_000;
+        // The slot holds a substituted request without a host deadline.
+        scheduler
+            .next_turns
+            .get(&sleeper)
+            .unwrap()
+            .req
+            .put(Ok(Resources::new(sleeper)));
+        assert_eq!(
+            scheduler.run_queue.tentative_pop_tid(sleeper),
+            Some(sleeper)
+        );
+        assert!(matches!(
+            scheduler.block_for_one_resource(
+                sleeper,
+                &ResourceID::SleepUntil(target),
+                &Permission::W,
+                BlockingRequest::new(None, None).with_host_deadline(far),
+                &Ivar::new(),
+            ),
+            Err(SkipTurn)
+        ));
+        assert_eq!(
+            scheduler
+                .blocked
+                .timed_waiters
+                .host_wait(sleeper)
+                .and_then(|wait| wait.host_deadline),
+            Some(far),
+            "parked on the host clock, with its own request's deadline"
+        );
+    }
+
+    /// Replay ends a host-clock wait only at its logged point, reading no
+    /// clock, and moves virtual time to its virtual deadline as record did.
+    #[test]
+    fn replay_ends_a_host_clock_wait_only_at_its_logged_point() {
+        let sleeper = DetTid::from_raw(5);
+        let mut scheduler =
+            host_clock_replayer(&[mark(5, 0, 0, 0), expiry(5, 0, 0, 0, sleeper, 1)], &[]);
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        queue_worker(&mut scheduler, sleeper);
+        assert!(scheduler.run_queue.remove_tid(sleeper));
+        park_host_sleep(&mut scheduler, sleeper, LogicalTime::from_nanos(20_000), 0);
+        assert_eq!(
+            scheduler
+                .blocked
+                .timed_waiters
+                .host_wait(sleeper)
+                .unwrap()
+                .host_deadline,
+            None
+        );
+        scheduler.turn = 4;
+        assert!(!scheduler.step2b_process_timed(&global_time));
+        assert!(!scheduler.run_queue.contains_tid(sleeper));
+        scheduler.turn = 5;
+        assert!(scheduler.step2b_process_timed(&global_time));
+        assert!(scheduler.run_queue.contains_tid(sleeper));
+        assert!(scheduler.expiry_replay.as_ref().unwrap().is_empty());
+        assert!(global_time.lock().unwrap().as_nanos() >= LogicalTime::from_nanos(20_000));
+        assert!(scheduler.expiry_refusal.is_none());
+        assert_eq!(scheduler.host_clock_reads, 0);
+    }
+
+    /// Replay refuses by name an expiry whose wait it does not have parked,
+    /// and one whose point it has passed, rather than end another wait.
+    #[test]
+    fn replay_refuses_an_expiry_it_cannot_follow() {
+        let sleeper = DetTid::from_raw(5);
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        let mut scheduler =
+            host_clock_replayer(&[mark(5, 0, 0, 0), expiry(5, 0, 0, 0, sleeper, 2)], &[]);
+        scheduler.file_host_wait(sleeper, LogicalTime::from_nanos(9), 0, ExpiryKind::Sleep);
+        scheduler.turn = 5;
+        assert!(!scheduler.step2b_process_timed(&global_time));
+        let refusal = scheduler.expiry_refusal.take().unwrap().to_string();
+        assert!(
+            refusal.contains("wait #2") && refusal.contains("its Sleep wait #1"),
+            "{refusal}"
+        );
+        let mut passed =
+            host_clock_replayer(&[mark(5, 0, 0, 0), expiry(5, 0, 0, 0, sleeper, 1)], &[]);
+        passed.file_host_wait(sleeper, LogicalTime::from_nanos(9), 0, ExpiryKind::Sleep);
+        passed.turn = 6;
+        assert!(!passed.step2b_process_timed(&global_time));
+        let refusal = passed.expiry_refusal.take().unwrap().to_string();
+        assert!(refusal.contains("without it"), "{refusal}");
+    }
+
+    /// Two expiries at one point in separate passes, then a readmission in
+    /// the second pass. Replay must hold the readmission until the second
+    /// expiry, or that expiry's readmission count never matches again (a
+    /// false refusal).
+    #[test]
+    fn replay_orders_expiries_and_readmissions_both_ways() {
+        let first = DetTid::from_raw(5);
+        let second = DetTid::from_raw(6);
+        let other = ExternalOpId::new(DetTid::from_raw(21), 9);
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        let mut scheduler = host_clock_replayer(
+            &[
+                mark(12, 0, 0, 0),
+                expiry(12, 0, 0, 0, first, 1),
+                mark(12, 0, 0, 1),
+                expiry(12, 0, 0, 1, second, 1),
+            ],
+            &[Rejoin {
+                turn: 12,
+                wakes: 0,
+                calls: vec![(other.tid, 9)],
+                popped: None,
+            }],
+        );
+        background(&mut scheduler, other, true);
+        scheduler.turn = 12;
+        // First pass: the first expiry, and the readmission waits.
+        for tid in [first, second] {
+            scheduler.priorities.insert(tid, DEFAULT_PRIORITY);
+            scheduler.next_turns.insert(
+                tid,
+                ThreadNextTurn {
+                    dettid: tid,
+                    child_tid_addr: 0,
+                    req: Ivar::new(),
+                    resp: Ivar::new(),
+                    protocol: Default::default(),
+                },
+            );
+        }
+        park_host_sleep(&mut scheduler, first, LogicalTime::from_nanos(9), 0);
+        park_host_sleep(&mut scheduler, second, LogicalTime::from_nanos(9), 0);
+        assert!(scheduler.step2b_process_timed(&global_time));
+        assert!(scheduler.run_queue.contains_tid(first));
+        let _ = scheduler.step2c_process_io_blockers();
+        assert!(!scheduler.run_queue.contains_tid(other.tid));
+        assert_eq!(scheduler.rejoin_replay.as_ref().unwrap().len(), 1);
+        // Second pass: the second expiry, then the readmission.
+        assert!(scheduler.step2b_process_timed(&global_time));
+        assert!(scheduler.run_queue.contains_tid(second));
+        assert!(scheduler.step2c_process_io_blockers().is_ok());
+        assert!(scheduler.run_queue.contains_tid(other.tid));
+        assert!(scheduler.rejoin_replay.as_ref().unwrap().is_empty());
+        assert!(scheduler.expiry_replay.as_ref().unwrap().is_empty());
+        assert!(scheduler.expiry_refusal.is_none());
+        assert!(scheduler.rejoin_refusal.is_none());
+    }
+
+    /// A recording cut short while a thread was parked on the host clock: with
+    /// nothing else to run and no expiry left, replay refuses by name at once
+    /// instead of idling forever.
+    #[test]
+    fn replay_refuses_a_recording_cut_short_while_a_host_wait_was_parked() {
+        let sleeper = DetTid::from_raw(5);
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        let mut scheduler = host_clock_replayer(&[], &[]);
+        park_host_sleep(&mut scheduler, sleeper, LogicalTime::from_nanos(9), 0);
+        assert!(matches!(
+            scheduler.step2d_decide_empty_queue(&global_time),
+            Err(SkipTurn)
+        ));
+        let refusal = scheduler.expiry_refusal.take().unwrap().to_string();
+        assert!(
+            refusal.contains("thread 5's Sleep") && refusal.contains("ended before"),
+            "{refusal}"
+        );
+        // Record, by contrast, waits for the host clock: no refusal, no jump.
+        let dir = tempfile::tempdir().unwrap();
+        let mut recorder = host_clock_recorder(dir.path());
+        park_host_sleep(
+            &mut recorder,
+            sleeper,
+            LogicalTime::from_nanos(9),
+            host_monotonic_ns() + 3_600_000_000_000,
+        );
+        let before = global_time.lock().unwrap().as_nanos();
+        assert!(matches!(
+            recorder.step2d_decide_empty_queue(&global_time),
+            Err(SkipTurn)
+        ));
+        assert_eq!(global_time.lock().unwrap().as_nanos(), before);
+        assert_eq!(recorder.empty_queue_wakes, 0);
+        assert!(recorder.expiry_refusal.is_none());
+        assert!(recorder.host_wait_backoff_cap().unwrap() > Duration::from_secs(3_000));
+    }
+
+    /// A crash can cut the rejoin log short and not the expiry log: replay
+    /// refuses an expiry ordered after more readmissions than the log holds.
+    #[test]
+    fn an_expiry_log_ahead_of_its_rejoin_log_is_refused() {
+        let thread = DetTid::from_raw(5);
+        let expiries: std::collections::VecDeque<LogLine> = vec![
+            mark(3, 0, 0, 0),
+            expiry(3, 0, 0, 0, thread, 1),
+            mark(9, 0, 2, 0),
+            expiry(9, 0, 2, 0, thread, 2),
+        ]
+        .into();
+        assert!(expiry_counts_fit_rejoins(&expiries, 2).is_ok());
+        let refusal = expiry_counts_fit_rejoins(&expiries, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refusal.contains("after 2 readmissions") && refusal.contains("holds 1"),
+            "{refusal}"
+        );
+    }
+
+    /// Several host expiries due with an exit turn pending all pop in one
+    /// step2b, in canonical order, before any turn commits. A one-pop
+    /// mutant (group 3 taking only the first) leaves the second parked.
+    #[test]
+    fn every_due_expiry_pops_before_any_turn_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler = host_clock_recorder(dir.path());
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        let first = DetTid::from_raw(5);
+        let second = DetTid::from_raw(6);
+        let worker = DetTid::from_raw(7);
+        queue_worker(&mut scheduler, worker);
+        for tid in [first, second] {
+            queue_worker(&mut scheduler, tid);
+            assert!(scheduler.run_queue.remove_tid(tid));
+        }
+        // Earlier host deadline on the higher tid: canonical order pops
+        // the second sleeper first. One read for both, so the order is
+        // deterministic.
+        let now = host_monotonic_ns();
+        park_host_sleep(
+            &mut scheduler,
+            first,
+            LogicalTime::from_nanos(20_000),
+            now - 1,
+        );
+        park_host_sleep(
+            &mut scheduler,
+            second,
+            LogicalTime::from_nanos(10_000),
+            now - 2,
+        );
+        scheduler.turn = 9;
+        assert!(scheduler.step2b_process_timed(&global_time));
+        assert!(scheduler.run_queue.contains_tid(first));
+        assert!(scheduler.run_queue.contains_tid(second));
+        assert_eq!(scheduler.turn, 9, "no turn commits in step2b");
+        assert_eq!(
+            expiry_log::read(dir.path()).unwrap().lines,
+            std::collections::VecDeque::from([
+                mark(9, 0, 0, 0),
+                expiry(9, 0, 0, 0, second, 1),
+                expiry(9, 0, 0, 0, first, 1),
+            ])
+        );
+        assert!(scheduler.expiry_refusal.is_none());
+    }
+
+    /// An expiry pass pops every queued child-exit SIGCHLD, reached by
+    /// virtual time or not (each advancing it by at most 1 ns), before
+    /// its host expiries. A reached-only mutant leaves the unreached one
+    /// queued.
+    #[test]
+    fn an_expiry_pass_pops_unreached_sigchlds_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler = host_clock_recorder(dir.path());
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        let sleeper = DetTid::from_raw(5);
+        let parent = DetPid::from_raw(100);
+        let creator = DetTid::from_raw(101);
+        let child200 = DetPid::from_raw(200);
+        let child201 = DetPid::from_raw(201);
+        queue_worker(&mut scheduler, sleeper);
+        assert!(scheduler.run_queue.remove_tid(sleeper));
+        let deadline = host_monotonic_ns() - 1;
+        park_host_sleep(
+            &mut scheduler,
+            sleeper,
+            LogicalTime::from_nanos(20_000),
+            deadline,
+        );
+        scheduler.committed_time = LogicalTime::from_nanos(1_000);
+        global_time
+            .lock()
+            .unwrap()
+            .add_extra_time(std::time::Duration::from_nanos(1_000));
+        scheduler.blocked.timed_waiters.insert_child_exit(
+            LogicalTime::from_nanos(1_000),
+            child200,
+            parent,
+            creator,
+        );
+        scheduler.blocked.timed_waiters.insert_child_exit(
+            LogicalTime::from_nanos(1_001),
+            child201,
+            parent,
+            creator,
+        );
+        // Both commits precede the deadline: the merge pops both SIGCHLDs
+        // first, in commit order, then the expiry.
+        scheduler
+            .blocked
+            .timed_waiters
+            .note_child_exit_commit(child200, deadline - 100);
+        scheduler
+            .blocked
+            .timed_waiters
+            .note_child_exit_commit(child201, deadline - 50);
+        scheduler.turn = 9;
+        assert!(scheduler.step2b_process_timed(&global_time));
+        assert!(scheduler.run_queue.contains_tid(sleeper));
+        assert!(
+            scheduler
+                .blocked
+                .timed_waiters
+                .iter()
+                .all(|(_, evt)| !matches!(
+                    evt,
+                    TimedEvent::SignalEvt(timed_waiters::SignalTimerId::ChildExit { .. }, _, _)
+                )),
+            "every queued child exit pops"
+        );
+        assert_eq!(
+            expiry_log::read(dir.path()).unwrap().lines,
+            std::collections::VecDeque::from([
+                mark(9, 0, 0, 0),
+                sigchld(9, 0, 0, 0, child200),
+                sigchld(9, 0, 0, 0, child201),
+                expiry(9, 0, 0, 0, sleeper, 1),
+            ])
+        );
+        assert!(scheduler.expiry_refusal.is_none());
+    }
+
+    /// The host-time merge of SIGCHLDs and expiries, three ways: a commit
+    /// before the deadline pops its SIGCHLD first (the twin); a commit
+    /// after it pops the expiry first (the crossing turn); a commit exactly
+    /// at it pops the expiry first (the tie). Each writes its lines at the
+    /// merged place. Mutants: an every-SIGCHLD-first rule (fails the
+    /// crossing turn and the tie); every expiry first (fails the twin);
+    /// `C <= D` for `C < D` (fails the tie).
+    #[test]
+    fn an_expiry_pass_merges_sigchlds_with_expiries_by_host_time() {
+        for (name, commit_offset, sigchld_first) in [
+            ("twin", -1_000, true),
+            ("crossing", 2_000_000, false),
+            ("tie", 0, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut scheduler = host_clock_recorder(dir.path());
+            let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+            let sleeper = DetTid::from_raw(5);
+            let parent = DetPid::from_raw(100);
+            let creator = DetTid::from_raw(101);
+            let child = DetPid::from_raw(200);
+            queue_worker(&mut scheduler, sleeper);
+            assert!(scheduler.run_queue.remove_tid(sleeper));
+            let deadline = host_monotonic_ns() - 1;
+            park_host_sleep(
+                &mut scheduler,
+                sleeper,
+                LogicalTime::from_nanos(20_000),
+                deadline,
+            );
+            scheduler.committed_time = LogicalTime::from_nanos(1_000);
+            global_time
+                .lock()
+                .unwrap()
+                .add_extra_time(std::time::Duration::from_nanos(1_000));
+            scheduler.blocked.timed_waiters.insert_child_exit(
+                LogicalTime::from_nanos(1_000),
+                child,
+                parent,
+                creator,
+            );
+            let commit = (deadline as i64 + commit_offset) as u64;
+            scheduler
+                .blocked
+                .timed_waiters
+                .note_child_exit_commit(child, commit);
+            scheduler.turn = 9;
+            assert!(scheduler.step2b_process_timed(&global_time), "{name}");
+            let mut lines = std::collections::VecDeque::from([mark(9, 0, 0, 0)]);
+            if sigchld_first {
+                lines.push_back(sigchld(9, 0, 0, 0, child));
+                lines.push_back(expiry(9, 0, 0, 0, sleeper, 1));
+            } else {
+                lines.push_back(expiry(9, 0, 0, 0, sleeper, 1));
+                lines.push_back(sigchld(9, 0, 0, 0, child));
+            }
+            assert_eq!(expiry_log::read(dir.path()).unwrap().lines, lines, "{name}");
+            assert!(scheduler.expiry_refusal.is_none());
+            assert_eq!(
+                scheduler.blocked.timed_waiters.child_exit_count(),
+                0,
+                "{name}: the SIGCHLD pops"
+            );
+        }
+    }
+
+    /// A pass with no host expiry due pops exactly one virtual event, as
+    /// today: two queued child exits leave one behind. An always-drain
+    /// mutant pops both.
+    #[test]
+    fn a_non_expiry_pass_pops_one_virtual_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler = host_clock_recorder(dir.path());
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        let parent = DetPid::from_raw(100);
+        let creator = DetTid::from_raw(101);
+        // A host wait due in an hour: nothing due at this pass.
+        scheduler.file_host_wait(
+            DetTid::from_raw(5),
+            LogicalTime::from_nanos(20_000),
+            host_monotonic_ns() + 3_600_000_000_000,
+            ExpiryKind::Sleep,
+        );
+        scheduler.committed_time = LogicalTime::from_nanos(1_000);
+        scheduler.blocked.timed_waiters.insert_child_exit(
+            LogicalTime::from_nanos(1_000),
+            DetPid::from_raw(200),
+            parent,
+            creator,
+        );
+        scheduler.blocked.timed_waiters.insert_child_exit(
+            LogicalTime::from_nanos(1_000),
+            DetPid::from_raw(201),
+            parent,
+            creator,
+        );
+        scheduler.turn = 9;
+        assert!(scheduler.step2b_process_timed(&global_time));
+        let remaining = scheduler
+            .blocked
+            .timed_waiters
+            .iter()
+            .filter(|(_, evt)| {
+                matches!(
+                    evt,
+                    TimedEvent::SignalEvt(timed_waiters::SignalTimerId::ChildExit { .. }, _, _)
+                )
+            })
+            .count();
+        assert_eq!(remaining, 1, "one child exit pops, one stays queued");
+        assert_eq!(
+            expiry_log::read(dir.path()).unwrap().lines,
+            std::collections::VecDeque::new(),
+            "a non-expiry pass writes no mark"
+        );
+    }
+
+    /// The `run` twin of the CPU-only case: at the base, `run`'s
+    /// empty-queue path jumps to a lone CPU-clock timer (https://github.com/rrnewton/hermit/issues/5102), and
+    /// it still does. Preservation; mutant: the record rule applied to
+    /// `run`.
+    #[test]
+    fn run_still_jumps_to_a_lone_cpu_timer() {
+        let config = Config::default();
+        let mut scheduler = Scheduler::new(&config);
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&config)));
+        let now = global_time.lock().unwrap().as_nanos();
+        scheduler.blocked.timed_waiters.insert_posix_timer(
+            now + Duration::from_nanos(10_000_000_000),
+            DetPid::from_raw(100),
+            timed_waiters::SignalTarget::Process(DetTid::from_raw(100)),
+            7,
+            Signal::SIGUSR1.into(),
+            LogicalTime::ZERO,
+            None,
+            0,
+        );
+        let stuck = DetTid::from_raw(101);
+        queue_worker(&mut scheduler, stuck);
+        assert!(scheduler.run_queue.remove_tid(stuck));
+        scheduler
+            .blocked
+            .rt_sigsuspend_blockers
+            .insert(stuck, ExternalOpId::new(stuck, 1));
+        let _ = scheduler.step2d_decide_empty_queue(&global_time);
+        assert_eq!(
+            global_time.lock().unwrap().as_nanos(),
+            now + Duration::from_nanos(10_000_000_000),
+            "run jumps to the CPU timer instead of verdicting"
+        );
+        assert!(scheduler.take_terminal_deadlock().is_none());
+    }
+
+    /// A lone CPU-clock timer with every thread waiting does not hold off
+    /// step2d's deadlock verdict, in record or replay: Linux hangs there.
+    /// The timer is never jumped to ahead of a host-clock wait, and no
+    /// host activity pends to back off toward.
+    #[test]
+    fn a_lone_cpu_timer_does_not_hold_off_the_deadlock_verdict() {
+        for replay in [false, true] {
+            let mut scheduler = if replay {
+                host_clock_replayer(&[], &[])
+            } else {
+                let dir = tempfile::tempdir().unwrap();
+                host_clock_recorder(dir.path())
+            };
+            let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+            // A CPU-clock POSIX timer, virtual with no host deadline, is
+            // the only pending timed event.
+            scheduler.blocked.timed_waiters.insert_posix_timer(
+                LogicalTime::from_nanos(10_000_000_000),
+                DetPid::from_raw(100),
+                timed_waiters::SignalTarget::Process(DetTid::from_raw(100)),
+                7,
+                Signal::SIGUSR1.into(),
+                LogicalTime::ZERO,
+                None,
+                0,
+            );
+            // Every thread waits where no wake can come: stuck in a
+            // non-open wait (a futex, not a signal-ended one), settled.
+            park_untimed_futex_waiter(&mut scheduler, DetTid::from_raw(101));
+            scheduler.turn = 9;
+            let _ = scheduler.step2d_decide_empty_queue(&global_time);
+            assert!(
+                scheduler.take_terminal_deadlock().is_some(),
+                "replay={replay}: a lone CPU timer must not hold off the verdict"
+            );
+        }
+    }
+
+    /// step2d's jump skips an earlier CPU-clock timer to reach the
+    /// child-exit SIGCHLD, in record and replay alike: a CPU timer is
+    /// never jumped to ahead of a host-clock wait. The crossed timer
+    /// fires overdue on a later pass, at most one per pass, as today.
+    #[test]
+    fn step2d_jumps_past_a_cpu_timer_to_a_child_exit() {
+        for replay in [false, true] {
+            let mut scheduler = if replay {
+                host_clock_replayer(&[], &[])
+            } else {
+                let dir = tempfile::tempdir().unwrap();
+                host_clock_recorder(dir.path())
+            };
+            let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+            let now = global_time.lock().unwrap().as_nanos();
+            // The CPU timer is due first, the child exit later.
+            scheduler.blocked.timed_waiters.insert_posix_timer(
+                now + Duration::from_nanos(5_000),
+                DetPid::from_raw(100),
+                timed_waiters::SignalTarget::Process(DetTid::from_raw(100)),
+                7,
+                Signal::SIGUSR1.into(),
+                LogicalTime::ZERO,
+                None,
+                0,
+            );
+            scheduler.blocked.timed_waiters.insert_child_exit(
+                now + Duration::from_nanos(8_000),
+                DetPid::from_raw(200),
+                DetPid::from_raw(100),
+                DetTid::from_raw(101),
+            );
+            // External IO outstanding keeps this from the deadlock arms.
+            let stuck = DetTid::from_raw(101);
+            queue_worker(&mut scheduler, stuck);
+            assert!(scheduler.run_queue.remove_tid(stuck));
+            scheduler
+                .blocked
+                .external_io_blockers
+                .insert(stuck, ExternalOpId::new(stuck, 1));
+            let _ = scheduler.step2d_decide_empty_queue(&global_time);
+            assert_eq!(
+                global_time.lock().unwrap().as_nanos(),
+                now + Duration::from_nanos(8_000),
+                "replay={replay}: the jump lands on the child exit"
+            );
+            assert!(
+                scheduler
+                    .blocked
+                    .timed_waiters
+                    .iter()
+                    .any(|(_, evt)| matches!(
+                        evt,
+                        TimedEvent::SignalEvt(timed_waiters::SignalTimerId::Posix(_, _), _, _)
+                    )),
+                "replay={replay}: the crossed CPU timer still fires later"
+            );
+            assert!(scheduler.expiry_refusal.is_none());
+            assert!(scheduler.take_terminal_deadlock().is_none());
+        }
+    }
+
+    /// Record liveness: a lone `pause()` waiter in record gets no verdict
+    /// and no virtual-time jump: the recording waits as Linux would,
+    /// printing its notice once. Mutant: the `run` verdict in record.
+    #[test]
+    fn record_idles_for_a_lone_pause_instead_of_its_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler = host_clock_recorder(dir.path());
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        let initial_time = global_time.lock().unwrap().as_nanos();
+        scheduler
+            .blocked
+            .timed_waiters
+            .insert(LogicalTime::INDEFINITE, DetTid::from_raw(100));
+        let _ = scheduler.step2d_decide_empty_queue(&global_time);
+        assert!(scheduler.take_terminal_deadlock().is_none());
+        assert!(scheduler.open_idle_noticed);
+        assert_eq!(global_time.lock().unwrap().as_nanos(), initial_time);
+        // Twice more: still no verdict, and the notice stays once.
+        let _ = scheduler.step2d_decide_empty_queue(&global_time);
+        let _ = scheduler.step2d_decide_empty_queue(&global_time);
+        assert!(scheduler.take_terminal_deadlock().is_none());
+        assert!(scheduler.open_idle_noticed);
+    }
+
+    /// Record liveness for a lone `rt_sigsuspend` waiter: the kernel ends
+    /// it, so record waits the same way, with the same notice and no jump.
+    #[test]
+    fn record_idles_for_a_lone_sigsuspend_instead_of_its_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler = host_clock_recorder(dir.path());
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        let initial_time = global_time.lock().unwrap().as_nanos();
+        let stuck = DetTid::from_raw(101);
+        scheduler
+            .blocked
+            .rt_sigsuspend_blockers
+            .insert(stuck, ExternalOpId::new(stuck, 1));
+        let _ = scheduler.step2d_decide_empty_queue(&global_time);
+        assert!(scheduler.take_terminal_deadlock().is_none());
+        assert!(scheduler.open_idle_noticed);
+        assert_eq!(global_time.lock().unwrap().as_nanos(), initial_time);
+    }
+
+    /// What stays a deadlock in record: a lone untimed futex wait, which no
+    /// outside signal is taken for, gets the verdict. Mutant: every wait
+    /// counted open.
+    #[test]
+    fn record_still_reports_a_lone_futex_wait_as_a_deadlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler = host_clock_recorder(dir.path());
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        park_untimed_futex_waiter(&mut scheduler, DetTid::from_raw(100));
+        let _ = scheduler.step2d_decide_empty_queue(&global_time);
+        assert!(scheduler.take_terminal_deadlock().is_some());
+        assert!(!scheduler.open_idle_noticed);
+    }
+
+    /// A recorded guest-only deadlock replays to its verdict: two futex
+    /// waiters, both logs exhausted. Mutant: a refusal when no line is left.
+    #[test]
+    fn replay_of_a_guest_only_deadlock_gives_the_verdict() {
+        let mut scheduler = host_clock_replayer(&[], &[]);
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        park_untimed_futex_waiter(&mut scheduler, DetTid::from_raw(100));
+        park_untimed_futex_waiter(&mut scheduler, DetTid::from_raw(101));
+        let _ = scheduler.step2d_decide_empty_queue(&global_time);
+        assert!(scheduler.take_terminal_deadlock().is_some());
+        assert!(scheduler.expiry_refusal.is_none());
+    }
+
+    /// Replay's verdict test is record's: with no futex or `rt_sigsuspend`
+    /// waiter, a thread held at a happens-before gate is the deadlock in
+    /// record (`stuck` counts a non-empty parked set), so its replay, with
+    /// both logs exhausted, gives the same verdict rather than waiting. The
+    /// happens-before term is the one that tells record's
+    /// `!parked.is_empty()` from its inverse. Mutant: replay's term without
+    /// the negation.
+    #[test]
+    fn replay_of_a_held_thread_gives_the_verdict_record_gives() {
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        let held = DetTid::from_raw(100);
+        let hold = || {
+            let program = detcore_model::happens_before::HappensBeforeSpec::from_json(
+                r#"{"version": 1,
+                "events": {"src": {"thread": "300", "syscalls": 42},
+                           "dst": {"thread": "100", "syscalls": 43}},
+                "edges": [{"before": "src", "after": "dst", "strength": "hard"}]}"#,
+            )
+            .unwrap()
+            .normalize()
+            .unwrap();
+            let mut hb = HbRuntime::new(program);
+            hb.parked.insert(held);
+            hb
+        };
+        let mut recorder = Scheduler::new(&Config::default());
+        recorder.recordreplay_modes = true;
+        recorder.host_clock_record = true;
+        register_known_thread(&mut recorder, held);
+        recorder.happens_before = Some(hold());
+        let _ = recorder.step2d_decide_empty_queue(&global_time);
+        assert!(
+            recorder.take_terminal_deadlock().is_some(),
+            "record gives the verdict for a lone held thread"
+        );
+        let mut replayer = host_clock_replayer(&[], &[]);
+        register_known_thread(&mut replayer, held);
+        replayer.happens_before = Some(hold());
+        let _ = replayer.step2d_decide_empty_queue(&global_time);
+        assert!(
+            replayer.take_terminal_deadlock().is_some(),
+            "replay gives the verdict record gave"
+        );
+        assert!(replayer.expiry_refusal.is_none());
+    }
+
+    /// Each pending wake source with no line left refuses by name in
+    /// replay: an open wait, unfinished external I/O, a child that can
+    /// still exit, a host-deadline waiter. The recording was stopped from
+    /// outside. Mutant: a verdict that skips a wake-source guard.
+    #[test]
+    fn replay_with_a_wake_source_pending_and_no_line_left_refuses() {
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        // An open wait: a lone pause.
+        let mut scheduler = host_clock_replayer(&[], &[]);
+        scheduler
+            .blocked
+            .timed_waiters
+            .insert(LogicalTime::INDEFINITE, DetTid::from_raw(100));
+        let _ = scheduler.step2d_decide_empty_queue(&global_time);
+        assert!(scheduler.take_terminal_deadlock().is_none());
+        assert!(scheduler.expiry_refusal.is_some());
+        // Unfinished external I/O.
+        let mut scheduler = host_clock_replayer(&[], &[]);
+        let blocked = DetTid::from_raw(101);
+        queue_worker(&mut scheduler, blocked);
+        assert!(scheduler.run_queue.remove_tid(blocked));
+        scheduler
+            .blocked
+            .external_io_blockers
+            .insert(blocked, ExternalOpId::new(blocked, 1));
+        let _ = scheduler.step2d_decide_empty_queue(&global_time);
+        assert!(scheduler.take_terminal_deadlock().is_none());
+        assert!(scheduler.expiry_refusal.is_some());
+        // A host-deadline waiter with no line: the recording ended before
+        // the wait did.
+        let mut scheduler = host_clock_replayer(&[], &[]);
+        park_host_sleep(
+            &mut scheduler,
+            DetTid::from_raw(102),
+            LogicalTime::from_nanos(900),
+            100,
+        );
+        let _ = scheduler.step2d_decide_empty_queue(&global_time);
+        assert!(scheduler.take_terminal_deadlock().is_none());
+        assert!(scheduler.expiry_refusal.is_some());
+        // A child that can still exit: without complete lineage the stuck
+        // analysis cannot prove otherwise.
+        let mut scheduler = host_clock_replayer(&[], &[]);
+        scheduler.complete_child_lineage = false;
+        scheduler.blocked.child_waiters.insert(
+            DetTid::from_raw(103),
+            (DetPid::from_raw(103), normal_wait(ChildWaitSelector::Any)),
+        );
+        let _ = scheduler.step2d_decide_empty_queue(&global_time);
+        assert!(scheduler.take_terminal_deadlock().is_none());
+        assert!(scheduler.expiry_refusal.is_some());
+    }
+
+    /// Replay's terminal check after maintenance: a parent parked in a wait,
+    /// with its child's exit committed but its SIGCHLD unpopped, and both
+    /// logs exhausted: replay pops the SIGCHLD by today's rule and the
+    /// parent wakes (success, never a refusal).
+    /// Mutant: the terminal check before the maintenance.
+    #[test]
+    fn replay_pops_an_unpopped_sigchld_before_any_terminal_check() {
+        let mut scheduler = host_clock_replayer(&[], &[]);
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        let now = global_time.lock().unwrap().as_nanos();
+        let parent = DetTid::from_raw(100);
+        park_untimed_futex_waiter(&mut scheduler, parent);
+        scheduler.blocked.timed_waiters.insert_child_exit(
+            now + Duration::from_nanos(1_000),
+            DetPid::from_raw(200),
+            DetPid::from_raw(99),
+            DetTid::from_raw(99),
+        );
+        let _ = scheduler.step2d_decide_empty_queue(&global_time);
+        assert!(scheduler.take_terminal_deadlock().is_none());
+        assert!(scheduler.expiry_refusal.is_none());
+        assert_eq!(scheduler.blocked.timed_waiters.child_exit_count(), 0);
+    }
+
+    /// An expiry pass whose only due expiry's waiter took EINTR first
+    /// writes its `expiry-pass` line and its `sigchld` lines, and no expiry
+    /// line. Replay pops exactly those SIGCHLDs, by their lines, and
+    /// refuses nothing. A mutant that infers expiry passes from expiry pops
+    /// instead of from the marks never treats this pass as one.
+    #[test]
+    fn replay_applies_an_eintr_first_pass_from_its_mark_and_sigchld_lines() {
+        let parent = DetPid::from_raw(100);
+        let creator = DetTid::from_raw(101);
+        let child = DetPid::from_raw(200);
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        let mut scheduler =
+            host_clock_replayer(&[mark(12, 0, 0, 0), sigchld(12, 0, 0, 0, child)], &[]);
+        scheduler.turn = 12;
+        scheduler.committed_time = LogicalTime::from_nanos(1_000);
+        global_time
+            .lock()
+            .unwrap()
+            .add_extra_time(std::time::Duration::from_nanos(1_000));
+        scheduler.blocked.timed_waiters.insert_child_exit(
+            LogicalTime::from_nanos(1_000),
+            child,
+            parent,
+            creator,
+        );
+        assert!(scheduler.step2b_process_timed(&global_time));
+        assert!(scheduler.expiry_replay.as_ref().unwrap().is_empty());
+        assert!(scheduler.expiry_refusal.is_none());
+        assert_eq!(
+            scheduler.blocked.timed_waiters.child_exit_count(),
+            0,
+            "the pass pops its committed SIGCHLD"
+        );
+    }
+
+    /// The exactness check: an expiry pass's `sigchld` lines must name
+    /// exactly the SIGCHLDs committed in an earlier pass. A committed
+    /// SIGCHLD with no line is a named desync, and so is a line naming a
+    /// child with nothing committed.
+    #[test]
+    fn replay_refuses_a_sigchld_count_it_cannot_match() {
+        let parent = DetPid::from_raw(100);
+        let creator = DetTid::from_raw(101);
+        let child = DetPid::from_raw(200);
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        // Committed but unlogged: the mark alone, no `sigchld` line.
+        let mut scheduler = host_clock_replayer(&[mark(12, 0, 0, 0)], &[]);
+        scheduler.turn = 12;
+        scheduler.committed_time = LogicalTime::from_nanos(1_000);
+        scheduler.blocked.timed_waiters.insert_child_exit(
+            LogicalTime::from_nanos(1_000),
+            child,
+            parent,
+            creator,
+        );
+        scheduler.step2b_process_timed(&global_time);
+        assert!(scheduler.expiry_refusal.is_some());
+        // Logged but uncommitted: the line names a stranger.
+        let mut scheduler = host_clock_replayer(
+            &[
+                mark(12, 0, 0, 0),
+                sigchld(12, 0, 0, 0, DetPid::from_raw(201)),
+            ],
+            &[],
+        );
+        scheduler.turn = 12;
+        scheduler.committed_time = LogicalTime::from_nanos(1_000);
+        scheduler.blocked.timed_waiters.insert_child_exit(
+            LogicalTime::from_nanos(1_000),
+            child,
+            parent,
+            creator,
+        );
+        scheduler.step2b_process_timed(&global_time);
+        assert!(scheduler.expiry_refusal.is_some());
+    }
+
+    /// Replay step2d spins toward a line at a later pass of its point,
+    /// as record's backoff did, instead of refusing: every pass advances
+    /// the count. Only an empty log, or a line at a later point with no
+    /// readmission to move the run on, is a cut-short recording.
+    #[test]
+    fn replay_step2d_spins_toward_a_later_pass_line() {
+        let tid = DetTid::from_raw(3);
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        // A line five passes out: replay at pass 0 must not refuse.
+        let mut scheduler =
+            host_clock_replayer(&[mark(12, 0, 0, 5), expiry(12, 0, 0, 5, tid, 1)], &[]);
+        scheduler.turn = 12;
+        park_host_sleep(&mut scheduler, tid, LogicalTime::from_nanos(900), 100);
+        let _ = scheduler.step2d_decide_empty_queue(&global_time);
+        assert!(scheduler.expiry_refusal.is_none());
+        // An exhausted log with the wait still parked is cut short.
+        let mut scheduler = host_clock_replayer(&[], &[]);
+        scheduler.turn = 12;
+        park_host_sleep(&mut scheduler, tid, LogicalTime::from_nanos(900), 100);
+        let _ = scheduler.step2d_decide_empty_queue(&global_time);
+        assert!(scheduler.expiry_refusal.is_some());
+    }
+
+    /// One point spanning two passes, the second's expiry behind the
+    /// first's. Replay applies each pass's pops in its own pass. A mutant
+    /// that ignores pass numbers and applies both expiries in the first
+    /// pass orders them wrong.
+    #[test]
+    fn replay_applies_each_pass_in_its_own_pass() {
+        let first = DetTid::from_raw(5);
+        let second = DetTid::from_raw(6);
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        let mut scheduler = host_clock_replayer(
+            &[
+                mark(12, 0, 0, 0),
+                expiry(12, 0, 0, 0, first, 1),
+                mark(12, 0, 0, 1),
+                expiry(12, 0, 0, 1, second, 1),
+            ],
+            &[],
+        );
+        for tid in [first, second] {
+            queue_worker(&mut scheduler, tid);
+            assert!(scheduler.run_queue.remove_tid(tid));
+        }
+        park_host_sleep(&mut scheduler, first, LogicalTime::from_nanos(9), 0);
+        park_host_sleep(&mut scheduler, second, LogicalTime::from_nanos(9), 0);
+        scheduler.turn = 12;
+        assert!(scheduler.step2b_process_timed(&global_time));
+        assert!(scheduler.run_queue.contains_tid(first));
+        assert!(!scheduler.run_queue.contains_tid(second));
+        assert!(scheduler.step2b_process_timed(&global_time));
+        assert!(scheduler.run_queue.contains_tid(second));
+        assert!(scheduler.expiry_replay.as_ref().unwrap().is_empty());
+        assert!(scheduler.expiry_refusal.is_none());
+    }
+
+    /// The two-pass order above with a SIGCHLD between the expiries: a
+    /// child exit committed after the first pass's pop (a rejoin
+    /// completing it, say) is logged at the second pass's merged place,
+    /// and replay applies it there, before the second expiry. The
+    /// pass-ignoring mutant applies both expiries first.
+    #[test]
+    fn replay_pops_a_sigchld_made_due_between_two_passes_between_its_expiries() {
+        let first = DetTid::from_raw(5);
+        let second = DetTid::from_raw(6);
+        let parent = DetPid::from_raw(100);
+        let creator = DetTid::from_raw(101);
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        let mut scheduler = host_clock_replayer(
+            &[
+                mark(12, 0, 0, 0),
+                expiry(12, 0, 0, 0, first, 1),
+                mark(12, 0, 0, 1),
+                sigchld(12, 0, 0, 1, DetPid::from_raw(200)),
+                expiry(12, 0, 0, 1, second, 1),
+            ],
+            &[],
+        );
+        for tid in [first, second] {
+            queue_worker(&mut scheduler, tid);
+            assert!(scheduler.run_queue.remove_tid(tid));
+        }
+        park_host_sleep(&mut scheduler, first, LogicalTime::from_nanos(9), 0);
+        park_host_sleep(&mut scheduler, second, LogicalTime::from_nanos(9), 0);
+        scheduler.turn = 12;
+        scheduler.committed_time = LogicalTime::from_nanos(1_000);
+        global_time
+            .lock()
+            .unwrap()
+            .add_extra_time(std::time::Duration::from_nanos(1_000));
+        assert!(scheduler.step2b_process_timed(&global_time));
+        assert!(scheduler.run_queue.contains_tid(first));
+        // Committed after the first pass's pop, before the second pass.
+        scheduler.blocked.timed_waiters.insert_child_exit(
+            LogicalTime::from_nanos(1_000),
+            DetPid::from_raw(200),
+            parent,
+            creator,
+        );
+        assert!(scheduler.step2b_process_timed(&global_time));
+        assert!(scheduler.run_queue.contains_tid(second));
+        assert!(scheduler.expiry_replay.as_ref().unwrap().is_empty());
+        assert!(scheduler.expiry_refusal.is_none());
+        // The SIGCHLD pops between the two expiries: pass numbers decide.
+        let order: Vec<crate::scheduler::rejoin_log::TimedEventId> = scheduler
+            .pops_this_turn()
+            .iter()
+            .map(|pop| pop.event)
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                crate::scheduler::rejoin_log::TimedEventId::Thread(first),
+                crate::scheduler::rejoin_log::TimedEventId::ChildExit {
+                    child: DetPid::from_raw(200),
+                    parent,
+                },
+                crate::scheduler::rejoin_log::TimedEventId::Thread(second),
+            ]
+        );
+    }
+
+    /// A timed FUTEX_LOCK_PI wait under record files its host-clock wait as
+    /// a `pilock` and binds its sequence to the PI waiter; the pass that
+    /// finds its host deadline passed ends it with a `pilock` line under
+    /// its mark, and the waiter leaves the queue timed out. Replay, fed
+    /// that log, ends the same wait at the same point and reads no clock.
+    /// Mutants: a PI wait filed as `futex` (its host wait and its line
+    /// differ), and a waiter left unbound (no sequence).
+    #[test]
+    fn a_timed_pi_lock_wait_ends_on_the_host_clock_as_a_pilock() {
+        let owner = DetTid::from_raw(99);
+        let waiter = DetTid::from_raw(100);
+        let futex = pi_futex(0x404110);
+        let deadline = LogicalTime::from_nanos(20_000);
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler = host_clock_recorder(dir.path());
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        for tid in [owner, waiter] {
+            register_known_thread(&mut scheduler, tid);
+        }
+        let host_deadline = host_monotonic_ns() - 1;
+        scheduler.sleep_pi_futex_waiter(
+            waiter,
+            futex,
+            Some(deadline),
+            None,
+            owner,
+            Some(host_deadline),
+        );
+        assert_eq!(
+            scheduler.blocked.timed_waiters.host_wait(waiter),
+            Some(timed_waiters::HostWait {
+                virtual_deadline: deadline,
+                host_deadline: Some(host_deadline),
+                sequence: 1,
+                kind: ExpiryKind::Pilock,
+            })
+        );
+        assert_eq!(
+            scheduler
+                .parked_futex_waiter(waiter)
+                .map(|parked| (parked.pi, parked.timed_sequence)),
+            Some((true, Some(1))),
+            "the PI waiter is bound to its host wait"
+        );
+        scheduler.turn = 7;
+        assert!(scheduler.step2b_process_timed(&global_time));
+        assert!(!scheduler.is_parked_futex_waiter(waiter));
+        assert!(scheduler.blocked.timed_out_futex_waiters.contains(&waiter));
+        assert!(scheduler.run_queue.contains_tid(waiter));
+        assert!(global_time.lock().unwrap().as_nanos() >= deadline);
+        let pilock = LogLine::Expiry(Expiry {
+            turn: 7,
+            wakes: 0,
+            rejoins: 0,
+            pass: 0,
+            kind: ExpiryKind::Pilock,
+            thread: waiter,
+            sequence: 1,
+            steps: 0,
+        });
+        let logged = expiry_log::read(dir.path()).unwrap().lines;
+        assert_eq!(
+            logged,
+            std::collections::VecDeque::from([mark(7, 0, 0, 0), pilock])
+        );
+
+        // Replay, fed that log, ends the same wait at its logged point.
+        let mut replay = host_clock_replayer(&Vec::from(logged), &[]);
+        let replay_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        for tid in [owner, waiter] {
+            register_known_thread(&mut replay, tid);
+        }
+        replay.sleep_pi_futex_waiter(waiter, futex, Some(deadline), None, owner, Some(0));
+        replay.turn = 7;
+        assert!(replay.step2b_process_timed(&replay_time));
+        assert!(replay.blocked.timed_out_futex_waiters.contains(&waiter));
+        assert!(replay.run_queue.contains_tid(waiter));
+        assert!(replay.expiry_replay.as_ref().unwrap().is_empty());
+        assert!(replay.expiry_refusal.is_none());
+        assert_eq!(replay.host_clock_reads, 0);
+    }
+
+    /// A timed futex wait under record that a signal interrupts, and that the
+    /// kernel then restarts with `restart_syscall` (no handler ran: SIGSTOP
+    /// and then SIGCONT; or a handler whose first call is
+    /// `restart_syscall`), parks again with the host deadline its restart
+    /// block kept (`RestartBlock::host_deadline`, `FutexDeadline::Restart`).
+    /// The scheduler's side: the signal's wake takes the first wait out
+    /// whole, its host wait with it; the restart files a new host wait, the
+    /// thread's second, with exactly that deadline, bound to the waiter. The
+    /// deadline passed while the thread was stopped, so the first pass ends
+    /// the restarted wait at once and logs it as the second wait, where a
+    /// fresh read plus the timeout would still be a timeout away. Replay, fed
+    /// that log, ends the same second wait at the same point and reads no
+    /// clock. That the restart supplies the kept deadline and reads no clock
+    /// is the Detcore side's test
+    /// (`a_restarted_timed_futex_wait_sends_its_kept_host_deadline`).
+    #[test]
+    fn a_restarted_timed_futex_wait_keeps_its_original_host_deadline() {
+        let waiter = DetTid::from_raw(100);
+        let futex = FutexID::private(MmId::initial(waiter), 0x404120);
+        let deadline = LogicalTime::from_nanos(300_000_000);
+        // A cross-task signal's drain wakes the parked waiter
+        // (`force_unblock_thread_at`, as for a SIGSTOP another process
+        // sent), and the woken turn ends the call with its restart code.
+        let interrupt = |scheduler: &mut Scheduler| {
+            let mut signal = Resources::new(waiter);
+            signal.insert(
+                ResourceID::WaitidSignals(vec![SigWrapper(libc::SIGSTOP)]),
+                Permission::W,
+            );
+            assert!(scheduler.force_unblock_thread_at(waiter, signal, true));
+            assert!(!scheduler.is_parked_futex_waiter(waiter));
+            assert_eq!(scheduler.blocked.timed_waiters.host_wait(waiter), None);
+            finish_woken_turn(scheduler, waiter);
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler = host_clock_recorder(dir.path());
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        register_known_thread(&mut scheduler, waiter);
+        // The host deadline the wait was armed with, which its restart
+        // block keeps; it has passed by the time the restart parks.
+        let original = host_monotonic_ns() - 1;
+        scheduler.sleep_futex_waiter(
+            &waiter,
+            futex,
+            Some(deadline),
+            u32::MAX,
+            None,
+            Some(original),
+        );
+        assert_eq!(
+            scheduler
+                .blocked
+                .timed_waiters
+                .host_wait(waiter)
+                .map(|wait| wait.sequence),
+            Some(1)
+        );
+        interrupt(&mut scheduler);
+        // The restart parks with the deadlines the restart block kept.
+        scheduler.sleep_futex_waiter(
+            &waiter,
+            futex,
+            Some(deadline),
+            u32::MAX,
+            None,
+            Some(original),
+        );
+        assert_eq!(
+            scheduler.blocked.timed_waiters.host_wait(waiter),
+            Some(timed_waiters::HostWait {
+                virtual_deadline: deadline,
+                host_deadline: Some(original),
+                sequence: 2,
+                kind: ExpiryKind::Futex,
+            })
+        );
+        assert_eq!(
+            scheduler
+                .parked_futex_waiter(waiter)
+                .and_then(|parked| parked.timed_sequence),
+            Some(2),
+            "the restarted wait is bound to its own host wait"
+        );
+        scheduler.turn = 7;
+        assert!(scheduler.step2b_process_timed(&global_time));
+        assert!(!scheduler.is_parked_futex_waiter(waiter));
+        assert!(scheduler.blocked.timed_out_futex_waiters.contains(&waiter));
+        assert!(scheduler.run_queue.contains_tid(waiter));
+        let restarted = LogLine::Expiry(Expiry {
+            turn: 7,
+            wakes: 0,
+            rejoins: 0,
+            pass: 0,
+            kind: ExpiryKind::Futex,
+            thread: waiter,
+            sequence: 2,
+            steps: 0,
+        });
+        let logged = expiry_log::read(dir.path()).unwrap().lines;
+        assert_eq!(
+            logged,
+            std::collections::VecDeque::from([mark(7, 0, 0, 0), restarted])
+        );
+
+        // Replay, fed that log, ends the same restarted wait at its point.
+        let mut replay = host_clock_replayer(&Vec::from(logged), &[]);
+        let replay_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        register_known_thread(&mut replay, waiter);
+        replay.sleep_futex_waiter(&waiter, futex, Some(deadline), u32::MAX, None, Some(0));
+        interrupt(&mut replay);
+        replay.sleep_futex_waiter(&waiter, futex, Some(deadline), u32::MAX, None, Some(0));
+        replay.turn = 7;
+        assert!(replay.step2b_process_timed(&replay_time));
+        assert!(replay.blocked.timed_out_futex_waiters.contains(&waiter));
+        assert!(replay.run_queue.contains_tid(waiter));
+        assert!(replay.expiry_replay.as_ref().unwrap().is_empty());
+        assert!(replay.expiry_refusal.is_none());
+        assert_eq!(replay.host_clock_reads, 0);
+    }
+
+    /// A relative `nanosleep` under record that ends for a claimed `SIGCHLD`
+    /// no handler runs for (the child-exit ledger drops the copy) returns
+    /// `ERESTART_RESTARTBLOCK`, and the kernel's `restart_syscall` sleeps
+    /// again with the host deadline its restart block kept
+    /// (`Detcore::resume_nanosleep`). The scheduler's side:
+    /// the wake takes the first sleep's host wait out; the restarted sleep
+    /// files a new host wait, the thread's second, with exactly that
+    /// deadline; the first pass ends it, its deadline having passed, and logs
+    /// it as the second wait; chosen again, the sleep is granted. The Detcore
+    /// side is `a_restarted_nanosleep_requests_its_kept_host_deadline`.
+    #[test]
+    fn a_restarted_host_clock_sleep_keeps_its_original_host_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler = host_clock_recorder(dir.path());
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        let sleeper = DetTid::from_raw(5);
+        queue_worker(&mut scheduler, sleeper);
+        let target = LogicalTime::from_nanos(5_000_000_000);
+        // The host deadline the sleep was armed with, which its restart
+        // block keeps; it has passed by the time the restart sleeps.
+        let original = host_monotonic_ns() - 1;
+        // Selected for its turn, the sleep parks on the host clock, its
+        // request the sleep, as the thread posted it.
+        let sleep = |scheduler: &mut Scheduler| {
+            let mut request = Resources::new(sleeper);
+            request.insert(ResourceID::SleepUntil(target), Permission::W);
+            scheduler.next_turns.get_mut(&sleeper).unwrap().req = Ivar::full(Ok(request));
+            assert_eq!(
+                scheduler.run_queue.tentative_pop_tid(sleeper),
+                Some(sleeper)
+            );
+            assert!(matches!(
+                scheduler.block_for_one_resource(
+                    sleeper,
+                    &ResourceID::SleepUntil(target),
+                    &Permission::W,
+                    BlockingRequest::new(None, None).with_host_deadline(original),
+                    &Ivar::new()
+                ),
+                Err(SkipTurn)
+            ));
+            assert!(!scheduler.run_queue.contains_tid(sleeper));
+        };
+        sleep(&mut scheduler);
+        assert_eq!(
+            scheduler
+                .blocked
+                .timed_waiters
+                .host_wait(sleeper)
+                .map(|wait| wait.sequence),
+            Some(1)
+        );
+        // The claimed SIGCHLD wakes it, and the woken turn ends the call
+        // with its restart code.
+        let mut signal = Resources::new(sleeper);
+        signal.insert(
+            ResourceID::InboundSignal(SigWrapper(libc::SIGCHLD)),
+            Permission::W,
+        );
+        assert!(scheduler.force_unblock_thread_at(sleeper, signal, true));
+        assert_eq!(scheduler.blocked.timed_waiters.host_wait(sleeper), None);
+        finish_woken_turn(&mut scheduler, sleeper);
+        // The restart's sleep, with the deadlines the restart block kept.
+        scheduler.runqueue_push_back(sleeper);
+        sleep(&mut scheduler);
+        assert_eq!(
+            scheduler.blocked.timed_waiters.host_wait(sleeper),
+            Some(timed_waiters::HostWait {
+                virtual_deadline: target,
+                host_deadline: Some(original),
+                sequence: 2,
+                kind: ExpiryKind::Sleep,
+            })
+        );
+        scheduler.turn = 7;
+        assert!(scheduler.step2b_process_timed(&global_time));
+        assert!(scheduler.run_queue.contains_tid(sleeper));
+        assert!(global_time.lock().unwrap().as_nanos() >= target);
+        assert_eq!(
+            expiry_log::read(dir.path()).unwrap().lines,
+            std::collections::VecDeque::from(vec![
+                mark(7, 0, 0, 0),
+                expiry(7, 0, 0, 0, sleeper, 2)
+            ])
+        );
+        // Chosen again with the same pending sleep request, it is granted.
+        assert_eq!(
+            scheduler.run_queue.tentative_pop_tid(sleeper),
+            Some(sleeper)
+        );
+        assert!(
+            scheduler
+                .block_for_one_resource(
+                    sleeper,
+                    &ResourceID::SleepUntil(target),
+                    &Permission::W,
+                    BlockingRequest::new(None, None).with_host_deadline(original),
+                    &Ivar::new()
+                )
+                .is_ok()
+        );
+    }
+
+    /// An `rt_sigtimedwait` under record that takes a copy Detcore does not
+    /// return (a stale POSIX timer entry, a copy Linux discarded when it was
+    /// sent, or a child-exit copy the ledger drops) waits on with a clone of
+    /// the request it made once (`Detcore::handle_rt_sigtimedwait`), so its
+    /// original host deadline and sequence. The scheduler reads both from the
+    /// live request alone: the first pass whose host read is past the
+    /// original deadline expires the wait and logs it under the original
+    /// sequence, and replay, fed that log, expires the same request at the
+    /// same point and reads no clock.
+    #[test]
+    fn a_sigtimedwait_that_waits_on_expires_at_its_original_host_deadline() {
+        let waiter = DetTid::from_raw(5);
+        let virtual_deadline = LogicalTime::from_nanos(20_000);
+        let request = |host_deadline: u64| {
+            let mut resources = Resources::new(waiter);
+            resources.insert(ResourceID::InternalIOPolling, Permission::W);
+            resources.poll_attempt = 2;
+            resources.host_deadline = Some(host_deadline);
+            resources.host_poll = Some(crate::resources::HostPollSpec {
+                kind: ExpiryKind::Sigtimedwait,
+                seq: 1,
+                virtual_deadline,
+            });
+            resources
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler = host_clock_recorder(dir.path());
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        queue_worker(&mut scheduler, waiter);
+        // The original host deadline, which the wait's later attempts keep;
+        // it has passed by the attempt after the dropped copy.
+        let original = host_monotonic_ns() - 1;
+        scheduler
+            .next_turns
+            .get(&waiter)
+            .unwrap()
+            .req
+            .put(Ok(request(original)));
+        scheduler.turn = 7;
+        assert!(scheduler.step2b_process_timed(&global_time));
+        assert!(scheduler.blocked.expired_pollers.contains(&waiter));
+        assert!(global_time.lock().unwrap().as_nanos() >= virtual_deadline);
+        let expired = LogLine::Expiry(Expiry {
+            turn: 7,
+            wakes: 0,
+            rejoins: 0,
+            pass: 0,
+            kind: ExpiryKind::Sigtimedwait,
+            thread: waiter,
+            sequence: 1,
+            steps: 0,
+        });
+        let logged = expiry_log::read(dir.path()).unwrap().lines;
+        assert_eq!(
+            logged,
+            std::collections::VecDeque::from([mark(7, 0, 0, 0), expired])
+        );
+
+        // Replay, fed that log, expires the same request at its point.
+        let mut replay = host_clock_replayer(&Vec::from(logged), &[]);
+        let replay_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        queue_worker(&mut replay, waiter);
+        replay
+            .next_turns
+            .get(&waiter)
+            .unwrap()
+            .req
+            .put(Ok(request(original)));
+        replay.turn = 7;
+        assert!(replay.step2b_process_timed(&replay_time));
+        assert!(replay.blocked.expired_pollers.contains(&waiter));
+        assert!(replay.expiry_replay.as_ref().unwrap().is_empty());
+        assert!(replay.expiry_refusal.is_none());
+        assert_eq!(replay.host_clock_reads, 0);
+    }
+
+    /// Record's pop of a due `rt_sigtimedwait` poller in an expiry pass
+    /// (`expire_due_poller`, from `pop_merged_expiry_pass`) checks the live
+    /// request first, as replay does at the logged line. A child-exit
+    /// `SIGCHLD` committed before the wait's host deadline pops first in the
+    /// pass (the merge is by host time), and its send replaces the poller's
+    /// request: the wake the send makes (`wake_signaled_guest`) is called
+    /// here as the scheduler's other `SIGCHLD` tests call it, since a unit
+    /// test makes no physical send. The wait then ends by the signal, as on
+    /// Linux, so record logs only the pass's mark, and replay, fed that log,
+    /// with the same wake made first (replay's `sigchld` line makes it), goes
+    /// through the pass with no desync and reads no clock. Before the check,
+    /// record logged the expiry anyway, and replay refused the line ("has no
+    /// live request for"). The control is the reverse order, the deadline
+    /// before the `SIGCHLD`: the poller's pop comes first, finds its request
+    /// live, and expires and logs the wait, which replay expires at the same
+    /// point.
+    #[test]
+    fn a_sigchld_before_a_sigtimedwait_deadline_ends_the_wait_alike_in_record_and_replay() {
+        let waiter = DetTid::from_raw(5);
+        let virtual_deadline = LogicalTime::from_nanos(20_000);
+        let request = || {
+            let mut resources = Resources::new(waiter);
+            resources.insert(ResourceID::InternalIOPolling, Permission::W);
+            resources.poll_attempt = 2;
+            resources.host_deadline = Some(1_000_000);
+            resources.host_poll = Some(crate::resources::HostPollSpec {
+                kind: ExpiryKind::Sigtimedwait,
+                seq: 1,
+                virtual_deadline,
+            });
+            resources
+        };
+        let expired = LogLine::Expiry(Expiry {
+            turn: 9,
+            wakes: 0,
+            rejoins: 0,
+            pass: 0,
+            kind: ExpiryKind::Sigtimedwait,
+            thread: waiter,
+            sequence: 1,
+            steps: 0,
+        });
+        for sigchld_first in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut record = host_clock_recorder(dir.path());
+            let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+            queue_worker(&mut record, waiter);
+            record
+                .next_turns
+                .get(&waiter)
+                .unwrap()
+                .req
+                .put(Ok(request()));
+            record
+                .test_kernel_signal_states
+                .insert(waiter, KernelSignalState::default());
+            record.turn = 9;
+            // The expiry pass's mark, written before its pops as step2b
+            // writes it.
+            record.begin_expiry_pass();
+            record.write_expiry_pass_mark();
+            if sigchld_first {
+                record.wake_signaled_guest(waiter, Signal::SIGCHLD);
+            }
+            let popped = record.expire_due_poller(
+                &global_time,
+                waiter,
+                ExpiryKind::Sigtimedwait,
+                1,
+                virtual_deadline,
+            );
+            assert_eq!(popped, !sigchld_first, "sigchld_first={sigchld_first}");
+            assert_eq!(
+                record.blocked.expired_pollers.contains(&waiter),
+                !sigchld_first,
+                "sigchld_first={sigchld_first}"
+            );
+            let logged = expiry_log::read(dir.path()).unwrap().lines;
+            let mut expected = vec![mark(9, 0, 0, 0)];
+            if !sigchld_first {
+                expected.push(expired);
+            }
+            assert_eq!(
+                Vec::from(logged.clone()),
+                expected,
+                "sigchld_first={sigchld_first}"
+            );
+
+            // Replay, fed that log.
+            let mut replay = host_clock_replayer(&Vec::from(logged), &[]);
+            let replay_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+            queue_worker(&mut replay, waiter);
+            replay
+                .next_turns
+                .get(&waiter)
+                .unwrap()
+                .req
+                .put(Ok(request()));
+            replay
+                .test_kernel_signal_states
+                .insert(waiter, KernelSignalState::default());
+            replay.turn = 9;
+            if sigchld_first {
+                replay.wake_signaled_guest(waiter, Signal::SIGCHLD);
+            }
+            let replayed = replay.step2b_process_timed(&replay_time);
+            assert!(
+                replay.expiry_refusal.is_none(),
+                "sigchld_first={sigchld_first}: {:?}",
+                replay.expiry_refusal
+            );
+            assert_eq!(replayed, !sigchld_first, "sigchld_first={sigchld_first}");
+            assert!(
+                replay.expiry_replay.as_ref().unwrap().is_empty(),
+                "sigchld_first={sigchld_first}"
+            );
+            assert_eq!(
+                replay.blocked.expired_pollers.contains(&waiter),
+                !sigchld_first,
+                "sigchld_first={sigchld_first}"
+            );
+            assert_eq!(replay.host_clock_reads, 0, "sigchld_first={sigchld_first}");
+        }
+    }
+
+    /// Under record, the exit grant that commits a child's SIGCHLD
+    /// (`commit_child_exit`) notes its commit time C from one host clock
+    /// read taken during the grant, the time an expiry pass merges it by;
+    /// replay commits the same SIGCHLD and reads no clock. A revert to the
+    /// bare `insert_child_exit` leaves no C:
+    /// `committed_sigchlds` then trips its debug assertion, or reports the
+    /// `u64::MAX` fallback, which is past the read taken after the grant.
+    #[test]
+    fn an_exit_grant_under_record_notes_the_sigchlds_host_commit_time() {
+        for replay in [false, true] {
+            let (mut scheduler, _parent, creator, child) = sigchld_family(libc::SIGCHLD);
+            park_for_sigchld(&mut scheduler, creator, kernel_signal_bit(libc::SIGCHLD));
+            scheduler.recordreplay_modes = true;
+            if replay {
+                scheduler.host_clock_replay = true;
+                scheduler.expiry_replay = Some(Default::default());
+            } else {
+                scheduler.host_clock_record = true;
+            }
+            let child_process = DetPid::from_raw(200);
+            let deadline = scheduler.committed_time + LogicalTime::from_nanos(1);
+            let before = host_monotonic_ns();
+            assert!(
+                scheduler
+                    .block_for_one_resource(
+                        child,
+                        &ResourceID::Exit {
+                            group: true,
+                            process: child_process,
+                            mm: MmId::initial(child),
+                        },
+                        &Permission::RW,
+                        BlockingRequest::new(None, None),
+                        &Ivar::new()
+                    )
+                    .is_ok(),
+                "replay={replay}"
+            );
+            let after = host_monotonic_ns();
+            assert_eq!(
+                scheduler.blocked.timed_waiters.child_exit_count(),
+                1,
+                "replay={replay}: the SIGCHLD is committed"
+            );
+            if replay {
+                assert_eq!(scheduler.host_clock_reads, 0, "replay reads no clock");
+                continue;
+            }
+            assert_eq!(scheduler.host_clock_reads, 1);
+            let committed = scheduler.blocked.timed_waiters.committed_sigchlds();
+            assert_eq!(committed.len(), 1);
+            let (exited, at, commit) = committed[0];
+            assert_eq!((exited, at), (child_process, deadline));
+            assert!(
+                (before..=after).contains(&commit),
+                "C {commit} is read during the grant, between {before} and {after}"
+            );
+        }
+    }
+
+    /// A requested jump (a FIFO open with nothing else to run) under the
+    /// host clock lands on a child exit, never on an earlier CPU-clock
+    /// timer, in record and replay alike: the requested-jump twin of
+    /// `step2d_jumps_past_a_cpu_timer_to_a_child_exit`.
+    /// `hermit run` still jumps to the timer. Mutant: the requested jump
+    /// targeting `next_deadline` under the host clock (it lands on the
+    /// timer).
+    #[test]
+    fn a_requested_jump_under_the_host_clock_passes_a_cpu_timer_to_a_child_exit() {
+        for mode in ["record", "replay", "run"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut scheduler = match mode {
+                "record" => host_clock_recorder(dir.path()),
+                "replay" => host_clock_replayer(&[], &[]),
+                _ => Scheduler::new(&Config::default()),
+            };
+            let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+            let now = global_time.lock().unwrap().as_nanos();
+            // The CPU timer is due first, the child exit later.
+            scheduler.blocked.timed_waiters.insert_posix_timer(
+                now + Duration::from_nanos(5_000),
+                DetPid::from_raw(100),
+                timed_waiters::SignalTarget::Process(DetTid::from_raw(100)),
+                7,
+                Signal::SIGUSR1.into(),
+                LogicalTime::ZERO,
+                None,
+                0,
+            );
+            scheduler.blocked.timed_waiters.insert_child_exit(
+                now + Duration::from_nanos(8_000),
+                DetPid::from_raw(200),
+                DetPid::from_raw(100),
+                DetTid::from_raw(101),
+            );
+            scheduler.fast_forward_to_next_finite_deadline(
+                &global_time,
+                PendingTimeSkip {
+                    reason: TimeSkipReason::FifoOpenAlone,
+                    poll_deadline: None,
+                    requester: DetTid::from_raw(3),
+                    counts_no_descriptor_poller: false,
+                },
+            );
+            let target = if mode == "run" { 5_000 } else { 8_000 };
+            assert_eq!(
+                global_time.lock().unwrap().as_nanos(),
+                now + Duration::from_nanos(target),
+                "{mode}: the jump's target"
+            );
+            assert_eq!(
+                scheduler.blocked.timed_waiters.child_exit_count(),
+                1,
+                "{mode}: a jump moves time and pops nothing"
+            );
+        }
+    }
+
+    /// The replay gate: with a logged readmission due whose call has not
+    /// finished, and an expiry line applicable at the same point, replay
+    /// does not wait before maintenance: the expiry applies first (in
+    /// record it may be what let the call finish), and only then does
+    /// replay wait for the call and readmit it. Mutant: no gate (replay
+    /// waits for the call first, and stalls to the valve when the call
+    /// needs the expiry).
+    #[test]
+    fn replay_applies_an_applicable_expiry_before_waiting_for_a_due_readmission() {
+        let sleeper = DetTid::from_raw(5);
+        let call = ExternalOpId::new(DetTid::from_raw(21), 9);
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        let mut scheduler = host_clock_replayer(
+            &[mark(12, 0, 0, 0), expiry(12, 0, 0, 0, sleeper, 1)],
+            &[Rejoin {
+                turn: 12,
+                wakes: 0,
+                calls: vec![(call.tid, call.sequence)],
+                popped: None,
+            }],
+        );
+        // The logged call is parked as logged, and has not finished.
+        background(&mut scheduler, call, false);
+        queue_worker(&mut scheduler, sleeper);
+        assert!(scheduler.run_queue.remove_tid(sleeper));
+        park_host_sleep(&mut scheduler, sleeper, LogicalTime::from_nanos(20_000), 0);
+        scheduler.turn = 12;
+        assert!(scheduler.expiry_line_applicable_now());
+        assert!(
+            !scheduler.replay_waits_before_maintenance(),
+            "an applicable expiry goes before the wait"
+        );
+        // The pass applies the expiry; the readmission is still logged.
+        assert!(scheduler.step2b_process_timed(&global_time));
+        assert!(scheduler.run_queue.contains_tid(sleeper));
+        assert!(scheduler.expiry_replay.as_ref().unwrap().is_empty());
+        assert_eq!(scheduler.rejoin_replay.as_ref().unwrap().len(), 1);
+        assert!(!scheduler.run_queue.contains_tid(call.tid));
+        // With no line left to apply, replay waits for the call.
+        assert!(!scheduler.expiry_line_applicable_now());
+        assert!(scheduler.replay_waits_before_maintenance());
+        // Once the call finishes, it is readmitted.
+        let mut continuation = Resources::new(call.tid);
+        continuation.insert(ResourceID::BlockedExternalContinue(call), Permission::RW);
+        scheduler.next_turns[&call.tid].req.put(Ok(continuation));
+        assert!(!scheduler.replay_waits_before_maintenance());
+        assert!(scheduler.step2c_process_io_blockers().is_ok());
+        assert!(scheduler.run_queue.contains_tid(call.tid));
+        assert!(scheduler.rejoin_replay.as_ref().unwrap().is_empty());
+        assert!(scheduler.expiry_refusal.is_none());
+        assert!(scheduler.rejoin_refusal.is_none());
+    }
+
+    /// Record counts each readmission it logs (`rejoins_logged`), and each
+    /// `expiry-pass` mark and expiry line it writes carries the count
+    /// logged before it, which replay orders the two logs by: a pop before
+    /// the readmission carries 0, a pop after it 1. Mutant: the count never
+    /// advanced (the later pass's lines carry 0, so replay would apply them
+    /// before the readmission).
+    #[test]
+    fn record_lines_carry_the_readmissions_logged_before_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler = host_clock_recorder(dir.path());
+        scheduler.rejoin_writer = Some(RejoinWriter::create(dir.path()).unwrap());
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        let first = DetTid::from_raw(5);
+        let second = DetTid::from_raw(6);
+        let call = ExternalOpId::new(DetTid::from_raw(21), 9);
+        for tid in [first, second] {
+            queue_worker(&mut scheduler, tid);
+            assert!(scheduler.run_queue.remove_tid(tid));
+        }
+        // A host wait due before the readmission.
+        park_host_sleep(
+            &mut scheduler,
+            first,
+            LogicalTime::from_nanos(20_000),
+            host_monotonic_ns() - 1,
+        );
+        scheduler.turn = 11;
+        assert!(scheduler.step2b_process_timed(&global_time));
+        assert!(scheduler.run_queue.contains_tid(first));
+        // A finished call, readmitted and logged.
+        background(&mut scheduler, call, true);
+        scheduler.turn = 12;
+        assert!(scheduler.step2c_process_io_blockers().is_ok());
+        assert!(scheduler.run_queue.contains_tid(call.tid));
+        assert_eq!(rejoin_log::read(dir.path()).unwrap().len(), 1);
+        // A host wait due after it.
+        park_host_sleep(
+            &mut scheduler,
+            second,
+            LogicalTime::from_nanos(30_000),
+            host_monotonic_ns() - 1,
+        );
+        scheduler.turn = 13;
+        assert!(scheduler.step2b_process_timed(&global_time));
+        assert!(scheduler.run_queue.contains_tid(second));
+        assert_eq!(
+            expiry_log::read(dir.path()).unwrap().lines,
+            std::collections::VecDeque::from([
+                mark(11, 0, 0, 0),
+                expiry(11, 0, 0, 0, first, 1),
+                mark(13, 0, 1, 0),
+                expiry(13, 0, 1, 0, second, 1),
+            ])
+        );
+    }
+
+    /// Replay's end check (`unreplayed_expiries`): a run that ends with
+    /// logged lines left is refused, naming how many and the first, a mark
+    /// or an expiry, by what it ended. A log replayed through leaves
+    /// nothing, and record and `run` replay no log. Mutant: no end check
+    /// (a recording that outlasts its replay would pass silently).
+    #[test]
+    fn replay_names_the_logged_lines_it_never_replayed() {
+        let sleeper = DetTid::from_raw(5);
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        let mut scheduler =
+            host_clock_replayer(&[mark(5, 0, 0, 0), expiry(5, 0, 0, 0, sleeper, 1)], &[]);
+        queue_worker(&mut scheduler, sleeper);
+        assert!(scheduler.run_queue.remove_tid(sleeper));
+        park_host_sleep(&mut scheduler, sleeper, LogicalTime::from_nanos(20_000), 0);
+        scheduler.turn = 3;
+        let refusal = scheduler.unreplayed_expiries().expect("two lines left");
+        assert_eq!(
+            refusal.reason,
+            "the run ended at turn 3 with 2 logged lines not replayed, \
+             the first an expiry pass at turn 5 pass 0"
+        );
+        // The pass at turn 5 replays both lines, and none is left.
+        scheduler.turn = 5;
+        assert!(scheduler.step2b_process_timed(&global_time));
+        assert!(scheduler.expiry_refusal.is_none());
+        assert_eq!(scheduler.unreplayed_expiries(), None);
+        // An expiry line first (a refused pass leaves one) is named by its
+        // wait.
+        let mut left = host_clock_replayer(&[expiry(7, 0, 0, 0, sleeper, 2)], &[]);
+        left.turn = 6;
+        let refusal = left.unreplayed_expiries().expect("one line left");
+        assert_eq!(
+            refusal.reason,
+            "the run ended at turn 6 with 1 logged lines not replayed, \
+             the first thread 5's Sleep wait #2 at turn 7"
+        );
+        // Record and `run` replay no log.
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(host_clock_recorder(dir.path()).unreplayed_expiries(), None);
+        assert_eq!(
+            Scheduler::new(&Config::default()).unreplayed_expiries(),
+            None
+        );
+    }
+
+    /// Record's open-wait rule in `external_waits_settled`: an untimed futex
+    /// waiter beside a `pause()` waiter, or beside an `rt_sigsuspend`
+    /// waiter, is no deadlock in record, where a later host signal can end
+    /// the open wait and its handler can wake the futex. The
+    /// indefinite-waiter arm (pause) and the guest-only-waiter arm
+    /// (`rt_sigsuspend`) both go on with no verdict and no jump; the futex
+    /// waiter keeps both off the open-idle arm, so the rule alone decides.
+    /// `hermit run` gives the verdict for the same fixtures.
+    /// Mutant: the rule dropped (record gives the verdict).
+    #[test]
+    fn record_gives_no_verdict_while_an_open_wait_sits_beside_a_futex_waiter() {
+        for open in ["pause", "rt_sigsuspend"] {
+            for record in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut scheduler = if record {
+                    host_clock_recorder(dir.path())
+                } else {
+                    Scheduler::new(&Config::default())
+                };
+                let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+                let initial_time = global_time.lock().unwrap().as_nanos();
+                park_untimed_futex_waiter(&mut scheduler, DetTid::from_raw(100));
+                let waiter = DetTid::from_raw(101);
+                if open == "pause" {
+                    register_known_thread(&mut scheduler, waiter);
+                    scheduler
+                        .blocked
+                        .timed_waiters
+                        .insert(LogicalTime::INDEFINITE, waiter);
+                } else {
+                    queue_worker(&mut scheduler, waiter);
+                    assert!(scheduler.run_queue.remove_tid(waiter));
+                    scheduler
+                        .blocked
+                        .rt_sigsuspend_blockers
+                        .insert(waiter, ExternalOpId::new(waiter, 1));
+                }
+                let _ = scheduler.step2d_decide_empty_queue(&global_time);
+                let verdict = scheduler.take_terminal_deadlock();
+                if record {
+                    assert_eq!(verdict, None, "record, {open}: no verdict");
+                    assert!(!scheduler.open_idle_noticed, "{open}");
+                    assert_eq!(
+                        global_time.lock().unwrap().as_nanos(),
+                        initial_time,
+                        "{open}"
+                    );
+                } else {
+                    assert!(verdict.is_some(), "run, {open}: the verdict");
+                }
+            }
+        }
+    }
+
     /// Background `tid` on call `op_id`, finished when `finished`.
     fn background(scheduler: &mut Scheduler, op_id: ExternalOpId, finished: bool) {
         let tid = op_id.tid;
@@ -38023,6 +43692,8 @@ mod test {
             granted,
             nix::sys::signal::Signal::SIGALRM,
             LogicalTime::ZERO,
+            None,
+            0,
         );
         assert_eq!(hint(&scheduler, granted), Some(Duration::from_nanos(4_000)));
     }
@@ -38048,6 +43719,8 @@ mod test {
                 granted,
                 nix::sys::signal::Signal::SIGALRM,
                 LogicalTime::from_nanos(period),
+                None,
+                0,
             );
             assert_eq!(hint(&scheduler, granted), expected, "period {period}");
         }
@@ -38223,6 +43896,177 @@ mod test {
             scheduler.run_queue.remove_tid(poller);
             scheduler.runqueue_push_back(poller);
         }
+    }
+
+    /// A B0-tagged guest-state retry keeps its turn exactly as the same
+    /// untagged request did at base: the step-4 exemption is
+    /// unconditional, so a recorded completion and a recorded failed
+    /// attempt both keep, and only the replay kept-retry cap backs it
+    /// off. The oracle rows are the untagged decisions in
+    /// `a_replayed_retry_is_not_backed_off_as_a_poller` (completion at
+    /// retry 2 with guest state only backs off there).
+    #[test]
+    fn a_no_descriptor_replayed_retry_keeps_its_turn_like_base() {
+        let poller = DetTid::from_raw(3);
+        for phase in [SyscallPhase::Posthook, SyscallPhase::Polling] {
+            let (mut scheduler, poller) =
+                replaying_a_recvfrom_retry(poller, Sysno::recvfrom, phase);
+            let mut request = Resources::new(poller);
+            request.insert(ResourceID::InternalIOPolling, Permission::W);
+            request.poll_attempt = 2;
+            request.polls_guest_state_only = true;
+            request.poll_has_no_descriptors = true;
+            assert!(
+                !retry_is_backed_off(&mut scheduler, poller, &request),
+                "{phase:?}: a B0 retry keeps its turn"
+            );
+        }
+
+        let (mut scheduler, poller) =
+            replaying_a_recvfrom_retry(poller, Sysno::recvfrom, SyscallPhase::Posthook);
+        let mut request = Resources::new(poller);
+        request.insert(ResourceID::InternalIOPolling, Permission::W);
+        request.poll_attempt = 2;
+        request.polls_guest_state_only = true;
+        request.poll_has_no_descriptors = true;
+        for kept in 1..=replayer::REPLAY_KEPT_RETRY_LIMIT {
+            assert!(
+                !retry_is_backed_off(&mut scheduler, poller, &request),
+                "kept turn {kept}"
+            );
+        }
+        assert!(
+            retry_is_backed_off(&mut scheduler, poller, &request),
+            "the kept-retry cap still backs a B0 retry off"
+        );
+    }
+
+    /// The same B0 keep-turn decisions under an installed signal
+    /// control: step 4 is not routed through the control gate, so a
+    /// recorded completion and a recorded failed attempt keep, and
+    /// only the kept-retry cap backs the retry off — the base
+    /// decisions for the same request with no control installed.
+    #[test]
+    fn a_no_descriptor_replayed_retry_keeps_its_turn_under_signal_control() {
+        fn controlled_replaying_retry(next: DetTid, phase: SyscallPhase) -> (Scheduler, DetTid) {
+            let poller = DetTid::from_raw(3);
+            let config = Config {
+                sequentialize_threads: true,
+                ..Config::default().with_backend(|backend| {
+                    backend.provides_process_signal_control = true;
+                    backend.emulates_child_waits = true;
+                    backend.needs_killed_thread_rpc_cancellation = true;
+                })
+            };
+            let mut scheduler = Scheduler::new(&config);
+            assert_eq!(
+                scheduler
+                    .install_signal_control(
+                        Some(reverie::BackendSignalControl {
+                            process: std::sync::Arc::new(
+                                crate::scheduler::parked_tests::Backend::default(),
+                            ),
+                        }),
+                        true,
+                    )
+                    .unwrap(),
+                reverie::BackendSignalControlMode::ToolControlled
+            );
+            register_known_thread(&mut scheduler, poller);
+            scheduler
+                .priorities
+                .insert(poller, runqueue::FIRST_PRIORITY + 2);
+            scheduler.runqueue_push_back(poller);
+            let entered = SchedEvent::syscall(poller, Sysno::recvfrom, SyscallPhase::Prehook)
+                .with_time(LogicalTime::from_nanos(10_000));
+            let mut replayer = replayer::Replayer::new(vec![
+                entered.clone(),
+                SchedEvent::syscall(next, Sysno::recvfrom, phase)
+                    .with_time(LogicalTime::from_nanos(20_000)),
+            ]);
+            let _ = replayer.observe_event(&entered);
+            scheduler.replayer = Some(replayer);
+            (scheduler, poller)
+        }
+
+        let poller = DetTid::from_raw(3);
+        for phase in [SyscallPhase::Posthook, SyscallPhase::Polling] {
+            let (mut scheduler, poller) = controlled_replaying_retry(poller, phase);
+            assert!(scheduler.signal_control_installed());
+            let mut request = Resources::new(poller);
+            request.insert(ResourceID::InternalIOPolling, Permission::W);
+            request.poll_attempt = 2;
+            request.polls_guest_state_only = true;
+            request.poll_has_no_descriptors = true;
+            assert!(
+                !retry_is_backed_off(&mut scheduler, poller, &request),
+                "{phase:?}: a B0 retry keeps its turn under control"
+            );
+        }
+
+        let (mut scheduler, poller) = controlled_replaying_retry(poller, SyscallPhase::Posthook);
+        let mut request = Resources::new(poller);
+        request.insert(ResourceID::InternalIOPolling, Permission::W);
+        request.poll_attempt = 2;
+        request.polls_guest_state_only = true;
+        request.poll_has_no_descriptors = true;
+        for kept in 1..=replayer::REPLAY_KEPT_RETRY_LIMIT {
+            assert!(
+                !retry_is_backed_off(&mut scheduler, poller, &request),
+                "kept turn {kept} under control"
+            );
+        }
+        assert!(
+            retry_is_backed_off(&mut scheduler, poller, &request),
+            "the kept-retry cap still backs a B0 retry off under control"
+        );
+    }
+
+    /// Under an installed signal control a B0 request is inert: it is
+    /// not guest-state-only and not an idle guest poll, exactly as the
+    /// same request reads at base in that loop. An untagged guest-held
+    /// request keeps its base reading under the same control.
+    #[test]
+    fn a_no_descriptor_poll_is_inert_under_signal_control() {
+        let config = Config {
+            sequentialize_threads: true,
+            ..Config::default().with_backend(|backend| {
+                backend.provides_process_signal_control = true;
+                backend.emulates_child_waits = true;
+                backend.needs_killed_thread_rpc_cancellation = true;
+            })
+        };
+        let mut scheduler = Scheduler::new(&config);
+        assert_eq!(
+            scheduler
+                .install_signal_control(
+                    Some(reverie::BackendSignalControl {
+                        process: std::sync::Arc::new(
+                            crate::scheduler::parked_tests::Backend::default(),
+                        ),
+                    }),
+                    true,
+                )
+                .unwrap(),
+            reverie::BackendSignalControlMode::ToolControlled
+        );
+        assert!(scheduler.signal_control_installed());
+        let tid = DetTid::from_raw(3);
+        let mut b0 = Resources::new(tid);
+        b0.insert(ResourceID::InternalIOPolling, Permission::W);
+        b0.poll_attempt = 1;
+        b0.polls_guest_state_only = true;
+        b0.poll_has_no_descriptors = true;
+        assert!(!scheduler.polls_only_guest_state(&b0));
+        assert!(!scheduler.is_idle_guest_poll(&b0));
+
+        let mut held = Resources::new(tid);
+        held.insert(ResourceID::InternalIOPolling, Permission::W);
+        held.poll_attempt = 1;
+        held.polls_guest_state_only = true;
+        held.relies_on_guest_held_marks = true;
+        assert!(scheduler.polls_only_guest_state(&held));
+        assert!(scheduler.is_idle_guest_poll(&held));
     }
 
     /// A schedule replay whose next recorded event resumes a thread asleep in
@@ -38702,6 +44546,8 @@ mod test {
                     DetTid::from_raw(3),
                     nix::sys::signal::Signal::SIGALRM,
                     LogicalTime::from_nanos(1_000),
+                    None,
+                    0,
                 );
             }
             let expected = if due {
@@ -38840,7 +44686,7 @@ mod test {
             },
         );
         let deadline = start + LogicalTime::from_nanos(1_000_000);
-        scheduler.file_timed_wait(sleeper, deadline);
+        scheduler.file_timed_wait(sleeper, deadline, None);
         (scheduler, global_time, start, deadline)
     }
 
@@ -38929,7 +44775,7 @@ mod test {
         );
         let deadline = start + LogicalTime::from_nanos(1_000_000);
         let futex = FutexID::private(MmId::initial(waiter), 0x404100);
-        sched.sleep_futex_waiter(&waiter, futex, Some(deadline), u32::MAX, None);
+        sched.sleep_futex_waiter(&waiter, futex, Some(deadline), u32::MAX, None, None);
         let threshold = sched
             .blocked
             .timed_waiters
@@ -39102,7 +44948,7 @@ mod test {
             scheduler.replayer = Some(Replayer::new(events).with_background_starts(starts, true));
             let start = scheduler.committed_time;
             let deadline = start + LogicalTime::from_nanos(1_000_000);
-            scheduler.file_timed_wait(sleeper, deadline);
+            scheduler.file_timed_wait(sleeper, deadline, None);
             let expected = if spread {
                 start + LogicalTime::from_nanos((1_000_000.0 * factor).round() as u64)
             } else {
@@ -39508,9 +45354,8 @@ mod test {
                         mm: MmId::initial(process),
                     },
                     &Permission::RW,
-                    Option::None,
-                    Option::None,
-                    &Ivar::new(),
+                    BlockingRequest::new(Option::None, Option::None),
+                    &Ivar::new()
                 )
                 .is_ok()
         );
@@ -40364,6 +46209,7 @@ mod test {
             None,
             u32::MAX,
             Some(signal_watch(usr_signals())),
+            None,
         );
         scheduler
             .test_kernel_signal_states
@@ -40446,6 +46292,7 @@ mod test {
             Some(deadline),
             u32::MAX,
             Some(signal_watch(unblocked)),
+            None,
         );
         scheduler.test_kernel_signal_states.insert(
             target,
@@ -40506,6 +46353,7 @@ mod test {
                     defers_default_stops,
                     ..signal_watch(stops | kernel_signal_bit(libc::SIGSTOP))
                 }),
+                None,
             );
             scheduler
                 .test_kernel_signal_states
@@ -40583,6 +46431,7 @@ mod test {
             Some(signal_watch(
                 kernel_signal_bit(libc::SIGUSR1) | kernel_signal_bit(libc::SIGTERM),
             )),
+            None,
         );
         // SIGUSR1 ignored, SIGTERM caught; SIGUSR2 blocked by the wait's mask.
         scheduler.test_kernel_signal_states.insert(
@@ -40617,7 +46466,14 @@ mod test {
         let usr1 = kernel_signal_bit(libc::SIGUSR1);
         let mut scheduler = gated_scheduler();
         let (target, futex) = parked_futex_target(&mut scheduler);
-        scheduler.sleep_futex_waiter(&target, futex, None, u32::MAX, Some(signal_watch(usr1)));
+        scheduler.sleep_futex_waiter(
+            &target,
+            futex,
+            None,
+            u32::MAX,
+            Some(signal_watch(usr1)),
+            None,
+        );
         scheduler
             .test_kernel_signal_states
             .insert(target, signal_state(0, 0));
@@ -40832,7 +46688,14 @@ mod test {
         assert!(!discarded(&scheduler), "an unknown sleeping mask");
         scheduler.blocked.out_of_scheduler_masks.remove(&target);
         scheduler.next_turns.get_mut(&target).unwrap().req = Ivar::new();
-        scheduler.sleep_futex_waiter(&target, futex, None, u32::MAX, Some(signal_watch(usr1)));
+        scheduler.sleep_futex_waiter(
+            &target,
+            futex,
+            None,
+            u32::MAX,
+            Some(signal_watch(usr1)),
+            None,
+        );
         assert!(discarded(&scheduler), "the futex watch before SigBlk");
         assert!(scheduler.set_saved_guest_sigmask(target, Some(usr1)));
         assert!(!discarded(&scheduler), "the guest's own mask first");
@@ -41099,7 +46962,14 @@ mod test {
             let bit = kernel_signal_bit(signal as libc::c_int);
             let mut scheduler = gated_scheduler();
             let (target, futex) = parked_futex_target(&mut scheduler);
-            scheduler.sleep_futex_waiter(&target, futex, None, u32::MAX, Some(signal_watch(bit)));
+            scheduler.sleep_futex_waiter(
+                &target,
+                futex,
+                None,
+                u32::MAX,
+                Some(signal_watch(bit)),
+                None,
+            );
             scheduler
                 .test_kernel_signal_states
                 .insert(target, signal_state(0, 0));
@@ -41135,7 +47005,14 @@ mod test {
         scheduler
             .test_kernel_signal_states
             .insert(target, signal_state(0, usr1));
-        scheduler.sleep_futex_waiter(&target, futex, None, u32::MAX, Some(signal_watch(usr1)));
+        scheduler.sleep_futex_waiter(
+            &target,
+            futex,
+            None,
+            u32::MAX,
+            Some(signal_watch(usr1)),
+            None,
+        );
         // The sibling's `rt_sigaction` runs in its turn, before it signals.
         scheduler
             .test_kernel_signal_states
@@ -41160,7 +47037,14 @@ mod test {
         scheduler
             .test_kernel_signal_states
             .insert(target, signal_state(0, 0));
-        scheduler.sleep_futex_waiter(&target, futex, None, u32::MAX, Some(signal_watch(winch)));
+        scheduler.sleep_futex_waiter(
+            &target,
+            futex,
+            None,
+            u32::MAX,
+            Some(signal_watch(winch)),
+            None,
+        );
         scheduler
             .test_kernel_signal_states
             .insert(target, signal_state(winch, 0));
@@ -41194,6 +47078,7 @@ mod test {
             Some(deadline),
             u32::MAX,
             Some(signal_watch(usr1)),
+            None,
         );
         scheduler
             .test_kernel_signal_states
@@ -41233,6 +47118,7 @@ mod test {
             None,
             u32::MAX,
             Some(signal_watch(kernel_signal_bit(libc::SIGWINCH))),
+            None,
         );
         assert!(!scheduler.test_kernel_signal_states.contains_key(&target));
 
@@ -41255,7 +47141,7 @@ mod test {
         let target = DetTid::from_raw(100);
         register_known_thread(&mut scheduler, target);
         let futex = FutexID::private(MmId::initial(DetPid::from_raw(100)), 0x404110);
-        scheduler.sleep_futex_waiter(&target, futex, None, u32::MAX, None);
+        scheduler.sleep_futex_waiter(&target, futex, None, u32::MAX, None, None);
 
         scheduler.notify_signal_pending(target, SigWrapper::from(Signal::SIGUSR1));
         scheduler.drain_pending_cross_task_signals();
@@ -41280,6 +47166,7 @@ mod test {
             None,
             u32::MAX,
             Some(signal_watch(usr_signals())),
+            None,
         );
         scheduler
             .test_kernel_signal_states
@@ -41401,7 +47288,7 @@ mod test {
                     SyscallPhase::Prehook,
                     entry(),
                 );
-                scheduler.sleep_futex_waiter(&waiter, futex, None, u32::MAX, None);
+                scheduler.sleep_futex_waiter(&waiter, futex, None, u32::MAX, None, None);
             }
             observe(&mut scheduler, 3, waker, SyscallPhase::Prehook, entry());
             assert_eq!(scheduler.wake_futex_waiters(waker, futex, 1, u32::MAX), 1);
@@ -41474,7 +47361,7 @@ mod test {
         scheduler.access_trace = Some(writer);
         for waiter in [first, second] {
             register_known_thread(&mut scheduler, waiter);
-            scheduler.sleep_futex_waiter(&waiter, cond, None, u32::MAX, None);
+            scheduler.sleep_futex_waiter(&waiter, cond, None, u32::MAX, None, None);
         }
         assert_eq!(
             scheduler.requeue_futex_waiters(requeuer, cond, mutex, 1, 1),
@@ -41584,7 +47471,7 @@ mod test {
         scheduler.access_trace = Some(writer);
         register_known_thread(&mut scheduler, joiner);
         let futex = FutexID::private(MmId::initial(DetPid::from_raw(100)), 0x7000);
-        scheduler.sleep_futex_waiter(&joiner, futex, None, u32::MAX, None);
+        scheduler.sleep_futex_waiter(&joiner, futex, None, u32::MAX, None, None);
         scheduler.wake_futex_child_cleartid(futex, exiting);
         let writer = scheduler.access_trace.as_mut().unwrap();
         writer.observe(
@@ -41757,7 +47644,7 @@ mod test {
         let futex = FutexID::private(MmId::initial(DetPid::from_raw(100)), 0x404110);
         for waiter in waiters {
             register_known_thread(&mut scheduler, waiter);
-            scheduler.sleep_futex_waiter(&waiter, futex, None, u32::MAX, None);
+            scheduler.sleep_futex_waiter(&waiter, futex, None, u32::MAX, None, None);
         }
         for (woken, waiter) in waiters.into_iter().enumerate() {
             assert_eq!(scheduler.wake_futex_waiters(waker, futex, 1, u32::MAX), 1);
@@ -41786,7 +47673,7 @@ mod test {
             let futex = FutexID::private(MmId::initial(DetPid::from_raw(100)), 0x404110);
             for waiter in waiters {
                 register_known_thread(&mut scheduler, waiter);
-                scheduler.sleep_futex_waiter(&waiter, futex, None, u32::MAX, None);
+                scheduler.sleep_futex_waiter(&waiter, futex, None, u32::MAX, None, None);
             }
             assert_eq!(
                 scheduler.wake_futex_waiters(DetTid::from_raw(102), futex, count, u32::MAX),
@@ -41821,7 +47708,7 @@ mod test {
             .map(|(tid, bitset)| (DetTid::from_raw(tid), bitset));
         for (waiter, bitset) in waiters {
             register_known_thread(&mut scheduler, waiter);
-            scheduler.sleep_futex_waiter(&waiter, futex, None, bitset, None);
+            scheduler.sleep_futex_waiter(&waiter, futex, None, bitset, None, None);
         }
         assert_eq!(
             scheduler.wake_futex_waiters(DetTid::from_raw(103), futex, 0, 0b01),
@@ -41843,7 +47730,7 @@ mod test {
             .map(|raw| {
                 let waiter = DetTid::from_raw(raw);
                 register_known_thread(scheduler, waiter);
-                scheduler.sleep_futex_waiter(&waiter, futex, None, bitset, None);
+                scheduler.sleep_futex_waiter(&waiter, futex, None, bitset, None, None);
                 waiter
             })
             .collect()
@@ -41967,7 +47854,7 @@ mod test {
         let futex = FutexID::private(MmId::initial(DetPid::from_raw(100)), 0x404110);
         for waiter in waiters {
             register_known_thread(&mut scheduler, waiter);
-            scheduler.sleep_futex_waiter(&waiter, futex, None, u32::MAX, None);
+            scheduler.sleep_futex_waiter(&waiter, futex, None, u32::MAX, None, None);
         }
         assert_eq!(
             scheduler.wake_futex_waiters(DetTid::from_raw(104), futex, 2, u32::MAX),
@@ -41997,7 +47884,7 @@ mod test {
             .map(|(tid, bitset)| (DetTid::from_raw(tid), bitset));
         for (waiter, bitset) in waiters {
             register_known_thread(&mut scheduler, waiter);
-            scheduler.sleep_futex_waiter(&waiter, futex, None, bitset, None);
+            scheduler.sleep_futex_waiter(&waiter, futex, None, bitset, None, None);
         }
         let parked = |scheduler: &Scheduler| {
             waiters
@@ -42024,7 +47911,7 @@ mod test {
         let futex = FutexID::private(MmId::initial(DetPid::from_raw(99)), 0x404110);
         for waiter in waiters {
             register_known_thread(&mut scheduler, waiter);
-            scheduler.sleep_futex_waiter(&waiter, futex, None, u32::MAX, None);
+            scheduler.sleep_futex_waiter(&waiter, futex, None, u32::MAX, None, None);
         }
         scheduler.wake_futex_child_cleartid(futex, exiting);
         assert!(!scheduler.is_parked_futex_waiter(waiters[0]));
@@ -42076,7 +47963,7 @@ mod test {
             unqueued(true)
         );
         for waiter in waiters {
-            scheduler.sleep_pi_futex_waiter(waiter, futex, None, None, owner);
+            scheduler.sleep_pi_futex_waiter(waiter, futex, None, None, owner, None);
         }
         assert_eq!(
             scheduler.pi_futex_state(futex, 99, waiters[2]),
@@ -42128,7 +48015,7 @@ mod test {
                 "named {named}"
             );
         }
-        scheduler.sleep_futex_waiter(&plain, futex, None, u32::MAX, None);
+        scheduler.sleep_futex_waiter(&plain, futex, None, u32::MAX, None, None);
         assert_eq!(
             scheduler.pi_futex_state(futex, 100, live),
             PiFutexState::PlainWaiters
@@ -42150,9 +48037,9 @@ mod test {
                 register_known_thread(&mut scheduler, tid);
             }
             let futex = pi_futex(0x404110);
-            scheduler.sleep_futex_waiter(&plain, futex, None, u32::MAX, None);
-            scheduler.sleep_pi_futex_waiter(pi_waiter, futex, None, None, owner);
-            scheduler.sleep_futex_waiter(&late_plain, futex, None, u32::MAX, None);
+            scheduler.sleep_futex_waiter(&plain, futex, None, u32::MAX, None, None);
+            scheduler.sleep_pi_futex_waiter(pi_waiter, futex, None, None, owner, None);
+            scheduler.sleep_futex_waiter(&late_plain, futex, None, u32::MAX, None, None);
             assert!(scheduler.has_pi_waiters(futex));
             // Its count reached at the plain waiter first: no EINVAL.
             assert_eq!(
@@ -42186,8 +48073,8 @@ mod test {
         }
         let from = pi_futex(0x404110);
         let to = pi_futex(0x404120);
-        scheduler.sleep_futex_waiter(&plain, from, None, u32::MAX, None);
-        scheduler.sleep_pi_futex_waiter(pi_waiter, from, None, None, owner);
+        scheduler.sleep_futex_waiter(&plain, from, None, u32::MAX, None, None);
+        scheduler.sleep_pi_futex_waiter(pi_waiter, from, None, None, owner, None);
         assert_eq!(
             scheduler.requeue_futex_waiters(owner, from, to, 0, 0),
             (0, 0, false)
@@ -42213,9 +48100,9 @@ mod test {
             register_known_thread(&mut scheduler, tid);
         }
         let futex = pi_futex(0x404110);
-        scheduler.sleep_pi_futex_waiter(heir, futex, None, None, owner);
+        scheduler.sleep_pi_futex_waiter(heir, futex, None, None, owner, None);
         assert_eq!(scheduler.hand_off_pi_futex(futex), Some(heir));
-        scheduler.sleep_futex_waiter(&plain, futex, None, u32::MAX, None);
+        scheduler.sleep_futex_waiter(&plain, futex, None, u32::MAX, None, None);
         assert_eq!(
             scheduler.pi_futex_state(futex, 100, owner),
             contended(heir, None)
@@ -42257,7 +48144,7 @@ mod test {
         let held_by_a = pi_futex(0x404110);
         let held_by_b = pi_futex(0x404120);
         // B owns another word and waits behind A.
-        scheduler.sleep_pi_futex_waiter(b, held_by_a, None, None, a);
+        scheduler.sleep_pi_futex_waiter(b, held_by_a, None, None, a, None);
         assert!(scheduler.pi_futex_wait_deadlocks(b, a));
         assert!(scheduler.pi_futex_wait_deadlocks(a, a));
         assert!(!scheduler.pi_futex_wait_deadlocks(b, c));
@@ -42299,11 +48186,19 @@ mod test {
                 None,
                 None,
                 pair[1],
+                None,
             );
         }
         assert!(!scheduler.pi_futex_wait_deadlocks(owners[0], caller));
         // Owner 1025 waits on a word owner 1026 holds.
-        scheduler.sleep_pi_futex_waiter(owners[1024], pi_futex(0x600000), None, None, owners[1025]);
+        scheduler.sleep_pi_futex_waiter(
+            owners[1024],
+            pi_futex(0x600000),
+            None,
+            None,
+            owners[1025],
+            None,
+        );
         assert!(scheduler.pi_futex_wait_deadlocks(owners[0], caller));
     }
 
@@ -42328,6 +48223,42 @@ mod test {
         );
     }
 
+    /// An exit grant also drops the exiting thread's in-process
+    /// descriptor-table registration, so no foreign capture can answer
+    /// from its table after the grant (D133876930).
+    #[test]
+    fn an_exit_grant_deregisters_the_in_process_table() {
+        let mut scheduler = Scheduler::new(&Config::default());
+        let owner = DetTid::from_raw(9901);
+        let target = DetPid::from_raw(9901);
+        scheduler.thread_tree.add_child(owner, owner, true);
+        register_known_thread(&mut scheduler, owner);
+        let thread = crate::ThreadState::<crate::SeededMode>::new(owner, &Config::default(), ());
+        thread
+            .add_fd(
+                3,
+                nix::fcntl::OFlag::empty(),
+                crate::fd::FdType::Regular,
+                None,
+            )
+            .expect("source should be inserted");
+        crate::tool_global::register_table_in_process(
+            owner,
+            &std::sync::Arc::clone(&thread.file_metadata),
+        );
+        assert!(crate::tool_global::capture_in_process_table(target, 3).is_some());
+        scheduler.commit_own_exit(owner);
+        assert_eq!(
+            crate::tool_global::capture_in_process_table(target, 3).map(|_| ()),
+            None,
+            "the exit grant deregisters the in-process table"
+        );
+        // The grant also wrote this pid's ledger/access facts into
+        // process-wide statics: clean them up so no parallel test
+        // inherits pid 9901's recorded exit.
+        crate::tool_global::forget_pidfd_state_for_test(target);
+    }
+
     /// An owner's PI futexes go to their longest waiters at its own `Exit`
     /// grant, before it deregisters, and its later deregistration hands over
     /// nothing more.
@@ -42342,8 +48273,8 @@ mod test {
             register_known_thread(&mut scheduler, tid);
         }
         let futex = pi_futex(0x404110);
-        scheduler.sleep_pi_futex_waiter(first, futex, None, None, owner);
-        scheduler.sleep_pi_futex_waiter(second, futex, None, None, owner);
+        scheduler.sleep_pi_futex_waiter(first, futex, None, None, owner, None);
+        scheduler.sleep_pi_futex_waiter(second, futex, None, None, owner, None);
 
         scheduler.commit_own_exit(owner);
         assert!(scheduler.admission_pending(first));
@@ -42397,14 +48328,14 @@ mod test {
         }
         let futex = pi_futex(0x404110);
         for tid in [a, b, c] {
-            scheduler.sleep_pi_futex_waiter(tid, futex, None, None, owner);
+            scheduler.sleep_pi_futex_waiter(tid, futex, None, None, owner, None);
         }
 
         wake_pi_waiter_for_a_signal(&mut scheduler, b);
         assert!(!scheduler.is_parked_futex_waiter(b));
         assert_eq!(scheduler.futex_waiters_for_test(futex), vec![a, b, c]);
         finish_woken_turn(&mut scheduler, b);
-        scheduler.sleep_pi_futex_waiter(b, futex, None, None, owner);
+        scheduler.sleep_pi_futex_waiter(b, futex, None, None, owner, None);
         assert!(scheduler.is_parked_futex_waiter(b));
         assert_eq!(scheduler.futex_waiters_for_test(futex), vec![a, b, c]);
 
@@ -42412,7 +48343,7 @@ mod test {
         finish_woken_turn(&mut scheduler, b);
         scheduler.leave_pi_futex_queue(b);
         assert_eq!(scheduler.futex_waiters_for_test(futex), vec![a, c]);
-        scheduler.sleep_pi_futex_waiter(b, futex, None, None, owner);
+        scheduler.sleep_pi_futex_waiter(b, futex, None, None, owner, None);
         assert_eq!(scheduler.futex_waiters_for_test(futex), vec![a, c, b]);
     }
 
@@ -42430,9 +48361,9 @@ mod test {
             register_known_thread(&mut scheduler, tid);
         }
         let [unlocked, abandoned] = [0x404110, 0x404120].map(pi_futex);
-        scheduler.sleep_pi_futex_waiter(a, unlocked, None, None, owner);
-        scheduler.sleep_pi_futex_waiter(b, unlocked, None, None, owner);
-        scheduler.sleep_pi_futex_waiter(c, abandoned, None, None, owner);
+        scheduler.sleep_pi_futex_waiter(a, unlocked, None, None, owner, None);
+        scheduler.sleep_pi_futex_waiter(b, unlocked, None, None, owner, None);
+        scheduler.sleep_pi_futex_waiter(c, abandoned, None, None, owner, None);
 
         wake_pi_waiter_for_a_signal(&mut scheduler, a);
         assert_eq!(
@@ -42477,9 +48408,9 @@ mod test {
             register_known_thread(&mut scheduler, tid);
         }
         let [held, unqueued_word, shared] = [0x404110, 0x404120, 0x404130].map(pi_futex);
-        scheduler.sleep_pi_futex_waiter(waiter, held, None, None, killed);
-        scheduler.sleep_pi_futex_waiter(doomed, shared, None, None, live);
-        scheduler.sleep_pi_futex_waiter(other, shared, None, None, live);
+        scheduler.sleep_pi_futex_waiter(waiter, held, None, None, killed, None);
+        scheduler.sleep_pi_futex_waiter(doomed, shared, None, None, live, None);
+        scheduler.sleep_pi_futex_waiter(other, shared, None, None, live, None);
         assert_eq!(
             scheduler.pi_futex_state(unqueued_word, 90, caller),
             unqueued(true)
@@ -42535,9 +48466,9 @@ mod test {
             register_known_thread(&mut scheduler, tid);
         }
         let [futex, other_futex, abandoned] = [0x404110, 0x404120, 0x404130].map(pi_futex);
-        scheduler.sleep_pi_futex_waiter(first, futex, None, None, owner);
-        scheduler.sleep_pi_futex_waiter(second, futex, None, None, owner);
-        scheduler.sleep_pi_futex_waiter(other, other_futex, None, None, owner);
+        scheduler.sleep_pi_futex_waiter(first, futex, None, None, owner, None);
+        scheduler.sleep_pi_futex_waiter(second, futex, None, None, owner, None);
+        scheduler.sleep_pi_futex_waiter(other, other_futex, None, None, owner, None);
         // A record whose waiter has left (a timeout or a kill).
         scheduler.set_pi_futex_owner(abandoned, owner, None);
 
@@ -42579,8 +48510,8 @@ mod test {
             register_known_thread(&mut scheduler, tid);
         }
         let futex = pi_futex(0x404110);
-        scheduler.sleep_pi_futex_waiter(heir, futex, None, None, owner);
-        scheduler.sleep_pi_futex_waiter(next, futex, None, None, owner);
+        scheduler.sleep_pi_futex_waiter(heir, futex, None, None, owner, None);
+        scheduler.sleep_pi_futex_waiter(next, futex, None, None, owner, None);
         assert_eq!(scheduler.hand_off_pi_futex(futex), Some(heir));
 
         scheduler.logically_kill_thread(&heir, &detpid, MmId::initial(detpid));
@@ -42612,7 +48543,7 @@ mod test {
             scheduler.runqueue_push_back(waker);
             scheduler.runqueue_push_back(runnable);
             let futex = FutexID::private(MmId::initial(DetPid::from_raw(100)), 0x404110);
-            scheduler.sleep_futex_waiter(&waiter, futex, None, u32::MAX, None);
+            scheduler.sleep_futex_waiter(&waiter, futex, None, u32::MAX, None, None);
 
             assert_eq!(scheduler.wake_futex_waiters(waker, futex, 1, u32::MAX), 1);
             if requeue {
@@ -43370,7 +49301,7 @@ mod test {
     /// slice end, but a thread that never runs never redraws. A new thread
     /// with a poor draw (9820 here) waited behind a busy-wait until the spinner
     /// drew worse still (https://github.com/rrnewton/hermit/issues/4374). Now a
-    /// thread passed over at `CHAOS_PASSOVER_BOUND` slice ends moves ahead:
+    /// thread passed over at `chaos_passover_bound` slice ends moves ahead:
     /// the spinner takes the priority one below it, so it keeps the lead for
     /// every turn it takes, not only the first.
     #[test]
@@ -43383,7 +49314,7 @@ mod test {
             500,
             9820,
         );
-        assert_eq!(CHAOS_PASSOVER_BOUND, 2);
+        assert_eq!(scheduler.chaos_passover_bound, 2);
         let next = |scheduler: &mut Scheduler| {
             let next = scheduler.run_queue.tentative_pop_next();
             scheduler.run_queue.undo_tentative_pop();
@@ -43419,7 +49350,9 @@ mod test {
     /// 2 ms, at most 40 (`chaos_passover_bound_for`).
     #[test]
     fn a_new_threads_chaos_passover_bound_is_two_from_1_ms_up_a_2_ms_floor_below_and_at_most_40() {
-        let bound = |nanos: u64| chaos_passover_bound_for(std::num::NonZeroU64::new(nanos));
+        let bound = |nanos: u64| {
+            chaos_passover_bound_for(std::num::NonZeroU64::new(nanos), CHAOS_PASSOVER_BOUND)
+        };
         assert_eq!(bound(200_000_000), 2);
         assert_eq!(bound(1_000_000), 2);
         assert_eq!(bound(999_999), 3);
@@ -43428,7 +49361,10 @@ mod test {
         assert_eq!(bound(49_999), 40);
         assert_eq!(bound(1_000), 40);
         assert_eq!(bound(1), 40);
-        assert_eq!(chaos_passover_bound_for(None), CHAOS_PASSOVER_BOUND);
+        assert_eq!(
+            chaos_passover_bound_for(None, CHAOS_PASSOVER_BOUND),
+            CHAOS_PASSOVER_BOUND
+        );
         for (max_timeslice, expected) in
             [(200_000_000, 2), (1_000_000, 2), (50_000, 40), (1_000, 40)]
         {
@@ -43602,6 +49538,70 @@ mod test {
         spinner_changepoint(&mut scheduler, unaffected, 7043, 4);
         assert!(scheduler.priorities[&unaffected] > scheduler.priorities[&waiter]);
         assert_eq!(next(&mut scheduler), Some(waiter));
+    }
+
+    /// `--chaos-passover-bound` unset and set to its default 2 schedule
+    /// identically: over the spinner's slice ends the priorities it takes,
+    /// the waiter's passed-over count and the next thread agree at every
+    /// step. At a bound of 3 the spinner instead keeps its second draw and
+    /// yields only at the third slice end, so the option takes effect.
+    #[test]
+    fn the_chaos_passover_bound_defaults_to_two_and_widens_when_raised() {
+        // The schedule through the first two of the spinner's change points,
+        // as (the priority it takes, the waiter's count, who runs next).
+        let schedule = |config: Config| {
+            let (mut scheduler, spinner, waiter) = chaos_spinner_and_waiter(config, 500, 9820);
+            let mut steps = Vec::new();
+            for (drawn, at) in [(136, 1), (7043, 2)] {
+                spinner_changepoint(&mut scheduler, spinner, drawn, at);
+                let next = scheduler.run_queue.tentative_pop_next();
+                scheduler.run_queue.undo_tentative_pop();
+                steps.push((
+                    scheduler.priorities[&spinner],
+                    scheduler.chaos_passed_over.get(&waiter).copied(),
+                    next,
+                ));
+            }
+            (scheduler, spinner, steps)
+        };
+        let unset = schedule(Config {
+            chaos: true,
+            ..Config::default()
+        })
+        .2;
+        assert_eq!(
+            unset,
+            vec![
+                (136, Some(1), Some(DetTid::from_raw(100))),
+                (9821, Some(1), Some(DetTid::from_raw(101)))
+            ]
+        );
+        let explicit = schedule(Config {
+            chaos: true,
+            chaos_passover_bound: 2,
+            ..Config::default()
+        })
+        .2;
+        assert_eq!(explicit, unset, "explicit 2 differs from the default");
+        // At 3, the second draw still wins, and the third slice end yields.
+        let (mut scheduler, spinner, steps) = schedule(Config {
+            chaos: true,
+            chaos_passover_bound: 3,
+            ..Config::default()
+        });
+        assert_eq!(
+            steps,
+            vec![
+                (136, Some(1), Some(spinner)),
+                (7043, Some(2), Some(spinner))
+            ]
+        );
+        spinner_changepoint(&mut scheduler, spinner, 42, 3);
+        assert_eq!(scheduler.priorities[&spinner], 9821);
+        assert_eq!(
+            scheduler.run_queue.tentative_pop_next(),
+            Some(DetTid::from_raw(101))
+        );
     }
 
     /// A waiter at the last priority has no band below it: the spinner shares
@@ -43928,8 +49928,7 @@ mod test {
                     signaled,
                     &inbound,
                     &Permission::W,
-                    None,
-                    None,
+                    BlockingRequest::new(None, None),
                     &Ivar::new()
                 )
                 .is_err()
@@ -44013,8 +50012,7 @@ mod test {
                     signaled,
                     &inbound,
                     &Permission::RW,
-                    None,
-                    None,
+                    BlockingRequest::new(None, None),
                     &Ivar::new(),
                 )
                 .is_ok();
@@ -44120,9 +50118,8 @@ mod test {
                     signaled,
                     &inbound,
                     &Permission::RW,
-                    None,
-                    None,
-                    &Ivar::new(),
+                    BlockingRequest::new(None, None),
+                    &Ivar::new()
                 )
                 .is_err()
         );
@@ -44217,8 +50214,7 @@ mod test {
                     signaled,
                     &inbound,
                     &Permission::W,
-                    None,
-                    None,
+                    BlockingRequest::new(None, None),
                     &Ivar::new()
                 )
                 .is_err()
@@ -44636,9 +50632,8 @@ mod test {
                     signaled,
                     &inbound,
                     &Permission::W,
-                    None,
-                    None,
-                    &Ivar::new(),
+                    BlockingRequest::new(None, None),
+                    &Ivar::new()
                 )
                 .is_err()
         );
@@ -44708,8 +50703,7 @@ mod test {
                         parent,
                         &inbound,
                         &Permission::W,
-                        None,
-                        None,
+                        BlockingRequest::new(None, None),
                         &Ivar::new()
                     )
                     .is_err()
@@ -44810,7 +50804,13 @@ mod test {
             let inbound = ResourceID::InboundSignal(SigWrapper(libc::SIGCHLD));
             assert!(
                 scheduler
-                    .block_for_one_resource(tid, &inbound, &Permission::W, None, None, &Ivar::new())
+                    .block_for_one_resource(
+                        tid,
+                        &inbound,
+                        &Permission::W,
+                        BlockingRequest::new(None, None),
+                        &Ivar::new()
+                    )
                     .is_err()
             );
             assert!(scheduler.blocked.sigchld_deferred.contains(&tid));
@@ -44930,6 +50930,7 @@ mod test {
                 Some(deadline),
                 u32::MAX,
                 Some(signal_watch(chld | usr1)),
+                None,
             );
             scheduler
                 .test_kernel_signal_states
@@ -45009,6 +51010,7 @@ mod test {
                 None,
                 u32::MAX,
                 Some(signal_watch(chld | usr1)),
+                None,
             );
             scheduler
                 .test_kernel_signal_states
@@ -45064,7 +51066,14 @@ mod test {
         for held in [false, true] {
             let mut scheduler = gated_scheduler();
             let (target, futex) = parked_futex_target(&mut scheduler);
-            scheduler.sleep_futex_waiter(&target, futex, None, u32::MAX, Some(signal_watch(chld)));
+            scheduler.sleep_futex_waiter(
+                &target,
+                futex,
+                None,
+                u32::MAX,
+                Some(signal_watch(chld)),
+                None,
+            );
             scheduler
                 .test_kernel_signal_states
                 .insert(target, signal_state(chld, 0));
@@ -45135,7 +51144,14 @@ mod test {
         scheduler
             .priorities
             .insert(target, runqueue::LAST_PRIORITY - 1);
-        scheduler.sleep_futex_waiter(&target, futex, None, u32::MAX, Some(signal_watch(chld)));
+        scheduler.sleep_futex_waiter(
+            &target,
+            futex,
+            None,
+            u32::MAX,
+            Some(signal_watch(chld)),
+            None,
+        );
         scheduler
             .test_kernel_signal_states
             .insert(target, signal_state(chld, 0));
@@ -45523,9 +51539,8 @@ mod test {
                                 make,
                                 &ResourceID::BlockedExternalContinue(pselect),
                                 &Permission::RW,
-                                None,
-                                None,
-                                &Ivar::new(),
+                                BlockingRequest::new(None, None),
+                                &Ivar::new()
                             )
                             .is_ok()
                     );
@@ -45639,9 +51654,8 @@ mod test {
                     thread,
                     &ResourceID::VforkFailed(op),
                     &Permission::RW,
-                    None,
-                    None,
-                    &Ivar::new(),
+                    BlockingRequest::new(None, None),
+                    &Ivar::new()
                 )
                 .is_ok()
         );
@@ -45681,6 +51695,7 @@ mod test {
                         None,
                         u32::MAX,
                         Some(signal_watch(chld)),
+                        None,
                     );
                     scheduler
                         .test_kernel_signal_states
@@ -45756,7 +51771,14 @@ mod test {
         scheduler.thread_tree.add_child(leader, first, false);
         for thread in [leader, first] {
             register_known_thread(&mut scheduler, thread);
-            scheduler.sleep_futex_waiter(&thread, futex, None, u32::MAX, Some(signal_watch(chld)));
+            scheduler.sleep_futex_waiter(
+                &thread,
+                futex,
+                None,
+                u32::MAX,
+                Some(signal_watch(chld)),
+                None,
+            );
             scheduler
                 .test_kernel_signal_states
                 .insert(thread, signal_state(chld, 0));
@@ -45817,6 +51839,7 @@ mod test {
                     None,
                     u32::MAX,
                     Some(signal_watch(chld)),
+                    None,
                 );
                 scheduler
                     .test_kernel_signal_states
@@ -45889,6 +51912,7 @@ mod test {
                 Some(deadline),
                 u32::MAX,
                 Some(signal_watch(chld)),
+                None,
             );
             let caught = if case == "default" { 0 } else { chld };
             scheduler
@@ -45944,7 +51968,14 @@ mod test {
         let chld = kernel_signal_bit(libc::SIGCHLD);
         let mut scheduler = gated_scheduler();
         let (target, futex) = parked_futex_target(&mut scheduler);
-        scheduler.sleep_futex_waiter(&target, futex, None, u32::MAX, Some(signal_watch(chld)));
+        scheduler.sleep_futex_waiter(
+            &target,
+            futex,
+            None,
+            u32::MAX,
+            Some(signal_watch(chld)),
+            None,
+        );
         scheduler
             .test_kernel_signal_states
             .insert(target, signal_state(chld, 0));
@@ -45988,6 +52019,7 @@ mod test {
                 None,
                 u32::MAX,
                 Some(signal_watch(chld | usr1)),
+                None,
             );
             scheduler
                 .test_kernel_signal_states
@@ -46124,6 +52156,7 @@ mod test {
                 None,
                 u32::MAX,
                 Some(signal_watch(usr1 | usr2 | term)),
+                None,
             );
             scheduler
                 .test_kernel_signal_states
@@ -46212,6 +52245,7 @@ mod test {
                 None,
                 u32::MAX,
                 Some(signal_watch(terminal | usr1)),
+                None,
             );
             scheduler
                 .test_kernel_signal_states
@@ -46399,6 +52433,7 @@ mod test {
             None,
             u32::MAX,
             Some(signal_watch(unblocked)),
+            None,
         );
         scheduler
             .test_kernel_signal_states
@@ -47247,7 +53282,13 @@ mod test {
         assert_eq!(scheduler.run_queue.tentative_pop_tid(thread), Some(thread));
         assert!(
             scheduler
-                .block_for_one_resource(thread, &rid, &Permission::RW, None, mask, &Ivar::new())
+                .block_for_one_resource(
+                    thread,
+                    &rid,
+                    &Permission::RW,
+                    BlockingRequest::new(None, mask),
+                    &Ivar::new()
+                )
                 .is_err()
         );
     }
@@ -47550,8 +53591,7 @@ mod test {
                             thread,
                             &rid,
                             &Permission::RW,
-                            None,
-                            blocked,
+                            BlockingRequest::new(None, blocked),
                             &Ivar::new()
                         )
                         .is_err(),
@@ -47589,7 +53629,7 @@ mod test {
     /// (A5 design 16.11, `ResourceID::is_kernel_run_blocking`) is granted
     /// outside the schedule: the thread leaves the run queue and the
     /// scheduler records the call as running in the background. With the
-    /// `debug_assert!` in `block_for_one_resource`'s background arm, this ties
+    /// `debug_assert!` in `block_for_one_resource_with`'s background arm, this ties
     /// the list to that arm in both directions.
     #[test]
     fn every_kernel_run_blocking_resource_is_granted_outside_the_schedule() {
@@ -48049,6 +54089,296 @@ mod test {
         }
     }
 
+    /// Synthetic: the map of scheduler signals left in the shared queue
+    /// (`shared_queue_scheduler_signals`) is preseeded here, not reached by a
+    /// guest. A call whose sleeping mask its turn could not read
+    /// (`Resources::blocked_signal_mask_unknown`), granted through step 4
+    /// while a caught scheduler SIGALRM waits in the shared queue and the
+    /// thread's own mask admits it, is not armed for it: the grant records
+    /// the mask unknown before deciding, where it used to arm from the
+    /// thread's own mask and record the unknown mask only afterwards. The own
+    /// mask is the field a tracer-restored mask would show too. Defensive: no
+    /// guest path was found among the map's writers that reaches this state.
+    /// The same call without the flag is armed, from the own mask.
+    #[test]
+    fn a_flagged_grant_is_not_armed_for_a_scheduler_signal_left_in_the_shared_queue() {
+        let alrm = kernel_signal_bit(libc::SIGALRM);
+        for unknown in [false, true] {
+            let case = format!("unknown {unknown}");
+            let (mut scheduler, parent, creator, _child) = sigchld_family(libc::SIGCHLD);
+            // A send that this test reaches must not reach a real host thread.
+            scheduler.backend.requires_thread_directed_process_signals = true;
+            scheduler
+                .test_signal_masks
+                .insert((parent, None, "SigCgt"), alrm);
+            for thread in [parent, creator] {
+                scheduler.test_kernel_signal_states.insert(
+                    thread,
+                    KernelSignalState {
+                        blocked: if thread == parent { alrm } else { 0 },
+                        shared_pending: alrm,
+                        ..signal_state(alrm, 0)
+                    },
+                );
+            }
+            scheduler.note_signal_left_in_shared_queue(parent, libc::SIGALRM);
+            let op = ExternalOpId::new(creator, 1);
+            let mut request = Resources::new(creator);
+            request.insert(ResourceID::BlockingExternalIO(op), Permission::RW);
+            request.blocked_signal_mask_unknown = unknown;
+            scheduler.runqueue_push_back(creator);
+            assert_eq!(
+                scheduler.run_queue.tentative_pop_tid(creator),
+                Some(creator)
+            );
+            assert!(
+                scheduler
+                    .step4_resource_block(creator, &request, &Ivar::new())
+                    .is_err(),
+                "{case}"
+            );
+            assert_eq!(
+                scheduler.blocked.external_io_blockers.get(&creator),
+                Some(&op),
+                "{case}"
+            );
+            let recorded = scheduler.blocked.out_of_scheduler_masks.get(&creator);
+            let armed = scheduler.blocked.signaled_background.contains(&creator);
+            if unknown {
+                assert_eq!(recorded, Some(&None), "{case}");
+                assert!(!armed, "{case}: armed from the thread's own mask");
+            } else {
+                assert_eq!(recorded, Some(&Some(0)), "{case}");
+                assert!(armed, "{case}");
+            }
+        }
+    }
+
+    /// Synthetic: the stale-bit order, with each step set up by hand. Every
+    /// thread blocks SIGALRM, so the scheduler's SIGALRM (generation A) is
+    /// left in the shared queue and recorded. A thread takes A synchronously,
+    /// which the record does not see, and the queue is empty. A second
+    /// SIGALRM (generation B) is queued while a thread whose own mask now
+    /// admits it is stopped at a flagged request, its call's real mask
+    /// unknown. The record no longer names a generation, so A's bit meets
+    /// B's at the grant. The flagged grant arms nothing; before, it armed
+    /// the call from its own mask. Defensive: this order is not shown to
+    /// arise in a guest.
+    #[test]
+    fn a_stale_shared_queue_bit_does_not_arm_a_flagged_grant() {
+        let alrm = kernel_signal_bit(libc::SIGALRM);
+        let (mut scheduler, parent, creator, _child) = sigchld_family(libc::SIGCHLD);
+        scheduler.backend.requires_thread_directed_process_signals = true;
+        scheduler
+            .test_signal_masks
+            .insert((parent, None, "SigCgt"), alrm);
+        let state = |blocked: u64, shared_pending: u64| KernelSignalState {
+            blocked,
+            shared_pending,
+            ..signal_state(alrm, 0)
+        };
+        // Generation A, while every thread blocks SIGALRM.
+        for thread in [parent, creator] {
+            scheduler
+                .test_kernel_signal_states
+                .insert(thread, state(alrm, alrm));
+        }
+        scheduler.note_signal_left_in_shared_queue(parent, libc::SIGALRM);
+        // A synchronous take empties the queue and leaves the record.
+        for thread in [parent, creator] {
+            scheduler
+                .test_kernel_signal_states
+                .insert(thread, state(alrm, 0));
+        }
+        assert_eq!(
+            scheduler.shared_queue_scheduler_signals.get(&parent),
+            Some(&alrm)
+        );
+        // The creator's own mask admits SIGALRM again, and generation B is
+        // queued while it is stopped at its flagged request.
+        scheduler
+            .test_kernel_signal_states
+            .insert(parent, state(alrm, alrm));
+        scheduler
+            .test_kernel_signal_states
+            .insert(creator, state(0, alrm));
+        let op = ExternalOpId::new(creator, 1);
+        let mut request = Resources::new(creator);
+        request.insert(ResourceID::BlockingExternalIO(op), Permission::RW);
+        request.blocked_signal_mask_unknown = true;
+        scheduler.runqueue_push_back(creator);
+        assert_eq!(
+            scheduler.run_queue.tentative_pop_tid(creator),
+            Some(creator)
+        );
+        assert!(
+            scheduler
+                .step4_resource_block(creator, &request, &Ivar::new())
+                .is_err()
+        );
+        assert_eq!(
+            scheduler.blocked.out_of_scheduler_masks.get(&creator),
+            Some(&None)
+        );
+        assert!(!scheduler.blocked.signaled_background.contains(&creator));
+    }
+
+    /// The reset after a flagged grant (`forget_unknown_sleeping_mask`) stays
+    /// in every build: a grant path that recorded a mask for such a call
+    /// anyway has it corrected, in a release build as in a debug one, and a
+    /// debug build then asserts. The recorded mask is planted by hand.
+    #[test]
+    fn the_late_reset_corrects_a_mask_recorded_for_a_flagged_call() {
+        let (mut scheduler, _parent, creator, _child) = sigchld_family(libc::SIGCHLD);
+        scheduler
+            .blocked
+            .out_of_scheduler_masks
+            .insert(creator, Some(0));
+        let asserted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            scheduler.forget_unknown_sleeping_mask(creator)
+        }))
+        .is_err();
+        assert_eq!(asserted, cfg!(debug_assertions));
+        assert_eq!(
+            scheduler.blocked.out_of_scheduler_masks.get(&creator),
+            Some(&None)
+        );
+        // Recorded unknown already, as the grant records it: nothing to say.
+        scheduler.forget_unknown_sleeping_mask(creator);
+        assert_eq!(
+            scheduler.blocked.out_of_scheduler_masks.get(&creator),
+            Some(&None)
+        );
+    }
+
+    /// Synthetic: a call whose sleeping mask its turn could not read
+    /// (`Resources::blocked_signal_mask_unknown`), granted through step 4
+    /// while the thread's own mask blocks SIGCHLD and its process holds no
+    /// signalfd, stops its process from using the SIGCHLD send window
+    /// (`note_outside_blocker`, `sigchld_window_usable`). The call sleeps
+    /// under its own temporary mask, which may leave SIGCHLD unblocked, as
+    /// GNU make's jobserver `pselect6` does, so its thread may take SIGCHLD
+    /// outside the schedule. The grant used to pass the thread's own mask,
+    /// which blocks SIGCHLD, so the process kept the window. The same call
+    /// without the flag sleeps under the own mask, and the window stays.
+    #[test]
+    fn a_flagged_grant_whose_own_mask_blocks_sigchld_gives_up_the_sigchld_window() {
+        let chld = kernel_signal_bit(libc::SIGCHLD);
+        for unknown in [false, true] {
+            let case = format!("unknown {unknown}");
+            let (mut scheduler, parent, creator, _child) = sigchld_family(libc::SIGCHLD);
+            scheduler.backend.requires_thread_directed_process_signals = true;
+            for thread in [parent, creator] {
+                scheduler.test_kernel_signal_states.insert(
+                    thread,
+                    KernelSignalState {
+                        blocked: chld,
+                        ..Default::default()
+                    },
+                );
+            }
+            let process = scheduler.sigchld_process(creator);
+            assert!(
+                !scheduler.signalfd_masks.contains_key(&process),
+                "{case}: no signalfd"
+            );
+            assert!(scheduler.sigchld_window_usable(process), "{case}");
+            let op = ExternalOpId::new(creator, 1);
+            let mut request = Resources::new(creator);
+            request.insert(ResourceID::BlockingExternalIO(op), Permission::RW);
+            request.blocked_signal_mask_unknown = unknown;
+            scheduler.runqueue_push_back(creator);
+            assert_eq!(
+                scheduler.run_queue.tentative_pop_tid(creator),
+                Some(creator)
+            );
+            assert!(
+                scheduler
+                    .step4_resource_block(creator, &request, &Ivar::new())
+                    .is_err(),
+                "{case}"
+            );
+            assert_eq!(
+                scheduler.blocked.external_io_blockers.get(&creator),
+                Some(&op),
+                "{case}"
+            );
+            if unknown {
+                assert!(
+                    !scheduler.sigchld_window_usable(process),
+                    "{case}: the window decided from the thread's own mask"
+                );
+            } else {
+                assert!(scheduler.sigchld_window_usable(process), "{case}");
+            }
+        }
+    }
+
+    /// Synthetic: a flagged grant arms nothing, and still forgets a scheduler
+    /// signal its process's shared queue no longer holds
+    /// (`forget_scheduler_signals_no_longer_pending`), as every grant outside
+    /// the schedule does. Every thread blocked SIGALRM when the scheduler left
+    /// it in the shared queue, and a synchronous take has emptied the queue,
+    /// which the record does not see. Without the grant's maintenance the bit
+    /// survived the flagged grant, to meet a later generation of SIGALRM at
+    /// the next grant.
+    #[test]
+    fn a_flagged_grant_forgets_a_scheduler_signal_no_longer_pending() {
+        let alrm = kernel_signal_bit(libc::SIGALRM);
+        let (mut scheduler, parent, creator, _child) = sigchld_family(libc::SIGCHLD);
+        scheduler.backend.requires_thread_directed_process_signals = true;
+        scheduler
+            .test_signal_masks
+            .insert((parent, None, "SigCgt"), alrm);
+        let state = |blocked: u64, shared_pending: u64| KernelSignalState {
+            blocked,
+            shared_pending,
+            ..signal_state(alrm, 0)
+        };
+        for thread in [parent, creator] {
+            scheduler
+                .test_kernel_signal_states
+                .insert(thread, state(alrm, alrm));
+        }
+        scheduler.note_signal_left_in_shared_queue(parent, libc::SIGALRM);
+        // A synchronous take empties the queue and leaves the record, and the
+        // creator's own mask admits SIGALRM again.
+        scheduler
+            .test_kernel_signal_states
+            .insert(parent, state(alrm, 0));
+        scheduler
+            .test_kernel_signal_states
+            .insert(creator, state(0, 0));
+        assert_eq!(
+            scheduler.shared_queue_scheduler_signals.get(&parent),
+            Some(&alrm)
+        );
+        let op = ExternalOpId::new(creator, 1);
+        let mut request = Resources::new(creator);
+        request.insert(ResourceID::BlockingExternalIO(op), Permission::RW);
+        request.blocked_signal_mask_unknown = true;
+        scheduler.runqueue_push_back(creator);
+        assert_eq!(
+            scheduler.run_queue.tentative_pop_tid(creator),
+            Some(creator)
+        );
+        assert!(
+            scheduler
+                .step4_resource_block(creator, &request, &Ivar::new())
+                .is_err()
+        );
+        assert_eq!(
+            scheduler.blocked.out_of_scheduler_masks.get(&creator),
+            Some(&None)
+        );
+        assert!(!scheduler.blocked.signaled_background.contains(&creator));
+        assert_eq!(
+            scheduler.shared_queue_scheduler_signals.get(&parent),
+            Some(&0),
+            "the record keeps a signal the shared queue no longer holds"
+        );
+    }
+
     /// A thread released into a background `rt_sigsuspend` whose temporary
     /// mask differs from its own holds every later turn and timer pop until
     /// its kernel mask shows the temporary one, or its call has left the
@@ -48420,7 +54750,13 @@ mod test {
         );
         assert!(
             scheduler
-                .block_for_one_resource(creator, &inbound, &Permission::W, None, None, &Ivar::new())
+                .block_for_one_resource(
+                    creator,
+                    &inbound,
+                    &Permission::W,
+                    BlockingRequest::new(None, None),
+                    &Ivar::new()
+                )
                 .is_ok()
         );
         assert!(scheduler.blocked.sigchld_deferred.is_empty());
@@ -48472,64 +54808,126 @@ mod test {
         }
     }
 
-    /// When the release barrier's watchdog expires with an armed thread that
-    /// has still not posted its continuation, the barrier must not drop the
-    /// arm and resume scheduling: that would leave the thread for `step2c` to
-    /// harvest behind runnable siblings, an admission order that host delivery
-    /// time decides. The watchdog's start is backdated here (an injected clock),
-    /// so the production bound needs no test knob.
+    /// When one of the release barrier's limits is reached with an armed
+    /// thread that has still not posted its continuation, the barrier must not
+    /// drop the arm and resume scheduling: that would leave the thread for
+    /// `step2c` to harvest behind runnable siblings, an admission order that
+    /// host delivery time decides. The barrier's host clock is injected
+    /// (`test_host_now`) and the thread's state preset (`test_task_states`),
+    /// so the production limits need no test knob. A thread seen asleep (`S`)
+    /// past the default sleep limit is refused as `extio-valve-sleep`; one
+    /// seen in a stop (`t`) counts no sleep and is refused only at the default
+    /// backstop, as `extio-valve-backstop`. Only the named kind is counted, and
+    /// only once.
     #[test]
     fn an_expired_release_barrier_keeps_the_arm_and_refuses_the_run() {
-        let (mut scheduler, parent, creator, _child) = sigchld_family(libc::SIGCHLD);
-        let op = ExternalOpId::new(creator, 1);
-        commit_out_of_scheduler_call(
-            &mut scheduler,
-            creator,
-            ResourceID::BlockingRtSigsuspend(op),
-            Some(0),
-        );
-        scheduler.runqueue_push_back(parent);
-        scheduler.wake_signaled_guest(creator, Signal::SIGCHLD);
-        assert!(scheduler.blocked.signaled_background.contains(&creator));
-
-        // The first empty pass starts the watchdog.
-        assert!(scheduler.step2_release_signaled_background().is_err());
-        assert!(scheduler.signaled_background_since.is_some());
-        scheduler.signaled_background_since = Some(
-            std::time::Instant::now()
-                .checked_sub(Scheduler::SIGNALED_BACKGROUND_VALVE + Duration::from_secs(1))
-                .expect("the monotonic clock has run longer than the watchdog bound"),
-        );
-
-        // Expired: the pass is still refused, the arm and the pool entry stay,
-        // and nothing is requeued for a later harvest.
-        for _ in 0..2 {
-            assert!(scheduler.step2_release_signaled_background().is_err());
-            assert!(scheduler.blocked.signaled_background.contains(&creator));
-            assert_eq!(
-                scheduler.blocked.rt_sigsuspend_blockers.get(&creator),
-                Some(&op)
+        let cases = [
+            (
+                'S',
+                detcore_model::config::DEFAULT_RELEASE_BARRIER_SLEEP_LIMIT,
+                ReleaseValveKind::Sleep,
+            ),
+            (
+                't',
+                detcore_model::config::DEFAULT_RELEASE_BARRIER_BACKSTOP,
+                ReleaseValveKind::Backstop,
+            ),
+        ];
+        for (state, limit, kind) in cases {
+            let case = format!("state {state}");
+            let (mut scheduler, parent, creator, _child) = sigchld_family(libc::SIGCHLD);
+            scheduler.backend.host_task_reads_reach_guest_threads = true;
+            scheduler.test_task_states.insert(creator, state);
+            let start = std::time::Instant::now();
+            scheduler.test_host_now = Some(start);
+            let op = ExternalOpId::new(creator, 1);
+            commit_out_of_scheduler_call(
+                &mut scheduler,
+                creator,
+                ResourceID::BlockingRtSigsuspend(op),
+                Some(0),
             );
-            assert!(!scheduler.run_queue.contains_tid(creator));
+            scheduler.runqueue_push_back(parent);
+            scheduler.wake_signaled_guest(creator, Signal::SIGCHLD);
+            assert!(
+                scheduler.blocked.signaled_background.contains(&creator),
+                "{case}"
+            );
+
+            // The first empty pass starts the watchdog.
+            assert!(
+                scheduler.step2_release_signaled_background().is_err(),
+                "{case}"
+            );
+            assert_eq!(scheduler.signaled_background_since, Some(start), "{case}");
+            assert!(scheduler.signaled_background_refusal.is_none(), "{case}");
+            let late = limit + Duration::from_secs(1);
+            scheduler.test_host_now = Some(start + late);
+
+            // Expired: the pass is still refused, the arm and the pool entry
+            // stay, and nothing is requeued for a later harvest.
+            for _ in 0..2 {
+                assert!(
+                    scheduler.step2_release_signaled_background().is_err(),
+                    "{case}"
+                );
+                assert!(
+                    scheduler.blocked.signaled_background.contains(&creator),
+                    "{case}"
+                );
+                assert_eq!(
+                    scheduler.blocked.rt_sigsuspend_blockers.get(&creator),
+                    Some(&op),
+                    "{case}"
+                );
+                assert!(!scheduler.run_queue.contains_tid(creator), "{case}");
+            }
+            // The typed refusal names the limit and the thread, and the
+            // scheduler loop ends the run with it rather than scheduling on.
+            let refusal = scheduler
+                .signaled_background_refusal
+                .take()
+                .expect("an expired barrier records a typed refusal");
+            assert_eq!(refusal.kind, kind, "{case}");
+            assert_eq!(refusal.unposted, vec![creator], "{case}");
+            assert_eq!(refusal.limit, limit, "{case}");
+            assert_eq!(refusal.waited, late, "{case}");
+            assert!(refusal.waited >= refusal.limit, "{case}");
+            let counted = match kind {
+                ReleaseValveKind::Sleep => late,
+                ReleaseValveKind::Backstop => Duration::ZERO,
+            };
+            assert_eq!(refusal.counted, vec![(creator, counted)], "{case}");
+            let counts = match kind {
+                ReleaseValveKind::Sleep => ReleaseValveRefusals {
+                    sleep: 1,
+                    backstop: 0,
+                },
+                ReleaseValveKind::Backstop => ReleaseValveRefusals {
+                    sleep: 0,
+                    backstop: 1,
+                },
+            };
+            assert_eq!(refusal.refusals, counts, "{case}");
+            let message = refusal.to_string();
+            assert!(
+                message.starts_with(&format!(
+                    "hermit refused to continue the run ({})",
+                    kind.name()
+                )),
+                "{case}: {message}"
+            );
+            // A whole pass is refused as well, so step2c cannot harvest the
+            // thread, and the run's one refusal stays counted once.
+            let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+            assert!(
+                scheduler.step2_process_blocked(&global_time).is_err(),
+                "{case}"
+            );
+            assert!(!scheduler.run_queue.contains_tid(creator), "{case}");
+            assert!(scheduler.signaled_background_refusal.is_some(), "{case}");
+            assert_eq!(scheduler.release_valve_refusals, counts, "{case}");
         }
-        // The typed refusal names the thread, and the scheduler loop ends the
-        // run with it rather than scheduling on.
-        let refusal = scheduler
-            .signaled_background_refusal
-            .take()
-            .expect("an expired barrier records a typed refusal");
-        assert_eq!(refusal.unposted, vec![creator]);
-        assert!(refusal.waited >= Scheduler::SIGNALED_BACKGROUND_VALVE);
-        assert!(
-            refusal
-                .to_string()
-                .starts_with("hermit refused to continue the run")
-        );
-        // A whole pass is refused as well, so step2c cannot harvest the thread.
-        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
-        assert!(scheduler.step2_process_blocked(&global_time).is_err());
-        assert!(!scheduler.run_queue.contains_tid(creator));
-        assert!(scheduler.signaled_background_refusal.is_some());
     }
 
     /// Armed threads are released together, only once every one has posted,
@@ -48596,6 +54994,601 @@ mod test {
             assert!(scheduler.blocked.rt_sigsuspend_blockers.is_empty());
             assert!(scheduler.blocked.out_of_scheduler_masks.is_empty());
         }
+    }
+
+    /// A scheduler whose creator thread (101) sleeps in an `rt_sigsuspend`
+    /// outside the run queue and is armed for the release barrier by a
+    /// `SIGCHLD`, with the barrier's host clock injected at the returned
+    /// instant. Where `host_reads` holds, the creator's host task state reads
+    /// as `state`; otherwise its threads are not host tasks (KVM).
+    fn armed_release_family(
+        state: char,
+        host_reads: bool,
+    ) -> (Scheduler, DetTid, ExternalOpId, std::time::Instant) {
+        let (mut scheduler, parent, creator, _child) = sigchld_family(libc::SIGCHLD);
+        scheduler.backend.host_task_reads_reach_guest_threads = host_reads;
+        scheduler.test_task_states.insert(creator, state);
+        let start = std::time::Instant::now();
+        scheduler.test_host_now = Some(start);
+        let op = ExternalOpId::new(creator, 1);
+        commit_out_of_scheduler_call(
+            &mut scheduler,
+            creator,
+            ResourceID::BlockingRtSigsuspend(op),
+            Some(0),
+        );
+        scheduler.runqueue_push_back(parent);
+        scheduler.wake_signaled_guest(creator, Signal::SIGCHLD);
+        assert!(scheduler.blocked.signaled_background.contains(&creator));
+        (scheduler, creator, op, start)
+    }
+
+    /// The counted sleep the release barrier holds for `thread`.
+    fn release_counted(scheduler: &Scheduler, thread: DetTid) -> Option<Duration> {
+        scheduler
+            .release_member_sleep
+            .get(&thread)
+            .map(|member| member.counted)
+    }
+
+    /// The release barrier samples an armed thread on the first pass that
+    /// finds it unposted, at that pass's time, so a 31-second gap before the
+    /// next pass is counted: a thread seen asleep, or on a backend whose
+    /// threads are not host tasks (KVM, `NoHostRead`), reaches the 30-second
+    /// default sleep limit then, as the barrier's 30 seconds of wall time did
+    /// before. On such a backend no host task state is read at all: the preset
+    /// `t`, which would not count, is never consulted.
+    #[test]
+    fn the_release_barrier_counts_the_first_interval_from_its_first_pass() {
+        for (state, host_reads) in [('S', true), ('t', false)] {
+            let case = format!("state {state}, host reads {host_reads}");
+            let (mut scheduler, creator, op, start) = armed_release_family(state, host_reads);
+            let reads_before = scheduler
+                .test_task_state_reads
+                .load(std::sync::atomic::Ordering::Relaxed);
+            assert!(
+                scheduler.step2_release_signaled_background().is_err(),
+                "{case}"
+            );
+            assert_eq!(
+                release_counted(&scheduler, creator),
+                Some(Duration::ZERO),
+                "{case}"
+            );
+            assert!(scheduler.signaled_background_refusal.is_none(), "{case}");
+
+            scheduler.test_host_now = Some(start + Duration::from_secs(31));
+            assert!(
+                scheduler.step2_release_signaled_background().is_err(),
+                "{case}"
+            );
+            let refusal = scheduler
+                .signaled_background_refusal
+                .clone()
+                .expect("31 seconds counted from the first pass reach the sleep limit");
+            assert_eq!(refusal.kind, ReleaseValveKind::Sleep, "{case}");
+            assert_eq!(
+                refusal.counted,
+                vec![(creator, Duration::from_secs(31))],
+                "{case}"
+            );
+            assert!(
+                scheduler.blocked.signaled_background.contains(&creator),
+                "{case}"
+            );
+            assert_eq!(
+                scheduler.blocked.rt_sigsuspend_blockers.get(&creator),
+                Some(&op),
+                "{case}"
+            );
+            // The barrier's own reads: one per sample where the threads are
+            // host tasks, and none where they are not.
+            let reads = scheduler
+                .test_task_state_reads
+                .load(std::sync::atomic::Ordering::Relaxed)
+                - reads_before;
+            if host_reads {
+                assert_eq!(reads, 2, "{case}");
+            } else {
+                assert_eq!(
+                    reads, 0,
+                    "{case}: a backend without host task reads read a state"
+                );
+            }
+        }
+    }
+
+    /// How the release barrier counts sampled sleep between samples: an
+    /// interval counts unless both of its ends show the thread runnable or
+    /// stopped, a state that cannot be read counts and ends no arm, a pass
+    /// within 100ms of the last sample takes none, and a sparse gap is one
+    /// interval classified by its two ends.
+    #[test]
+    fn the_release_barrier_counts_sampled_sleep_between_its_samples() {
+        let second = Duration::from_secs(1);
+        // Each row: the states read at 0, 1 and 2 seconds, and the counted
+        // sleep after each later sample.
+        let rows: [(&str, [char; 3], [Duration; 2]); 4] = [
+            ("S t S", ['S', 't', 'S'], [second, 2 * second]),
+            ("t S", ['t', 't', 'S'], [Duration::ZERO, second]),
+            ("R t", ['R', 't', 'T'], [Duration::ZERO, Duration::ZERO]),
+            ("D R", ['D', 'R', 'R'], [second, second]),
+        ];
+        for (case, states, counted) in rows {
+            let (mut scheduler, creator, _op, start) = armed_release_family(states[0], true);
+            assert!(scheduler.step2_release_signaled_background().is_err());
+            for (at, (state, expected)) in states[1..].iter().zip(counted).enumerate() {
+                scheduler.test_task_states.insert(creator, *state);
+                scheduler.test_host_now = Some(start + (at as u32 + 1) * second);
+                assert!(
+                    scheduler.step2_release_signaled_background().is_err(),
+                    "{case}"
+                );
+                assert_eq!(
+                    release_counted(&scheduler, creator),
+                    Some(expected),
+                    "{case} at {}s",
+                    at + 1
+                );
+            }
+            assert!(scheduler.signaled_background_refusal.is_none(), "{case}");
+        }
+
+        // A state that cannot be read counts as sleep, and the arm and the
+        // pool entry stay.
+        let (mut scheduler, creator, op, start) = armed_release_family('t', true);
+        scheduler.test_task_state_errors.insert(creator);
+        assert!(scheduler.step2_release_signaled_background().is_err());
+        scheduler.test_host_now = Some(start + second);
+        assert!(scheduler.step2_release_signaled_background().is_err());
+        assert_eq!(release_counted(&scheduler, creator), Some(second));
+        assert!(scheduler.blocked.signaled_background.contains(&creator));
+        assert_eq!(
+            scheduler.blocked.rt_sigsuspend_blockers.get(&creator),
+            Some(&op)
+        );
+        assert!(!scheduler.run_queue.contains_tid(creator));
+
+        // A pass within 100ms of the last sample takes none; the next sample,
+        // five seconds on, classifies the whole gap by its two ends.
+        let (mut scheduler, creator, _op, start) = armed_release_family('S', true);
+        assert!(scheduler.step2_release_signaled_background().is_err());
+        scheduler.test_task_states.insert(creator, 't');
+        scheduler.test_host_now = Some(start + Duration::from_millis(50));
+        assert!(scheduler.step2_release_signaled_background().is_err());
+        let member = scheduler.release_member_sleep[&creator];
+        assert_eq!(member.last_at, start);
+        assert_eq!(member.last, ReleaseSample::Sleeping);
+        scheduler.test_host_now = Some(start + 5 * second);
+        assert!(scheduler.step2_release_signaled_background().is_err());
+        assert_eq!(release_counted(&scheduler, creator), Some(5 * second));
+        assert_eq!(
+            scheduler.release_member_sleep[&creator].last,
+            ReleaseSample::Stopped
+        );
+    }
+
+    /// When both limits are reached on one pass the backstop refuses, its
+    /// counter alone increments, and the refusal states the counted sleep of
+    /// every unposted thread.
+    #[test]
+    fn both_release_limits_on_one_pass_refuse_as_the_backstop() {
+        let (mut scheduler, creator, _op, start) = armed_release_family('S', true);
+        scheduler.release_barrier_backstop = Duration::from_secs(31);
+        assert!(scheduler.step2_release_signaled_background().is_err());
+        scheduler.test_host_now = Some(start + Duration::from_secs(31));
+        assert!(scheduler.step2_release_signaled_background().is_err());
+        let refusal = scheduler
+            .signaled_background_refusal
+            .take()
+            .expect("both limits reached");
+        assert_eq!(refusal.kind, ReleaseValveKind::Backstop);
+        assert_eq!(refusal.limit, Duration::from_secs(31));
+        assert_eq!(refusal.counted, vec![(creator, Duration::from_secs(31))]);
+        assert_eq!(
+            refusal.refusals,
+            ReleaseValveRefusals {
+                sleep: 0,
+                backstop: 1
+            }
+        );
+        let message = refusal.to_string();
+        assert!(
+            message.starts_with("hermit refused to continue the run (extio-valve-backstop)")
+                && message.contains(&format!(
+                    "counted sleep by thread: {} 31s",
+                    creator.as_raw()
+                ))
+                && message.contains("extio-valve-sleep 0, extio-valve-backstop 1"),
+            "{message}"
+        );
+    }
+
+    /// The release of the armed set ends a thread's accounting and the
+    /// barrier's backstop epoch: the same thread armed again starts both
+    /// afresh, from the pass that finds it unposted.
+    #[test]
+    fn a_rearmed_thread_starts_its_release_accounting_again() {
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        let (mut scheduler, creator, _op, start) = armed_release_family('S', true);
+        assert!(scheduler.step2_release_signaled_background().is_err());
+        scheduler.test_host_now = Some(start + Duration::from_secs(10));
+        assert!(scheduler.step2_release_signaled_background().is_err());
+        assert_eq!(
+            release_counted(&scheduler, creator),
+            Some(Duration::from_secs(10))
+        );
+        post_inbound_signal(&mut scheduler, creator, libc::SIGCHLD, &global_time);
+        assert!(scheduler.step2_release_signaled_background().is_ok());
+        assert!(scheduler.release_member_sleep.is_empty());
+        assert!(scheduler.signaled_background_since.is_none());
+
+        // It leaves the run queue to run its continuation, and sleeps in
+        // another rt_sigsuspend, which a SIGUSR1 arms.
+        assert_eq!(
+            scheduler.run_queue.tentative_pop_tid(creator),
+            Some(creator)
+        );
+        assert_eq!(scheduler.run_queue.commit_tentative_pop(), creator);
+        commit_out_of_scheduler_call(
+            &mut scheduler,
+            creator,
+            ResourceID::BlockingRtSigsuspend(ExternalOpId::new(creator, 2)),
+            Some(0),
+        );
+        scheduler.wake_signaled_guest(creator, Signal::SIGUSR1);
+        assert!(scheduler.blocked.signaled_background.contains(&creator));
+        let again = start + Duration::from_secs(20);
+        scheduler.test_host_now = Some(again);
+        assert!(scheduler.step2_release_signaled_background().is_err());
+        assert_eq!(scheduler.signaled_background_since, Some(again));
+        let member = scheduler.release_member_sleep[&creator];
+        assert_eq!(member.counted, Duration::ZERO);
+        assert_eq!(member.last_at, again);
+    }
+
+    /// A thread that posts keeps its arm, and its counted sleep stops there,
+    /// but its posting never restarts the barrier's backstop: the armed set
+    /// waits for its last member from the first pass's time. Here the creator
+    /// is seen asleep for two seconds and posts; forty seconds later its count
+    /// is still two seconds (counted on, it would have passed the 30-second
+    /// sleep limit), and the backstop refuses 601 seconds after the first pass,
+    /// naming the sibling, which is held in a stop and counts no sleep.
+    #[test]
+    fn a_posting_member_neither_counts_on_nor_restarts_the_backstop() {
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        let (mut scheduler, parent, creator, _child) = sigchld_family(libc::SIGCHLD);
+        let sibling = DetTid::from_raw(102);
+        scheduler.thread_tree.add_child(parent, sibling, false);
+        register_known_thread(&mut scheduler, sibling);
+        scheduler.backend.host_task_reads_reach_guest_threads = true;
+        scheduler.test_task_states.insert(creator, 'S');
+        scheduler.test_task_states.insert(sibling, 't');
+        let start = std::time::Instant::now();
+        scheduler.test_host_now = Some(start);
+        for thread in [creator, sibling] {
+            commit_out_of_scheduler_call(
+                &mut scheduler,
+                thread,
+                ResourceID::BlockingRtSigsuspend(ExternalOpId::new(thread, 1)),
+                Some(0),
+            );
+            scheduler.wake_signaled_guest(thread, Signal::SIGUSR1);
+        }
+        scheduler.runqueue_push_back(parent);
+        assert!(scheduler.step2_release_signaled_background().is_err());
+        assert_eq!(scheduler.signaled_background_since, Some(start));
+        scheduler.test_host_now = Some(start + Duration::from_secs(2));
+        assert!(scheduler.step2_release_signaled_background().is_err());
+        assert_eq!(
+            release_counted(&scheduler, creator),
+            Some(Duration::from_secs(2))
+        );
+
+        post_inbound_signal(&mut scheduler, creator, libc::SIGUSR1, &global_time);
+        scheduler.test_host_now = Some(start + Duration::from_secs(40));
+        assert!(scheduler.step2_release_signaled_background().is_err());
+        assert!(scheduler.signaled_background_refusal.is_none());
+        assert_eq!(scheduler.signaled_background_since, Some(start));
+        assert_eq!(
+            release_counted(&scheduler, creator),
+            Some(Duration::from_secs(2))
+        );
+        assert!(scheduler.blocked.signaled_background.contains(&creator));
+        assert!(!scheduler.run_queue.contains_tid(creator));
+
+        scheduler.test_host_now = Some(start + Duration::from_secs(601));
+        assert!(scheduler.step2_release_signaled_background().is_err());
+        let refusal = scheduler
+            .signaled_background_refusal
+            .take()
+            .expect("the backstop runs from the first pass");
+        assert_eq!(refusal.kind, ReleaseValveKind::Backstop);
+        assert_eq!(refusal.waited, Duration::from_secs(601));
+        assert_eq!(refusal.unposted, vec![sibling]);
+        assert_eq!(refusal.counted, vec![(sibling, Duration::ZERO)]);
+        assert!(scheduler.blocked.signaled_background.contains(&creator));
+        assert!(scheduler.blocked.signaled_background.contains(&sibling));
+    }
+
+    /// A posted thread keeps its arm until the whole armed set is ready: with
+    /// the creator posted and its sibling unposted and unreadable, both arms
+    /// stay, neither thread is admitted, and the sibling's failed reads only
+    /// count. Once the sibling posts, both are released together, in the
+    /// barrier's fixed `DetTid` order.
+    #[test]
+    fn a_posted_member_keeps_its_arm_until_the_whole_armed_set_is_ready() {
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        let (mut scheduler, parent, creator, _child) = sigchld_family(libc::SIGCHLD);
+        let sibling = DetTid::from_raw(102);
+        scheduler.thread_tree.add_child(parent, sibling, false);
+        register_known_thread(&mut scheduler, sibling);
+        scheduler.backend.host_task_reads_reach_guest_threads = true;
+        scheduler.test_task_state_errors.insert(sibling);
+        let start = std::time::Instant::now();
+        scheduler.test_host_now = Some(start);
+        commit_out_of_scheduler_call(
+            &mut scheduler,
+            creator,
+            ResourceID::BlockingRtSigsuspend(ExternalOpId::new(creator, 1)),
+            Some(0),
+        );
+        commit_out_of_scheduler_call(
+            &mut scheduler,
+            sibling,
+            ResourceID::BlockingExternalIO(ExternalOpId::new(sibling, 1)),
+            Some(0),
+        );
+        for thread in [sibling, creator] {
+            scheduler.wake_signaled_guest(thread, Signal::SIGUSR1);
+        }
+        assert_eq!(scheduler.blocked.signaled_background.len(), 2);
+        post_inbound_signal(&mut scheduler, creator, libc::SIGUSR1, &global_time);
+        for at in [0, 1] {
+            scheduler.test_host_now = Some(start + Duration::from_secs(at));
+            assert!(scheduler.step2_release_signaled_background().is_err());
+            for thread in [creator, sibling] {
+                assert!(scheduler.blocked.signaled_background.contains(&thread));
+                assert!(!scheduler.run_queue.contains_tid(thread));
+            }
+        }
+        assert_eq!(
+            release_counted(&scheduler, sibling),
+            Some(Duration::from_secs(1))
+        );
+        assert!(release_counted(&scheduler, creator).is_none());
+        assert!(scheduler.signaled_background_refusal.is_none());
+
+        post_inbound_signal(&mut scheduler, sibling, libc::SIGUSR1, &global_time);
+        assert!(scheduler.step2_release_signaled_background().is_ok());
+        assert!(scheduler.blocked.signaled_background.is_empty());
+        assert!(scheduler.release_member_sleep.is_empty());
+        assert_eq!(scheduler.run_queue.tentative_pop_next(), Some(sibling));
+        assert_eq!(scheduler.run_queue.commit_tentative_pop(), sibling);
+        assert_eq!(scheduler.run_queue.tentative_pop_next(), Some(creator));
+        assert_eq!(scheduler.run_queue.commit_tentative_pop(), creator);
+    }
+
+    /// A thread's release-barrier accounting never outlives its arm. An armed
+    /// thread that exits loses both at once, in the cleanup every killed
+    /// thread gets (`remove_blocking_entries`); one the barrier finds no
+    /// longer registered loses both on that pass (its departure test). The
+    /// thread still armed keeps its arm and its count.
+    #[test]
+    fn a_departing_thread_takes_its_release_accounting_with_it() {
+        let second = Duration::from_secs(1);
+        for exits in [true, false] {
+            let case = if exits { "exits" } else { "unregistered" };
+            let (mut scheduler, parent, creator, child) = sigchld_family(libc::SIGCHLD);
+            scheduler.backend.host_task_reads_reach_guest_threads = true;
+            let start = std::time::Instant::now();
+            scheduler.test_host_now = Some(start);
+            commit_out_of_scheduler_call(
+                &mut scheduler,
+                creator,
+                ResourceID::BlockingRtSigsuspend(ExternalOpId::new(creator, 1)),
+                Some(0),
+            );
+            commit_out_of_scheduler_call(
+                &mut scheduler,
+                child,
+                ResourceID::BlockingExternalIO(ExternalOpId::new(child, 1)),
+                Some(0),
+            );
+            scheduler.runqueue_push_back(parent);
+            for thread in [creator, child] {
+                scheduler.test_task_states.insert(thread, 'S');
+                scheduler.wake_signaled_guest(thread, Signal::SIGUSR1);
+            }
+            assert_eq!(scheduler.blocked.signaled_background.len(), 2, "{case}");
+            assert!(
+                scheduler.step2_release_signaled_background().is_err(),
+                "{case}"
+            );
+            scheduler.test_host_now = Some(start + second);
+            assert!(
+                scheduler.step2_release_signaled_background().is_err(),
+                "{case}"
+            );
+            for thread in [creator, child] {
+                assert_eq!(release_counted(&scheduler, thread), Some(second), "{case}");
+            }
+
+            if exits {
+                scheduler.logically_kill_thread(&child, &child, MmId::initial(child));
+                assert!(
+                    !scheduler.blocked.signaled_background.contains(&child),
+                    "{case}"
+                );
+                assert_eq!(release_counted(&scheduler, child), None, "{case}");
+            } else {
+                scheduler.next_turns.remove(&child);
+                assert_eq!(release_counted(&scheduler, child), Some(second), "{case}");
+            }
+            scheduler.test_host_now = Some(start + second + Duration::from_millis(50));
+            assert!(
+                scheduler.step2_release_signaled_background().is_err(),
+                "{case}"
+            );
+            assert!(
+                !scheduler.blocked.signaled_background.contains(&child),
+                "{case}"
+            );
+            assert_eq!(release_counted(&scheduler, child), None, "{case}");
+            assert!(
+                scheduler.blocked.signaled_background.contains(&creator),
+                "{case}"
+            );
+            assert_eq!(release_counted(&scheduler, creator), Some(second), "{case}");
+            assert!(scheduler.signaled_background_refusal.is_none(), "{case}");
+        }
+    }
+
+    /// A thread already in a stop when the barrier first samples it counts no
+    /// sleep, however late that first sample comes and however sparse the
+    /// samples after it, so only the backstop refuses it; a thread first seen
+    /// asleep counts the whole sparse interval to its next sample, and the
+    /// sleep limit refuses it. The first pass comes 5 s after the arm and the
+    /// later ones 1.5 s apart, each gap longer than the 1 s sleep limit, with
+    /// a 10 s backstop: the limits of the guest backstop test. There Hermit
+    /// sends the physical signal before it arms the thread, so the first
+    /// sample shows the thread runnable or stopped, as in the first case.
+    #[test]
+    fn a_late_and_sparse_first_sample_of_a_stopped_thread_counts_no_sleep() {
+        let gap = Duration::from_millis(1500);
+        // Each case: the first sample's state, the refusal's kind, the
+        // thread's counted sleep, and the pass after the first that refuses.
+        let cases = [
+            ('t', ReleaseValveKind::Backstop, Duration::ZERO, 7),
+            ('S', ReleaseValveKind::Sleep, gap, 1),
+        ];
+        for (first, kind, counted, refusing_pass) in cases {
+            let case = format!("first sample {first}");
+            let (mut scheduler, creator, op, armed_at) = armed_release_family(first, true);
+            scheduler.release_barrier_sleep_limit = Duration::from_secs(1);
+            scheduler.release_barrier_backstop = Duration::from_secs(10);
+            let first_pass = armed_at + Duration::from_secs(5);
+            scheduler.test_host_now = Some(first_pass);
+            assert!(
+                scheduler.step2_release_signaled_background().is_err(),
+                "{case}"
+            );
+            assert_eq!(
+                scheduler.signaled_background_since,
+                Some(first_pass),
+                "{case}"
+            );
+            assert_eq!(
+                release_counted(&scheduler, creator),
+                Some(Duration::ZERO),
+                "{case}"
+            );
+            scheduler.test_task_states.insert(creator, 't');
+            let mut at = first_pass;
+            for pass in 1..=refusing_pass {
+                assert!(
+                    scheduler.signaled_background_refusal.is_none(),
+                    "{case}: refused before pass {pass}"
+                );
+                at += gap;
+                scheduler.test_host_now = Some(at);
+                assert!(
+                    scheduler.step2_release_signaled_background().is_err(),
+                    "{case}"
+                );
+                assert_eq!(
+                    scheduler.release_member_sleep[&creator].last_at, at,
+                    "{case}: pass {pass} took no sample"
+                );
+            }
+            let refusal = scheduler
+                .signaled_background_refusal
+                .take()
+                .expect("a limit is reached on the last pass");
+            assert_eq!(refusal.kind, kind, "{case}");
+            assert_eq!(refusal.waited, at - first_pass, "{case}");
+            assert_eq!(refusal.counted, vec![(creator, counted)], "{case}");
+            let counts = match kind {
+                ReleaseValveKind::Sleep => ReleaseValveRefusals {
+                    sleep: 1,
+                    backstop: 0,
+                },
+                ReleaseValveKind::Backstop => ReleaseValveRefusals {
+                    sleep: 0,
+                    backstop: 1,
+                },
+            };
+            assert_eq!(refusal.refusals, counts, "{case}");
+            assert!(
+                scheduler.blocked.signaled_background.contains(&creator),
+                "{case}"
+            );
+            assert_eq!(
+                scheduler.blocked.rt_sigsuspend_blockers.get(&creator),
+                Some(&op),
+                "{case}"
+            );
+            assert!(!scheduler.run_queue.contains_tid(creator), "{case}");
+        }
+    }
+
+    /// While a test holds the release barrier's epoch gate (the race probe
+    /// `release_barrier_epoch`, here its unit-test stand-in), passes that
+    /// find the armed thread unposted start no epoch, take no sample and read
+    /// no task state, however long it is held: here 20 seconds, twice the
+    /// 10 s backstop, with no refusal. The epoch starts on the first pass
+    /// after the gate opens, so the backstop refuses 10 seconds after that
+    /// pass, not after the arm.
+    #[test]
+    fn the_release_barrier_epoch_starts_only_when_its_gate_opens() {
+        let (mut scheduler, creator, op, armed_at) = armed_release_family('t', true);
+        scheduler.release_barrier_sleep_limit = Duration::from_secs(1);
+        scheduler.release_barrier_backstop = Duration::from_secs(10);
+        scheduler.test_epoch_gate_shut = true;
+        let reads = |scheduler: &Scheduler| {
+            scheduler
+                .test_task_state_reads
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let reads_before = reads(&scheduler);
+        for at in [0, 5, 11, 20] {
+            scheduler.test_host_now = Some(armed_at + Duration::from_secs(at));
+            assert!(
+                scheduler.step2_release_signaled_background().is_err(),
+                "at {at}s"
+            );
+            assert_eq!(scheduler.signaled_background_since, None, "at {at}s");
+            assert!(scheduler.release_member_sleep.is_empty(), "at {at}s");
+            assert!(scheduler.signaled_background_refusal.is_none(), "at {at}s");
+            assert!(
+                scheduler.blocked.signaled_background.contains(&creator),
+                "at {at}s"
+            );
+            assert!(!scheduler.run_queue.contains_tid(creator), "at {at}s");
+        }
+        assert_eq!(reads(&scheduler), reads_before, "a shut gate read a state");
+
+        let opened = armed_at + Duration::from_secs(20);
+        scheduler.test_epoch_gate_shut = false;
+        assert!(scheduler.step2_release_signaled_background().is_err());
+        assert_eq!(scheduler.signaled_background_since, Some(opened));
+        assert_eq!(release_counted(&scheduler, creator), Some(Duration::ZERO));
+        scheduler.test_host_now = Some(opened + Duration::from_secs(9));
+        assert!(scheduler.step2_release_signaled_background().is_err());
+        assert!(scheduler.signaled_background_refusal.is_none());
+        scheduler.test_host_now = Some(opened + Duration::from_secs(10));
+        assert!(scheduler.step2_release_signaled_background().is_err());
+        let refusal = scheduler
+            .signaled_background_refusal
+            .take()
+            .expect("the backstop runs from the first pass after the gate opens");
+        assert_eq!(refusal.kind, ReleaseValveKind::Backstop);
+        assert_eq!(refusal.waited, Duration::from_secs(10));
+        assert_eq!(refusal.counted, vec![(creator, Duration::ZERO)]);
+        assert_eq!(
+            scheduler.blocked.rt_sigsuspend_blockers.get(&creator),
+            Some(&op)
+        );
     }
 
     /// A signal that does not wake a background call at a known point arms
@@ -49107,7 +56100,13 @@ mod test {
         );
         assert!(
             scheduler
-                .block_for_one_resource(creator, &inbound, &Permission::W, None, None, &Ivar::new())
+                .block_for_one_resource(
+                    creator,
+                    &inbound,
+                    &Permission::W,
+                    BlockingRequest::new(None, None),
+                    &Ivar::new()
+                )
                 .is_err()
         );
         assert!(scheduler.blocked.sigchld_deferred.contains(&creator));
@@ -49392,6 +56391,7 @@ mod test {
             Some(period),
             period,
             Signal::SIGUSR1.into(),
+            None,
         );
         let (at, event) = scheduler
             .blocked
@@ -49655,7 +56655,13 @@ mod test {
         assert_eq!(scheduler.run_queue.tentative_pop_tid(parent), Some(parent));
         assert!(
             scheduler
-                .block_for_one_resource(parent, &inbound, &Permission::W, None, None, &Ivar::new())
+                .block_for_one_resource(
+                    parent,
+                    &inbound,
+                    &Permission::W,
+                    BlockingRequest::new(None, None),
+                    &Ivar::new()
+                )
                 .is_err()
         );
         assert!(scheduler.blocked.sigchld_deferred.contains(&parent));
@@ -49675,7 +56681,14 @@ mod test {
             let runnable = DetTid::from_raw(101);
             register_known_thread(&mut scheduler, runnable);
             scheduler.runqueue_push_back(runnable);
-            scheduler.sleep_futex_waiter(&target, futex, None, u32::MAX, Some(signal_watch(usr1)));
+            scheduler.sleep_futex_waiter(
+                &target,
+                futex,
+                None,
+                u32::MAX,
+                Some(signal_watch(usr1)),
+                None,
+            );
             scheduler
                 .test_kernel_signal_states
                 .insert(target, signal_state(usr1, 0));
@@ -49713,9 +56726,8 @@ mod test {
                         mm: MmId::initial(child),
                     },
                     &Permission::RW,
-                    None,
-                    None,
-                    &Ivar::new(),
+                    BlockingRequest::new(None, None),
+                    &Ivar::new()
                 )
                 .is_ok()
         );
@@ -49906,6 +56918,93 @@ mod test {
             .and_then(Result::ok)
             .expect("the target should hold its signal interruption request");
         assert_eq!(resources.resources.len(), 1);
+        assert!(
+            resources
+                .resources
+                .contains_key(&ResourceID::InternalIOPolling)
+        );
+    }
+
+    /// dh-ng607m: an EINTR-class poll carrying the Interruptible wake
+    /// contract is woken by a cross-task signal on the Detcore-owned retry
+    /// route (backend owns delivery, no restart errno reaches it: KVM
+    /// today), preserving the contract and its EINTR marker through the
+    /// WaitidSignals rewrite. The same request on the default
+    /// kernel-delivery route (ptrace) takes no scheduler hint, and an
+    /// EINTR poll with no contract never does (the test above).
+    #[test]
+    fn interruptible_poll_wakes_only_on_the_detcore_owned_retry_route() {
+        use crate::resources::SignalWakeContract;
+
+        let interruptible_poll = |scheduler: &mut Scheduler| {
+            let target = DetTid::from_raw(100);
+            register_known_thread(scheduler, target);
+            let mut polling = Resources::new(target);
+            polling.insert(ResourceID::InternalIOPolling, Permission::W);
+            polling.set_signal_interrupt_errno(Errno::EINTR);
+            polling.set_signal_wake_contract(SignalWakeContract::Interruptible);
+            polling.fyi("poll");
+            scheduler.next_turns.get_mut(&target).unwrap().req = Ivar::full(Ok(polling));
+            scheduler.runqueue_push_back(target);
+            target
+        };
+
+        // The Detcore-owned retry route, on the real KVM capability row
+        // (which inherits `supports_parked_write_signal_interruption` from
+        // PTRACE): the wake is recorded and drained.
+        let config = Config::default().with_backend(|backend| {
+            *backend = reverie::BackendCapabilities::KVM;
+        });
+        let mut scheduler = Scheduler::new(&config);
+        let target = interruptible_poll(&mut scheduler);
+        scheduler.notify_signal_pending(target, SigWrapper::from(Signal::SIGUSR1));
+        scheduler.drain_pending_cross_task_signals();
+        assert!(scheduler.run_queue.contains_tid(target));
+        assert_eq!(
+            scheduler.inbound_signals(target),
+            vec![SigWrapper::from(Signal::SIGUSR1)],
+            "the interruptible poll must be woken with the signal identity"
+        );
+        let resources = scheduler
+            .next_turns
+            .get(&target)
+            .and_then(|next_turn| next_turn.req.try_read())
+            .and_then(Result::ok)
+            .expect("the target should hold its signal interruption request");
+        assert_eq!(resources.resources.len(), 1);
+        assert!(
+            resources
+                .resources
+                .contains_key(&ResourceID::WaitidSignals(vec![SigWrapper::from(
+                    Signal::SIGUSR1
+                )]))
+        );
+        assert_eq!(
+            resources.signal_interrupt_errno(),
+            Some(Errno::EINTR.into_raw()),
+            "the rewrite must not forge the restartable ERESTARTSYS marker"
+        );
+        assert_eq!(
+            resources.signal_wake_contract(),
+            Some(SignalWakeContract::Interruptible),
+            "the wake contract must survive the rewrite"
+        );
+
+        // The kernel-delivery route (ptrace caps by default): no hint.
+        let mut scheduler = Scheduler::new(&Config::default());
+        let target = interruptible_poll(&mut scheduler);
+        scheduler.notify_signal_pending(target, SigWrapper::from(Signal::SIGUSR1));
+        scheduler.drain_pending_cross_task_signals();
+        assert!(
+            scheduler.inbound_signals(target).is_empty(),
+            "ptrace behavior is preserved: its probes observe the signal"
+        );
+        let resources = scheduler
+            .next_turns
+            .get(&target)
+            .and_then(|next_turn| next_turn.req.try_read())
+            .and_then(Result::ok)
+            .expect("the target should retain its polling request");
         assert!(
             resources
                 .resources
@@ -50621,9 +57720,8 @@ mod test {
                     target,
                     resources.resources.keys().next().unwrap(),
                     &Permission::W,
-                    resources.signal_interrupt_errno(),
-                    None,
-                    &Ivar::new(),
+                    BlockingRequest::new(resources.signal_interrupt_errno(), None),
+                    &Ivar::new()
                 )
                 .is_ok()
         );
@@ -50930,7 +58028,7 @@ mod test {
                 scheduler.record_thread_mm(tid, mm);
             }
             scheduler.next_turns.get_mut(&dead).unwrap().child_tid_addr = address;
-            scheduler.sleep_futex_waiter(&joiner, futex, None, u32::MAX, None);
+            scheduler.sleep_futex_waiter(&joiner, futex, None, u32::MAX, None, None);
             if wake_first {
                 scheduler.wake_futex_child_cleartid(futex, dead);
                 scheduler.admit_to_run_queue(lower, AdmitIntent::Fixed(AdmitSide::Back));
@@ -50980,7 +58078,7 @@ mod test {
         scheduler.runqueue_push_back(anchor);
         scheduler.runqueue_push_back(dead);
         for waiter in waiters {
-            scheduler.sleep_futex_waiter(&waiter, futex, None, u32::MAX, None);
+            scheduler.sleep_futex_waiter(&waiter, futex, None, u32::MAX, None, None);
         }
         assert_eq!(scheduler.run_queue.tentative_pop_next(), Some(anchor));
         assert!(scheduler.consume_unreported_exit(dead));
@@ -51191,6 +58289,7 @@ mod test {
                 duration,
                 LogicalTime::ZERO,
                 Signal::SIGALRM,
+                None
             ),
             (LogicalTime::ZERO, LogicalTime::ZERO)
         );
@@ -51225,7 +58324,8 @@ mod test {
                 cancel_time,
                 LogicalTime::ZERO,
                 LogicalTime::ZERO,
-                Signal::SIGALRM
+                Signal::SIGALRM,
+                None
             ),
             (LogicalTime::from_nanos(150), LogicalTime::ZERO)
         );
@@ -51279,6 +58379,7 @@ mod test {
             LogicalTime::from_nanos(1_000),
             LogicalTime::ZERO,
             Signal::SIGALRM,
+            None,
         );
 
         assert!(scheduler.step2d_handle_empty_queue(&global_time).is_err());
@@ -51332,9 +58433,8 @@ mod test {
                     waiter,
                     &ResourceID::WaitPhysicalChild(child),
                     &Permission::W,
-                    None,
-                    None,
-                    &Ivar::new(),
+                    BlockingRequest::new(None, None),
+                    &Ivar::new()
                 )
                 .is_err()
         );
@@ -51393,6 +58493,37 @@ mod test {
         assert_eq!(
             scheduler.ready_child_wait(parent, normal_wait(ChildWaitSelector::Any)),
             Some(second)
+        );
+    }
+
+    /// A process's image serial goes when its terminal status is consumed,
+    /// with its parent entry (`consume_child_wait`): the map keeps no reaped
+    /// process's serial for a later process under the same pid to find, and
+    /// does not grow with every process a run reaps.
+    #[test]
+    fn consuming_a_childs_terminal_status_forgets_its_image() {
+        let mut scheduler = Scheduler::new(&Config::default());
+        let parent = DetPid::from_raw(100);
+        let child = DetPid::from_raw(200);
+        scheduler.thread_tree.add_child(parent, parent, true);
+        scheduler.thread_tree.add_child(parent, child, true);
+        let parent_image = scheduler.process_image_id(parent);
+        assert!(parent_image.is_some(), "the parent runs an image");
+        assert!(
+            scheduler.process_image_id(child).is_some(),
+            "the child runs an image"
+        );
+        scheduler.logically_exited_processes.insert(child);
+        assert!(scheduler.consume_child_wait(parent, child));
+        assert_eq!(
+            scheduler.process_image_id(child),
+            None,
+            "a reaped process has no image"
+        );
+        assert_eq!(
+            scheduler.process_image_id(parent),
+            parent_image,
+            "reaping a child leaves its parent's image alone"
         );
     }
 
@@ -52696,6 +59827,7 @@ mod test {
             Some(LogicalTime::MAX - LogicalTime::from_nanos(0)),
             LogicalTime::ZERO,
             Signal::SIGALRM.into(),
+            None,
         );
         assert_eq!(
             scheduler.blocked.timed_waiters.next_deadline(),
@@ -52741,6 +59873,7 @@ mod test {
             Some(LogicalTime::INDEFINITE),
             LogicalTime::ZERO,
             Signal::SIGALRM.into(),
+            None,
         );
 
         // Branch order sends this to the indefinite arm, because a timed waiter
@@ -52912,6 +60045,7 @@ mod test {
             LogicalTime::from_nanos(1_000),
             LogicalTime::ZERO,
             Signal::SIGALRM,
+            None,
         );
 
         assert!(scheduler.step2d_handle_empty_queue(&global_time).is_err());
@@ -53076,6 +60210,114 @@ mod test {
             parse_proc_status_signal_mask(status, "SigPnd"),
             Option::None
         );
+    }
+
+    /// The scheduler's mask read goes through the kept-descriptor
+    /// status cache: after one read the thread's status file is kept,
+    /// and a second read sees a mask changed in between, so no contents
+    /// are cached. A copy that bypasses the cache (opening the path
+    /// each call, as before the S2 patch) fails the kept assertion here
+    /// by name; a copy that cached contents would fail the freshness
+    /// assertion.
+    #[test]
+    fn a_scheduler_status_mask_read_keeps_its_status_file() {
+        std::thread::spawn(|| {
+            crate::syscalls::keep_status_files_open();
+            let pid = DetPid::from_raw(unsafe { libc::getpid() });
+            let tid = DetTid::from_raw(unsafe { libc::syscall(libc::SYS_gettid) } as i32);
+            let usr2 = 1u64 << (libc::SIGUSR2 - 1);
+            // SAFETY: sigset operations on a fresh set in this thread.
+            unsafe {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGUSR2);
+                libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+            }
+            let before = proc_status_signal_mask(pid, Some(tid), "SigBlk").unwrap();
+            assert_eq!(before & usr2, 0, "SIGUSR2 starts unblocked: {before:#x}");
+            assert!(
+                crate::syscalls::status_file_kept_for_test(
+                    reverie::Pid::from_raw(pid.as_raw()),
+                    reverie::Pid::from_raw(tid.as_raw()),
+                ),
+                "the mask read kept its status file"
+            );
+            // SAFETY: as above, on this thread's own mask.
+            unsafe {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGUSR2);
+                libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+            }
+            let after = proc_status_signal_mask(pid, Some(tid), "SigBlk").unwrap();
+            assert_eq!(
+                after & usr2,
+                usr2,
+                "the second read is fresh, not cached: {after:#x}"
+            );
+            crate::syscalls::forget_thread_status(reverie::Pid::from_raw(tid.as_raw()));
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// The scheduler mask reader answers for a task whose `Name:` line
+    /// is not UTF-8 (a leader that named itself with raw bytes), where
+    /// the base strict UTF-8 read returned no mask at all. The forked
+    /// child reports its rename over a pipe first, so the parent cannot
+    /// win a race and read the inherited ASCII name.
+    #[test]
+    fn a_scheduler_status_mask_read_answers_for_a_non_utf8_name() {
+        std::thread::spawn(|| {
+            crate::syscalls::keep_status_files_open();
+            let mut fds = [0; 2];
+            assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+            let child = unsafe { libc::fork() };
+            assert!(child >= 0);
+            if child == 0 {
+                let name = b"\xff\xfeprobe\0";
+                unsafe {
+                    let renamed =
+                        libc::prctl(libc::PR_SET_NAME, name.as_ptr() as libc::c_ulong, 0, 0, 0);
+                    let report: u8 = if renamed == 0 { b'R' } else { b'F' };
+                    let _ = libc::write(fds[1], &report as *const u8 as *const libc::c_void, 1);
+                    if renamed != 0 {
+                        libc::_exit(5);
+                    }
+                    loop {
+                        libc::pause();
+                    }
+                }
+            }
+            let mut report: u8 = 0;
+            let read = unsafe {
+                libc::close(fds[1]);
+                libc::read(fds[0], &mut report as *mut u8 as *mut libc::c_void, 1)
+            };
+            let child_pid = DetPid::from_raw(child);
+            let (by_thread, by_process) = if read == 1 && report == b'R' {
+                (
+                    proc_status_signal_mask(child_pid, Some(DetTid::from_raw(child)), "SigBlk"),
+                    proc_status_signal_mask(child_pid, None, "SigCgt"),
+                )
+            } else {
+                (None, None)
+            };
+            crate::syscalls::forget_thread_status(reverie::Pid::from_raw(child));
+            unsafe {
+                libc::kill(child, libc::SIGKILL);
+                libc::waitpid(child, std::ptr::null_mut(), 0);
+                libc::close(fds[0]);
+            }
+            assert!(
+                read == 1 && report == b'R',
+                "the forked child failed to rename itself"
+            );
+            assert!(by_thread.is_some(), "thread mask reads despite the name");
+            assert!(by_process.is_some(), "process mask reads despite the name");
+        })
+        .join()
+        .unwrap();
     }
 
     const SIGCHLD_BIT: u64 = 1 << (libc::SIGCHLD - 1);
@@ -53624,9 +60866,8 @@ mod test {
                         mm: MmId::initial(child),
                     },
                     &Permission::RW,
-                    Option::None,
-                    Option::None,
-                    &Ivar::new(),
+                    BlockingRequest::new(Option::None, Option::None),
+                    &Ivar::new()
                 )
                 .is_ok()
         );
@@ -53671,6 +60912,61 @@ mod test {
         assert_eq!(exit_signal(&tree, late_child), libc::SIGCHLD);
         assert_eq!(tree.notification_signal(late_child), Some(libc::SIGCHLD));
         assert_eq!(tree.notification_signal(DetPid::from_raw(999)), None);
+    }
+
+    /// Each process image of a run has its own serial (`process_image_id`): a
+    /// process gets one when it is created and a new one at each successful
+    /// exec, a new thread runs its process's image, and a pid used again names
+    /// a new image, not an old one.
+    #[test]
+    fn every_process_image_of_a_run_has_its_own_serial() {
+        let root = DetPid::from_raw(100);
+        let child = DetPid::from_raw(200);
+        let thread = DetPid::from_raw(201);
+        let mut tree = ThreadTree::default();
+        tree.add_child(root, root, true);
+        tree.add_child(root, child, true);
+        let first = tree
+            .process_image_id(child)
+            .expect("a new process runs an image");
+        assert_eq!(first.process, child);
+        assert_ne!(
+            tree.process_image_id(root),
+            Some(first),
+            "two processes, two images"
+        );
+        tree.add_child(child, thread, false);
+        assert_eq!(
+            tree.process_image_id(child),
+            Some(first),
+            "a new thread runs its process's image"
+        );
+        tree.record_successful_exec(child);
+        let second = tree
+            .process_image_id(child)
+            .expect("an exec'd process runs an image");
+        assert_eq!(second.process, child);
+        assert_ne!(second, first, "an exec starts a new image");
+        // Every exec, not only a process's first: two in a row leave three
+        // distinct images.
+        tree.record_successful_exec(child);
+        let third = tree
+            .process_image_id(child)
+            .expect("a twice-exec'd process runs an image");
+        assert_eq!(third.process, child);
+        assert!(
+            third != first && third != second,
+            "a second exec starts a new image too: {first:?} {second:?} {third:?}"
+        );
+        tree.add_child(root, child, true);
+        let reused = tree
+            .process_image_id(child)
+            .expect("a reused pid runs an image");
+        assert!(
+            reused != first && reused != second && reused != third,
+            "a reused pid names a new image: {first:?} {second:?} {third:?} {reused:?}"
+        );
+        assert_eq!(tree.process_image_id(DetPid::from_raw(999)), None);
     }
 
     /// The exit-notification classifier reads the effective notification
@@ -54637,7 +61933,7 @@ mod test {
         assert!(hb_reach(&mut scheduler, DetTid::from_raw(5), 43, 100));
     }
 
-    /// Through a whole turn (`block_for_one_resource`): an interrupted entry
+    /// Through a whole turn (`block_for_one_resource_with`): an interrupted entry
     /// whose posthook anchor is on its thread commits no turn and gets no
     /// response, so no guest code runs alongside the policy exit; one whose
     /// only anchor is another thread's spawn-ordinal anchor is an ordinary
@@ -55448,6 +62744,49 @@ mod test {
                 .published_process_cpu
                 .contains_key(&worker)
         );
+    }
+
+    /// A task's `stat` start is the start its registration recorded: a
+    /// process's file shows the task the number names, a thread's file the
+    /// thread's own; a thread's exec under its leader's number keeps the
+    /// leader's start (`de_thread`); and a number given out again has none
+    /// until its new registration records one.
+    #[test]
+    fn task_stat_facts_show_the_recorded_start() {
+        let mut scheduler = Scheduler::new(&Config::default());
+        let (leader, worker, child) = (
+            DetTid::from_raw(3),
+            DetTid::from_raw(4),
+            DetTid::from_raw(5),
+        );
+        let at = |ms: u64| LogicalTime::from_nanos(1_767_225_600_000_000_000 + ms * 1_000_000);
+        scheduler.thread_tree.add_child(leader, leader, true);
+        register_known_thread(&mut scheduler, leader);
+        assert_eq!(scheduler.task_stat_facts(leader, None).start, None);
+        scheduler.thread_tree.record_task_start(leader, at(0));
+        scheduler.thread_tree.add_child(leader, worker, false);
+        register_known_thread(&mut scheduler, worker);
+        scheduler.thread_tree.record_task_start(worker, at(30));
+        scheduler.thread_tree.add_child(worker, child, true);
+        register_known_thread(&mut scheduler, child);
+        scheduler.thread_tree.record_task_start(child, at(45));
+        assert_eq!(scheduler.task_stat_facts(leader, None).start, Some(at(0)));
+        assert_eq!(
+            scheduler.task_stat_facts(leader, Some(worker)).start,
+            Some(at(30))
+        );
+        assert_eq!(scheduler.task_stat_facts(worker, None).start, Some(at(30)));
+        assert_eq!(scheduler.task_stat_facts(child, None).start, Some(at(45)));
+        // The worker execs: it survives under the leader's number with the
+        // leader's start.
+        scheduler
+            .thread_tree
+            .transfer_exec_parent_death(worker, leader);
+        assert_eq!(scheduler.task_stat_facts(leader, None).start, Some(at(0)));
+        assert!(!scheduler.thread_tree.task_starts.contains_key(&worker));
+        // A number given out again keeps nothing of the old task's start.
+        scheduler.thread_tree.add_child(leader, child, true);
+        assert_eq!(scheduler.task_stat_facts(child, None).start, None);
     }
 
     /// A publication that arrives after a newer one, as a background call's
@@ -57045,8 +64384,7 @@ mod test {
                     thread,
                     &ResourceID::InboundSignal(SigWrapper(libc::SIGCHLD)),
                     &Permission::W,
-                    None,
-                    None,
+                    BlockingRequest::new(None, None),
                     &Ivar::new(),
                 )
                 .is_ok();
@@ -57815,6 +65153,1036 @@ mod test {
         }
     }
 
+    // HOST-CLOCK SLEEPS WHOSE VIRTUAL DEADLINE HAS PASSED
+    //
+    // Under `hermit record` with real time a sleep lasts its duration on the
+    // host clock: the sleep arm parks it even when its virtual deadline has
+    // passed (`record_never_grants_a_host_clock_sleep_on_virtual_time`), since
+    // virtual time runs ahead of the host clock while a sibling computes. Such
+    // a sleep is not over until its host wait ends (`end_host_wait`), so a
+    // signal that arrives before then must end it, as Linux ends a sleep whose
+    // timer has not fired, by every route a signal reaches a sleep: the drain
+    // of a cross-task signal (`drain_sleep_signals`), and the scheduler's own
+    // send to a parked sleep or to one still queued (`wake_signaled_guest_as`,
+    // `scheduler_sigchld_ends_sleep`). Replay files the same wait with no host
+    // deadline and ends it only at its logged line, so it decides alike.
+
+    /// A scheduler that models the kernel's signal targets (`gated_scheduler`)
+    /// under `hermit record` with real time, writing its expiry log into
+    /// `dir`, or, when `replay`, under its replay with an empty expiry log:
+    /// the recording logged no expiry for a sleep a signal ended.
+    fn signal_modelling_host_clock_scheduler(dir: &std::path::Path, replay: bool) -> Scheduler {
+        let mut scheduler = gated_scheduler();
+        scheduler.recordreplay_modes = true;
+        if replay {
+            scheduler.host_clock_replay = true;
+            scheduler.expiry_replay = Some(Default::default());
+            replaying(&mut scheduler, &[]);
+            scheduler.rejoin_replay_total = 0;
+        } else {
+            scheduler.host_clock_record = true;
+            scheduler.expiry_writer = Some(ExpiryWriter::create(dir).unwrap());
+        }
+        scheduler
+    }
+
+    /// `target` in a host-clock `nanosleep` whose virtual deadline is
+    /// `deadline`: its filed request is that sleep, tagged as the guest tags
+    /// it and carrying a host deadline an hour away, as a recorded request
+    /// does. Unless `queued`, the sleep arm has parked it (`file_timed_wait`
+    /// files its host wait); `queued` leaves it on the run queue with its
+    /// request not yet admitted, as record's when-chosen registration does
+    /// until the thread is chosen. Returns the host deadline.
+    fn host_clock_nanosleep(
+        scheduler: &mut Scheduler,
+        target: DetTid,
+        deadline: LogicalTime,
+        queued: bool,
+    ) -> u64 {
+        let host_deadline = host_monotonic_ns() + 3_600_000_000_000;
+        register_known_thread(scheduler, target);
+        let mut request = Resources::new(target);
+        request.insert(ResourceID::SleepUntil(deadline), Permission::W);
+        request.fyi(NANOSLEEP_FYI);
+        request.host_deadline = Some(host_deadline);
+        scheduler.next_turns.get_mut(&target).unwrap().req = Ivar::full(Ok(request));
+        if queued {
+            scheduler.runqueue_push_back(target);
+        } else {
+            scheduler.file_timed_wait(target, deadline, Some((host_deadline, ExpiryKind::Sleep)));
+        }
+        host_deadline
+    }
+
+    /// The virtual deadline of the host-clock sleeps below.
+    fn host_sleep_virtual_deadline() -> LogicalTime {
+        LogicalTime::from_nanos(2_000_000_000)
+    }
+
+    /// The committed time when their signal arrives: a second past their
+    /// virtual deadline.
+    fn host_sleep_signal_time() -> LogicalTime {
+        LogicalTime::from_nanos(3_000_000_000)
+    }
+
+    /// A parked host-clock sleep, its host wait filed and current, virtual
+    /// time past its virtual deadline, and a caught SIGUSR1 another guest
+    /// thread sent it (recorded in the sender's turn): the drain ends the
+    /// sleep, and takes its host wait with it.
+    fn assert_cross_task_signal_ends_a_host_sleep_past_its_virtual_deadline(replay: bool) {
+        let case = if replay { "replay" } else { "record" };
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler = signal_modelling_host_clock_scheduler(dir.path(), replay);
+        let target = DetTid::from_raw(100);
+        let deadline = host_sleep_virtual_deadline();
+        let usr1 = kernel_signal_bit(libc::SIGUSR1);
+        set_sleeper_state(&mut scheduler, target, sleeper_state(usr1, 0, 0, 0));
+        host_clock_nanosleep(&mut scheduler, target, deadline, false);
+        let wait = scheduler
+            .blocked
+            .timed_waiters
+            .host_wait(target)
+            .expect("the sleep arm filed a host wait");
+        assert!(scheduler.host_wait_is_current(target, &wait), "{case}");
+        assert_eq!(wait.host_deadline.is_some(), !replay, "{case}");
+        assert_eq!(
+            scheduler.signal_sleep(target),
+            Some(SignalSleep::Nanosleep { deadline }),
+            "{case}"
+        );
+        // A computing sibling has carried virtual time past the deadline.
+        scheduler.committed_time = host_sleep_signal_time();
+        record_guest_send(&mut scheduler, target, libc::SIGUSR1);
+        send_cross_task(&mut scheduler, target, &[libc::SIGUSR1], None);
+        assert_sleep_woken(&scheduler, target, &[libc::SIGUSR1], case);
+        assert_eq!(
+            scheduler.blocked.timed_waiters.host_wait(target),
+            None,
+            "{case}"
+        );
+        assert_eq!(scheduler.take_outside_signal_refusal(), None, "{case}");
+    }
+
+    /// Under record, a caught cross-task signal ends a host-clock sleep whose
+    /// host wait is still running, though its virtual deadline has passed.
+    #[test]
+    fn record_ends_a_host_clock_sleep_past_its_virtual_deadline_at_a_cross_task_signal() {
+        assert_cross_task_signal_ends_a_host_sleep_past_its_virtual_deadline(false);
+    }
+
+    /// The replay of the same: the host wait, filed with no host deadline,
+    /// is still running, and the drain ends the sleep as record's did.
+    #[test]
+    fn replay_ends_a_host_clock_sleep_past_its_virtual_deadline_at_a_cross_task_signal() {
+        assert_cross_task_signal_ends_a_host_sleep_past_its_virtual_deadline(true);
+    }
+
+    /// Once the host wait has ended (`end_host_wait`: in record at the pass
+    /// whose host read found it due, in replay at its logged line, each after
+    /// taking the wait), the sleep is over: a signal that arrives then, by the
+    /// drain of a cross-task send or by the scheduler's own send, leaves it
+    /// queued with its sleep request, and it completes with 0 when chosen; the
+    /// signal is delivered as the call returns. This holds before and after
+    /// the host wait decides whether the sleep is over.
+    #[test]
+    fn a_signal_after_a_host_clock_sleep_ended_leaves_it_to_complete() {
+        let deadline = host_sleep_virtual_deadline();
+        let usr1 = kernel_signal_bit(libc::SIGUSR1);
+        for replay in [false, true] {
+            for scheduler_send in [false, true] {
+                let case = format!("replay {replay}, scheduler send {scheduler_send}");
+                let dir = tempfile::tempdir().unwrap();
+                let mut scheduler = signal_modelling_host_clock_scheduler(dir.path(), replay);
+                let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+                let target = DetTid::from_raw(100);
+                set_sleeper_state(&mut scheduler, target, sleeper_state(usr1, 0, 0, 0));
+                let host_deadline = host_clock_nanosleep(&mut scheduler, target, deadline, false);
+                let wait = scheduler
+                    .blocked
+                    .timed_waiters
+                    .take_host_wait(target, 1, ExpiryKind::Sleep)
+                    .expect("the sleep's host wait #1");
+                scheduler.end_host_wait(&global_time, target, wait);
+                assert_eq!(
+                    scheduler.host_waits_ended.get(&target),
+                    Some(&deadline),
+                    "{case}"
+                );
+                scheduler.committed_time = host_sleep_signal_time();
+                if scheduler_send {
+                    scheduler.wake_signaled_guest_as(target, Signal::SIGUSR1, false);
+                } else {
+                    record_guest_send(&mut scheduler, target, libc::SIGUSR1);
+                    send_cross_task(&mut scheduler, target, &[libc::SIGUSR1], None);
+                }
+                assert_eq!(
+                    scheduler.signal_sleep(target),
+                    Some(SignalSleep::Nanosleep { deadline }),
+                    "{case}"
+                );
+                assert!(scheduler.inbound_signals(target).is_empty(), "{case}");
+                assert!(!scheduler.blocked.woken_sleeps.contains(&target), "{case}");
+                assert_eq!(
+                    scheduler.run_queue.tids().copied().collect::<Vec<_>>(),
+                    vec![target],
+                    "{case}"
+                );
+                // Chosen again with its sleep request, it is granted.
+                assert_eq!(
+                    scheduler.run_queue.tentative_pop_tid(target),
+                    Some(target),
+                    "{case}"
+                );
+                assert!(
+                    scheduler
+                        .block_for_one_resource(
+                            target,
+                            &ResourceID::SleepUntil(deadline),
+                            &Permission::W,
+                            BlockingRequest::new(None, None).with_host_deadline(host_deadline),
+                            &Ivar::new()
+                        )
+                        .is_ok(),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// A signal the scheduler sends at a commit point (`--signal-at`, a
+    /// parent-death signal) to a parked host-clock sleep whose host wait is
+    /// still running ends it, though virtual time has passed its virtual
+    /// deadline: the sleep has not completed, unlike a virtual-clock sleep in
+    /// that state
+    /// (`a_scheduler_signal_after_a_parked_nanosleep_deadline_leaves_it_to_complete`).
+    #[test]
+    fn a_scheduler_signal_ends_a_parked_host_clock_sleep_past_its_virtual_deadline() {
+        let usr1 = kernel_signal_bit(libc::SIGUSR1);
+        for replay in [false, true] {
+            let case = if replay { "replay" } else { "record" };
+            let dir = tempfile::tempdir().unwrap();
+            let mut scheduler = signal_modelling_host_clock_scheduler(dir.path(), replay);
+            let target = DetTid::from_raw(100);
+            set_sleeper_state(&mut scheduler, target, sleeper_state(usr1, 0, 0, 0));
+            host_clock_nanosleep(&mut scheduler, target, host_sleep_virtual_deadline(), false);
+            scheduler.committed_time = host_sleep_signal_time();
+            scheduler.wake_signaled_guest_as(target, Signal::SIGUSR1, false);
+            assert_eq!(
+                scheduler.inbound_signals(target),
+                vec![SigWrapper::from(Signal::SIGUSR1)],
+                "{case}"
+            );
+            assert!(scheduler.blocked.woken_sleeps.contains(&target), "{case}");
+            assert_eq!(
+                scheduler.blocked.timed_waiters.host_wait(target),
+                None,
+                "{case}"
+            );
+            assert_eq!(
+                scheduler.run_queue.tids().copied().collect::<Vec<_>>(),
+                vec![target],
+                "{case}"
+            );
+        }
+    }
+
+    /// A child-exit SIGCHLD the scheduler sends, its copy committed to the
+    /// shared queue, to a parked host-clock sleep that catches it, whose host
+    /// wait is still running and whose virtual deadline has passed: the wake
+    /// ends the sleep, and the sleep is the thread that takes the signal
+    /// (`scheduler_sigchld_ends_sleep`, `sigchld_takers`), resumed first, as
+    /// for a sleep before its deadline
+    /// (`a_scheduler_signal_ends_a_sleep_still_on_the_run_queue`).
+    #[test]
+    fn a_scheduler_sigchld_ends_a_parked_host_clock_sleep_past_its_virtual_deadline() {
+        let chld = kernel_signal_bit(libc::SIGCHLD);
+        for replay in [false, true] {
+            let case = if replay { "replay" } else { "record" };
+            let dir = tempfile::tempdir().unwrap();
+            let mut scheduler = signal_modelling_host_clock_scheduler(dir.path(), replay);
+            let target = DetTid::from_raw(100);
+            set_sleeper_state(&mut scheduler, target, sleeper_state(chld, 0, 0, 0));
+            host_clock_nanosleep(&mut scheduler, target, host_sleep_virtual_deadline(), false);
+            scheduler.committed_time = host_sleep_signal_time();
+            assert!(
+                scheduler.note_group_send(target, Signal::SIGCHLD, false),
+                "{case}"
+            );
+            scheduler.wake_signaled_guest(target, Signal::SIGCHLD);
+            assert_eq!(
+                scheduler.inbound_signals(target),
+                vec![SigWrapper(libc::SIGCHLD)],
+                "{case}"
+            );
+            assert!(scheduler.blocked.woken_sleeps.contains(&target), "{case}");
+            assert!(
+                scheduler.blocked.sigchld_takers.contains(&target),
+                "{case}: the sleep takes the SIGCHLD"
+            );
+            assert!(
+                scheduler.blocked.sigchld_ready.contains(&target),
+                "{case}: its delivery is placed"
+            );
+        }
+    }
+
+    /// A host-clock sleep whose request is filed but still queued (record
+    /// registers it only when its thread is chosen, and then parks it on the
+    /// host clock whatever virtual time says) is no more over than a parked
+    /// one when virtual time passes its virtual deadline: its host wait has
+    /// not even begun. A caught signal ends it in place, by the scheduler's
+    /// own SIGCHLD (the queued branch of `wake_signaled_guest_as`, which marks
+    /// it the taker) and by the drain of a cross-task send. Left queued, the
+    /// sleep would park for its whole host duration with the signal pending.
+    #[test]
+    fn a_signal_ends_a_queued_host_clock_sleep_past_its_virtual_deadline() {
+        let chld = kernel_signal_bit(libc::SIGCHLD);
+        let usr1 = kernel_signal_bit(libc::SIGUSR1);
+        for replay in [false, true] {
+            // The scheduler's SIGCHLD, a sibling queued behind the sleeper.
+            let case = format!("replay {replay}, scheduler SIGCHLD");
+            let dir = tempfile::tempdir().unwrap();
+            let mut scheduler = signal_modelling_host_clock_scheduler(dir.path(), replay);
+            let target = DetTid::from_raw(100);
+            set_sleeper_state(&mut scheduler, target, sleeper_state(chld, 0, 0, 0));
+            host_clock_nanosleep(&mut scheduler, target, host_sleep_virtual_deadline(), true);
+            let sibling = DetTid::from_raw(101);
+            register_known_thread(&mut scheduler, sibling);
+            scheduler.runqueue_push_back(sibling);
+            scheduler.committed_time = host_sleep_signal_time();
+            assert!(
+                scheduler.note_group_send(target, Signal::SIGCHLD, false),
+                "{case}"
+            );
+            scheduler.wake_signaled_guest(target, Signal::SIGCHLD);
+            assert_eq!(
+                scheduler.inbound_signals(target),
+                vec![SigWrapper(libc::SIGCHLD)],
+                "{case}"
+            );
+            assert!(scheduler.blocked.woken_sleeps.contains(&target), "{case}");
+            assert!(
+                scheduler.blocked.sigchld_takers.contains(&target),
+                "{case}: the sleep takes the SIGCHLD"
+            );
+            assert_eq!(
+                scheduler.run_queue.tids().copied().collect::<Vec<_>>(),
+                vec![target, sibling],
+                "{case}"
+            );
+
+            // The drain of another guest thread's caught SIGUSR1.
+            let case = format!("replay {replay}, cross-task SIGUSR1");
+            let dir = tempfile::tempdir().unwrap();
+            let mut scheduler = signal_modelling_host_clock_scheduler(dir.path(), replay);
+            set_sleeper_state(&mut scheduler, target, sleeper_state(usr1, 0, 0, 0));
+            host_clock_nanosleep(&mut scheduler, target, host_sleep_virtual_deadline(), true);
+            scheduler.committed_time = host_sleep_signal_time();
+            record_guest_send(&mut scheduler, target, libc::SIGUSR1);
+            send_cross_task(&mut scheduler, target, &[libc::SIGUSR1], None);
+            assert_sleep_woken(&scheduler, target, &[libc::SIGUSR1], &case);
+        }
+    }
+
+    /// The end of a run takes the outside-signal refusal too, not only the
+    /// pass after step 2: a refusal that the filing read of a host-clock wait
+    /// latched, in a run that then reaches its end with no further pass (here
+    /// the waiter is gone at once, leaving nothing to run), still ends the run
+    /// with the refusal, never as a recording that completes. The real daemon
+    /// loop (`sched_loop`, through `run_daemon_to_shutdown`) runs in a child
+    /// process of this test, since a refusal exits the process; the parent
+    /// checks the child's exit status and message.
+    #[tokio::test]
+    async fn the_end_of_a_run_refuses_an_outside_signal_a_filing_read_found() {
+        const CHILD: &str = "HERMIT_RUN_END_OUTSIDE_SIGNAL_CHILD";
+        let test = format!(
+            "{}::the_end_of_a_run_refuses_an_outside_signal_a_filing_read_found",
+            module_path!().split_once("::").unwrap().1
+        );
+        if std::env::var(CHILD).as_deref() != Ok(test.as_str()) {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture", "--test-threads=1"])
+                .env(CHILD, &test)
+                .output()
+                .expect("launch the run-end refusal child");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.code(),
+                Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT),
+                "the run must end refused, not complete: {output:?}"
+            );
+            for part in [
+                super::outside_signal_refusal::OUTSIDE_SIGNAL_REFUSAL_CODE,
+                "SIGUSR1 (10)",
+                "thread 3",
+            ] {
+                assert!(stderr.contains(part), "{part:?} in {stderr}");
+            }
+            return;
+        }
+        let waiter = DetTid::from_raw(3);
+        let _ = run_daemon_to_shutdown(
+            &Config::default(),
+            move |s| {
+                s.recordreplay_modes = true;
+                s.host_clock_record = true;
+                s.models_signal_targets = true;
+                register_known_thread(s, waiter);
+                // Caught and unblocked, pending in the thread's own queue with
+                // no send the run recorded: the wait's filing read refuses it.
+                let usr1 = kernel_signal_bit(libc::SIGUSR1);
+                set_sleeper_state(s, waiter, sleeper_state(usr1, 0, 0, usr1));
+                let deadline = LogicalTime::from_nanos(20_000_000_000);
+                let mut sleep = Resources::new(waiter);
+                sleep.insert(ResourceID::SleepUntil(deadline), Permission::W);
+                s.next_turns.get_mut(&waiter).unwrap().req = Ivar::full(Ok(sleep));
+                s.file_host_wait(waiter, deadline, u64::MAX, ExpiryKind::Sleep);
+                // The waiter is gone before any further pass.
+                s.blocked.timed_waiters.remove(waiter);
+                s.next_turns.remove(&waiter);
+                s.priorities.remove(&waiter);
+            },
+            None,
+            |_| {},
+        )
+        .await;
+        // Reached only when the run completed, which the parent refuses.
+    }
+
+    // HOST-CLOCK TIMER SIGNALS INTO HOST-CLOCK SLEEPS
+    //
+    // A host-clock timer's signal is sent at its pop under the timer's
+    // virtual twin: `dispatch_fired_timer` -> `dispatch_timed_signal`, which
+    // makes the twin the time of the send (`signal_sent_at`). Each twin is
+    // taken at its own arming, from virtual time then, and virtual time runs
+    // behind the host clock across work that retires few branches and ahead
+    // of it across branchy work, so a timer's twin and a sleep's need not
+    // follow the host order of the two. Only the sleep's host wait says
+    // whether the sleep is over: running while it is filed and current, over
+    // once it has ended (`host_waits_ended`), in record and in its replay.
+
+    /// The wake a host-clock timer's signal makes at its pop: the send's time
+    /// is the timer's virtual twin `due` while it is dispatched
+    /// (`dispatch_timed_signal`), and a send that lands wakes its target
+    /// (`send_guest_signal` -> `wake_signaled_guest_as`). A unit test captures
+    /// the physical send without waking anyone, so the wake that follows a
+    /// landed send is made here, under the same time.
+    fn wake_for_host_timer_signal(
+        scheduler: &mut Scheduler,
+        target: DetTid,
+        signal: i32,
+        due: LogicalTime,
+    ) {
+        let previous = scheduler.signal_sent_at.replace(due);
+        scheduler.wake_signaled_guest_as(target, SigWrapper(signal), false);
+        scheduler.signal_sent_at = previous;
+    }
+
+    /// A host-clock timer whose host expiry comes before a parked host-clock
+    /// sleep's host deadline ends the sleep, as Linux ends a sleep for a
+    /// signal that arrives before its timer fires, though the timer's virtual
+    /// twin is past the sleep's virtual deadline: virtual time lagged the host
+    /// clock between the timer's arming and the sleep's. Committed time is
+    /// still short of that deadline, so only the twin can make the sleep look
+    /// over. For an `alarm`'s SIGALRM, and for a child-exit SIGCHLD, whose pop
+    /// is timed the same way and which the sleep then takes
+    /// (`scheduler_sigchld_ends_sleep`, `sigchld_takers`).
+    #[test]
+    fn a_host_timer_signal_ends_a_host_clock_sleep_whatever_their_virtual_twins() {
+        let deadline = host_sleep_virtual_deadline();
+        // Past the sleep's virtual deadline.
+        let timer_twin = LogicalTime::from_nanos(2_500_000_000);
+        for replay in [false, true] {
+            for signal in [libc::SIGALRM, libc::SIGCHLD] {
+                let case = format!("replay {replay}, signal {signal}");
+                let dir = tempfile::tempdir().unwrap();
+                let mut scheduler = signal_modelling_host_clock_scheduler(dir.path(), replay);
+                let target = DetTid::from_raw(100);
+                set_sleeper_state(
+                    &mut scheduler,
+                    target,
+                    sleeper_state(kernel_signal_bit(signal), 0, 0, 0),
+                );
+                host_clock_nanosleep(&mut scheduler, target, deadline, false);
+                let wait = scheduler
+                    .blocked
+                    .timed_waiters
+                    .host_wait(target)
+                    .expect("the sleep arm filed a host wait");
+                assert!(scheduler.host_wait_is_current(target, &wait), "{case}");
+                scheduler.committed_time = LogicalTime::from_nanos(1_900_000_000);
+                if signal == libc::SIGCHLD {
+                    // The child-exit copy is committed to the shared queue.
+                    assert!(
+                        scheduler.note_group_send(target, Signal::SIGCHLD, false),
+                        "{case}"
+                    );
+                }
+                wake_for_host_timer_signal(&mut scheduler, target, signal, timer_twin);
+                assert_eq!(
+                    scheduler.inbound_signals(target),
+                    vec![SigWrapper(signal)],
+                    "{case}"
+                );
+                assert!(scheduler.blocked.woken_sleeps.contains(&target), "{case}");
+                assert_eq!(
+                    scheduler.blocked.timed_waiters.host_wait(target),
+                    None,
+                    "{case}"
+                );
+                assert_eq!(
+                    scheduler.run_queue.tids().copied().collect::<Vec<_>>(),
+                    vec![target],
+                    "{case}"
+                );
+                if signal == libc::SIGCHLD {
+                    assert!(
+                        scheduler.blocked.sigchld_takers.contains(&target),
+                        "{case}: the sleep takes the SIGCHLD"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The converse, in one merged expiry pass: the sleep's host expiry pops
+    /// first (its host deadline is the earlier, and `pop_merged_expiry_pass`
+    /// pops in host-time order), and then a host-clock timer fires whose
+    /// virtual twin is short of the sleep's virtual deadline: virtual time ran
+    /// ahead of the host clock between the two armings. The sleep is over by
+    /// then (`host_waits_ended`), as Linux's is once its timer has fired
+    /// (`do_nanosleep` returns 0), so the signal does not interrupt it: the
+    /// sleep keeps its request, takes no inbound signal and no interruption
+    /// note, and is granted when chosen, returning 0; the signal is delivered
+    /// as the call returns. Marked interrupted, an absolute sleep, or one with
+    /// a null `rem`, returns EINTR where Linux returns 0. Record pops the
+    /// sleep at a host read past its host deadline; its replay applies the
+    /// logged line.
+    #[test]
+    fn a_host_timer_signal_after_its_sleep_popped_in_the_same_pass_leaves_it_to_complete() {
+        let deadline = host_sleep_virtual_deadline();
+        // Short of the sleep's virtual deadline.
+        let timer_twin = LogicalTime::from_nanos(1_500_000_000);
+        let alrm = kernel_signal_bit(libc::SIGALRM);
+        for replay in [false, true] {
+            let case = if replay { "replay" } else { "record" };
+            let dir = tempfile::tempdir().unwrap();
+            let mut scheduler = signal_modelling_host_clock_scheduler(dir.path(), replay);
+            let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+            let target = DetTid::from_raw(100);
+            set_sleeper_state(&mut scheduler, target, sleeper_state(alrm, 0, 0, 0));
+            let host_deadline = host_clock_nanosleep(&mut scheduler, target, deadline, false);
+            scheduler.turn = 7;
+            if replay {
+                scheduler.expiry_replay = Some(
+                    [mark(7, 0, 0, 0), expiry(7, 0, 0, 0, target, 1)]
+                        .into_iter()
+                        .collect(),
+                );
+                assert!(scheduler.step2b_process_timed(&global_time), "{case}");
+            } else {
+                assert!(
+                    scheduler.pop_merged_expiry_pass(&global_time, host_deadline),
+                    "{case}"
+                );
+            }
+            assert_eq!(
+                scheduler.host_waits_ended.get(&target),
+                Some(&deadline),
+                "{case}: the sleep's host wait ended first"
+            );
+            assert_eq!(
+                scheduler.run_queue.tids().copied().collect::<Vec<_>>(),
+                vec![target],
+                "{case}"
+            );
+            wake_for_host_timer_signal(&mut scheduler, target, libc::SIGALRM, timer_twin);
+            assert_eq!(
+                scheduler.signal_sleep(target),
+                Some(SignalSleep::Nanosleep { deadline }),
+                "{case}"
+            );
+            assert!(scheduler.inbound_signals(target).is_empty(), "{case}");
+            assert!(!scheduler.blocked.woken_sleeps.contains(&target), "{case}");
+            assert_eq!(scheduler.take_sleep_interruption(target), None, "{case}");
+            // Chosen with its sleep request, it is granted.
+            assert_eq!(
+                scheduler.run_queue.tentative_pop_tid(target),
+                Some(target),
+                "{case}"
+            );
+            assert!(
+                scheduler
+                    .block_for_one_resource(
+                        target,
+                        &ResourceID::SleepUntil(deadline),
+                        &Permission::W,
+                        BlockingRequest::new(None, None).with_host_deadline(host_deadline),
+                        &Ivar::new()
+                    )
+                    .is_ok(),
+                "{case}"
+            );
+        }
+    }
+
+    /// Under `hermit record` with real time, and its replay, a FIFO open
+    /// beside a thread in a host-clock sleep keeps polling (`Go`), as it does
+    /// beside a sleep on virtual time
+    /// (`a_fifo_open_beside_a_sleeper_moves_time_to_its_deadline`): the sleeper
+    /// may open the FIFO's other end once its sleep ends, and the sleep ends on
+    /// the host clock, at a later scheduler pass. An open answered that nothing
+    /// else can run (`GoAlone`) waits in the kernel while it holds the turn, so
+    /// that pass never comes and the run hangs. The sleep's host wait is filed
+    /// and current, and no other thread can run. Guard: beside a `pause`
+    /// alone, which no time ends, the open still falls back at once, as
+    /// without the host clock
+    /// (`a_fifo_open_beside_an_indefinite_wait_falls_back`).
+    #[test]
+    fn a_fifo_open_beside_a_host_clock_sleep_keeps_polling() {
+        for replay in [false, true] {
+            for beside in ["a host-clock sleep", "a pause"] {
+                let case = format!("replay {replay}, beside {beside}");
+                let dir = tempfile::tempdir().unwrap();
+                let mut sched = if replay {
+                    host_clock_replayer(&[], &[])
+                } else {
+                    host_clock_recorder(dir.path())
+                };
+                let opener = DetTid::from_raw(3);
+                fifo_open_poll(&mut sched, opener);
+                let sleeper = DetTid::from_raw(5);
+                register_known_thread(&mut sched, sleeper);
+                if beside == "a pause" {
+                    sched
+                        .blocked
+                        .timed_waiters
+                        .insert(LogicalTime::INDEFINITE, sleeper);
+                } else {
+                    let deadline = LogicalTime::from_nanos(2_000_000_000);
+                    let host_deadline = host_monotonic_ns() + 3_600_000_000_000;
+                    let mut sleep = Resources::new(sleeper);
+                    sleep.insert(ResourceID::SleepUntil(deadline), Permission::W);
+                    sleep.fyi(NANOSLEEP_FYI);
+                    sleep.host_deadline = Some(host_deadline);
+                    sched.next_turns.get_mut(&sleeper).unwrap().req = Ivar::full(Ok(sleep));
+                    sched.file_timed_wait(
+                        sleeper,
+                        deadline,
+                        Some((host_deadline, ExpiryKind::Sleep)),
+                    );
+                    let wait = sched
+                        .blocked
+                        .timed_waiters
+                        .host_wait(sleeper)
+                        .expect("the sleep is filed on the host clock");
+                    assert!(sched.host_wait_is_current(sleeper, &wait), "{case}");
+                }
+                let answer = turn_answer(&mut sched, opener);
+                if beside == "a pause" {
+                    assert!(
+                        matches!(answer, Some(SchedResponse::GoAlone(_))),
+                        "{case}: {answer:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(answer, Some(SchedResponse::Go(_))),
+                        "{case}: {answer:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Replay of a recording whose host-clock wait outlasted the readmission
+    /// valve beside a background call. One thread waits in a backgrounded
+    /// external call that the recording readmitted only later (here at turn
+    /// 13), nothing is queued, and another thread sleeps on the host clock,
+    /// its expiry logged at a later pass of this point (here pass 3; a 60 s
+    /// sleep reaches thousands). Record spun at this point until the host
+    /// clock ended the sleep, however long that took, and replay spins toward
+    /// the logged pass about as slowly (each pass backs off as record's did),
+    /// so its wait outlasts `REJOIN_STALL_VALVE` whenever the sleep did; the
+    /// valve is set here as already passed rather than waited out. A pending
+    /// host wait, with its expiry still to come, moves the run on as a
+    /// reachable virtual deadline does
+    /// (`a_preemption_replay_waits_where_its_recording_spun_and_goes_on_where_it_went_on`):
+    /// replay must not refuse at the valve, and applies the expiry at its
+    /// logged pass, the call still out. Guard: with neither, as in a recording
+    /// cut short while the call was out, the valve still refuses.
+    #[test]
+    fn replay_does_not_refuse_at_the_valve_while_a_host_wait_beside_a_background_call_runs() {
+        let sleeper = DetTid::from_raw(5);
+        let call = ExternalOpId::new(DetTid::from_raw(21), 9);
+        let past_the_valve =
+            || std::time::Instant::now().checked_sub(Scheduler::REJOIN_STALL_VALVE);
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        let mut scheduler = host_clock_replayer(
+            &[mark(12, 0, 0, 3), expiry(12, 0, 0, 3, sleeper, 1)],
+            &[Rejoin {
+                turn: 13,
+                wakes: 0,
+                calls: vec![(call.tid, call.sequence)],
+                popped: None,
+            }],
+        );
+        background(&mut scheduler, call, false);
+        queue_worker(&mut scheduler, sleeper);
+        assert!(scheduler.run_queue.remove_tid(sleeper));
+        park_host_sleep(
+            &mut scheduler,
+            sleeper,
+            LogicalTime::from_nanos(60_000_000_000),
+            0,
+        );
+        scheduler.turn = 12;
+        scheduler.rejoin_stalled_since = past_the_valve();
+        let mut applied_in = None;
+        for pass in 0..8 {
+            let _ = scheduler.step2_process_blocked(&global_time);
+            assert_eq!(scheduler.rejoin_refusal, None, "pass {pass}");
+            assert_eq!(
+                scheduler
+                    .expiry_refusal
+                    .as_ref()
+                    .map(|refusal| refusal.reason.clone()),
+                None,
+                "pass {pass}"
+            );
+            assert_eq!(scheduler.terminal_deadlock, None, "pass {pass}");
+            if scheduler.run_queue.contains_tid(sleeper) {
+                applied_in = Some(pass);
+                break;
+            }
+        }
+        assert_eq!(applied_in, Some(3), "the expiry applies at its logged pass");
+        assert!(scheduler.expiry_replay.as_ref().unwrap().is_empty());
+        assert_eq!(scheduler.rejoin_replay.as_ref().unwrap().len(), 1);
+        assert!(!scheduler.run_queue.contains_tid(call.tid));
+
+        // Guard: nothing but the call can move the run on.
+        let mut cut_short = host_clock_replayer(&[], &[]);
+        background(&mut cut_short, call, false);
+        cut_short.turn = 12;
+        cut_short.rejoin_stalled_since = past_the_valve();
+        let _ = cut_short.step2_process_blocked(&global_time);
+        assert!(
+            cut_short.rejoin_refusal.is_some(),
+            "with nothing pending but the call, the valve refuses"
+        );
+    }
+
+    /// The replay gate with the expiry line at a later pass of the point where
+    /// a logged readmission is due, whose call completes only after the expiry
+    /// (in record, say, the alarm that expired sent the signal that ended the
+    /// call), as `replay_applies_an_applicable_expiry_before_waiting_for_a_due_readmission`
+    /// with the line at pass 3 instead of pass 0. In record each pass at one
+    /// point counts, so a line at pass 1 or later is the usual case. Replay
+    /// counts a pass only where step2b runs (`begin_expiry_pass`), so it must
+    /// not wait for the call before maintenance while the next line is at
+    /// this point with its readmission count met: it passes the point's
+    /// passes as record did, applies the expiry at pass 3, and readmits the
+    /// call once it finishes, refusing nothing. Waiting there instead, replay
+    /// never reaches pass 3 and waits for itself until the valve refuses the
+    /// run. Two ways in: from a previous point whose last pass was 0, and from
+    /// one whose last pass, 5, is past the line's.
+    #[test]
+    fn replay_applies_an_expiry_at_a_later_pass_before_waiting_for_a_due_readmission() {
+        let sleeper = DetTid::from_raw(5);
+        let call = ExternalOpId::new(DetTid::from_raw(21), 9);
+        for previous_pass in [0, 5] {
+            let case = format!("from a point whose last pass was {previous_pass}");
+            let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+            let mut scheduler = host_clock_replayer(
+                &[mark(12, 0, 0, 3), expiry(12, 0, 0, 3, sleeper, 1)],
+                &[Rejoin {
+                    turn: 12,
+                    wakes: 0,
+                    calls: vec![(call.tid, call.sequence)],
+                    popped: None,
+                }],
+            );
+            // The logged call is parked as logged, and has not finished.
+            background(&mut scheduler, call, false);
+            queue_worker(&mut scheduler, sleeper);
+            assert!(scheduler.run_queue.remove_tid(sleeper));
+            park_host_sleep(&mut scheduler, sleeper, LogicalTime::from_nanos(20_000), 0);
+            // Replay comes to turn 12 from turn 11.
+            scheduler.expiry_log_point = (11, 0);
+            scheduler.expiry_log_pass = previous_pass;
+            scheduler.turn = 12;
+            let mut applied_in = None;
+            for pass in 0..8 {
+                let _ = scheduler.step2_process_blocked(&global_time);
+                assert_eq!(scheduler.rejoin_refusal, None, "{case}, pass {pass}");
+                assert_eq!(
+                    scheduler
+                        .expiry_refusal
+                        .as_ref()
+                        .map(|refusal| refusal.reason.clone()),
+                    None,
+                    "{case}, pass {pass}"
+                );
+                if scheduler.run_queue.contains_tid(sleeper) {
+                    applied_in = Some(pass);
+                    break;
+                }
+            }
+            assert_eq!(
+                applied_in,
+                Some(3),
+                "{case}: the expiry applies at its logged pass, before the readmission"
+            );
+            assert!(
+                scheduler.expiry_replay.as_ref().unwrap().is_empty(),
+                "{case}"
+            );
+            assert_eq!(scheduler.rejoin_replay.as_ref().unwrap().len(), 1, "{case}");
+            assert!(!scheduler.run_queue.contains_tid(call.tid), "{case}");
+            // Once the call finishes, it is readmitted.
+            let mut continuation = Resources::new(call.tid);
+            continuation.insert(ResourceID::BlockedExternalContinue(call), Permission::RW);
+            scheduler.next_turns[&call.tid].req.put(Ok(continuation));
+            let _ = scheduler.step2_process_blocked(&global_time);
+            assert!(scheduler.run_queue.contains_tid(call.tid), "{case}");
+            assert!(
+                scheduler.rejoin_replay.as_ref().unwrap().is_empty(),
+                "{case}"
+            );
+            assert_eq!(scheduler.rejoin_refusal, None, "{case}");
+            assert!(scheduler.expiry_refusal.is_none(), "{case}");
+        }
+    }
+
+    // STALE HOST-WAIT ENTRIES
+    //
+    // A host-clock wait's filed entry (`TimedEvents::insert_host`) stands for
+    // its thread's current wait (`host_wait_is_current`). An entry left
+    // behind once its wait has ended, should any path leave one, is no wait:
+    // its expiry must not end whatever the thread waits in next, and the
+    // thread's next timed wait must not trip over it. Each such state is
+    // refused by name, as a broken invariant: the run ends with the
+    // policy-refusal exit and a refusal that names the thread, never with a
+    // panic (a recording that ends with exit 101 and no name) and never by
+    // going on. No path known to leave such an entry exists, so the states
+    // are built directly. A refusal exits the process, so each case runs in a
+    // child process of this test binary, and the child ends with the refusal
+    // the scheduler loop ends the run with after step 2 (`expiry_refusal`,
+    // through `exit_on_scheduler_refusal`) if the case recorded one rather
+    // than exiting itself.
+
+    /// What `refusal_case` tells a case of a refusal test to do.
+    enum RefusalCase {
+        /// This is the test's own run: the case ran in a child and was checked.
+        Checked,
+        /// This is the case's child: run it.
+        Run,
+        /// This is another case's child: leave it.
+        Skip,
+    }
+
+    /// Case `case` of test `test` (its path below the crate): in the test's
+    /// own run, runs the case in a child process of this test binary and
+    /// checks that the child ended with `HERMIT_POLICY_REFUSAL_EXIT` and named
+    /// `thread` on stderr.
+    fn refusal_case(test: &str, case: &str, thread: DetTid) -> RefusalCase {
+        const CHILD: &str = "HERMIT_REFUSAL_CASE_CHILD";
+        let tag = format!("{test} / {case}");
+        match std::env::var(CHILD) {
+            Ok(running) if running == tag => RefusalCase::Run,
+            Ok(_) => RefusalCase::Skip,
+            Err(_) => {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", test, "--nocapture", "--test-threads=1"])
+                    .env(CHILD, &tag)
+                    .output()
+                    .expect("launch the refusal case's child");
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert_eq!(
+                    output.status.code(),
+                    Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT),
+                    "{case}: refused by name, neither a panic nor a run that goes on: {output:?}"
+                );
+                let named = format!("thread {}", thread.as_raw());
+                assert!(
+                    stderr.contains(&named),
+                    "{case}: the refusal names {named}: {stderr}"
+                );
+                RefusalCase::Checked
+            }
+        }
+    }
+
+    /// In a refusal case's child: end the process with the refusal the case
+    /// recorded, as the scheduler loop does after step 2.
+    fn end_with_the_expiry_refusal(scheduler: &mut Scheduler) {
+        if let Some(refusal) = scheduler.expiry_refusal.take() {
+            exit_on_scheduler_refusal(&refusal);
+        }
+    }
+
+    /// The expiry of a stale host-wait entry is refused by name, at record's
+    /// host-time pop and at replay's logged line, rather than ending the
+    /// thread's current wait or panicking: a timed futex wait's entry whose
+    /// waiter has left its queue, its thread's request still that futex wait
+    /// (the pop's futex timeout asserts the waiter is queued), under record
+    /// and under replay; and a sleep's entry whose thread now waits in an
+    /// untimed futex wait, which the pop would end with a timeout that wait
+    /// never had.
+    #[test]
+    fn the_expiry_of_a_stale_host_wait_is_refused_by_name() {
+        let test = format!(
+            "{}::the_expiry_of_a_stale_host_wait_is_refused_by_name",
+            module_path!().split_once("::").unwrap().1
+        );
+        let waiter = DetTid::from_raw(5);
+        let futex = FutexID::private(MmId::initial(waiter), 0x404120);
+        let deadline = LogicalTime::from_nanos(300_000_000);
+        let futex_line = LogLine::Expiry(Expiry {
+            turn: 7,
+            wakes: 0,
+            rejoins: 0,
+            pass: 0,
+            kind: ExpiryKind::Futex,
+            thread: waiter,
+            sequence: 1,
+            steps: 0,
+        });
+        for case in [
+            "record, a timed futex wait off its queue",
+            "replay, a timed futex wait off its queue",
+            "record, a sleep's entry beside an untimed futex wait",
+        ] {
+            match refusal_case(&test, case, waiter) {
+                RefusalCase::Checked | RefusalCase::Skip => continue,
+                RefusalCase::Run => {}
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let mut scheduler = if case.starts_with("replay") {
+                host_clock_replayer(&[mark(7, 0, 0, 0), futex_line], &[])
+            } else {
+                host_clock_recorder(dir.path())
+            };
+            let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+            register_known_thread(&mut scheduler, waiter);
+            // Due at once under record; replay keeps no host deadline.
+            let host_deadline = host_monotonic_ns() - 1;
+            if case.ends_with("beside an untimed futex wait") {
+                scheduler.file_host_wait(waiter, deadline, host_deadline, ExpiryKind::Sleep);
+                scheduler.sleep_futex_waiter(&waiter, futex, None, u32::MAX, None, None);
+            } else {
+                scheduler.sleep_futex_waiter(
+                    &waiter,
+                    futex,
+                    Some(deadline),
+                    u32::MAX,
+                    None,
+                    Some(host_deadline),
+                );
+                assert!(scheduler.remove_futex_waiter(&waiter), "{case}");
+            }
+            let entry = scheduler
+                .blocked
+                .timed_waiters
+                .host_wait(waiter)
+                .expect("the entry is filed");
+            assert!(
+                !scheduler.host_wait_is_current(waiter, &entry),
+                "{case}: the entry is stale"
+            );
+            scheduler.turn = 7;
+            scheduler.step2b_process_timed(&global_time);
+            end_with_the_expiry_refusal(&mut scheduler);
+            // Reached only when the pass went on, which the parent refuses.
+            return;
+        }
+    }
+
+    /// A thread's next timed wait beside a stale host-wait entry of its own is
+    /// refused by name, rather than tripping the filing's assert (a host-clock
+    /// wait asserts that the thread has no deadline filed, a wait on virtual
+    /// time that it has no host-clock wait): a host-clock sleep, under record
+    /// and under replay; a `pause`, which waits on virtual time with no
+    /// deadline; and a timed futex wait on the host clock. The stale entry is
+    /// a sleep's whose thread has run since: its request is no longer that
+    /// sleep.
+    #[test]
+    fn a_timed_wait_beside_a_stale_host_wait_of_its_thread_is_refused_by_name() {
+        let test = format!(
+            "{}::a_timed_wait_beside_a_stale_host_wait_of_its_thread_is_refused_by_name",
+            module_path!().split_once("::").unwrap().1
+        );
+        let thread = DetTid::from_raw(5);
+        let futex = FutexID::private(MmId::initial(thread), 0x404120);
+        let stale_deadline = LogicalTime::from_nanos(300_000_000);
+        let next_deadline = LogicalTime::from_nanos(900_000_000);
+        for case in [
+            "record, a host-clock sleep",
+            "replay, a host-clock sleep",
+            "record, a pause",
+            "record, a timed futex wait",
+        ] {
+            match refusal_case(&test, case, thread) {
+                RefusalCase::Checked | RefusalCase::Skip => continue,
+                RefusalCase::Run => {}
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let mut scheduler = if case.starts_with("replay") {
+                host_clock_replayer(&[], &[])
+            } else {
+                host_clock_recorder(dir.path())
+            };
+            let far = host_monotonic_ns() + 3_600_000_000_000;
+            // Running again, its request not yet posted.
+            queue_worker(&mut scheduler, thread);
+            scheduler.file_host_wait(thread, stale_deadline, far, ExpiryKind::Sleep);
+            let entry = scheduler
+                .blocked
+                .timed_waiters
+                .host_wait(thread)
+                .expect("the entry is filed");
+            assert!(
+                !scheduler.host_wait_is_current(thread, &entry),
+                "{case}: the entry is stale"
+            );
+            if case.ends_with("a timed futex wait") {
+                scheduler.sleep_futex_waiter(
+                    &thread,
+                    futex,
+                    Some(next_deadline),
+                    u32::MAX,
+                    None,
+                    Some(far),
+                );
+            } else {
+                // Chosen for its next call, as step3 chooses it.
+                assert_eq!(
+                    scheduler.run_queue.tentative_pop_tid(thread),
+                    Some(thread),
+                    "{case}"
+                );
+                let (target, request) = if case.ends_with("a pause") {
+                    (LogicalTime::INDEFINITE, BlockingRequest::new(None, None))
+                } else {
+                    (
+                        next_deadline,
+                        BlockingRequest::new(None, None).with_host_deadline(far),
+                    )
+                };
+                let _ = scheduler.block_for_one_resource(
+                    thread,
+                    &ResourceID::SleepUntil(target),
+                    &Permission::W,
+                    request,
+                    &Ivar::new(),
+                );
+            }
+            end_with_the_expiry_refusal(&mut scheduler);
+            // Reached only when the filing went on, which the parent refuses.
+            return;
+        }
+    }
+
     /// What is not recorded at all: a `SIGKILL`, which the kernel acts on for
     /// a traced thread without the thread running, as before; a sleep request
     /// that is neither a tagged `pause` nor a tagged `nanosleep`; and any sleep
@@ -58044,6 +66412,8 @@ mod test {
                     target,
                     Signal::SIGALRM,
                     LogicalTime::ZERO,
+                    None,
+                    0,
                 );
                 let (event_ns, TimedEvent::SignalEvt(id, tid, signal)) =
                     scheduler.blocked.timed_waiters.pop().unwrap()
@@ -58435,6 +66805,8 @@ mod test {
                 target,
                 Signal::SIGALRM,
                 interval,
+                None,
+                0,
             );
             if interval != LogicalTime::ZERO {
                 assert!(matches!(

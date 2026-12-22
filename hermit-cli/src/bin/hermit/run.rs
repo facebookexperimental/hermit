@@ -78,11 +78,14 @@ use super::container::GUEST_NAMESPACES;
 use super::container::HostLayout;
 use super::container::IdentityGuard;
 use super::container::LogCapExceeded;
+use super::container::PlanStep;
 use super::container::PlannedMount;
 use super::container::PolicyRefusal;
 use super::container::SchedulerOutcome;
+use super::container::StageUsers;
 use super::container::apply_affinity;
 use super::container::container_proc_mount;
+use super::container::host_mount_rows;
 use super::container::identity_hardening_mounts_on;
 use super::container::image_container;
 use super::container::is_below_dev_shm;
@@ -92,8 +95,10 @@ use super::container::namespace_container;
 use super::container::private_dev_shm;
 use super::container::private_mqueue;
 use super::container::refuse_bind_from_host_dev_shm;
+use super::container::refuse_binds_on_autofs;
 use super::container::refuse_covered_bind_source;
 use super::container::refuse_mount_below_private_mqueue;
+use super::container::refuse_mounts_landing_on_root;
 use super::global_opts::GlobalOpts;
 use super::host_capabilities::cpu_identity;
 use super::host_capabilities::exact_branch_counter_verdict;
@@ -370,6 +375,18 @@ fn validate_image_mounts(mounts: &[MountArg], binds: &[Bind]) -> Result<(), Erro
         validate_image_target(bind_paths(bind).1, "--bind")?;
     }
     Ok(())
+}
+
+/// Where `hermit run` installs a caller's mount `target`: one under `/tmp`
+/// goes into the private `/tmp` staging directory `tmpfs`, which is bound at
+/// `/tmp` after the caller's mounts; any other target is installed as given
+/// (`None`). [`RunOpts::mounts_on`] and [`RunOpts::caller_mount_plan`] both
+/// use it, so the root check sees the targets the container installs.
+fn staged_target(target: &Path, tmpfs: &Path) -> Option<PathBuf> {
+    target
+        .strip_prefix(TMP_DIR)
+        .ok()
+        .map(|path| tmpfs.join(path))
 }
 
 /// Make `base/rel` a mountable target of the wanted kind inside a
@@ -1311,10 +1328,14 @@ impl VerificationLogSession {
         forwarded: &mut ForwardedDetlogPlan,
         level: tracing::metadata::LevelFilter,
         budget: Option<super::tracing::LogBudget>,
+        imprecise_timers_notice: Option<&'static str>,
     ) -> Result<Self, Error> {
         let channel = forwarded.open_in_container()?;
         hermit::proc_mount::warn_if_readonly_proc();
         let (log, tracing) = verification_log_with_tracing(file, level, budget, Backend::Ptrace)?;
+        if let Some(notice) = imprecise_timers_notice {
+            tracing::debug!("{notice}");
+        }
         let forwarding = channel.is_some();
         if let Some((sender, receiver)) = channel {
             hermit::forward_in_guest_detlogs_to(sender);
@@ -1671,25 +1692,15 @@ fn remove_fatal_core_files(dir: &Path, owner: &str) -> usize {
     removed
 }
 
-/// Set, to `PID:TOKEN` (see [`dap_supervisor_socket_name`]), in the run that
-/// `hermit run --dap-listen` starts and supervises, which is the same command
-/// run as a plain `--gdbserver` run.
+/// Set, to `PID:TOKEN` (see [`super::dap_adapter::dap_supervisor_socket_name`]),
+/// in the run that `hermit run --dap-listen` starts and supervises, which is
+/// the same command run as a plain `--gdbserver` run.
 const DAP_LISTEN_INNER_ENV: &str = "HERMIT_DAP_LISTEN_INNER";
 
-/// The abstract Unix socket a supervising `hermit run --dap-listen` holds
-/// for as long as it supervises its run: `hermit-dap-listen/PID/TOKEN`, with
-/// TOKEN random. The run is told PID and TOKEN through
-/// [`DAP_LISTEN_INNER_ENV`]; the socket itself, unlike a passed descriptor,
-/// survives the run's start (which closes every inherited descriptor above
-/// 2), and nothing but its holder can make the kernel list it.
-fn dap_supervisor_socket_name(pid: u32, token: &str) -> String {
-    format!("hermit-dap-listen/{pid}/{token}")
-}
-
 /// Binds this process's supervisor socket (see
-/// [`dap_supervisor_socket_name`]), returning it, to be held while the run is
-/// supervised, and the value of [`DAP_LISTEN_INNER_ENV`] for the run,
-/// `PID:TOKEN`.
+/// [`super::dap_adapter::dap_supervisor_socket_name`]), returning it, to be
+/// held while the run is supervised, and the value of
+/// [`DAP_LISTEN_INNER_ENV`] for the run, `PID:TOKEN`.
 fn bind_dap_supervisor_socket() -> Result<(std::os::unix::net::UnixListener, String), Error> {
     use std::os::linux::net::SocketAddrExt;
     let mut bytes = [0u8; 16];
@@ -1699,7 +1710,7 @@ fn bind_dap_supervisor_socket() -> Result<(std::os::unix::net::UnixListener, Str
     let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
     let pid = std::process::id();
     let address = std::os::unix::net::SocketAddr::from_abstract_name(
-        dap_supervisor_socket_name(pid, &token).as_bytes(),
+        super::dap_adapter::dap_supervisor_socket_name(pid, &token).as_bytes(),
     )
     .context("Failed to name the DAP supervisor's socket")?;
     let socket = std::os::unix::net::UnixListener::bind_addr(&address)
@@ -1711,7 +1722,8 @@ fn bind_dap_supervisor_socket() -> Result<(std::os::unix::net::UnixListener, Str
 /// `owner`, the value of [`DAP_LISTEN_INNER_ENV`], names as `PID:TOKEN`: its
 /// process ID, running this same `hermit` executable (the same file), and
 /// holding the supervisor socket named by PID and TOKEN (see
-/// [`dap_supervisor_socket_name`]). This does not depend on how the parent
+/// [`super::dap_adapter::dap_supervisor_socket_name`]). This does not depend
+/// on how the parent
 /// was given `--dap-listen` (on its command line or in a `--config` file).
 /// Any other parent, a shell that set the variable to its own ID for one, is
 /// not a supervisor.
@@ -1749,7 +1761,10 @@ fn started_by_a_dap_supervisor(owner: &OsStr) -> bool {
         .is_some_and(|parent| Some(parent) == identity("/proc/self/exe".to_owned()));
     // The socket's inode, from /proc/net/unix ("Num RefCount Protocol Flags
     // Type St Inode Path", an abstract path shown with a leading '@').
-    let name = format!("@{}", dap_supervisor_socket_name(parent, token));
+    let name = format!(
+        "@{}",
+        super::dap_adapter::dap_supervisor_socket_name(parent, token)
+    );
     let inodes: Vec<String> = fs::read_to_string("/proc/net/unix")
         .unwrap_or_default()
         .lines()
@@ -2165,7 +2180,8 @@ pub struct RunOpts {
     /// (cpu-unreserved), or it can be made only against runs in this network
     /// namespace (cpu-netns-only: the lock directory, `--pinned-cpu-dir`, is
     /// unusable). `share` runs anyway and prints a named `hermit: warning:`
-    /// notice to stderr (`--pinned-cpu-notice=off` silences it); `refuse`
+    /// notice, into the --log-file when one is given and otherwise to stderr
+    /// (`--pinned-cpu-notice=off` silences it); `refuse`
     /// refuses the run before the guest starts; `wait` (600 s) or
     /// `wait:SECONDS` waits, sleeping, for a CPU to come free, bounded by
     /// `--timeout` too, then refuses. The wait comes before the run's own
@@ -2208,6 +2224,8 @@ pub struct RunOpts {
     /// Mount a file or directory. This uses the same syntax as Docker's `--mount` option. The
     /// source must exist on the host. For a simple bind mount, `--bind` is the shorthand.
     /// With `--image`, only the bind and tmpfs types install, at targets inside the rootfs.
+    /// Hermit does not enter a mount made at `/`, so it refuses every mount at target `/`, a
+    /// bind of `/` itself included; mount it below `/` instead.
     #[clap(long, value_name = "path")]
     pub(crate) mount: Vec<MountArg>,
 
@@ -2220,7 +2238,8 @@ pub struct RunOpts {
     /// `/dev/shm` must not be in the host's `/dev/shm`. `--bind /dev/shm` keeps the host's
     /// `/dev/shm` in place of the guest's private one; `--bind DIR:/dev/shm` uses host
     /// directory `DIR` instead. With `--image`, the target is a path inside the image rootfs,
-    /// created there if missing.
+    /// created there if missing. Hermit does not enter a mount made at `/`, so it refuses a
+    /// target of `/`, whatever the source.
     #[clap(long, value_name = "path")]
     pub(crate) bind: Vec<Bind>,
 
@@ -2368,6 +2387,28 @@ pub struct RunOpts {
     )]
     no_namespace: bool,
 
+    /// On the built-in ptrace backend, create no user namespace, because
+    /// the starter already is real root: keep the PID, IPC, UTS and mount
+    /// namespaces and mount `/proc` in the initial user namespace, where
+    /// that mount is allowed, instead of a descendant user namespace, where
+    /// the kernel refuses a fresh `/proc`. Hermit must start as euid 0 with
+    /// CAP_SYS_ADMIN effective; otherwise the run is refused by name before
+    /// any unshare, and never falls back to creating a user namespace.
+    /// Never chosen from the effective uid alone. Refused by name on every
+    /// other backend and on application-backend or native-exec routes,
+    /// which do not run this mode's ptrace real-root probe.
+    ///
+    /// For the ptrace container guest, differences from the default
+    /// user-namespace mode: the guest runs as host root with no uid/gid
+    /// translation (`uid_map` and `gid_map` show the initial namespace's
+    /// identity mapping), its effective and bounding capability sets are
+    /// the starter's initial-namespace sets, `setgroups` needs no `deny`
+    /// write first, and files the guest creates on shared mounts are owned
+    /// by host root. For gated test runs that must mount a fresh `/proc`,
+    /// not for ordinary use.
+    #[clap(long, conflicts_with_all = ["no_namespace", "namespace_only"])]
+    real_root_no_userns: bool,
+
     /// With `--no-namespace`, the process ID of the guest's first process. Every later process
     /// or thread Hermit numbers gets the next ID not already used by the guest (including its
     /// own clone3 set_tid choices), in the guest's own order of creation, and no
@@ -2499,15 +2540,21 @@ pub struct RunOpts {
     /// step and checks that it produces the same output. An audited run is an
     /// `--image` run on the ptrace backend, and implies `--strict`; without
     /// `--epoch` (or `HERMIT_EPOCH`) its virtual clock starts at the fixed,
-    /// documented default 2026-01-01T00:00:00Z, never at the host's time. The
-    /// guest gets an empty writable `/outbox`, whose files the record keeps;
-    /// everything else it can write (its private `/tmp` and any tmpfs `--mount`)
-    /// is listed by digest and then discarded. DIR receives `step.json` (the
-    /// inputs, the Hermit binary's SHA-256 and the result), `listing.json` (every
-    /// path the guest could write, with its kind, mode, owner and digest),
-    /// `execution.json` (this execution's start time and host) and
-    /// `objects/sha256/` (stdout, stderr and the kept files, by SHA-256). The
-    /// guest's stdout and stderr are printed after it exits, stdout then stderr.
+    /// documented default 2026-01-01T00:00:00Z, never at the host's time; the
+    /// summary line says which. Every input must come from the command line, so
+    /// give `--cpu-profile` (for example `--cpu-profile=x86-64-v2`) unless the
+    /// program declares its profile: a profile auto would choose from this host
+    /// is refused. The guest gets an empty writable `/outbox`, whose files the
+    /// record keeps; everything else it can write (its private `/tmp` and any
+    /// tmpfs `--mount`) is listed by digest and then discarded. DIR receives
+    /// `step.json` (the options, `--env` values included, the image's content
+    /// identity, the guest environment, the Hermit binary's SHA-256 and the
+    /// result; it is meant to be shared), `listing.json` (every path the guest
+    /// could write, with its kind, mode, owner, digest and extended attributes),
+    /// `execution.json` (this execution's start time, host, Hermit path and
+    /// where the image was) and `objects/sha256/` (stdout, stderr and the kept
+    /// files, by SHA-256). The guest's stdout and stderr are printed after it
+    /// exits, stdout then stderr.
     /// With `--record-access-trace-to=DIR/access-trace.jsonl` the run also
     /// writes its access trace and schedule (`DIR/schedule.json`, implied by
     /// the trace) into DIR, outside `step.json`. The step keeps only the
@@ -2521,10 +2568,8 @@ pub struct RunOpts {
     /// (`--bind`, a bind `--mount`, `--tmp`, `--env NAME` without a value,
     /// `--network=host`, `--record-networking`, `--replay-networking`,
     /// `--happens-before`, an input drawn from the host), a stdin other
-    /// than `/dev/null` or a closed one, `--verify` and `--verify-run`
-    /// (check an audited command at L2 with a separate
-    /// `--verify --verify-strict` run), `--no-namespace`, `--namespace-only`,
-    /// a debugger, a backend other than ptrace, a replayed schedule or
+    /// than `/dev/null` or a closed one, `--verify-run`, `--no-namespace`,
+    /// `--namespace-only`, a debugger, a backend other than ptrace, a replayed schedule or
     /// preemption record (`--replay-schedule-from`,
     /// `--replay-preemptions-from`), a file Hermit would write from inside
     /// the image (`--stacktrace-event` with a path,
@@ -2533,8 +2578,30 @@ pub struct RunOpts {
     /// the fixed names above, `--backend-engagement-json`, the global
     /// `--unsafe-ignore-host-seccomp`, and a `--mount` target the image
     /// lacks outside `/tmp` and `/outbox`.
+    /// `hermit analyze` and `hermit bisect` refuse `--audit`. With `--verify`
+    /// (for L2, `--verify --verify-strict --verify-json FILE`), an audited run
+    /// checks its configuration instead: the verify pair runs on the audited
+    /// image tree with its `/outbox`, and no record is written, so DIR is left
+    /// as it is.
     #[clap(long, value_name = "DIR")]
     audit: Option<PathBuf>,
+
+    /// INTERNAL, the `hermit reproduce` rerun seam: the image content this
+    /// audited run must find, as a step record writes its `image` (JSON).
+    /// `hermit reproduce` checks the image at its locator against the record
+    /// and then launches the rerun with that locator, which the rerun
+    /// resolves again; with this option the rerun refuses, naming both
+    /// identities, an image that changed in between, before it reads the
+    /// image's config, materializes the image or starts the guest. Never
+    /// recorded: the step record's `inputs` leave it out. Hidden: only
+    /// `hermit reproduce` passes it.
+    #[clap(long, value_name = "IDENTITY", requires = "audit", hide = true)]
+    audit_expect_image: Option<crate::app::audit::record::StepImage>,
+
+    /// Runtime-only: this audited run's epoch is `--audit`'s documented
+    /// default, not one it was given; its summary line says which.
+    #[clap(skip)]
+    audit_epoch_defaulted: bool,
 
     /// Exactly like "seed" but we generate a seed for you. This is useful if multiple
     /// hermit runs execute in parallel and rand based collisions exist.  "Args" generates
@@ -2873,6 +2940,12 @@ pub struct RunOpts {
     /// manifest, checked against every materialized rootfs before use.
     #[clap(skip)]
     manifest_image: Option<crate::app::manifest::Image>,
+
+    /// Runtime-only: the config of the content an audited run bound with
+    /// its image ([`Self::bind_audit_image`]), from which the guest's
+    /// command, environment and working directory come.
+    #[clap(skip)]
+    audit_image_config: Option<crate::app::podman_store::ImageRunConfig>,
 
     /// Read-only overlay that exposes the rewritten ELF at its original guest path.
     #[clap(skip)]
@@ -4269,6 +4342,9 @@ fn an_exclusive_rewrite_overlay_reports_rewritten_only_once_mounted() {
 /// artifacts, not permission.
 #[test]
 fn analyze_trials_are_refused_before_the_rewrite_cache_is_consulted() {
+    // Its image paths reach Hermit's cache and podman: keep both in this test's own folder.
+    let isolated_home = tempfile::tempdir().expect("an isolated cache root and podman home");
+    let _isolated = crate::app::image_source::test_seam::cache_root_at(isolated_home.path());
     for (args, refusal) in [
         (
             &[
@@ -4396,6 +4472,9 @@ fn the_exclusive_rewrite_is_retained_in_reproducers() {
 /// caller can use without validating anything.
 #[test]
 fn the_exclusive_rewrite_is_refused_at_every_entry_that_would_prepare_it() {
+    // Its image paths reach Hermit's cache and podman: keep both in this test's own folder.
+    let isolated_home = tempfile::tempdir().expect("an isolated cache root and podman home");
+    let _isolated = crate::app::image_source::test_seam::cache_root_at(isolated_home.path());
     let refusal = "a guest run from an OCI image (--image, hermit oci run)";
     let image = run_opts_for(&[
         "hermit",
@@ -4448,6 +4527,9 @@ fn the_exclusive_rewrite_is_refused_at_every_entry_that_would_prepare_it() {
 /// without the rewrite the same image run is not refused for it.
 #[test]
 fn the_exclusive_rewrite_is_refused_for_an_image_run() {
+    // Its image paths reach Hermit's cache and podman: keep both in this test's own folder.
+    let isolated_home = tempfile::tempdir().expect("an isolated cache root and podman home");
+    let _isolated = crate::app::image_source::test_seam::cache_root_at(isolated_home.path());
     let refusal = "a guest run from an OCI image (--image, hermit oci run)";
     let mut image = run_opts_for(&[
         "hermit",
@@ -4477,6 +4559,9 @@ fn the_exclusive_rewrite_is_refused_for_an_image_run() {
 /// bytes changed, is another preparation.
 #[test]
 fn trial_preparations_are_keyed_by_every_input_they_read() {
+    // Its image paths reach Hermit's cache and podman: keep both in this test's own folder.
+    let isolated_home = tempfile::tempdir().expect("an isolated cache root and podman home");
+    let _isolated = crate::app::image_source::test_seam::cache_root_at(isolated_home.path());
     let directory = tempfile::tempdir().unwrap();
     let library = directory.path().join("liblse.so");
     std::fs::write(&library, b"first").unwrap();
@@ -5803,6 +5888,998 @@ fn an_image_mount_is_refused_by_shape() {
         assert!(refused.contains(named), "{spec}: {refused}");
         assert!(refused.contains("--bind target"), "{spec}: {refused}");
     }
+}
+
+/// The text of the rule that refuses every mount at `/`.
+#[cfg(test)]
+const ROOT_RULE: &str = "would not become the guest's root: Hermit refuses every mount at /";
+
+/// Every mount at the root is refused by name before launch: a bind of another
+/// source, a bind with no source, a fresh filesystem, and a bind of the root
+/// itself however its source is spelled, at `/` or at a path that resolves to
+/// it (here `/proc/self/root`, which is `/` whatever the temporary directory
+/// is). The container makes such a mount over the root but never enters it,
+/// so the guest would keep the current root. Every mount below the root stays
+/// allowed.
+#[test]
+fn a_mount_at_the_root_the_guest_would_not_enter_is_refused_by_name() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let other = dir.path().display().to_string();
+    let to_root = dir.path().join("to-root");
+    std::os::unix::fs::symlink("/", &to_root).expect("symlink to the root");
+    let to_root = to_root.display().to_string();
+    let validate = |flag: &str| {
+        run_opts_for(&["hermit", "run", flag, "/bin/true"]).validate_args_with_perf_support(true)
+    };
+    for (flag, spelling) in [
+        (
+            format!("--mount=type=bind,source={other},target=/"),
+            "--mount",
+        ),
+        ("--mount=type=tmpfs,target=/".to_string(), "--mount"),
+        ("--mount=target=/".to_string(), "--mount"),
+        (
+            format!("--mount=type=bind,source={other},target=/proc/self/root"),
+            "--mount",
+        ),
+        (format!("--bind={other}:/"), "--bind"),
+        ("--mount=type=bind,source=/,target=/".to_string(), "--mount"),
+        ("--bind=/:/".to_string(), "--bind"),
+        (
+            format!("--mount=type=bind,source={to_root},target=/"),
+            "--mount",
+        ),
+    ] {
+        let refused = validate(&flag).expect_err(&flag).to_string();
+        assert!(refused.contains(ROOT_RULE), "{flag}: {refused}");
+        assert!(refused.starts_with(spelling), "{flag}: {refused}");
+    }
+    for flag in [
+        format!("--bind={other}:/srv"),
+        "--mount=type=tmpfs,target=/scratch".to_string(),
+    ] {
+        validate(&flag).unwrap_or_else(|error| panic!("{flag}: {error:#}"));
+    }
+}
+
+/// The root check's two decisions over `flags`, in production's order, for the
+/// tests below of where a mount lands, which the container judges as it
+/// installs it: over the caller's earlier mounts, at the target the command
+/// uses. Option validation, then the launch's staging judgement on the private
+/// `/tmp` staging directory it makes ([`RunOpts::tmpfs`]), which alone decides
+/// a staged step of a plan with a target under `/tmp` and no `--tmp`. The steps
+/// production takes between the two (reserving standard input, looking the
+/// program up through the mounts) are not run, so a plan that production
+/// reports as a missing program first is a root refusal here; and validation
+/// runs with perf support assumed.
+#[cfg(test)]
+fn validate_mount_flags(flags: &[String]) -> Result<(), Error> {
+    let mut argv = vec!["hermit", "run"];
+    argv.extend(flags.iter().map(String::as_str));
+    argv.push("/bin/true");
+    let mut options = run_opts_for(&argv);
+    options.validate_args_with_perf_support(true)?;
+    options.tmpfs()?;
+    Ok(())
+}
+
+/// `dir` reached through `/proc/self/root` (which is `/`): a path to a real
+/// directory that does not lie under `/tmp`, which `hermit run` stages,
+/// whatever the temporary directory is.
+#[cfg(test)]
+fn via_proc_root(dir: &tempfile::TempDir) -> String {
+    format!("/proc/self/root{}", dir.path().display())
+}
+
+/// A host autofs mountpoint for the autofs unit rows, with the directory that
+/// holds it, from Hermit's own reading of this process's mount table
+/// (`host_mount_rows`), by the rule of the cli rows' helper of that name: the
+/// first in path order that lies under neither `/proc` nor `/sys`, has nothing
+/// else mounted at its own path, and whose parent is not `/` (which the root
+/// rule would judge first) and lies at or below no autofs mountpoint. `None`
+/// on a host with none.
+#[cfg(test)]
+fn host_autofs_below_a_directory() -> Option<(PathBuf, PathBuf)> {
+    autofs_below_a_directory_in(
+        &super::container::host_mount_rows().expect("read the host mount table"),
+    )
+}
+
+/// [`host_autofs_below_a_directory`]'s choice from the mount table `rows`, each mountpoint read as
+/// the autofs check reads it (`detcore_model::container_mounts::unescape_mountinfo_path`); a row
+/// whose mountpoint does not unescape is no candidate.
+#[cfg(test)]
+fn autofs_below_a_directory_in(
+    rows: &[detcore_model::container_mounts::ContainerMount],
+) -> Option<(PathBuf, PathBuf)> {
+    let path = |row: &detcore_model::container_mounts::ContainerMount| {
+        detcore_model::container_mounts::unescape_mountinfo_path(&row.mountpoint)
+            .map(|bytes| PathBuf::from(OsStr::from_bytes(&bytes)))
+            .unwrap_or_default()
+    };
+    let autofs: Vec<PathBuf> = rows
+        .iter()
+        .filter(|row| row.fstype == b"autofs")
+        .map(path)
+        .collect();
+    let mut candidates: Vec<&PathBuf> = autofs
+        .iter()
+        .filter(|mountpoint| {
+            let parent = mountpoint.parent().unwrap_or(Path::new("/"));
+            !mountpoint.starts_with("/proc")
+                && !mountpoint.starts_with("/sys")
+                && rows.iter().filter(|row| path(row) == **mountpoint).count() == 1
+                && parent != Path::new("/")
+                && !autofs.iter().any(|other| parent.starts_with(other))
+        })
+        .collect();
+    candidates.sort();
+    let mountpoint = (*candidates.first()?).clone();
+    let parent = mountpoint.parent()?.to_path_buf();
+    Some((mountpoint, parent))
+}
+
+/// Of a plan with a target under `/tmp` and no `--tmp`, option validation
+/// judges the steps it can place with the root check alone and leaves the
+/// autofs check to the launch, which judges the whole plan on the staging
+/// directory it makes ([`RunOpts::tmpfs`]): a bind of a tree holding a host
+/// autofs mount, beside such a staged target, passes validation and is refused
+/// by name at the launch. Without the staged target the plan's paths are all
+/// known, and validation refuses the same bind by name. Skipped by name on a
+/// host with no autofs mount below a plain directory.
+#[test]
+fn a_staged_plans_autofs_bind_is_refused_at_the_launch_not_in_validation() {
+    const TEST: &str = "a_staged_plans_autofs_bind_is_refused_at_the_launch_not_in_validation";
+    let Some((_, parent)) = host_autofs_below_a_directory() else {
+        crate::test_skip::record_test_skip(
+            TEST,
+            "this host has no autofs mount below a plain directory",
+        );
+        return;
+    };
+    let staged_source = tempfile::tempdir().expect("tempdir");
+    let target = tempfile::tempdir().expect("tempdir");
+    let staged = format!("--bind={}:/tmp/staged", staged_source.path().display());
+    let holds = format!("--bind={}:{}", parent.display(), via_proc_root(&target));
+    let want = format!("holds the autofs mount at {}/", parent.display());
+
+    let mut options = run_opts_for(&["hermit", "run", &staged, &holds, "/bin/true"]);
+    options
+        .validate_args_with_perf_support(true)
+        .unwrap_or_else(|error| {
+            panic!("validation must leave the autofs check to the launch: {error:#}")
+        });
+    let refused = match options.tmpfs() {
+        Ok(_) => panic!("the launch must refuse a bind of a tree holding an autofs mount"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(refused.contains(&want), "{refused}");
+
+    let mut options = run_opts_for(&["hermit", "run", &holds, "/bin/true"]);
+    let refused = match options.validate_args_with_perf_support(true) {
+        Ok(()) => panic!("validation must refuse a plan whose paths are all known"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(refused.contains(&want), "{refused}");
+}
+
+/// A later bind's source below a staged target is judged through the staged
+/// copy, as the setup resolves it (`refuse_binds_on_autofs` resolves each
+/// source over the plan's earlier steps). A bind source is never staged, so it
+/// reaches below a staged target only through a staging directory the caller
+/// can name: with `--tmp`, the source `DIR/x/l` lies below the earlier bind
+/// staged at `DIR/x`. Where the host path and the staged copy disagree,
+/// validation and the launch ([`RunOpts::tmpfs`]) both follow the copy: a
+/// source whose host path is a plain directory but whose copy is a link to a
+/// tree holding an autofs mount is refused by name, and one whose host path is
+/// that link but whose copy is a plain directory is accepted. A guard: before
+/// the autofs check no source was judged, and the check has resolved sources
+/// over the earlier steps since it was added. Skipped by name on a host with no
+/// autofs mount below a plain directory.
+#[test]
+fn a_later_binds_source_below_a_staged_target_is_judged_through_the_staged_copy() {
+    const TEST: &str =
+        "a_later_binds_source_below_a_staged_target_is_judged_through_the_staged_copy";
+    let Some((_, parent)) = host_autofs_below_a_directory() else {
+        crate::test_skip::record_test_skip(
+            TEST,
+            "this host has no autofs mount below a plain directory",
+        );
+        return;
+    };
+    let want = format!("holds the autofs mount at {}/", parent.display());
+    let target = tempfile::tempdir().expect("tempdir");
+    // `--tmp` at `tmp`, an earlier bind of `copy` staged at `tmp/x`, and a
+    // later bind of the source `tmp/x/l`.
+    let flags_for = |tmp: &Path, copy: &Path| {
+        vec![
+            format!("--tmp={}", tmp.display()),
+            format!("--bind={}:/tmp/x", copy.display()),
+            format!(
+                "--bind={}:{}",
+                tmp.join("x/l").display(),
+                via_proc_root(&target)
+            ),
+        ]
+    };
+    let options = |flags: &[String]| {
+        let mut argv = vec!["hermit", "run"];
+        argv.extend(flags.iter().map(String::as_str));
+        argv.push("/bin/true");
+        run_opts_for(&argv)
+    };
+
+    // The host path is a plain directory; the staged copy is a link to the
+    // tree that holds the autofs mount.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let copy = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(tmp.path().join("x/l")).expect("make the host path");
+    std::os::unix::fs::symlink(&parent, copy.path().join("l")).expect("link the copy");
+    let flags = flags_for(tmp.path(), copy.path());
+    let named = format!("--bind source {}", tmp.path().join("x/l").display());
+    let refused = match options(&flags).validate_args_with_perf_support(true) {
+        Ok(()) => {
+            panic!("validation must refuse a source whose staged copy holds an autofs mount")
+        }
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(
+        refused.contains(&named) && refused.contains(&want),
+        "{refused}"
+    );
+    let refused = match options(&flags).tmpfs() {
+        Ok(_) => panic!("the launch must refuse a source whose staged copy holds an autofs mount"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(
+        refused.contains(&named) && refused.contains(&want),
+        "{refused}"
+    );
+
+    // The host path is the link; the staged copy is a plain directory.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let copy = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(tmp.path().join("x")).expect("make the host directory");
+    std::os::unix::fs::symlink(&parent, tmp.path().join("x/l")).expect("link the host path");
+    fs::create_dir(copy.path().join("l")).expect("make the copy's directory");
+    let flags = flags_for(tmp.path(), copy.path());
+    let mut accepted = options(&flags);
+    accepted
+        .validate_args_with_perf_support(true)
+        .unwrap_or_else(|error| panic!("validation must follow the staged copy: {error:#}"));
+    accepted
+        .tmpfs()
+        .unwrap_or_else(|error| panic!("the launch must follow the staged copy: {error:#}"));
+}
+
+/// A synthetic host mount table for the adapter rows below, as `/proc/self/mountinfo` lists
+/// rows: the root, then one autofs mount at each path in `autofs`, each a child of the root.
+/// Paths are escaped as the kernel escapes them there (space, tab, newline and backslash as
+/// three octal digits).
+#[cfg(test)]
+fn mount_table_with_autofs_at(
+    autofs: &[&Path],
+) -> Vec<detcore_model::container_mounts::ContainerMount> {
+    let mut text = b"1 0 0:1 / / rw,relatime - xfs xfs rw\n".to_vec();
+    for (index, path) in autofs.iter().enumerate() {
+        let id = index + 2;
+        text.extend_from_slice(format!("{id} 1 0:{id} / ").as_bytes());
+        for &byte in path.as_os_str().as_bytes() {
+            if matches!(byte, b' ' | b'\t' | b'\n' | b'\\') {
+                text.extend_from_slice(format!("\\{byte:03o}").as_bytes());
+            } else {
+                text.push(byte);
+            }
+        }
+        text.extend_from_slice(b" rw,relatime - autofs autofs rw\n");
+    }
+    detcore_model::container_mounts::parse_container_mounts(&text)
+        .expect("the synthetic rows parse")
+}
+
+/// A bind a backend adapter adds ([`RunOpts::with_adapter_mounts`], which
+/// `backend_hook::with_runtime_mounts` calls) is in the plan the autofs check judges
+/// ([`RunOpts::caller_mount_plan`]), and a refusal names it the backend's, by the counted tail
+/// alone: on a synthetic mount table with an autofs mount at one source, the adapter's bind of it
+/// is refused as "the backend's bind", the caller's bind of it as "--bind", and of two adapter
+/// binds the second, on the autofs mount, as the backend's. A plan with no bind on it is accepted.
+#[test]
+fn an_adapters_bind_of_an_autofs_mount_is_refused_by_name_as_the_backends() {
+    let plain = tempfile::tempdir().expect("tempdir");
+    let auto = tempfile::tempdir().expect("tempdir");
+    let staging = tempfile::tempdir().expect("tempdir");
+    let auto_path = fs::canonicalize(auto.path()).expect("canonicalize the autofs stand-in");
+    let rows = mount_table_with_autofs_at(&[&auto_path]);
+    let plain_bind = format!("--bind={}:/srv/caller", plain.path().display());
+    let auto_bind = format!("--bind={}:/srv/caller", auto_path.display());
+    let judge = |caller: &str, adapter: &[Bind]| -> Result<(), String> {
+        let options = run_opts_for(&["hermit", "run", caller, "/bin/true"])
+            .with_adapter_mounts(adapter, Vec::new());
+        let plan = options
+            .caller_mount_plan(Some(staging.path()))
+            .expect("a plan given a staging directory is decided");
+        super::container::refuse_binds_on_autofs(plan, &rows).map_err(|error| error.to_string())
+    };
+    let at = auto_path.display();
+    let lies_on = format!("lies on the autofs mount at {at},");
+
+    let backend = format!("the backend's bind source {at} (target /srv/backend)");
+    let refused =
+        judge(&plain_bind, &[Bind::new(&auto_path, "/srv/backend")]).expect_err("refused");
+    assert!(
+        refused.starts_with(&backend) && refused.contains(&lies_on),
+        "{refused}"
+    );
+
+    let caller = format!("--bind source {at} (target /srv/caller)");
+    let refused =
+        judge(&auto_bind, &[Bind::new(plain.path(), "/srv/backend")]).expect_err("refused");
+    assert!(
+        refused.starts_with(&caller) && refused.contains(&lies_on),
+        "{refused}"
+    );
+
+    let second = format!("the backend's bind source {at} (target /srv/second)");
+    let two = [
+        Bind::new(plain.path(), "/srv/first"),
+        Bind::new(&auto_path, "/srv/second"),
+    ];
+    let refused = judge(&plain_bind, &two).expect_err("refused");
+    assert!(refused.starts_with(&second), "{refused}");
+
+    assert_eq!(
+        judge(&plain_bind, &[Bind::new(plain.path(), "/srv/backend")]),
+        Ok(())
+    );
+}
+
+/// The launch's own judgement ([`RunOpts::tmpfs`]) refuses, by name as the backend's, a bind a
+/// backend adapter adds whose source holds a host autofs mount, over this host's mount table;
+/// under `--namespace-only`, which marks no autofs mount unbindable, the same launch is accepted.
+/// Skipped by name on a host with no autofs mount below a plain directory.
+#[test]
+fn the_launch_refuses_an_adapters_bind_of_a_tree_holding_a_host_autofs_mount() {
+    const TEST: &str = "the_launch_refuses_an_adapters_bind_of_a_tree_holding_a_host_autofs_mount";
+    let Some((_, parent)) = host_autofs_below_a_directory() else {
+        crate::test_skip::record_test_skip(
+            TEST,
+            "this host has no autofs mount below a plain directory",
+        );
+        return;
+    };
+    let target = tempfile::tempdir().expect("tempdir");
+    let target_path = via_proc_root(&target);
+    let adapter = [Bind::new(&parent, &target_path)];
+    let want = format!(
+        "the backend's bind source {} (target {target_path}) holds the autofs mount at {}/",
+        parent.display(),
+        parent.display()
+    );
+    let options =
+        run_opts_for(&["hermit", "run", "/bin/true"]).with_adapter_mounts(&adapter, Vec::new());
+    let refused = match options.tmpfs() {
+        Ok(_) => panic!("the launch must refuse the adapter's bind"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(refused.contains(&want), "{refused}");
+
+    let options = run_opts_for(&["hermit", "run", "--namespace-only", "/bin/true"])
+        .with_adapter_mounts(&adapter, Vec::new());
+    if let Err(error) = options.tmpfs() {
+        panic!("under --namespace-only the launch must accept it: {error:#}");
+    }
+}
+
+/// The autofs test helper reads mountpoints as the autofs check does
+/// (`detcore_model::container_mounts::unescape_mountinfo_path`): an autofs mountpoint whose name
+/// the kernel escapes in mountinfo (here a space) is chosen by its real path.
+#[test]
+fn the_autofs_test_helper_reads_mountpoints_as_the_check_does() {
+    let rows = mount_table_with_autofs_at(&[Path::new("/srv/a b/key")]);
+    assert_eq!(
+        autofs_below_a_directory_in(&rows),
+        Some((PathBuf::from("/srv/a b/key"), PathBuf::from("/srv/a b")))
+    );
+}
+
+/// `--no-namespace` refuses `--bind` and `--mount` as the arguments are parsed (its clap
+/// conflicts), before any mount check, so no bind reaches the autofs check on that route.
+#[test]
+fn no_namespace_refuses_binds_and_mounts_as_the_arguments_are_parsed() {
+    for flag in ["--bind=/etc:/srv/x", "--mount=type=tmpfs,target=/srv/x"] {
+        let error = match RunOpts::try_parse_from(["run", "--no-namespace", flag, "/bin/true"]) {
+            Ok(_) => panic!("{flag} must conflict with --no-namespace"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{flag}: {error}"
+        );
+    }
+}
+
+/// (i) A tmpfs below an earlier bind, where the bound source links to `/`,
+/// lands on the root, though the host has nothing at that path.
+#[test]
+fn a_tmpfs_below_an_earlier_bind_that_links_to_the_root_is_refused() {
+    let source = tempfile::tempdir().expect("tempdir");
+    std::os::unix::fs::symlink("/", source.path().join("up")).expect("symlink to the root");
+    let landing = tempfile::tempdir().expect("tempdir");
+    let flags = [
+        format!(
+            "--mount=type=bind,source={},target={}",
+            source.path().display(),
+            via_proc_root(&landing)
+        ),
+        format!("--mount=type=tmpfs,target={}/up", via_proc_root(&landing)),
+    ];
+    let refused = validate_mount_flags(&flags)
+        .expect_err("refused")
+        .to_string();
+    assert!(
+        refused.contains("would not become the guest's root") && refused.starts_with("--mount"),
+        "{refused}"
+    );
+}
+
+/// (ii) A target under `/tmp` goes into the private staging directory, so
+/// `/tmp/..` is that directory's parent, not the root, whatever the host's
+/// `/tmp/..` is.
+#[test]
+fn a_tmp_target_is_judged_in_the_private_staging_directory() {
+    validate_mount_flags(&["--mount=type=tmpfs,target=/tmp/..".to_string()])
+        .unwrap_or_else(|error| panic!("{error:#}"));
+}
+
+/// (iii) A bind whose source is a link to `/` on the host, but which an
+/// earlier bind has replaced, binds that other directory at `/`.
+#[test]
+fn a_root_bind_whose_source_an_earlier_bind_replaced_is_refused() {
+    let other = tempfile::tempdir().expect("tempdir");
+    fs::create_dir(other.path().join("r")).expect("the replacing directory");
+    let host = tempfile::tempdir().expect("tempdir");
+    std::os::unix::fs::symlink("/", host.path().join("r")).expect("symlink to the root");
+    let flags = [
+        format!(
+            "--mount=type=bind,source={},target={}",
+            other.path().display(),
+            via_proc_root(&host)
+        ),
+        format!("--bind={}/r:/", via_proc_root(&host)),
+    ];
+    let refused = validate_mount_flags(&flags)
+        .expect_err("refused")
+        .to_string();
+    assert!(
+        refused.contains("would not become the guest's root") && refused.starts_with("--bind"),
+        "{refused}"
+    );
+}
+
+/// A target that cannot be resolved (a link loop), or that runs below a fresh
+/// procfs whose links the model cannot see, is refused rather than guessed at.
+#[test]
+fn a_mount_whose_landing_cannot_be_resolved_is_refused() {
+    let looped = tempfile::tempdir().expect("tempdir");
+    std::os::unix::fs::symlink("loop", looped.path().join("loop")).expect("a looping link");
+    let procfs = tempfile::tempdir().expect("tempdir");
+    for flags in [
+        vec![format!(
+            "--mount=type=tmpfs,target={}/loop",
+            via_proc_root(&looped)
+        )],
+        vec![
+            format!("--mount=type=proc,target={}", via_proc_root(&procfs)),
+            format!(
+                "--mount=type=tmpfs,target={}/self/root",
+                via_proc_root(&procfs)
+            ),
+        ],
+    ] {
+        let refused = validate_mount_flags(&flags)
+            .expect_err("refused")
+            .to_string();
+        assert!(
+            refused.contains("cannot tell where this mount would land"),
+            "{flags:?}: {refused}"
+        );
+    }
+}
+
+/// A target that walks into a fresh procfs and climbs back out by `..` is
+/// refused, though it ends at the procfs's own mountpoint: in the kernel,
+/// `p/self/root` is the task's root, so `p/self/root/../..` is `/`, and the
+/// tmpfs would land there.
+#[test]
+fn a_target_that_climbs_out_of_a_procfs_is_refused() {
+    let flags = [
+        "--mount=type=proc,target=/tmp/p".to_string(),
+        "--mount=type=tmpfs,target=/tmp/p/self/root/../..".to_string(),
+    ];
+    let refused = validate_mount_flags(&flags)
+        .expect_err("refused")
+        .to_string();
+    assert!(
+        refused.contains("cannot tell where this mount would land")
+            && refused.contains("a fresh filesystem it cannot see into"),
+        "{refused}"
+    );
+}
+
+/// A procfs mounted over an earlier, deeper tmpfs covers it: in the kernel
+/// `p/self` is then the procfs's own link, so `p/self/root` is the task's
+/// root and the last tmpfs would land on `/`. The covered tmpfs at `p/self`
+/// must not answer for that path.
+#[test]
+fn a_target_through_a_mount_a_later_procfs_covers_is_refused() {
+    let flags = [
+        "--mount=type=tmpfs,target=/tmp/p/self".to_string(),
+        "--mount=type=proc,target=/tmp/p".to_string(),
+        "--mount=type=tmpfs,target=/tmp/p/self/root".to_string(),
+    ];
+    let refused = validate_mount_flags(&flags)
+        .expect_err("refused")
+        .to_string();
+    assert!(
+        refused.contains("cannot tell where this mount would land")
+            && refused.contains("/p/self, an earlier mount that a later one covers"),
+        "{refused}"
+    );
+}
+
+/// A bind of `/` at `/` is refused at its own step, by the rule for a mount
+/// at `/`, before any later step is judged: here after the procfs of the case
+/// above that covers an earlier tmpfs, and before the tmpfs through the
+/// covered path.
+#[test]
+fn a_bind_of_the_root_is_refused_at_its_own_step() {
+    let flags = [
+        "--mount=type=tmpfs,target=/tmp/p/self".to_string(),
+        "--mount=type=proc,target=/tmp/p".to_string(),
+        "--mount=type=bind,source=/,target=/".to_string(),
+        "--mount=type=tmpfs,target=/tmp/p/self/root".to_string(),
+    ];
+    let refused = validate_mount_flags(&flags)
+        .expect_err("refused")
+        .to_string();
+    assert!(
+        refused.starts_with("--mount source / at target / ") && refused.contains(ROOT_RULE),
+        "{refused}"
+    );
+}
+
+/// A bind of `/` at `/` is refused, and with it a plan that binds into the
+/// private `/tmp` after it: the bind is stacked on the root, where a `..`
+/// that reaches `/` steps onto it (fs/namei.c), so no mount at `/` is
+/// accepted, the bind of `/` included.
+#[test]
+fn a_bind_into_tmp_after_a_bind_of_the_root_over_itself_is_refused_at_the_root() {
+    let source = tempfile::tempdir().expect("tempdir");
+    let flags = [
+        "--bind=/:/".to_string(),
+        format!("--bind={}:/tmp/y", source.path().display()),
+    ];
+    let refused = validate_mount_flags(&flags)
+        .expect_err("refused")
+        .to_string();
+    assert!(
+        refused.starts_with("--bind source / at target / ") && refused.contains(ROOT_RULE),
+        "{refused}"
+    );
+}
+
+/// Every caller bind in the root check's plan carries `MS_BIND`, so a
+/// propagation flag riding on it goes in the same mount(2) call, which Linux
+/// handles as a bind and returns before changing any propagation
+/// (`path_mount`, fs/namespace.c at v7.1.3, lines 4150-4153): no caller bind
+/// changes a mount's propagation type. And each is recursive exactly when it
+/// is installed so: every `--bind`, and a `--mount` bind unless its
+/// bind-propagation is shared, slave or private.
+#[test]
+fn every_caller_bind_in_the_plan_is_a_bind_recursive_as_installed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let s = dir.path().display();
+    let flags = [
+        format!("--bind={s}:/opt/x"),
+        format!("--bind={s}:/tmp/y"),
+        format!("--mount=type=bind,source={s},target=/opt/z"),
+        format!("--mount=type=bind,source={s},target=/opt/r,bind-propagation=rshared"),
+        format!("--mount=type=bind,source={s},target=/opt/w,bind-propagation=shared"),
+    ];
+    let mut argv = vec!["hermit", "run"];
+    argv.extend(flags.iter().map(String::as_str));
+    argv.push("/bin/true");
+    let opts = run_opts_for(&argv);
+    let staging = tempfile::tempdir().expect("staging tempdir");
+    let mut seen = 0;
+    for step in opts
+        .caller_mount_plan(Some(staging.path()))
+        .expect("a plan given a staging directory")
+    {
+        let PlanStep::Caller { given, mount, .. } = step else {
+            continue;
+        };
+        let recursive = mount.clone().flags(MountFlags::MS_REC) == mount;
+        assert!(
+            super::container::is_bind_mount(&mount),
+            "{given:?}: not a bind"
+        );
+        assert_eq!(recursive, given != Path::new("/opt/w"), "{given:?}");
+        seen += 1;
+    }
+    assert_eq!(seen, flags.len());
+}
+
+/// The root check judges the mounts [`RunOpts::mounts_on`] really installs:
+/// for each case, the plan the root check is given on the production route
+/// names the same caller mounts, at the same targets, in the same order
+/// around the private shared-memory filesystem, as the install list
+/// `mounts_on` builds with the staging directory the launch makes
+/// ([`RunOpts::tmpfs`]). The cases: a target under `/tmp` without `--tmp`,
+/// `--tmp`, the shared-memory split, binds before and after a tmpfs, and the
+/// bind that keeps the host's shared-memory directory.
+#[test]
+fn the_root_checks_plan_agrees_with_what_mounts_on_installs() {
+    let source = tempfile::tempdir().expect("tempdir");
+    let src = source.path().display().to_string();
+    let chosen_tmp = tempfile::tempdir().expect("tempdir");
+    let shm = GUEST_DEV_SHM;
+    for flags in [
+        vec![
+            "--mount=type=tmpfs,target=/tmp/x".to_string(),
+            format!("--bind={src}:/srv/a"),
+        ],
+        vec![
+            format!("--tmp={}", chosen_tmp.path().display()),
+            format!("--bind={src}:/tmp/y"),
+            "--mount=type=tmpfs,target=/tmp/y/z".to_string(),
+        ],
+        vec![
+            format!("--mount=type=tmpfs,target={shm}/x"),
+            format!("--bind={src}:{shm}/y"),
+            format!("--bind={src}:/srv/b"),
+        ],
+        vec![
+            format!("--bind={src}:/srv/c"),
+            "--mount=type=tmpfs,target=/srv/c/t".to_string(),
+            format!("--bind={src}:/srv/c/t/u"),
+        ],
+        vec![
+            format!("--bind={shm}"),
+            format!("--mount=type=tmpfs,target={shm}/w"),
+        ],
+    ] {
+        let mut argv = vec!["hermit", "run"];
+        argv.extend(flags.iter().map(String::as_str));
+        argv.push("/bin/true");
+        let ro = run_opts_for(&argv);
+        // NOTE: the staging directory comes from the launch's own maker
+        // (`RunOpts::staging`, as `RunOpts::tmpfs` makes it) without the root
+        // check's verdict. The property here is about the plan, not the
+        // verdict: the plan the check is given names what `mounts_on`
+        // installs, which must hold whether the check accepts the plan or
+        // refuses it (it refuses the fourth case). The plan is the one the
+        // launch's check is given on this directory.
+        let tmpfs = ro.staging(|_| Ok(())).expect("staging directory");
+        let installed: Vec<Mount> = ro
+            .mounts_on(tmpfs.path(), HostLayout::of_host())
+            .expect("mount plan")
+            .mounts
+            .into_iter()
+            .map(|planned| planned.mount)
+            .collect();
+        let plan = ro
+            .caller_mount_plan(Some(tmpfs.path()))
+            .expect("a plan given a staging directory");
+        super::container::plan_agrees_with(&plan, &installed)
+            .unwrap_or_else(|why| panic!("{flags:?}: {why}"));
+    }
+}
+
+/// The root check's plan is undecided (`None`) exactly when a target goes
+/// under `/tmp` and there is no staging directory yet; option validation
+/// then leaves the plan to the launch ([`RunOpts::tmpfs`]). Every other plan
+/// is decided without a directory, a plan with `--tmp` is decided from
+/// `--tmp` as option validation decides it, and a plan given a directory
+/// always is.
+#[test]
+fn the_root_checks_plan_is_undecided_only_for_a_target_under_tmp_without_a_directory() {
+    let source = tempfile::tempdir().expect("tempdir");
+    let src = source.path().display().to_string();
+    let staging = tempfile::tempdir().expect("staging tempdir");
+    let chosen = format!("--tmp={}", staging.path().display());
+    let shm = GUEST_DEV_SHM;
+    for (flags, under_tmp) in [
+        (vec![], false),
+        (vec![format!("--bind={src}:/srv/a")], false),
+        (vec!["--mount=type=tmpfs,target=/srv/b".to_string()], false),
+        (vec![format!("--bind={src}:/tmpx")], false),
+        (vec![format!("--bind={src}:{shm}/y")], false),
+        (vec![format!("--bind={shm}")], false),
+        (vec![format!("--bind={src}:/tmp")], true),
+        (vec![format!("--bind={src}:/tmp/y")], true),
+        (vec!["--mount=type=tmpfs,target=/tmp/x".to_string()], true),
+        (
+            vec![
+                format!("--bind={src}:/srv/c"),
+                "--mount=type=tmpfs,target=/tmp/z".to_string(),
+            ],
+            true,
+        ),
+        (vec![chosen, format!("--bind={src}:/tmp/y")], true),
+    ] {
+        let mut argv = vec!["hermit", "run"];
+        argv.extend(flags.iter().map(String::as_str));
+        argv.push("/bin/true");
+        let ro = run_opts_for(&argv);
+        assert_eq!(
+            ro.caller_mount_plan(None).is_none(),
+            under_tmp,
+            "{flags:?}: undecided without a staging directory exactly when a target is under /tmp"
+        );
+        assert_eq!(
+            ro.caller_mount_plan(ro.tmp.as_deref()).is_none(),
+            under_tmp && ro.tmp.is_none(),
+            "{flags:?}: as option validation decides it"
+        );
+        assert!(
+            ro.caller_mount_plan(Some(staging.path())).is_some(),
+            "{flags:?}: decided with a staging directory"
+        );
+    }
+}
+
+/// A plan whose private `/tmp` comes first (its staging root in the host's
+/// shared-memory directory) and that defers a step into the private
+/// shared-memory filesystem is refused by name in option validation, which
+/// creates no directory; the same plan with the staging root elsewhere is
+/// accepted. (A staging root there is named, never made: validation alone
+/// runs.) The bind's source, `/etc`, is outside host `/tmp`: a bind from
+/// there is refused for that cause instead (the next test).
+#[test]
+fn a_step_into_the_private_dev_shm_after_a_private_tmp_kept_there_is_refused_by_name() {
+    let elsewhere = tempfile::tempdir().expect("a staging root outside");
+    let bind = format!("--bind=/etc:{GUEST_DEV_SHM}/y");
+    let validate = |tmp: String| {
+        let mut options = run_opts_for(&["hermit", "run", &tmp, &bind, "/bin/true"]);
+        options
+            .validate_args_with_perf_support(true)
+            .map_err(|error| format!("{error:#}"))
+    };
+    let refused = validate(format!(
+        "--tmp={GUEST_DEV_SHM}/hermit-staging-root-never-made"
+    ))
+    .expect_err("a deferred step after a private /tmp kept in shared memory must be refused");
+    assert!(
+        refused.contains(&format!(
+            "--bind target {GUEST_DEV_SHM}/y goes into the guest's private"
+        )) && refused.contains("so it refuses the pair"),
+        "{refused}"
+    );
+    assert_eq!(
+        validate(format!("--tmp={}", elsewhere.path().display())),
+        Ok(())
+    );
+}
+
+/// A deferred bind whose source is in host `/tmp`, in a plan whose private
+/// `/tmp` comes first, is refused in option validation for that more specific
+/// cause, in the words the launch's setup used before the refusal moved here:
+/// the private `/tmp` covers host `/tmp` before the bind is made. That holds
+/// for such a bind anywhere among the deferred steps (here after one from
+/// `/etc`); with the staging root elsewhere the same plan is accepted. The
+/// source is host `/tmp` itself, which exists, so the test makes nothing
+/// there.
+#[test]
+fn a_deferred_bind_from_host_tmp_after_a_private_tmp_kept_in_shared_memory_names_that_cause() {
+    let source = "/tmp";
+    let elsewhere = tempfile::tempdir().expect("a staging root outside");
+    let first = format!("--bind=/etc:{GUEST_DEV_SHM}/a");
+    let from_tmp = format!("--bind={source}:{GUEST_DEV_SHM}/b");
+    let validate = |tmp: String| {
+        let mut options = run_opts_for(&["hermit", "run", &tmp, &first, &from_tmp, "/bin/true"]);
+        options
+            .validate_args_with_perf_support(true)
+            .map_err(|error| format!("{error:#}"))
+    };
+    let refused = validate(format!(
+        "--tmp={GUEST_DEV_SHM}/hermit-staging-root-never-made"
+    ))
+    .expect_err("a deferred bind from host /tmp after a private /tmp kept in shared memory");
+    assert!(
+        refused.contains(&format!(
+            "cannot bind {source} from host /tmp to {GUEST_DEV_SHM}/b in the guest's private \
+             {GUEST_DEV_SHM}: the guest's private /tmp is kept in host {GUEST_DEV_SHM}"
+        )) && refused.contains("covers host /tmp before the bind is made"),
+        "{refused}"
+    );
+    assert!(!refused.contains("so it refuses the pair"), "{refused}");
+    assert_eq!(
+        validate(format!("--tmp={}", elsewhere.path().display())),
+        Ok(())
+    );
+}
+
+/// The launch refuses, before it judges or makes its private `/tmp` directory,
+/// a caller step into the private `/dev/shm` when that directory's root is in
+/// the host's `/dev/shm`, in option validation's words, so a launch whose root
+/// is there fails closed even when option validation did not see it there.
+/// Here `--tmp` is `/dev/shm` itself, which exists, and the refusal comes
+/// before anything is made. With `--tmp` a directory in this test's own
+/// temporary directory, the same plan's launch directory is judged and kept.
+#[test]
+fn the_launch_refuses_a_step_into_the_private_dev_shm_before_making_its_private_tmp_there() {
+    let elsewhere = tempfile::tempdir().expect("a staging root in the test's TMPDIR");
+    let bind = format!("--bind=/etc:{GUEST_DEV_SHM}/y");
+    let launch = |tmp: String| {
+        run_opts_for(&["hermit", "run", &tmp, &bind, "/bin/true"])
+            .tmpfs()
+            .map(|_| ())
+            .map_err(|error| format!("{error:#}"))
+    };
+    let refused = launch(format!("--tmp={GUEST_DEV_SHM}")).expect_err(
+        "the launch kept its private /tmp in /dev/shm beside a step into the private one",
+    );
+    assert!(
+        refused.contains(&format!(
+            "--bind target {GUEST_DEV_SHM}/y goes into the guest's private"
+        )) && refused.contains("so it refuses the pair"),
+        "{refused}"
+    );
+    assert_eq!(
+        launch(format!("--tmp={}", elsewhere.path().display())),
+        Ok(())
+    );
+}
+
+/// `is_in_dev_shm`, which option validation asks about the staging root and the
+/// launch's setup about the directory made in it, holds the host's `/dev/shm`
+/// itself as well as every path below it, and nothing beside it: a staging root
+/// that is `/dev/shm` gets the same answer as the directory made inside it.
+#[test]
+fn the_host_dev_shm_test_holds_dev_shm_itself_and_every_path_below_it() {
+    for (path, inside) in [
+        (GUEST_DEV_SHM.to_string(), true),
+        (format!("{GUEST_DEV_SHM}/"), true),
+        (format!("{GUEST_DEV_SHM}/hermit-staging-never-made"), true),
+        (format!("{GUEST_DEV_SHM}/a/b"), true),
+        (format!("{GUEST_DEV_SHM}x"), false),
+        ("/dev".to_string(), false),
+    ] {
+        assert_eq!(is_in_dev_shm(Path::new(&path)), inside, "{path}");
+    }
+}
+
+/// A staging root that is the host's `/dev/shm` itself, not a directory below
+/// it, is refused beside a step into the private `/dev/shm` as a root below it
+/// is. Validation alone runs; it makes no directory.
+#[test]
+fn a_step_into_the_private_dev_shm_with_the_private_tmp_at_dev_shm_itself_is_refused_by_name() {
+    let bind = format!("--bind=/etc:{GUEST_DEV_SHM}/y");
+    let tmp = format!("--tmp={GUEST_DEV_SHM}");
+    let mut options = run_opts_for(&["hermit", "run", &tmp, &bind, "/bin/true"]);
+    let refused = options
+        .validate_args_with_perf_support(true)
+        .map_err(|error| format!("{error:#}"))
+        .expect_err("a step into the private /dev/shm with the private /tmp at /dev/shm");
+    assert!(
+        refused.contains(&format!(
+            "--bind target {GUEST_DEV_SHM}/y goes into the guest's private"
+        )) && refused.contains("so it refuses the pair"),
+        "{refused}"
+    );
+}
+
+/// A staging root that is the host's `/dev/shm` itself because `TMPDIR` names
+/// it (no `--tmp`), the root [`RunOpts::staging_root`] then returns, is refused
+/// beside a step into the private `/dev/shm`, and the fresh directory a launch
+/// makes in that root is in the host's `/dev/shm` too, so validation and the
+/// setup answer alike. The root is passed to the refusal, not set in the test's
+/// environment; only the plan is computed, and nothing is made.
+#[test]
+fn a_tmpdir_at_dev_shm_itself_is_refused_beside_a_step_into_the_private_dev_shm() {
+    let bind = format!("--bind=/etc:{GUEST_DEV_SHM}/y");
+    let options = run_opts_for(&["hermit", "run", &bind, "/bin/true"]);
+    let root = Path::new(GUEST_DEV_SHM);
+    let refused = options
+        .refuse_steps_into_dev_shm_after_private_tmp_at(root)
+        .map_err(|error| format!("{error:#}"))
+        .expect_err("a TMPDIR at /dev/shm itself beside a step into the private /dev/shm");
+    assert!(
+        refused.contains(&format!(
+            "--bind target {GUEST_DEV_SHM}/y goes into the guest's private"
+        )) && refused.contains("so it refuses the pair"),
+        "{refused}"
+    );
+    assert!(is_in_dev_shm(&root.join("hermit-staging-never-made")));
+}
+
+/// A mount or bind the backend adds (the tail of the lists that
+/// `backend_mounts` counts, as `RunOpts::with_adapter_mounts` appends it) into
+/// the private `/dev/shm`, beside a private `/tmp` whose root is the host's
+/// `/dev/shm`, is refused by the launch's check as the backend's, not as a
+/// `--mount` or `--bind` the caller gave. The root is passed to the refusal;
+/// only the plan is computed, and nothing is made.
+#[test]
+fn a_backend_step_into_the_private_dev_shm_beside_a_private_tmp_there_is_named_as_the_backends() {
+    for (flag, backend_mounts, named) in [
+        (
+            format!("--mount=type=tmpfs,target={GUEST_DEV_SHM}/backend"),
+            (1, 0),
+            format!(
+                "the backend's mount target {GUEST_DEV_SHM}/backend goes into the guest's private"
+            ),
+        ),
+        (
+            format!("--bind=/etc:{GUEST_DEV_SHM}/backend"),
+            (0, 1),
+            format!(
+                "the backend's bind target {GUEST_DEV_SHM}/backend goes into the guest's private"
+            ),
+        ),
+    ] {
+        let mut options = run_opts_for(&["hermit", "run", &flag, "/bin/true"]);
+        options.backend_mounts = backend_mounts;
+        let refused = options
+            .refuse_steps_into_dev_shm_after_private_tmp_at(Path::new(GUEST_DEV_SHM))
+            .map_err(|error| format!("{error:#}"))
+            .expect_err("a backend step into the private /dev/shm beside a private /tmp there");
+        assert!(
+            refused.starts_with(&named) && refused.contains("so it refuses the pair"),
+            "{flag}: {refused}"
+        );
+    }
+}
+
+/// With the private `/tmp`'s root at host `/tmp` itself (the default: `TMPDIR`
+/// unset or `/tmp`), the narrowed validation plan still knows the steps the
+/// plan function stages into it, though their targets read the same as given:
+/// it leaves out a staged bind and keeps every other step. The root is given
+/// as `--tmp=/tmp`, which `staging_root` returns as it is; only the plan is
+/// computed, and nothing is made.
+#[test]
+fn the_narrowed_validation_plan_leaves_out_the_steps_staged_into_a_private_tmp_at_host_tmp() {
+    let options = run_opts_for(&[
+        "hermit",
+        "run",
+        "--tmp=/tmp",
+        "--bind=/etc:/tmp/a",
+        "--mount=type=tmpfs,target=/srv/x",
+        "/bin/true",
+    ]);
+    let plan = options
+        .caller_mount_plan_without_staged_steps()
+        .expect("the narrowed plan")
+        .expect("no staged target climbs out");
+    let givens: Vec<PathBuf> = plan
+        .iter()
+        .filter_map(|step| match step {
+            PlanStep::Caller { given, .. } => Some(given.to_path_buf()),
+            PlanStep::Fresh(_) => None,
+        })
+        .collect();
+    assert_eq!(givens, vec![PathBuf::from("/srv/x")]);
+}
+
+/// The same root, and a staged target that climbs out of it with `..`: the
+/// narrowed plan leaves the whole plan to the launch, as for any other root.
+/// Only the plan is computed, and nothing is made.
+#[test]
+fn the_narrowed_validation_plan_leaves_a_climbing_target_staged_at_host_tmp_to_the_launch() {
+    let options = run_opts_for(&[
+        "hermit",
+        "run",
+        "--tmp=/tmp",
+        "--mount=type=tmpfs,target=/tmp/..",
+        "/bin/true",
+    ]);
+    assert!(
+        options
+            .caller_mount_plan_without_staged_steps()
+            .expect("the narrowed plan")
+            .is_none()
+    );
 }
 
 /// Preparing a mount target inside a rootfs creates the mountpoint of
@@ -7151,6 +8228,160 @@ fn strict_refuses_the_external_futex_mode_by_every_route() {
     refused_by_name(
         options.validate_args_with_perf_support(true),
         "--strict and the opt-in set together",
+    );
+}
+
+/// The release barrier's limits (`--release-barrier-sleep-limit`,
+/// `--release-barrier-backstop`) are checked on the resolved options, so the
+/// flags, a `--config` file and a `--from` manifest are refused alike, before
+/// anything is launched: each limit must be at least 100ms, and the backstop
+/// at least the sleep limit. A value that is not a whole number of
+/// milliseconds or seconds does not parse.
+#[test]
+fn release_barrier_limits_are_validated_on_the_resolved_options() {
+    use clap::CommandFactory as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    // Validates `hermit run ARGS -- /bin/true`, expanded as `main` expands a
+    // `--config` or `--from` before parsing.
+    let validate = |run: &[&str]| -> Result<(), Error> {
+        let argv: Vec<std::ffi::OsString> = ["hermit", "run"]
+            .iter()
+            .chain(run)
+            .chain(&["--", "/bin/true"])
+            .map(std::ffi::OsString::from)
+            .collect();
+        let argv = crate::app::run_config::expand_argv(&crate::app::Args::command(), &argv)?
+            .unwrap_or(argv);
+        let matches = crate::app::Args::command().try_get_matches_from(&argv)?;
+        let mut args = crate::app::args_from_matches_with_clock(&matches, || {
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_767_225_600)
+        })?;
+        let crate::app::Subcommand::Run(run) = &mut args.command else {
+            panic!("{argv:?} is not a `run` command");
+        };
+        run.validate_args_with_perf_support(true)
+    };
+    let refused = |run: &[&str], route: &str, expected: &str| {
+        let message = format!("{:#}", validate(run).expect_err(route));
+        assert!(message.starts_with(expected), "{route}: {message}");
+    };
+    let shorter = "--release-barrier-backstop=1s is shorter than --release-barrier-sleep-limit=2s";
+
+    // The command line.
+    validate(&[]).expect("the default limits validate");
+    validate(&[
+        "--release-barrier-sleep-limit=1s",
+        "--release-barrier-backstop=2s",
+    ])
+    .expect("a 1s sleep limit with a 2s backstop validates");
+    validate(&[
+        "--release-barrier-sleep-limit=100ms",
+        "--release-barrier-backstop=100ms",
+    ])
+    .expect("the shortest limits validate");
+    refused(
+        &["--release-barrier-sleep-limit=99ms"],
+        "a short sleep limit",
+        "--release-barrier-sleep-limit=99ms is shorter than 100ms",
+    );
+    refused(
+        &[
+            "--release-barrier-sleep-limit=100ms",
+            "--release-barrier-backstop=0s",
+        ],
+        "a short backstop",
+        "--release-barrier-backstop=0s is shorter than 100ms",
+    );
+    refused(
+        &[
+            "--release-barrier-sleep-limit=2s",
+            "--release-barrier-backstop=1s",
+        ],
+        "command line",
+        shorter,
+    );
+    refused(
+        &["--release-barrier-backstop=10s"],
+        "a backstop below the default sleep limit",
+        "--release-barrier-backstop=10s is shorter than --release-barrier-sleep-limit=30s",
+    );
+    for value in ["1.5s", "30", "-1s", "1m", "18446744073709551615s"] {
+        let flag = format!("--release-barrier-sleep-limit={value}");
+        let error = validate(&[flag.as_str()]).expect_err(&flag);
+        assert_eq!(
+            error.downcast_ref::<clap::Error>().map(clap::Error::kind),
+            Some(clap::error::ErrorKind::ValueValidation),
+            "{flag}: {error:#}"
+        );
+    }
+
+    // A `--config` file.
+    let config = |name: &str, sleep: &str, backstop: &str| {
+        let path = directory.path().join(format!("{name}.yaml"));
+        std::fs::write(
+            &path,
+            format!(
+                "schema: {}\nrun:\n  release-barrier-sleep-limit: {sleep}\n  \
+                 release-barrier-backstop: {backstop}\n",
+                crate::app::run_config::SCHEMA
+            ),
+        )
+        .unwrap();
+        path.to_str().expect("config path is UTF-8").to_owned()
+    };
+    let (valid, reversed) = (config("valid", "1s", "2s"), config("reversed", "2s", "1s"));
+    validate(&["--config", valid.as_str()]).expect("valid limits in --config validate");
+    refused(&["--config", reversed.as_str()], "--config", shorter);
+
+    // A `--from` manifest holding the same options.
+    let manifest = |config: &str, name: &str| {
+        let loaded = crate::app::run_config::read(Path::new(config)).unwrap();
+        let (global, run) = crate::app::run_config::to_manifest_parts(&loaded).unwrap();
+        let manifest = crate::app::manifest::Manifest::new(
+            hermit::Id::unique(),
+            crate::app::manifest::Kind::InputsOnly,
+            crate::app::manifest::Command {
+                program: Some("/bin/true".to_owned()),
+                args: Vec::new(),
+                cwd: None,
+            },
+            crate::app::manifest::Inputs {
+                global,
+                run,
+                host_drawn: Default::default(),
+            },
+        );
+        let at = directory
+            .path()
+            .join(name)
+            .join(crate::app::manifest::MANIFEST_NAME);
+        crate::app::manifest::write(&at, &manifest).unwrap();
+        at.parent().unwrap().to_str().unwrap().to_owned()
+    };
+    let (valid, reversed) = (
+        manifest(&valid, "valid-manifest"),
+        manifest(&reversed, "reversed-manifest"),
+    );
+    validate(&["--from", valid.as_str()]).expect("valid limits in a manifest validate");
+    refused(&["--from", reversed.as_str()], "--from", shorter);
+
+    // Options built without the parser can hold a value it never produces:
+    // part of a millisecond. It is refused by name, not rounded.
+    let mut options = RunOpts::parse_from(["fakehermit", "fakeprog"]);
+    options.det_opts.det_config.release_barrier_sleep_limit =
+        std::time::Duration::from_micros(100_500);
+    let message = format!(
+        "{:#}",
+        options
+            .validate_args_with_perf_support(true)
+            .expect_err("a fractional millisecond")
+    );
+    assert!(
+        message.starts_with(
+            "--release-barrier-sleep-limit=100.5ms is not a whole number of milliseconds"
+        ),
+        "{message}"
     );
 }
 
@@ -9145,6 +10376,9 @@ fn futex_wake_yields_parses_round_trips_and_is_refused_where_inert() {
 /// ptrace.
 #[test]
 fn work_span_report_is_refused_where_there_are_no_turns() {
+    // Its image paths reach Hermit's cache and podman: keep both in this test's own folder.
+    let isolated_home = tempfile::tempdir().expect("an isolated cache root and podman home");
+    let _isolated = crate::app::image_source::test_seam::cache_root_at(isolated_home.path());
     let mut accepted = run_opts_for(&["hermit", "run", "--work-span-report=/var/ws.json", "prog"]);
     accepted.validate_args_with_perf_support(true).unwrap();
     for (argv, expected) in [
@@ -9322,6 +10556,9 @@ fn watch_is_refused_where_it_could_not_arm_or_report() {
 /// Each refusal names the flag to add or drop.
 #[test]
 fn access_trace_is_refused_where_its_records_would_name_nothing() {
+    // Its image paths reach Hermit's cache and podman: keep both in this test's own folder.
+    let isolated_home = tempfile::tempdir().expect("an isolated cache root and podman home");
+    let _isolated = crate::app::image_source::test_seam::cache_root_at(isolated_home.path());
     let mut accepted = run_opts_for(&[
         "hermit",
         "run",
@@ -10199,6 +11436,32 @@ fn chaos_timed_wait_spread_parses_round_trips_and_is_refused_where_inert() {
         ),
         "{error:#}"
     );
+}
+
+/// The choice driver's sources are accepted on the ptrace backend and refused
+/// by name on the others.
+#[test]
+fn choice_sources_are_refused_off_ptrace() {
+    for source in ["--choice-tape=t", "--choice-controller=c"] {
+        let mut accepted = run_opts_for(&["hermit", "run", "--chaos", source, "fakeprog"]);
+        accepted
+            .validate_args_with_perf_support(true)
+            .unwrap_or_else(|error| panic!("{source} was refused: {error:#}"));
+        let option = source.split('=').next().unwrap();
+        for backend in ["--backend=liteinst", "--backend=kvm"] {
+            let argv = ["hermit", backend, "run", "--chaos", source, "fakeprog"];
+            let error = run_opts_for(&argv)
+                .validate_args_with_perf_support(true)
+                .err()
+                .unwrap_or_else(|| panic!("{argv:?} was accepted"));
+            assert!(
+                format!("{error:#}").contains(&format!(
+                    "{option} has been tested only on the ptrace backend"
+                )),
+                "{argv:?}: {error:#}"
+            );
+        }
+    }
 }
 
 /// A preemption replay of a record made under another
@@ -11261,6 +12524,11 @@ fn a_profile_auto_chose_by_the_host_is_host_drawn_and_allowed_under_strict() {
         ),
         (
             CpuProfile::X86_64V2,
+            ProfileReason::QualificationUndecided,
+            true,
+        ),
+        (
+            CpuProfile::X86_64V2,
             ProfileReason::RequestNotAdmissible,
             false,
         ),
@@ -11575,8 +12843,8 @@ fn strict_rejects_every_route_to_host_networking() {
 /// A timeslice of at most `SMALL_TIMESLICE_SKID_MARGINS` skid margins gets one
 /// notice line naming the value, the branches per slice, the margin,
 /// `--timeout` and `--summary`; a longer one, a disabled maximum, a launch that
-/// arms no PMU timer, a preemption replay, `--imprecise-timers` or
-/// `--hb-list-events` gets none. Slices are counted at the clock multiplier and,
+/// arms no PMU timer, a preemption replay, `--imprecise-timers` without
+/// recording or `--hb-list-events` gets none. Slices are counted at the clock multiplier and,
 /// under `--chaos` with a per-thread slowdown, at its largest factor (the
 /// slowdown alone, without `--chaos`, changes nothing).
 #[test]
@@ -11591,6 +12859,18 @@ fn a_small_max_timeslice_gets_a_notice() {
         |argv: &[&str], margin: fn() -> u64| run_opts_for(argv).small_max_timeslice_notice(margin);
     for (argv, margin, rcbs, slowed) in [
         (vec!["--max-timeslice=1000"], zen as fn() -> u64, 100, false),
+        // Recording arms precisely despite --imprecise-timers, so the
+        // stepped-slice cost (and therefore the notice) applies there too.
+        (
+            vec![
+                "--imprecise-timers",
+                "--record-preemptions-to=unused-preemptions",
+                "--max-timeslice=1000",
+            ],
+            zen,
+            100,
+            false,
+        ),
         (vec!["--preemption-timeout=1000"], zen, 100, false),
         (vec!["--max-timeslice=1000000"], zen, 100_000, false),
         (vec!["--max-timeslice=10000"], intel, 1000, false),
@@ -12154,10 +13434,13 @@ fn no_pin_threads_refuses_what_would_pin_the_run() {
 /// `hermit run --image=IMAGE` with no program, at the default
 /// `--cpu-profile auto`: the auto choice reads the guest program, so the
 /// image's Entrypoint/Cmd fills it first. A panic here means the choice asked
-/// for the program before it existed.
+/// for the program before it existed. The image is materialized under the
+/// test's own cache root, never the user's.
 #[test]
 fn an_image_run_without_a_program_takes_it_from_the_image_at_admission() {
     let tmp = tempfile::TempDir::new().unwrap();
+    let cache = tmp.path().join("cache");
+    let _root = crate::app::image_source::test_seam::cache_root_at(&cache);
     let image = tmp.path().join("image");
     write_entrypoint_oci_dir(&image, "/bin/guest");
     let image = format!("--image=oci-dir:{}", image.display());
@@ -12175,16 +13458,25 @@ fn an_image_run_without_a_program_takes_it_from_the_image_at_admission() {
         opts.det_opts.det_config.cpu_profile,
         detcore_model::cpu_profile::CpuProfile::Auto
     );
+    // The choice materialized the image, under the test's own root.
+    assert!(
+        std::fs::read_dir(&cache).is_ok_and(|mut entries| entries.next().is_some()),
+        "nothing was materialized under the test's cache root {}",
+        cache.display()
+    );
 }
 
 /// `hermit run --image=IMAGE -- PROGRAM`, with an Entrypoint in the image's
 /// config, at the default `--cpu-profile auto`: the guest execs Entrypoint[0]
 /// with PROGRAM as an argument (OCI), so the auto choice reads Entrypoint[0]
 /// in the image: admission composes that command before the choice, not only
-/// for a run that omits its program.
+/// for a run that omits its program. The image is materialized under the
+/// test's own cache root, never the user's.
 #[test]
 fn an_image_run_with_a_program_composes_the_entrypoint_before_the_auto_profile() {
     let tmp = tempfile::TempDir::new().unwrap();
+    let cache = tmp.path().join("cache");
+    let _root = crate::app::image_source::test_seam::cache_root_at(&cache);
     let image = tmp.path().join("image");
     write_entrypoint_oci_dir(&image, "/bin/guest");
     let image = format!("--image=oci-dir:{}", image.display());
@@ -12193,6 +13485,12 @@ fn an_image_run_with_a_program_composes_the_entrypoint_before_the_auto_profile()
     opts.admit_cpu_profile().unwrap();
     assert_eq!(opts.program.as_deref(), Some(Path::new("/bin/guest")));
     assert_eq!(opts.args, ["given"]);
+    // The choice materialized the image, under the test's own root.
+    assert!(
+        std::fs::read_dir(&cache).is_ok_and(|mut entries| entries.next().is_some()),
+        "nothing was materialized under the test's cache root {}",
+        cache.display()
+    );
 }
 
 /// `hermit run` with neither a program nor an image, at the default
@@ -12318,6 +13616,107 @@ fn no_pin_threads_refuses_an_explicit_pinned_cpu_policy() {
 }
 
 #[test]
+fn real_root_no_userns_is_scoped_to_the_probed_ptrace_route() {
+    let opts = RunOpts::parse_from(["fakehermit", "--real-root-no-userns", "fakeprog"]);
+    assert!(opts.real_root_no_userns);
+    assert!(!opts.no_namespace);
+    assert!(!opts.namespace_only);
+    for conflicting in ["--no-namespace", "--namespace-only"] {
+        let error = RunOpts::try_parse_from([
+            "fakehermit",
+            "--real-root-no-userns",
+            conflicting,
+            "fakeprog",
+        ])
+        .unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        let text = error.to_string();
+        assert!(text.contains("--real-root-no-userns"), "{text}");
+        assert!(text.contains(conflicting), "{text}");
+    }
+    for backend in ["kvm", "liteinst", "in-guest-trap"] {
+        let backend_arg = format!("--backend={backend}");
+        let mut opts = run_opts_for(&[
+            "hermit",
+            &backend_arg,
+            "run",
+            "--real-root-no-userns",
+            "fakeprog",
+        ]);
+        let message = format!(
+            "{:#}",
+            opts.validate_args_with_perf_support(true).unwrap_err()
+        );
+        assert!(
+            message.contains("--real-root-no-userns needs the built-in ptrace backend")
+                && message.contains(backend),
+            "{backend}: {message}"
+        );
+    }
+    let mut application = run_opts_for(&[
+        "hermit",
+        "--backend=dbt",
+        "run",
+        "--real-root-no-userns",
+        "--",
+        "fakeprog",
+    ]);
+    assert_eq!(application.application_backend, Some("dbt"));
+    assert_eq!(
+        application.adapter_capabilities,
+        Some(reverie::BackendCapabilities::DBT)
+    );
+    assert_eq!(application.selected_backend(), Backend::Ptrace);
+    let message = format!(
+        "{:#}",
+        application
+            .validate_args_with_perf_support(true)
+            .unwrap_err()
+    );
+    assert!(message.contains("application backend `dbt`"), "{message}");
+    let mut image = RunOpts::parse_from([
+        "fakehermit",
+        "--image=busybox@sha256:deadbeef",
+        "--real-root-no-userns",
+        "/bin/sh",
+    ]);
+    let message = format!(
+        "{:#}",
+        image.validate_args_with_perf_support(true).unwrap_err()
+    );
+    assert!(message.contains("--image"), "{message}");
+    assert!(message.contains("--real-root-no-userns"), "{message}");
+    assert!(
+        message.contains("still creates a user namespace"),
+        "{message}"
+    );
+    // The common launch point behind `RunOpts::run` refuses the same
+    // unprobed route before any container work, so an in-process caller
+    // that bypassed validation cannot reach the changed container.
+    let opts = run_opts_for(&[
+        "hermit",
+        "--backend=kvm",
+        "run",
+        "--real-root-no-userns",
+        "fakeprog",
+    ]);
+    let result = opts.launch_in_container(
+        (),
+        "real-root scope test",
+        None,
+        |_, _, _| -> Result<(), Error> {
+            panic!("a refused real-root route reached container work")
+        },
+    );
+    let message = format!("{:#}", result.unwrap_err());
+    assert!(
+        message.contains("--real-root-no-userns needs the built-in ptrace backend")
+            && message.contains("kvm"),
+        "{message}"
+    );
+}
+
+#[test]
 fn ptrace_backend_keeps_uts_assumption_with_namespaces() {
     // The default (ptrace) backend does launch through Reverie's `Container`,
     // which unshares CLONE_NEWUTS and sets the deterministic hostname, so the
@@ -12359,6 +13758,9 @@ fn oci_argv_applies_entrypoint_and_cmd_defaults() {
 
 #[test]
 fn image_conflicts_with_no_namespace_with_explanatory_error() {
+    // Its image paths reach Hermit's cache and podman: keep both in this test's own folder.
+    let isolated_home = tempfile::tempdir().expect("an isolated cache root and podman home");
+    let _isolated = crate::app::image_source::test_seam::cache_root_at(isolated_home.path());
     // The clap layer no longer lists `image` in `--no-namespace`'s
     // conflicts_with set, so parsing succeeds; the conflict is reported at
     // validation time with a message that explains *why* they are incompatible.
@@ -12379,6 +13781,9 @@ fn image_conflicts_with_no_namespace_with_explanatory_error() {
 
 #[test]
 fn image_rejects_unqualified_backend_and_namespace_paths() {
+    // Its image paths reach Hermit's cache and podman: keep both in this test's own folder.
+    let isolated_home = tempfile::tempdir().expect("an isolated cache root and podman home");
+    let _isolated = crate::app::image_source::test_seam::cache_root_at(isolated_home.path());
     let mut backend = run_opts_for(&[
         "hermit",
         "--backend=liteinst",
@@ -12999,6 +14404,74 @@ fn virtual_cpus_need_a_host_directory_per_cpu() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("run without --virtual-cpus"), "{error}");
+}
+
+/// `--kernel-release` is admitted on ptrace, where a guest test varies it,
+/// and nowhere else. `--namespace-only` runs no Detcore at all, and the
+/// other backends are refused by name rather than admitted on the strength
+/// of the shared machine description, since the configuration reaches each
+/// of them differently and none has a test that varies the release.
+#[test]
+fn a_kernel_release_is_admitted_on_ptrace_only() {
+    let validate = |argv: &[&str]| {
+        let mut argv = argv.to_vec();
+        argv.extend(["--", "fakeprog"]);
+        run_opts_for(&argv).validate_args_with_perf_support(true)
+    };
+    validate(&["hermit", "run", "--kernel-release=6.8.0"]).unwrap();
+    let error = validate(&[
+        "hermit",
+        "run",
+        "--namespace-only",
+        "--kernel-release=6.8.0",
+    ])
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("--kernel-release is presented by Detcore")
+            && error.contains("host's kernel"),
+        "{error}"
+    );
+    for name in ["kvm", "liteinst", "in-guest-trap"] {
+        let selector = format!("--backend={name}");
+        let error = validate(&[
+            "hermit",
+            selector.as_str(),
+            "run",
+            "--max-timeslice=disabled",
+            "--kernel-release=6.8.0",
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("--kernel-release is admitted on the ptrace backend only")
+                && error.contains(name),
+            "{name}: {error}"
+        );
+    }
+    for name in ["e9patch", "dbt", "sabre"] {
+        let selector = format!("--backend={name}");
+        let opts = run_opts_for(&[
+            "hermit",
+            selector.as_str(),
+            "run",
+            "--kernel-release=6.8.0",
+            "--",
+            "fakeprog",
+        ]);
+        assert_eq!(opts.application_backend, Some(name));
+        let error = opts
+            .refuse_unqualified_application_options(
+                <super::core_adapter::CoreApplicationAdapter as
+                    super::backend_hook::BackendAdapter>::NONDEFAULT_CPU_PROFILE_REFUSAL,
+            )
+            .expect_err("refused on an executable-selected backend");
+        assert!(error.downcast_ref::<PolicyRefusal>().is_some(), "{error:#}");
+        assert_eq!(
+            error.to_string(),
+            format!("--kernel-release is not qualified for executable-selected backend `{name}`")
+        );
+    }
 }
 
 /// The largest `--chaos-instruction-offset`: each step is one ptrace stop of
@@ -14053,6 +15526,10 @@ impl RunOpts {
                     kind, &remainder,
                 ));
             }
+            // An audited run binds its image here, at its first read
+            // (`resolve_auto_cpu_profile` comes here before the auto choice reads
+            // the image): the command comes from the config of the content bound.
+            _ if self.audit.is_some() => Some(self.bind_audit_image()?),
             crate::app::image_source::ImageSourceRef::Local { kind, path } => {
                 Some(crate::app::image_source::peek_local_config(kind, &path)?)
             }
@@ -14258,6 +15735,7 @@ impl RunOpts {
                 "--untrap-passthrough-syscalls",
             ),
             (config.signal_at.is_some(), "--signal-at"),
+            (config.kernel_release.is_some(), "--kernel-release"),
             (config.pipe_wake_latency.is_some(), "--pipe-wake-latency"),
             (config.work_span_report.is_some(), "--work-span-report"),
             (self.record_networking.is_some(), "--record-networking"),
@@ -14666,6 +16144,60 @@ impl RunOpts {
         }
     }
 
+    /// `--real-root-no-userns` is scoped to the built-in ptrace route: that
+    /// is the route whose availability check runs the real-root probe in
+    /// `check_tracing_environment`. Every other backend or launch route
+    /// either skips that probe or reaches the container through a launcher
+    /// the probe does not cover, so accepting the flag there would either
+    /// change the container without the named refusal or silently not take
+    /// effect. Validation calls this for an early refusal;
+    /// `launch_in_container` calls it again so in-process callers that
+    /// bypass validation meet the same invariant before container work.
+    fn refuse_real_root_no_userns_outside_ptrace_route(&self) -> Result<(), Error> {
+        if !self.real_root_no_userns {
+            return Ok(());
+        }
+        if self.image.is_some() {
+            anyhow::bail!(
+                "--image is incompatible with --real-root-no-userns: the image container \
+                 still creates a user namespace, so the flag would not take effect"
+            );
+        }
+        if self.namespace_only {
+            anyhow::bail!(
+                "--real-root-no-userns is incompatible with --namespace-only: \
+                 namespace-only still creates a user namespace, so the flag would not take effect"
+            );
+        }
+        if self.no_namespace {
+            anyhow::bail!(
+                "--real-root-no-userns is incompatible with --no-namespace: no-namespace \
+                 creates no container namespace for the mode to change"
+            );
+        }
+        if let Some(name) = self.application_backend {
+            anyhow::bail!(
+                "--real-root-no-userns needs the built-in ptrace backend, whose launch path \
+                 runs the real-root probe; application backend `{name}` is refused"
+            );
+        }
+        if self.uses_native_exec() {
+            anyhow::bail!(
+                "--real-root-no-userns needs the built-in ptrace backend, whose launch path \
+                 runs the real-root probe; the native-exec route is refused"
+            );
+        }
+        let backend = self.selected_backend();
+        if backend != Backend::Ptrace {
+            anyhow::bail!(
+                "--real-root-no-userns needs the built-in ptrace backend, whose launch path \
+                 runs the real-root probe; backend `{}` is refused",
+                backend.as_str()
+            );
+        }
+        Ok(())
+    }
+
     /// Refuse before a pending DAP listener is lowered to the GDB configuration,
     /// and before direct callers can bind a debugger port or launch a container.
     fn refuse_virtual_timeout_with_debugger(&self) -> Result<(), Error> {
@@ -14844,6 +16376,22 @@ impl RunOpts {
         }
     }
 
+    pub(super) fn imprecise_timers_notice(&self) -> Option<&'static str> {
+        self.det_opts.det_config.imprecise_timers_notice()
+    }
+
+    /// Log, at debug, that `--imprecise-timers` cannot apply to this
+    /// recording run. Call only after this run's tracing subscriber is
+    /// installed: `Config::validate` runs before one exists, so it
+    /// stays silent and leaves this notice to the run paths that own
+    /// tracing. Never on stderr: a default run's stderr is its
+    /// guest's, and precise recording is the intended behaviour.
+    fn log_imprecise_timers_notice(&self) {
+        if let Some(notice) = self.imprecise_timers_notice() {
+            tracing::debug!("{notice}");
+        }
+    }
+
     fn refuse_unqualified_liteinst_in_guest_options(&self) -> Result<(), Error> {
         if !self.uses_in_guest_liteinst() {
             return Ok(());
@@ -14957,9 +16505,6 @@ impl RunOpts {
     ///   `--no-namespace` mode: every one of those containers asks for a
     ///   private PID namespace, and their GDB servers (`replay` and `record
     ///   start --verify-with-gdbex`) run inside it.
-    /// - `hermit --backend=sabre strace` starts no container: `StraceOpts::main`
-    ///   refuses the flag itself, and `strace` with any other backend fails
-    ///   before it starts anything.
     /// - `instruction-map` and `record list`, `remove` and `clean` charge their
     ///   tracing but run no guest. `version`, `host-capabilities`, `log-diff`
     ///   and `oci ls`, `inspect` and `pull` initialize no tracing at all.
@@ -15496,6 +17041,11 @@ impl RunOpts {
     /// `--dap-listen`: this process supervises two children, the run itself
     /// (this same command, as a plain `--gdbserver` run) and, once the run's
     /// gdbserver is listening, `hermit-dap` on a socket this process bound.
+    /// With `--gdbserver-port=0` the run binds a port the system picks and
+    /// reports it over the supervisor socket
+    /// ([`super::dap_adapter::report_gdbserver_port`]), so
+    /// no port is chosen here and released for another process to take
+    /// before the run binds it.
     /// A run that is refused, or whose program is not found, ends before any
     /// adapter starts, with its own message and status. Before the adapter
     /// starts, the host file named to the debugger is checked against the
@@ -15507,11 +17057,6 @@ impl RunOpts {
     fn serve_dap(&self) -> Result<ExitStatus, Error> {
         let argument = self.dap_listen.as_deref().unwrap_or_default();
         let gdbserver_port = self.det_opts.det_config.gdbserver_port;
-        anyhow::ensure!(
-            gdbserver_port != 0,
-            "--dap-listen needs a fixed --gdbserver-port, so it can tell when the run's \
-             gdbserver listens and give that port to the debugger; pass another port than 0"
-        );
         let listener = super::dap_adapter::bind(argument)?;
         // Where the guest command finds its program (guest working
         // directory, PATH), searched later in the guest's own view. A program
@@ -15519,14 +17064,19 @@ impl RunOpts {
         // own status (127 if it is not found); hermit-dap is looked for only
         // once the run gets that far.
         let guest = self.guest_program().ok();
-        // Held until this function returns, while the run is supervised.
-        let (_supervisor_socket, marker) = bind_dap_supervisor_socket()?;
+        // Held until this function returns, while the run is supervised; a
+        // run on a port the system picks reports that port over it.
+        let (supervisor_socket, marker) = bind_dap_supervisor_socket()?;
         let run = super::dap_adapter::spawn_owned(
             std::process::Command::new(std::env::current_exe().context("Failed to locate hermit")?)
                 .args(std::env::args_os().skip(1))
                 .env(DAP_LISTEN_INNER_ENV, marker),
         )
         .context("Failed to start the run")?;
+        let gdbserver_port = match gdbserver_port {
+            0 => super::dap_adapter::GdbserverPort::Reported(&supervisor_socket),
+            port => super::dap_adapter::GdbserverPort::Fixed(port),
+        };
         super::dap_adapter::supervise(
             run,
             listener,
@@ -15705,8 +17255,20 @@ impl RunOpts {
 
         // Argument validation and epoch reconciliation also come before stdin
         // is read: neither needs the input, and a run they refuse must not wait
-        // for it. A record refused by its format is refused first, typed,
-        // since validation reads the replayed records' settings.
+        // for it. One refusal is the exception, by name: in a mount plan with a
+        // target under `/tmp` and no `--tmp`, the steps staged into the private
+        // `/tmp` directory the launch itself makes (all of the plan, when a
+        // staged target holds a `..`) are judged by the mount checks
+        // (`Self::judge_mount_plan`: the root check, and the autofs check on
+        // the container's route), and all of the plan by the autofs check,
+        // only once that directory exists
+        // (`Self::tmpfs`): after stdin is reserved below, and after the
+        // program is looked up through the mounts (`validate_program`), which
+        // reports the program as not found first when such a step hides it.
+        // The root check judges every other step in validation, and the mount
+        // checks every other plan. A record
+        // refused by its format is refused first, typed, since validation
+        // reads the replayed records' settings.
         self.refuse_unread_replayed_record_formats()?;
         self.validate_args()?;
         // Right after validation, which may have turned the preemption timer
@@ -15880,7 +17442,9 @@ impl RunOpts {
             // A `--no-namespace` run creates no namespace, so it is not refused
             // where only unshare(CLONE_NEWUSER) is denied
             // (https://github.com/rrnewton/hermit/issues/4515).
-            let namespaces = if self.no_namespace {
+            let namespaces = if self.real_root_no_userns {
+                hermit::NamespaceUse::RealRootNoUser
+            } else if self.no_namespace {
                 hermit::NamespaceUse::None
             } else {
                 hermit::NamespaceUse::Creates
@@ -15946,6 +17510,7 @@ impl RunOpts {
         self.validate_summary_json_visibility()?;
         self.validate_work_span_report_visibility()?;
         self.validate_access_trace_visibility()?;
+        self.refuse_unusable_choice_paths()?;
         if self.happens_before.is_some() {
             // Resolve the spec against the guest binary's debug info now and cache
             // it so every subsequent `effective_det_config()` (including both
@@ -16081,6 +17646,7 @@ impl RunOpts {
         if self.namespace_only {
             self.run_with_namespace_only(global)
         } else if self.verify {
+            self.note_audit_verify_writes_no_record();
             self.verify(
                 global,
                 application_stdin,
@@ -16229,6 +17795,7 @@ impl RunOpts {
                  and PID namespaces; it is incompatible with --no-namespace"
             );
         }
+        self.refuse_real_root_no_userns_outside_ptrace_route()?;
         if self.pid_base.is_some() && self.runtime_backend() != Backend::Ptrace {
             anyhow::bail!(
                 "--pid-base needs the ptrace backend, which creates the guest's tasks with the \
@@ -16260,8 +17827,40 @@ impl RunOpts {
         if self.image.is_some() && self.namespace_only {
             anyhow::bail!("--image cannot be combined with --namespace-only");
         }
+        // `--tmp` is absolute from here on, once: the root check walks the
+        // staging root from `/`, while a relative path would be resolved from
+        // the working directory at setup. The one value is then judged,
+        // created and mounted (`Self::staging_root`, `Self::staging`), and a
+        // `--verify` run passes it on as it is.
+        if let Some(tmp) = self.tmp.as_mut() {
+            let absolute = std::path::absolute(&*tmp)
+                .with_context(|| format!("Failed to make --tmp {} absolute", tmp.display()))?;
+            *tmp = absolute;
+        }
+        // Without `--image`, the mount checks (`Self::judge_mount_plan`: the
+        // root check, and the autofs check on the container's route) decide
+        // here, before stdin is read and the program is looked up through the
+        // mounts, every plan whose paths are all known (one with `--tmp`, or
+        // with no target under `/tmp`). Of a plan with a target under `/tmp`
+        // and no `--tmp`, the root check alone judges here every step but the
+        // ones staged into the private `/tmp` directory the launch makes,
+        // which only the launch can place
+        // (`Self::caller_mount_plan_without_staged_steps`; all of such a plan
+        // is left to the launch when a staged target holds a `..`); the
+        // autofs check of such a plan is left to the launch whole. The launch
+        // judges every plan again, whole, with the mount checks on its own
+        // directory (`Self::tmpfs`). Then a private `/tmp` kept in the host's
+        // shared-memory directory is refused beside any step into the private
+        // one (`Self::refuse_steps_into_dev_shm_after_private_tmp`).
         if self.image.is_some() {
             validate_image_mounts(&self.mount, &self.bind)?;
+        } else {
+            if let Some(plan) = self.caller_mount_plan(self.tmp.as_deref()) {
+                self.judge_mount_plan(plan)?;
+            } else if let Some(plan) = self.caller_mount_plan_without_staged_steps()? {
+                refuse_mounts_landing_on_root(plan)?;
+            }
+            self.refuse_steps_into_dev_shm_after_private_tmp()?;
         }
 
         // What the command line asked for, before the modes below that force
@@ -16640,6 +18239,28 @@ impl RunOpts {
             }
             check_host_lists_virtual_cpus(cpus.get(), Path::new("/sys/devices/system/cpu"))?;
         }
+        if config.kernel_release.is_some() {
+            if self.namespace_only {
+                anyhow::bail!(
+                    "--kernel-release is presented by Detcore, and --namespace-only (--lite) \
+                     runs the guest natively, without it, so the guest would see the host's \
+                     kernel; drop one of the two"
+                );
+            }
+            // One machine description feeds every reader, but how the
+            // configuration reaches Detcore differs by backend, and only
+            // ptrace has a guest test that varies the release. Admitting
+            // the rest on the strength of the shared description would be
+            // a claim no test has made.
+            if !matches!(backend, Backend::Ptrace) {
+                anyhow::bail!(
+                    "--kernel-release is admitted on the ptrace backend only, which is where \
+                     a guest test varies it; backend `{}` is refused: run with the ptrace \
+                     backend (the default) or without --kernel-release",
+                    backend.as_str()
+                );
+            }
+        }
         config.deterministic_io = self.strict || !self.no_deterministic_io;
         // An unmodeled host syscall makes a successful result unqualified.
         // Ordinary execution therefore fails closed; compatibility passthrough
@@ -16700,6 +18321,14 @@ impl RunOpts {
                 "--no-virtualize-time also requires --no-virtualize-metadata; metadata timestamps \
                  cannot be virtualized without virtual time"
             );
+        }
+        // The release barrier's limits, from the resolved options: the flags,
+        // a `--config` file or a `--from` manifest alike.
+        if let Some(refusal) = detcore_model::config::release_barrier_limits_refusal(
+            config.release_barrier_sleep_limit,
+            config.release_barrier_backstop,
+        ) {
+            anyhow::bail!("{refusal}");
         }
         if !(0.0..=1.0).contains(&config.sched_sticky_random_param) {
             anyhow::bail!(
@@ -16821,6 +18450,27 @@ impl RunOpts {
             config.max_timeslice = None;
             self.timer_downgrade = Some(unavailable.clone());
         }
+        // Timeslice choices exist only while Detcore draws slices, which it
+        // does under a slice bound: the preemption timer's maximum or a
+        // cooperative --target-timeslice (`ThreadState::next_timeslice`).
+        // Without either (no usable performance counters, or
+        // --max-timeslice=disabled, and no --target-timeslice) a choice
+        // source answers priorities only; say so by name rather than offer
+        // choices that never come.
+        if (config.choice_tape.is_some() || config.choice_controller.is_some())
+            && config.max_timeslice.is_none()
+            && config.target_timeslice.is_none()
+        {
+            let option = if config.choice_tape.is_some() {
+                "--choice-tape"
+            } else {
+                "--choice-controller"
+            };
+            crate::app::tracing::write_stderr_diagnostic(&format!(
+                "WARNING: {option}: {}\n",
+                hermit::PRIORITY_ONLY_CHOICES_WARNING
+            ));
+        }
         // Without RCB time, which needs the preemption timer, syscall charges
         // are the only progress of virtual time and trapped syscalls the only
         // points where a thread yields, so a loop on the calls this untraps
@@ -16926,6 +18576,27 @@ impl RunOpts {
                     "--chaos-timed-wait-spread has been tested only on the ptrace backend (and \
                      e9patch preprocessing, which runs on it); backend `{}` is refused, use \
                      --backend=ptrace",
+                    backend.as_str()
+                );
+            }
+        }
+
+        // The choice driver answers the choice points of Detcore's chaos
+        // scheduler from one controller per Hermit process (`detcore::choice`).
+        // A backend that runs Detcore in each guest process would split that
+        // one sequence, and only ptrace has been tested, so the others are
+        // refused. (The options need `--chaos`, which keeps threads
+        // sequentialized and conflicts with `--namespace-only`.)
+        if config.choice_tape.is_some() || config.choice_controller.is_some() {
+            let option = if config.choice_tape.is_some() {
+                "--choice-tape"
+            } else {
+                "--choice-controller"
+            };
+            if !matches!(backend, Backend::Ptrace) {
+                anyhow::bail!(
+                    "{option} has been tested only on the ptrace backend; backend `{}` is \
+                     refused, use --backend=ptrace",
                     backend.as_str()
                 );
             }
@@ -17917,8 +19588,35 @@ impl RunOpts {
         let Some(path) = path else {
             return Ok(());
         };
+        if let Some((cause, remedy)) = self.hidden_in_container(path, "Write") {
+            anyhow::bail!(
+                "{flag} {} is not visible inside the run container: {cause}. The {what} \
+                 is written from inside the container, so it would be lost. {remedy}",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
+    /// Refuse an input file the run reads from inside its container (`flag`'s
+    /// `what`) at a path the container hides.
+    fn validate_input_visibility(&self, flag: &str, what: &str, path: &Path) -> Result<(), Error> {
+        if let Some((cause, remedy)) = self.hidden_in_container(path, "Put") {
+            anyhow::bail!(
+                "{flag} {} is not visible inside the run container: {cause}. The {what} \
+                 is read from inside the container, so the run could not find it. {remedy}",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
+    /// Why the run container hides absolute `path`, and the remedy, starting
+    /// with `verb` ("Write" for an output, "Put" for an input), or `None` when
+    /// the container sees it where the host does.
+    fn hidden_in_container(&self, path: &Path, verb: &str) -> Option<(&'static str, String)> {
         if self.no_namespace || !path.is_absolute() {
-            return Ok(());
+            return None;
         }
         let hidden = match self.mapped_host_program(path) {
             GuestPathMapping::Hidden => true,
@@ -17931,36 +19629,77 @@ impl RunOpts {
             }),
             GuestPathMapping::Unchanged => false,
         };
-        if hidden {
-            let (cause, remedy) = if path.starts_with(TMP_DIR) {
-                (
-                    "it is under host /tmp, but Hermit replaces guest /tmp with an isolated \
-                     directory (or the --tmp directory)",
-                    "Write it outside /tmp, or pass --tmp=/tmp to expose host /tmp.",
-                )
-            } else if path.starts_with(GUEST_DEV_SHM) {
-                (
-                    "it is under host /dev/shm, but Hermit gives the guest a private /dev/shm",
-                    "Write it outside /dev/shm, or pass --bind /dev/shm to keep the host's.",
-                )
-            } else {
-                (
-                    "a --mount without a source hides it",
-                    "Write it outside that mount.",
-                )
-            };
-            anyhow::bail!(
-                "{flag} {} is not visible inside the run container: {cause}. The {what} \
-                 is written from inside the container, so it would be lost. {remedy}",
+        if !hidden {
+            return None;
+        }
+        Some(if path.starts_with(TMP_DIR) {
+            (
+                "it is under host /tmp, but Hermit replaces guest /tmp with an isolated \
+                 directory (or the --tmp directory)",
+                format!("{verb} it outside /tmp, or pass --tmp=/tmp to expose host /tmp."),
+            )
+        } else if path.starts_with(GUEST_DEV_SHM) {
+            (
+                "it is under host /dev/shm, but Hermit gives the guest a private /dev/shm",
+                format!("{verb} it outside /dev/shm, or pass --bind /dev/shm to keep the host's."),
+            )
+        } else {
+            (
+                "a --mount without a source hides it",
+                format!("{verb} it outside that mount."),
+            )
+        })
+    }
+
+    /// The choice driver's files: Detcore opens `--choice-tape` and
+    /// `--choice-controller` and writes `--choice-record` from inside the run
+    /// container, at the run's first thread, where a failure could only stop
+    /// the run part way. So each is checked here, before the guest starts: the
+    /// tape is readable, the controller's socket exists, and the container sees
+    /// all three where the host does.
+    fn refuse_unusable_choice_paths(&self) -> Result<(), Error> {
+        let config = &self.det_opts.det_config;
+        if let Some(path) = &config.choice_tape {
+            if let Err(error) = std::fs::File::open(path) {
+                anyhow::bail!(
+                    "--choice-tape {}: cannot read the tape: {error}. Name a readable file \
+                     (an empty file gives the seeded run).",
+                    path.display()
+                );
+            }
+            self.validate_input_visibility("--choice-tape", "tape", path)?;
+        }
+        if let Some(path) = &config.choice_controller {
+            use std::os::unix::fs::FileTypeExt;
+            anyhow::ensure!(
+                std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket()),
+                "--choice-controller {}: no Unix socket is there. Start the controller, \
+                 listening on that path, before the run.",
                 path.display()
             );
+            self.validate_input_visibility("--choice-controller", "controller socket", path)?;
         }
-        Ok(())
+        self.validate_scheduler_output(
+            "--choice-record",
+            "choice record",
+            config.choice_record.as_deref(),
+        )
     }
 
     fn validate_program(&self) -> Result<(), Error> {
         let (host, requested, rootfs) = self.guest_program_on_host()?;
         validate_executable(&host, &requested, rootfs.as_deref())
+    }
+
+    /// The image's config as this run applies it: the config an audited run
+    /// bound with its image ([`Self::bind_audit_image`]), else the config
+    /// read back from the materialized tree
+    /// ([`crate::app::image::read_image_config`]).
+    fn image_config(&self, image: &str) -> Result<crate::app::image::ImageConfig, Error> {
+        match &self.audit_image_config {
+            Some(bound) => Ok(crate::app::image::persisted_view(bound)),
+            None => crate::app::image::read_image_config(image),
+        }
     }
 
     /// Materialize an image rootfs and, when this run recorded an image
@@ -18010,7 +19749,7 @@ impl RunOpts {
             let searched;
             let requested =
                 if !requested.is_absolute() && !requested.to_string_lossy().contains('/') {
-                    let cfg = crate::app::image::read_image_config(image)?;
+                    let cfg = self.image_config(image)?;
                     let path_env = cfg
                         .env
                         .iter()
@@ -18557,15 +20296,221 @@ impl RunOpts {
         write_backend_engagement(path, engagement)
     }
 
+    /// The private `/tmp` staging directory of one launch, judged by the mount
+    /// checks ([`Self::judge_mount_plan`]) before it is returned
+    /// ([`Self::staging`]). They are given the caller's whole plan, with the
+    /// mounts staged into this very directory ([`Self::caller_mount_plan`]),
+    /// so a `..` in a staged target climbs from the directory's real depth, as
+    /// the kernel resolves it at setup, and every launch, both runs of a
+    /// `--verify` included, is judged on the directory it mounts from. This is
+    /// the root check's authority for the steps staged there: option
+    /// validation decides every plan whose paths are all known and, of a plan
+    /// with a target under `/tmp` and no `--tmp`, every other step; such a
+    /// plan's staged steps (all of it, when a staged target holds a `..`) are
+    /// decided here alone, and so is the autofs check of such a plan, whole.
+    ///
+    /// With `--image` the caller's targets are paths in the image's root,
+    /// which the launch enters, and option validation checks them instead
+    /// (`validate_image_mounts`).
     fn tmpfs(&self) -> Result<Tmpfs, Error> {
-        match self.tmp.as_ref() {
-            Some(path) => {
-                let path = path.as_path();
-                fs::create_dir_all(path)?;
-                Ok(Tmpfs::Path(path.to_path_buf()))
+        self.staging(|staging| {
+            if self.image.is_some() {
+                return Ok(());
             }
-            None => Ok(Tmpfs::Temp(tempfile::TempDir::new()?)),
+            let Some(plan) = self.caller_mount_plan(Some(staging)) else {
+                anyhow::bail!(
+                    "the root check's plan could not place a target in the private /tmp staging \
+                     directory {}",
+                    staging.display()
+                );
+            };
+            self.judge_mount_plan(plan)
+        })
+    }
+
+    /// Judge `plan`, the caller's mounts as this launch installs them
+    /// ([`Self::caller_mount_plan`]): the root check
+    /// ([`refuse_mounts_landing_on_root`]), then, on the container's route,
+    /// the autofs check ([`refuse_binds_on_autofs`]) over the host mount
+    /// table read now, after the root check has looked every bind source up,
+    /// as the autofs check requires. `--namespace-only` marks no autofs mount unbindable,
+    /// so its binds of autofs trees work and are not judged by it.
+    fn judge_mount_plan(&self, plan: Vec<PlanStep<'_>>) -> Result<(), Error> {
+        let autofs_plan = (!self.namespace_only).then(|| plan.clone());
+        refuse_mounts_landing_on_root(plan)?;
+        if let Some(plan) = autofs_plan {
+            refuse_binds_on_autofs(plan, &host_mount_rows()?)?;
         }
+        Ok(())
+    }
+
+    /// Make the private `/tmp` staging directory of one launch, calling
+    /// `judge` on its path before it is returned: `--tmp`'s directory, or a
+    /// fresh one in the host's temporary directory.
+    /// - A fresh directory is made first, since its name is chosen only then;
+    ///   a launch that `judge` refuses drops it, which removes it.
+    /// - `--tmp`'s directory is judged before it is created, so a refused
+    ///   launch creates nothing. Creating it adds only its missing
+    ///   components, as directories, which the root check already takes by
+    ///   name.
+    fn staging(&self, judge: impl Fn(&Path) -> Result<(), Error>) -> Result<Tmpfs, Error> {
+        // First, before this launch judges or makes anything, the pair option
+        // validation refuses: a private `/tmp` whose root is in the host's
+        // `/dev/shm` beside a step into the private `/dev/shm`. A root that
+        // moved there after validation, or a launch that skipped validation,
+        // fails closed here in the same words, with nothing made.
+        if self.image.is_none() {
+            self.refuse_steps_into_dev_shm_after_private_tmp()?;
+        }
+        let root = self.staging_root()?;
+        if self.tmp.is_some() {
+            judge(&root)?;
+            fs::create_dir_all(&root)?;
+            Ok(Tmpfs::Path(root))
+        } else {
+            let staging = tempfile::TempDir::new_in(&root)?;
+            judge(staging.path())?;
+            Ok(Tmpfs::Temp(staging))
+        }
+    }
+
+    /// The absolute root of this launch's private `/tmp`, the one value the
+    /// root check judges, that is created and that the setup mounts
+    /// ([`Self::staging`]): `--tmp`'s directory, which option validation made
+    /// absolute (a relative one here means validation was skipped, and is
+    /// refused), or the host's temporary directory (`TMPDIR`), made absolute
+    /// here, in which a fresh directory is made. Option validation decides
+    /// from it whether the private `/tmp` comes first
+    /// ([`Self::refuse_steps_into_dev_shm_after_private_tmp`]).
+    fn staging_root(&self) -> Result<PathBuf, Error> {
+        match &self.tmp {
+            Some(tmp) => {
+                anyhow::ensure!(
+                    tmp.is_absolute(),
+                    "--tmp {} is not absolute here: option validation makes it absolute",
+                    tmp.display()
+                );
+                Ok(tmp.clone())
+            }
+            None => std::path::absolute(std::env::temp_dir())
+                .context("Failed to make the host's temporary directory absolute"),
+        }
+    }
+
+    /// The caller's mounts as [`Self::caller_mount_plan`] places them, without
+    /// the steps it stages into the private `/tmp` directory: for option
+    /// validation of a plan with a target under `/tmp` and no `--tmp`, whose
+    /// staging directory the launch has not made yet. A staged target with no
+    /// `..` puts its step's layers inside that directory, which no other step
+    /// can name before it exists, unless its path runs through a link in an
+    /// earlier staged bind's source and so lands outside it. Every other step
+    /// is judged now as the launch will judge it, but for one whose walk
+    /// reaches such layers: validation walks the host's path there instead, so
+    /// it may refuse a plan the launch accepts or accept one the launch
+    /// refuses, and the launch decides.
+    /// `None` when a staged target holds a `..`: it can climb out of the
+    /// directory to a place other steps can name, so only the launch, on its
+    /// own directory, judges such a plan. The launch judges every plan again
+    /// in any case ([`Self::tmpfs`]). The staging root it places the plan on
+    /// only tells the staged steps (`PlanStep::Caller`'s `staged`): each one
+    /// is left out, or the whole plan is, so what it returns never depends on
+    /// that root, host `/tmp` itself included.
+    fn caller_mount_plan_without_staged_steps(&self) -> Result<Option<Vec<PlanStep<'_>>>, Error> {
+        let root = self.staging_root()?;
+        let plan = self
+            .caller_mount_plan(Some(&root))
+            .expect("a plan given a staging directory is decided");
+        // A staged step is one the plan function moved into the staging
+        // directory; with that directory at host /tmp itself, its target reads
+        // the same as the one given, so the plan says which it is.
+        let staged = |step: &PlanStep<'_>| match step {
+            PlanStep::Caller { staged, .. } => *staged,
+            PlanStep::Fresh(_) => false,
+        };
+        let climbs = plan
+            .iter()
+            .filter(|step| staged(step))
+            .any(|step| match step {
+                PlanStep::Caller { given, .. } => given
+                    .components()
+                    .any(|component| component == std::path::Component::ParentDir),
+                PlanStep::Fresh(_) => false,
+            });
+        if climbs {
+            return Ok(None);
+        }
+        Ok(Some(
+            plan.into_iter().filter(|step| !staged(step)).collect(),
+        ))
+    }
+
+    /// Refuse, by name, a plan whose private `/tmp` the launch installs before
+    /// the private shared-memory filesystem, because its staging root
+    /// ([`Self::staging_root`]) is the host's shared-memory directory or below
+    /// it by its host realpath ([`is_in_dev_shm`], as `tmp_first` in
+    /// [`Self::mounts_on`] asks of the directory made in that root), and that has any
+    /// step deferred into that filesystem: a caller's, or at the launch also
+    /// one a backend adapter added, which the refusal names as the backend's
+    /// ([`Self::caller_mount_plan`]). Such a step is installed
+    /// after the private `/tmp`, which the root check's plan does not hold, so
+    /// its walk through `/tmp` would be judged in the host's `/tmp` while the
+    /// setup walks the private one, links and `..` alike. Without `tmp_first`
+    /// every caller step, deferred or not, is installed before the private
+    /// `/tmp`, and the check and the setup both walk the host's. A deferred
+    /// bind whose source is in host `/tmp` is refused for that more specific
+    /// cause first: the private `/tmp` covers host `/tmp` before such a bind
+    /// is made. Option validation calls it, and every launch calls it again
+    /// first ([`Self::staging`]), before it judges or makes its private `/tmp`
+    /// directory, so the setup (`mounts_on`) installs none of their steps.
+    fn refuse_steps_into_dev_shm_after_private_tmp(&self) -> Result<(), Error> {
+        self.refuse_steps_into_dev_shm_after_private_tmp_at(&self.staging_root()?)
+    }
+
+    /// [`Self::refuse_steps_into_dev_shm_after_private_tmp`] for the staging
+    /// root `root`, as [`Self::staging_root`] returns it: a test passes the
+    /// root that `TMPDIR` would give rather than set the process's environment.
+    fn refuse_steps_into_dev_shm_after_private_tmp_at(&self, root: &Path) -> Result<(), Error> {
+        if !is_in_dev_shm(root) {
+            return Ok(());
+        }
+        let plan = self
+            .caller_mount_plan(Some(root))
+            .expect("a plan given a staging directory is decided");
+        // The steps after the plan's fresh step are the deferred ones.
+        let deferred: Vec<_> = plan
+            .iter()
+            .skip_while(|step| !matches!(step, PlanStep::Fresh(_)))
+            .filter_map(|step| match step {
+                PlanStep::Caller {
+                    spelling,
+                    given,
+                    mount,
+                    ..
+                } => Some((*spelling, *given, mount)),
+                PlanStep::Fresh(_) => None,
+            })
+            .collect();
+        for (_, _, mount) in &deferred {
+            refuse_covered_bind_source(
+                mount,
+                Path::new(TMP_DIR),
+                "the guest's private /tmp is kept in host /dev/shm (TMPDIR or --tmp), so it \
+                 covers host /tmp before the bind is made; bind the source from elsewhere, \
+                 or keep the private /tmp outside /dev/shm",
+            )?;
+        }
+        if let Some((spelling, given, _)) = deferred.first() {
+            anyhow::bail!(
+                "{spelling} target {} goes into the guest's private {GUEST_DEV_SHM}, which Hermit \
+                 mounts after its private /tmp when the private /tmp's directory ({}) is in the \
+                 host's {GUEST_DEV_SHM} (TMPDIR or --tmp there), and Hermit cannot tell where such \
+                 a mount lands, so it refuses the pair. Keep TMPDIR and --tmp outside \
+                 {GUEST_DEV_SHM}, or mount the target elsewhere",
+                given.display(),
+                root.display()
+            );
+        }
+        Ok(())
     }
 
     /// Run the guest once. With `capture_output` the guest's output is
@@ -18986,6 +20931,10 @@ impl RunOpts {
         self.refuse_uncompiled_native_exec(self.selected_backend())?;
         self.refuse_virtual_timeout_with_debugger()?;
         self.refuse_unready_exec_stop()?;
+        self.refuse_real_root_no_userns_outside_ptrace_route()?;
+        if self.real_root_no_userns {
+            hermit::validate_tracing_environment(hermit::NamespaceUse::RealRootNoUser)?;
+        }
         if !self.namespace_only {
             detcore::preemptions::validate_config_replay_inputs(&self.effective_det_config())?;
             <detcore::Detcore as reverie::Tool>::facility_admission(&self.det_opts.det_config)?;
@@ -19078,6 +21027,13 @@ impl RunOpts {
         {
             super::replay_refusal_note::arm()?;
         }
+        // And where the child's choice session leaves a fault of Hermit's own
+        // in the choice protocol it exits 125 with (`classify_container_result`).
+        if self.det_opts.det_config.choice_tape.is_some()
+            || self.det_opts.det_config.choice_controller.is_some()
+        {
+            super::choice_internal_note::arm()?;
+        }
         // Before the clone, like the notes above: the helper process
         // and the sink it serves are inherited by the container child,
         // whose KVM backends then hand their VM destruction to it.
@@ -19129,25 +21085,21 @@ impl RunOpts {
     /// binds the gdbserver's port here, in the host's network namespace,
     /// before the container exists, so a gdb client on the host reaches it
     /// whatever network the guest has ([`hermit::gdbserver`]), and says where
-    /// to attach.
+    /// to attach. A run that `hermit run --dap-listen` supervises leaves that
+    /// to its supervisor, and reports to it a port the system picked
+    /// ([`super::dap_adapter::report_gdbserver_port`]).
     fn bind_gdbserver_port(&self) -> Result<Option<hermit::gdbserver::GdbPort>, Error> {
         let config = &self.det_opts.det_config;
         if !config.gdbserver || self.runtime_backend() != Backend::Ptrace {
             return Ok(None);
         }
         let port = hermit::gdbserver::GdbPort::bind(config.gdbserver_port).with_context(|| {
-            // `--dap-listen` must know the port, so it refuses 0.
-            let remedy = if self.dap_listen.is_some() {
-                "pass another --gdbserver-port"
-            } else {
-                "pass another --gdbserver-port, or --gdbserver-port=0 to let the system pick one"
-            };
             format!(
-                "Hermit cannot serve gdb on 127.0.0.1:{}: {remedy}",
+                "Hermit cannot serve gdb on 127.0.0.1:{}: pass another --gdbserver-port, or \
+                 --gdbserver-port=0 to let the system pick one",
                 config.gdbserver_port
             )
         })?;
-        // A `--dap-listen` run's supervisor names the attach request instead.
         if self.dap_listen.is_none() {
             crate::app::tracing::diagnostic_eprintln!(
                 "hermit run: the guest waits for one gdb client on 127.0.0.1:{0} before it \
@@ -19155,6 +21107,13 @@ impl RunOpts {
                 port.port(),
                 self.program_path().display()
             );
+        } else if config.gdbserver_port == 0 {
+            // The supervisor names the attach request, and a port the system
+            // picked is known only here.
+            let owner = std::env::var_os(DAP_LISTEN_INNER_ENV).with_context(|| {
+                format!("a run that --dap-listen supervises needs {DAP_LISTEN_INNER_ENV}")
+            })?;
+            super::dap_adapter::report_gdbserver_port(DAP_LISTEN_INNER_ENV, &owner, port.port())?;
         }
         Ok(Some(port))
     }
@@ -20644,6 +22603,123 @@ impl RunOpts {
         self.mounts_on(tmpfs, HostLayout::of_host())
     }
 
+    /// The caller's `--mount`s and `--bind`s as [`Self::mounts_on`] installs
+    /// them with the private `/tmp` staging directory `staging`, for
+    /// [`refuse_mounts_landing_on_root`]: in its order and at its targets,
+    /// with the fresh filesystem Hermit installs among them. `None` only when
+    /// a target goes under `/tmp` and there is no staging directory yet (no
+    /// `--tmp`, before the launch makes one): that plan names the directory,
+    /// so it cannot be placed without it.
+    /// - A target under `/tmp` goes into `staging` ([`staged_target`]): the
+    ///   directory the launch made, or `--tmp`'s ([`Self::tmpfs`]). It is a
+    ///   host directory on which no mount is made, so the plan has no step
+    ///   for it, and the check walks it as the kernel will.
+    /// - The mounts below the private shared-memory filesystem
+    ///   (`GUEST_DEV_SHM`) follow it.
+    ///
+    /// Hermit's own mounts are not part of it. Only one installed before a
+    /// caller's step could change where that step resolves, and none of them
+    /// moves a caller's step onto `/`, but for the one limit below:
+    /// - the staged `/etc` (`identity_hardening_mounts_on`: a recursive bind
+    ///   of a stage over `/etc`, then read-only binds of the frozen files)
+    ///   mirrors the host's `/etc` at setup, its links recreated with the same
+    ///   bodies and its directories bound, so a lookup through it resolves as
+    ///   on the host;
+    /// - the nscd directory (an empty directory bound over the host's) and
+    ///   Detcore's placeholder directory (`directory_placeholder_mount`, an
+    ///   empty tmpfs) only make components missing, so a target there fails
+    ///   at setup rather than land anywhere;
+    /// - the backend overlays (`exclusive_rewrite_overlays`,
+    ///   `executable_overlay`: read-only binds of a rewritten program file, at
+    ///   which no walk can pass on into a directory) precede only the steps
+    ///   into the private shared-memory filesystem;
+    /// - the private `/tmp`, when its directory is the host's shared-memory
+    ///   directory or below it, would precede those steps too, and walking
+    ///   it would change where they land (a link the host's `/tmp` holds is a
+    ///   staged mount in the private one), so option validation, and every
+    ///   launch again before it makes that directory, refuses any such step
+    ///   beside it ([`Self::refuse_steps_into_dev_shm_after_private_tmp`]);
+    ///   then no caller's step comes after it;
+    /// - the private `/tmp` otherwise and the private `/dev/mqueue`
+    ///   (`private_mqueue`) come after every caller's step.
+    ///
+    /// The limit: the container's own `/proc` (`container_proc_mount`, or
+    /// `Mount::proc` under `--namespace-only`) comes first, and the check
+    /// answers a lookup below `/proc` from Hermit's own process at check time,
+    /// while the setup answers its per-task links (`self`, `fd`, `cwd`,
+    /// `task`) from the setup process in the guest's PID namespace. It has
+    /// been so since the check's first revision.
+    fn caller_mount_plan(&self, staging: Option<&Path>) -> Option<Vec<PlanStep<'_>>> {
+        let dev_shm = private_dev_shm(self.dev_shm_covering_targets());
+        // Where the setup installs a caller's target `given`: in `staging`
+        // when it is under `/tmp`, which needs the directory (`None` without
+        // one), else as given (`Some(None)`).
+        let place = |given: &Path| -> Option<Option<PathBuf>> {
+            match staging {
+                Some(staging) => Some(staged_target(given, staging)),
+                None if given.starts_with(TMP_DIR) => None,
+                None => Some(None),
+            }
+        };
+        let mut plan = Vec::new();
+        let mut into_dev_shm = Vec::new();
+        // A step a backend adapter added (the tail of each list that
+        // `backend_mounts` counts, as `Self::with_adapter_mounts` appends it, and
+        // as `mounts_on` tells it apart) is named as the backend's, never as a
+        // flag the caller gave.
+        let backend_mounts_from = self.mount.len().saturating_sub(self.backend_mounts.0);
+        let backend_binds_from = self.bind.len().saturating_sub(self.backend_mounts.1);
+        for (index, mount) in self.mount.iter().map(|arg| &arg.mount).enumerate() {
+            let spelling = if index >= backend_mounts_from {
+                "the backend's mount"
+            } else {
+                "--mount"
+            };
+            let given = mount.get_target();
+            if dev_shm.is_some() && is_below_dev_shm(given) {
+                into_dev_shm.push(PlanStep::caller(spelling, given, mount, None));
+            } else {
+                let target = place(given)?;
+                plan.push(PlanStep::caller(spelling, given, mount, target));
+            }
+        }
+        for (index, bind) in self.bind.iter().enumerate() {
+            // A bind that keeps the host's shared-memory directory mounts
+            // nothing.
+            if keeps_host_dev_shm(bind) {
+                continue;
+            }
+            let spelling = if index >= backend_binds_from {
+                "the backend's bind"
+            } else {
+                "--bind"
+            };
+            let given = bind_paths(bind).1;
+            // With the flags `mounts_on` installs it with: every `--bind` is
+            // recursive (`rshared` where it is staged or goes to or below the
+            // private shared-memory filesystem, `rprivate` elsewhere), so it
+            // copies the mounts below its source, which the check models.
+            let mount = Mount::from(bind.clone());
+            if let Some(target) = place(given)? {
+                plan.push(PlanStep::caller(
+                    spelling,
+                    given,
+                    &mount.rshared(),
+                    Some(target),
+                ));
+            } else if !is_dev_shm(given) && is_below_dev_shm(given) && dev_shm.is_some() {
+                into_dev_shm.push(PlanStep::caller(spelling, given, &mount.rshared(), None));
+            } else if is_dev_shm(given) {
+                plan.push(PlanStep::caller(spelling, given, &mount.rshared(), None));
+            } else {
+                plan.push(PlanStep::caller(spelling, given, &mount.rprivate(), None));
+            }
+        }
+        plan.extend(dev_shm.map(|mount| PlanStep::Fresh(mount.get_target().to_path_buf())));
+        plan.extend(into_dev_shm);
+        Some(plan)
+    }
+
     /// [`Self::mounts`] on a host with `layout`. A host without `/tmp`
     /// (Android) gets no private `/tmp`, since there is no host `/tmp` for it
     /// to hide and nothing to mount it onto; a mount or bind the caller aimed
@@ -20737,6 +22813,13 @@ impl RunOpts {
             layout,
             self.ld_so_cache_snapshot.as_ref(),
             self.group_snapshot.as_ref(),
+            // With --namespace-only the guest execs as PID 1 and may
+            // outlive both Hermit and the stage lock.
+            if self.namespace_only {
+                StageUsers::HermitAndExecdGuest
+            } else {
+                StageUsers::HermitAndInit
+            },
         )?;
         let mut identity_sources = identity_sources;
         let mut explicit_tmp_mount = false;
@@ -20754,49 +22837,38 @@ impl RunOpts {
         // The caller's mounts below `/dev/shm`, installed into the private one.
         let mut into_dev_shm = Vec::new();
         // The private /tmp is bound before the private `/dev/shm` when its own
-        // directory is in the host's `/dev/shm` (`$TMPDIR` or `--tmp` there),
-        // and then covers host /tmp before the binds into `/dev/shm`.
+        // directory is the host's `/dev/shm` or below it (`$TMPDIR` or `--tmp`
+        // there). Option validation then refuses every caller mount into
+        // `/dev/shm` (`refuse_steps_into_dev_shm_after_private_tmp`, a bind from
+        // host /tmp by that cause), and the launch refuses every such mount
+        // again, a backend's too, before it makes this directory
+        // (`Self::staging`), so none is deferred behind the private /tmp.
+        // `is_in_dev_shm` holds `/dev/shm` itself, so the root the refusal
+        // judged and this directory, made in it, answer alike.
         let tmp_first = is_in_dev_shm(tmpfs);
-        let refuse_into_dev_shm = |mount: &Mount| -> Result<(), Error> {
-            refuse_bind_from_host_dev_shm(mount)?;
-            if tmp_first {
-                refuse_covered_bind_source(
-                    mount,
-                    Path::new(TMP_DIR),
-                    "the guest's private /tmp is kept in host /dev/shm (TMPDIR or --tmp), so it \
-                     covers host /tmp before the bind is made; bind the source from elsewhere, \
-                     or keep the private /tmp outside /dev/shm",
-                )?;
-            }
-            Ok(())
-        };
 
         for (index, mount) in self.mount.iter().map(|arg| &arg.mount).enumerate() {
             let backend = index >= backend_mounts_from;
             let user_target = mount.get_target();
             if dev_shm.is_some() && is_below_dev_shm(user_target) {
-                refuse_into_dev_shm(mount)?;
+                refuse_bind_from_host_dev_shm(mount)?;
                 if mount.get_source().is_some() && super::container::is_bind_mount(mount) {
-                    identity_sources.add_user_bind(user_target, None);
+                    identity_sources.add_user_bind(user_target, None, mount.get_source());
                 }
                 into_dev_shm.push(planned(mount.clone().touch_target(), backend));
                 continue;
             }
             identity_sources.discard_mounts_shadowed_by(&mut identity_mounts, user_target);
-            let staging = mount
-                .get_target()
-                .strip_prefix(TMP_DIR)
-                .ok()
-                .map(|path| tmpfs.join(path));
+            let staging = staged_target(user_target, tmpfs);
             if mount.get_source().is_some() && super::container::is_bind_mount(mount) {
-                identity_sources.add_user_bind(user_target, staging.as_deref());
+                identity_sources.add_user_bind(user_target, staging.as_deref(), mount.get_source());
             }
-            if let Ok(path) = mount.get_target().strip_prefix(TMP_DIR) {
-                explicit_tmp_mount |= path.as_os_str().is_empty();
+            if let Some(staged) = staging {
+                explicit_tmp_mount |= user_target == Path::new(TMP_DIR);
                 // If the target is in /tmp, change it so it goes to our
                 // temporary /tmp instead.
                 user_mounts.push(planned(
-                    mount.clone().target(tmpfs.join(path)).touch_target(),
+                    mount.clone().target(staged).touch_target(),
                     backend,
                 ));
             } else {
@@ -20816,33 +22888,44 @@ impl RunOpts {
             // A `--bind` is a general bind mount (the `--mount type=bind`
             // shorthand). Two targets are staged through directories the
             // container replaces -- `/tmp` through the private tmp
-            // directory, and below the private `/dev/shm` into it -- with
-            // those internal mounts keeping the shared propagation the
-            // staging needs. Every other target is mounted as a
-            // `--mount` bind is: recursive, private propagation.
-            if let Ok(relative_path) = mount.get_target().strip_prefix(TMP_DIR) {
-                explicit_tmp_mount |= relative_path.as_os_str().is_empty();
+            // directory, which the later recursive bind of that directory
+            // at `/tmp` copies, and below the private `/dev/shm` into it.
+            // Staging needs no propagation: the `rshared` these binds carry
+            // goes in the same mount(2) call as `MS_BIND`, which Linux
+            // handles as a bind without applying it (`path_mount`,
+            // fs/namespace.c at v7.1.3, lines 4150-4151), so none of them is
+            // shared: each keeps its source's propagation, private or a slave
+            // of the same master, and Linux refuses a bind of an unbindable
+            // source, in the container and under `--namespace-only` alike.
+            // Every other target is mounted as a `--mount` bind is:
+            // recursive, with `rprivate`, which rides on the bind in the same
+            // way.
+            if let Some(target) = staged_target(mount.get_target(), tmpfs) {
+                explicit_tmp_mount |= mount.get_target() == Path::new(TMP_DIR);
                 identity_sources
                     .discard_mounts_shadowed_by(&mut identity_mounts, mount.get_target());
-                let target = tmpfs.join(relative_path);
-                identity_sources.add_user_bind(mount.get_target(), Some(&target));
+                identity_sources.add_user_bind(
+                    mount.get_target(),
+                    Some(&target),
+                    mount.get_source(),
+                );
                 user_mounts.push(planned(
                     mount.rshared().target(target).touch_target(),
                     backend,
                 ));
             } else if is_dev_shm(mount.get_target()) {
                 // Another host directory as the guest's `/dev/shm`.
-                identity_sources.add_user_bind(mount.get_target(), None);
+                identity_sources.add_user_bind(mount.get_target(), None, mount.get_source());
                 user_mounts.push(planned(mount.rshared(), backend));
             } else if is_below_dev_shm(mount.get_target()) && dev_shm.is_some() {
                 let mount = mount.rshared();
-                refuse_into_dev_shm(&mount)?;
-                identity_sources.add_user_bind(mount.get_target(), None);
+                refuse_bind_from_host_dev_shm(&mount)?;
+                identity_sources.add_user_bind(mount.get_target(), None, mount.get_source());
                 into_dev_shm.push(planned(mount.touch_target(), backend));
             } else {
                 identity_sources
                     .discard_mounts_shadowed_by(&mut identity_mounts, mount.get_target());
-                identity_sources.add_user_bind(mount.get_target(), None);
+                identity_sources.add_user_bind(mount.get_target(), None, mount.get_source());
                 user_mounts.push(planned(mount.rprivate(), backend));
             }
         }
@@ -20854,9 +22937,10 @@ impl RunOpts {
                 // the user's root and translate only that internal mountpoint.
                 identity_sources.add_translated_tmp_mountpoint(tmpfs);
             } else {
-                // Add this after explicit mounts. A user mount at `/` shadows
-                // group/nscd, but the final `/tmp` bind below is later and
-                // remains active, so its provenance must survive.
+                // Add this after the explicit mounts. None of them replaces
+                // /tmp here (a mount at /tmp takes the branch above, and one
+                // at `/` is refused before launch), so the final `/tmp` bind
+                // below remains active and its provenance must survive.
                 identity_sources.add_private_tmp(tmpfs)?;
             }
         }
@@ -20883,9 +22967,10 @@ impl RunOpts {
                 MountFlags::MS_BIND | MountFlags::MS_REMOUNT | MountFlags::MS_RDONLY,
             )));
         }
-        // Bind the /tmp/tmpXXXXXX tmpfs mount over /tmp to hide it. This way,
-        // we still preserve the files or directories bind-mounted inside of it
-        // while hiding the real /tmp. A host without /tmp has none to hide,
+        // Bind the private /tmp staging directory (a host directory on which
+        // no mount is made: `$TMPDIR/.tmpXXXXXX`, or `--tmp`'s) over /tmp. This
+        // way, we still preserve the files or directories bind-mounted inside
+        // of it while hiding the real /tmp. A host without /tmp has none to hide,
         // and nothing to mount onto (refused above for a caller's mount).
         let mut private_tmp = if layout.tmp {
             Some(PlannedMount::hermit(Mount::bind(tmpfs, TMP_DIR).rshared()))
@@ -20900,7 +22985,9 @@ impl RunOpts {
         // path, so that a source in the host's `/dev/shm` is still the host's,
         // and precedes the mounts that go into it. It precedes the private
         // /tmp too, so that a bind into it can come from host /tmp, unless the
-        // private /tmp's own directory is in the host's `/dev/shm`.
+        // private /tmp's own directory is at or below the host's `/dev/shm`
+        // (and then option validation has refused every caller mount into it,
+        // and the launch's `staging` every step into it, a backend's too).
         if tmp_first {
             mounts.extend(private_tmp.take());
         }
@@ -21097,8 +23184,8 @@ impl RunOpts {
             // tmpfs row shows the host uid/gid in its superblock
             // options (measured; both vary by host for one command
             // line).
-            for (_, target, _) in &workdir_binds {
-                identity_sources.add_user_bind(target, None);
+            for (source, target, _) in &workdir_binds {
+                identity_sources.add_user_bind(target, None, Some(source));
             }
             if self.audit.is_some() {
                 identity_sources.add_user_tmpfs(Path::new(audited::OUTBOX));
@@ -21106,7 +23193,7 @@ impl RunOpts {
             for mount in &self.mount {
                 match image_mount_kind(mount)? {
                     ImageMountKind::Bind => {
-                        identity_sources.add_user_bind(mount.get_target(), None)
+                        identity_sources.add_user_bind(mount.get_target(), None, mount.get_source())
                     }
                     ImageMountKind::Tmpfs => identity_sources.add_user_tmpfs(mount.get_target()),
                 }
@@ -21119,6 +23206,7 @@ impl RunOpts {
         let mut container = namespace_container(
             self.pin_threads,
             self.det_opts.det_config.cpu_profile_source,
+            self.real_root_no_userns,
         )?;
         self.network
             .configure(&mut container, self.analyze_networking);
@@ -21347,7 +23435,7 @@ impl RunOpts {
         if let Some(current_dir) = &self.workdir {
             command.current_dir(current_dir);
         } else if let Some(image) = &self.image {
-            let cfg = crate::app::image::read_image_config(image)?;
+            let cfg = self.image_config(image)?;
             command.current_dir(cfg.workdir.as_deref().unwrap_or("/"));
         }
 
@@ -21359,7 +23447,7 @@ impl RunOpts {
         // deterministic — so each value the image declares replaces the
         // default it names, then merge user `--env` on top.
         if let Some(image) = &self.image {
-            let cfg = crate::app::image::read_image_config(image)?;
+            let cfg = self.image_config(image)?;
             apply_image_base_environment(&mut command, &cfg.env);
             self.merge_from_env_settings(&mut command)?;
             return Ok(command);
@@ -22090,13 +24178,18 @@ impl RunOpts {
             document.preemption = Some(self.preemption_summary());
         }
         if let Some(image_ref) = &self.image {
-            let mut image =
-                crate::app::image::resolved_image_identity(image_ref).map_err(|error| {
+            // Content this run already bound (an audited run binds its image
+            // at its first read, `bind_audit_image`) stays bound: resolving
+            // the reference again could find other content.
+            let mut image = match &self.manifest_image {
+                Some(bound) => bound.clone(),
+                None => crate::app::image::resolved_image_identity(image_ref).map_err(|error| {
                     Error::new(PolicyRefusal).context(format!(
                         "cannot bind a resolved image identity for this manifest-requested \
                      --image run: {error:#}"
                     ))
-                })?;
+                })?,
+            };
             // `self.image` may already have been canonicalized to a store ID;
             // the captured run options retain the reference as supplied.
             if image.reference.is_some() && supplied_image_reference.is_some() {
@@ -22622,14 +24715,14 @@ impl RunOpts {
     /// much is stepped: where the run arms no PMU timer, as
     /// [`Self::reads_the_branch_counter`] decides (a disabled maximum, given or
     /// set because the host has no usable counters, or a backend without the
-    /// timer); in a preemption replay, whose recording sets the slices; with
-    /// `--imprecise-timers`, which steps nothing; and with `--hb-list-events`,
-    /// which runs no guest.
+    /// timer); in a preemption replay, whose recording sets the slices; where
+    /// imprecise timers apply (`--imprecise-timers` without recording), which
+    /// steps nothing; and with `--hb-list-events`, which runs no guest.
     pub(crate) fn small_max_timeslice_notice(&self, skid_margin: fn() -> u64) -> Option<String> {
         let config = &self.det_opts.det_config;
         if !self.reads_the_branch_counter()
             || config.replay_preemptions_from.is_some()
-            || config.imprecise_timers
+            || config.imprecise_timers_apply()
             || self.hb_list_events
         {
             return None;
@@ -22735,6 +24828,9 @@ impl RunOpts {
     /// - `--backend-engagement-json`: only `main` writes it.
     /// - Nondefault `--cpu-profile`: only `main` runs the required host checks
     ///   and admits the profile.
+    /// - `--audit`: only `main` refuses what an audited run cannot record,
+    ///   implies `--strict` (the top-level parser) and writes the record; a
+    ///   trial would run on the audited tree and write nothing.
     ///
     /// `--skid-margin` is not listed: `hermit analyze` and `hermit bisect`
     /// install it for their trials themselves (`install_pmu_config`).
@@ -22742,6 +24838,7 @@ impl RunOpts {
         [
             (self.namespace_only, "--namespace-only"),
             (self.verify, "--verify"),
+            (self.audit.is_some(), "--audit"),
             // Only `main` runs the host qualification the profile admits with.
             // Not auto: each launch resolves that itself.
             (
@@ -22861,6 +24958,7 @@ impl RunOpts {
         );
         let _guard =
             super::tracing::init_sync_file_tracing(global.log, log.clone(), Backend::InGuestTrap);
+        self.log_imprecise_timers_notice();
         hermit::proc_mount::warn_if_readonly_proc();
         let command = self.guest_command()?;
         let config = complete_container_config(
@@ -22912,6 +25010,7 @@ impl RunOpts {
     ) -> Result<(ExitStatus, Option<Output>, Option<detcore::TerminalOutcome>), Error> {
         let _guard = global.init_tracing_for_backend(self.runtime_backend());
         self.log_auto_resolution();
+        self.log_imprecise_timers_notice();
         hermit::proc_mount::warn_if_readonly_proc();
         // Inside the container: its mounts, the overlays among them, are in
         // place.
@@ -22992,6 +25091,7 @@ impl RunOpts {
             );
             hermit::proc_mount::warn_if_readonly_proc();
             let (log, _guard) = self.verification_run_log(log_file, global)?;
+            self.log_imprecise_timers_notice();
             let (command, config) = self.mapped_command_config(identity_sources)?;
             let result = super::mapped_first_admission::capture_verification_in_container(
                 super::mapped_first_admission::VerificationCapture {
@@ -23016,6 +25116,7 @@ impl RunOpts {
         }
 
         let (log, _guard) = self.verification_run_log(log_file, global)?;
+        self.log_imprecise_timers_notice();
 
         let command = self.guest_command()?;
 
@@ -23845,13 +25946,25 @@ pub(crate) fn physical_mm_cancellation_control(
 /// Logs a successful x86-64-v3 admission.
 #[cfg(target_arch = "x86_64")]
 fn log_v3_admission(probe: &hermit::xstate_probe::ProbeReport) {
+    // Identical on a cache hit and a fresh measurement: the
+    // provenance lives in the manifest's cpu_profile detail,
+    // not in whether this INFO line differs (reruns compare
+    // INFO output).
+    let calibration = probe
+        .calibration
+        .strip_suffix(" (decided-cached)")
+        .unwrap_or(&probe.calibration);
+    // The measured calibration text stays at debug: reruns
+    // compare INFO output, and two measuring runs must not
+    // differ there by their measured numbers.
+    tracing::debug!("x86-64-v3 calibration: {calibration}");
     tracing::info!(
         "--cpu-profile x86-64-v3 admitted: XINUSE probe on CPU {}, XCR0 {:#x}, {} cases, \
          {} certified pairs",
         probe.cpu,
         probe.xcr0,
         probe.cases,
-        probe.certified_pairs
+        probe.certified_pairs,
     );
 }
 

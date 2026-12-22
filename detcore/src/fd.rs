@@ -82,6 +82,14 @@ pub enum FdType {
     /// not (record/replay, a discovered end) — never the regular-file
     /// fill loop in the kernel holding the turn.
     Pty,
+    /// A procfs `mem` file the guest opened for writing on a read-only
+    /// `/proc` (Reverie's fallback when a writable proc mount is refused).
+    /// The kernel's descriptor is a read-only open of the same file, which
+    /// Linux checks with the same `PTRACE_MODE_ATTACH` as a writable one
+    /// (`mem_open`, fs/proc/base.c); reads go to it. Detcore serves the
+    /// writes through the tracer's own read-write view of the target's
+    /// memory, which is Linux's `mem_rw` with `FOLL_FORCE`.
+    ProcMem,
 }
 
 /// Whether a file of mode `mode` and device number `rdev` is one of Linux's
@@ -951,6 +959,59 @@ fn with_shared_description<R>(id: OpenFileId, f: impl FnOnce(&mut OpenFileDescri
     result
 }
 
+/// One process image of a run: a process, and the serial the scheduler gave
+/// the image it runs (`ThreadTree::process_image_id`). A process gets a new
+/// serial when it is created and at each successful exec, and no two images
+/// of a run share one, so a reused pid never names an earlier image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessImageId {
+    /// The process.
+    pub process: DetPid,
+    /// The image's serial, unique in the run.
+    pub serial: u64,
+}
+
+/// Who writes through a write-served procfs `mem` file, against the image it
+/// names ([`proc_mem_writer`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProcMemWriter {
+    /// The image that opened the file: Detcore serves the write.
+    SameImage,
+    /// The same process running a later image (an exec since the open), or
+    /// a process that reused the opener's pid: the file names memory that
+    /// image no longer has, which Linux writes only while another process
+    /// still shares it (`mem_rw`'s `mmget_not_zero`).
+    ReplacedImage,
+    /// Another process, or a writer whose image Detcore does not know: the
+    /// file names the opener's memory, not the writer's.
+    OtherProcess,
+}
+
+/// The one rule for a write through a write-served procfs `mem` file stamped
+/// with `opened`, by a writer whose current image is `writer`: only the image
+/// that opened it is served, wherever the file was held meanwhile.
+pub(crate) fn proc_mem_writer(
+    opened: ProcessImageId,
+    writer: Option<ProcessImageId>,
+) -> ProcMemWriter {
+    match writer {
+        Some(writer) if writer == opened => ProcMemWriter::SameImage,
+        Some(writer) if writer.process == opened.process => ProcMemWriter::ReplacedImage,
+        _ => ProcMemWriter::OtherProcess,
+    }
+}
+
+/// The image a write-served procfs `mem` open stamps on its description: the
+/// opener's current image, as the scheduler gives it (`image`), looked up
+/// before the open. An image the scheduler does not know (no process id on
+/// the opening thread, or none recorded for its process) is not stamped: the
+/// open keeps EROFS, by this reason.
+pub(crate) fn proc_mem_open_stamp(
+    image: Option<ProcessImageId>,
+) -> Result<ProcessImageId, &'static str> {
+    image.ok_or("the scheduler knows no image for the opener's process")
+}
+
 #[derive(Serialize, Deserialize)]
 struct OpenFileDescription {
     id: OpenFileId,
@@ -967,6 +1028,32 @@ struct OpenFileDescription {
     /// observe enough provenance to identify its target.
     #[serde(default)]
     pidfd_target: Option<DetPid>,
+    /// The process image whose memory a write-served procfs `mem` file names
+    /// ([`FdType::ProcMem`]): its opener's, as of the open. Shared by every
+    /// alias of the open file, wherever it is held (a fork's copies, a
+    /// descriptor received over `SCM_RIGHTS`), as Linux pins the opener's mm
+    /// to the open file at its open (`proc_mem_open`); each served write
+    /// compares it with the writer's current image ([`proc_mem_writer`]).
+    #[serde(default)]
+    proc_mem_image: Option<ProcessImageId>,
+    /// The incarnation `pidfd_target`'s number had when the pidfd was created
+    /// (`InodePool::incarnation`, answered with `Scheduler::cpu_clock_process`).
+    /// With the number it names the one process the pidfd holds: Linux's
+    /// pidfd holds that process's `struct pid`, not its number, which the
+    /// kernel gives to a new task once the process is reaped. `None` where
+    /// the target is unknown or Detcore could not tell its incarnation.
+    #[serde(default)]
+    pidfd_incarnation: Option<u32>,
+    /// Incarnation of `pidfd_target` in the coordinator's pidfd exit ledger
+    /// when the pidfd was created (`tool_global::pidfd_incarnation_of`), which
+    /// a foreign `pidfd_getfd` capture compares against the exit record. This
+    /// isn't the field above: that one is the inode pool's incarnation, which
+    /// a `waitid(P_PIDFD)` compares, and neither ledger can answer for the
+    /// other. A Linux pidfd pins one `struct pid`, not the numeric id, so a
+    /// descriptor created before a numeric reuse must keep answering for the
+    /// old task. `0` is the first incarnation of every numeric pid in a run.
+    #[serde(default)]
+    pidfd_ledger_incarnation: u64,
     /// The task directory this open file is, where it was opened as one: a
     /// `/proc/self` or `/proc/thread-self` spelling with the selector replaced
     /// by the opener's numbers, or a `/proc/<pid>` or `/proc/<pid>/task/<tid>`
@@ -977,6 +1064,19 @@ struct OpenFileDescription {
     /// keeps the spelling. Shared by descriptor aliases and a fork's copies.
     #[serde(default)]
     procfs_reached: Option<(PathBuf, Option<crate::procfs::TaskIncarnation>)>,
+    /// The task a `/proc/self` or `/proc/thread-self` spelling of this open
+    /// file named at its open, by Detcore's own identity, and how deep below
+    /// that task's directory it is (`procfs::SelectorTask`). Unlike
+    /// `procfs_reached`, it needs no procfs numbers, so it is known in a
+    /// nested PID namespace and under record and replay too, where a `stat`
+    /// the kernel opens below this directory is still that task's, whoever
+    /// opens it (`Detcore::handle_openat`). Shared by descriptor aliases and
+    /// a fork's copies. Crosses the global RPC with the open-file model, at
+    /// `GLOBAL_RPC_REVISION` 65. It records the same fact as
+    /// `procfs_selector_opener` with different coverage, temporarily, until a
+    /// follow-up unifies the two.
+    #[serde(default)]
+    procfs_selector_task: Option<crate::procfs::SelectorTask>,
     /// This open file is the `/proc/self` or `/proc/thread-self` link itself
     /// (an `O_PATH | O_NOFOLLOW` open), not the directory it leads to, so no
     /// name is below it (ENOTDIR), whatever its recorded `path` spells.
@@ -990,7 +1090,8 @@ struct OpenFileDescription {
     /// directory to its task, so a name looked up below it later, by a
     /// fork's child or a receiver, is that task's
     /// (`Detcore::procfs_selector_opener`). Shared by descriptor aliases and
-    /// a fork's copies.
+    /// a fork's copies. It records the same fact as `procfs_selector_task`
+    /// with different coverage, temporarily, until a follow-up unifies the two.
     #[serde(default)]
     procfs_selector_opener: Option<(i32, i32)>,
     /// This open file is a `/proc` directory Detcore serves itself, `/proc`
@@ -1324,7 +1425,9 @@ struct OpenFileDescription {
     /// neither its table nor its registry knows the open file
     /// (`Detcore::adopt_received_placeholder`,
     /// `FileMetadata::adopt_placeholder`), or such a file the kernel opened,
-    /// received or found so (`tool_local::kernel_record_file_link`). Every
+    /// received or found so (`tool_local::kernel_record_file_link`), a
+    /// process's `uid_map` or `gid_map` included, whose writes at the file
+    /// position are refused too (`Detcore::refuses_unknown_id_map_write`). Every
     /// read, positioned read, vectored read and seek through it is refused by
     /// name (`Detcore::refuse_unknown_record_sequence`), so it never moves a
     /// sequence another holder's Detcore keeps, nor reads a record Linux would
@@ -1439,7 +1542,14 @@ impl std::fmt::Debug for OpenFileDescription {
         debug.field("ty", &self.ty);
         debug.field("inherited_external_read", &self.inherited_external_read);
         debug.field("pidfd_target", &self.pidfd_target);
+        if let Some(incarnation) = &self.pidfd_incarnation {
+            debug.field("pidfd_incarnation", incarnation);
+        }
+        if self.pidfd_ledger_incarnation != 0 {
+            debug.field("pidfd_ledger_incarnation", &self.pidfd_ledger_incarnation);
+        }
         debug.field("procfs_reached", &self.procfs_reached);
+        debug.field("procfs_selector_task", &self.procfs_selector_task);
         if let Some(placeholder) = &self.placeholder {
             debug.field("placeholder", placeholder);
         }
@@ -1835,7 +1945,11 @@ impl DetFd {
                 id,
                 ty,
                 pidfd_target: None,
+                proc_mem_image: None,
+                pidfd_incarnation: None,
+                pidfd_ledger_incarnation: 0,
                 procfs_reached: None,
+                procfs_selector_task: None,
                 procfs_link_itself: false,
                 procfs_selector_opener: None,
                 placeholder: None,
@@ -1953,6 +2067,27 @@ impl DetFd {
             d.random_device_stream = stream;
         });
     }
+    /// Make this descriptor's open file description a write-served procfs
+    /// `mem` file of the process image `image`, its opener's
+    /// ([`FdType::ProcMem`]), whose status flags are the guest's
+    /// `logical_flags`: the access mode it asked for, though the kernel's
+    /// descriptor is the read-only open.
+    pub(crate) fn set_proc_mem_write_served(&self, image: ProcessImageId, logical_flags: i32) {
+        self.with_description(|d| {
+            d.ty = FdType::ProcMem;
+            d.proc_mem_image = Some(image);
+            d.status_flags = logical_flags & !OFlag::O_CLOEXEC.bits();
+        });
+    }
+    /// The process image a write-served procfs `mem` file names, which every
+    /// alias shares wherever it is held; `None` for any other open file.
+    pub(crate) fn proc_mem_image(&self) -> Option<ProcessImageId> {
+        self.with_description(|d| {
+            (d.ty == FdType::ProcMem)
+                .then_some(d.proc_mem_image)
+                .flatten()
+        })
+    }
     /// The stream this random-device open file reads, which every alias shares.
     pub(crate) fn random_device_stream(&self) -> RandomDeviceStream {
         self.with_description(|d| d.random_device_stream)
@@ -2059,6 +2194,12 @@ impl DetFd {
         self.open_file = Arc::clone(&other.open_file);
     }
 
+    /// Whether this descriptor and `other` name the same open-file
+    /// description (the same shared state, not a copy of it).
+    pub(crate) fn same_open_file(&self, other: &DetFd) -> bool {
+        Arc::ptr_eq(&self.open_file, &other.open_file)
+    }
+
     /// Stable identity shared by dup and fork aliases. A shared handle keeps
     /// its identity locally, so this never takes the canonical model.
     pub fn open_file_id(&self) -> OpenFileId {
@@ -2145,17 +2286,64 @@ impl DetFd {
         self.with_description(|d| d.fdinfo_facts = Some(facts))
     }
 
-    /// Record the process identity carried by a newly created pidfd.
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(D133876930): incarnation pinned in set_pidfd_target.
+    /// Record the process a newly created pidfd names, where Detcore could
+    /// not tell the inode pool's incarnation of its number (see
+    /// [`Self::set_pidfd_identity`]), pinning the target's current pidfd
+    /// ledger incarnation with it: every pidfd creation path
+    /// (`pidfd_open`, `CLONE_PIDFD`) funnels through here or
+    /// `set_pidfd_identity`, so no path can leave the ledger incarnation
+    /// at its default and later mistake a live reused task for an exited one.
     pub(crate) fn set_pidfd_target(&self, target: DetPid) {
+        let incarnation = crate::tool_global::pidfd_incarnation_of(target);
         self.with_description(|description| {
             debug_assert_eq!(description.ty, FdType::Pidfd);
             description.pidfd_target = Some(target);
+            description.pidfd_incarnation = None;
+            description.pidfd_ledger_incarnation = incarnation;
         })
+    }
+
+    /// Record the process a newly created pidfd names and the incarnation of
+    /// its number then (`OpenFileDescription::pidfd_incarnation`).
+    pub(crate) fn set_pidfd_identity(&self, target: DetPid, incarnation: u32) {
+        let ledger = crate::tool_global::pidfd_incarnation_of(target);
+        self.with_description(|description| {
+            debug_assert_eq!(description.ty, FdType::Pidfd);
+            description.pidfd_target = Some(target);
+            description.pidfd_incarnation = Some(incarnation);
+            description.pidfd_ledger_incarnation = ledger;
+        })
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(D133876930): pidfd incarnation pinned at creation.
+    /// Record the ledger incarnation of the pidfd's target when it was
+    /// created. Test-only: production pins through `set_pidfd_target` and
+    /// `set_pidfd_identity`.
+    #[cfg(test)]
+    pub(crate) fn set_pidfd_incarnation(&self, incarnation: u64) {
+        self.with_description(|description| {
+            description.pidfd_ledger_incarnation = incarnation;
+        })
+    }
+
+    /// The pidfd ledger incarnation the pidfd's target had when the pidfd
+    /// was created.
+    pub(crate) fn pidfd_incarnation(&self) -> u64 {
+        self.with_description(|d| d.pidfd_ledger_incarnation)
     }
 
     /// Return the process identity carried by this pidfd, when known.
     pub(crate) fn pidfd_target(&self) -> Option<DetPid> {
         self.with_description(|d| d.pidfd_target)
+    }
+
+    /// The process this pidfd names and the incarnation its number had when
+    /// the pidfd was created, when both are known.
+    pub(crate) fn pidfd_identity(&self) -> Option<(DetPid, u32)> {
+        self.with_description(|d| d.pidfd_target.zip(d.pidfd_incarnation))
     }
 
     /// Record where the `/proc` selector spelling this open file was opened
@@ -2169,6 +2357,19 @@ impl DetFd {
         incarnation: Option<crate::procfs::TaskIncarnation>,
     ) {
         self.with_description(|d| d.procfs_reached = Some((reached, incarnation)))
+    }
+
+    /// Record the task a `/proc/self` or `/proc/thread-self` spelling of this
+    /// open file named at its open (`OpenFileDescription::procfs_selector_task`).
+    pub(crate) fn set_procfs_selector_task(&self, task: crate::procfs::SelectorTask) {
+        self.with_description(|d| d.procfs_selector_task = Some(task))
+    }
+
+    /// The task a `/proc/self` or `/proc/thread-self` spelling of this open
+    /// file named at its open, if it was opened by one
+    /// (`OpenFileDescription::procfs_selector_task`).
+    pub(crate) fn procfs_selector_task(&self) -> Option<crate::procfs::SelectorTask> {
+        self.with_description(|d| d.procfs_selector_task)
     }
 
     /// Record that this open file is a `/proc` selector link itself
@@ -2586,6 +2787,12 @@ impl DetFd {
         self.with_description(|d| d.procfs.as_ref().is_some_and(ProcfsFile::is_cpuinfo))
     }
 
+    /// Whether this descriptor's procfs file is a process's `maps`
+    /// (`ProcfsFile::is_maps`), whatever its open bound.
+    pub(crate) fn procfs_is_maps(&self) -> bool {
+        self.with_description(|d| d.procfs.as_ref().is_some_and(ProcfsFile::is_maps))
+    }
+
     /// Whether this is a rendered `/proc/diskstats`, whose snapshot starts
     /// from the host's table as the run first read it
     /// (`ProcfsFile::renders_host_diskstats`).
@@ -2641,17 +2848,123 @@ impl DetFd {
         })
     }
 
+    /// The task a `stat` the kernel opened describes, whose start its
+    /// snapshot about to be taken shows (`ProcfsFile::kernel_stat_task`).
+    pub(crate) fn procfs_kernel_stat_task(
+        &self,
+        contents: &[u8],
+        kernel_numbers_are_detcores: bool,
+    ) -> Option<Result<i32, &'static str>> {
+        self.with_description(|d| {
+            d.procfs
+                .as_ref()
+                .and_then(|file| file.kernel_stat_task(contents, kernel_numbers_are_detcores))
+        })
+    }
+
+    /// The task a kernel-opened `/proc/self/stat` or `/proc/thread-self/stat`
+    /// shows, and its current parent in `contents`
+    /// (`ProcfsFile::kernel_stat_parent`).
+    pub(crate) fn procfs_kernel_stat_parent(
+        &self,
+        contents: &[u8],
+        kernel_numbers_are_detcores: bool,
+    ) -> Option<(crate::types::DetTid, Result<i32, &'static str>)> {
+        self.with_description(|d| {
+            d.procfs
+                .as_ref()
+                .and_then(|file| file.kernel_stat_parent(contents, kernel_numbers_are_detcores))
+        })
+    }
+
     /// The task a `schedstat` describes (`ProcfsFile::schedstat_thread`).
     pub(crate) fn procfs_schedstat_thread(&self) -> Option<DetTid> {
         self.with_description(|d| d.procfs.as_ref().and_then(ProcfsFile::schedstat_thread))
     }
 
-    /// Before a positioned read at `position`
-    /// (`ProcfsFile::drop_schedstat_snapshot_for_read_at`).
-    pub(crate) fn procfs_drop_schedstat_snapshot_for_read_at(&self, position: u64) {
+    /// Before a read at `position`, by the cursor or positioned
+    /// (`ProcfsFile::drop_snapshot_for_read_at`).
+    pub(crate) fn procfs_drop_snapshot_for_read_at(&self, position: u64) {
         self.with_description(|d| {
             if let Some(procfs) = d.procfs.as_mut() {
-                procfs.drop_schedstat_snapshot_for_read_at(position);
+                procfs.drop_snapshot_for_read_at(position);
+            }
+        });
+    }
+
+    /// The shared cursor of a process's `uid_map` or `gid_map`, which a
+    /// write the kernel takes must meet (`Detcore::sync_id_map_position`);
+    /// `None` for any other file.
+    pub(crate) fn procfs_id_map_offset(&self) -> Option<usize> {
+        self.with_description(|d| {
+            d.procfs
+                .as_ref()
+                .filter(|procfs| procfs.is_id_map())
+                .map(|procfs| procfs.position().0)
+        })
+    }
+
+    /// After a write of `written` bytes to a process's `uid_map` or
+    /// `gid_map` that the kernel took (`ProcfsFile::note_id_map_written`).
+    pub(crate) fn note_procfs_id_map_written(&self, written: std::num::NonZeroUsize) {
+        self.with_description(|d| {
+            if let Some(procfs) = d.procfs.as_mut() {
+                procfs.note_id_map_written(written);
+            }
+        });
+    }
+
+    /// Whether this is a process's `uid_map` or `gid_map`
+    /// (`ProcfsFile::is_id_map`).
+    pub(crate) fn procfs_is_id_map(&self) -> bool {
+        self.with_description(|d| d.procfs.as_ref().is_some_and(ProcfsFile::is_id_map))
+    }
+
+    /// The records of a process's `uid_map` or `gid_map` that a capture just
+    /// took (`ProcfsFile::take_id_map_records`); `None` for any other file.
+    pub(crate) fn take_procfs_id_map_records(&self) -> Option<Vec<u8>> {
+        self.with_description(|d| d.procfs.as_mut().and_then(ProcfsFile::take_id_map_records))
+    }
+
+    /// A process's `uid_map` or `gid_map`'s iterator, file position, and
+    /// whether a fork shares the iterator (`ProcfsFile::id_map_read_state`);
+    /// `None` for any other file.
+    pub(crate) fn procfs_id_map_read_state(
+        &self,
+    ) -> Option<(crate::procfs::seq_file::SeqCursor, usize, bool)> {
+        self.with_description(|d| d.procfs.as_ref().and_then(ProcfsFile::id_map_read_state))
+    }
+
+    /// After a read of a process's `uid_map` or `gid_map`
+    /// (`ProcfsFile::note_id_map_read`).
+    pub(crate) fn note_procfs_id_map_read(
+        &self,
+        cursor: crate::procfs::seq_file::SeqCursor,
+        offset: Option<usize>,
+    ) {
+        self.with_description(|d| {
+            if let Some(procfs) = d.procfs.as_mut() {
+                procfs.note_id_map_read(cursor, offset);
+            }
+        });
+    }
+
+    /// Whether a seek of a process's `uid_map` or `gid_map` to `offset`
+    /// traverses (`ProcfsFile::id_map_seek_traverses`).
+    pub(crate) fn procfs_id_map_seek_traverses(&self, offset: usize) -> bool {
+        self.with_description(|d| {
+            d.procfs
+                .as_ref()
+                .is_some_and(|procfs| procfs.id_map_seek_traverses(offset))
+        })
+    }
+
+    /// A seek of a process's `uid_map` or `gid_map` to `offset`, over the
+    /// records its `show` renders now (`ProcfsFile::seek_id_map`).
+    pub(crate) fn seek_procfs_id_map(&self, rendered: &[u8], offset: usize) {
+        self.with_description(|d| {
+            if let Some(procfs) = d.procfs.as_mut() {
+                procfs.seek_id_map(rendered, offset);
             }
         });
     }
@@ -2685,6 +2998,26 @@ impl DetFd {
             d.procfs
                 .as_ref()
                 .and_then(|file| file.sanitize_refusal().map(str::to_owned))
+        })
+    }
+
+    /// Why a capture of this description was refused for want of a rewind,
+    /// when it was (`ProcfsFile::capture_refusal`).
+    pub(crate) fn procfs_capture_refusal(&self) -> Option<String> {
+        self.with_description(|d| {
+            d.procfs
+                .as_ref()
+                .and_then(|file| file.capture_refusal().map(str::to_owned))
+        })
+    }
+
+    /// Remember on this description that a capture of it was refused for
+    /// `reason` (`ProcfsFile::note_capture_refusal`).
+    pub(crate) fn set_procfs_capture_refusal(&self, reason: String) {
+        self.with_description(|d| {
+            if let Some(file) = d.procfs.as_mut() {
+                file.note_capture_refusal(reason);
+            }
         })
     }
 
@@ -4488,6 +4821,112 @@ mod tests {
         ));
     }
 
+    /// The served write's one rule ([`proc_mem_writer`]): only the image that
+    /// opened a write-served procfs `mem` file is served.
+    #[test]
+    fn proc_mem_writer_serves_only_the_opening_image() {
+        let image = |process, serial| ProcessImageId {
+            process: DetPid::from_raw(process),
+            serial,
+        };
+        let opened = image(7, 3);
+        for (label, writer, expected) in [
+            (
+                "the opening image",
+                Some(image(7, 3)),
+                ProcMemWriter::SameImage,
+            ),
+            (
+                "the opener after an exec",
+                Some(image(7, 9)),
+                ProcMemWriter::ReplacedImage,
+            ),
+            (
+                "a later process that reused the opener's pid",
+                Some(image(7, 12)),
+                ProcMemWriter::ReplacedImage,
+            ),
+            (
+                "another process",
+                Some(image(8, 3)),
+                ProcMemWriter::OtherProcess,
+            ),
+            (
+                "another process with a later image",
+                Some(image(8, 9)),
+                ProcMemWriter::OtherProcess,
+            ),
+            (
+                "a writer of no known image",
+                None,
+                ProcMemWriter::OtherProcess,
+            ),
+        ] {
+            assert_eq!(proc_mem_writer(opened, writer), expected, "{label}");
+        }
+    }
+
+    /// A write-open whose opener's image the scheduler does not know (no
+    /// process id on the thread, or no image recorded for the process) is not
+    /// served, by name, and never ends the tool.
+    #[test]
+    fn a_write_open_of_an_unknown_image_is_not_served() {
+        let image = ProcessImageId {
+            process: DetPid::from_raw(7),
+            serial: 3,
+        };
+        assert_eq!(
+            proc_mem_open_stamp(Some(image)),
+            Ok(image),
+            "a known image is stamped"
+        );
+        let unknown = std::panic::catch_unwind(|| proc_mem_open_stamp(None));
+        assert!(
+            matches!(unknown, Ok(Err(_))),
+            "an unknown image must be refused by name, not stamped and not a panic: {unknown:?}"
+        );
+    }
+
+    /// The image guard holds wherever the file is held. A forked child keeps
+    /// the file, the opener closes its own descriptor and execs, so the
+    /// opener's table holds no alias of the file at the exec. The child's
+    /// alias still names the opener's old image, and a write from the
+    /// opener's new image is not served.
+    #[test]
+    fn a_served_proc_mem_file_held_elsewhere_still_names_the_old_image_after_the_exec() {
+        let opener = ProcessImageId {
+            process: DetPid::from_raw(4242),
+            serial: 5,
+        };
+        let after_exec = ProcessImageId {
+            process: opener.process,
+            serial: 6,
+        };
+        let id = OpenFileId::new(DetTid::from_raw(42), 11);
+        let openers = DetFd::new(5, OFlag::O_RDONLY, FdType::Regular, id);
+        openers.set_proc_mem_write_served(opener, libc::O_RDWR);
+        let childs = openers.clone().with_fd(5);
+        // The opener's descriptor closes before its exec.
+        drop(openers);
+        let named = childs
+            .proc_mem_image()
+            .expect("the child's alias is a write-served mem file");
+        assert_eq!(
+            named, opener,
+            "every alias names the image that opened the file"
+        );
+        assert_eq!(
+            proc_mem_writer(named, Some(after_exec)),
+            ProcMemWriter::ReplacedImage,
+            "a write from the opener's new image through the file of its old image must not be served"
+        );
+        assert_eq!(
+            proc_mem_writer(named, Some(opener)),
+            ProcMemWriter::SameImage,
+            "the image that opened the file is served"
+        );
+    }
+
     #[test]
     fn native_exec_directory_lease_probe_preserves_idle_stream_and_aliases() {
         use crate::native_exec::NativeExecCutError;
@@ -4783,6 +5222,35 @@ mod tests {
         original.set_pidfd_target(target);
         assert_eq!(original.pidfd_target(), Some(target));
         assert_eq!(duplicate.pidfd_target(), Some(target));
+        // A target without its incarnation is no identity.
+        assert_eq!(duplicate.pidfd_identity(), None);
+        original.set_pidfd_identity(target, 2);
+        assert_eq!(duplicate.pidfd_identity(), Some((target, 2)));
+        assert_eq!(duplicate.pidfd_target(), Some(target));
+        original.set_pidfd_incarnation(3);
+        assert_eq!(duplicate.pidfd_incarnation(), 3);
+    }
+
+    /// `set_pidfd_target` itself pins the target's current ledger
+    /// incarnation, so a creation path that sets only the target
+    /// cannot leave a fresh child's pidfd at the default incarnation
+    /// of a previously exited pid.
+    #[test]
+    fn set_pidfd_target_pins_the_current_incarnation() {
+        let target = DetPid::from_raw(930_911);
+        crate::tool_global::forget_pidfd_state_for_test(target);
+        crate::tool_global::record_pidfd_exit(target);
+        crate::tool_global::note_pidfd_pid_registered(target);
+        assert_eq!(crate::tool_global::pidfd_incarnation_of(target), 1);
+        let pidfd = DetFd::new(
+            3,
+            OFlag::O_CLOEXEC,
+            FdType::Pidfd,
+            OpenFileId::new(DetTid::from_raw(7), 0),
+        );
+        pidfd.set_pidfd_target(target);
+        assert_eq!(pidfd.pidfd_incarnation(), 1);
+        crate::tool_global::forget_pidfd_state_for_test(target);
     }
 
     #[test]

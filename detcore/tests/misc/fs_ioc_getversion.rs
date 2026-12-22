@@ -26,6 +26,7 @@ use std::sync::atomic::Ordering;
 
 use detcore::Config;
 use detcore::Detcore;
+use detcore_testutils::emit;
 use reverie::Error;
 use reverie::ExitStatus;
 use reverie::Guest;
@@ -369,7 +370,7 @@ fn guest_with_protection_keys(dir: &Path) {
     let mut out = report("before_keys", file.as_raw_fd(), FS_IOC_GETVERSION);
     out += &report_protection_key("keyed", file.as_raw_fd());
     out += &report("after_keys", file.as_raw_fd(), FS_IOC_GETVERSION);
-    std::io::Write::write_all(&mut std::io::stdout(), out.as_bytes()).unwrap();
+    emit(&out);
 }
 
 /// `FS_IOC_GETVERSION` on a pidfd of the guest, labelled by whether the kernel
@@ -501,7 +502,7 @@ fn guest(dir: &Path) {
     out += &report("set_pipe", pipe[0], FS_IOC_SETVERSION);
     out += &report_set_then_get(second.as_raw_fd());
     unsafe { libc::close(o_path) };
-    std::io::Write::write_all(&mut std::io::stdout(), out.as_bytes()).unwrap();
+    emit(&out);
 }
 
 /// [`guest`], with a sibling thread that runs until it ends.
@@ -523,7 +524,10 @@ fn guest_beside_a_sibling(dir: &Path) {
     guest(dir);
     stop.store(true, Ordering::SeqCst);
     sibling.join().unwrap();
-    println!("sibling ran={}", turns.load(Ordering::SeqCst) > 0);
+    emit(&format!(
+        "sibling ran={}\n",
+        turns.load(Ordering::SeqCst) > 0
+    ));
 }
 
 /// A fresh directory under [`generation_parent`], after checking that the
@@ -809,7 +813,8 @@ fn a_read_in_an_address_space_with_protection_keys_is_refused_before_any_store()
 /// guest's next read is answered.
 #[test]
 fn an_interrupted_read_is_the_guests_answer() {
-    let (stdout, _dir) = run_with::<Detcore<InterruptedReadProbe>>(config(true, true), guest);
+    let (stdout, _dir) =
+        run_with::<Detcore<detcore::SeededMode<InterruptedReadProbe>>>(config(true, true), guest);
     has_line(&stdout, &format!("first errno={}", libc::EINTR));
     let (version, _, ino) = version_line(&stdout, "second");
     assert_eq!(version, ino as u32 as i32, "{stdout}");
@@ -823,8 +828,10 @@ fn an_interrupted_read_is_the_guests_answer() {
 /// answered, and the probe sees two reads in all.
 #[test]
 fn a_restart_code_on_an_audited_file_system_is_refused_without_a_second_run() {
-    let (stdout, _dir) =
-        run_with::<Detcore<NotRunReadProbe>>(config(true, true), audited_restart_guest);
+    let (stdout, _dir) = run_with::<Detcore<detcore::SeededMode<NotRunReadProbe>>>(
+        config(true, true),
+        audited_restart_guest,
+    );
     has_line(&stdout, &format!("audited errno={}", libc::EOPNOTSUPP));
     let (version, _, ino) = version_line(&stdout, "after");
     assert_eq!(version, ino as u32 as i32, "{stdout}");
@@ -837,7 +844,7 @@ fn audited_restart_guest(dir: &Path) {
     let mut out = report("audited", audited.as_raw_fd(), FS_IOC_GETVERSION);
     let after = std::fs::File::create(dir.join("after.txt")).unwrap();
     out += &report("after", after.as_raw_fd(), FS_IOC_GETVERSION);
-    std::io::Write::write_all(&mut std::io::stdout(), out.as_bytes()).unwrap();
+    emit(&out);
 }
 
 /// A read a signal stops before it runs every time is refused by name each
@@ -847,11 +854,13 @@ fn audited_restart_guest(dir: &Path) {
 /// ([`CountingReadProbe`]).
 #[test]
 fn a_read_stopped_before_it_ran_every_time_is_refused() {
-    let (stdout, _dir) = run_with::<Detcore<NeverRunReadProbe>>(config(true, true), guest);
+    let (stdout, _dir) =
+        run_with::<Detcore<detcore::SeededMode<NeverRunReadProbe>>>(config(true, true), guest);
     for label in ["first", "second", "directory", "high_bits"] {
         has_line(&stdout, &format!("{label} errno={}", libc::EOPNOTSUPP));
     }
-    let (counted, _dir) = run_with::<Detcore<CountingReadProbe>>(config(true, true), guest);
+    let (counted, _dir) =
+        run_with::<Detcore<detcore::SeededMode<CountingReadProbe>>>(config(true, true), guest);
     let (version, _, ino) = version_line(&counted, "first");
     assert_eq!(version, ino as u32 as i32, "{counted}");
     let (interrupted, uninterrupted) = (
@@ -872,8 +881,10 @@ fn a_read_stopped_before_it_ran_every_time_is_refused() {
 /// directory, is answered, and the probe sees two reads in all.
 #[test]
 fn a_restart_code_on_a_file_system_without_a_handler_is_refused_without_a_second_run() {
-    let (stdout, _dir) =
-        run_with::<Detcore<OtherRestartProbe>>(config(true, true), no_handler_restart_guest);
+    let (stdout, _dir) = run_with::<Detcore<detcore::SeededMode<OtherRestartProbe>>>(
+        config(true, true),
+        no_handler_restart_guest,
+    );
     has_line(&stdout, &format!("tmpfs errno={}", libc::EOPNOTSUPP));
     let (version, _, ino) = version_line(&stdout, "after");
     assert_eq!(version, ino as u32 as i32, "{stdout}");
@@ -895,20 +906,35 @@ fn a_read_on_a_file_system_off_the_allowlist_is_refused_before_it_runs() {
     let runs: [MagicProbeRun; 3] = [
         (
             "eCryptfs",
-            || run_with::<Detcore<EcryptfsMagicProbe>>(config(true, true), audited_restart_guest).0,
+            || {
+                run_with::<Detcore<detcore::SeededMode<EcryptfsMagicProbe>>>(
+                    config(true, true),
+                    audited_restart_guest,
+                )
+                .0
+            },
             &ECRYPTFS_READS,
         ),
         (
             "overlayfs",
             || {
-                run_with::<Detcore<OverlayfsMagicProbe>>(config(true, true), audited_restart_guest)
-                    .0
+                run_with::<Detcore<detcore::SeededMode<OverlayfsMagicProbe>>>(
+                    config(true, true),
+                    audited_restart_guest,
+                )
+                .0
             },
             &OVERLAYFS_READS,
         ),
         (
             "an unknown magic",
-            || run_with::<Detcore<UnknownMagicProbe>>(config(true, true), audited_restart_guest).0,
+            || {
+                run_with::<Detcore<detcore::SeededMode<UnknownMagicProbe>>>(
+                    config(true, true),
+                    audited_restart_guest,
+                )
+                .0
+            },
             &UNKNOWN_MAGIC_READS,
         ),
     ];
@@ -1006,7 +1032,7 @@ fn no_handler_restart_guest(dir: &Path) {
     let mut out = report("tmpfs", on_tmpfs.as_raw_fd(), FS_IOC_GETVERSION);
     let after = std::fs::File::create(dir.join("after.txt")).unwrap();
     out += &report("after", after.as_raw_fd(), FS_IOC_GETVERSION);
-    std::io::Write::write_all(&mut std::io::stdout(), out.as_bytes()).unwrap();
+    emit(&out);
 }
 
 /// An interruption of Detcore's own `munmap` of the staging page is no
@@ -1015,7 +1041,8 @@ fn no_handler_restart_guest(dir: &Path) {
 /// ERESTARTSYS.
 #[test]
 fn an_interrupted_unmap_of_the_staging_page_is_run_again() {
-    let (stdout, _dir) = run_with::<Detcore<InterruptedUnmapProbe>>(config(true, true), guest);
+    let (stdout, _dir) =
+        run_with::<Detcore<detcore::SeededMode<InterruptedUnmapProbe>>>(config(true, true), guest);
     let (version, _, ino) = version_line(&stdout, "first");
     assert_eq!(version, ino as u32 as i32, "{stdout}");
     has_line(&stdout, &format!("set_pipe errno={}", libc::ENOTTY));
@@ -1032,8 +1059,10 @@ fn an_interrupted_unmap_of_the_staging_page_is_run_again() {
 #[test]
 fn without_sequentialized_threads_every_generation_call_is_refused_before_staging() {
     UNSEQUENTIALIZED_RACES.lock().unwrap().clear();
-    let (stdout, _dir) =
-        run_with::<Detcore<UnsequentializedRaceProbe>>(config(true, false), guest_beside_a_sibling);
+    let (stdout, _dir) = run_with::<Detcore<detcore::SeededMode<UnsequentializedRaceProbe>>>(
+        config(true, false),
+        guest_beside_a_sibling,
+    );
     let races = UNSEQUENTIALIZED_RACES.lock().unwrap().clone();
     assert!(races.is_empty(), "{races:#?}\n{stdout}");
     for label in ["first", "directory", "ext4", "fs32", "tmpfs", "o_path"] {
@@ -1067,7 +1096,7 @@ fn on_a_backend_without_the_proven_route_every_generation_call_is_refused() {
     ROUTE_RACES.lock().unwrap().clear();
     let mut config = config(true, true);
     config.backend.host_task_reads_reach_guest_threads = false;
-    let (stdout, _dir) = run_with::<Detcore<RouteRaceProbe>>(config, guest);
+    let (stdout, _dir) = run_with::<Detcore<detcore::SeededMode<RouteRaceProbe>>>(config, guest);
     for label in ["first", "directory", "ext4", "fs32", "tmpfs", "o_path"] {
         has_line(&stdout, &format!("{label} errno={}", libc::EOPNOTSUPP));
     }
@@ -1179,15 +1208,27 @@ macro_rules! race_probe {
                     Syscall::Fstat(_) if page != 0 && args.arg1 == page => {
                         let result = guest.inject(call).await?;
                         let mut memory = guest.memory();
-                        let at = reverie::syscalls::Addr::<libc::stat>::from_raw(page).unwrap();
-                        let mut stat = memory.read_value(at)?;
+                        // The record is edited as bytes: a typed `libc::stat` copy would need
+                        // an unchecked read (libc's records are not zerocopy types) and, for the
+                        // write back, initialized padding, which a typed copy does not promise.
+                        let mut stat = [0u8; std::mem::size_of::<libc::stat>()];
+                        let at = reverie::syscalls::Addr::<u8>::from_raw(page).unwrap();
+                        memory.read_exact(at, &mut stat)?;
+                        let ino = std::mem::offset_of!(libc::stat, st_ino);
+                        let ino_len = std::mem::size_of::<libc::ino_t>();
+                        let st_ino = libc::ino_t::from_ne_bytes(
+                            stat[ino..ino + ino_len].try_into().unwrap(),
+                        );
                         $races.lock().unwrap().push(format!(
                             "the host's stat (st_ino {}) was read in the staging page",
-                            stat.st_ino
+                            st_ino
                         ));
-                        stat.st_mode = libc::S_IFIFO | 0o600;
-                        let at = reverie::syscalls::AddrMut::<libc::stat>::from_raw(page).unwrap();
-                        memory.write_value(at, &stat)?;
+                        let mode = std::mem::offset_of!(libc::stat, st_mode);
+                        let mode_len = std::mem::size_of::<libc::mode_t>();
+                        stat[mode..mode + mode_len]
+                            .copy_from_slice(&(libc::S_IFIFO | 0o600).to_ne_bytes());
+                        let at = reverie::syscalls::AddrMut::<u8>::from_raw(page).unwrap();
+                        memory.write_exact(at, &stat)?;
                         Ok(result)
                     }
                     Syscall::Ioctl(_) if is_generation_number(args.arg1 as u32) => {
@@ -1227,7 +1268,10 @@ fn staging_guest(dir: &Path) {
                 buffer.as_mut_ptr(),
             )
         };
-        println!("{label} rc={rc} buffer={}", buffer.as_ptr() as usize);
+        emit(&format!(
+            "{label} rc={rc} buffer={}\n",
+            buffer.as_ptr() as usize
+        ));
     }
     for ((label, number), buffer) in SETS.iter().zip(sets.iter_mut()) {
         let rc = unsafe {
@@ -1238,7 +1282,7 @@ fn staging_guest(dir: &Path) {
                 buffer.as_mut_ptr(),
             )
         };
-        println!("{label} rc={rc}");
+        emit(&format!("{label} rc={rc}\n"));
     }
 }
 
@@ -1247,8 +1291,10 @@ fn staging_guest(dir: &Path) {
 #[test]
 fn the_host_generation_never_reaches_guest_memory() {
     PHYSICAL_GENERATION_CALLS.lock().unwrap().clear();
-    let (stdout, _dir) =
-        run_with::<Detcore<GenerationCallProbe>>(config(true, true), staging_guest);
+    let (stdout, _dir) = run_with::<Detcore<detcore::SeededMode<GenerationCallProbe>>>(
+        config(true, true),
+        staging_guest,
+    );
     let get_buffers: Vec<usize> = stdout
         .split_whitespace()
         .filter_map(|word| word.strip_prefix("buffer="))
@@ -1514,14 +1560,14 @@ fn is_inner_ended_run(test: &str, needles: &[&str]) -> bool {
 
 fn cleanup_failure_guest(dir: &Path) {
     let file = std::fs::File::create(dir.join("leaked.txt")).unwrap();
-    print!("{}", report("get_fs", file.as_raw_fd(), FS_IOC_GETVERSION));
+    emit(&report("get_fs", file.as_raw_fd(), FS_IOC_GETVERSION));
 }
 
 /// A set, for which Detcore's only calls are those that classify the
 /// descriptor.
 fn classification_cleanup_failure_guest(dir: &Path) {
     let file = std::fs::File::create(dir.join("classified.txt")).unwrap();
-    print!("{}", report("set_fs", file.as_raw_fd(), FS_IOC_SETVERSION));
+    emit(&report("set_fs", file.as_raw_fd(), FS_IOC_SETVERSION));
 }
 
 /// The inner half of a run-ending test: `guest` under `Detcore<T>`, where
@@ -1562,7 +1608,7 @@ fn a_staging_page_that_cannot_be_unmapped_ends_the_run() {
     ) {
         return;
     }
-    run_to_its_end::<Detcore<FailingCleanupProbe>>(cleanup_failure_guest);
+    run_to_its_end::<Detcore<detcore::SeededMode<FailingCleanupProbe>>>(cleanup_failure_guest);
 }
 
 /// A `munmap` of the staging page that a signal interrupts every time ends the
@@ -1578,7 +1624,9 @@ fn an_unmap_interrupted_every_time_ends_the_run() {
     ) {
         return;
     }
-    run_to_its_end::<Detcore<AlwaysInterruptedUnmapProbe>>(cleanup_failure_guest);
+    run_to_its_end::<Detcore<detcore::SeededMode<AlwaysInterruptedUnmapProbe>>>(
+        cleanup_failure_guest,
+    );
 }
 
 /// A staging page Detcore can neither zero nor unmap ends the run too.
@@ -1594,7 +1642,7 @@ fn a_staging_page_that_can_be_neither_zeroed_nor_unmapped_ends_the_run() {
         return;
     }
     PROTECT_STAGING_PAGE.store(PROTECT_AFTER_READ, Ordering::SeqCst);
-    run_to_its_end::<Detcore<FailingCleanupProbe>>(cleanup_failure_guest);
+    run_to_its_end::<Detcore<detcore::SeededMode<FailingCleanupProbe>>>(cleanup_failure_guest);
 }
 
 /// The page that holds the `fstat` classifying a descriptor is released in the
@@ -1612,7 +1660,9 @@ fn a_classification_page_that_cannot_be_unmapped_ends_the_run() {
     ) {
         return;
     }
-    run_to_its_end::<Detcore<FailingCleanupProbe>>(classification_cleanup_failure_guest);
+    run_to_its_end::<Detcore<detcore::SeededMode<FailingCleanupProbe>>>(
+        classification_cleanup_failure_guest,
+    );
 }
 
 /// ... and when Detcore can neither zero nor unmap it.
@@ -1629,7 +1679,9 @@ fn a_classification_page_that_can_be_neither_zeroed_nor_unmapped_ends_the_run() 
         return;
     }
     PROTECT_STAGING_PAGE.store(PROTECT_AFTER_FSTAT, Ordering::SeqCst);
-    run_to_its_end::<Detcore<FailingCleanupProbe>>(classification_cleanup_failure_guest);
+    run_to_its_end::<Detcore<detcore::SeededMode<FailingCleanupProbe>>>(
+        classification_cleanup_failure_guest,
+    );
 }
 
 /// The descriptor [`FailingFstatProbe`]'s guest asks about.
@@ -1705,7 +1757,7 @@ fn admission_guest(dir: &Path) {
     }
     unsafe { libc::close(ADMITTED_FD) };
     out += &report("set_closed", ADMITTED_FD, FS_IOC_SETVERSION);
-    print!("{out}");
+    emit(&out);
 }
 
 /// A descriptor Detcore could not classify is refused by name, never sent on
@@ -1715,8 +1767,10 @@ fn admission_guest(dir: &Path) {
 fn a_descriptor_detcore_cannot_classify_is_refused() {
     FSTATS_FAILED.store(0, Ordering::SeqCst);
     ADMISSION_CALLS.lock().unwrap().clear();
-    let (stdout, _dir) =
-        run_with::<Detcore<FailingFstatProbe>>(config(true, true), admission_guest);
+    let (stdout, _dir) = run_with::<Detcore<detcore::SeededMode<FailingFstatProbe>>>(
+        config(true, true),
+        admission_guest,
+    );
     has_line(&stdout, &format!("set errno={}", libc::EOPNOTSUPP));
     has_line(&stdout, &format!("get errno={}", libc::EOPNOTSUPP));
     has_line(&stdout, &format!("set_closed errno={}", libc::EBADF));

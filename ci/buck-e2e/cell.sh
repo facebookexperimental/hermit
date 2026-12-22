@@ -311,7 +311,419 @@ copy | shared) ;;
 esac
 bundle_prep_ns=0 bundle_prep_start_ns=0 bundle_prep_end_ns=0
 
+# end_harness_session SIDFILE SECONDS: nothing the harness started may outlive it. timeout(1)
+# signals its own process group at the deadline, and sends its --kill-after SIGKILL only
+# while its direct child, the harness, is still alive. The harness starts every invocation
+# in a process group of its own (manifest-plan runner.rs, process_group(0)), which those
+# group signals never reach, and a member of its group may ignore SIGTERM. So a cell run
+# on this host starts the harness in a session of its own (setsid). The session's first
+# process records the session id as /proc itself prints it (field 6 of /proc/self/stat),
+# so the recorded id and the scan below come from the same /proc. Once timeout(1) has
+# returned, this SIGKILLs every live process still in that session, until none is left:
+# - each process is reached through ONE /proc/<pid> directory fd: its stat is read through
+#   that fd and the SIGKILL goes to that same fd, which the kernel takes as a pidfd for the
+#   process the directory names (fs/proc/base.c tgid_pidfd_to_pid). No pid is looked up by
+#   number again, so a process that has gone gets ESRCH, never a later holder of its pid.
+#   The fd is opened before stat is read again, so the signal reaches only a process that
+#   read still placed in the session;
+# - /proc/<tgid>/stat shows the thread-group leader, which stays a zombie while other
+#   threads of its process still run; so a zombie (Z) or dead (X) entry counts as gone
+#   only when it has a single thread, and a zombie leader with live threads is killed;
+# - only a missing entry (ENOENT) or a process that has gone (ESRCH) counts as gone. Any
+#   other error opening or reading an entry, or a stat that does not parse, is named. When
+#   a scan finds no member left to kill but still holds such an entry, the sweep scans once
+#   more and says so with its count ("re-scan 1 of 1"), so one transient error (ENOMEM)
+#   does not fail the cell; an entry still unreadable then fails the sweep by name, since
+#   it cannot tell whether that process is in the session;
+# - it scans /proc, SIGKILLs every member not yet sent one, and scans again. It stops only
+#   when TWO consecutive scans find no new member and the pid counter of this pid namespace
+#   (the last pid number handed out: the last field of /proc/loadavg, fs/proc/loadavg.c, the
+#   value ns_last_pid also reads where the kernel has one), read before the first of them
+#   and after the second, did not wrap (the second read is not below the first); otherwise
+#   it keeps scanning. A scan lists /proc in pid order, so it misses a
+#   member born at a number it has passed whose parent then exits before the scan reaches
+#   the parent; that needs the counter below the parent's number, as after any wrap since
+#   the parent's birth. Without a wrap between the two reads, every process born in that
+#   time gets a number from the counter up: the first scan lists each member alive since
+#   before it began when it reaches that member, and the second starts below the counter
+#   and crosses it, so it lists every member born since that is still alive. The backstop
+#   bounds the scanning: a member that keeps forking escapes each pass, so a pass that still
+#   finds new members at the backstop names them ("still appearing"), a pair of scans across
+#   which the counter still wraps at the backstop is named too, and the sweep fails. A
+#   process with SIGKILL pending cannot fork (kernel/fork.c, copy_process), so from then on
+#   the session cannot grow: it waits for the killed members through the directory fds it
+#   holds, polling every 0.1 s and backing off to 1 s, and never scans all of /proc again
+#   while it waits;
+# - a member counts as already sent SIGKILL, or as already failed, only while the directory
+#   fd kept for it still reaches it: signal 0 through that fd fails ESRCH only once no task
+#   has that pid as its own (PIDTYPE_PID; kernel/signal.c, kill_pid_info_type), and the
+#   kernel frees that pid's number for reuse no earlier (kernel/pid.c, __change_pid and
+#   free_pid). Until then an entry a scan has opened at that pid is that same process; after,
+#   it is a new member, killed through its own fd. So a pid reused during the sweep never
+#   hides a member;
+# - every run first sends signal 0 to itself through /proc/self's directory fd and says so,
+#   so a cell whose harness left nothing still proves the kill primitive works here;
+# - every run then checks that the /proc it scans is its own pid namespace's (the NSpid line
+#   of its /proc/self/status there names exactly its own pid; fs/proc/array.c), since the
+#   pid counter is the reader's own namespace's, and reads the counter, and says so. Every
+#   read of the counter first checks that /proc/loadavg is procfs's own file (its device is
+#   /proc/self's), since a file bind-mounted over it (as LXCFS does) prints its own numbers,
+#   and takes its last field only if it is a non-negative integer (ASCII digits); anything
+#   else is an unreadable counter, never a value;
+# - if a read of the counter fails after the sweep has started killing, it stops scanning,
+#   still waits for the members it killed and reports them, then fails, naming the read;
+# - it exits non-zero, naming why, if it cannot run (no session id, no working primitive,
+#   no backstop, a /proc of another pid namespace, no readable pid counter of procfs's own),
+#   if a kill fails for any reason but ESRCH, if an entry cannot be read, if a process is
+#   still alive or still appearing at the backstop, each named "pid (comm) state", if the
+#   counter still wraps across its pair of scans at the backstop, or if a later read of the
+#   counter fails; the call site then records the missing evidence "session-sweep", so the
+#   cell cannot pass.
+# The backstop (SECONDS) bounds the sweep on wall time: the call site passes what Tpx's
+# timeout leaves the cell when the sweep starts, less 15 s for the rest of the cell, and at
+# least 5 s. A harness that ended before its deadline (tpx_timeout-30 above, less any wait
+# for a KVM slot) leaves the sweep more than 30 s, so a cell that can pass gets a backstop
+# above 15 s, and usually minutes. A killed process still has its exit to do (releasing its
+# memory and files is work at the host's CPU share), and a FUSE request its daemon has
+# already read is waited out even with SIGKILL pending (fs/fuse/dev.c), so a correct cell
+# reaches the backstop only through a rare conjunction of those, and is then named
+# "pid (comm) state".
+# One read of each /proc/<pid>/stat per scan, parsed in place. Named limits: a process that
+# left the session with setsid(2) is out of its reach; the counter check cannot see a full
+# cycle of pid numbers within one pair of scans, nor a holder of CAP_CHECKPOINT_RESTORE or
+# CAP_SYS_ADMIN over the user namespace that owns the sweep's pid namespace (for the initial
+# pid namespace, the initial user namespace) choosing pid numbers:
+# clone3's set_tid creates a process at a chosen pid without moving the counter (kernel/pid.c,
+# alloc_pid), and a write to ns_last_pid, where the kernel has one, moves the counter
+# (kernel/pid_namespace.c); both check checkpoint_restore_ns_capable
+# (include/linux/capability.h). And where /proc is mounted with hidepid=invisible or
+# hidepid=ptraceable, another uid's entries are absent (ENOENT counts as gone), so a member
+# running as another uid (a setuid helper) is neither killed nor named. Under
+# hidepid=noaccess such an entry cannot be read, and the sweep fails by name. The device
+# check compares /proc/loadavg's device with /proc/self's, so it cannot see a /proc that is
+# emulated whole (as under gVisor), where both are the emulation's. And when a read of the
+# counter fails after the kill passes began, the sweep stops scanning: a member its last scan
+# did not list (born after that scan, or during it at a number it had passed) is neither
+# killed nor named, though the sweep fails, naming the read.
+end_harness_session() {
+    python3 - "$1" "$2" >>"$W/harness.stderr" 2>&1 <<'PY'
+import errno
+import os
+import re
+import signal
+import sys
+import time
+
+
+def fail(code, why):
+    print(f"cell.sh: session-sweep failed: {why}")
+    sys.exit(code)
+
+
+sidfile = sys.argv[1]
+try:
+    sid = open(sidfile).read().strip()
+except OSError as e:
+    fail(3, f"no harness session id in {sidfile} ({e.strerror}), so processes the harness left were not swept")
+if not re.fullmatch(r"[1-9][0-9]*", sid):
+    fail(3, f"no harness session id in {sidfile} (read {sid!r}), so processes the harness left were not swept")
+sid = sid.encode()
+if len(sys.argv) != 3 or not re.fullmatch(r"[1-9][0-9]*", sys.argv[2]):
+    fail(3, f"no backstop in whole seconds as its second argument (got {sys.argv[2:]!r})")
+backstop_s = int(sys.argv[2])
+print(f"cell.sh: session-sweep backstop {backstop_s} s")
+try:
+    probe = os.open("/proc/self", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        signal.pidfd_send_signal(probe, 0)
+    finally:
+        os.close(probe)
+except (OSError, AttributeError) as e:
+    fail(3, f"its kill primitive does not work here: pidfd_send_signal(0) through /proc/self's directory fd: {e}")
+print("cell.sh: session-sweep kill primitive OK: pidfd_send_signal(0) through /proc/self's directory fd")
+
+
+def read_text(path):
+    """The whole of a small /proc file, read through os.open."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        chunks = []
+        while chunk := os.read(fd, 4096):
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    return b"".join(chunks).decode(errors="replace")
+
+
+class CounterUnreadable(Exception):
+    """The pid counter could not be read, or /proc/loadavg is not procfs's own file; the message names which."""
+
+
+def last_pid():
+    """The pid counter of this process's own pid namespace: the last pid number it handed out, as the last field of
+    /proc/loadavg reports it on any kernel (fs/proc/loadavg.c; ns_last_pid reads the same value, but only a kernel with
+    CONFIG_CHECKPOINT_RESTORE has it). The file must be procfs's own (its device is /proc/self's): a file bind-mounted
+    over it, as LXCFS does, prints its own numbers. Raises CounterUnreadable naming why it cannot be used."""
+    try:
+        fd = os.open("/proc/loadavg", os.O_RDONLY)
+    except OSError as e:
+        raise CounterUnreadable(f"cannot read the pid counter in /proc/loadavg ({e!r})") from None
+    try:
+        dev = os.fstat(fd).st_dev
+        if dev != PROC_DEV:
+            raise CounterUnreadable(f"/proc/loadavg is not procfs's own file (its device is {dev}, /proc/self's is "
+                                    f"{PROC_DEV}), as under a bind mount such as LXCFS, so its pid counter is not this "
+                                    f"namespace's")
+        chunks = []
+        while chunk := os.read(fd, 4096):
+            chunks.append(chunk)
+    except OSError as e:
+        raise CounterUnreadable(f"cannot read the pid counter in /proc/loadavg ({e!r})") from None
+    finally:
+        os.close(fd)
+    data = b"".join(chunks).decode(errors="replace")
+    fields = data.split()
+    # Only ASCII digits are a pid count: int() would also take a sign, spaces, underscores or other scripts' digits,
+    # and a negative value would be reported as if it were the counter.
+    if not fields or not re.fullmatch(r"[0-9]+", fields[-1]):
+        raise CounterUnreadable(f"cannot read the pid counter in /proc/loadavg: its last field is not a non-negative "
+                                f"integer (it read {data[:80]!r})")
+    return int(fields[-1])
+
+
+# The pid counter counts the reader's own pid namespace, so the /proc it scans must be that namespace's: the NSpid line
+# lists this process's pid in each namespace from the /proc mount's down to its own, so it names exactly one pid, this
+# process's own. A kernel without pid namespaces has no NSpid line, and only one namespace.
+try:
+    nspid = [line.split()[1:] for line in read_text("/proc/self/status").splitlines() if line.startswith("NSpid:")]
+except OSError as e:
+    fail(3, f"the /proc it scans has no readable /proc/self/status for this process "
+            f"({errno.errorcode.get(e.errno, e.errno)}), so it may be another pid namespace's, whose numbers its "
+            f"pid counter does not count")
+if nspid and nspid != [[str(os.getpid())]]:
+    fail(3, f"the /proc it scans belongs to another pid namespace (NSpid {' '.join(nspid[0])} for this process, which "
+            f"is pid {os.getpid()} in its own), whose numbers its pid counter does not count")
+try:
+    PROC_DEV = os.stat("/proc/self").st_dev
+except OSError as e:
+    fail(3, f"cannot stat /proc/self ({errno.errorcode.get(e.errno, e.errno)}), so it cannot tell whether /proc/loadavg "
+            f"is procfs's own file")
+try:
+    first = last_pid()
+except CounterUnreadable as e:
+    fail(3, f"{e}, so it cannot confirm that its scans missed no member")
+print(f"cell.sh: session-sweep pid counter OK: /proc is this process's own pid namespace, last pid {first}")
+
+
+# Only these two mean a /proc entry has gone; any other error is named (Unreadable).
+GONE = (FileNotFoundError, ProcessLookupError)
+
+
+class Unreadable(Exception):
+    """A /proc entry that could not be read for a reason other than its process having gone."""
+
+
+def released(dfd):
+    """Whether the process behind a directory fd the sweep kept has been released. Signal 0 through that fd fails
+    ESRCH only once no task has that pid as its own (PIDTYPE_PID), and the kernel frees that pid's number for reuse no
+    earlier, so until then an entry a scan has opened at that pid is that same process. EPERM means it is still there. Any other error
+    counts as released, so that entry is killed again through its own fd rather than skipped."""
+    try:
+        signal.pidfd_send_signal(dfd, 0)
+    except PermissionError:
+        return False
+    except OSError:
+        return True
+    return False
+
+
+def oserror(e):
+    return errno.errorcode.get(e.errno, str(e.errno))
+
+
+def stat_at(dfd, pid):
+    """(comm, state, session, threads) from one read of stat through a /proc/<pid> directory fd, or None only
+    when the process has gone (ENOENT or ESRCH). Any other error, or a stat that does not parse, raises
+    Unreadable naming it."""
+    try:
+        fd = os.open("stat", os.O_RDONLY, dir_fd=dfd)
+    except GONE:
+        return None
+    except OSError as e:
+        raise Unreadable(f"{pid}: opening /proc/{pid}/stat: {oserror(e)}") from None
+    try:
+        chunks = []
+        while chunk := os.read(fd, 4096):
+            chunks.append(chunk)
+    except GONE:
+        return None
+    except OSError as e:
+        raise Unreadable(f"{pid}: reading /proc/{pid}/stat: {oserror(e)}") from None
+    finally:
+        os.close(fd)
+    data = b"".join(chunks)
+    left, right = data.find(b"("), data.rfind(b") ")
+    fields = data[right + 2:].split() if 0 <= left < right else []
+    try:
+        return data[left + 1:right].decode(errors="replace"), fields[0].decode(), fields[3], int(fields[17])
+    except (IndexError, ValueError):
+        raise Unreadable(f"{pid}: /proc/{pid}/stat does not parse ({len(data)} bytes)") from None
+
+
+def members(unreadable):
+    """The live processes of the session: (pid, comm, state, directory fd); the caller closes each fd. An entry
+    that cannot be read for a reason other than its process having gone goes into `unreadable`, by name."""
+    found = []
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
+            continue
+        try:
+            dfd = os.open(f"/proc/{entry.name}", os.O_RDONLY | os.O_DIRECTORY)
+        except GONE:
+            continue
+        except OSError as e:
+            unreadable[int(entry.name)] = f"{entry.name}: opening /proc/{entry.name}: {oserror(e)}"
+            continue
+        try:
+            st = stat_at(dfd, entry.name)
+        except Unreadable as e:
+            unreadable[int(entry.name)] = str(e)
+            os.close(dfd)
+            continue
+        if st is None or st[2] != sid or (st[1] in ("Z", "X") and st[3] <= 1):
+            os.close(dfd)
+            continue
+        found.append((int(entry.name), st[0], st[1], dfd))
+    return found
+
+
+def named(rows):
+    return ", ".join(f"{pid} ({comm}) {state}" for pid, comm, state, _ in rows)
+
+
+backstop = time.monotonic() + backstop_s
+killed, failed, outlived, appearing = [], [], [], []
+held = {}  # the members sent SIGKILL: pid -> (comm, state, directory fd), each fd kept open to wait on
+refused = {}  # the members whose kill failed: pid -> directory fd, kept open to tell that process apart (released)
+retried = False
+# The kill passes: scan, SIGKILL every member not yet sent one, and scan again until two consecutive scans find none
+# with no wrap of the pid counter between the read before the first and the read after the second, or until the
+# backstop, which names what is still appearing, or the pair the counter still wrapped across.
+passes = 0
+quiet = None  # the pid counter read just before the first of the current pair of scans that found no new member
+unconfirmed = None  # that pair's two reads, when the counter still wrapped across it at the backstop
+counter_error = None  # why a read of the counter failed after the kill passes began: they stop, the wait and report run
+unreadable = {}  # the last scan's entries that could not be read
+while True:
+    try:
+        start = last_pid() if quiet is None else None
+    except CounterUnreadable as e:
+        counter_error = str(e)  # the last scan's unreadable entries stay, to be named in the report
+        break
+    unreadable = {}  # this scan's only: an entry that reads again, or has gone, is no longer unknown
+    new = []
+    for row in members(unreadable):
+        kept = held[row[0]][2] if row[0] in held else refused.get(row[0])
+        if kept is not None and not released(kept):
+            os.close(row[3])  # that same process, already sent SIGKILL or already failed by name
+            continue
+        if kept is not None:  # that process has gone, and its pid now names another member: kill this one
+            held.pop(row[0], None)
+            refused.pop(row[0], None)
+            os.close(kept)
+        new.append(row)
+    if unreadable and not new and not retried:
+        retried = True
+        print(f"cell.sh: session-sweep re-scan 1 of 1: {len(unreadable)} /proc entr{'y' if len(unreadable) == 1 else 'ies'} could not be read: {'; '.join(unreadable.values())}")
+        continue
+    if not new:
+        if quiet is None:
+            quiet = start  # the first scan of a pair that found no new member: one more must confirm it
+            continue
+        try:
+            end = last_pid()
+        except CounterUnreadable as e:
+            counter_error = str(e)
+            break
+        if end >= quiet:
+            print(f"cell.sh: session-sweep confirmed: two consecutive scans found no new member, and the pid counter "
+                  f"did not wrap between them ({quiet} -> {end})")
+            break
+        print(f"cell.sh: session-sweep pid counter wrapped across its two confirming scans ({quiet} -> {end}), so it "
+              f"scans again")
+        if time.monotonic() >= backstop:
+            unconfirmed = (quiet, end)
+            print(f"cell.sh: the pid counter still wrapped across a pair of confirming scans when the {backstop_s} s "
+                  f"backstop expired ({quiet} -> {end}), so the sweep cannot tell whether a scan missed a member of the "
+                  f"harness session {sid.decode()}")
+            break
+        quiet = None
+        continue
+    quiet = None
+    if time.monotonic() >= backstop:
+        appearing = new
+        print(f"cell.sh: {len(new)} process(es) of the harness session {sid.decode()} still appearing after {passes} kill pass(es) when the {backstop_s} s backstop expired: {named(new)}")
+        for row in new:
+            os.close(row[3])
+        break
+    passes += 1
+    for pid, comm, state, dfd in new:
+        try:
+            st = stat_at(dfd, pid)
+            if st is None or st[2] != sid:
+                os.close(dfd)
+                continue
+            signal.pidfd_send_signal(dfd, signal.SIGKILL)
+            killed.append(f"{pid} ({comm})")
+            held[pid] = (comm, state, dfd)
+        except Unreadable as e:
+            failed.append(f"{pid} ({comm}) {state}: {e}")
+            refused[pid] = dfd
+        except OSError as e:
+            if e.errno == errno.ESRCH:
+                os.close(dfd)
+            else:
+                failed.append(f"{pid} ({comm}) {state}: {errno.errorcode.get(e.errno, e.errno)}")
+                refused[pid] = dfd
+# The wait: every member has SIGKILL pending and none can fork, so only the held fds are polled.
+delay = 0.1
+while held:
+    for pid, (comm, state, dfd) in list(held.items()):
+        try:
+            st = stat_at(dfd, pid)
+        except Unreadable as e:
+            failed.append(f"{pid} ({comm}) {state}: {e}")
+            st = None
+        if st is None or st[2] != sid or (st[1] in ("Z", "X") and st[3] <= 1):
+            os.close(dfd)
+            del held[pid]
+        else:
+            held[pid] = (comm, st[1], dfd)
+    if not held:
+        break
+    if time.monotonic() >= backstop:
+        outlived = [(pid, comm, state, dfd) for pid, (comm, state, dfd) in held.items()]
+        print(f"cell.sh: {len(outlived)} process(es) of the harness session {sid.decode()} outlived SIGKILL for {backstop_s} s: {named(outlived)}")
+        for row in outlived:
+            os.close(row[3])
+        break
+    time.sleep(delay)
+    delay = min(1.0, delay * 2)
+if killed:
+    print(f"cell.sh: SIGKILLed {len(killed)} process(es) the harness left in its session {sid.decode()}: {', '.join(killed)}")
+if failed:
+    print(f"cell.sh: could not SIGKILL {len(failed)} process(es) of the harness session {sid.decode()}: {'; '.join(failed)}")
+if unreadable:
+    print(f"cell.sh: could not read {len(unreadable)} /proc entr{'y' if len(unreadable) == 1 else 'ies'}, so the sweep cannot tell whether they are in the harness session {sid.decode()}: {'; '.join(unreadable.values())}")
+if counter_error:
+    print(f"cell.sh: the sweep stopped scanning when a read of its pid counter failed: {counter_error}, so it cannot confirm that its scans missed no member of the harness session {sid.decode()}")
+if failed or outlived or unreadable or appearing or unconfirmed or counter_error:
+    fail(4, "a process the harness left in its session is still alive, still appearing, could not be killed, or could not be read, or the scans could not be confirmed (named above)")
+PY
+}
+
 out=$W/out
+sweep_rc=0
 case $container in
 "")
     acquire_kvm_slot
@@ -334,18 +746,25 @@ case $container in
     # the parity golden's CPU profile (x86-64-v2) exactly when a run of the whole test,
     # as each Cargo category node runs it, plans a candidate beside it. Without it the
     # cell's own one-cell plan holds no comparison and it ran auto (x86-64-v3).
+    # The setsid bash -c script is in single quotes on purpose (SC2016): its $s, $1 and $@ are that shell's.
     env -u HERMIT_E2E_EMPTY_WORKDIR -u HERMIT_E2E_BUNDLE_RECORD -u HERMIT_E2E_DIGEST_CACHE_DIR \
         -u HERMIT_E2E_SESSION_CENSUS -u HERMIT_E2E_SNAPSHOT_GIT -u HERMIT_E2E_V2_OCI_DIR "${bucket_image_unsets[@]}" \
         "${cpu_scan_env[@]}" ${workdir:+"$workdir"} VALIDATE_RUN_STATE="$W/run-state" \
         E2E_RESULT_ROOT="$W/results" E2E_BUILD_ROOT="$B/build" E2E_RUN_ID="$run_id" \
         E2E_KEEP_VERIFY_LOGS=1 E2E_PARITY_POST_PASS=0 \
         HERMIT_BIN="$B/hermit/hermit" HERMIT_INSTALL_DIR="$B/hermit/install" "${bundle_env[@]}" \
+        setsid --wait bash -c 'IFS= read -r s </proc/self/stat || exit 125; s=(${s##*) }); [[ ${s[3]} =~ ^[1-9][0-9]*$ ]] && printf "%s\n" "${s[3]}" >"$1" || exit 125; shift; exec "$@"' harness-session "$W/harness.sid" \
         timeout --kill-after=10 "$deadline" \
         "$B/bin/test-harness" run --repo-root "$B/src" --source-sha "$SHA" \
         --test "$TEST" --mode "$MODE" --backend "$BACKEND" --prebuilt --parity-plan-of-test \
         --results "$out/results.jsonl" --junit "$out/junit.xml" --tpx-json "$out/tpx.jsonl" \
         "${refusal_args[@]}" "${extra[@]}" "$@" >"$W/harness.stdout" 2>"$W/harness.stderr" 9>&-
     harness_rc=$?
+    # The sweep's hang-only backstop (see end_harness_session): what Tpx's timeout leaves
+    # the cell now, less 15 s for the rest of the cell, and at least 5 s.
+    sweep_backstop=$((tpx_timeout - ($(date +%s%N) - t0) / 1000000000 - 15))
+    ((sweep_backstop >= 5)) || sweep_backstop=5
+    end_harness_session "$W/harness.sid" "$sweep_backstop" || sweep_rc=$?
     ;;
 pinned-root)
     # Cells that need CAP_SYS_ADMIN (DBT's mount namespace), the privileged lane or
@@ -619,6 +1038,8 @@ if [[ $outcome == PASS && $MODE == verify ]]; then
     fi
 fi
 ((copy_errors == 0)) || { evidence_complete=false; missing+=("copy_errors=$copy_errors"); }
+# A session sweep that could not run, or that left a process alive, is missing evidence.
+((sweep_rc == 0)) || { evidence_complete=false; missing+=(session-sweep); }
 
 python3 - "$A" "$B" <<PY
 import hashlib, json, os, sys

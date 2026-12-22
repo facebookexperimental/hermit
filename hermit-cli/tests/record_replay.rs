@@ -31,6 +31,7 @@ use std::time::Instant;
 
 use hermit::HERMIT_INTERNAL_FAILURE_EXIT;
 use hermit_test::skid_overshoot::retry_typed_skid_refusal;
+use hermit_test::test_skip;
 use reverie::process::Command as ReverieCommand;
 use reverie::process::Mount;
 use reverie::process::Namespace;
@@ -394,6 +395,81 @@ fn record_replay_flocks_a_self_created_file_opened_by_relative_path() {
     );
 }
 
+/// The two flock regressions above under `--write-output-files`:
+/// `record start --verify` replays with the rr-like default, which
+/// answers flocks from the log and never reaches the pending-open
+/// materialization path those tests pin. These explicit
+/// record + flag-on replay runs keep their original assertions on
+/// the path that materializes and locks for real.
+#[test]
+fn record_replay_flocks_with_output_files() {
+    let _guard = hermit_record_lock();
+    for (scenario, script, mount) in [
+        (
+            "tmpfs flock with output files",
+            "mkdir -p locks && flock locks/l -c 'echo locked'",
+            true,
+        ),
+        (
+            "relative-path flock with output files",
+            "printf x > 9 && exec 9<>9 && flock -n 9 && echo locked && rm 9",
+            false,
+        ),
+    ] {
+        let data_dir = tempfile::tempdir().expect("failed to create Hermit recording directory");
+        let mountpoint = tempfile::tempdir().expect("failed to create guest workdir");
+        let run = |subcommand: &[&str], what: &str| {
+            let mut command = Command::new("timeout");
+            command
+                .args(["--kill-after=5s", "45s"])
+                .arg(env!("CARGO_BIN_EXE_hermit"))
+                .args(subcommand.iter().copied())
+                .arg(format!("--data-dir={}", data_dir.path().display()));
+            // `record start` owns --workdir (it sets the recorded
+            // guest cwd replay reproduces); standalone `replay`
+            // has no such flag and must not be handed one.
+            if subcommand[0] == "record" {
+                command.arg(format!("--workdir={}", mountpoint.path().display()));
+            }
+            if mount && subcommand[0] == "record" {
+                command.arg(format!(
+                    "--mount=type=tmpfs,target={}",
+                    mountpoint.path().display()
+                ));
+            }
+            if subcommand[0] == "record" {
+                command.args(["--", "/bin/sh", "-c", script]);
+            }
+            command_output(command, what)
+        };
+        let recorded = run(
+            &["record", "start", "--record-timeout=30"],
+            "record flock flag-on scenario",
+        );
+        assert!(
+            String::from_utf8_lossy(&recorded.stdout).contains("locked\n"),
+            "{scenario}: recording failed"
+        );
+        let replayed = run(
+            &["replay", "--autopilot", "--write-output-files"],
+            "replay flock flag-on scenario",
+        );
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&replayed.stdout),
+            String::from_utf8_lossy(&replayed.stderr)
+        );
+        assert!(
+            !combined.contains("cannot replay flock side effects"),
+            "{scenario}: flag-on replay panicked on the flock target:\n{combined}"
+        );
+        assert!(
+            combined.contains("locked\n"),
+            "{scenario}: flag-on replay did not take its lock:\n{combined}"
+        );
+    }
+}
+
 /// A fifo the guest creates and then flocks (the JVM perf-data file
 /// pattern behind dh-gg5uv): the recorder marks a fifo open with no
 /// materialization. Replay must put a real descriptor for that fifo
@@ -443,29 +519,22 @@ fn record_replay_flocks_a_guest_created_fifo() {
 /// its PID-named file by a bare relative path, then reopens that same
 /// bare path read-only and flocks it. Replay must resolve both opens
 /// against the opening thread's base directory, not the leader's state
-/// at the later flock.
+/// at the later flock. The guest is the C workload
+/// tests/c/record_replay_thread_reopen_flock.c, which makes the same calls in
+/// the same order without an interpreter whose locale archive the recorder
+/// would inline into the event stream.
 #[test]
-#[ignore = "dh-j4ittj: the recorder inlines Python's 223.5 MB locale archive into a ~230 MB event stream that no 64 MiB retained-file limit can hold; re-enable once the recorder stops inlining file-backed mappings into the event stream"]
 fn record_replay_flocks_thread_reopened_relative_file_after_chdir() {
+    let guest = workload("c_record_replay_thread_reopen_flock")
+        .path
+        .display()
+        .to_string();
+    assert!(
+        !guest.contains('\''),
+        "workload path {guest} cannot be single-quoted for the guest shell"
+    );
     let combined_output = flock_guest_output(
-        concat!(
-            "cat > reopen.py <<'PY'\n",
-            "import fcntl, os, threading\n",
-            "\n",
-            "def worker():\n",
-            "    os.chdir(\"perf\")\n",
-            "    created = os.open(\"9\", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)\n",
-            "    os.close(created)\n",
-            "    fd = os.open(\"9\", os.O_RDONLY | os.O_CLOEXEC)\n",
-            "    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n",
-            "    print(\"locked-thread-reopen-9\", flush=True)\n",
-            "\n",
-            "thread = threading.Thread(target=worker)\n",
-            "thread.start()\n",
-            "thread.join()\n",
-            "PY\n",
-            "mkdir perf && python3 reopen.py"
-        ),
+        &format!("mkdir perf && '{guest}'"),
         "record/replay of thread reopened relative flock after chdir",
     );
     assert!(
@@ -2294,6 +2363,190 @@ fn record_strict_direct_cli_records_and_replays_echo() {
     );
 }
 
+/// Record-to-replay twin for the capability gates (D133765135, with
+/// the companion prctl change D133765134): with CAP_SETPCAP held, an
+/// invalid PR_CAPBSET_DROP is EINVAL; after a capset drop of
+/// CAP_SETPCAP, CAP_SYS_ADMIN and CAP_SYS_CHROOT, the same invalid
+/// drop is EPERM (Linux checks the capability to drop before the
+/// capability named), and a namespace clone and a chroot are both
+/// refused with EPERM. The replay must answer the same errnos by
+/// name. Each decision reads the caller's effective set through an
+/// injected capget, which bypasses the recorded stream, so this twin
+/// is what proves replay re-executes the credential-changing capset
+/// with host effect: if it did not, the replay tracee would still
+/// hold the bits and each answer after the drop would flip (the
+/// invalid drop back to EINVAL, the clone and chroot past their
+/// gates). L2 form: ptrace backend, `--strict --verify
+/// --verify-strict` with a JSON verdict requiring bitwise parity and
+/// compared INFO messages.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn record_replay_gate_refused_clone_and_chroot_after_capset_drop() {
+    let _guard = hermit_record_lock();
+    const SOURCE: &str = r#"
+#define _GNU_SOURCE
+#include <errno.h>
+#include <linux/capability.h>
+#include <sched.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int child_main(void *unused) {
+  (void)unused;
+  _exit(43);
+}
+
+int main(void) {
+  struct __user_cap_header_struct header = {
+      _LINUX_CAPABILITY_VERSION_3, 0};
+  struct __user_cap_data_struct data[2] = {};
+  if (syscall(SYS_capget, &header, data) != 0) {
+    printf("capget: %s\n", strerror(errno));
+    return 2;
+  }
+  const unsigned int dropped = (1U << CAP_SETPCAP)
+      | (1U << CAP_SYS_ADMIN) | (1U << CAP_SYS_CHROOT);
+  if ((data[0].effective & dropped) != dropped) {
+    printf("setup: capabilities not initially effective\n");
+    return 2;
+  }
+  int failures = 0;
+  errno = 0;
+  long drop_rc = syscall(SYS_prctl, PR_CAPBSET_DROP, 41UL);
+  int drop_errno = errno;
+  printf("prctl PR_CAPBSET_DROP invalid with CAP_SETPCAP: %s\n",
+         drop_rc == 0 ? "succeeded" : strerror(drop_errno));
+  if (drop_rc == 0 || drop_errno != EINVAL) {
+    failures += 1;
+  }
+  data[0].effective &= ~dropped;
+  data[0].permitted &= ~dropped;
+  data[0].inheritable &= ~dropped;
+  if (syscall(SYS_capset, &header, data) != 0) {
+    printf("capset: %s\n", strerror(errno));
+    return 2;
+  }
+  struct __user_cap_data_struct after[2] = {};
+  if (syscall(SYS_capget, &header, after) != 0
+      || (after[0].effective & dropped) != 0) {
+    printf("setup: capabilities still effective\n");
+    return 2;
+  }
+  errno = 0;
+  drop_rc = syscall(SYS_prctl, PR_CAPBSET_DROP, 41UL);
+  drop_errno = errno;
+  printf("prctl PR_CAPBSET_DROP invalid without CAP_SETPCAP: %s\n",
+         drop_rc == 0 ? "succeeded" : strerror(drop_errno));
+  if (drop_rc == 0 || drop_errno != EPERM) {
+    failures += 1;
+  }
+  size_t stack_size = 1U << 20;
+  void *stack = mmap(NULL, stack_size, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
+  if (stack == MAP_FAILED) {
+    printf("mmap: %s\n", strerror(errno));
+    return 2;
+  }
+  errno = 0;
+  pid_t child = clone(child_main, (char *)stack + stack_size,
+                      CLONE_NEWNS | SIGCHLD, NULL);
+  int clone_errno = errno;
+  if (child > 0) {
+    int status = 0;
+    waitpid(child, &status, 0);
+    printf("clone CLONE_NEWNS: child ran\n");
+    failures += 1;
+  } else {
+    printf("clone CLONE_NEWNS: %s\n", strerror(clone_errno));
+    if (clone_errno != EPERM) {
+      failures += 1;
+    }
+  }
+  errno = 0;
+  long rc = syscall(SYS_chroot, "/");
+  int chroot_errno = errno;
+  printf("chroot: %s\n", rc == 0 ? "succeeded" : strerror(chroot_errno));
+  if (rc == 0 || chroot_errno != EPERM) {
+    failures += 1;
+  }
+  return failures == 0 ? 0 : 1;
+}
+"#;
+    let build = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("create gate-twin build directory");
+    let source_path = build.path().join("gate_refused_after_capset_drop.c");
+    fs::write(&source_path, SOURCE).expect("write gate-twin guest source");
+    let guest = build.path().join("gate_refused_after_capset_drop");
+    let compilation = Command::new("cc")
+        .args(["-O2", "-std=c11", "-Wall", "-Wextra", "-Werror"])
+        .arg(&source_path)
+        .arg("-o")
+        .arg(&guest)
+        .output()
+        .expect("compile the gate-twin guest");
+    assert!(
+        compilation.status.success(),
+        "gate-twin guest failed to compile:\n{}",
+        String::from_utf8_lossy(&compilation.stderr)
+    );
+    let data_dir = tempfile::tempdir().expect("create gate-twin recording directory");
+    let verdict = data_dir.path().join("verdict.json");
+    let mut command = Command::new("timeout");
+    command
+        .env("HERMIT_MODE", "record")
+        .args(["--kill-after=5s", "45s"])
+        .arg(env!("CARGO_BIN_EXE_hermit"))
+        .args([
+            "--log=info",
+            "--backend=ptrace",
+            "record",
+            "start",
+            "--strict",
+            "--verify",
+            "--verify-strict",
+            "--record-timeout=30",
+        ])
+        .arg(format!("--verify-json={}", verdict.display()))
+        .arg(format!("--data-dir={}", data_dir.path().display()))
+        .arg("--")
+        .arg(&guest);
+    let output = command_output(command, "gate-refused clone/chroot record/replay");
+    let expected = "prctl PR_CAPBSET_DROP invalid with CAP_SETPCAP: Invalid argument\n\
+                    prctl PR_CAPBSET_DROP invalid without CAP_SETPCAP: Operation not permitted\n\
+                    clone CLONE_NEWNS: Operation not permitted\n\
+                    chroot: Operation not permitted\n";
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        expected,
+        "gate-refused twin guest output changed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(
+        &fs::read(&verdict).expect("strict gate-twin verdict was not written"),
+    )
+    .expect("strict gate-twin verdict is valid JSON");
+    assert_eq!(
+        report["verified"], true,
+        "gate-twin did not verify: {report}"
+    );
+    assert_eq!(
+        report["bitwise_parity"], true,
+        "gate-twin did not establish canonical parity: {report}"
+    );
+    let compared = &report["compared_log_messages"];
+    assert!(
+        compared["left"].as_u64().is_some_and(|count| count > 0)
+            && compared["right"].as_u64().is_some_and(|count| count > 0),
+        "gate-twin compared no INFO messages: {report}"
+    );
+}
+
 /// The recording stores its network choice, and an autopilot replay of either
 /// choice reproduces the recording.
 #[test]
@@ -2383,9 +2636,14 @@ fn record_mount_namespace_fdinfo_replays_the_observed_unlisted_identity() {
 fn independent_mountinfo_recordings_are_canonical() {
     let _guard = hermit_record_lock();
 
+    // Every host TMPDIR a recording used, by name: none may reach the guest.
+    let host_tmpdir_names = std::cell::RefCell::new(Vec::new());
     let record_once = |label: &str| {
         let data_dir = tempfile::tempdir().expect("recording data directory");
         let host_tmpdir = tempfile::tempdir().expect("recording host TMPDIR");
+        host_tmpdir_names
+            .borrow_mut()
+            .push(host_tmpdir.path().file_name().unwrap().to_owned());
         let mut command = Command::new("timeout");
         command
             .env("TMPDIR", host_tmpdir.path())
@@ -2403,6 +2661,19 @@ fn independent_mountinfo_recordings_are_canonical() {
     );
     let text = std::str::from_utf8(&first).expect("mountinfo should be UTF-8");
     assert!(text.contains("/tmpvol/.hermit/etc/group"));
+    // The host TMPDIR holding the recording's staged /etc reaches the guest by
+    // no name, its own or any the stage's directory takes in it.
+    for name in host_tmpdir_names.borrow().iter() {
+        let name = name.to_str().unwrap();
+        assert!(
+            !text.contains(name),
+            "the host TMPDIR {name} reached the guest's mountinfo:\n{text}"
+        );
+    }
+    assert!(
+        !text.contains(".hermit-etc-"),
+        "a staged /etc's host directory reached the guest's mountinfo:\n{text}"
+    );
     assert!(!text.contains("/.tmp"));
 }
 
@@ -3077,6 +3348,1152 @@ fn record_mkdir_eexist_materialization_semantics() {
     );
 }
 
+/// A guest whose recorded path side effects a fresh replay root cannot
+/// reproduce. Usage: `MODE DIR EXTRA`, where DIR does not exist yet.
+///
+/// - `removal-error`, `mutation-error`, `mkdir-error` and `mkdirat-error`:
+///   EXTRA is a directory the replay root lacks. The guest makes DIR,
+///   creates DIR/f and renames it into EXTRA; replay keeps that rename
+///   virtual (its target's parent is missing), so DIR/f stays in the replay
+///   root. Then `rmdir(DIR)`, `symlink(DIR/f)`, `mkdir(DIR/f)` or
+///   `mkdirat(AT_FDCWD, DIR/f)` succeeded while recording and fails in
+///   replay with ENOTEMPTY, or EEXIST.
+/// - `mkdir-existing-error`, `xattr-error` and `chdir-error`: as above,
+///   DIR/f stays in the replay root. Then the guest makes EXTRA/g and
+///   renames it to DIR/f, which replay keeps virtual (a directory cannot
+///   replace a file). Then `mkdir(DIR/f)` records EEXIST for an existing
+///   directory, which replay must rebuild where its root still holds the
+///   file; setting the default access control list of DIR/f succeeds while
+///   recording and fails in replay, where DIR/f is not a directory; or
+///   `chdir(DIR/f)` enters a directory replay cannot rebuild.
+/// - `chdir-elsewhere`: the guest makes DIR, a symlink DIR/s to `t`, and
+///   renames the symlink into EXTRA, which replay keeps virtual. Then it
+///   renames EXTRA/g to DIR/s, which replay keeps virtual too (a directory
+///   cannot replace a symlink), and `chdir(DIR/s)` enters DIR/s while
+///   recording, but follows the symlink to DIR/t in replay.
+/// - `chdir-denied`: the guest makes DIR and DIR/h and renames DIR/h into
+///   EXTRA; makes DIR/d, chmods it 0600 and renames it into EXTRA; then
+///   renames EXTRA/h to DIR/d. Replay keeps all three renames virtual, so
+///   its root holds DIR/d with mode 0600, where the recording holds the
+///   0700 directory h. The guest drops its search permission override, and
+///   `chdir(DIR/d)` succeeds while recording and fails in replay with
+///   EACCES.
+/// - `flock-error`: the guest makes DIR, creates DIR/f, locks it
+///   exclusively, and renames it into EXTRA, which replay keeps virtual.
+///   Opening DIR/f again creates a new file while recording, but opens the
+///   locked one in replay, so a non-blocking exclusive `flock` of it
+///   succeeds while recording and fails in replay with EAGAIN.
+/// - `epoll-external`: EXTRA is the path of a Unix socket the test listens
+///   on outside the guest. The guest connects, receives an eventfd with a
+///   count of 0 over SCM_RIGHTS, watches it for EPOLLIN and polls once with
+///   a zero timeout: nothing is ready while recording. Replay serves the
+///   connection from the recording and holds the received descriptor as a
+///   placeholder eventfd with a nonzero count, which is readable.
+/// - `lseek-offset` and `lseek-error`: the same rename leaves a descriptor
+///   whose file holds 5 bytes while recording and none in replay
+///   (`diverged_size`). `lseek(fd, 0, SEEK_END)` returns 5 while recording
+///   and 0 in replay; `lseek(fd, -3, SEEK_END)` returns 2 while recording
+///   and fails in replay with EINVAL.
+/// - `removal-value`, `mutation-value`, `mkdir-value`, `mkdirat-value`,
+///   `fchmod-value`, `dup2-value`, `setfd-value`, `shutdown-value`,
+///   `pidfd-getfd-value` and `close-range-value`: EXTRA is a marker the
+///   guest writes to stdout just before `rmdir(DIR)`, `chmod(DIR)`,
+///   `mkdir(DIR)`, `mkdirat(AT_FDCWD, DIR)`, `fchmod` of a descriptor open
+///   on DIR, `dup2(1, 0)`, `fcntl(1, F_SETFD, 0)`, `shutdown` of a
+///   socketpair end, `pidfd_getfd` of the guest's own stdout into the
+///   closed descriptor 0, or `close_range(100, 200, 0)`, so that a test can
+///   find that call's recorded result and rewrite it.
+/// - `chown-value` and `utimensat-value`: EXTRA is the same marker. The guest
+///   makes DIR, writes the marker, then calls `chown(DIR, -1, -1)` or
+///   `utimensat(AT_FDCWD, DIR, NULL, 0)`. Detcore makes metadata lookups
+///   around both, so a test finds the call's result as the first success
+///   after the marker.
+/// - `accept-addrlen`: EXTRA is the same marker. The guest makes DIR, listens
+///   on the Unix socket DIR/l, connects a second socket to it, writes the
+///   marker and accepts the connection with `accept4(listener, NULL, NULL,
+///   0)`, which records no address and no length.
+const PATH_SIDE_EFFECT_SOURCE: &str = r#"
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/capability.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+static void must(long result, const char* what) {
+  if (result != 0) {
+    fprintf(stderr, "%s failed: %s\n", what, strerror(errno));
+    exit(1);
+  }
+}
+
+static void move_out(const char* dir, const char* outside, char* file) {
+  char moved[4096];
+  snprintf(file, 4096, "%s/f", dir);
+  snprintf(moved, sizeof(moved), "%s/f", outside);
+  must(syscall(SYS_mkdir, dir, 0700), "mkdir");
+  int fd = open(file, O_WRONLY | O_CREAT | O_EXCL, 0600);
+  must(fd < 0 ? -1 : 0, "create");
+  must(close(fd), "close");
+  must(syscall(SYS_rename, file, moved), "rename");
+}
+
+// After move_out, makes OUTSIDE/g and renames it to FILE: the recording
+// then holds a directory at FILE, and replay, which keeps both renames
+// virtual, holds the file move_out created.
+static void replace_with_directory(const char* outside, const char* file) {
+  char made[4096];
+  snprintf(made, sizeof(made), "%s/g", outside);
+  must(syscall(SYS_mkdir, made, 0700), "mkdir");
+  must(syscall(SYS_rename, made, file), "rename");
+}
+
+// Drops CAP_DAC_OVERRIDE and CAP_DAC_READ_SEARCH from the effective set, so
+// that search permission applies to the guest, the root of its user
+// namespace.
+static void drop_dac_capabilities(void) {
+  struct __user_cap_header_struct header = {_LINUX_CAPABILITY_VERSION_3, 0};
+  struct __user_cap_data_struct data[2];
+  must(syscall(SYS_capget, &header, data), "capget");
+  data[0].effective &= ~((1u << CAP_DAC_OVERRIDE) | (1u << CAP_DAC_READ_SEARCH));
+  must(syscall(SYS_capset, &header, data), "capset");
+}
+
+// Returns a descriptor whose file holds 5 bytes while recording and none in
+// replay. DIR/f is created through FIRST and renamed into OUTSIDE, which
+// replay keeps virtual; opening DIR/f again makes a new file while
+// recording but reopens FIRST's in replay. The second descriptor writes 5
+// bytes, then FIRST's file is truncated: that empties the new file only in
+// replay.
+static int diverged_size(const char* dir, const char* outside) {
+  char file[4096];
+  char moved[4096];
+  snprintf(file, sizeof(file), "%s/f", dir);
+  snprintf(moved, sizeof(moved), "%s/f", outside);
+  must(syscall(SYS_mkdir, dir, 0700), "mkdir");
+  int first = open(file, O_RDWR | O_CREAT | O_EXCL, 0600);
+  must(first < 0 ? -1 : 0, "create");
+  must(syscall(SYS_rename, file, moved), "rename");
+  int second = open(file, O_RDWR | O_CREAT, 0600);
+  must(second < 0 ? -1 : 0, "create again");
+  must(write(second, "abcde", 5) == 5 ? 0 : -1, "write");
+  must(syscall(SYS_ftruncate, first, 0), "ftruncate");
+  return second;
+}
+
+// Receives one byte and the one descriptor that comes with it over SCM_RIGHTS
+// on the socket SOCK.
+static int receive_descriptor(int sock) {
+  char byte = 0;
+  struct iovec into = {&byte, 1};
+  union {
+    struct cmsghdr header;
+    char space[CMSG_SPACE(sizeof(int))];
+  } control;
+  memset(&control, 0, sizeof(control));
+  struct msghdr message = {0};
+  message.msg_iov = &into;
+  message.msg_iovlen = 1;
+  message.msg_control = control.space;
+  message.msg_controllen = sizeof(control.space);
+  must(recvmsg(sock, &message, 0) == 1 ? 0 : -1, "recvmsg");
+  struct cmsghdr* arrived = CMSG_FIRSTHDR(&message);
+  must(arrived == NULL ? -1 : 0, "SCM_RIGHTS");
+  int received;
+  memcpy(&received, CMSG_DATA(arrived), sizeof(int));
+  return received;
+}
+
+static void mark(const char* marker) {
+  size_t length = strlen(marker);
+  must(write(1, marker, length) == (ssize_t)length ? 0 : -1, "write");
+}
+
+int main(int argc, char** argv) {
+  if (argc != 4) {
+    fprintf(stderr, "usage: %s MODE DIR EXTRA\n", argv[0]);
+    return 2;
+  }
+  const char* mode = argv[1];
+  const char* dir = argv[2];
+  char file[4096];
+  if (strcmp(mode, "removal-error") == 0) {
+    move_out(dir, argv[3], file);
+    must(syscall(SYS_rmdir, dir), "rmdir");
+  } else if (strcmp(mode, "mutation-error") == 0) {
+    move_out(dir, argv[3], file);
+    must(syscall(SYS_symlink, "target", file), "symlink");
+  } else if (strcmp(mode, "removal-value") == 0) {
+    must(syscall(SYS_mkdir, dir, 0700), "mkdir");
+    mark(argv[3]);
+    must(syscall(SYS_rmdir, dir), "rmdir");
+  } else if (strcmp(mode, "mutation-value") == 0) {
+    must(syscall(SYS_mkdir, dir, 0700), "mkdir");
+    mark(argv[3]);
+    must(syscall(SYS_chmod, dir, 0700), "chmod");
+  } else if (strcmp(mode, "mkdir-error") == 0) {
+    move_out(dir, argv[3], file);
+    must(syscall(SYS_mkdir, file, 0700), "mkdir");
+  } else if (strcmp(mode, "mkdirat-error") == 0) {
+    move_out(dir, argv[3], file);
+    must(syscall(SYS_mkdirat, AT_FDCWD, file, 0700), "mkdirat");
+  } else if (strcmp(mode, "mkdir-existing-error") == 0) {
+    move_out(dir, argv[3], file);
+    replace_with_directory(argv[3], file);
+    long existing = syscall(SYS_mkdir, file, 0700);
+    must(existing == -1 && errno == EEXIST ? 0 : -1, "mkdir onto a directory");
+  } else if (strcmp(mode, "xattr-error") == 0) {
+    // A minimal access control list: the owner, group and other entries.
+    static const unsigned char acl[] = {
+        2, 0, 0, 0,
+        1, 0, 7, 0, 0xff, 0xff, 0xff, 0xff,
+        4, 0, 5, 0, 0xff, 0xff, 0xff, 0xff,
+        0x20, 0, 5, 0, 0xff, 0xff, 0xff, 0xff,
+    };
+    move_out(dir, argv[3], file);
+    replace_with_directory(argv[3], file);
+    must(syscall(SYS_setxattr, file, "system.posix_acl_default", acl, sizeof(acl), 0),
+         "setxattr");
+  } else if (strcmp(mode, "chdir-error") == 0) {
+    move_out(dir, argv[3], file);
+    replace_with_directory(argv[3], file);
+    must(syscall(SYS_chdir, file), "chdir");
+  } else if (strcmp(mode, "chdir-elsewhere") == 0) {
+    char link[4096];
+    char moved[4096];
+    snprintf(link, sizeof(link), "%s/s", dir);
+    snprintf(moved, sizeof(moved), "%s/s", argv[3]);
+    must(syscall(SYS_mkdir, dir, 0700), "mkdir");
+    must(syscall(SYS_symlink, "t", link), "symlink");
+    must(syscall(SYS_rename, link, moved), "rename");
+    replace_with_directory(argv[3], link);
+    must(syscall(SYS_chdir, link), "chdir");
+  } else if (strcmp(mode, "chdir-denied") == 0) {
+    char held[4096];
+    char sub[4096];
+    char moved[4096];
+    char host[4096];
+    snprintf(held, sizeof(held), "%s/h", dir);
+    snprintf(sub, sizeof(sub), "%s/d", dir);
+    snprintf(moved, sizeof(moved), "%s/d", argv[3]);
+    snprintf(host, sizeof(host), "%s/h", argv[3]);
+    must(syscall(SYS_mkdir, dir, 0700), "mkdir");
+    must(syscall(SYS_mkdir, held, 0700), "mkdir");
+    must(syscall(SYS_rename, held, host), "rename");
+    must(syscall(SYS_mkdir, sub, 0700), "mkdir");
+    must(syscall(SYS_chmod, sub, 0600), "chmod");
+    must(syscall(SYS_rename, sub, moved), "rename");
+    must(syscall(SYS_rename, host, sub), "rename");
+    drop_dac_capabilities();
+    must(syscall(SYS_chdir, sub), "chdir");
+  } else if (strcmp(mode, "flock-error") == 0) {
+    char moved[4096];
+    snprintf(file, 4096, "%s/f", dir);
+    snprintf(moved, sizeof(moved), "%s/f", argv[3]);
+    must(syscall(SYS_mkdir, dir, 0700), "mkdir");
+    int held = open(file, O_RDWR | O_CREAT | O_EXCL, 0600);
+    must(held < 0 ? -1 : 0, "create");
+    must(syscall(SYS_flock, held, LOCK_EX), "flock");
+    must(syscall(SYS_rename, file, moved), "rename");
+    int again = open(file, O_RDWR | O_CREAT, 0600);
+    must(again < 0 ? -1 : 0, "create again");
+    must(syscall(SYS_flock, again, LOCK_EX | LOCK_NB), "flock again");
+  } else if (strcmp(mode, "epoll-external") == 0) {
+    int sock = socket(AF_UNIX, SOCK_STREAM, 0);
+    must(sock < 0 ? -1 : 0, "socket");
+    struct sockaddr_un address = {0};
+    address.sun_family = AF_UNIX;
+    snprintf(address.sun_path, sizeof(address.sun_path), "%s", argv[3]);
+    must(connect(sock, (struct sockaddr*)&address, sizeof(address)), "connect");
+    int received = receive_descriptor(sock);
+    int epoll = epoll_create1(0);
+    must(epoll < 0 ? -1 : 0, "epoll_create1");
+    struct epoll_event watch = {0};
+    watch.events = EPOLLIN;
+    watch.data.fd = received;
+    must(epoll_ctl(epoll, EPOLL_CTL_ADD, received, &watch), "epoll_ctl");
+    struct epoll_event ready;
+    must(epoll_wait(epoll, &ready, 1, 0), "epoll_wait");
+  } else if (strcmp(mode, "lseek-offset") == 0) {
+    int fd = diverged_size(dir, argv[3]);
+    must(syscall(SYS_lseek, fd, 0, SEEK_END) == 5 ? 0 : -1, "lseek");
+  } else if (strcmp(mode, "lseek-error") == 0) {
+    int fd = diverged_size(dir, argv[3]);
+    must(syscall(SYS_lseek, fd, (long)-3, SEEK_END) == 2 ? 0 : -1, "lseek");
+  } else if (strcmp(mode, "dup2-value") == 0) {
+    mark(argv[3]);
+    must(syscall(SYS_dup2, 1, 0) == 0 ? 0 : -1, "dup2");
+  } else if (strcmp(mode, "setfd-value") == 0) {
+    mark(argv[3]);
+    must(syscall(SYS_fcntl, 1, F_SETFD, 0), "fcntl");
+  } else if (strcmp(mode, "shutdown-value") == 0) {
+    int pair[2];
+    must(socketpair(AF_UNIX, SOCK_STREAM, 0, pair), "socketpair");
+    mark(argv[3]);
+    must(syscall(SYS_shutdown, pair[0], SHUT_WR), "shutdown");
+  } else if (strcmp(mode, "pidfd-getfd-value") == 0) {
+    long pidfd = syscall(SYS_pidfd_open, getpid(), 0);
+    must(pidfd < 0 ? -1 : 0, "pidfd_open");
+    must(close(0), "close");
+    mark(argv[3]);
+    must(syscall(SYS_pidfd_getfd, pidfd, 1, 0) == 0 ? 0 : -1, "pidfd_getfd");
+  } else if (strcmp(mode, "close-range-value") == 0) {
+    mark(argv[3]);
+    must(syscall(SYS_close_range, 100, 200, 0), "close_range");
+  } else if (strcmp(mode, "mkdir-value") == 0) {
+    mark(argv[3]);
+    must(syscall(SYS_mkdir, dir, 0700), "mkdir");
+  } else if (strcmp(mode, "mkdirat-value") == 0) {
+    mark(argv[3]);
+    must(syscall(SYS_mkdirat, AT_FDCWD, dir, 0700), "mkdirat");
+  } else if (strcmp(mode, "fchmod-value") == 0) {
+    must(syscall(SYS_mkdir, dir, 0700), "mkdir");
+    int fd = open(dir, O_RDONLY | O_DIRECTORY);
+    must(fd < 0 ? -1 : 0, "open");
+    mark(argv[3]);
+    must(syscall(SYS_fchmod, fd, 0700), "fchmod");
+  } else if (strcmp(mode, "chown-value") == 0) {
+    must(syscall(SYS_mkdir, dir, 0700), "mkdir");
+    mark(argv[3]);
+    must(syscall(SYS_chown, dir, (long)-1, (long)-1), "chown");
+  } else if (strcmp(mode, "utimensat-value") == 0) {
+    must(syscall(SYS_mkdir, dir, 0700), "mkdir");
+    mark(argv[3]);
+    must(syscall(SYS_utimensat, AT_FDCWD, dir, NULL, 0), "utimensat");
+  } else if (strcmp(mode, "accept-addrlen") == 0) {
+    struct sockaddr_un address = {0};
+    address.sun_family = AF_UNIX;
+    snprintf(address.sun_path, sizeof(address.sun_path), "%s/l", dir);
+    must(syscall(SYS_mkdir, dir, 0700), "mkdir");
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    must(listener < 0 ? -1 : 0, "socket");
+    must(bind(listener, (struct sockaddr*)&address, sizeof(address)), "bind");
+    must(listen(listener, 1), "listen");
+    int client = socket(AF_UNIX, SOCK_STREAM, 0);
+    must(client < 0 ? -1 : 0, "socket");
+    must(connect(client, (struct sockaddr*)&address, sizeof(address)), "connect");
+    mark(argv[3]);
+    must(syscall(SYS_accept4, listener, NULL, NULL, 0) < 0 ? -1 : 0, "accept4");
+  } else {
+    fprintf(stderr, "unknown mode %s\n", mode);
+    return 2;
+  }
+  printf("%s: recorded\n", mode);
+  return 0;
+}
+"#;
+
+/// The stdout marker of the `*-value` modes of [`PATH_SIDE_EFFECT_SOURCE`].
+/// Its length is what finds its write among the recorded events, so no other
+/// write of the guest has it.
+const PATH_SIDE_EFFECT_MARKER: &str =
+    "path side effect: the next call's recorded result is rewritten\n";
+
+/// Records [`PATH_SIDE_EFFECT_SOURCE`] in `mode` and replays it. With
+/// `rewrite`, the recorded result of the call right after the marker's write
+/// is changed to that value first. Returns the replay's output.
+fn replay_path_side_effect(mode: &str, rewrite: Option<i64>) -> Output {
+    let outside = tempfile::tempdir().expect("create the directory the replay root lacks");
+    let extra = if rewrite.is_some() {
+        OsStr::new(PATH_SIDE_EFFECT_MARKER)
+    } else {
+        outside.path().as_os_str()
+    };
+    replay_path_side_effect_with(mode, extra, rewrite)
+}
+
+/// [`replay_path_side_effect`] with the guest's EXTRA argument given.
+fn replay_path_side_effect_with(mode: &str, extra: &OsStr, rewrite: Option<i64>) -> Output {
+    let (output, _data) = replay_path_side_effect_in(mode, extra, |recording| {
+        if let Some(value) = rewrite {
+            rewrite_recorded_result_after_marker(recording, value);
+        }
+    });
+    output
+}
+
+/// Records [`PATH_SIDE_EFFECT_SOURCE`] in `mode` with EXTRA `extra`, hands
+/// the recording's directory to `rewrite`, and replays it. Returns the
+/// replay's output and the data directory that holds the recording, which
+/// stays until the caller drops it.
+fn replay_path_side_effect_in(
+    mode: &str,
+    extra: &OsStr,
+    rewrite: impl FnOnce(&Path),
+) -> (Output, tempfile::TempDir) {
+    let build = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let source = build.path().join("path_side_effect.c");
+    fs::write(&source, PATH_SIDE_EFFECT_SOURCE).expect("write the guest's source");
+    let guest = build.path().join("path_side_effect");
+    let compilation = Command::new("cc")
+        .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&guest)
+        .output()
+        .expect("compile the path side effect guest");
+    assert!(compilation.status.success(), "{compilation:?}");
+
+    let parent = tempfile::tempdir().expect("create the guest directory's parent");
+    let dir = parent.path().join("dir");
+    let data = tempfile::tempdir().expect("create the recording directory");
+    let mut record = Command::new("timeout");
+    record
+        .args(["--kill-after=5s", "45s"])
+        .arg(env!("CARGO_BIN_EXE_hermit"))
+        .args(["--log=off", "record", "start", "--record-timeout=30"])
+        .arg(format!("--data-dir={}", data.path().display()))
+        .arg("--")
+        .arg(&guest)
+        .arg(mode)
+        .arg(&dir)
+        .arg(extra);
+    let recorded = command_output(record, &format!("recording of path side effect {mode}"));
+    assert!(
+        String::from_utf8_lossy(&recorded.stdout).ends_with(&format!("{mode}: recorded\n")),
+        "{recorded:?}"
+    );
+
+    rewrite(&recording_of(data.path()));
+
+    let mut replay = Command::new("timeout");
+    replay
+        .args(["--kill-after=5s", "45s"])
+        .arg(env!("CARGO_BIN_EXE_hermit"))
+        .args(["--log=off", "replay", "--autopilot"])
+        .arg(format!("--data-dir={}", data.path().display()));
+    let rendered = format!("{replay:?}");
+    (hermit_test::hermit_output(&rendered, &mut replay), data)
+}
+
+/// The directory of the recording `data`'s `last` names.
+fn recording_of(data: &Path) -> PathBuf {
+    let id = fs::read_to_string(data.join("last")).expect("recording ID");
+    data.join(id.trim())
+}
+
+/// Asserts that the recording in `data` holds no replay root: the `.tmp*`
+/// directory a replay builds inside the recording and removes when it ends.
+fn assert_no_replay_root_left(data: &Path) {
+    let recording = recording_of(data);
+    let entries: Vec<String> = fs::read_dir(&recording)
+        .unwrap_or_else(|error| panic!("read {}: {error}", recording.display()))
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        entries.iter().any(|name| name == "thread"),
+        "{} holds no recorded event streams: {entries:?}",
+        recording.display()
+    );
+    let roots: Vec<&String> = entries
+        .iter()
+        .filter(|name| name.starts_with(".tmp"))
+        .collect();
+    assert!(
+        roots.is_empty(),
+        "the replay left its root in the recording {}: {roots:?}",
+        recording.display()
+    );
+}
+
+/// Rewrites, in `recording`'s root event stream, the recorded result of the
+/// call that follows the one write of [`PATH_SIDE_EFFECT_MARKER`]: a success
+/// of 0 becomes `value`, whether it was recorded as a plain result or as a
+/// mkdir event. Decoded and encoded again with the record format's own
+/// reader and writer; the stream keeps its size.
+fn rewrite_recorded_result_after_marker(recording: &Path, value: i64) {
+    use hermit_record_format::event::MkdirEvent;
+    use hermit_record_format::event::SyscallEvent;
+
+    rewrite_root_events(recording, 0, |events| {
+        let after = marker_write_index(events) + 1;
+        let target = events
+            .get_mut(after)
+            .expect("an event after the marker's write");
+        match &mut target.event {
+            Ok(SyscallEvent::Return(result)) if *result == 0 => *result = value,
+            Ok(SyscallEvent::Mkdir(MkdirEvent {
+                result: result @ Ok(0),
+                existing_directory: false,
+            })) => *result = Ok(value),
+            other => panic!("the call after the marker recorded {other:?}, not a success of 0"),
+        }
+    });
+}
+
+/// Rewrites, in `recording`'s root event stream, the one accept recorded
+/// after the write of [`PATH_SIDE_EFFECT_MARKER`]: an accept that wrote no
+/// address and no length becomes one that wrote the length 16 through
+/// `addrlen`. The event stream grows by the four bytes of that length.
+fn rewrite_recorded_accept_after_marker(recording: &Path) {
+    use hermit_record_format::event::AcceptEvent;
+    use hermit_record_format::event::SyscallEvent;
+
+    rewrite_root_events(recording, 4, |events| {
+        let after = marker_write_index(events) + 1;
+        let accepts: Vec<usize> = (after..events.len())
+            .filter(|&index| matches!(&events[index].event, Ok(SyscallEvent::Accept(_))))
+            .collect();
+        assert_eq!(accepts.len(), 1, "accepts recorded after the marker");
+        match &mut events[accepts[0]].event {
+            Ok(SyscallEvent::Accept(AcceptEvent {
+                result: Ok(_),
+                addr,
+                addr_len: addr_len @ None,
+            })) if addr.is_empty() => *addr_len = Some(16),
+            other => panic!("the accept after the marker recorded {other:?}"),
+        }
+    });
+}
+
+/// Rewrites, in `recording`'s root event stream, the first success of 0
+/// recorded after the write of [`PATH_SIDE_EFFECT_MARKER`] to `value`. Only
+/// metadata lookups (stat, statx or statfs events, at most four), which
+/// Detcore makes around some calls, may come between the marker and that
+/// result; the stream keeps its size.
+fn rewrite_first_success_after_marker(recording: &Path, value: i64) {
+    use hermit_record_format::event::SyscallEvent;
+
+    rewrite_root_events(recording, 0, |events| {
+        let mut index = marker_write_index(events) + 1;
+        while let Some(Ok(
+            SyscallEvent::Stat(_) | SyscallEvent::Statx(_) | SyscallEvent::Statfs(_),
+        )) = events.get(index).map(|event| &event.event)
+        {
+            index += 1;
+        }
+        let skipped = index - marker_write_index(events) - 1;
+        assert!(skipped <= 4, "{skipped} lookups recorded after the marker");
+        match &mut events
+            .get_mut(index)
+            .expect("an event after the marker's lookups")
+            .event
+        {
+            Ok(SyscallEvent::Return(result)) if *result == 0 => *result = value,
+            other => panic!("the call after the marker recorded {other:?}, not a success of 0"),
+        }
+    });
+}
+
+/// The index, among `events`, of the one write of
+/// [`PATH_SIDE_EFFECT_MARKER`].
+fn marker_write_index(events: &[hermit_record_format::event::Event]) -> usize {
+    use hermit_record_format::event::SyscallEvent;
+
+    let marker = i64::try_from(PATH_SIDE_EFFECT_MARKER.len()).unwrap();
+    let marks: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| {
+            matches!(&event.event, Ok(SyscallEvent::WriteV2(write)) if write.result == Ok(marker))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(marks.len(), 1, "writes of the {marker}-byte marker");
+    marks[0]
+}
+
+/// Decodes `recording`'s root event stream, lets `edit` change its events,
+/// and writes it back with the record format's own reader and writer. The
+/// event file must grow by exactly `growth` bytes and its debug file keep
+/// its size, so that nothing but the edit changed.
+fn rewrite_root_events(
+    recording: &Path,
+    growth: u64,
+    edit: impl FnOnce(&mut Vec<hermit_record_format::event::Event>),
+) {
+    use hermit_record_format::event_stream::EventReader;
+    use hermit_record_format::event_stream::EventStreamId;
+    use hermit_record_format::event_stream::EventWriter;
+
+    let root = EventStreamId::root();
+    let mut reader = EventReader::open(recording, &root).expect("open the root event stream");
+    let mut events = Vec::new();
+    while let Ok(event) = reader.next_event() {
+        events.push(event);
+    }
+    let mut debug_events = Vec::new();
+    while let Ok(event) = reader.next_debug_event() {
+        debug_events.push(event);
+    }
+    drop(reader);
+    edit(&mut events);
+
+    let scratch = tempfile::tempdir().expect("create the rewritten stream's directory");
+    let mut writer = EventWriter::create(scratch.path(), &root).expect("create the stream");
+    for event in events {
+        writer.push_event(event).expect("write an event");
+    }
+    for event in debug_events {
+        writer.push_debug_event(event).expect("write a debug event");
+    }
+    writer.finish().expect("finish the rewritten stream");
+    for entry in fs::read_dir(scratch.path().join("thread")).unwrap() {
+        let entry = entry.unwrap();
+        let original = recording.join("thread").join(entry.file_name());
+        // The writer makes the stream's event file and its `.debug` file.
+        let expected = if entry.file_name().to_string_lossy().ends_with(".debug") {
+            0
+        } else {
+            growth
+        };
+        assert_eq!(
+            fs::metadata(&original).unwrap().len() + expected,
+            entry.metadata().unwrap().len(),
+            "{} did not grow by {expected} bytes when rewritten",
+            original.display()
+        );
+        fs::copy(entry.path(), &original).unwrap();
+    }
+}
+
+/// Asserts that a replay ended with the replayer's named divergence, an
+/// `ERROR HERMIT_REPLAY_DESYNC` line that names `call` and holds each of
+/// `details`, and with no panic.
+fn assert_named_replay_divergence(output: &Output, call: &str, details: &[&str]) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("panicked at"),
+        "the replay panicked instead of naming its divergence:\n{stderr}"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_INTERNAL_FAILURE_EXIT),
+        "a replay divergence exits with the internal-failure status:\n{stderr}"
+    );
+    let line = stderr
+        .lines()
+        .find(|line| line.starts_with("ERROR HERMIT_REPLAY_DESYNC "))
+        .unwrap_or_else(|| panic!("no ERROR HERMIT_REPLAY_DESYNC line:\n{stderr}"));
+    assert!(
+        line.contains(call),
+        "the divergence does not name {call}: {line}"
+    );
+    for detail in details {
+        assert!(
+            line.contains(detail),
+            "the divergence lacks {detail:?}: {line}"
+        );
+    }
+}
+
+/// A replay that ends with a named divergence removes the root it built
+/// inside the recording, as a replay that runs to the end does. Here the
+/// divergence is a path side effect replay cannot reproduce (`removal-error`).
+#[test]
+fn a_named_path_divergence_leaves_no_replay_root_in_the_recording() {
+    let _guard = hermit_record_lock();
+    let outside = tempfile::tempdir().expect("create the directory the replay root lacks");
+    let (output, data) =
+        replay_path_side_effect_in("removal-error", outside.path().as_os_str(), |_| {});
+    assert_named_replay_divergence(&output, "Rmdir(", &["observed=failed with", "ENOTEMPTY"]);
+    assert_divergence_class_line(&output);
+    assert_no_replay_root_left(data.path());
+}
+
+/// As above, for a divergence of `accept4`: the recording says the accept
+/// wrote the peer address's length through `addrlen`, where the replayed
+/// call passed none.
+#[test]
+fn a_named_accept4_divergence_leaves_no_replay_root_in_the_recording() {
+    let _guard = hermit_record_lock();
+    let (output, data) = replay_path_side_effect_in(
+        "accept-addrlen",
+        OsStr::new(PATH_SIDE_EFFECT_MARKER),
+        rewrite_recorded_accept_after_marker,
+    );
+    assert_named_replay_divergence(
+        &output,
+        "accept4",
+        &["recorded accept4 wrote addrlen, replay passed none"],
+    );
+    assert_divergence_class_line(&output);
+    assert_no_replay_root_left(data.path());
+}
+
+/// Asserts that a replay that ended with a named divergence still prints the
+/// failure class line it has always printed: that of a container child that
+/// exited 125.
+fn assert_divergence_class_line(output: &Output) {
+    const CLASS_LINE: &str =
+        "HERMIT_INTERNAL_FAILURE class=container-child-exit status=Exited(125)";
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.lines().any(|line| line == CLASS_LINE),
+        "the named divergence no longer ends with {CLASS_LINE:?}:\n{stderr}"
+    );
+}
+
+/// An `rmdir` that succeeded while recording but fails in replay, because a
+/// rename replay could not reproduce left the directory holding a file, is a
+/// named replay divergence, not a panic.
+#[test]
+fn replay_names_a_path_removal_it_cannot_reproduce() {
+    let _guard = hermit_record_lock();
+    let output = replay_path_side_effect("removal-error", None);
+    assert_named_replay_divergence(
+        &output,
+        "Rmdir(",
+        &["the recorded 0", "observed=failed with", "ENOTEMPTY"],
+    );
+}
+
+/// A `symlink` that succeeded while recording but fails in replay, because
+/// the name it creates still exists there, is a named replay divergence.
+#[test]
+fn replay_names_a_path_mutation_it_cannot_reproduce() {
+    let _guard = hermit_record_lock();
+    let output = replay_path_side_effect("mutation-error", None);
+    assert_named_replay_divergence(
+        &output,
+        "Symlink(",
+        &["the recorded 0", "observed=failed with", "EEXIST"],
+    );
+}
+
+/// A replayed `rmdir` whose live result differs from a recorded success is a
+/// named replay divergence. No real recording holds a success other than 0,
+/// so the test rewrites the recorded result.
+#[test]
+fn replay_names_a_path_removal_whose_result_differs() {
+    let _guard = hermit_record_lock();
+    let output = replay_path_side_effect("removal-value", Some(7));
+    assert_named_replay_divergence(
+        &output,
+        "Rmdir(",
+        &["the recorded 7", "observed=returned 0"],
+    );
+}
+
+/// The path mutation counterpart of the test above, through `chmod`.
+#[test]
+fn replay_names_a_path_mutation_whose_result_differs() {
+    let _guard = hermit_record_lock();
+    let output = replay_path_side_effect("mutation-value", Some(7));
+    assert_named_replay_divergence(
+        &output,
+        "Chmod(",
+        &["the recorded 7", "observed=returned 0"],
+    );
+}
+
+/// A `chown` whose live result differs from the recorded one is a named
+/// replay divergence, with no panic in Detcore, which hands the replayer the
+/// ownership change it emulates for the chown family.
+#[test]
+fn replay_names_a_chown_whose_result_differs() {
+    let _guard = hermit_record_lock();
+    let (output, _data) =
+        replay_path_side_effect_in("chown-value", OsStr::new(PATH_SIDE_EFFECT_MARKER), |rec| {
+            rewrite_first_success_after_marker(rec, 7)
+        });
+    assert_named_replay_divergence(
+        &output,
+        "Chown(",
+        &["the recorded 7", "observed=returned 0"],
+    );
+}
+
+/// A `utimensat` whose live result differs from the recorded one is a named
+/// replay divergence, with no panic in Detcore, which makes utime, utimes
+/// and utimensat as utimensat.
+#[test]
+fn replay_names_a_utimensat_whose_result_differs() {
+    let _guard = hermit_record_lock();
+    let (output, _data) = replay_path_side_effect_in(
+        "utimensat-value",
+        OsStr::new(PATH_SIDE_EFFECT_MARKER),
+        |rec| rewrite_first_success_after_marker(rec, 7),
+    );
+    assert_named_replay_divergence(
+        &output,
+        "Utimensat(",
+        &["the recorded 7", "observed=returned 0"],
+    );
+}
+
+/// A `mkdir` that succeeded while recording but fails in replay, because the
+/// name it creates still exists there, is a named replay divergence.
+#[test]
+fn replay_names_a_mkdir_it_cannot_reproduce() {
+    let _guard = hermit_record_lock();
+    let output = replay_path_side_effect("mkdir-error", None);
+    assert_named_replay_divergence(
+        &output,
+        "Mkdir(",
+        &["the recorded 0", "observed=failed with", "EEXIST"],
+    );
+}
+
+/// The `mkdirat` counterpart of the test above. EEXIST is outside the
+/// errors for which a replayed `mkdirat` stays virtual.
+#[test]
+fn replay_names_a_mkdirat_it_cannot_reproduce() {
+    let _guard = hermit_record_lock();
+    let output = replay_path_side_effect("mkdirat-error", None);
+    assert_named_replay_divergence(
+        &output,
+        "Mkdirat(",
+        &["the recorded 0", "observed=failed with", "EEXIST"],
+    );
+}
+
+/// A `mkdir` that recorded EEXIST for an existing directory, which replay
+/// cannot rebuild because its root holds a file at that name, is a named
+/// replay divergence.
+#[test]
+fn replay_names_an_existing_directory_it_cannot_rebuild() {
+    let _guard = hermit_record_lock();
+    let output = replay_path_side_effect("mkdir-existing-error", None);
+    assert_named_replay_divergence(
+        &output,
+        "Mkdir(",
+        &[
+            "the recorded existing directory",
+            "observed=could not rebuild it",
+        ],
+    );
+}
+
+/// A replayed `mkdir` whose live result differs from a recorded success is a
+/// named replay divergence. As for `rmdir`, the test rewrites the recorded
+/// result.
+#[test]
+fn replay_names_a_mkdir_whose_result_differs() {
+    let _guard = hermit_record_lock();
+    let output = replay_path_side_effect("mkdir-value", Some(7));
+    assert_named_replay_divergence(
+        &output,
+        "Mkdir(",
+        &["the recorded 7", "observed=returned 0"],
+    );
+}
+
+/// The `mkdirat` counterpart of the test above.
+#[test]
+fn replay_names_a_mkdirat_whose_result_differs() {
+    let _guard = hermit_record_lock();
+    let output = replay_path_side_effect("mkdirat-value", Some(7));
+    assert_named_replay_divergence(
+        &output,
+        "Mkdirat(",
+        &["the recorded 7", "observed=returned 0"],
+    );
+}
+
+/// A `setxattr` of an access control list that succeeded while recording
+/// but fails in replay, because the replay root holds a file where the
+/// recording held a directory, is a named replay divergence. The error
+/// depends on the filesystem (EACCES, or EOPNOTSUPP without access control
+/// lists), so the test does not name it.
+#[test]
+fn replay_names_an_xattr_change_it_cannot_reproduce() {
+    let _guard = hermit_record_lock();
+    let output = replay_path_side_effect("xattr-error", None);
+    assert_named_replay_divergence(
+        &output,
+        "Setxattr(",
+        &["the recorded 0", "observed=failed with"],
+    );
+}
+
+/// A `chdir` into a directory the replay root cannot rebuild, because it
+/// holds a file at that name, is a named replay divergence.
+#[test]
+fn replay_names_a_working_directory_it_cannot_rebuild() {
+    let _guard = hermit_record_lock();
+    let output = replay_path_side_effect("chdir-error", None);
+    assert_named_replay_divergence(
+        &output,
+        "Chdir(",
+        &["enters the recorded", "observed=could not rebuild it"],
+    );
+}
+
+/// A replayed `chdir` that enters another directory than the recording
+/// did, because the replay root holds a symlink where the recording held a
+/// directory, is a named replay divergence that names both directories.
+#[test]
+fn replay_names_a_working_directory_change_that_enters_another_directory() {
+    let _guard = hermit_record_lock();
+    let output = replay_path_side_effect("chdir-elsewhere", None);
+    assert_named_replay_divergence(
+        &output,
+        "Chdir(",
+        &[
+            "enters the recorded",
+            "/dir/s\"",
+            "observed=entered",
+            "/dir/t\"",
+        ],
+    );
+}
+
+/// A replayed `chdir` that cannot enter the directory it rebuilt, because
+/// the replay root holds it without search permission where the recording
+/// held a searchable one, is a named replay divergence.
+///
+/// The guest is the root of the container's user namespace, so it first
+/// drops CAP_DAC_OVERRIDE and CAP_DAC_READ_SEARCH with `capset`. The test
+/// depends on replay passing `capset` through to the kernel, as it does for
+/// every call it has no handler for; if replay ever handles `capset`
+/// deterministically, this guest has to change.
+#[test]
+fn replay_names_a_working_directory_it_cannot_enter() {
+    let _guard = hermit_record_lock();
+    let output = replay_path_side_effect("chdir-denied", None);
+    assert_named_replay_divergence(
+        &output,
+        "Chdir(",
+        &[
+            "enters the recorded",
+            "observed=chdir failed with",
+            "EACCES",
+        ],
+    );
+}
+
+/// A non-blocking `flock` that succeeded while recording but fails in
+/// replay, because the replay root still holds the locked file where the
+/// recording made a new one, is a named replay divergence.
+#[test]
+fn replay_names_a_flock_it_cannot_reproduce() {
+    let _guard = hermit_record_lock();
+    let output = replay_path_side_effect("flock-error", None);
+    assert_named_replay_divergence(
+        &output,
+        "Flock(",
+        &[
+            "the recorded result, which returned 0",
+            "observed=failed with",
+            "EAGAIN",
+        ],
+    );
+}
+
+/// A replayed `lseek` that returns another offset than the recording did,
+/// because the replay root holds a shorter file, is a named replay
+/// divergence.
+#[test]
+fn replay_names_a_descriptor_position_whose_result_differs() {
+    let _guard = hermit_record_lock();
+    let output = replay_path_side_effect("lseek-offset", None);
+    assert_named_replay_divergence(
+        &output,
+        "Lseek(",
+        &["the recorded 5", "observed=returned 0"],
+    );
+}
+
+/// A replayed `lseek` that fails where the recording's succeeded, because
+/// the replay root holds a shorter file, is a named replay divergence.
+#[test]
+fn replay_names_a_descriptor_position_it_cannot_reproduce() {
+    let _guard = hermit_record_lock();
+    let output = replay_path_side_effect("lseek-error", None);
+    assert_named_replay_divergence(
+        &output,
+        "Lseek(",
+        &["the recorded 2", "observed=failed with", "EINVAL"],
+    );
+}
+
+/// A replayed `dup2` whose live result differs from the recorded one is a
+/// named replay divergence. The test rewrites the recorded result of
+/// `dup2(1, 0)`.
+#[test]
+fn replay_names_a_dup2_whose_result_differs() {
+    let _guard = hermit_record_lock();
+    let output = replay_path_side_effect("dup2-value", Some(7));
+    assert_named_replay_divergence(
+        &output,
+        "Dup2(",
+        &[
+            "the recorded result, which returned 7",
+            "observed=returned 0",
+        ],
+    );
+}
+
+/// A replayed descriptor-table side effect whose live result differs from
+/// the recorded one is a named replay divergence. `fcntl(F_SETFD)` stands
+/// for every call that replay reapplies through the same path (the dup
+/// family, `socket`, `pidfd_open`, `setsockopt`). The test rewrites the
+/// recorded result.
+#[test]
+fn replay_names_a_descriptor_table_side_effect_whose_result_differs() {
+    let _guard = hermit_record_lock();
+    let output = replay_path_side_effect("setfd-value", Some(7));
+    assert_named_replay_divergence(
+        &output,
+        "Fcntl(",
+        &[
+            "the recorded result, which returned 7",
+            "observed=returned 0",
+        ],
+    );
+}
+
+/// A replayed `shutdown` of a live socket whose result differs from the
+/// recorded one is a named replay divergence. The test rewrites the
+/// recorded result.
+#[test]
+fn replay_names_a_shutdown_whose_result_differs() {
+    let _guard = hermit_record_lock();
+    let output = replay_path_side_effect("shutdown-value", Some(7));
+    assert_named_replay_divergence(
+        &output,
+        "Shutdown(",
+        &[
+            "the recorded result, which returned 7",
+            "observed=returned 0",
+        ],
+    );
+}
+
+/// The `pidfd_getfd` counterpart of the test above.
+#[test]
+fn replay_names_a_pidfd_getfd_whose_result_differs() {
+    let _guard = hermit_record_lock();
+    let output = replay_path_side_effect("pidfd-getfd-value", Some(7));
+    assert_named_replay_divergence(
+        &output,
+        "pidfd_getfd",
+        &[
+            "the recorded result, which returned 7",
+            "observed=returned 0",
+        ],
+    );
+}
+
+/// The `close_range` counterpart of the test above.
+#[test]
+fn replay_names_a_close_range_whose_result_differs() {
+    let _guard = hermit_record_lock();
+    let output = replay_path_side_effect("close-range-value", Some(7));
+    assert_named_replay_divergence(
+        &output,
+        "close_range",
+        &[
+            "the recorded result, which returned 7",
+            "observed=returned 0",
+        ],
+    );
+}
+
+/// Sends `fd` with one byte over SCM_RIGHTS on `stream`.
+fn send_descriptor(stream: &std::os::unix::net::UnixStream, fd: libc::c_int) {
+    use std::os::fd::AsRawFd;
+
+    let byte = [0u8; 1];
+    let mut iov = libc::iovec {
+        iov_base: byte.as_ptr() as *mut libc::c_void,
+        iov_len: byte.len(),
+    };
+    let size = std::mem::size_of::<libc::c_int>() as u32;
+    // SAFETY: CMSG_SPACE only computes a length.
+    let space = unsafe { libc::CMSG_SPACE(size) } as usize;
+    let mut control = vec![0u8; space];
+    // SAFETY: an all-zero msghdr is a valid empty message.
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_iov = &mut iov;
+    message.msg_iovlen = 1;
+    message.msg_control = control.as_mut_ptr().cast();
+    message.msg_controllen = space as _;
+    // SAFETY: the control buffer holds CMSG_SPACE(size) bytes, so the first
+    // header and its data fit in it.
+    unsafe {
+        let header = libc::CMSG_FIRSTHDR(&message);
+        (*header).cmsg_level = libc::SOL_SOCKET;
+        (*header).cmsg_type = libc::SCM_RIGHTS;
+        (*header).cmsg_len = libc::CMSG_LEN(size) as _;
+        std::ptr::copy_nonoverlapping(
+            (&fd as *const libc::c_int).cast::<u8>(),
+            libc::CMSG_DATA(header),
+            size as usize,
+        );
+    }
+    // SAFETY: the message points at buffers that live for the whole call.
+    let sent = unsafe { libc::sendmsg(stream.as_raw_fd(), &message, 0) };
+    assert_eq!(
+        sent,
+        1,
+        "send the descriptor: {}",
+        std::io::Error::last_os_error()
+    );
+}
+
+/// A replayed `epoll_wait` that replay reissues in the kernel and that finds
+/// another number of ready descriptors than the recording did is a named
+/// replay divergence. The guest receives an eventfd with a count of 0 from a
+/// sender outside the guest, so nothing is ready while recording; replay
+/// holds the received descriptor as a readable placeholder eventfd. A
+/// socketpair inside the guest does not reach this: replay keeps it live,
+/// and its SCM_RIGHTS message carries the real eventfd.
+///
+/// The recording is valid and untouched, so this test pins a limitation of
+/// replay, not a difference the guest can observe. Replay reissues the wait
+/// in the kernel over a placeholder whose count (`RECEIVED_STAND_IN_COUNT`)
+/// is nonzero, while the guest itself would see only the recorded events.
+/// If replay stops reissuing waits over received placeholders, this test
+/// turns red and needs another way to plant the divergence.
+#[test]
+fn replay_names_an_epoll_wait_it_cannot_reproduce() {
+    use std::os::fd::AsRawFd;
+    use std::os::fd::FromRawFd;
+
+    let _guard = hermit_record_lock();
+    let sockets = tempfile::tempdir().expect("create the sender's socket directory");
+    let path = sockets.path().join("sender");
+    let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind the sender");
+    let sender = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept the guest");
+        // SAFETY: eventfd takes no pointers.
+        let counter = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        assert!(counter >= 0, "eventfd: {}", std::io::Error::last_os_error());
+        // SAFETY: counter is a new descriptor that nothing else owns.
+        let counter = unsafe { std::os::fd::OwnedFd::from_raw_fd(counter) };
+        send_descriptor(&stream, counter.as_raw_fd());
+    });
+    let output = replay_path_side_effect_with("epoll-external", path.as_os_str(), None);
+    // The recording connected (a recording that never connected fails inside
+    // replay_path_side_effect_with, before this line), so the sender has
+    // accepted and its listener is closed: this connection fails, which is
+    // expected. Whatever it opens stays open until the sender is done.
+    let release = std::os::unix::net::UnixStream::connect(&path);
+    sender.join().expect("the sender thread");
+    drop(release);
+    assert_named_replay_divergence(
+        &output,
+        "epoll_wait",
+        &[
+            "the recorded result, which returned 0",
+            "observed=returned 1",
+        ],
+    );
+}
+
+/// A replayed `fchmod` of a directory in the replay root whose live result
+/// differs from a recorded success is a named replay divergence. The test
+/// rewrites the recorded result, as for `chmod`.
+#[test]
+fn replay_names_a_descriptor_metadata_change_whose_result_differs() {
+    let _guard = hermit_record_lock();
+    let output = replay_path_side_effect("fchmod-value", Some(7));
+    assert_named_replay_divergence(
+        &output,
+        "Fchmod(",
+        &["the recorded 7", "observed=returned 0"],
+    );
+}
+
 #[test]
 fn record_writable_filesystem_side_effects() {
     let _guard = hermit_record_lock();
@@ -3111,7 +4528,7 @@ fn record_mkfifo_in_replay_tmp() {
         &[
             OsStr::new("-c"),
             OsStr::new(
-                "set -euo pipefail; fifo=\"$1\"; rm -f \"$fifo\"; mkfifo \"$fifo\"; stat -c '%F' \"$fifo\"; rm -f \"$fifo\"",
+                "set -euo pipefail; fifo=\"$1\"; rm -f \"$fifo\"; mkfifo \"$fifo\"; stat -c '%F' \"$fifo\"; test -p \"$fifo\"; rm -f \"$fifo\"",
             ),
             OsStr::new("mkfifo-in-replay-tmp"),
             fifo.as_os_str(),
@@ -6119,6 +7536,153 @@ fn record_forked_child_writes_into_a_redirected_stdout_pipe() {
     );
 }
 
+/// Confinement and stdout in both output modes (6805): a guest
+/// that writes a regular file and reads it back prints the same
+/// in record and in replay under either policy, and neither
+/// replay leaves the file in the host working directory, because
+/// the replay root is disposable in both modes. This test cannot
+/// by itself tell the modes apart — the root is deleted before
+/// its contents could be listed — and does not claim to: the mode
+/// distinction is witnessed by the flock injection counts in
+/// flock_exclusion.rs (0 by default, every mirror with the flag).
+#[test]
+fn replay_output_policies_keep_writes_inside_the_disposable_root() {
+    let _guard = hermit_record_lock();
+    let data_dir = tempfile::tempdir().expect("failed to create recording directory");
+    let work = tempfile::tempdir().expect("failed to create guest working directory");
+    let output_path = work.path().join("out.txt");
+    let run = |subcommand: &[&str], what: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hermit"));
+        command
+            .arg("--log=debug")
+            .args(subcommand)
+            .arg("--data-dir")
+            .arg(data_dir.path())
+            .current_dir(work.path());
+        if subcommand[0] == "record" {
+            command
+                .arg("--")
+                .arg("/bin/sh")
+                .arg("-c")
+                .arg("printf hello > out.txt; cat out.txt");
+        }
+        command_output(command, what)
+    };
+    let recorded = run(&["record", "--strict"], "record write-output-files guest");
+    assert_eq!(String::from_utf8_lossy(&recorded.stdout), "hello");
+    assert_eq!(fs::read_to_string(&output_path).unwrap(), "hello");
+
+    fs::remove_file(&output_path).unwrap();
+    let replayed = run(&["replay", "--autopilot"], "replay default");
+    // The witness needs the debug log; rerun both modes with it below.
+    assert_eq!(replayed.stdout, recorded.stdout);
+    assert!(
+        !output_path.exists(),
+        "default replay materialized the guest's output file"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&replayed.stderr)
+            .matches("reapplied replay-root regular-file write")
+            .count(),
+        0,
+        "default replay applied a replay-root write"
+    );
+
+    let replayed = run(
+        &["replay", "--autopilot", "--write-output-files"],
+        "replay with output files",
+    );
+    assert_eq!(replayed.stdout, recorded.stdout);
+    assert!(
+        !output_path.exists(),
+        "flag-on replay wrote outside its disposable root"
+    );
+    assert!(
+        String::from_utf8_lossy(&replayed.stderr)
+            .matches("reapplied replay-root regular-file write")
+            .count()
+            >= 1,
+        "flag-on replay applied no replay-root write"
+    );
+}
+
+/// Placeholder pins die with their thread groups (6805 round 3):
+/// under a 256-descriptor soft limit, a guest that spawns more
+/// short-lived processes than that — each inheriting the parent's
+/// opened regular file and opening another, then exiting without
+/// closing either — must still record and replay. If binding
+/// rows or their pins outlived the exiting processes, the replay
+/// would exhaust the tracer's own descriptor limit and refuse.
+#[test]
+fn replay_releases_placeholder_pins_when_processes_exit() {
+    let _guard = hermit_record_lock();
+    let data_dir = tempfile::tempdir().expect("failed to create recording directory");
+    let work = tempfile::tempdir().expect("failed to create guest working directory");
+    // Explicit line strings: a Rust backslash-newline continuation
+    // would strip the Python indentation it is meant to preserve.
+    let script = concat!(
+        "import os, sys\n",
+        "held = os.open('held.txt', os.O_RDWR | os.O_CREAT, 0o600)\n",
+        "os.write(held, b'held')\n",
+        "for i in range(300):\n",
+        "    pid = os.fork()\n",
+        "    if pid == 0:\n",
+        "        try:\n",
+        "            extra = os.open('held.txt', os.O_RDONLY)\n",
+        "        except OSError:\n",
+        "            os._exit(2)\n",
+        "        os._exit(0)\n",
+        "    status = os.waitpid(pid, 0)[1]\n",
+        "    if os.waitstatus_to_exitcode(status) != 0:\n",
+        "        sys.exit(3)\n",
+        "os.lseek(held, 0, 0)\n",
+        "print('survived', os.read(held, 4).decode(), flush=True)\n",
+    );
+    let run = |subcommand: &[&str], what: &str| {
+        let mut command = Command::new("timeout");
+        command
+            .args(["--kill-after=5s", "60s"])
+            .arg(env!("CARGO_BIN_EXE_hermit"))
+            .arg("--log=off")
+            .args(subcommand.iter().copied())
+            .arg("--data-dir")
+            .arg(data_dir.path())
+            .current_dir(work.path());
+        if subcommand[0] == "record" {
+            command.args(["--", "python3", "-c", script]);
+        }
+        command_output(command, what)
+    };
+    // The limit that matters is the replaying tracer's own, so
+    // the replay half below runs hermit itself under ulimit -n.
+    let recorded = run(
+        &["record", "start", "--record-timeout=30"],
+        "record nofile guest",
+    );
+    assert!(
+        String::from_utf8_lossy(&recorded.stdout).contains("survived held"),
+        "recording failed: {}",
+        String::from_utf8_lossy(&recorded.stderr)
+    );
+    let mut command = Command::new("timeout");
+    command
+        .args(["--kill-after=5s", "60s"])
+        .arg("/bin/sh")
+        .arg("-c")
+        .arg(format!(
+            "ulimit -n 256; exec {} --log=off replay --autopilot --data-dir={}",
+            env!("CARGO_BIN_EXE_hermit"),
+            data_dir.path().display()
+        ))
+        .current_dir(work.path());
+    let replayed = command_output(command, "replay nofile guest");
+    assert!(
+        String::from_utf8_lossy(&replayed.stdout).contains("survived held"),
+        "replay under NOFILE 256 failed: {}",
+        String::from_utf8_lossy(&replayed.stderr)
+    );
+}
+
 /// Records, then replays, the guest with a regular-file stdout that the test
 /// opened, and writes `TAIL` through the test's own copy of that description
 /// after each run, so the file shows where the run left the description's
@@ -7355,7 +8919,7 @@ fn shared_mapping_replay_refuses_metadata_retagged_as_0x199() {
     let mut metadata: serde_json::Value =
         serde_json::from_slice(&fs::read(&metadata_path).expect("read metadata"))
             .expect("parse metadata");
-    assert_eq!(metadata["version"], 0x1aa, "RECORD_VERSION moved");
+    assert_eq!(metadata["version"], 0x1bc, "RECORD_VERSION moved");
     metadata["version"] = serde_json::json!(0x199);
     // Drop the current recorder's CPU profile fields, so the era check does not fire first.
     if let Some(document) = metadata.as_object_mut() {
@@ -7977,8 +9541,16 @@ fn record_replay_shares_a_file_a_child_in_a_new_pid_namespace_maps_again() {
 #[test]
 fn record_replay_refuses_to_make_a_read_only_shared_mapping_writable() {
     let _guard = hermit_record_lock();
-    let failures = shared_mappings_failures(
-        "read-only-mprotect",
+    // The mode makes its file in a work directory of this test's own, so
+    // concurrent copies of this test (a stress run starts several at once)
+    // never share it; the recorded arguments carry the path to replay.
+    let work = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("failed to create the shared-mapping work directory");
+    let directory = work.path().to_str().expect("work directory path is UTF-8");
+    let failures = record_replay_output_failures(
+        "shared-mappings-read-only-mprotect",
+        &workload("c_record_replay_shared_mappings").path,
+        &["read-only-mprotect", directory],
         "read-only-mprotect: read-only descriptor: EACCES\n\
          read-only-mprotect: read-write descriptor: made writable, sees contents\n",
     );
@@ -7991,13 +9563,170 @@ fn record_replay_refuses_to_make_a_read_only_shared_mapping_writable() {
 #[test]
 fn record_replay_preserves_read_only_shared_pages_after_truncate_and_advice() {
     let _guard = hermit_record_lock();
-    let failures = shared_mappings_failures(
-        "read-only-truncate-advice",
+    // The mode makes its file in a work directory of this test's own, so
+    // concurrent copies of this test (a stress run starts several at once)
+    // never share it; the recorded arguments carry the path to replay.
+    let work = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("failed to create the shared-mapping work directory");
+    let directory = work.path().to_str().expect("work directory path is UTF-8");
+    let failures = record_replay_output_failures(
+        "shared-mappings-read-only-truncate-advice",
+        &workload("c_record_replay_shared_mappings").path,
+        &["read-only-truncate-advice", directory],
         "read-only-truncate-advice: before advice: zero\n\
          read-only-truncate-advice: after advice: zero\n\
          read-only-truncate-advice: mprotect: EACCES\n",
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Shared coherence is per recorded file, not per descriptor
+/// (6805 Astra B1/B2): a pwrite through a second independent open
+/// reaches the first open's shared view under the rr-like default,
+/// and closing that open and opening another file — whose replay
+/// placeholder may recycle the freed eventfd id — does not write
+/// into the first file.
+#[test]
+fn record_replay_shares_pages_across_independent_opens() {
+    let _guard = hermit_record_lock();
+    let failures = shared_mappings_failures(
+        "independent-open",
+        "independent-open: view sees after!\n\
+         independent-open: after sibling close view sees sibcls\n\
+         independent-open: after copied close view sees cpycls\n\
+         independent-open: dup alias view sees dupdup\n\
+         independent-open: after fork close view sees forked\n\
+         independent-open: after realloc view sees forked\n",
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A `pidfd_getfd` result aliases the same open file
+/// description: closing the source must not drop replay's
+/// placeholder association while the imported alias lives.
+#[test]
+fn record_replay_shares_pages_through_a_pidfd_alias() {
+    let _guard = hermit_record_lock();
+    let failures = shared_mappings_failures(
+        "pidfd-alias",
+        "pidfd-alias: view sees pidfd!\n\
+         pidfd-alias: alias mapping sees pidfd!\n",
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// An F_SETFD-cleared descriptor survives exec with its replay
+/// placeholder description, so a mapping made through it in the
+/// new image shares pages with an independent open.
+#[test]
+fn record_replay_shares_pages_through_an_exec_survivor() {
+    let _guard = hermit_record_lock();
+    let failures = shared_mappings_failures(
+        "exec-survivor",
+        "exec-survivor: new mapping sees before\n\
+         exec-survivor: survivor write sees after!\n\
+         exec-survivor: view then sees second\n",
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// After a non-leader exec, the survivor runs under the leader
+/// TID with the transferred ThreadState: its first virtual
+/// regular-file open must find a descriptor table and share
+/// pages normally.
+#[test]
+fn record_replay_shares_pages_after_a_nonleader_exec() {
+    let _guard = hermit_record_lock();
+    let failures = shared_mappings_failures("nonleader-exec", "nonleader-exec: view sees after!\n");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn captured_mapped_failures(mode: &str) -> Vec<String> {
+    let data_dir = tempfile::tempdir().expect("failed to create Hermit recording directory");
+    let program = &workload("c_record_replay_shared_mappings").path;
+    let expected = format!("{mode}: view zero endpoint zero");
+    let mut failures = Vec::new();
+    for (phase, subcommand) in [
+        (
+            "record",
+            ["record", "start", "--record-timeout=30"].as_slice(),
+        ),
+        ("replay", ["replay", "--autopilot"].as_slice()),
+    ] {
+        let stdout_file =
+            tempfile::NamedTempFile::new().expect("failed to create regular captured stdout");
+        let stdout = stdout_file
+            .as_file()
+            .try_clone()
+            .expect("failed to clone regular captured stdout");
+        let mut command = Command::new("timeout");
+        command
+            .args(["--kill-after=5s", "45s"])
+            .arg(env!("CARGO_BIN_EXE_hermit"))
+            .arg("--log=off")
+            .args(subcommand.iter().copied())
+            .arg("--data-dir")
+            .arg(data_dir.path())
+            .stdout(Stdio::from(stdout));
+        if phase == "record" {
+            command.arg("--").arg(program).arg(mode);
+        }
+        let output = command_output(command, &format!("{mode} {phase}"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !stderr.contains(&expected) {
+            failures.push(format!(
+                "{mode} {phase}: expected stderr line {expected:?}\nstderr:\n{stderr}"
+            ));
+        }
+        let endpoint = fs::read(stdout_file.path()).expect("read regular captured stdout");
+        if endpoint.len() < 4096 || endpoint.iter().any(|byte| *byte != 0) {
+            failures.push(format!(
+                "{mode} {phase}: captured endpoint is not one zero page ({} bytes)",
+                endpoint.len()
+            ));
+        }
+        if phase == "record" && !failures.is_empty() {
+            break;
+        }
+    }
+    failures
+}
+
+/// A fallocate punch through a captured-output alias reaches
+/// both the captured endpoint and the shared backing.
+#[test]
+fn record_replay_punches_a_captured_mapped_file() {
+    let _guard = hermit_record_lock();
+    let failures = captured_mapped_failures("captured-fallocate");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// An ftruncate through a captured-output alias likewise
+/// reaches both destinations independently.
+#[test]
+fn record_replay_truncates_a_captured_mapped_file() {
+    let _guard = hermit_record_lock();
+    let failures = captured_mapped_failures("captured-ftruncate");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Pathname truncate follows its final symlink, reaches the
+/// mapped target's backing, and records with a full guest
+/// descriptor table (its identity probe allocates no fd).
+#[test]
+fn record_replay_truncates_through_a_symlink_with_a_full_table() {
+    let _guard = hermit_record_lock();
+    // A real launch limit, not only the guest's virtual one:
+    // Detcore virtualizes RLIMIT_NOFILE, so the guest lowering
+    // its own limit cannot make its real table full. The C
+    // workload keeps its EMFILE, symlink and mapped-zero checks
+    // (its exit status is the verdict under strict verification).
+    record_replay_command_at_descriptor_limit(
+        "truncate through a symlink with a full table",
+        &workload("c_record_replay_shared_mappings").path,
+        &[OsStr::new("truncate-symlink-full")],
+        &[],
+    );
 }
 
 /// A guest that chroots into a directory below the replay root and maps the
@@ -8061,6 +9790,12 @@ fn install_acct_refusing_filter() -> std::io::Result<()> {
             k: libc::SECCOMP_RET_ALLOW,
         },
     ];
+    install_seccomp_filter(&filter)
+}
+
+/// Installs `filter` as a seccomp filter of the calling process, with
+/// `no_new_privs`; async-signal-safe, for `pre_exec`.
+fn install_seccomp_filter(filter: &[libc::sock_filter]) -> std::io::Result<()> {
     let program = libc::sock_fprog {
         len: filter.len() as u16,
         filter: filter.as_ptr().cast_mut(),
@@ -8351,8 +10086,8 @@ const ACCEPT_SLOT_REFUSAL: &str = "replay refused: an accepted connection's \
 /// slot that open recorded. Both refuse with the same named message. The test
 /// requires the recording to succeed, the replays to agree, and every replay
 /// to end, on its own evidence, with either the recorded output or that
-/// refusal. Any other descriptor-slot divergence panics with a different
-/// message and fails it, though it exits with the refusal's status.
+/// refusal. Any other descriptor-slot divergence ends with a different
+/// message and fails it.
 #[test]
 #[ignore = "CPU budget exceeded under the host's per-open security hook (system CPU); re-enable once Hermit's descriptor cache cuts its file opens"]
 fn replays_of_a_threaded_tcp_accept_recording_agree() {
@@ -8418,16 +10153,23 @@ fn assert_threaded_accept_replays_agree(guest_args: &[&str]) {
         disagreeing.len(),
         disagreeing.join("\n"),
     );
-    // Each replay must show its own outcome. Replay refuses by panicking with the named
-    // message, at either point, so a replay that panicked for another reason exits with
-    // the same status, and its empty stdout agrees with a refusal's.
+    // Each replay must show its own outcome. The refusal must name the
+    // accepted slot and exit as a policy refusal without poisoning cleanup.
+    let is_accept_slot_refusal = |status: Option<i32>, stderr: &str| {
+        status == Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT)
+            && stderr.contains(ACCEPT_SLOT_REFUSAL)
+            && stderr.contains("HERMIT_POLICY_REFUSAL class=policy-refusal")
+            && !stderr.contains("panicked")
+            && !stderr.contains("HERMIT_INTERNAL_FAILURE")
+            && !stderr.contains("cleanup remains unconfirmed")
+            && !stderr.contains("Poisoned")
+    };
     let unexplained: Vec<String> = outcomes
         .iter()
         .enumerate()
         .filter(|(_, (status, stdout, stderr))| {
             let finished = *status == Some(0) && *stdout == recorded_stdout;
-            let refused = *status == Some(HERMIT_INTERNAL_FAILURE_EXIT)
-                && stderr.contains(ACCEPT_SLOT_REFUSAL);
+            let refused = is_accept_slot_refusal(*status, stderr);
             !(finished || refused)
         })
         .map(|(index, (status, stdout, stderr))| {
@@ -8442,8 +10184,7 @@ fn assert_threaded_accept_replays_agree(guest_args: &[&str]) {
         unexplained.join("\n"),
     );
     let finished = *first_status == Some(0) && *first_stdout == recorded_stdout;
-    let refused = *first_status == Some(HERMIT_INTERNAL_FAILURE_EXIT)
-        && outcomes[0].2.contains(ACCEPT_SLOT_REFUSAL);
+    let refused = is_accept_slot_refusal(*first_status, &outcomes[0].2);
     assert!(
         finished || refused,
         "every replay exited {first_status:?}, which is neither the recorded output nor the \
@@ -8454,6 +10195,254 @@ fn assert_threaded_accept_replays_agree(guest_args: &[&str]) {
         "all {REPLAYS} replays {}",
         if finished { "finished" } else { "refused" }
     );
+}
+
+/// Rewrites the first successful recorded accept's descriptor in
+/// `recording`'s root event stream by `offset`, so replay cannot place
+/// its stand-in in the recorded slot. Mirrors
+/// `rewrite_recorded_mmap_address`; a descriptor has a fixed width, so
+/// the stream keeps its size.
+fn rewrite_first_recorded_accept_descriptor(recording: &Path, offset: i32) {
+    use hermit_record_format::event::SyscallEvent;
+    use hermit_record_format::event_stream::EventReader;
+    use hermit_record_format::event_stream::EventStreamId;
+    use hermit_record_format::event_stream::EventWriter;
+
+    let root = EventStreamId::root();
+    let mut reader = EventReader::open(recording, &root).expect("open the root event stream");
+    let mut events = Vec::new();
+    while let Ok(event) = reader.next_event() {
+        events.push(event);
+    }
+    let mut debug_events = Vec::new();
+    while let Ok(event) = reader.next_debug_event() {
+        debug_events.push(event);
+    }
+    drop(reader);
+    let mut rewritten = 0;
+    for event in &mut events {
+        if rewritten == 0
+            && let Ok(SyscallEvent::Accept(accept)) = &mut event.event
+            && let Ok(fd) = &mut accept.result
+        {
+            *fd += offset;
+            rewritten += 1;
+        }
+    }
+    assert_eq!(rewritten, 1, "successful accept events rewritten");
+
+    let scratch = tempfile::tempdir().expect("create the rewritten stream's directory");
+    let mut writer = EventWriter::create(scratch.path(), &root).expect("create the stream");
+    for event in events {
+        writer.push_event(event).expect("write an event");
+    }
+    for event in debug_events {
+        writer.push_debug_event(event).expect("write a debug event");
+    }
+    writer.finish().expect("finish the rewritten stream");
+    for entry in fs::read_dir(scratch.path().join("thread")).unwrap() {
+        let entry = entry.unwrap();
+        let original = recording.join("thread").join(entry.file_name());
+        assert_eq!(
+            fs::metadata(&original).unwrap().len(),
+            entry.metadata().unwrap().len(),
+            "{} changed size when rewritten",
+            original.display()
+        );
+        fs::copy(entry.path(), &original).unwrap();
+    }
+}
+
+/// #566: a recording whose accepted connection's descriptor cannot be
+/// the lowest free slot at replay is refused by name — exit 122 with
+/// the policy-refusal class line and confirmed cleanup — never a
+/// panic. Deterministic: the recorded descriptor is rewritten, so no
+/// host timing decides the outcome. At base this replay panicked in
+/// the replayer and exited 125 as container-child-panic.
+#[test]
+fn replay_refuses_a_rewritten_accept_descriptor_by_name() {
+    let _guard = hermit_record_lock();
+    let data_dir = tempfile::tempdir().expect("failed to create Hermit recording directory");
+    let mut record = Command::new("timeout");
+    record
+        .args(["--kill-after=5s", "45s"])
+        .arg(env!("CARGO_BIN_EXE_hermit"))
+        .args(["--log=off", "record", "start", "--record-timeout=30"])
+        .arg(format!("--data-dir={}", data_dir.path().display()))
+        .arg("--")
+        .arg(&workload("c_record_replay_tcp_accept").path);
+    let recorded = command_output(record, "recording of the tcp accept workload");
+    let recorded_stdout = String::from_utf8_lossy(&recorded.stdout).into_owned();
+    assert!(
+        recorded_stdout.contains("server accept:"),
+        "recording did not accept: {recorded_stdout}"
+    );
+    let recording_id = fs::read_to_string(data_dir.path().join("last")).expect("recording ID");
+    rewrite_first_recorded_accept_descriptor(&data_dir.path().join(recording_id.trim()), 16);
+
+    let mut replay = Command::new("timeout");
+    replay
+        .args(["--kill-after=5s", "45s"])
+        .arg(env!("CARGO_BIN_EXE_hermit"))
+        .args(["--log=off", "replay", "--autopilot"])
+        .arg(format!("--data-dir={}", data_dir.path().display()));
+    let output = hermit_test::hermit_output(&format!("{replay:?}"), &mut replay);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(
+        output.status.code(),
+        Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT),
+        "rewritten accept replay must refuse with 122:\n{stderr}"
+    );
+    assert!(stderr.contains(ACCEPT_SLOT_REFUSAL), "{stderr}");
+    assert!(
+        stderr.contains("HERMIT_POLICY_REFUSAL class=policy-refusal"),
+        "{stderr}"
+    );
+    for marker in [
+        "panicked",
+        "HERMIT_INTERNAL_FAILURE",
+        "cleanup remains unconfirmed",
+        "Poisoned",
+    ] {
+        assert!(!stderr.contains(marker), "found {marker} in:\n{stderr}");
+    }
+}
+
+/// Rewrites the first successful recorded open after the first
+/// successful recorded accept in `recording`'s root event stream to the
+/// accepted descriptor's slot. At replay that slot holds the accepted
+/// connection's stand-in when the open runs, forcing the open-route
+/// refusal deterministically. Descriptor results have fixed widths, so
+/// the stream keeps its size. The recorder emits only `OpenV2`; the
+/// legacy `Open` form stays in the format so older streams decode, and
+/// matching it here would rewrite nothing in a fresh recording.
+fn rewrite_first_open_after_accept(recording: &Path) {
+    use hermit_record_format::event::SyscallEvent;
+    use hermit_record_format::event_stream::EventReader;
+    use hermit_record_format::event_stream::EventStreamId;
+    use hermit_record_format::event_stream::EventWriter;
+
+    let root = EventStreamId::root();
+    let mut reader = EventReader::open(recording, &root).expect("open the root event stream");
+    let mut events = Vec::new();
+    while let Ok(event) = reader.next_event() {
+        events.push(event);
+    }
+    let mut debug_events = Vec::new();
+    while let Ok(event) = reader.next_debug_event() {
+        debug_events.push(event);
+    }
+    drop(reader);
+    let mut accepted: Option<i32> = None;
+    let mut rewritten = 0;
+    for event in &mut events {
+        match &mut event.event {
+            Ok(SyscallEvent::Accept(accept)) if accepted.is_none() => {
+                if let Ok(fd) = accept.result {
+                    accepted = Some(fd);
+                }
+            }
+            Ok(SyscallEvent::OpenV2(open)) if rewritten == 0 => {
+                if let (Some(conn), Ok(fd)) = (accepted, &mut open.result) {
+                    assert_ne!(
+                        *fd,
+                        i64::from(conn),
+                        "recorded open already uses the accept slot"
+                    );
+                    *fd = i64::from(conn);
+                    rewritten += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        rewritten, 1,
+        "successful open events after an accept rewritten"
+    );
+
+    let scratch = tempfile::tempdir().expect("create the rewritten stream's directory");
+    let mut writer = EventWriter::create(scratch.path(), &root).expect("create the stream");
+    for event in events {
+        writer.push_event(event).expect("write an event");
+    }
+    for event in debug_events {
+        writer.push_debug_event(event).expect("write a debug event");
+    }
+    writer.finish().expect("finish the rewritten stream");
+    for entry in fs::read_dir(scratch.path().join("thread")).unwrap() {
+        let entry = entry.unwrap();
+        let original = recording.join("thread").join(entry.file_name());
+        assert_eq!(
+            fs::metadata(&original).unwrap().len(),
+            entry.metadata().unwrap().len(),
+            "{} changed size when rewritten",
+            original.display()
+        );
+        fs::copy(entry.path(), &original).unwrap();
+    }
+}
+
+/// #566 open route: the guest opens /dev/null in the accepting thread
+/// while the accepted descriptor is still open (`open-after-accept`
+/// mode). Rewriting that recorded open onto the accepted descriptor's
+/// slot forces the open-route refusal through Detcore's ordinary-open
+/// forward deterministically: replay must exit 122 with the
+/// held-by-stand-in form of the named refusal, never panic. At base
+/// the replayer panicked; on the first version Detcore unwrapped the
+/// tool error; both exited 125 as container-child-panic.
+#[test]
+fn replay_refuses_a_rewritten_open_descriptor_by_name() {
+    let _guard = hermit_record_lock();
+    let data_dir = tempfile::tempdir().expect("failed to create Hermit recording directory");
+    let mut record = Command::new("timeout");
+    record
+        .args(["--kill-after=5s", "45s"])
+        .arg(env!("CARGO_BIN_EXE_hermit"))
+        .args(["--log=off", "record", "start", "--record-timeout=30"])
+        .arg(format!("--data-dir={}", data_dir.path().display()))
+        .arg("--")
+        .arg(&workload("c_record_replay_tcp_accept").path)
+        .arg("open-after-accept");
+    let recorded = command_output(record, "recording of the open-after-accept workload");
+    let recorded_stdout = String::from_utf8_lossy(&recorded.stdout).into_owned();
+    assert!(
+        recorded_stdout.contains("server open-after-accept:"),
+        "recording did not open after accept: {recorded_stdout}"
+    );
+    let recording_id = fs::read_to_string(data_dir.path().join("last")).expect("recording ID");
+    rewrite_first_open_after_accept(&data_dir.path().join(recording_id.trim()));
+
+    let mut replay = Command::new("timeout");
+    replay
+        .args(["--kill-after=5s", "45s"])
+        .arg(env!("CARGO_BIN_EXE_hermit"))
+        .args(["--log=off", "replay", "--autopilot"])
+        .arg(format!("--data-dir={}", data_dir.path().display()));
+    let output = hermit_test::hermit_output(&format!("{replay:?}"), &mut replay);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(
+        output.status.code(),
+        Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT),
+        "rewritten open replay must refuse with 122:\n{stderr}"
+    );
+    assert!(stderr.contains(ACCEPT_SLOT_REFUSAL), "{stderr}");
+    assert!(
+        stderr.contains("holds an accepted connection's stand-in"),
+        "refusal must name the open route:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("HERMIT_POLICY_REFUSAL class=policy-refusal"),
+        "{stderr}"
+    );
+    for marker in [
+        "panicked",
+        "HERMIT_INTERNAL_FAILURE",
+        "cleanup remains unconfirmed",
+        "Poisoned",
+    ] {
+        assert!(!stderr.contains(marker), "found {marker} in:\n{stderr}");
+    }
 }
 
 /// Record's refusal of a close, `dup2`/`dup3` or `close_range` that would
@@ -8570,6 +10559,7 @@ fn record_replay_blocking_accept_in_turn_matches_linux() {
             "sibling-setfl",
             "sibling-setfl: accept=fd echoed=4 helper=0 nonblock-after=1\n",
         ),
+        ("timeout-dup", "timeout-dup: original=EAGAIN dup=EAGAIN\n"),
         ("shutdown", "shutdown: shutdown=0 accept=EINVAL\n"),
         (
             "nonblocking",
@@ -8767,11 +10757,10 @@ const ACCEPT_SET_REFUSAL: &str = "hermit refused the recording: an accept could 
 ///   Linux leaves alone;
 /// - an accept on a thread other than the leader;
 /// - a negative `SO_RCVTIMEO`, which Linux takes as an immediate timeout but
-///   reads back as no timeout at all, so record used to wait forever.
-///
-/// The `SO_RCVTIMEO` a forked child sets on a listener it shares with its
-/// parent (`timeout-set-by-child`) is a wait that reaches its timeout, which
-/// record now refuses: see `record_refuses_an_accept_that_reaches_its_timeout`.
+///   reads back as no timeout at all, so record used to wait forever;
+/// - an `SO_RCVTIMEO` a forked child set on the listener it shares with its
+///   parent, which the parent's accept must wait by (Detcore models the
+///   timeout per open file description, from the `setsockopt` calls it sees).
 #[test]
 fn record_replay_accept_entry_cases_match_linux() {
     let _guard = hermit_record_lock();
@@ -8786,42 +10775,15 @@ fn record_replay_accept_entry_cases_match_linux() {
         ),
         ("worker-queued", "worker-queued: accept=fd nonleader=1\n"),
         ("negative-timeout", "negative-timeout: accept=EAGAIN\n"),
+        (
+            "timeout-set-by-child",
+            "timeout-set-by-child: set=1 accept=EAGAIN\n",
+        ),
     ]
     .into_iter()
     .flat_map(|(mode, expected)| accept_in_turn_failures(mode, expected))
     .collect();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-/// Record's refusal of a blocking socket call whose socket timeout is
-/// reached, as Detcore prints it (detcore/src/syscalls/helpers.rs).
-const SOCKET_TIMEOUT_REFUSAL: &str = "hermit refused the recording: a blocking socket call \
-    reached its socket timeout";
-
-/// Under `hermit record` the guest's clock is the host's, but Detcore ends an
-/// accept's `SO_RCVTIMEO` wait on its own virtual clock, which could come before
-/// that much time has passed on the guest's clock, so record refuses by name an
-/// accept that reaches its timeout
-/// (https://github.com/facebookexperimental/hermit/issues/514;
-/// hermit-cli/tests/cli.rs's
-/// `record_refuses_timed_socket_waits_that_reach_their_deadline` has the
-/// other socket calls). These two cases of
-/// `tests/c/record_replay_accept_in_turn.c` used to be compared with Linux
-/// in `record_replay_blocking_accept_in_turn_matches_linux` and
-/// `record_replay_accept_entry_cases_match_linux`:
-/// - `timeout-dup`, a timeout set through a dup of the listener;
-/// - `timeout-set-by-child`, a timeout a forked child set on the listener
-///   it shares with its parent.
-///
-/// The refusal still shows that the accept applies the timeout it names: an
-/// accept that ignored it would wait until the recording's own timeout, with
-/// no refusal on stderr.
-#[test]
-fn record_refuses_an_accept_that_reaches_its_timeout() {
-    let _guard = hermit_record_lock();
-    for mode in ["timeout-dup", "timeout-set-by-child"] {
-        assert_accept_in_turn_recording_refuses(mode, &[], SOCKET_TIMEOUT_REFUSAL);
-    }
 }
 
 /// Makes every `pidfd_open(pid, PIDFD_THREAD)` in this process and its
@@ -9417,6 +11379,1030 @@ record_replay_tests! {
 #[ignore = "over budget: 19.3 of the 22 CPU-s per-test cap in the pinned root, 2026-10-15"]
 fn record_rs_futex_and_print() {
     run_record_replay("rustbin_futex_and_print");
+}
+
+// The typed ioctl requests whose record or replay panicked in Reverie's
+// decoder (https://github.com/facebookexperimental/hermit/issues/546), run
+// by `tests/c/ioctl_typed_requests.c`, one request per mode.
+
+/// The exit status of a mode whose call Linux refused on this host, where
+/// the row needs Linux's success.
+const IOCTL_UNAVAILABLE_EXIT: i32 = 77;
+
+/// Set to 1, a row without Linux's success on this host fails instead of
+/// being skipped by name.
+const REQUIRE_IOCTL_SUCCESS: &str = "HERMIT_TEST_REQUIRE_IOCTL_SUCCESS";
+
+/// The reason record and replay stop on TIOCGPTPEER.
+const TIOCGPTPEER_REASON: &str = "TIOCGPTPEER is unsupported under record and replay: the \
+    descriptor it installs is not modelled \
+    (https://github.com/facebookexperimental/hermit/issues/555)";
+
+/// `tests/c/ioctl_typed_requests.c`, built once per test process.
+fn typed_ioctl_guest() -> &'static Path {
+    static GUEST: OnceLock<PathBuf> = OnceLock::new();
+    GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("ioctl-typed-requests-{}", std::process::id()));
+        fs::create_dir_all(&build).expect("create the typed-ioctl guest directory");
+        let guest = build.join("ioctl_typed_requests");
+        let output = Command::new("cc")
+            .args([
+                "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-std=c11", "-pthread",
+            ])
+            .arg(repository.join("tests/c/ioctl_typed_requests.c"))
+            .arg("-o")
+            .arg(&guest)
+            .arg("-lutil")
+            .output()
+            .expect("failed to compile the typed-ioctl guest");
+        assert!(
+            output.status.success(),
+            "tests/c/ioctl_typed_requests.c failed to compile:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        guest
+    })
+}
+
+/// A typed-ioctl row's expectation, from the guest's native run.
+#[derive(Debug, PartialEq)]
+enum IoctlRow {
+    /// What Linux printed, which record and replay must print.
+    Expected(String),
+    /// Linux refused the call on this host: no result, by name.
+    Skipped,
+}
+
+/// Admits row `test` from its `native` run: Linux's output, or, where the
+/// call has no success on this host, a named skip through `skip` (never a
+/// pass), or a failure when `require` is set.
+fn admit_ioctl_row(
+    test: &str,
+    native: &Output,
+    require: bool,
+    skip: impl FnOnce(&str, &str),
+) -> Result<IoctlRow, String> {
+    let stdout = String::from_utf8_lossy(&native.stdout).into_owned();
+    match native.status.code() {
+        Some(0) => Ok(IoctlRow::Expected(stdout)),
+        Some(IOCTL_UNAVAILABLE_EXIT) => {
+            let reason = format!(
+                "the native call has no success on this host: {}",
+                stdout.trim()
+            );
+            if require {
+                Err(format!("{REQUIRE_IOCTL_SUCCESS}=1, but {reason}"))
+            } else {
+                skip(test, &reason);
+                Ok(IoctlRow::Skipped)
+            }
+        }
+        _ => Err(format!("the native run failed: {native:?}")),
+    }
+}
+
+/// The guest's native run of `mode`.
+fn native_typed_ioctl_run(mode: &str) -> Output {
+    Command::new(typed_ioctl_guest())
+        .arg(mode)
+        .output()
+        .expect("run the typed-ioctl guest natively")
+}
+
+/// Admits `native`, the guest's native run for test `test`, through
+/// `admit_ioctl_row`, with `HERMIT_TEST_REQUIRE_IOCTL_SUCCESS` read here:
+/// Linux's output; or `None` after the named skip where the call has no
+/// success on this host (the guest printed UNAVAILABLE and exited 77, as on
+/// a host with no usable pty), never a pass; or a panic naming `label` on
+/// any other failure, and on no success when the variable is 1. Each skip
+/// writes one marker under `test`, and the results producer refuses a
+/// sidecar that names a test twice: a test that admits several native runs
+/// uses `admit_native_modes` instead.
+fn admit_native_run(test: &str, label: &str, native: &Output) -> Option<String> {
+    let require = std::env::var_os(REQUIRE_IOCTL_SUCCESS).is_some_and(|value| value == "1");
+    match admit_ioctl_row(test, native, require, test_skip::record_test_skip) {
+        Ok(IoctlRow::Expected(expected)) => Some(expected),
+        Ok(IoctlRow::Skipped) => None,
+        Err(failure) => panic!("{label}: {failure}"),
+    }
+}
+
+/// Admits test `test` by the native run of every one of its guest `modes`,
+/// before it records anything, as `admit_native_run` admits one: true when
+/// every mode has Linux's success; false after ONE named skip for `test`,
+/// naming each mode without success on this host (no usable pty), never a
+/// pass; a panic naming the mode on any other failure, and on no success
+/// when `HERMIT_TEST_REQUIRE_IOCTL_SUCCESS` is 1. One marker, because the
+/// results producer refuses a sidecar that names a test twice.
+fn admit_native_modes(test: &str, modes: &[&str]) -> bool {
+    let require = std::env::var_os(REQUIRE_IOCTL_SUCCESS).is_some_and(|value| value == "1");
+    let mut unavailable = Vec::new();
+    for &mode in modes {
+        let native = native_typed_ioctl_run(mode);
+        let skip = |_: &str, reason: &str| unavailable.push(format!("{mode}: {reason}"));
+        if let Err(failure) = admit_ioctl_row(test, &native, require, skip) {
+            panic!("native {mode}: {failure}");
+        }
+    }
+    if unavailable.is_empty() {
+        return true;
+    }
+    test_skip::record_test_skip(test, &unavailable.join("; "));
+    false
+}
+
+/// Records and replays the guest's `mode`, and requires both to print what a
+/// native run printed (`admit_native_run`).
+fn typed_ioctl_row(test: &str, label: &str, mode: &str) {
+    let _guard = hermit_record_lock();
+    let Some(expected) = admit_native_run(test, label, &native_typed_ioctl_run(mode)) else {
+        return;
+    };
+    let failures = record_replay_output_failures(label, typed_ioctl_guest(), &[mode], &expected);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+macro_rules! typed_ioctl_rows {
+    ($($(#[$doc:meta])* $name:ident => ($label:literal, $mode:literal),)*) => {$(
+        $(#[$doc])*
+        #[test]
+        fn $name() {
+            typed_ioctl_row(stringify!($name), $label, $mode);
+        }
+    )*};
+}
+
+typed_ioctl_rows! {
+    /// Record panicked in `read_output`; replay panicked in `direction`.
+    record_ioctl_fioasync_replays_as_linux_answers => ("FIOASYNC", "fioasync"),
+    /// A control: FIOASYNC with all of its high 32 bits set, which Linux runs
+    /// as FIOASYNC and Reverie decodes as an unknown request; no stop, mark or
+    /// refusal reads it, and record and replay print what Linux answered.
+    record_ioctl_fioasync_alias_replays_as_linux_answers => ("FIOASYNC alias", "fioasync-alias"),
+    /// A control: FIONREAD was always decoded.
+    record_ioctl_fionread_replays_as_linux_answers => ("FIONREAD", "fionread"),
+    /// A control: FIONREAD on standard output.
+    record_ioctl_fionread_on_stdout_replays_its_payload => ("FIONREAD stdout", "fionread-stdout"),
+    /// An int each, through a guard page, which catches an under-copy (see the guest's header).
+    record_ioctl_fiogetown_and_siocgpgrp_replay_the_owner => ("FIOGETOWN SIOCGPGRP", "fiogetown"),
+    /// 18 bytes of `struct termio`, not the 36 of the `Termios` the variant
+    /// names; a 36-byte copy faults on the guard page.
+    record_ioctl_tcgeta_replays_a_termio_through_a_guard_page => ("TCGETA pty", "tcgeta-pty"),
+    /// A recorded ENOTTY; replay panicked in `direction`.
+    record_ioctl_tcgeta_failure_on_a_pipe_replays_its_errno => ("TCGETA pipe", "tcgeta-pipe"),
+    /// TIOCLINUX runs natively, and its failures replay exactly.
+    record_ioctl_tioclinux_failures_replay_their_errnos => ("TIOCLINUX", "tioclinux"),
+    /// The same through a command with a high bit set, which Linux reads as
+    /// TIOCLINUX; it takes TIOCLINUX's record and replay path.
+    record_ioctl_tioclinux_alias_failures_replay_their_errnos => ("TIOCLINUX alias", "tioclinux-alias"),
+    /// An int, through a guard page, which catches an under-copy (see the guest's header).
+    record_ioctl_tiocoutq_replays_through_a_guard_page => ("TIOCOUTQ", "tiocoutq"),
+    /// An int, through a guard page, which catches an under-copy (see the guest's header).
+    record_ioctl_tiocgsoftcar_replays_through_a_guard_page => ("TIOCGSOFTCAR", "tiocgsoftcar"),
+    /// An int, through a guard page, which catches an under-copy (see the guest's header).
+    record_ioctl_tiocgetd_replays_through_a_guard_page => ("TIOCGETD", "tiocgetd"),
+    /// The kernel's 36-byte `struct termios`.
+    record_ioctl_tiocglcktrmios_replays_through_a_guard_page => ("TIOCGLCKTRMIOS", "tiocglcktrmios"),
+    /// Needs `CONFIG_AF_UNIX_OOB`; without it, a named skip.
+    record_ioctl_siocatmark_replays_through_a_guard_page => ("SIOCATMARK", "siocatmark"),
+    /// An int, through a guard page, with no owner set; the guard catches an under-copy (see the
+    /// guest's header).
+    record_ioctl_siocgpgrp_replays_through_a_guard_page => ("SIOCGPGRP", "siocgpgrp"),
+}
+
+/// A row whose call has no success on this host is a named skip, written to
+/// the runner's sidecar, never a pass; with the require variable it fails
+/// and writes nothing. Linux's success admits the row with its output.
+#[test]
+fn an_ioctl_row_without_native_success_is_a_named_skip_or_fails_when_required() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let directory = tempfile::tempdir().expect("create the sidecar directory");
+    let sidecar = directory.path().join("skips");
+    fs::write(&sidecar, "").expect("create the sidecar");
+    let unavailable = Output {
+        status: std::process::ExitStatus::from_raw(IOCTL_UNAVAILABLE_EXIT << 8),
+        stdout: b"UNAVAILABLE SIOCATMARK errno=22\n".to_vec(),
+        stderr: Vec::new(),
+    };
+    let skip =
+        |test: &str, reason: &str| test_skip::record_test_skip_to(Some(&sidecar), test, reason);
+    assert_eq!(
+        admit_ioctl_row("row", &unavailable, false, skip),
+        Ok(IoctlRow::Skipped)
+    );
+    assert_eq!(
+        fs::read_to_string(&sidecar).unwrap(),
+        "HERMIT-TEST-SKIP: row\tthe native call has no success on this host: UNAVAILABLE \
+         SIOCATMARK errno=22\n"
+    );
+    let required = admit_ioctl_row("row", &unavailable, true, |_, _| {
+        panic!("a required row must not be skipped")
+    })
+    .unwrap_err();
+    assert!(required.contains(REQUIRE_IOCTL_SUCCESS), "{required}");
+    let available = Output {
+        status: std::process::ExitStatus::from_raw(0),
+        stdout: b"SIOCATMARK rc=0 bytes=00000000\n".to_vec(),
+        stderr: Vec::new(),
+    };
+    assert_eq!(
+        admit_ioctl_row("row", &available, true, |_, _| panic!("not skipped")),
+        Ok(IoctlRow::Expected(
+            "SIOCATMARK rc=0 bytes=00000000\n".to_owned()
+        ))
+    );
+}
+
+/// `hermit record start` of the guest's `mode` into a fresh data directory,
+/// at the default log level.
+fn record_typed_ioctl_mode(mode: &str) -> (Output, tempfile::TempDir) {
+    record_typed_ioctl_mode_with(mode, &[], &|_| {})
+}
+
+/// `record_typed_ioctl_mode` with Hermit's options `global` before the
+/// subcommand, and `configure` applied to the command first.
+fn record_typed_ioctl_mode_with(
+    mode: &str,
+    global: &[&str],
+    configure: &dyn Fn(&mut Command),
+) -> (Output, tempfile::TempDir) {
+    let data = tempfile::tempdir().expect("create the recording directory");
+    let mut record = Command::new("timeout");
+    configure(&mut record);
+    record
+        .args(["--kill-after=5s", "45s"])
+        .arg(env!("CARGO_BIN_EXE_hermit"))
+        .args(global)
+        .args(["record", "start", "--record-timeout=30"])
+        .arg(format!("--data-dir={}", data.path().display()))
+        .arg("--")
+        .arg(typed_ioctl_guest())
+        .arg(mode);
+    let output = hermit_test::hermit_output(&format!("record {mode}"), &mut record);
+    (output, data)
+}
+
+/// The checks of `record_reports_an_unsupported_syscall_as_a_refusal_not_an_
+/// internal_failure` (tests/cli.rs) for a typed refusal whose chain names
+/// `reason`: exit 122, the class marker, a line of the error chain (no
+/// `= ?`, as Detcore's own log has, and no loss notice) ending with the
+/// reason's last words, a chain line ending `unsupported syscall: ioctl`,
+/// and no internal failure or panic.
+fn assert_typed_ioctl_refusal(label: &str, output: &Output, reason: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT),
+        "{label}: a typed refusal exits 122\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("HERMIT_POLICY_REFUSAL class=policy-refusal"),
+        "{label}\nstderr:\n{stderr}"
+    );
+    let chain_line = stderr.lines().any(|line| {
+        line.contains(reason)
+            && !line.contains("= ?")
+            && !line.contains("HERMIT_DETLOG_RECORD_LOST")
+    });
+    assert!(
+        chain_line,
+        "{label}: the reason must reach the error chain\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.trim_end().ends_with("unsupported syscall: ioctl")),
+        "{label}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("HERMIT_INTERNAL_FAILURE") && !stderr.contains("panicked at"),
+        "{label}\nstderr:\n{stderr}"
+    );
+}
+
+/// No recording was committed into `data`: no recording ID and no `last`,
+/// and nothing left in `tmp`.
+fn assert_nothing_committed(label: &str, data: &Path) {
+    for entry in fs::read_dir(data).expect("list the data directory") {
+        let entry = entry.expect("read a data directory entry");
+        assert_eq!(
+            entry.file_name(),
+            "tmp",
+            "{label}: a recording was committed: {}",
+            entry.path().display()
+        );
+        assert!(
+            fs::read_dir(entry.path())
+                .expect("list tmp")
+                .next()
+                .is_none(),
+            "{label}: tmp is not empty"
+        );
+    }
+}
+
+/// `hermit record` stops on TIOCGPTPEER by name, with the typed refusal
+/// (exit 122), and commits nothing: through `openpty()`, which issues it
+/// first, issued directly, and issued through a command with a high bit set,
+/// which Linux reads as TIOCGPTPEER
+/// (https://github.com/facebookexperimental/hermit/issues/555). Every mode's
+/// native run is admitted first (`admit_native_modes`): where any has no
+/// success on this host (no usable pty), the test is one named skip and
+/// records nothing, never a pass.
+#[test]
+fn record_stops_on_tiocgptpeer_by_name_and_commits_nothing() {
+    let _guard = hermit_record_lock();
+    let modes = [
+        ("openpty", "openpty"),
+        ("TIOCGPTPEER", "tiocgptpeer"),
+        ("TIOCGPTPEER alias", "tiocgptpeer-alias"),
+    ];
+    if !admit_native_modes(
+        "record_stops_on_tiocgptpeer_by_name_and_commits_nothing",
+        &modes.map(|(_, mode)| mode),
+    ) {
+        return;
+    }
+    for (label, mode) in modes {
+        let (output, data) = record_typed_ioctl_mode(mode);
+        assert_typed_ioctl_refusal(label, &output, TIOCGPTPEER_REASON);
+        assert_nothing_committed(label, data.path());
+    }
+}
+
+/// `openpty()` under `hermit run` on ptrace. This row was a characterization
+/// pin of issue 555, when Detcore didn't model the peer TIOCGPTPEER installs
+/// and reading it was EBADF; the row said to flip it when the read matched
+/// Linux, and registering the peer made that true, so the run now prints
+/// exactly what Linux printed. A run that records its schedule takes the
+/// same path. A host with no
+/// usable pty, where the native run has no success, is a named skip
+/// (`admit_native_run`), never a pass.
+#[test]
+fn openpty_peer_read_matches_linux_on_ptrace() {
+    let _guard = hermit_record_lock();
+    let native = native_typed_ioctl_run("openpty");
+    let Some(native_stdout) = admit_native_run(
+        "openpty_peer_read_matches_linux_on_ptrace",
+        "native openpty",
+        &native,
+    ) else {
+        return;
+    };
+    assert!(
+        native_stdout.contains("read slave rc=3 data=ab\n"),
+        "native openpty: {native:?}"
+    );
+    let schedule = tempfile::tempdir().expect("create the schedule directory");
+    let record_schedule = format!(
+        "--record-preemptions-to={}",
+        schedule.path().join("preemptions.json").display()
+    );
+    for extra in [None, Some(record_schedule.as_str())] {
+        let mut run = Command::new("timeout");
+        run.args(["--kill-after=5s", "45s"])
+            .arg(env!("CARGO_BIN_EXE_hermit"))
+            .args(["--backend", "ptrace", "run"])
+            .args(extra)
+            .arg("--")
+            .arg(typed_ioctl_guest())
+            .arg("openpty");
+        let output = hermit_test::hermit_output("run openpty", &mut run);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            stdout,
+            native_stdout,
+            "openpty under run must print what Linux printed ({extra:?}):\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// Linux takes an ioctl command as an `unsigned int` (fs/ioctl.c), so a
+/// command with a high bit set is the request its low 32 bits name. Each
+/// alias mode prints, natively, what its canonical mode prints, which shows
+/// that premise on this host, and `hermit run`, which forwards the guest's
+/// own command, gives the alias the canonical mode's exit status and output.
+/// A pair whose canonical mode has no native success on this host (no usable
+/// pty, for TIOCGPTPEER) is a named skip (`admit_native_run`), never a pass;
+/// the other pair still runs.
+#[test]
+fn high_word_ioctl_spellings_run_like_their_canonical_forms() {
+    let _guard = hermit_record_lock();
+    let native = |mode: &str| {
+        Command::new(typed_ioctl_guest())
+            .arg(mode)
+            .output()
+            .expect("run the typed-ioctl guest natively")
+    };
+    let run = |mode: &str| {
+        let mut run = Command::new("timeout");
+        run.args(["--kill-after=5s", "45s"])
+            .arg(env!("CARGO_BIN_EXE_hermit"))
+            .args(["--backend", "ptrace", "run", "--"])
+            .arg(typed_ioctl_guest())
+            .arg(mode);
+        hermit_test::hermit_output(&format!("run {mode}"), &mut run)
+    };
+    let outcome = |output: &Output| {
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+        )
+    };
+    for (canonical, alias) in [
+        ("tiocgptpeer", "tiocgptpeer-alias"),
+        ("tioclinux", "tioclinux-alias"),
+    ] {
+        let native_canonical = native(canonical);
+        if admit_native_run(
+            "high_word_ioctl_spellings_run_like_their_canonical_forms",
+            &format!("native {canonical}"),
+            &native_canonical,
+        )
+        .is_none()
+        {
+            continue;
+        }
+        assert_eq!(
+            outcome(&native(alias)),
+            outcome(&native_canonical),
+            "natively, {alias} prints what {canonical} prints"
+        );
+        let run_canonical = run(canonical);
+        let run_alias = run(alias);
+        assert_eq!(
+            outcome(&run_alias),
+            outcome(&run_canonical),
+            "under hermit run, {alias} behaves like {canonical}\n{alias} stderr:\n{}\n{canonical} \
+             stderr:\n{}",
+            String::from_utf8_lossy(&run_alias.stderr),
+            String::from_utf8_lossy(&run_canonical.stderr)
+        );
+        assert_eq!(
+            run_canonical.status.code(),
+            Some(0),
+            "run {canonical}: {run_canonical:?}"
+        );
+    }
+}
+
+/// Selects the library child of
+/// `a_library_recording_stopped_on_tiocgptpeer_is_marked_and_refused_by_name`.
+const TIOCGPTPEER_LIBRARY_CHILD: &str = "HERMIT_TEST_TIOCGPTPEER_LIBRARY_CHILD";
+/// The caller-owned recording directory that child records into.
+const TIOCGPTPEER_LIBRARY_DIRECTORY: &str = "HERMIT_TEST_TIOCGPTPEER_LIBRARY_DIRECTORY";
+/// The guest mode that child records.
+const TIOCGPTPEER_LIBRARY_MODE: &str = "HERMIT_TEST_TIOCGPTPEER_LIBRARY_MODE";
+/// The line that child prints, followed by the refusal's reason, when its
+/// recording's x86-64-v3 profile is refused before the guest runs.
+const TIOCGPTPEER_LIBRARY_V3_REFUSED: &str = "library child x86-64-v3 refused: ";
+
+/// The typed refusal inside a library error, reached through ptrace's
+/// failure and Reverie's Tool wrapper, with the cleanup evidence unchanged.
+fn assert_library_tiocgptpeer_refusal(error: &hermit::Error) {
+    let failure = error
+        .downcast_ref::<hermit::HermitPtraceFailure>()
+        .unwrap_or_else(|| panic!("not a ptrace failure: {error:#}"));
+    let reverie::Error::Tool(primary) = failure.failure().primary() else {
+        panic!("the primary is not the typed refusal: {error:#}");
+    };
+    assert!(
+        primary
+            .chain()
+            .any(|cause| cause.is::<detcore::UnsupportedSyscallError>()),
+        "{primary:#}"
+    );
+    assert!(
+        format!("{primary:#}").contains(TIOCGPTPEER_REASON),
+        "{primary:#}"
+    );
+    assert!(failure.cleanup().scheduler.is_ok(), "{failure:?}");
+    assert!(
+        !format!("{error:#}").contains("could not be marked"),
+        "{error:#}"
+    );
+}
+
+/// A library recording into a caller-owned directory that
+/// stops on TIOCGPTPEER, through both wait shapes
+/// (`record_to_with_mountinfo` and `record_with_output_with_mountinfo`),
+/// returns the typed refusal and leaves the
+/// directory marked with its reason; a fresh `hermit replay` refuses it at
+/// load, by name, with exit 122, and the guest never runs. With the mark
+/// removed, replay stops at the guest's TIOCGPTPEER instead, by name. The
+/// same holds, through the first shape, for TIOCGPTPEER issued through a command
+/// with a high bit set, which Linux reads as TIOCGPTPEER. Each recording
+/// takes the CPU profile `hermit record start` records for this guest under
+/// its default auto (`choose_record_auto`), not the library's fixed
+/// x86-64-v2: the guest is built by the host's cc against the host's C
+/// library, which declare x86-64-v3 on some hosts (CentOS 10's glibc does),
+/// and x86-64-v2 would refuse that guest, or its glibc would refuse inside
+/// it, before its TIOCGPTPEER. A host that will not qualify for that
+/// x86-64-v3 profile refuses the recording before the guest runs; where the
+/// refusal is a host fact, the case takes the shared named skip (dh-38lkn5)
+/// that `hermit_output` takes for a CLI run, and any other refusal of the
+/// profile fails the case by name. Wherever the profile is admitted, every
+/// TIOCGPTPEER assertion below runs. The
+/// recordings run in a child process: the mark comes from a process-wide
+/// refusal, which would reach other recordings in this process. The
+/// directory is named with a recording ID and replayed by its absolute path:
+/// `hermit replay` takes a recording directory by path only when its name is
+/// a recording ID, and resolves any other bare name against the current
+/// directory, not `--data-dir`. Every mode's native run is admitted first
+/// (`admit_native_modes`): where any has no success on this host (no usable
+/// pty), the test is one named skip and starts no child, never a pass.
+#[test]
+fn a_library_recording_stopped_on_tiocgptpeer_is_marked_and_refused_by_name() {
+    const NAME: &str = "a_library_recording_stopped_on_tiocgptpeer_is_marked_and_refused_by_name";
+    if let Some(shape) = std::env::var_os(TIOCGPTPEER_LIBRARY_CHILD) {
+        let directory = PathBuf::from(
+            std::env::var_os(TIOCGPTPEER_LIBRARY_DIRECTORY).expect("the recording directory"),
+        );
+        let guest = typed_ioctl_guest();
+        let mut command = ReverieCommand::new(guest);
+        command.arg(std::env::var_os(TIOCGPTPEER_LIBRARY_MODE).expect("the guest mode"));
+        let same = |path: &Path| Some(path.to_path_buf());
+        let (needs, _) = hermit::cpu_profile_admission::resolve_auto(guest, same)
+            .expect("read the typed-ioctl guest's ISA declarations");
+        let libc_v3 = hermit::cpu_profile_admission::libc_needs_v3(guest, same);
+        let options = hermit::RecordOptions {
+            cpu_profile: hermit::cpu_profile_admission::choose_record_auto(needs, libc_v3)
+                .choice
+                .profile,
+            ..Default::default()
+        };
+        let mountinfo = hermit::MountProvenance::default();
+        let error = if shape == "wait" {
+            hermit::record_to_with_mountinfo(command, &directory, mountinfo, options).map(drop)
+        } else {
+            hermit::record_with_output_with_mountinfo(command, &directory, mountinfo, options)
+                .map(drop)
+        }
+        .expect_err("a recording that stops on TIOCGPTPEER must fail");
+        // The x86-64-v3 profile refused before the guest ran: the parent
+        // decides between the shared skip and a named failure.
+        if let Some(refusal) = error
+            .chain()
+            .find_map(|cause| {
+                cause.downcast_ref::<hermit::cpu_profile_admission::CpuProfileRefusal>()
+            })
+            .filter(|refusal| refusal.profile == detcore_model::cpu_profile::CpuProfile::X86_64V3)
+        {
+            print!("\n{TIOCGPTPEER_LIBRARY_V3_REFUSED}{}\n", refusal.reason);
+            return;
+        }
+        assert_library_tiocgptpeer_refusal(&error);
+        assert_eq!(
+            hermit::SerializableError::from(error).kind(),
+            hermit::FailureKind::PolicyRefusal
+        );
+        print!("\nlibrary child checked\n");
+        return;
+    }
+    let _guard = hermit_record_lock();
+    if !admit_native_modes(NAME, &["tiocgptpeer", "tiocgptpeer-alias"]) {
+        return;
+    }
+    for (shape, mode) in [
+        ("wait", "tiocgptpeer"),
+        ("wait_with_output", "tiocgptpeer"),
+        ("wait", "tiocgptpeer-alias"),
+    ] {
+        let label = format!("{shape} {mode}");
+        let data = tempfile::tempdir().expect("create the data directory");
+        let directory = data.path().join(hermit::Id::unique().to_string());
+        fs::create_dir(&directory).expect("create the caller-owned directory");
+        let mut child_command = Command::new(std::env::current_exe().expect("this test binary"));
+        child_command
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(TIOCGPTPEER_LIBRARY_CHILD, shape)
+            .env(TIOCGPTPEER_LIBRARY_DIRECTORY, &directory)
+            .env(TIOCGPTPEER_LIBRARY_MODE, mode);
+        let child = child_command.output().expect("run the library child");
+        let child_stdout = String::from_utf8_lossy(&child.stdout);
+        if let Some(reason) = child_stdout
+            .lines()
+            .find_map(|line| line.strip_prefix(TIOCGPTPEER_LIBRARY_V3_REFUSED))
+        {
+            // A host fact takes the shared named skip, as hermit_output does
+            // for a CLI run: it records the marker and exits this process.
+            if hermit_test::v3_skip_enabled_for(&child_command)
+                && hermit_test::host_fact_v3::is_host_fact_reason(reason)
+            {
+                hermit_test::v3_skip_abort_core(
+                    &label,
+                    hermit_test::host_fact_v3::SKIP_ISSUE_XSAVE,
+                    reason,
+                    true,
+                    None,
+                );
+            }
+            panic!(
+                "{label}: the recording's x86-64-v3 profile was refused, \
+                 and not by a host fact the shared skip takes: {reason}"
+            );
+        }
+        let child_stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            child.status.success()
+                && String::from_utf8_lossy(&child.stdout).contains("library child checked")
+                && !child_stderr.contains("panicked at"),
+            "{label}: {child:?}"
+        );
+        let metadata: serde_json::Value = serde_json::from_slice(
+            &fs::read(directory.join("metadata.json")).expect("read the recording metadata"),
+        )
+        .expect("parse the recording metadata");
+        assert_eq!(metadata["replay_refused"], TIOCGPTPEER_REASON, "{label}");
+
+        let replay = || {
+            let mut replay = Command::new("timeout");
+            replay
+                .args(["--kill-after=5s", "45s"])
+                .arg(env!("CARGO_BIN_EXE_hermit"))
+                .args(["replay", "--autopilot"])
+                .arg(&directory);
+            hermit_test::hermit_output(&format!("replay {label}"), &mut replay)
+        };
+        let refused = replay();
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(
+            refused.status.code(),
+            Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT),
+            "{label}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!(
+                "This recording cannot be replayed faithfully: {TIOCGPTPEER_REASON}"
+            )) && stderr.contains("HERMIT_POLICY_REFUSAL class=policy-refusal"),
+            "{label}\nstderr:\n{stderr}"
+        );
+        assert!(refused.stdout.is_empty(), "{label}: the guest ran");
+
+        if shape == "wait" {
+            // The second layer: without the mark, replay reaches the
+            // guest's TIOCGPTPEER, and Detcore stops it there by name.
+            let mut unmarked = metadata.clone();
+            unmarked
+                .as_object_mut()
+                .expect("metadata is an object")
+                .remove("replay_refused");
+            fs::write(
+                directory.join("metadata.json"),
+                serde_json::to_vec(&unmarked).expect("serialize the metadata"),
+            )
+            .expect("rewrite the recording metadata");
+            assert_typed_ioctl_refusal(
+                &format!("unmarked replay {label}"),
+                &replay(),
+                TIOCGPTPEER_REASON,
+            );
+        }
+    }
+}
+
+/// Records the guest's TIOCLINUX failures in `mode` (`tioclinux`, or
+/// `tioclinux-alias`), then rewrites the recorded
+/// ENOTTY into a success of `value`, which only a virtual console gives,
+/// with the record format's own reader and writer, leaving the metadata
+/// unmarked. Returns the data directory and the recording's directory.
+fn tioclinux_recording_rewritten_to(mode: &str, value: i64) -> (tempfile::TempDir, PathBuf) {
+    use hermit_record_format::event::SyscallEvent;
+    use hermit_record_format::event_stream::EventReader;
+    use hermit_record_format::event_stream::EventStreamId;
+    use hermit_record_format::event_stream::EventWriter;
+
+    let (recorded, data) = record_typed_ioctl_mode(mode);
+    assert!(recorded.status.success(), "{recorded:?}");
+    let id = fs::read_to_string(data.path().join("last")).expect("the recording ID");
+    let recording = data.path().join(id.trim());
+    let root = EventStreamId::root();
+    let mut reader = EventReader::open(&recording, &root).expect("open the root event stream");
+    let mut events = Vec::new();
+    while let Ok(event) = reader.next_event() {
+        events.push(event);
+    }
+    let mut debug_events = Vec::new();
+    while let Ok(event) = reader.next_debug_event() {
+        debug_events.push(event);
+    }
+    drop(reader);
+    let mut rewritten = 0;
+    for event in &mut events {
+        if matches!(event.event, Err(errno) if errno == reverie::Errno::ENOTTY) {
+            event.event = Ok(SyscallEvent::Return(value));
+            rewritten += 1;
+        }
+    }
+    assert_eq!(rewritten, 1, "recorded ENOTTY events");
+    let scratch = tempfile::tempdir().expect("create the rewritten stream's directory");
+    let mut writer = EventWriter::create(scratch.path(), &root).expect("create the stream");
+    for event in events {
+        writer.push_event(event).expect("write an event");
+    }
+    for event in debug_events {
+        writer.push_debug_event(event).expect("write a debug event");
+    }
+    writer.finish().expect("finish the rewritten stream");
+    for entry in fs::read_dir(scratch.path().join("thread")).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(
+            entry.path(),
+            recording.join("thread").join(entry.file_name()),
+        )
+        .unwrap();
+    }
+    (data, recording)
+}
+
+/// The replay of the TIOCLINUX library child below.
+const TIOCLINUX_LIBRARY_CHILD: &str = "HERMIT_TEST_TIOCLINUX_LIBRARY_CHILD";
+
+/// The reason replay refuses a recorded TIOCLINUX success.
+const TIOCLINUX_REFUSAL: &str = "a successful TIOCLINUX cannot be replayed";
+
+/// A recording that holds a successful TIOCLINUX (0, or a positive value)
+/// but no mark, which a virtual console would produce if the mark were
+/// lost, is refused at the event, never replayed and never a panic: by
+/// `hermit replay` in a fresh process, with exit 122 and the typed chain,
+/// and through the library (`hermit::replay_with_output`) in a child
+/// process, whose stderr shows no panic on the tracer thread. The same holds
+/// for TIOCLINUX issued through a command with a high bit set, which Linux
+/// reads as TIOCLINUX. A library
+/// replay needs what the CLI's container gives `hermit replay`: root in a
+/// user namespace of its own, with a mount namespace, since the replay mounts
+/// and chroots. The child runs in one, with a PID namespace and its /proc, as
+/// the other public-API replays in this file do; without it the kernel
+/// refuses the replay's namespaces with EPERM.
+#[test]
+fn a_recorded_tioclinux_success_is_refused_at_the_event_by_name() {
+    const NAME: &str = "a_recorded_tioclinux_success_is_refused_at_the_event_by_name";
+    if let Some(recording) = std::env::var_os(TIOCLINUX_LIBRARY_CHILD) {
+        let error = hermit::replay_with_output(Path::new(&recording))
+            .expect_err("a recorded TIOCLINUX success must be refused");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains(TIOCLINUX_REFUSAL) && rendered.contains("unsupported syscall: ioctl"),
+            "{rendered}"
+        );
+        assert_eq!(
+            hermit::SerializableError::from(error).kind(),
+            hermit::FailureKind::PolicyRefusal
+        );
+        print!("\nlibrary child checked\n");
+        return;
+    }
+    let _guard = hermit_record_lock();
+    for (mode, value) in [
+        ("tioclinux", 0),
+        ("tioclinux", 7),
+        ("tioclinux-alias", 0),
+        ("tioclinux-alias", 7),
+    ] {
+        let label = format!("{mode} recorded as {value}");
+        let (data, recording) = tioclinux_recording_rewritten_to(mode, value);
+        let mut replay = Command::new("timeout");
+        replay
+            .args(["--kill-after=5s", "45s"])
+            .arg(env!("CARGO_BIN_EXE_hermit"))
+            .args(["replay", "--autopilot"])
+            .arg(format!("--data-dir={}", data.path().display()));
+        let output = hermit_test::hermit_output(&format!("replay {label}"), &mut replay);
+        assert_typed_ioctl_refusal(&label, &output, TIOCLINUX_REFUSAL);
+        let mut child = ReverieCommand::new(std::env::current_exe().expect("this test binary"));
+        child
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(TIOCLINUX_LIBRARY_CHILD, &recording)
+            .map_root()
+            .unshare(Namespace::MOUNT | Namespace::PID)
+            .mount(Mount::proc().allow_readonly_fallback());
+        let child = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build the library child's runtime")
+            .block_on(child.output())
+            .expect("run the library child in its user namespace");
+        let child_stdout = String::from_utf8_lossy(&child.stdout);
+        let child_stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            child.status == reverie::process::ExitStatus::Exited(0)
+                && child_stdout.contains("library child checked")
+                && !child_stderr.contains("panicked at"),
+            "{label}, library replay: status {:?}\nstdout:\n{child_stdout}\nstderr:\n{child_stderr}",
+            child.status
+        );
+    }
+}
+
+/// The reason the recorder persists for a successful TIOCLINUX.
+const TIOCLINUX_SUCCESS_REASON: &str = "TIOCLINUX succeeded on a virtual console; its result \
+    depends on its subcommand, and this recording keeps only the value it returned, not the byte \
+    some subcommands write through the argument";
+
+/// The recorder's test hook, which replaces the first TIOCLINUX result.
+const TIOCLINUX_RESULT_HOOK: &str = "HERMIT_TEST_TIOCLINUX_RESULT";
+
+/// The directory and parsed metadata.json of the recording `hermit record`
+/// wrote last into `data`.
+fn last_recording(data: &Path) -> (PathBuf, serde_json::Value) {
+    let id = fs::read_to_string(data.join("last")).expect("the recording ID");
+    let recording = data.join(id.trim());
+    let metadata = fs::read(recording.join("metadata.json")).expect("read the recording metadata");
+    let metadata = serde_json::from_slice(&metadata).expect("parse the recording metadata");
+    (recording, metadata)
+}
+
+/// The real recorder's TIOCLINUX mark, written through the test hook: the
+/// guest's TIOCLINUX on a pipe fails with ENOTTY, and the hook makes the
+/// recorder see n, as only a virtual console would. Each value is its own
+/// `hermit record`, 0 at the default log level and 7 under `--log=off`: the
+/// guest sees n and goes on; stderr names the hook at every log level, and,
+/// at the default level, holds the recorder's ERROR line; the banner and the
+/// persisted `replay_refused` hold the recorder's reason with the hook's
+/// note; a fresh `hermit replay` refuses at load, by name, with exit 122,
+/// before the guest runs. With the mark removed, replay reaches the recorded
+/// success and refuses it at the event, by name, without a panic: the
+/// recorder records a successful TIOCLINUX as its return value, the event
+/// replay's refusal reads, although the decoder captures TIOCLINUX's byte.
+/// Both spellings: the canonical command, and one with high bits set
+/// (`tioclinux-alias`), which Linux reads as TIOCLINUX.
+#[test]
+fn a_tioclinux_success_the_test_hook_makes_is_marked_named_and_refused() {
+    let _guard = hermit_record_lock();
+    for (mode, value, global) in [
+        ("tioclinux", 0, &[][..]),
+        ("tioclinux", 7, &["--log=off"][..]),
+        ("tioclinux-alias", 0, &[][..]),
+        ("tioclinux-alias", 7, &["--log=off"][..]),
+    ] {
+        let hook = format!("{TIOCLINUX_RESULT_HOOK}={value}");
+        let label = format!("{mode}, {hook}");
+        let (recorded, data) = record_typed_ioctl_mode_with(mode, global, &|command| {
+            command.env(TIOCLINUX_RESULT_HOOK, value.to_string());
+        });
+        let stderr = String::from_utf8_lossy(&recorded.stderr);
+        assert_eq!(
+            recorded.status.code(),
+            Some(0),
+            "{label}\nstderr:\n{stderr}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&recorded.stdout),
+            format!("TIOCLINUX pipe rc={value}\nTIOCLINUX -1 rc=-1 errno=EBADF\n"),
+            "{label}"
+        );
+        let note = format!(
+            "TIOCLINUX's result was replaced by the test hook {hook} (Linux returned ENOTTY); \
+             this recording does not reflect Linux"
+        );
+        let reason = format!("{TIOCLINUX_SUCCESS_REASON}; {note}");
+        assert!(
+            stderr.contains(&format!("hermit: {note}\n"))
+                && stderr.contains(&format!("replay will refuse this recording: {reason}\n"))
+                && (!global.is_empty()
+                    || stderr.contains(&format!("[record] ioctl(TIOCLINUX) returned {value}: "))),
+            "{label}\nstderr:\n{stderr}"
+        );
+        let (recording, mut metadata) = last_recording(data.path());
+        assert_eq!(metadata["replay_refused"], reason.as_str(), "{label}");
+        let replay = || {
+            let mut replay = Command::new("timeout");
+            replay
+                .args(["--kill-after=5s", "45s"])
+                .arg(env!("CARGO_BIN_EXE_hermit"))
+                .args(["replay", "--autopilot"])
+                .arg(format!("--data-dir={}", data.path().display()));
+            hermit_test::hermit_output(&format!("replay {label}"), &mut replay)
+        };
+        let refused = replay();
+        let refused_stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            refused.status.code() == Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT)
+                && refused_stderr.contains(&format!(
+                    "This recording cannot be replayed faithfully: {reason}"
+                ))
+                && refused_stderr.contains("HERMIT_POLICY_REFUSAL class=policy-refusal")
+                && refused.stdout.is_empty(),
+            "{label}: {refused:?}"
+        );
+        let object = metadata.as_object_mut().expect("metadata is an object");
+        object.remove("replay_refused");
+        let unmarked = serde_json::to_vec(&metadata).expect("serialize the metadata");
+        fs::write(recording.join("metadata.json"), unmarked).expect("rewrite the metadata");
+        assert_typed_ioctl_refusal(&format!("{label}, unmarked"), &replay(), TIOCLINUX_REFUSAL);
+    }
+}
+
+/// A seccomp filter that answers `ioctl(TIOCLINUX)` (the low 32 bits of its
+/// command) with 0, as `SECCOMP_RET_ERRNO` 0, and allows every other call;
+/// with `ip`, only a call made at that instruction pointer.
+fn tioclinux_answering_filter(ip: Option<u64>) -> Vec<libc::sock_filter> {
+    // (seccomp_data offset, value): the number, args[1]'s low word, and the
+    // instruction pointer's two words.
+    let mut checks = vec![(0, libc::SYS_ioctl as u32), (24, 0x541c)];
+    checks.extend(
+        ip.map(|ip| [(8, ip as u32), (12, (ip >> 32) as u32)])
+            .into_iter()
+            .flatten(),
+    );
+    let insn = |code: u32, jf: usize, k: u32| libc::sock_filter {
+        code: code as u16,
+        jt: 0,
+        jf: jf as u8,
+        k,
+    };
+    let mut filter = Vec::new();
+    for (index, &(offset, value)) in checks.iter().enumerate() {
+        // A mismatch jumps to the final ALLOW.
+        let to_allow = 2 * (checks.len() - index) - 1;
+        filter.push(insn(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, offset));
+        filter.push(insn(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            to_allow,
+            value,
+        ));
+    }
+    filter.push(insn(
+        libc::BPF_RET | libc::BPF_K,
+        0,
+        libc::SECCOMP_RET_ERRNO,
+    ));
+    filter.push(insn(
+        libc::BPF_RET | libc::BPF_K,
+        0,
+        libc::SECCOMP_RET_ALLOW,
+    ));
+    filter
+}
+
+/// No seccomp filter can stand in for the test hook. An ERRNO(0) filter on
+/// `ioctl(TIOCLINUX)` scoped to Reverie's private page (its untraced stub at
+/// 0x7100_0002) never matches: Reverie runs the guest's own pending call in
+/// place, at the guest's instruction pointer, so the guest sees Linux's
+/// ENOTTY, which is recorded. Unscoped, the filter answers before Reverie's
+/// trace stop, as an errno outranks a trace, so the guest sees 0 and the
+/// recorder never sees the call. Either way there is no hook notice, no
+/// ERROR line and no mark.
+#[test]
+fn a_seccomp_filter_cannot_make_the_recorder_see_a_tioclinux_success() {
+    use hermit_record_format::event_stream::EventReader;
+    use hermit_record_format::event_stream::EventStreamId;
+
+    let _guard = hermit_record_lock();
+    for (label, ip, stdout, enotty_events) in [
+        (
+            "private-page filter",
+            Some(0x7100_0002),
+            "TIOCLINUX pipe rc=-1 errno=ENOTTY\nTIOCLINUX -1 rc=-1 errno=EBADF\n",
+            1,
+        ),
+        (
+            "command-only filter",
+            None,
+            "TIOCLINUX pipe rc=0\nTIOCLINUX -1 rc=0\n",
+            0,
+        ),
+    ] {
+        let filter = tioclinux_answering_filter(ip);
+        let global = ["--unsafe-ignore-host-seccomp"];
+        let (recorded, data) = record_typed_ioctl_mode_with("tioclinux", &global, &|command| {
+            let filter = filter.clone();
+            // SAFETY: the closure makes only async-signal-safe calls.
+            unsafe { command.pre_exec(move || install_seccomp_filter(&filter)) };
+        });
+        let stderr = String::from_utf8_lossy(&recorded.stderr);
+        assert_eq!(
+            recorded.status.code(),
+            Some(0),
+            "{label}\nstderr:\n{stderr}"
+        );
+        assert_eq!(String::from_utf8_lossy(&recorded.stdout), stdout, "{label}");
+        assert!(
+            !stderr.contains(TIOCLINUX_RESULT_HOOK)
+                && !stderr.contains("[record] ioctl(TIOCLINUX)")
+                && !stderr.contains("CANNOT BE REPLAYED"),
+            "{label}\nstderr:\n{stderr}"
+        );
+        let (recording, metadata) = last_recording(data.path());
+        assert_eq!(
+            metadata["replay_refused"],
+            serde_json::Value::Null,
+            "{label}"
+        );
+        let mut reader = EventReader::open(&recording, &EventStreamId::root()).expect("the stream");
+        let mut enotty = 0;
+        while let Ok(event) = reader.next_event() {
+            if matches!(event.event, Err(errno) if errno == reverie::Errno::ENOTTY) {
+                enotty += 1;
+            }
+        }
+        assert_eq!(enotty, enotty_events, "{label}: recorded ENOTTY events");
+    }
 }
 
 #[path = "record_replay/network_trace.rs"]

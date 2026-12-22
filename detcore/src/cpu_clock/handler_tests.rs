@@ -9,7 +9,10 @@
 //! The CPU clocks through the real syscall handlers, with a scripted global
 //! scheduler: what `clock_gettime`, `clock_getres`, `clock_nanosleep` and
 //! `timer_settime` answer for each kind of CPU clock id, and which requests
-//! they make of the scheduler on the way.
+//! they make of the scheduler on the way. Also `waitid(P_PIDFD)` through a
+//! pidfd the real `pidfd_open` handler opened, which asks the scheduler the
+//! same question (`GlobalRequest::CpuClockProcess`) to tell whether the
+//! pidfd's process is still the one it was opened on.
 
 use std::sync::Mutex;
 
@@ -31,11 +34,14 @@ use reverie::syscalls::ClockNanosleep;
 use reverie::syscalls::CloneFlags;
 use reverie::syscalls::FromToRaw;
 use reverie::syscalls::LocalMemory;
+use reverie::syscalls::PidfdOpen;
+use reverie::syscalls::Syscall;
 use reverie::syscalls::SyscallInfo;
 use reverie::syscalls::TimerCreate;
 use reverie::syscalls::TimerSettime;
 use reverie::syscalls::Timespec;
 use reverie::syscalls::TimespecMutPtr;
+use reverie::syscalls::Waitid;
 
 use crate::Config;
 use crate::Detcore;
@@ -44,7 +50,9 @@ use crate::ThreadState;
 use crate::scheduler::pid_namespaces::GuestPidAnswer;
 use crate::tool_global::GlobalRequest;
 use crate::tool_global::GlobalResponse;
+use crate::tool_global::ResumeStatus;
 use crate::types::DetPid;
+use crate::types::ExactChildWaitState;
 use crate::types::LogicalTime;
 
 /// The process, led by a thread the test never runs.
@@ -67,6 +75,8 @@ const NESTED_SIBLING: i32 = 3;
 const UNTRANSLATABLE: i32 = 4;
 /// What the global clock reads, in nanoseconds.
 const GUEST_CLOCK_NANOS: u64 = 1_767_225_600_000_000_000;
+/// The descriptor the scripted kernel's `pidfd_open` answers.
+const PIDFD: i32 = 5;
 
 fn process_clock(pid: i32, which: i32) -> i32 {
     (!pid << 3) | which
@@ -78,7 +88,7 @@ fn thread_clock(tid: i32, which: i32) -> i32 {
 
 struct CpuClockGuest {
     config: Config,
-    thread: ThreadState<()>,
+    thread: ThreadState<crate::SeededMode>,
     requests: Mutex<Vec<&'static str>>,
     /// Whether the sibling has exited since the test began.
     sibling_exited: std::sync::atomic::AtomicBool,
@@ -87,29 +97,84 @@ struct CpuClockGuest {
     /// A test inserts a higher count to model the kernel giving an exited
     /// task's number to a new task.
     incarnations: Mutex<std::collections::HashMap<i32, u32>>,
+    /// Whether the other process has exited and been reaped since the test
+    /// began: its number then names no process.
+    other_process_reaped: std::sync::atomic::AtomicBool,
+    /// The `(which, pid, options)` of each `waitid` that reached the scripted
+    /// kernel, which finds no event for it.
+    waitid_probes: Mutex<Vec<(i32, libc::pid_t, i32)>>,
+    /// How many `waitid` probes the scripted kernel answers before it
+    /// panics: a test that expects none, or a few, catches one too many.
+    probe_limit: usize,
+    /// The child event, `(si_code, si_status)` of the other process, that
+    /// the scripted kernel's `waitid` reports; none reports no event.
+    probe_reports: Option<(i32, i32)>,
+    /// What the scheduler answers a wait that asks for a ready child, where
+    /// a test scripts it; any other such question panics.
+    ready_child: Option<(Option<DetPid>, bool)>,
+    /// What the scheduler answers for the state of an exact child's exit,
+    /// where a test scripts it.
+    exit_state: Option<ExactChildWaitState>,
+    /// The kernel reaps the other process and gives its number to a new one
+    /// (incarnation 2) once this many more questions about that number have
+    /// been answered (at least 1).
+    reuse_after_questions: Mutex<Option<usize>>,
+    /// Whether the test drives a waitid, whose probes reserve a scratch
+    /// siginfo so a consuming wait takes effect before either guest output
+    /// can fault. A clock call still panics on a scratch stack.
+    waitid_scratch: bool,
+    /// Whether the test drives a blocking wait, which may use a scratch
+    /// stack, hand off (`RequestResources`) and set its private signal mask
+    /// (`rt_sigprocmask`, `SetSavedGuestSigmask`); a clock call does none of
+    /// these, and each panics unless this is set.
+    blocking_wait: bool,
 }
 
-struct UnusedStack;
-struct UnusedStackGuard;
-impl Drop for UnusedStackGuard {
+/// A scratch stack in this process's own memory (`LocalMemory`): each
+/// allocation is a zeroed heap block of 8-byte words, live until the guard
+/// its commit returns is dropped.
+#[derive(Default)]
+struct ScratchStack(Vec<Box<[u64]>>);
+
+// `Stack::StackGuard` is bounded by `Drop`, which only an explicit impl
+// satisfies; the blocks themselves are freed with the vector.
+impl Drop for ScratchStack {
     fn drop(&mut self) {}
 }
-impl Stack for UnusedStack {
-    type StackGuard = UnusedStackGuard;
+
+impl Stack for ScratchStack {
+    type StackGuard = Self;
+
     fn size(&self) -> usize {
-        panic!("CPU clocks need no scratch stack")
+        self.0.iter().map(|block| block.len() * 8).sum()
     }
+
     fn capacity(&self) -> usize {
-        panic!("CPU clocks need no scratch stack")
+        64 * 1024
     }
-    fn push<'a, T>(&mut self, _: T) -> Addr<'a, T> {
-        panic!("CPU clocks need no scratch stack")
+
+    fn push<'stack, T>(&mut self, value: T) -> Addr<'stack, T> {
+        let address = self.reserve::<T>();
+        // SAFETY: the block holds `size_of::<T>()` bytes, aligned to 8,
+        // which `reserve` checked is enough for `T`.
+        unsafe { std::ptr::write(address.as_raw() as *mut T, value) };
+        Addr::from_raw(address.as_raw()).unwrap()
     }
-    fn reserve<'a, T>(&mut self) -> AddrMut<'a, T> {
-        panic!("CPU clocks need no scratch stack")
+
+    fn reserve<'stack, T>(&mut self) -> AddrMut<'stack, T> {
+        assert!(
+            std::mem::align_of::<T>() <= 8,
+            "an over-aligned guest value"
+        );
+        let words = std::mem::size_of::<T>().div_ceil(8).max(1);
+        let mut block = vec![0_u64; words].into_boxed_slice();
+        let address = block.as_mut_ptr() as usize;
+        self.0.push(block);
+        AddrMut::from_raw(address).unwrap()
     }
+
     fn commit(self) -> Result<Self::StackGuard, Errno> {
-        panic!("CPU clocks need no scratch stack")
+        Ok(self)
     }
 }
 
@@ -123,6 +188,11 @@ impl GlobalRPC<GlobalState> for CpuClockGuest {
             GlobalRequest::WithForwardedCount(_, request) => *request,
             request => request,
         };
+        // The blocking wait's bookkeeping of its private signal mask, which
+        // the configuration decides whether to send; no test checks it.
+        if self.blocking_wait && matches!(request, GlobalRequest::SetSavedGuestSigmask(_)) {
+            return (None, GlobalResponse::SetSavedGuestSigmask(()));
+        }
         let (name, response) = match request {
             GlobalRequest::GlobalTimeLowerBound => (
                 "global-time",
@@ -148,6 +218,9 @@ impl GlobalRPC<GlobalState> for CpuClockGuest {
                 let sibling_exited = self
                     .sibling_exited
                     .load(std::sync::atomic::Ordering::SeqCst);
+                let other_process_reaped = self
+                    .other_process_reaped
+                    .load(std::sync::atomic::Ordering::SeqCst);
                 let incarnation = self
                     .incarnations
                     .lock()
@@ -157,12 +230,48 @@ impl GlobalRPC<GlobalState> for CpuClockGuest {
                     .unwrap_or(1);
                 let answer = match named.as_raw() {
                     SIBLING if sibling_exited => None,
+                    OTHER_PROCESS if other_process_reaped => None,
                     PROCESS | CALLER | SIBLING => Some((DetPid::from_raw(PROCESS), incarnation)),
                     OTHER_PROCESS => Some((named, incarnation)),
                     _ => None,
                 };
+                if named.as_raw() == OTHER_PROCESS {
+                    let mut left = self.reuse_after_questions.lock().unwrap();
+                    match *left {
+                        Some(1) => {
+                            *left = None;
+                            self.incarnations.lock().unwrap().insert(OTHER_PROCESS, 2);
+                        }
+                        Some(questions) => *left = Some(questions - 1),
+                        None => {}
+                    }
+                }
                 ("process-of", GlobalResponse::CpuClockProcess(answer))
             }
+            // `pidfd_open` refuses a pid that names one of Hermit's own tasks.
+            GlobalRequest::NamesHermitTask(_, Some(OTHER_PROCESS), OTHER_PROCESS) => {
+                ("hermit-task", GlobalResponse::NamesHermitTask(false))
+            }
+            // A hand-off: in a run, other threads may run before the reply.
+            GlobalRequest::RequestResources(..) if self.blocking_wait => (
+                "resources",
+                GlobalResponse::RequestResources(ResumeStatus::Normal),
+            ),
+            GlobalRequest::ExactChildWaitState(..) => (
+                "exit-state",
+                GlobalResponse::ExactChildWaitState(
+                    self.exit_state.expect("the test scripted no exit state"),
+                ),
+            ),
+            // Unscripted, a wait asks for a ready child only through a pidfd
+            // whose process is gone, which it must not.
+            GlobalRequest::ReadyChildWait(..) => match self.ready_child {
+                Some(answer) => ("ready-child", GlobalResponse::ReadyChildWait(answer)),
+                None => panic!(
+                    "the wait asked the scheduler for a child by a number whose process the \
+                     pidfd no longer names"
+                ),
+            },
             request => panic!("unexpected request: {request:?}"),
         };
         self.requests.lock().unwrap().push(name);
@@ -177,7 +286,7 @@ impl GlobalRPC<GlobalState> for CpuClockGuest {
 #[reverie::tool]
 impl Guest<Detcore> for CpuClockGuest {
     type Memory = LocalMemory;
-    type Stack = UnusedStack;
+    type Stack = ScratchStack;
     fn pid(&self) -> Pid {
         Pid::from_raw(PROCESS)
     }
@@ -190,23 +299,45 @@ impl Guest<Detcore> for CpuClockGuest {
     fn memory(&self) -> LocalMemory {
         LocalMemory::new()
     }
-    fn thread_state(&self) -> &ThreadState<()> {
+    fn thread_state(&self) -> &ThreadState<crate::SeededMode> {
         &self.thread
     }
-    fn thread_state_mut(&mut self) -> &mut ThreadState<()> {
+    fn thread_state_mut(&mut self) -> &mut ThreadState<crate::SeededMode> {
         &mut self.thread
     }
     async fn regs(&mut self) -> libc::user_regs_struct {
         panic!("CPU clocks need no registers")
     }
-    async fn stack(&mut self) -> UnusedStack {
-        panic!("CPU clocks need no scratch stack")
+    async fn stack(&mut self) -> ScratchStack {
+        assert!(
+            self.blocking_wait || self.waitid_scratch,
+            "CPU clocks need no scratch stack"
+        );
+        ScratchStack::default()
     }
     async fn daemonize(&mut self) {
         panic!("CPU clocks must not daemonize")
     }
     async fn inject<S: SyscallInfo>(&mut self, call: S) -> Result<i64, Errno> {
-        panic!("CPU clocks are not injected: {:?}", call.number())
+        let (number, args) = call.into_parts();
+        match Syscall::from_raw(number, args) {
+            Syscall::PidfdOpen(_) => Ok(PIDFD.into()),
+            // A blocking wait's private signal mask, set and restored.
+            Syscall::RtSigprocmask(_) if self.blocking_wait => Ok(0),
+            Syscall::Waitid(call) => {
+                let mut probes = self.waitid_probes.lock().unwrap();
+                assert!(
+                    probes.len() < self.probe_limit,
+                    "the wait probed the kernel more often than the test expects: {probes:?}"
+                );
+                probes.push((call.which(), call.pid(), call.options()));
+                if let (Some((code, status)), Some(info)) = (self.probe_reports, call.info()) {
+                    report_child_event(info.as_raw(), code, status);
+                }
+                Ok(0)
+            }
+            _ => panic!("CPU clocks are not injected: {number:?}"),
+        }
     }
     async fn tail_inject<S: SyscallInfo>(&mut self, _: S) -> reverie::Never {
         panic!("CPU clocks are not injected")
@@ -232,7 +363,7 @@ fn setup() -> (Detcore, CpuClockGuest, (LogicalTime, LogicalTime)) {
         ..Config::default()
     };
     let tool = <Detcore as Tool>::new(Pid::from_raw(PROCESS), &config);
-    let mut caller = ThreadState::new(DetPid::from_raw(CALLER), &config, ());
+    let mut caller = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(CALLER), &config, ());
     caller.detpid = Some(DetPid::from_raw(PROCESS));
     caller.thread_logical_time.add_rcbs(1_000);
     caller.thread_logical_time.add_syscall_with_cost(30_000);
@@ -257,6 +388,15 @@ fn setup() -> (Detcore, CpuClockGuest, (LogicalTime, LogicalTime)) {
         requests: Mutex::new(Vec::new()),
         sibling_exited: std::sync::atomic::AtomicBool::new(false),
         incarnations: Mutex::new(std::collections::HashMap::new()),
+        other_process_reaped: std::sync::atomic::AtomicBool::new(false),
+        waitid_probes: Mutex::new(Vec::new()),
+        probe_limit: usize::MAX,
+        probe_reports: None,
+        ready_child: None,
+        exit_state: None,
+        reuse_after_questions: Mutex::new(None),
+        waitid_scratch: false,
+        blocking_wait: false,
     };
     (tool, guest, sibling_time)
 }
@@ -920,6 +1060,486 @@ async fn timer_settime_after_the_timers_thread_number_is_reused_is_esrch() {
                 .unwrap(),
             0,
             "{clock}"
+        );
+    }
+}
+
+/// A pidfd on the other process, opened with `flags` through the real
+/// `pidfd_open` handler, in a run that keeps no virtual file metadata (so
+/// the handler injects no `fstat`) and sequentializes threads or not. What
+/// `pidfd_open` asks the scheduler is not checked here.
+async fn open_pidfd(sequentialize_threads: bool, flags: u32) -> (Detcore, CpuClockGuest) {
+    let (tool, mut guest, _) = setup();
+    guest.config.virtualize_metadata = false;
+    guest.config.sequentialize_threads = sequentialize_threads;
+    guest.waitid_scratch = true;
+    let call = PidfdOpen::new()
+        .with_pid(OTHER_PROCESS as u32)
+        .with_flags(flags);
+    assert_eq!(
+        tool.handle_pidfd_open(&mut guest, call).await.unwrap(),
+        i64::from(PIDFD)
+    );
+    take_requests(&guest);
+    (tool, guest)
+}
+
+/// `waitid(P_PIDFD, PIDFD, info, options, NULL)` through the real handler.
+async fn waitid_into(
+    tool: &Detcore,
+    guest: &mut CpuClockGuest,
+    options: i32,
+    info: &mut libc::siginfo_t,
+) -> Result<i64, Error> {
+    let call = Waitid::new()
+        .with_which(libc::P_PIDFD as i32)
+        .with_pid(PIDFD)
+        .with_info(Some(
+            AddrMut::from_ptr(info as *mut libc::siginfo_t).unwrap(),
+        ))
+        .with_options(options)
+        .with_rusage(None);
+    tool.handle_waitid(guest, call).await
+}
+
+/// [`waitid_into`] a zeroed `info`, and the `si_pid` the wait left in it.
+async fn wait_on_pidfd(
+    tool: &Detcore,
+    guest: &mut CpuClockGuest,
+    options: i32,
+) -> (Result<i64, Error>, libc::pid_t) {
+    // SAFETY: `siginfo_t` is plain data, valid when zeroed.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let result = waitid_into(tool, guest, options, &mut info).await;
+    // SAFETY: waitid leaves zeroed output or writes the SIGCHLD variant.
+    (result, unsafe { info.si_pid() })
+}
+
+fn take_waitid_probes(guest: &CpuClockGuest) -> Vec<(i32, libc::pid_t, i32)> {
+    std::mem::take(&mut *guest.waitid_probes.lock().unwrap())
+}
+
+/// Write at `info` the record the kernel's waitid writes for an event of
+/// the other process: `si_signo`, `si_errno`, `si_code`, then, after the
+/// union's alignment, `si_pid`, `si_uid` and `si_status`, as every 64-bit
+/// Linux `siginfo_t` lays them out. libc gives no way to build one.
+fn report_child_event(info: usize, code: i32, status: i32) {
+    let words: [i32; 7] = [libc::SIGCHLD, 0, code, 0, OTHER_PROCESS, 0, status];
+    // SAFETY: `info` is the test's own `siginfo_t`, 128 bytes aligned to 8,
+    // so its first seven 32-bit words are in bounds.
+    unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), info as *mut i32, words.len()) };
+}
+
+/// A pidfd holds its process, not the process's number. Once that process
+/// has been reaped, whether or not the kernel has since given its number to
+/// a new task, a `waitid(P_PIDFD)` through the pidfd answers ECHILD at once:
+/// `WNOHANG` or blocking, terminal or not, and on an `O_NONBLOCK` pidfd too
+/// (`__do_wait`, kernel/exit.c: a `struct pid` with no task left is
+/// `notask`, and `kernel_waitid` turns only a zero answer into EAGAIN). The
+/// wait asks the scheduler one thing, before anything that could yield:
+/// whether the pidfd's process is still the one it was opened on. It looks
+/// for no child by the number and reaches no kernel wait.
+#[tokio::test]
+async fn waitid_through_a_pidfd_whose_process_is_gone_is_echild() {
+    for flags in [0, libc::O_NONBLOCK as u32] {
+        for reused in [true, false] {
+            let (tool, mut guest) = open_pidfd(true, flags).await;
+            if reused {
+                // The kernel gave the reaped process's number to a new one.
+                guest.incarnations.lock().unwrap().insert(OTHER_PROCESS, 2);
+            } else {
+                guest
+                    .other_process_reaped
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            for options in [
+                libc::WEXITED | libc::WNOHANG,
+                libc::WEXITED,
+                libc::WEXITED | libc::WSTOPPED | libc::WNOHANG,
+                libc::WSTOPPED | libc::WCONTINUED,
+            ] {
+                let (result, _) = wait_on_pidfd(&tool, &mut guest, options).await;
+                assert_eq!(
+                    errno(result),
+                    Errno::ECHILD,
+                    "flags {flags:#x}, reused {reused}, options {options:#x}"
+                );
+                assert_eq!(
+                    take_requests(&guest),
+                    ["process-of"],
+                    "flags {flags:#x}, reused {reused}, options {options:#x}"
+                );
+            }
+            assert!(
+                take_waitid_probes(&guest).is_empty(),
+                "no wait reached the kernel"
+            );
+        }
+    }
+}
+
+/// A wait through a pidfd for a state the scheduler does not model (stopped
+/// or continued, here) probes the kernel once: for the pidfd's process, by
+/// its pid as `P_PID`, never by the guest's descriptor number, which another
+/// thread may close and reuse while the probe's resource request lets it
+/// run. Linux resolves the descriptor once, at entry (`pidfd_get_pid` from
+/// `kernel_waitid_prepare`, kernel/exit.c). The probe is always `WNOHANG`:
+/// for an `O_NONBLOCK` pidfd, whose wait did not ask for it, the kernel
+/// would otherwise block in the probe, so its no-event answer becomes
+/// EAGAIN, as `kernel_waitid` answers through the descriptor. The wait
+/// checks that the pidfd's process is still the one it was opened on at
+/// entry and again after each hand-off before the probe: one for a
+/// `WNOHANG` wait, two for the `O_NONBLOCK` pidfd's. Threads are not
+/// sequentialized here, so the resource requests are no scheduler requests.
+#[tokio::test]
+async fn waitid_through_a_pidfd_probes_its_process_never_its_number() {
+    let events = libc::WSTOPPED | libc::WCONTINUED;
+    for (flags, options, expected, checks) in [
+        (0, events | libc::WNOHANG, Ok(0), 2),
+        (libc::O_NONBLOCK as u32, events, Err(Errno::EAGAIN), 3),
+    ] {
+        let (tool, mut guest) = open_pidfd(false, flags).await;
+        let (result, si_pid) = wait_on_pidfd(&tool, &mut guest, options).await;
+        assert_eq!(
+            take_waitid_probes(&guest),
+            [(libc::P_PID as i32, OTHER_PROCESS, events | libc::WNOHANG)],
+            "flags {flags:#x}: the probe must name the pidfd's process, not descriptor \
+             {PIDFD}, and must not block"
+        );
+        assert_eq!(
+            result.map_err(|error| error.into_errno().unwrap()),
+            expected,
+            "flags {flags:#x}"
+        );
+        assert_eq!(si_pid, 0, "flags {flags:#x}: there is no event to report");
+        assert_eq!(
+            take_requests(&guest),
+            vec!["process-of"; checks],
+            "flags {flags:#x}: the identity checks at entry and after each hand-off"
+        );
+    }
+}
+
+/// One wait through a blocking pidfd on the other process, in a run that
+/// sequentializes threads, during which the kernel reaps that process and
+/// gives its number to a new one once `checks` identity checks have passed.
+/// `ready_child` and `exit_state` script the scheduler. The wait must answer
+/// ECHILD with every field `sys_waitid` writes on an error zeroed (each
+/// starts as a sentinel), inject exactly the `probes`, and make exactly the
+/// `requests` of the scheduler, the last of which is the check that failed.
+async fn wait_across_a_reuse_is_echild(
+    options: i32,
+    ready_child: Option<(Option<DetPid>, bool)>,
+    exit_state: Option<ExactChildWaitState>,
+    checks: usize,
+    probes: &[(i32, libc::pid_t, i32)],
+    requests: &[&str],
+) {
+    let (tool, mut guest) = open_pidfd(true, 0).await;
+    guest.blocking_wait = true;
+    guest.ready_child = ready_child;
+    guest.exit_state = exit_state;
+    guest.probe_limit = probes.len();
+    *guest.reuse_after_questions.lock().unwrap() = Some(checks);
+    // SAFETY: `siginfo_t` is plain data, valid for any bytes.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: as above; one `siginfo_t` is written.
+    unsafe { std::ptr::write_bytes(&mut info as *mut libc::siginfo_t, 0xa5, 1) };
+    let result = waitid_into(&tool, &mut guest, options, &mut info).await;
+    assert_eq!(
+        take_waitid_probes(&guest),
+        probes,
+        "a probe named the reused number"
+    );
+    assert_eq!(errno(result), Errno::ECHILD);
+    assert_eq!(take_requests(&guest), requests);
+    // SAFETY: plain data; the union is read as its SIGCHLD variant.
+    let written = unsafe {
+        (
+            info.si_signo,
+            info.si_errno,
+            info.si_code,
+            info.si_pid(),
+            info.si_uid(),
+            info.si_status(),
+        )
+    };
+    assert_eq!(
+        written,
+        (0, 0, 0, 0, 0, 0),
+        "the error left the sentinel in siginfo"
+    );
+}
+
+/// (i) The one-shot path's resource request is a hand-off. The check at the
+/// top of its child selection, right after it, answers ECHILD before the
+/// scheduler is asked for a ready child by number: without it, "no event
+/// yet" for the new process would be answered as 0.
+#[tokio::test]
+async fn waitid_through_a_pidfd_rechecks_after_the_one_shot_hand_off() {
+    wait_across_a_reuse_is_echild(
+        libc::WEXITED | libc::WNOHANG,
+        Some((None, true)),
+        None,
+        1,
+        &[],
+        &["process-of", "ready-child", "resources", "process-of"],
+    )
+    .await;
+}
+
+/// A wait without `WNOHANG` hands off first, to snapshot its pidfd's
+/// flags. The check after that hand-off answers ECHILD before the scheduler
+/// is asked whether the number is the caller's child.
+#[tokio::test]
+async fn waitid_through_a_pidfd_rechecks_after_its_first_hand_off() {
+    wait_across_a_reuse_is_echild(
+        libc::WEXITED,
+        Some((None, true)),
+        None,
+        1,
+        &[],
+        &["process-of", "resources", "process-of"],
+    )
+    .await;
+}
+
+/// (iv) The blocking path checks before it parks on the number, so it never
+/// waits for a new process's exit.
+#[tokio::test]
+async fn waitid_through_a_pidfd_rechecks_before_parking() {
+    wait_across_a_reuse_is_echild(
+        libc::WEXITED,
+        Some((None, true)),
+        None,
+        2,
+        &[],
+        &[
+            "process-of",
+            "resources",
+            "process-of",
+            "ready-child",
+            "process-of",
+        ],
+    )
+    .await;
+}
+
+/// The park is a hand-off: the check on waking answers ECHILD before the
+/// scheduler is asked for a ready child by number.
+#[tokio::test]
+async fn waitid_through_a_pidfd_rechecks_on_waking() {
+    wait_across_a_reuse_is_echild(
+        libc::WEXITED,
+        Some((None, true)),
+        None,
+        3,
+        &[],
+        &[
+            "process-of",
+            "resources",
+            "process-of",
+            "ready-child",
+            "process-of",
+            "resources",
+            "process-of",
+        ],
+    )
+    .await;
+}
+
+/// (ii) The blocking path's ready child is the pidfd's process readied by
+/// number, after a wait for its physical exit that can hand off: the check
+/// there answers ECHILD before the child's pid lookup and its wait.
+#[tokio::test]
+async fn waitid_through_a_pidfd_rechecks_before_binding_its_ready_child() {
+    wait_across_a_reuse_is_echild(
+        libc::WEXITED,
+        Some((Some(DetPid::from_raw(OTHER_PROCESS)), true)),
+        Some(ExactChildWaitState::LogicallyExited),
+        4,
+        &[],
+        &[
+            "process-of",
+            "resources",
+            "process-of",
+            "ready-child",
+            "process-of",
+            "resources",
+            "process-of",
+            "ready-child",
+            "exit-state",
+            "process-of",
+        ],
+    )
+    .await;
+}
+
+/// (iii) A blocking wait for a stop or continue polls the kernel by the
+/// number: the check before each poll answers ECHILD before the pid lookup
+/// and the probe.
+#[tokio::test]
+async fn waitid_through_a_pidfd_rechecks_before_each_poll() {
+    wait_across_a_reuse_is_echild(
+        libc::WSTOPPED | libc::WCONTINUED,
+        None,
+        None,
+        4,
+        &[],
+        &[
+            "process-of",
+            "resources",
+            "process-of",
+            "process-of",
+            "resources",
+            "process-of",
+            "process-of",
+        ],
+    )
+    .await;
+}
+
+/// The one-shot path's wait for its ready child's physical exit is a
+/// hand-off: the check after it answers ECHILD before the child's pid
+/// lookup and its wait.
+#[tokio::test]
+async fn waitid_through_a_pidfd_rechecks_after_waiting_for_a_physical_exit() {
+    wait_across_a_reuse_is_echild(
+        libc::WEXITED | libc::WNOHANG,
+        Some((Some(DetPid::from_raw(OTHER_PROCESS)), true)),
+        Some(ExactChildWaitState::PhysicalExitPending),
+        2,
+        &[],
+        &[
+            "process-of",
+            "ready-child",
+            "resources",
+            "process-of",
+            "ready-child",
+            "exit-state",
+            "resources",
+            "exit-state",
+            "process-of",
+        ],
+    )
+    .await;
+}
+
+/// The one-shot path yields while its ready child is not yet waitable in
+/// the kernel, then waits for it again: the check after the yield answers
+/// ECHILD before that second wait.
+#[tokio::test]
+async fn waitid_through_a_pidfd_rechecks_after_yielding_for_its_ready_child() {
+    wait_across_a_reuse_is_echild(
+        libc::WEXITED | libc::WNOHANG,
+        Some((Some(DetPid::from_raw(OTHER_PROCESS)), true)),
+        Some(ExactChildWaitState::LogicallyExited),
+        3,
+        &[(
+            libc::P_PID as i32,
+            OTHER_PROCESS,
+            libc::WEXITED | libc::WNOHANG,
+        )],
+        &[
+            "process-of",
+            "ready-child",
+            "resources",
+            "process-of",
+            "ready-child",
+            "exit-state",
+            "process-of",
+            "process-of",
+        ],
+    )
+    .await;
+}
+
+/// An `O_NONBLOCK` pidfd's wait without `WNOHANG` takes the one-shot path.
+/// For a ready child it injects `waitid(P_PID)` on the child's pid, which no
+/// longer names the descriptor, so the kernel would not take the pidfd's
+/// `O_NONBLOCK`: the injection must carry `WNOHANG` itself, as the probe of
+/// a pidfd's process does. This test observes one thing, deterministically:
+/// whether the injected waitid in that arm lacks WNOHANG for an O_NONBLOCK
+/// pidfd, asserted on the recorded injection options in the scripted
+/// harness. "Blocks for host time" is not itself observable in the test.
+/// The scheduler reports the child ready and logically exited, and the
+/// scripted kernel finds no event, so the wait yields; the kernel gives the
+/// number to a new process after the fourth identity check, so the check
+/// after the yield answers ECHILD instead of a second injection. Without
+/// `WNOHANG` there, the recorded options are `WEXITED` alone and the first
+/// assertion fails.
+#[tokio::test]
+async fn waitid_through_a_nonblocking_pidfd_injects_wnohang_for_its_ready_child() {
+    let (tool, mut guest) = open_pidfd(true, libc::O_NONBLOCK as u32).await;
+    // The wait hands off (`RequestResources`) once, to snapshot its pidfd's
+    // flags.
+    guest.blocking_wait = true;
+    guest.ready_child = Some((Some(DetPid::from_raw(OTHER_PROCESS)), true));
+    guest.exit_state = Some(ExactChildWaitState::LogicallyExited);
+    guest.probe_limit = 1;
+    *guest.reuse_after_questions.lock().unwrap() = Some(4);
+    let (result, _) = wait_on_pidfd(&tool, &mut guest, libc::WEXITED).await;
+    assert_eq!(
+        take_waitid_probes(&guest),
+        [(
+            libc::P_PID as i32,
+            OTHER_PROCESS,
+            libc::WEXITED | libc::WNOHANG,
+        )],
+        "the injected waitid for an O_NONBLOCK pidfd's ready child lacks WNOHANG"
+    );
+    assert_eq!(errno(result), Errno::ECHILD);
+    assert_eq!(
+        take_requests(&guest),
+        [
+            "process-of",
+            "resources",
+            "process-of",
+            "ready-child",
+            "process-of",
+            "ready-child",
+            "exit-state",
+            "process-of",
+            "process-of",
+        ]
+    );
+}
+
+/// A stop or continue of the pidfd's process, reported by the rewritten
+/// one-shot probe (`P_PID` with `WNOHANG`), reaches the guest as the kernel
+/// wrote it, through `task_of_guest_pid` and `finish_waitid_result`:
+/// `si_pid` names the process, and `si_code` and `si_status` the event. An
+/// `O_NONBLOCK` pidfd's wait reports an event too; only no event is EAGAIN.
+#[tokio::test]
+async fn waitid_through_a_pidfd_reports_a_stop_or_continue_from_its_probe() {
+    let stopped = (libc::CLD_STOPPED, libc::SIGSTOP);
+    let continued = (libc::CLD_CONTINUED, libc::SIGCONT);
+    for (flags, options, (code, status)) in [
+        (0, libc::WSTOPPED | libc::WNOHANG, stopped),
+        (0, libc::WCONTINUED | libc::WNOHANG, continued),
+        (libc::O_NONBLOCK as u32, libc::WSTOPPED, stopped),
+    ] {
+        let (tool, mut guest) = open_pidfd(false, flags).await;
+        guest.probe_reports = Some((code, status));
+        // SAFETY: `siginfo_t` is plain data, valid when zeroed.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let result = waitid_into(&tool, &mut guest, options, &mut info).await;
+        assert_eq!(
+            take_waitid_probes(&guest),
+            [(libc::P_PID as i32, OTHER_PROCESS, options | libc::WNOHANG)],
+            "{code}: the probe names the pidfd's process"
+        );
+        assert_eq!(
+            result.map_err(|error| error.into_errno().unwrap()),
+            Ok(0),
+            "{code}"
+        );
+        assert_eq!(info.si_signo, libc::SIGCHLD, "{code}");
+        assert_eq!(info.si_code, code);
+        // SAFETY: the wait wrote the SIGCHLD variant.
+        assert_eq!(
+            unsafe { (info.si_pid(), info.si_status()) },
+            (OTHER_PROCESS, status)
         );
     }
 }

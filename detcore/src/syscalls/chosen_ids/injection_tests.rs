@@ -23,8 +23,10 @@ use reverie::Pid;
 use reverie::Stack;
 use reverie::Tool;
 use reverie::reserved_input::InputAbi;
+use reverie::reserved_input::InputExposure;
 use reverie::reserved_input::InputGrantKind;
 use reverie::reserved_input::InputOperationScope;
+use reverie::reserved_input::InputTarget;
 use reverie::reserved_input::InputTaskId;
 use reverie::reserved_input::PhysicalInjectionReceipt;
 use reverie::reserved_input::ReservedInputControl;
@@ -82,12 +84,14 @@ struct PolicyRefused(String);
 
 struct CloneGuest {
     config: Config,
-    thread: ThreadState<()>,
+    thread: ThreadState<crate::SeededMode>,
     original_args: Box<[u8; CLONE_ARGS_SIZE_VER2]>,
     original_expected: [u8; CLONE_ARGS_SIZE_VER2],
     original_set_tid: Option<Box<[i32; 1]>>,
     original_result: Result<i64, Errno>,
     rewritten_errno: Errno,
+    /// A task the rewritten call creates (its ID), where the test scripts one.
+    rewritten_birth: Option<i64>,
     attempts: Vec<bool>,
     host_id_reports: AtomicUsize,
     proof_context: bool,
@@ -113,13 +117,14 @@ impl CloneGuest {
         original_args[32..40].copy_from_slice(&(libc::SIGCHLD as u64).to_ne_bytes());
         let (input_control, input_task) = Self::input_owner(5000);
         Self {
-            thread: ThreadState::new(DetPid::from_raw(5000), &config, ()),
+            thread: ThreadState::<crate::SeededMode>::new(DetPid::from_raw(5000), &config, ()),
             config,
             original_expected: *original_args,
             original_args,
             original_set_tid: None,
             original_result,
             rewritten_errno: Errno::EINVAL,
+            rewritten_birth: None,
             attempts: Vec::new(),
             host_id_reports: AtomicUsize::new(0),
             proof_context: false,
@@ -162,6 +167,29 @@ impl CloneGuest {
         )
     }
 
+    /// The original call's `struct clone_args`, read as
+    /// `Detcore::handle_clone_family` reads it, once, for the plan.
+    fn original_read(&self) -> Clone3Read {
+        let Syscall::Clone3(clone) = self.original_call() else {
+            unreachable!("the original call is a clone3")
+        };
+        read_clone_args(
+            &self.memory(),
+            FaultWitness::for_backend(&self.config.backend, self.tid().as_raw()),
+            &clone,
+        )
+    }
+
+    /// The `set_tid` array that `read` names, read as
+    /// `Detcore::handle_clone_family` reads it, once, right after the struct.
+    fn original_set_tid_read(&self, read: &Clone3Read) -> Option<SetTidRead> {
+        read_clone3_set_tid(
+            &self.memory(),
+            FaultWitness::for_backend(&self.config.backend, self.tid().as_raw()),
+            read,
+        )
+    }
+
     fn chosen(&self, id: i32) -> ClonePlan {
         ClonePlan::Chosen(ChosenId {
             set_tid: vec![id],
@@ -179,7 +207,7 @@ impl CloneGuest {
         self.config.sequentialize_threads = true;
         self.config.inherited_seccomp = detcore_model::config::InheritedSeccomp::Disabled;
         self.proof_context = true;
-        self.thread = ThreadState::new(
+        self.thread = ThreadState::<crate::SeededMode>::new(
             DetPid::from_raw(std::process::id() as i32),
             &self.config,
             (),
@@ -198,7 +226,7 @@ impl CloneGuest {
         if !self.real_identity {
             assert!(self.attempts.is_empty());
             self.real_identity = true;
-            self.thread = ThreadState::new(
+            self.thread = ThreadState::<crate::SeededMode>::new(
                 DetPid::from_raw(std::process::id() as i32),
                 &self.config,
                 (),
@@ -284,10 +312,10 @@ impl Guest<Detcore> for CloneGuest {
     fn memory(&self) -> Self::Memory {
         LocalMemory::new()
     }
-    fn thread_state(&self) -> &ThreadState<()> {
+    fn thread_state(&self) -> &ThreadState<crate::SeededMode> {
         &self.thread
     }
-    fn thread_state_mut(&mut self) -> &mut ThreadState<()> {
+    fn thread_state_mut(&mut self) -> &mut ThreadState<crate::SeededMode> {
         &mut self.thread
     }
     async fn regs(&mut self) -> libc::user_regs_struct {
@@ -384,11 +412,19 @@ impl Guest<Detcore> for CloneGuest {
             .backend_verified_image(receipt.id(), image.bytes())?;
         self.input_control.backend_issued(receipt.id())?;
         let result = self.scripted_call(call, Some(&image));
+        // A success is scripted only where a test says so: a birth of the
+        // rewritten call (`rewritten_birth`), or the success of the guest's own
+        // call, issued as made from the page (`original_result`).
         assert!(
-            result.is_err(),
-            "the attribution fixture scripts no child birth"
+            result.is_err() || self.rewritten_birth.is_some() || self.original_result.is_ok(),
+            "the attribution fixture scripts no child birth unless a test says so"
         );
-        self.input_control.backend_no_child(receipt.id())?;
+        if result.is_ok() {
+            // A mock numeric PID is not a native retained birth.
+            self.input_control.backend_unknown_outcome(receipt.id())?;
+        } else {
+            self.input_control.backend_no_child(receipt.id())?;
+        }
         Ok(result)
     }
     async fn tail_inject<S: SyscallInfo>(&mut self, _: S) -> reverie::Never {
@@ -416,7 +452,6 @@ impl CloneGuest {
             panic!("expected clone3, got {number}")
         };
         assert_eq!(clone.size(), CLONE_ARGS_SIZE_VER2);
-        let original = clone.args().unwrap().as_raw() == self.original_args.as_ptr() as usize;
         let mut bytes = [0; CLONE_ARGS_SIZE_VER2];
         if let Some(image) = image {
             assert!(image.read(clone.args().unwrap().as_raw() as u64, &mut bytes));
@@ -425,23 +460,63 @@ impl CloneGuest {
                 .read_exact(clone.args().unwrap().cast::<u8>(), &mut bytes)
                 .unwrap();
         }
+        // The guest's own call is issued from its own struct, or, as made from
+        // the reserved-input page, from an image of it that names the entries
+        // of the guest's own array and no other: the rewrite adds one.
+        let as_made_image = image.is_some_and(|image| {
+            let count = u64::from_ne_bytes(bytes[SET_TID_SIZE_OFFSET..80].try_into().unwrap());
+            let address = u64::from_ne_bytes(bytes[SET_TID_OFFSET..72].try_into().unwrap());
+            match &self.original_set_tid {
+                // The guest gave no array, and the image names none.
+                None => count == 0,
+                // The image names an array of the guest's own entries, which the
+                // rewrite's (the added ID) is not.
+                Some(ids) => {
+                    let mut entries = vec![0_u8; ids.len() * 4];
+                    count == ids.len() as u64
+                        && image.read(address, &mut entries)
+                        && entries
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|entry| i32::from_ne_bytes(*entry))
+                            .eq(ids.iter().copied())
+                }
+            }
+        });
+        let original =
+            as_made_image || clone.args().unwrap().as_raw() == self.original_args.as_ptr() as usize;
         self.attempts.push(original);
         if original {
-            assert_eq!(bytes, self.original_expected);
+            let mut expected = self.original_expected;
+            if as_made_image && self.original_set_tid.is_some() {
+                // The image names its own copy of the array.
+                expected[SET_TID_OFFSET..SET_TID_OFFSET + 8]
+                    .copy_from_slice(&bytes[SET_TID_OFFSET..SET_TID_OFFSET + 8]);
+            }
+            assert_eq!(bytes, expected);
             if let Some(ids) = &self.original_set_tid {
                 let address = u64::from_ne_bytes(bytes[SET_TID_OFFSET..72].try_into().unwrap());
-                assert_eq!(address as usize, ids.as_ptr() as usize);
+                if let Some(image) = image.filter(|_| as_made_image) {
+                    let mut entry = [0; 4];
+                    assert!(image.read(address, &mut entry));
+                    assert_eq!(i32::from_ne_bytes(entry), ids[0]);
+                } else {
+                    assert_eq!(address as usize, ids.as_ptr() as usize);
+                }
                 assert_eq!(&bytes[SET_TID_SIZE_OFFSET..80], &1_u64.to_ne_bytes());
             } else {
                 assert_eq!(&bytes[SET_TID_OFFSET..SET_TID_SIZE_OFFSET + 8], &[0; 16]);
             }
             self.original_result
         } else {
+            // What the rewrite carries is what was read of the guest's call,
+            // whatever its struct holds now.
             assert_eq!(
                 &bytes[..SET_TID_OFFSET],
-                &self.original_args[..SET_TID_OFFSET]
+                &self.original_expected[..SET_TID_OFFSET]
             );
-            assert_eq!(&bytes[80..], &self.original_args[80..]);
+            assert_eq!(&bytes[80..], &self.original_expected[80..]);
             let count = if self.proof_context { 2_u64 } else { 1_u64 };
             assert_eq!(&bytes[SET_TID_SIZE_OFFSET..80], &count.to_ne_bytes());
             let address = u64::from_ne_bytes(bytes[SET_TID_OFFSET..72].try_into().unwrap());
@@ -461,7 +536,7 @@ impl CloneGuest {
                 vec![5001]
             };
             assert_eq!(observed, expected);
-            Err(self.rewritten_errno)
+            self.rewritten_birth.ok_or(self.rewritten_errno)
         }
     }
 }
@@ -678,7 +753,12 @@ async fn retained_guest_chosen_clone3_refuses_later_staging_or_reports_native_id
         guest.retain_original_birth = true;
         let tool = Detcore::new(guest.tid(), &guest.config);
         let original = guest.original_call();
-        let plan = tool.plan_clone_id(&mut guest, &original).await.unwrap();
+        let read = guest.original_read();
+        let set_tid = guest.original_set_tid_read(&read);
+        let plan = tool
+            .plan_clone_id(&mut guest, &original, Some(&read), set_tid.as_ref())
+            .await
+            .unwrap();
         assert!(matches!(&plan, ClonePlan::GuestChosen));
         assert_eq!(
             tool.inject_clone_planned(&mut guest, original, plan, false)
@@ -720,6 +800,189 @@ async fn retained_guest_chosen_clone3_refuses_later_staging_or_reports_native_id
     }
 }
 
+/// A clone3 is planned from the one read of its struct that the caller made
+/// (`Detcore::handle_clone_family`), never from a second read of the guest's
+/// own struct, which a sibling thread can rewrite meanwhile. Here the struct
+/// loses the `set_tid` it named after the read, and the plan is still the
+/// guest's own choice, which the read holds.
+#[tokio::test]
+async fn a_clone3_is_planned_from_the_read_it_is_given_not_the_guests_struct() {
+    let mut guest = CloneGuest::new(true, Ok(6000));
+    guest.set_guest_choice(6000);
+    let tool = Detcore::new(guest.tid(), &guest.config);
+    let original = guest.original_call();
+    let read = guest.original_read();
+    let set_tid = guest.original_set_tid_read(&read);
+    assert!(
+        matches!(&read, Clone3Read::Bytes(bytes) if bytes[SET_TID_SIZE_OFFSET..80] == 1_u64.to_ne_bytes()),
+        "{read:?}"
+    );
+    // A sibling thread clears the guest's struct: no set_tid any more.
+    guest.original_args[SET_TID_OFFSET..80].fill(0);
+    let rewritten = guest.original_read();
+    assert!(
+        matches!(&rewritten, Clone3Read::Bytes(bytes) if bytes[SET_TID_OFFSET..80] == [0; 16]),
+        "{rewritten:?}"
+    );
+    let plan = tool
+        .plan_clone_id(&mut guest, &original, Some(&read), set_tid.as_ref())
+        .await
+        .unwrap();
+    assert!(matches!(&plan, ClonePlan::GuestChosen), "{plan:?}");
+}
+
+/// The `set_tid` array of a clone3 is read once, with the struct, and the plan
+/// is made from that read, never from a second read of the guest's own array,
+/// which a sibling thread can rewrite meanwhile. A call with `CLONE_UNTRACED`
+/// is planned with the entries it read, which it issues rewritten without the
+/// flag: here the array holds 6000 when it is read, and 7000 after.
+#[tokio::test]
+async fn a_set_tid_array_is_planned_from_the_read_it_is_given_not_the_guests_array() {
+    let mut guest = CloneGuest::new(true, Ok(6000));
+    guest.set_guest_choice(6000);
+    guest.original_args[..8].copy_from_slice(&(libc::CLONE_UNTRACED as u64).to_ne_bytes());
+    let tool = Detcore::new(guest.tid(), &guest.config);
+    let original = guest.original_call();
+    let read = guest.original_read();
+    let set_tid = guest.original_set_tid_read(&read);
+    assert_eq!(set_tid, Some(Ok(vec![6000])));
+    // A sibling thread rewrites the guest's array after the read.
+    guest.original_set_tid.as_mut().unwrap()[0] = 7000;
+    let rewritten = guest.original_set_tid_read(&read);
+    assert_eq!(rewritten, Some(Ok(vec![7000])));
+    let plan = tool
+        .plan_clone_id(&mut guest, &original, Some(&read), set_tid.as_ref())
+        .await
+        .unwrap();
+    let ClonePlan::Chosen(chosen) = &plan else {
+        panic!("{plan:?}")
+    };
+    assert_eq!(chosen.set_tid, [6000], "{chosen:?}");
+    assert!(chosen.guest_entries && chosen.untraced, "{chosen:?}");
+}
+
+/// The sample of the original call that attributes an `EINVAL` to it
+/// (`AddedIdEvidence`) is taken of the call it is given, and of nothing else.
+/// `Detcore::inject_clone_family` gives it the staged copy of the struct it
+/// read, so a sibling thread that rewrites the guest's own struct afterwards
+/// changes nothing the evidence sees: it describes the call that is issued.
+/// The guest's own, rewritten struct, as the call, is not the one the plan was
+/// made from, so it is no evidence (even where it differs only in a field that
+/// the array's entries do not show), and a run that needs every ID chosen refuses.
+#[tokio::test]
+async fn an_added_id_evidence_is_sampled_from_the_call_it_is_given() {
+    // The plan is made from the read, before a sibling rewrites anything. The
+    // call names a private image of the struct, as the staged copy is, and then
+    // a sibling points the guest's own struct at another array.
+    let mut staged = CloneGuest::new(true, Ok(6000));
+    staged.enable_fresh_attempt();
+    let plan = staged.fresh_plan(5001);
+    let image = staged.original_args.clone();
+    let call = Syscall::Clone3(
+        syscalls::Clone3::new()
+            .with_args(AddrMut::from_raw(image.as_ptr() as usize))
+            .with_size(CLONE_ARGS_SIZE_VER2),
+    );
+    let elsewhere = Box::new([7]);
+    staged.original_args[SET_TID_OFFSET..SET_TID_OFFSET + 8]
+        .copy_from_slice(&(elsewhere.as_ptr() as u64).to_ne_bytes());
+    let tool = Detcore::new(staged.tid(), &staged.config);
+    assert_eq!(
+        tool.inject_clone_planned(&mut staged, call, plan, false)
+            .await,
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(staged.attempts, [false]);
+    assert_eq!(*staged.registry_queries.lock().unwrap(), [5001, 5001]);
+    assert_eq!(staged.host_id_reports.load(SeqCst), 0);
+
+    // The same rewrite, with the guest's own struct as the call: the evidence
+    // is of a struct the plan was not made from.
+    let mut own = CloneGuest::new(true, Ok(6000));
+    own.enable_fresh_attempt();
+    let plan = own.fresh_plan(5001);
+    let elsewhere = Box::new([7]);
+    own.original_args[SET_TID_OFFSET..SET_TID_OFFSET + 8]
+        .copy_from_slice(&(elsewhere.as_ptr() as u64).to_ne_bytes());
+    let tool = Detcore::new(own.tid(), &own.config);
+    let call = own.original_call();
+    let refused =
+        std::panic::AssertUnwindSafe(tool.inject_clone_planned(&mut own, call, plan, false))
+            .catch_unwind()
+            .await
+            .expect_err("a struct that is not the one planned from is no evidence of its EINVAL");
+    assert!(refused.downcast_ref::<PolicyRefused>().is_some());
+    assert_eq!(own.attempts, [false]);
+    // A sample that is no evidence is not asked about at the registry either.
+    assert!(own.registry_queries.lock().unwrap().is_empty());
+
+    // And a call that neither the entries nor the address of the array show to
+    // differ: its struct holds another `tls` (offset 56) than the struct the
+    // plan was made from, so that only the comparison of the struct's bytes
+    // sees it.
+    let mut same = CloneGuest::new(true, Ok(6000));
+    same.enable_fresh_attempt();
+    let plan = same.fresh_plan(5001);
+    let mut image = same.original_args.clone();
+    image[56..64].copy_from_slice(&0x1000_u64.to_ne_bytes());
+    let call = Syscall::Clone3(
+        syscalls::Clone3::new()
+            .with_args(AddrMut::from_raw(image.as_ptr() as usize))
+            .with_size(CLONE_ARGS_SIZE_VER2),
+    );
+    let tool = Detcore::new(same.tid(), &same.config);
+    let refused =
+        std::panic::AssertUnwindSafe(tool.inject_clone_planned(&mut same, call, plan, false))
+            .catch_unwind()
+            .await
+            .expect_err("a struct that differs from the one planned from is no evidence");
+    assert!(refused.downcast_ref::<PolicyRefused>().is_some());
+    assert_eq!(same.attempts, [false]);
+    // The later comparison of the struct that is issued would refuse this call too, so
+    // the early comparison shows only here: a sample that is refused is not asked about
+    // at the registry.
+    assert!(same.registry_queries.lock().unwrap().is_empty());
+}
+
+/// The call `inject_clone_planned` is given is the staged copy of the struct,
+/// and the staged copy names the staged copy of the guest's `set_tid` array,
+/// not the guest's own array that the plan's bytes name: the one field that
+/// differs between the plan and the call by construction. It is not what decides
+/// whether the sample is evidence (the entries it leads to are compared): a
+/// guest `clone3` with `CLONE_NEWPID` and a one-entry `set_tid` of its own,
+/// whose rewrite with Hermit's entry fails with `EINVAL`, keeps that `EINVAL`
+/// as its own answer, as it did before the call was staged.
+#[tokio::test]
+async fn an_added_id_evidence_is_taken_of_a_staged_call_that_names_a_staged_array() {
+    let mut guest = CloneGuest::new(true, Ok(6000));
+    guest.enable_fresh_attempt();
+    let plan = guest.fresh_plan(5001);
+    // The staged copy of the struct names the staged copy of the array: the
+    // same entries, at another address.
+    let staged_array = Box::new([1]);
+    let mut image = guest.original_args.clone();
+    image[SET_TID_OFFSET..SET_TID_OFFSET + 8]
+        .copy_from_slice(&(staged_array.as_ptr() as u64).to_ne_bytes());
+    assert_ne!(
+        image[SET_TID_OFFSET..SET_TID_OFFSET + 8],
+        guest.original_args[SET_TID_OFFSET..SET_TID_OFFSET + 8]
+    );
+    let call = Syscall::Clone3(
+        syscalls::Clone3::new()
+            .with_args(AddrMut::from_raw(image.as_ptr() as usize))
+            .with_size(CLONE_ARGS_SIZE_VER2),
+    );
+    let tool = Detcore::new(guest.tid(), &guest.config);
+    assert_eq!(
+        tool.inject_clone_planned(&mut guest, call, plan, false)
+            .await,
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(guest.attempts, [false]);
+    assert_eq!(*guest.registry_queries.lock().unwrap(), [5001, 5001]);
+    assert_eq!(guest.host_id_reports.load(SeqCst), 0);
+}
+
 #[tokio::test]
 async fn proved_no_child_guest_chosen_clone3_preserves_errno_and_later_staging() {
     for strict in [true, false] {
@@ -729,7 +992,12 @@ async fn proved_no_child_guest_chosen_clone3_preserves_errno_and_later_staging()
             guest.retain_original_birth = true;
             let tool = Detcore::new(guest.tid(), &guest.config);
             let original = guest.original_call();
-            let plan = tool.plan_clone_id(&mut guest, &original).await.unwrap();
+            let read = guest.original_read();
+            let set_tid = guest.original_set_tid_read(&read);
+            let plan = tool
+                .plan_clone_id(&mut guest, &original, Some(&read), set_tid.as_ref())
+                .await
+                .unwrap();
             assert!(matches!(&plan, ClonePlan::GuestChosen));
             assert_eq!(
                 tool.inject_clone_planned(&mut guest, original, plan, false)
@@ -751,4 +1019,245 @@ async fn proved_no_child_guest_chosen_clone3_preserves_errno_and_later_staging()
             assert_eq!(guest.host_id_reports.load(SeqCst), 0);
         }
     }
+}
+
+impl CloneGuest {
+    /// The guest's own call as `Detcore::inject_clone3` hands it to the page
+    /// route, and a plan for a chosen ID that holds what was read of it.
+    fn for_the_page(&self, plan: ClonePlan) -> (syscalls::Clone3, ChosenId) {
+        let Syscall::Clone3(clone) = self.original_call() else {
+            unreachable!("the original call is a clone3")
+        };
+        let ClonePlan::Chosen(chosen) = plan else {
+            unreachable!("a plan for a chosen ID")
+        };
+        (clone, chosen)
+    }
+}
+
+/// A `clone3` planned for a chosen ID, in a run that has the reserved-input
+/// page, is issued from the page. The double refuses every request for the
+/// guest's stack scratch, so that a pass shows that no byte of the stack is
+/// written for the call.
+#[tokio::test]
+async fn a_chosen_clone3_is_issued_from_the_page_and_touches_no_stack() {
+    let mut guest = CloneGuest::new(true, Ok(6000));
+    guest.rewritten_birth = Some(5001);
+    let tool = Detcore::new(guest.tid(), &guest.config);
+    let (clone, chosen) = guest.for_the_page(guest.chosen(5001));
+    let issued = tool
+        .issue_chosen_clone3_from_page(&mut guest, clone, chosen, false)
+        .await;
+    assert!(matches!(issued, ChosenFromPage::Issued(Ok(5001))));
+    // Only the rewrite was issued, and no host ID was given.
+    assert_eq!(guest.attempts, [false]);
+    assert_eq!(guest.host_id_reports.load(SeqCst), 0);
+}
+
+/// Where the rewrite cannot have its ID (here the host refuses it with EPERM)
+/// in a run that takes host IDs, the guest's own call is issued as made, from
+/// an image in the page too: the struct that was read, and no array, as the
+/// guest gave none. A task it creates has a host ID, which is reported.
+#[tokio::test]
+async fn the_guests_own_clone3_is_issued_as_made_from_the_page() {
+    let mut guest = CloneGuest::new(false, Ok(6000));
+    guest.rewritten_errno = Errno::EPERM;
+    let tool = Detcore::new(guest.tid(), &guest.config);
+    let (clone, chosen) = guest.for_the_page(guest.chosen(5001));
+    let issued = tool
+        .issue_chosen_clone3_from_page(&mut guest, clone, chosen, false)
+        .await;
+    assert!(matches!(issued, ChosenFromPage::Issued(Ok(6000))));
+    assert_eq!(guest.attempts, [false, true]);
+    assert_eq!(guest.host_id_reports.load(SeqCst), 1);
+
+    // A call that fails as made is the guest's own error, and reports no task.
+    let mut failing = CloneGuest::new(false, Err(Errno::EAGAIN));
+    failing.rewritten_errno = Errno::EPERM;
+    let tool = Detcore::new(failing.tid(), &failing.config);
+    let (clone, chosen) = failing.for_the_page(failing.chosen(5001));
+    let issued = tool
+        .issue_chosen_clone3_from_page(&mut failing, clone, chosen, false)
+        .await;
+    assert!(matches!(issued, ChosenFromPage::Issued(Err(Errno::EAGAIN))));
+    assert_eq!(failing.attempts, [false, true]);
+    assert_eq!(failing.host_id_reports.load(SeqCst), 0);
+}
+
+/// The image of the guest's own call names the entries of the array the guest
+/// gave (here the one entry of a new PID namespace's first task) and not the
+/// ID Detcore added for the rewrite.
+#[tokio::test]
+async fn the_guests_own_clone3_is_issued_as_made_with_the_entries_it_gave() {
+    let mut guest = CloneGuest::new(false, Ok(6000));
+    guest.enable_fresh_attempt();
+    guest.rewritten_errno = Errno::EPERM;
+    let tool = Detcore::new(guest.tid(), &guest.config);
+    let (clone, chosen) = guest.for_the_page(guest.fresh_plan(5001));
+    let issued = tool
+        .issue_chosen_clone3_from_page(&mut guest, clone, chosen, false)
+        .await;
+    assert!(matches!(issued, ChosenFromPage::Issued(Ok(6000))));
+    assert_eq!(guest.attempts, [false, true]);
+    assert_eq!(guest.host_id_reports.load(SeqCst), 1);
+}
+
+/// A guest's own call of more bytes than the 88 that Detcore knows (the tail
+/// read, and zero) is issued as made from the page with the size its image
+/// holds. The image lies 128 bytes into the page, so the guest's own size
+/// would make the kernel read on past it, and past the page's end for a size
+/// over 3968 bytes. The double accepts only a call whose size is the 88 bytes
+/// of the image.
+#[tokio::test]
+async fn a_longer_clone3_is_issued_as_made_from_the_page_with_the_size_its_image_holds() {
+    for size in [CLONE_ARGS_SIZE_VER2 + 8, 512, 3968, 3969, 4096] {
+        let mut guest = CloneGuest::new(false, Ok(6000));
+        guest.rewritten_errno = Errno::EPERM;
+        let tool = Detcore::new(guest.tid(), &guest.config);
+        let (clone, chosen) = guest.for_the_page(guest.chosen(5001));
+        let issued = tool
+            .issue_chosen_clone3_from_page(&mut guest, clone.with_size(size), chosen, false)
+            .await;
+        assert!(
+            matches!(issued, ChosenFromPage::Issued(Ok(6000))),
+            "a call of {size} bytes: {issued:?}"
+        );
+        assert_eq!(guest.attempts, [false, true], "a call of {size} bytes");
+        assert_eq!(
+            guest.host_id_reports.load(SeqCst),
+            1,
+            "a call of {size} bytes"
+        );
+    }
+}
+
+/// Both calls are what was read of the guest's, whatever its struct holds
+/// when they are issued: a sibling thread stores into the struct (its `tls`
+/// field) after the read, and neither image carries the store.
+#[tokio::test]
+async fn a_clone3_issued_from_the_page_is_the_one_read_whatever_a_sibling_stores() {
+    let mut guest = CloneGuest::new(false, Ok(6000));
+    guest.rewritten_errno = Errno::EPERM;
+    let tool = Detcore::new(guest.tid(), &guest.config);
+    let (clone, chosen) = guest.for_the_page(guest.chosen(5001));
+    guest.original_args[56..64].copy_from_slice(&0x1000_u64.to_ne_bytes());
+    let issued = tool
+        .issue_chosen_clone3_from_page(&mut guest, clone, chosen, false)
+        .await;
+    assert!(matches!(issued, ChosenFromPage::Issued(Ok(6000))));
+    assert_eq!(guest.attempts, [false, true]);
+}
+
+/// A page that cannot hold the call (here an earlier call left it exposed)
+/// issues nothing: the guest's own call, as made, is returned for the caller
+/// to issue from copies on the guest's stack, and says why.
+#[tokio::test]
+async fn a_clone3_the_page_cannot_hold_is_returned_to_be_issued_from_the_stack() {
+    let mut guest = CloneGuest::new(false, Ok(6000));
+    guest
+        .input_control
+        .add_exposure(InputExposure {
+            target: InputTarget::Unknown,
+            cause: "clone-lifecycle-unverified".into(),
+        })
+        .unwrap();
+    let tool = Detcore::new(guest.tid(), &guest.config);
+    let (clone, chosen) = guest.for_the_page(guest.chosen(5001));
+    let issued = tool
+        .issue_chosen_clone3_from_page(&mut guest, clone, chosen, false)
+        .await;
+    let ChosenFromPage::AsMadeOnStack { reason } = issued else {
+        panic!("a page that cannot hold the call does not issue it")
+    };
+    assert!(
+        reason.contains("its reserved input is unavailable: clone-lifecycle-unverified"),
+        "{reason}"
+    );
+    assert!(guest.attempts.is_empty());
+    assert_eq!(guest.host_id_reports.load(SeqCst), 0);
+}
+
+/// A `CLONE_VFORK` call is not issued as made from the page, whose use its
+/// parent's wait would outlast: it is returned for the stack, after the
+/// rewrite, which is issued from the page as any other.
+#[tokio::test]
+async fn a_vfork_clone3_that_cannot_have_its_id_is_returned_to_be_issued_from_the_stack() {
+    let mut guest = CloneGuest::new(false, Ok(6000));
+    guest.rewritten_errno = Errno::EPERM;
+    let tool = Detcore::new(guest.tid(), &guest.config);
+    let (clone, chosen) = guest.for_the_page(guest.chosen(5001));
+    let issued = tool
+        .issue_chosen_clone3_from_page(&mut guest, clone, chosen, true)
+        .await;
+    let ChosenFromPage::AsMadeOnStack { reason } = issued else {
+        panic!("a vfork is not issued as made from the page")
+    };
+    assert!(reason.contains("EPERM"), "{reason}");
+    assert_eq!(guest.attempts, [false]);
+    assert_eq!(guest.host_id_reports.load(SeqCst), 0);
+}
+
+/// A call with `CLONE_UNTRACED` is never issued as made: its task would run
+/// outside Detcore's scheduler, so the run ends, from the page as from the
+/// stack.
+#[tokio::test]
+async fn an_untraced_clone3_that_cannot_have_its_id_ends_the_run_and_is_not_issued() {
+    let mut guest = CloneGuest::new(false, Ok(6000));
+    guest.rewritten_errno = Errno::EPERM;
+    let tool = Detcore::new(guest.tid(), &guest.config);
+    let (clone, mut chosen) = guest.for_the_page(guest.chosen(5001));
+    chosen.untraced = true;
+    let refused = std::panic::AssertUnwindSafe(
+        tool.issue_chosen_clone3_from_page(&mut guest, clone, chosen, false),
+    )
+    .catch_unwind()
+    .await
+    .expect_err("a call whose task the tracer would not follow is not issued as made");
+    let reason = refused.downcast_ref::<PolicyRefused>().unwrap();
+    assert!(reason.0.contains("CLONE_UNTRACED"), "{reason:?}");
+    assert_eq!(guest.attempts, [false]);
+    assert_eq!(guest.host_id_reports.load(SeqCst), 0);
+}
+
+/// The evidence that attributes an `EINVAL` of the rewrite to the guest's own
+/// call is the plan's, for a call issued from the page, since no copy of the
+/// call lies in the guest's memory to sample, and the guest's own struct need
+/// not be the one that was read: a sibling thread stores into it (its `tls`
+/// field) after the read, and the evidence is still the plan's, not a sample
+/// of memory that no longer holds the call. The registry is asked about the
+/// ID before and after, and the guest keeps its error. A plan that is not
+/// the proof of a fresh allocation is no evidence, and a run that needs every
+/// ID chosen ends.
+#[tokio::test]
+async fn the_evidence_of_a_clone3_issued_from_the_page_is_its_plan() {
+    let mut guest = CloneGuest::new(true, Ok(6000));
+    guest.enable_fresh_attempt();
+    let tool = Detcore::new(guest.tid(), &guest.config);
+    let (clone, chosen) = guest.for_the_page(guest.fresh_plan(5001));
+    guest.original_args[56..64].copy_from_slice(&0x1000_u64.to_ne_bytes());
+    let issued = tool
+        .issue_chosen_clone3_from_page(&mut guest, clone, chosen, false)
+        .await;
+    assert!(matches!(issued, ChosenFromPage::Issued(Err(Errno::EINVAL))));
+    assert_eq!(guest.attempts, [false]);
+    assert_eq!(*guest.registry_queries.lock().unwrap(), [5001, 5001]);
+    assert_eq!(guest.host_id_reports.load(SeqCst), 0);
+
+    let mut restarted = CloneGuest::new(true, Ok(6000));
+    restarted.enable_fresh_attempt();
+    let tool = Detcore::new(restarted.tid(), &restarted.config);
+    let (clone, mut chosen) = restarted.for_the_page(restarted.fresh_plan(5001));
+    chosen.fresh_allocation = false;
+    let refused = std::panic::AssertUnwindSafe(tool.issue_chosen_clone3_from_page(
+        &mut restarted,
+        clone,
+        chosen,
+        false,
+    ))
+    .catch_unwind()
+    .await
+    .expect_err("a restarted ID has no proof of a fresh allocation");
+    assert!(refused.downcast_ref::<PolicyRefused>().is_some());
+    assert_eq!(restarted.attempts, [false]);
+    assert!(restarted.registry_queries.lock().unwrap().is_empty());
 }

@@ -864,6 +864,11 @@ pub enum ProfileReason {
     Hypervisor,
     /// auto: the host failed the x86-64-v3 qualification.
     QualificationRefused,
+    /// auto: the qualification reached no verdict (did not finish)
+    /// within the budget, after the one retry whatever budget
+    /// remained allowed, so this run presents x86-64-v2 by a
+    /// named, counted fallback - never silently.
+    QualificationUndecided,
     /// auto: this run's backend or options cannot carry x86-64-v3, whatever
     /// the host.
     RequestNotAdmissible,
@@ -878,6 +883,7 @@ impl ProfileReason {
             ProfileReason::Admitted => "admitted",
             ProfileReason::Hypervisor => "hypervisor",
             ProfileReason::QualificationRefused => "qualification-refused",
+            ProfileReason::QualificationUndecided => "qualification-undecided",
             ProfileReason::RequestNotAdmissible => "request-not-admissible",
         }
     }
@@ -890,6 +896,7 @@ impl ProfileReason {
             ProfileReason::Admitted
                 | ProfileReason::Hypervisor
                 | ProfileReason::QualificationRefused
+                | ProfileReason::QualificationUndecided
         )
     }
 }
@@ -904,7 +911,8 @@ pub struct ProfileChoice {
     /// refusal's own words (with [`LIBC_V3_DETAIL`] first where only
     /// the C library declared x86-64-v3 and the guest sees the host's
     /// CPU); for a `declared` choice only the C library made,
-    /// [`LIBC_V3_DETAIL`].
+    /// [`LIBC_V3_DETAIL`]; for an `admitted` choice, the cache
+    /// provenance: "measured" or "decided-cached".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
@@ -923,6 +931,9 @@ impl ProfileChoice {
             }
             ProfileReason::QualificationRefused => {
                 format!("the host does not qualify for x86-64-v3: {detail}")
+            }
+            ProfileReason::QualificationUndecided => {
+                format!("the host's x86-64-v3 qualification was undecided: {detail}")
             }
             ProfileReason::RequestNotAdmissible => {
                 format!("this run cannot carry x86-64-v3: {detail}")
@@ -946,7 +957,13 @@ pub struct AutoChoice {
 /// The host's answer for auto, decided once per process ([`AUTO_HOST`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum AutoHost {
-    Admitted,
+    /// `cached`: the verdict came from the decided-only cache
+    /// rather than a fresh measurement (or an admission already
+    /// pinned in this process, which counts as decided-cached in
+    /// the manifest record).
+    Admitted {
+        cached: bool,
+    },
     Hypervisor,
     /// `dynamic`: the fixed checks (kernel, CPUID bits, AMX) passed and the
     /// probe or the facts after it refused.
@@ -954,18 +971,54 @@ enum AutoHost {
         why: AdmissionRefusal,
         dynamic: bool,
     },
+    /// The calibration reached no verdict (did not finish) even
+    /// after one retry: load-dependent, never pinned, and its
+    /// fallback is named and recorded, never silent.
+    Undecided {
+        why: AdmissionRefusal,
+    },
 }
 
-/// This process's [`AutoHost`]. A refusal is kept too, unlike [`ADMITTED`],
-/// so that one process never runs one unmarked program under x86-64-v3 and
-/// another under x86-64-v2 because a check that failed once passed later.
+/// This process's [`AutoHost`], pinned at first use - a decided
+/// refusal included - so every program in this process (a verify
+/// run's two halves included) sees the same profile. An
+/// undecided outcome is never pinned: the next process decides
+/// afresh. The pin never outlives the process; across
+/// processes only a decided verdict is shared per boot through
+/// the decided cache, keyed on every verdict input.
 static AUTO_HOST: std::sync::OnceLock<AutoHost> = std::sync::OnceLock::new();
+
+/// The process's auto answer through `cell`: a pinned answer
+/// stands without measuring; otherwise measure once and pin
+/// unless undecided. This is choose_auto's production path.
+fn pinned_auto_host(
+    cell: &std::sync::OnceLock<AutoHost>,
+    measure: impl FnOnce() -> AutoHost,
+) -> AutoHost {
+    if let Some(host) = cell.get() {
+        return host.clone();
+    }
+    pin_unless_undecided(cell, measure())
+}
+
+/// `host`, pinned in `cell` unless it is undecided: an undecided
+/// outcome must not stand in for a later measure in this process
+/// either - it is returned unpinned, and the cell stays empty.
+/// Removing this split (pinning every answer) fails the
+/// not-pinned assertion in the tests below.
+fn pin_unless_undecided(cell: &std::sync::OnceLock<AutoHost>, host: AutoHost) -> AutoHost {
+    if matches!(host, AutoHost::Undecided { .. }) {
+        return host;
+    }
+    cell.get_or_init(|| host).clone()
+}
 
 /// A test-only variable that forces the host's answer for auto, so that the
 /// x86-64-v2 paths can be tested on a host that qualifies:
 /// `hypervisor` (the hypervisor bit, through the same branch as a reported
 /// one), `qualification-refused` or `qualification-refused-dynamic` (each a
-/// refusal that stands whether or not the host reports a hypervisor).
+/// refusal that stands whether or not the host reports a hypervisor), or
+/// `qualification-undecided` (a did-not-finish with no verdict).
 /// It can only take x86-64-v3 away from a program that needs no more than
 /// x86-64-v2; a program that declares x86-64-v3 is admitted, or refused, as
 /// an explicit x86-64-v3 is. Unset in every real run.
@@ -1002,10 +1055,12 @@ pub fn choose_auto(
         if let Some(host) = AUTO_HOST.get() {
             return Ok(host.clone());
         }
-        let host = measure_auto_host(request, forced_auto_host()?, &mut |line: &str| {
-            announced.push(announcement_for_log(line))
-        });
-        Ok(AUTO_HOST.get_or_init(|| host).clone())
+        let forced = forced_auto_host()?;
+        Ok(pinned_auto_host(&AUTO_HOST, || {
+            measure_auto_host(request, forced, &mut |line: &str| {
+                announced.push(announcement_for_log(line))
+            })
+        }))
     })?;
     auto.log.splice(0..0, announced);
     Ok(auto)
@@ -1065,8 +1120,12 @@ fn choose_auto_with(
         });
     }
     Ok(match host()? {
-        AutoHost::Admitted => AutoChoice {
-            choice: chose(CpuProfile::X86_64V3, ProfileReason::Admitted, None),
+        AutoHost::Admitted { cached } => AutoChoice {
+            choice: chose(
+                CpuProfile::X86_64V3,
+                ProfileReason::Admitted,
+                Some(if cached { "decided-cached" } else { "measured" }.to_owned()),
+            ),
             log: Vec::new(),
         },
         AutoHost::Hypervisor => AutoChoice {
@@ -1086,6 +1145,17 @@ fn choose_auto_with(
             choice: chose(
                 CpuProfile::X86_64V2,
                 ProfileReason::QualificationRefused,
+                Some(why),
+            ),
+        },
+        AutoHost::Undecided { why } => AutoChoice {
+            log: vec![format!(
+                "x86-64-v3 undecided for this run ({why}); running x86-64-v2. \
+                 Name --cpu-profile to choose the profile."
+            )],
+            choice: chose(
+                CpuProfile::X86_64V2,
+                ProfileReason::QualificationUndecided,
                 Some(why),
             ),
         },
@@ -1129,6 +1199,9 @@ enum ForcedHost {
         why: AdmissionRefusal,
         dynamic: bool,
     },
+    Undecided {
+        why: AdmissionRefusal,
+    },
 }
 
 /// The host's answer for auto, measured: a forced refusal, whatever the host
@@ -1145,19 +1218,38 @@ fn measure_auto_host(
         forced,
         || ADMITTED.get().is_some(),
         under_hypervisor,
-        || {
+        default_qualify_budget(),
+        |started, remaining| {
             if let Err(why) = fixed_host_checks() {
                 return AutoHost::Refused {
                     why,
                     dynamic: false,
                 };
             }
-            match admit_announcing_to(request, announce) {
-                Ok(_) => AutoHost::Admitted,
+            match admit_announcing_to_within(request, announce, started, remaining) {
+                Ok((report, _facts)) => AutoHost::Admitted {
+                    cached: report.calibration.ends_with("(decided-cached)"),
+                },
                 Err(why) => AutoHost::Refused { why, dynamic: true },
             }
         },
     )
+}
+
+/// Whether a refusal reason is an undecided did-not-finish: the
+/// probe's own classifier where the probe exists; elsewhere no
+/// qualification exists, so nothing is undecided.
+#[cfg(target_arch = "x86_64")]
+fn refusal_is_did_not_finish(why: &str) -> bool {
+    xstate_probe::is_did_not_finish_refusal(why)
+}
+
+/// Whether a refusal reason is an undecided did-not-finish: the
+/// probe's own classifier where the probe exists; elsewhere no
+/// qualification exists, so nothing is undecided.
+#[cfg(not(target_arch = "x86_64"))]
+fn refusal_is_did_not_finish(_why: &str) -> bool {
+    false
 }
 
 /// [`measure_auto_host`] with this process's admission, the reported
@@ -1169,20 +1261,47 @@ fn measure_auto_host_with(
     forced: Option<ForcedHost>,
     admitted: impl FnOnce() -> bool,
     reported_hypervisor: impl FnOnce() -> bool,
-    qualify: impl FnOnce() -> AutoHost,
+    budget: std::time::Duration,
+    mut qualify: impl FnMut(std::time::Instant, std::time::Duration) -> AutoHost,
 ) -> AutoHost {
     let forced_hypervisor = match forced {
         Some(ForcedHost::Refused { why, dynamic }) => return AutoHost::Refused { why, dynamic },
+        Some(ForcedHost::Undecided { why }) => return AutoHost::Undecided { why },
         Some(ForcedHost::Hypervisor) => true,
         None => false,
     };
     if admitted() {
-        return AutoHost::Admitted;
+        return AutoHost::Admitted { cached: true };
     }
     if forced_hypervisor || reported_hypervisor() {
         return AutoHost::Hypervisor;
     }
-    qualify()
+    // One bounded retry on an undecided (did-not-finish) outcome:
+    // load may have passed. Still undecided becomes Undecided,
+    // never a decided refusal and never pinned. ONE clock covers
+    // both attempts: the retry gets only what remains of the
+    // budget from the first attempt's start, and with nothing
+    // remaining the first undecided answer stands.
+    let started = std::time::Instant::now();
+    let first = qualify(started, budget);
+    let AutoHost::Refused { why, .. } = &first else {
+        return first;
+    };
+    if !refusal_is_did_not_finish(why) {
+        return first;
+    }
+    if started.elapsed() >= budget {
+        let AutoHost::Refused { why, .. } = first else {
+            unreachable!()
+        };
+        return AutoHost::Undecided { why };
+    }
+    match qualify(started, budget) {
+        AutoHost::Refused { why, .. } if refusal_is_did_not_finish(&why) => {
+            AutoHost::Undecided { why }
+        }
+        other => other,
+    }
 }
 
 /// What [`AUTO_HOST_TEST_ENV`] forces, if it is set. A forced hypervisor
@@ -1204,9 +1323,15 @@ fn forced_from(value: Option<&std::ffi::OsStr>) -> Result<Option<ForcedHost>, St
         Some("hypervisor") => Ok(Some(ForcedHost::Hypervisor)),
         Some("qualification-refused") => Ok(Some(refused(false))),
         Some("qualification-refused-dynamic") => Ok(Some(refused(true))),
+        Some("qualification-undecided") => Ok(Some(ForcedHost::Undecided {
+            why: format!(
+                "{AUTO_HOST_TEST_ENV}=qualification-undecided forced it; \
+                 the qualification did not finish"
+            ),
+        })),
         _ => Err(format!(
-            "{AUTO_HOST_TEST_ENV}={value:?} is not hypervisor, qualification-refused or \
-             qualification-refused-dynamic"
+            "{AUTO_HOST_TEST_ENV}={value:?} is not hypervisor, qualification-refused, \
+             qualification-refused-dynamic or qualification-undecided"
         )),
     }
 }
@@ -1491,7 +1616,16 @@ pub fn precheck_replay(
 /// This process's successful qualification. A recording or replay qualifies
 /// in the CLI process, before its container child is forked, so the child
 /// reuses this result instead of probing again from inside the container,
-/// whose CPU affinity can be one busy CPU.
+/// whose CPU affinity can be one busy CPU. This is the one attempt
+/// boundary for calibration reuse: one Hermit process, one
+/// launch. Within one process it is pinned; across processes
+/// only a decided verdict is shared per boot through the
+/// decided cache, and the launch
+/// guard still compares the stored host facts against the
+/// configuration it admits, so a changed request refuses by name.
+/// The facts it carries (XCR0, the CPUID bits, the kernel floor)
+/// cannot change under a running process, which is why keeping
+/// them for this process's life is safe.
 static ADMITTED: std::sync::OnceLock<Qualification> = std::sync::OnceLock::new();
 
 /// Admits a v3 run on this host, or names why not. On success the probe report
@@ -1501,26 +1635,58 @@ static ADMITTED: std::sync::OnceLock<Qualification> = std::sync::OnceLock::new()
 /// process.
 pub fn admit(request: &AdmissionRequest<'_>) -> Result<Qualification, AdmissionRefusal> {
     admit_with(request, || {
-        qualify_host_cached_announcing(&mut |line: &str| eprint!("{line}"))
+        qualify_host_announcing(&mut |line: &str| eprint!("{line}"))
     })
 }
 
-/// [`admit`] with the qualification's announcement (that it takes seconds, and
-/// where a pass is cached) sent to `announce` instead of stderr: auto, the
-/// default, leaves a run's stderr to its guest and logs it.
+/// [`admit`] with the qualification's announcement (that it takes
+/// seconds; a decided verdict is then cached per boot) sent to `announce`
+/// instead of stderr: auto, the default, leaves a run's stderr to
+/// its guest and logs it.
 pub fn admit_announcing_to(
     request: &AdmissionRequest<'_>,
     announce: &mut dyn FnMut(&str),
 ) -> Result<Qualification, AdmissionRefusal> {
-    admit_with(request, || qualify_host_cached_announcing(announce))
+    admit_announcing_to_within(
+        request,
+        announce,
+        std::time::Instant::now(),
+        default_qualify_budget(),
+    )
+}
+
+/// The total lock-wait-plus-calibration budget one qualification
+/// (retry included on the auto path) runs within.
+#[cfg(target_arch = "x86_64")]
+fn default_qualify_budget() -> std::time::Duration {
+    xstate_probe::CALIBRATION_BUDGET
+}
+
+/// No qualification exists off x86-64, so no budget is spent.
+#[cfg(not(target_arch = "x86_64"))]
+fn default_qualify_budget() -> std::time::Duration {
+    std::time::Duration::ZERO
+}
+
+/// [`admit_announcing_to`] within a total lock-wait-plus-
+/// calibration budget, for the auto path's one-clock retry.
+fn admit_announcing_to_within(
+    request: &AdmissionRequest<'_>,
+    announce: &mut dyn FnMut(&str),
+    started: std::time::Instant,
+    budget: std::time::Duration,
+) -> Result<Qualification, AdmissionRefusal> {
+    admit_with(request, || {
+        qualify_host_announcing_within(announce, started, budget)
+    })
 }
 
 /// [`admit`] for an x86-64-v3 that `--cpu-profile auto` resolved because the
 /// program declares it: the qualification's announcement goes to `log`, as
-/// auto keeps it ([`choose_auto`]), and never to stderr. Only a run that
-/// finds no cached pass makes the announcement, so on stderr it would make
-/// two runs of one default command differ, and a default run's stderr is its
-/// guest's. A named x86-64-v3 still announces it on stderr ([`admit`]).
+/// auto keeps it ([`choose_auto`]), and never to stderr - a default
+/// run's stderr is its guest's. Every run announces - its
+/// measurement, or its decided-cache hit; a named x86-64-v3
+/// still announces it on stderr ([`admit`]).
 pub fn admit_into_log(
     request: &AdmissionRequest<'_>,
     log: &mut Vec<String>,
@@ -1626,31 +1792,63 @@ pub fn refuse_unadmitted_launch(
 /// The host half of [`admit`], run once per process: the kernel, the
 /// every-bit CPUID check, the dynamic-feature refusal, the probe and the host
 /// facts. `hermit host-capabilities --cpu-profile x86-64-v3` runs it alone.
-/// It always measures and never reads or writes the cache [`admit`] uses.
+/// It measures for itself and neither reads nor writes the
+/// decided cache or the calibration cache: the diagnostic command
+/// always probes and calibrates fresh.
 #[cfg(target_arch = "x86_64")]
 pub fn qualify_host() -> Result<Qualification, AdmissionRefusal> {
-    qualify_host_with(&crate::host_qualification::HostKey::current(), |_| {
+    qualify_host_with(&crate::host_qualification::HostKey::current(), None, |_| {
         xstate_probe::qualify_fresh(xstate_probe::ProbeOptions::default())
     })
 }
 
-/// [`admit`]'s host half: the same qualification, with the XINUSE probe
-/// through the per-host cache ([`cached_probe`]), its announcement sent to
-/// `announce`.
+/// [`admit`]'s host half: the same qualification, through the
+/// decided-only cache ([`decided_probe`]), its announcement
+/// sent to `announce`.
 #[cfg(target_arch = "x86_64")]
-fn qualify_host_cached_announcing(
+fn qualify_host_announcing(
     announce: &mut dyn FnMut(&str),
 ) -> Result<Qualification, AdmissionRefusal> {
+    qualify_host_announcing_within(
+        announce,
+        std::time::Instant::now(),
+        default_qualify_budget(),
+    )
+}
+
+/// [`qualify_host_announcing`] within a total budget, through
+/// the decided-only cache ([`decided_probe`]).
+#[cfg(target_arch = "x86_64")]
+fn qualify_host_announcing_within(
+    announce: &mut dyn FnMut(&str),
+    started: std::time::Instant,
+    budget: std::time::Duration,
+) -> Result<Qualification, AdmissionRefusal> {
     let host = crate::host_qualification::HostKey::current();
-    qualify_host_with(&host, |xcr0| cached_probe(&host, xcr0, announce))
+    qualify_host_with(&host, Some((started, budget)), |xcr0| {
+        decided_probe(&host, xcr0, announce, started, budget)
+    })
 }
 
 /// [`admit`]'s host half on a non-x86-64 host: the x86-64-v3 profile
 /// qualifies an x86 XSTATE probe, so no qualification exists here and
 /// admission refuses by name (issue 5131).
 #[cfg(not(target_arch = "x86_64"))]
-fn qualify_host_cached_announcing(
+fn qualify_host_announcing(
+    announce: &mut dyn FnMut(&str),
+) -> Result<Qualification, AdmissionRefusal> {
+    qualify_host_announcing_within(
+        announce,
+        std::time::Instant::now(),
+        default_qualify_budget(),
+    )
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn qualify_host_announcing_within(
     _announce: &mut dyn FnMut(&str),
+    _started: std::time::Instant,
+    _budget: std::time::Duration,
 ) -> Result<Qualification, AdmissionRefusal> {
     Err(
         "host qualification for the x86-64-v3 CPU profile is not available \
@@ -1659,126 +1857,12 @@ fn qualify_host_cached_announcing(
     )
 }
 
-/// The name of the XINUSE probe's file in the host qualification cache.
-#[cfg(target_arch = "x86_64")]
-const PROBE_CACHE_NAME: &str = "cpu-profile-x86-64-v3-probe";
-
-#[cfg(target_arch = "x86_64")]
-fn probe_cache_path() -> Option<std::path::PathBuf> {
-    crate::host_qualification::default_path(PROBE_CACHE_NAME)
-}
-
-/// The probe's inputs besides the host: its options, the XCR0 it measured
-/// and the component mask it covered, so a verdict — pass or refusal — is
-/// never reused for a different XCR0 or coverage. `verdict=v2` is the
-/// cached-verdict format token: files written before refusals were cached
-/// (a bare passing report under the old inputs) miss on the inputs alone
-/// and measure again. XCR0 is also checked on the report itself
-/// ([`cached_report_matches`]).
-#[cfg(target_arch = "x86_64")]
-fn probe_cache_inputs(xcr0: u64) -> String {
-    format!(
-        "verdict=v2 options={:?} xcr0={xcr0:#x} covered={:#x}",
-        xstate_probe::ProbeOptions::default(),
-        xstate_probe::COVERED_XCR0
-    )
-}
-
-/// The XINUSE probe for [`admit`]: its verdict cached for this host
-/// (`crate::host_qualification`), or else a fresh probe, announced to
-/// `announce` (stderr for an explicit x86-64-v3, the log under auto) because
-/// it takes seconds, and cached if it passes or refuses deterministically
-/// ([`cacheable_refusal`]). The probe certifies the
-/// CPU's and kernel's XSAVE behavior, which no sandbox changes, so the host
-/// key suffices; the checks that depend on the caller's sandbox run on every
-/// run (<https://github.com/rrnewton/hermit/issues/4515>). Under a hypervisor
-/// nothing is cached: a live migration keeps the boot, the kernel and CPUID
-/// but moves the guest to a host the forced-exit arm never certified.
-#[cfg(target_arch = "x86_64")]
-fn cached_probe(
-    host: &crate::host_qualification::HostKey,
-    xcr0: u64,
-    announce: &mut dyn FnMut(&str),
-) -> Result<xstate_probe::ProbeReport, AdmissionRefusal> {
-    cached_probe_at(
-        cache_path_for(under_hypervisor()).as_deref(),
-        host,
-        xcr0,
-        announce,
-        || xstate_probe::qualify(xstate_probe::ProbeOptions::default()),
-    )
-}
-
-/// The probe's cache file, or `None` under a hypervisor, where nothing is
-/// cached ([`cached_probe`]).
-#[cfg(target_arch = "x86_64")]
-fn cache_path_for(hypervisor: bool) -> Option<std::path::PathBuf> {
-    if hypervisor {
-        return None;
-    }
-    probe_cache_path()
-}
-
-/// Whether a cached report is one this host's probe would produce: it binds
-/// `cases` and `forced_exit` into a recording (`HostXstate::probe_cases` and
-/// `probe_forced_exit`), so they are derived again here, from XCR0 and from
-/// the cache's use only off a hypervisor, and a report that disagrees is a
-/// miss. Its repetitions and pair count must be the default probe's too.
-#[cfg(target_arch = "x86_64")]
-fn cached_report_matches(report: &xstate_probe::ProbeReport, xcr0: u64) -> bool {
-    let options = xstate_probe::ProbeOptions::default();
-    report.xcr0 == xcr0
-        && report.cases == xstate_probe::expected_case_count(xcr0)
-        && !report.forced_exit
-        && report.repetitions == options.repetitions
-        && report.certified_pairs == report.cells as u64 * u64::from(report.repetitions)
-}
-
-/// One XINUSE probe outcome as cached per host: a passing report, or a
-/// deterministic refusal's reason ([`cacheable_refusal`]). A refusal that
-/// host load or timing can change is never stored, so a host that recovers
-/// is re-measured on the next run instead of being refused from cache.
-#[cfg(target_arch = "x86_64")]
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-enum CachedProbeVerdict {
-    Passed(xstate_probe::ProbeReport),
-    Refused(String),
-}
-
-/// Whether a probe refusal is a fact of this host key, XCR0 and covered
-/// mask — the same answer on every run of one boot — and so may be cached
-/// like a pass. Exactly two families are. The XCR0 coverage and pairing
-/// refusals (`check_xcr0`/`pkru_usable`, which name `XCR0 ...` first) are
-/// arithmetic on the key's own XCR0. The FPU-reload XINUSE instability
-/// (`XINUSE is not stable across a host FPU reload: ...`, the matrix's
-/// reload compare) was measured deterministic — 200 of 200 trials on
-/// the two hosts measured (Skylake-SP and Sapphire Rapids) — so it is a
-/// fact of the host in the same sense. The sibling repetitions
-/// instability is deliberately not cached: nothing has measured that
-/// exact class, and caching it waits for a measurement behind it.
-/// Everything else a probe can refuse on — interrupt-counter
-/// calibration, an inconclusive cell, the wall deadline, a lost PMU
-/// counter, an I/O or peer failure — host load or timing can change, so
-/// it is measured again next run. A refusal the probe itself reused
-/// from another process is never persisted: its text carries that
-/// process's reuse age, and its own one-minute bound already covers the
-/// loop it was measured for.
-#[cfg(target_arch = "x86_64")]
-fn cacheable_refusal(reason: &str) -> bool {
-    if reason.contains("(reused refusal:") {
-        return false;
-    }
-    reason.starts_with("XCR0 ") || reason.starts_with(xstate_probe::FPU_RELOAD_INSTABILITY)
-}
-
-/// An FPU-reload instability refusal ([`xstate_probe::FPU_RELOAD_INSTABILITY`],
-/// fresh or reused) with the host's CPU signature and cpu0's microcode
+/// An FPU-reload instability refusal ([`xstate_probe::FPU_RELOAD_INSTABILITY`])
+/// with the host's CPU signature and cpu0's microcode
 /// revision named, as `host` read them. Which hosts show this instability is
 /// a per-host fact that the CPU model and the kernel alone do not decide, so
 /// the refusal names what it was measured on. A value the key could not read
-/// is named "unknown". Every other refusal is returned unchanged, and the
-/// probe cache always stores the probe's own text: the host key already binds
-/// both values.
+/// is named "unknown". Every other refusal is returned unchanged.
 #[cfg(target_arch = "x86_64")]
 fn name_reload_refusal(
     reason: AdmissionRefusal,
@@ -1800,8 +1884,8 @@ fn name_reload_refusal(
 
 /// [`qualify_host_with`]'s probe step: `probe`'s verdict for `xcr0`, its
 /// refusal returned through [`name_reload_refusal`]. This is the one place
-/// a refusal is named, whichever probe ran: [`admit`]'s cached one or the
-/// fresh one of `hermit host-capabilities`.
+/// a refusal is named, for [`admit`]'s probe and the one of
+/// `hermit host-capabilities` alike.
 #[cfg(target_arch = "x86_64")]
 fn probe_naming_host(
     host: &crate::host_qualification::HostKey,
@@ -1923,92 +2007,697 @@ fn kvm_fixed_probe_at(
     })
 }
 
-/// [`cached_probe`] with its cache path (`None`: no cache), host key, warning
-/// writer and probe as parameters, for the tests. A refusal, measured or
-/// cached, is the probe's own text (what the cache stores);
-/// [`probe_naming_host`] names the host on it.
+/// The warning every fresh qualification measurement carries,
+/// verbatim, shared by the production path and its test copy
+/// so the two cannot drift.
 #[cfg(target_arch = "x86_64")]
-fn cached_probe_at(
-    path: Option<&std::path::Path>,
+const QUALIFY_WARNING: &str = "WARNING: qualifying this host for --cpu-profile x86-64-v3, which takes seconds; \
+     a decided verdict is cached for this boot and host, an undecided one is \
+     measured again on every run.\n";
+
+/// The warning when this host caches no decided verdict at
+/// all (a hypervisor, an incomplete host identity, or no
+/// cache location): the measurement repeats on every run,
+/// and the text never claims a cache that does not exist.
+#[cfg(target_arch = "x86_64")]
+const QUALIFY_WARNING_NOT_CACHED: &str = "WARNING: qualifying this host for --cpu-profile x86-64-v3, which takes seconds; \
+     no decided verdict is cached on this host, so it is \
+     measured again on every run.\n";
+
+/// The warning when this run's decided verdict could not be
+/// stored at the cache path, so the next run measures again.
+#[cfg(target_arch = "x86_64")]
+fn qualify_warning_unwritable(path: &std::path::Path) -> String {
+    format!(
+        "WARNING: qualifying this host for --cpu-profile x86-64-v3, which takes seconds; \
+         {} cannot be written, so it is measured again on every run.\n",
+        path.display()
+    )
+}
+
+/// Which warning a fresh measurement on the attempt with this
+/// cache path carries: no path, an unwritable path, or the
+/// cached-verdict text. Pure, so each case is pinned by test.
+#[cfg(target_arch = "x86_64")]
+fn qualify_warning(path: Option<&std::path::Path>) -> String {
+    match path {
+        None => QUALIFY_WARNING_NOT_CACHED.to_owned(),
+        Some(path) if crate::host_qualification::writable(path) => QUALIFY_WARNING.to_owned(),
+        Some(path) => qualify_warning_unwritable(path),
+    }
+}
+
+/// The decided-only calibration verdict's file, beside the
+/// probe lock in the coordination (runtime) directory: a
+/// DELIBERATE, NAMED exemption from per-test cache isolation.
+/// The lock is already host-level state shared by every test
+/// process (that is why they queue); a decided verdict is
+/// the same kind of state - one verdict per host per boot, the
+/// same for every test - and sharing it is what collapses the
+/// queue in the harness. The runtime directory is cleared at
+/// reboot, so the file is per-boot by nature on top of the
+/// boot id in its key. Tests of the cache's own behaviour set
+/// their own private runtime directory.
+#[cfg(target_arch = "x86_64")]
+const DECIDED_CACHE_NAME: &str = "xinuse-probe-decided";
+
+/// Process counts of decided-cache outcomes, so a miss is
+/// counted, not only logged. Tests read the deltas.
+#[cfg(target_arch = "x86_64")]
+static DECIDED_CACHE_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(target_arch = "x86_64")]
+static DECIDED_CACHE_MISSES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(target_arch = "x86_64")]
+static DECIDED_CACHE_STORE_FAILURES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// This process's decided-cache counts so far:
+/// (hits, misses, store failures).
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn decided_cache_counts() -> (usize, usize, usize) {
+    (
+        DECIDED_CACHE_HITS.load(std::sync::atomic::Ordering::SeqCst),
+        DECIDED_CACHE_MISSES.load(std::sync::atomic::Ordering::SeqCst),
+        DECIDED_CACHE_STORE_FAILURES.load(std::sync::atomic::Ordering::SeqCst),
+    )
+}
+
+/// The CPU a stored verdict was measured on, re-read and
+/// compared after load: a hit whose CPU is no longer allowed,
+/// is tickless, or reads a different topology or microcode
+/// identity is a named miss, never a reuse.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct MeasuredCpu {
+    cpu: usize,
+    identity: String,
+}
+
+/// The wall-age cap on a cached decided verdict: a verdict is
+/// reused for at most this long after it was stored, on top of
+/// the per-boot runtime directory and the boot id in the key.
+/// One hour bounds within-boot staleness (a microcode reload or
+/// live patch also changes key inputs, which are re-read live;
+/// the cap covers anything the key cannot see). The store is
+/// an atomic rename at decision time, so the file's mtime is
+/// the decision time. A future mtime fails closed: it cannot
+/// be a decision this boot made.
+#[cfg(target_arch = "x86_64")]
+const DECIDED_CACHE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+#[cfg(target_arch = "x86_64")]
+fn decided_age_expired(modified: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    now.duration_since(modified)
+        .map_or(true, |age| age > DECIDED_CACHE_MAX_AGE)
+}
+
+/// A calibration verdict stable enough to cache per boot: a
+/// qualified report, or a decided refusal (a decided counter
+/// disagreement, replayed as a named failure, or the
+/// FPU-reload instability), each
+/// with the CPU it was measured on. An undecided outcome is
+/// never a DecidedVerdict.
+///
+/// Why a Qualified verdict may be cached (K3): the criterion
+/// is the fixed checks pass, every matrix pair certifies, and
+/// calibration decides only in near-exclusive windows against
+/// the CPU's whole interrupt total - a stable XINUSE across
+/// FPU reloads is a property of the hardware and kernel the
+/// key binds, and the sampled windows only certify that the
+/// measurement was valid. Empirical bound on a false pass:
+/// tonight's refusing host refused 78 of 78 probes (0 false
+/// passes, about 3.8% at 95% by the rule of three).
+/// A dedicated measurement of the rate is still owed. The stored report
+/// records its window evidence (calibration text, certified
+/// pairs, counter reopens) for later audit.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+enum DecidedVerdict {
+    Qualified(xstate_probe::ProbeReport, MeasuredCpu),
+    Refused(String, MeasuredCpu),
+}
+
+#[cfg(target_arch = "x86_64")]
+impl DecidedVerdict {
+    fn measured_cpu(&self) -> &MeasuredCpu {
+        match self {
+            DecidedVerdict::Qualified(_, cpu) | DecidedVerdict::Refused(_, cpu) => cpu,
+        }
+    }
+
+    /// This verdict as the probe result it stands in for. A
+    /// reused refusal is MARKED as cached - never byte-identical
+    /// to a fresh one - with the decided-cached marker the test
+    /// harness accepts deliberately (a load-dependent reuse
+    /// marker stays rejected there).
+    fn into_result(
+        self,
+        boot_id: &str,
+    ) -> Result<xstate_probe::ProbeReport, xstate_probe::ProbeRefusal> {
+        match self {
+            DecidedVerdict::Qualified(mut report, _) => {
+                report.calibration.push_str(" (decided-cached)");
+                Ok(report)
+            }
+            DecidedVerdict::Refused(why, _) => {
+                Err(format!("{why} (decided-cached: boot {boot_id})"))
+            }
+        }
+    }
+}
+
+/// Whether a probe outcome may be stored, and as what: only a
+/// decided refusal (a decided counter disagreement, replayed
+/// as a named failure, or the FPU-reload instability) - and
+/// never anything
+/// carrying the did-not-finish marker. `measured` names the
+/// CPU the verdict was measured on.
+#[cfg(target_arch = "x86_64")]
+fn decided_verdict_of(
+    result: &Result<xstate_probe::ProbeReport, xstate_probe::ProbeRefusal>,
+    measured: MeasuredCpu,
+) -> Option<DecidedVerdict> {
+    match result {
+        Ok(report) => Some(DecidedVerdict::Qualified(report.clone(), measured)),
+        Err(why)
+            if !xstate_probe::is_did_not_finish_refusal(why)
+                && (xstate_probe::is_decided_calibration_refusal(why)
+                    || why.starts_with(xstate_probe::FPU_RELOAD_INSTABILITY)) =>
+        {
+            Some(DecidedVerdict::Refused(why.clone(), measured))
+        }
+        Err(_) => None,
+    }
+}
+
+/// A loaded verdict re-checked against the current facts: the
+/// measured CPU is still usable and reads the same identity,
+/// and a qualified report still describes this XCR0, these
+/// options and this host. Any mismatch is a named miss string,
+/// never a reuse.
+#[cfg(target_arch = "x86_64")]
+fn validate_decided_hit(
+    verdict: &DecidedVerdict,
+    xcr0: u64,
+    options: &xstate_probe::ProbeOptions,
+) -> Result<(), &'static str> {
+    let measured = verdict.measured_cpu();
+    if !xstate_probe::cpu_usable(measured.cpu) {
+        return Err("measured cpu unusable");
+    }
+    if xstate_probe::cpu_identity(measured.cpu).as_deref() != Some(measured.identity.as_str()) {
+        return Err("measured cpu identity changed");
+    }
+    // A loaded refusal is re-classified: only a still-decided
+    // text may stand in for measuring.
+    if let DecidedVerdict::Refused(why, _) = verdict
+        && (xstate_probe::is_did_not_finish_refusal(why)
+            || !(xstate_probe::is_decided_calibration_refusal(why)
+                || why.starts_with(xstate_probe::FPU_RELOAD_INSTABILITY)))
+    {
+        return Err("loaded refusal is not decided");
+    }
+    if let DecidedVerdict::Qualified(report, measured) = verdict {
+        if report.cpu != measured.cpu {
+            return Err("report cpu disagrees with measured cpu");
+        }
+        let hypervisor = std::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0;
+        let expected_pairs = (report.cells as u64)
+            .checked_mul(u64::from(report.repetitions))
+            .ok_or("report pair count overflows")?;
+        if report.cells == 0
+            || report.certified_pairs == 0
+            || report.cells != xstate_probe::expected_cell_count(xcr0, report.cases)
+            || report.certified_pairs != expected_pairs
+        {
+            return Err("report cell count is not the complete matrix");
+        }
+        if report.xcr0 != xcr0
+            || report.repetitions != options.repetitions
+            || report.forced_exit != options.forced_exit.unwrap_or(hypervisor)
+            || report.cases != xstate_probe::expected_case_count(xcr0)
+        {
+            return Err("report does not describe this host");
+        }
+    }
+    Ok(())
+}
+
+/// The decided cache's path for `host`, beside the probe lock
+/// in the coordination directory, or `None` where reuse must
+/// refuse: a missing boot id, microcode or CPU signature is no
+/// identity to bind a verdict to, a hypervisor's snapshot or
+/// migration can change the measured facts under one boot id,
+/// and a forced or planted answer (the auto-host test seam)
+/// neither reads nor writes the cache.
+#[cfg(target_arch = "x86_64")]
+fn decided_cache_eligible(
+    host: &crate::host_qualification::HostKey,
+    hypervisor: bool,
+    forced: bool,
+) -> bool {
+    host_key_complete(host) && !hypervisor && !forced
+}
+
+#[cfg(target_arch = "x86_64")]
+fn decided_cache_path(host: &crate::host_qualification::HostKey) -> Option<std::path::PathBuf> {
+    decided_cache_path_reading(host, &|name| std::env::var_os(name))
+}
+
+/// The production wrapper with its environment reader injected,
+/// so a test drives the wrapper itself - the very line the
+/// seam regression rewired - without writing the process
+/// environment.
+#[cfg(target_arch = "x86_64")]
+fn decided_cache_path_reading(
+    host: &crate::host_qualification::HostKey,
+    read: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    decided_cache_path_with(host, forced_answer_set(read))
+}
+
+/// Whether a forced answer is set, through an injected reader
+/// so tests exercise the wiring without setting any
+/// process-global environment (a set_var racing other tests'
+/// env reads is undefined behaviour). The seam that counts is
+/// the auto-host seam: any set value, malformed or empty,
+/// means a forced answer is in play.
+#[cfg(target_arch = "x86_64")]
+fn forced_answer_set(read: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    read(AUTO_HOST_TEST_ENV).is_some()
+}
+
+/// [`decided_cache_path`] with the forced answer injected, so
+/// tests exercise the forced answer without setting any
+/// process-global environment (a set_var racing other tests'
+/// env reads is undefined behaviour).
+#[cfg(target_arch = "x86_64")]
+fn decided_cache_path_with(
+    host: &crate::host_qualification::HostKey,
+    forced: bool,
+) -> Option<std::path::PathBuf> {
+    if !decided_cache_eligible(host, under_hypervisor(), forced) {
+        return None;
+    }
+    // SAFETY: getuid has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    // Beside the probe lock in the coordination (runtime)
+    // directory: the deliberate, named exemption from per-test
+    // cache isolation. The lock is already host-level state
+    // shared by every test process; a decided verdict is the
+    // same kind of state, and sharing it is what collapses the
+    // probe queue in the harness. The runtime directory is
+    // cleared at reboot, per-boot by nature on top of the boot
+    // id in the key.
+    Some(crate::host_qualification::coordination_dir().join(format!(
+        "hermit-{DECIDED_CACHE_NAME}-{uid}-{}.json",
+        crate::host_qualification::binary_suffix()
+    )))
+}
+
+/// The XINUSE probe for [`admit`], through the decided-only
+/// per-boot cache: a decided verdict under a key binding every
+/// verdict input is reused after re-validation; an undecided
+/// outcome is measured on every attempt and never stored. The
+/// cache is read before the probe lock and again under it
+/// ([`xstate_probe::qualify_cached`]), so a queue collapses as
+/// soon as the first holder decides. A miss of any kind probes
+/// fresh, named in the log; only the calibration measurement
+/// is reused - the fixed host checks in [`qualify_host_with`]
+/// reran before this point.
+#[cfg(target_arch = "x86_64")]
+fn decided_probe(
     host: &crate::host_qualification::HostKey,
     xcr0: u64,
-    warn: &mut dyn FnMut(&str),
-    probe: impl FnOnce() -> Result<xstate_probe::ProbeReport, xstate_probe::ProbeRefusal>,
+    announce: &mut dyn FnMut(&str),
+    started: std::time::Instant,
+    budget: std::time::Duration,
 ) -> Result<xstate_probe::ProbeReport, AdmissionRefusal> {
-    // The refuse-only probe test seam answers before the cache, so
-    // no stored pass can mask it and nothing forced is persisted.
+    let path = decided_cache_path(host);
+    let announce_cell = std::cell::RefCell::new(announce);
+    decided_probe_at(
+        path.as_deref(),
+        &DecidedSources {
+            host: &crate::host_qualification::HostKey::current,
+            facts: &|| {
+                // SAFETY: XGETBV with ECX 0, as in `Layout::host`.
+                let live_xcr0 = unsafe { std::arch::x86_64::_xgetbv(0) };
+                xstate_probe::decided_key_facts(live_xcr0, &xstate_probe::ProbeOptions::default())
+            },
+            facts_on: &|cpu| {
+                xstate_probe::decided_key_facts_on(cpu, &xstate_probe::ProbeOptions::default())
+            },
+        },
+        xcr0,
+        started,
+        budget,
+        &|line| {
+            if let Ok(mut announce) = announce_cell.try_borrow_mut() {
+                announce(line);
+            }
+        },
+        |recheck, store, measure_announce| {
+            xstate_probe::qualify_cached(
+                xstate_probe::ProbeOptions {
+                    started: Some(started),
+                    ..xstate_probe::ProbeOptions::default()
+                },
+                budget,
+                &xstate_probe::DecidedHooks {
+                    recheck: &|| recheck(),
+                    store,
+                    announce: measure_announce,
+                },
+            )
+        },
+    )
+}
+
+/// The live host and key-facts readers a decided-cache lookup
+/// and store re-read on every call, plantable in tests so a
+/// changed component provably misses for the right reason.
+#[cfg(target_arch = "x86_64")]
+struct DecidedSources<'a> {
+    host: &'a dyn Fn() -> crate::host_qualification::HostKey,
+    facts: &'a dyn Fn() -> xstate_probe::DecidedKeyFacts,
+    facts_on: &'a dyn Fn(usize) -> xstate_probe::DecidedKeyFacts,
+}
+
+/// Whether a stored refusal measured on one CPU may answer
+/// for this attempt: the refusal text names no CPU, so reuse
+/// is proven only where every allowed CPU is known and shares
+/// the measured CPU's identity. Unknown or empty identity
+/// sets never prove it.
+#[cfg(target_arch = "x86_64")]
+fn refusal_equivalence_proven(identity: &str, allowed: Option<&[String]>) -> bool {
+    allowed.is_some_and(|identities| {
+        !identities.is_empty() && identities.iter().all(|id| id == identity)
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+fn host_key_complete(host: &crate::host_qualification::HostKey) -> bool {
+    !host.kernel_release.is_empty()
+        && !host.boot_id.is_empty()
+        && !host.cpu.is_empty()
+        && !host.microcode.is_empty()
+}
+
+/// [`decided_probe`] with its cache path, host and facts
+/// providers, and measurement as parameters, for the tests.
+/// Every load and the store call the providers again, so a
+/// hit after the lock wait is validated against the facts as
+/// they stand then, and a stored entry is keyed by the facts
+/// at store time - never a pre-wait snapshot. The one deadline
+/// (`started` + `budget`) is checked before accepting a hit
+/// and before returning any result. `measure` receives the
+/// recheck and publication hooks a double-checked measurement
+/// takes under its lock, and the announce to call only when
+/// it will really measure.
+#[cfg(target_arch = "x86_64")]
+fn decided_probe_at(
+    path: Option<&std::path::Path>,
+    sources: &DecidedSources<'_>,
+    xcr0: u64,
+    started: std::time::Instant,
+    budget: std::time::Duration,
+    announce: &dyn Fn(&str),
+    measure: impl FnOnce(
+        &dyn Fn() -> Option<Result<xstate_probe::ProbeReport, xstate_probe::ProbeRefusal>>,
+        &dyn Fn(
+            Option<&xstate_probe::MeasuredFacts>,
+            &Result<xstate_probe::ProbeReport, xstate_probe::ProbeRefusal>,
+        ),
+        &dyn Fn(),
+    ) -> Result<xstate_probe::ProbeReport, xstate_probe::ProbeRefusal>,
+) -> Result<xstate_probe::ProbeReport, AdmissionRefusal> {
     if let Some(forced) = xstate_probe::forced_probe_refusal() {
         return Err(forced);
     }
-    let Some(path) = path else {
-        warn(
-            "WARNING: qualifying this host for --cpu-profile x86-64-v3, which takes seconds; \
-             with no cache to use it is measured again on every run.\n",
-        );
-        return probe();
-    };
-    let inputs = probe_cache_inputs(xcr0);
-    // A known verdict is read without the probe lock: only a miss queues
-    // behind the process measuring, and a stored deterministic refusal
-    // answers at once like a stored pass. A cached refusal this build
-    // would no longer store (its classifier narrowed) is a miss, never
-    // a refusal: the caller measures for itself.
-    let cached = || -> Option<Result<xstate_probe::ProbeReport, AdmissionRefusal>> {
-        match crate::host_qualification::load::<CachedProbeVerdict>(path, host, &inputs)? {
-            CachedProbeVerdict::Passed(report) => {
-                cached_report_matches(&report, xcr0).then_some(Ok(report))
-            }
-            CachedProbeVerdict::Refused(reason) => {
-                cacheable_refusal(&reason).then_some(Err(reason))
-            }
-        }
-    };
-    if let Some(outcome) = cached() {
-        return outcome;
+    let options = xstate_probe::ProbeOptions::default();
+    let expired = |started: std::time::Instant| started.elapsed() > budget;
+    if expired(started) {
+        return Err(format!(
+            "the qualification {}: the budget is spent",
+            xstate_probe::DID_NOT_FINISH_MARKER
+        ));
     }
-    // Checked again under the lock: another process that missed at the same
-    // time may have measured and stored its verdict while this one waited.
-    crate::host_qualification::locked(path, || {
-        if let Some(outcome) = cached() {
-            return outcome;
+    // The decided key: the live host with its binary identity
+    // replaced by the explicit algorithm version constant, so
+    // a binary without a GNU build id caches under the same
+    // key and no fallback file identity is ever compared.
+    let key_for = |host: &crate::host_qualification::HostKey| {
+        let mut normalized = host.clone();
+        normalized.hermit_binary = xstate_probe::DECIDED_CACHE_ALGORITHM_VERSION.to_owned();
+        normalized
+    };
+    // The HostKey snapshot for this attempt. The probe itself
+    // captures DecidedKeyFacts coherently on its measured CPU;
+    // publication below compares both snapshots before storing.
+    let snapshot_host = key_for(&(sources.host)());
+    // The load outcome is named per call so tests can assert a
+    // miss case without another test's increments satisfying it.
+    let load = |path: &std::path::Path| -> Result<DecidedVerdict, &'static str> {
+        if expired(started) {
+            DECIDED_CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Err("deadline expired");
         }
-        warn(&if crate::host_qualification::writable(path) {
-            format!(
-                "WARNING: qualifying this host for --cpu-profile x86-64-v3, which takes \
-                 seconds; a pass or a deterministic refusal is cached in {} until the \
-                 kernel, CPU, microcode, boot or Hermit binary changes.\n",
-                path.display()
-            )
-        } else {
-            format!(
-                "WARNING: qualifying this host for --cpu-profile x86-64-v3, which takes \
-                 seconds; {} cannot be written, so it is measured again on every run.\n",
-                path.display()
-            )
-        });
-        match probe() {
-            Ok(report) => {
-                crate::host_qualification::store(
-                    path,
-                    host,
-                    &inputs,
-                    &CachedProbeVerdict::Passed(report.clone()),
-                );
-                Ok(report)
-            }
-            Err(reason) => {
-                if cacheable_refusal(&reason) {
-                    crate::host_qualification::store(
-                        path,
-                        host,
-                        &inputs,
-                        &CachedProbeVerdict::Refused(reason.clone()),
-                    );
+        let host = key_for(&(sources.host)());
+        if !host_key_complete(&host) {
+            DECIDED_CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Err("host identity unreadable");
+        }
+        let facts = (sources.facts)();
+        if !facts.usable() {
+            DECIDED_CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Err("key facts unreadable");
+        }
+        if let Ok(metadata) = std::fs::metadata(path)
+            && let Ok(modified) = metadata.modified()
+            && decided_age_expired(modified, std::time::SystemTime::now())
+        {
+            DECIDED_CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Err("decided verdict older than wall-age cap");
+        }
+        let inputs = xstate_probe::decided_cache_inputs_from(&facts);
+        match crate::host_qualification::load_checked::<DecidedVerdict>(path, &host, &inputs) {
+            Ok(verdict) => {
+                let measured_facts = (sources.facts_on)(verdict.measured_cpu().cpu);
+                let coherent = if !measured_facts.usable() {
+                    Err("measured cpu facts unreadable")
+                } else if measured_facts.xcr0 != xcr0 {
+                    Err("measured cpu xcr0 moved")
+                } else if xstate_probe::decided_cache_inputs_from(&measured_facts) != inputs {
+                    Err("measured cpu facts moved")
+                } else if let DecidedVerdict::Refused(_, measured) = &verdict
+                    && !refusal_equivalence_proven(
+                        &measured.identity,
+                        xstate_probe::allowed_cpu_identities().as_deref(),
+                    )
+                {
+                    Err("refusal cpu equivalence unproven")
+                } else {
+                    validate_decided_hit(&verdict, measured_facts.xcr0, &options)
+                };
+                match coherent {
+                    Ok(()) => {
+                        if expired(started) {
+                            DECIDED_CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            return Err("deadline expired");
+                        }
+                        DECIDED_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(verdict)
+                    }
+                    Err(why) => {
+                        DECIDED_CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Err(why)
+                    }
                 }
-                Err(reason)
+            }
+            Err(miss) => {
+                DECIDED_CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(miss.name())
             }
         }
-    })
+    };
+    if let Some(path) = path {
+        let loaded = load(path);
+        if let Err(why) = &loaded {
+            tracing::info!("xinuse probe: decided cache miss ({why})");
+            announce(&format!(
+                "x86-64-v3 qualification: decided cache miss ({why})\n"
+            ));
+        }
+        if let Ok(verdict) = loaded {
+            if expired(started) {
+                return Err(format!(
+                    "the qualification {}: the budget is spent",
+                    xstate_probe::DID_NOT_FINISH_MARKER
+                ));
+            }
+            announce("x86-64-v3 qualification: decided-cached\n");
+            return verdict.into_result(&key_for(&(sources.host)()).boot_id);
+        }
+    } else {
+        tracing::info!("xinuse probe: decided cache miss (no identity)");
+    }
+    // Publication, called under the probe lock by production.
+    // The probe captured its key facts coherently on the CPU it
+    // measured; publication re-reads that CPU and the HostKey
+    // and stores only if neither moved.
+    let store_failed = std::cell::Cell::new(false);
+    let store_skipped = std::cell::Cell::new(false);
+    let store: xstate_probe::DecidedStore<'_> = &|measured, result| {
+        // No publication after the deadline: a result this
+        // caller will report as undecided is never stored for
+        // later runs either.
+        if expired(started) {
+            return;
+        }
+        // Filter first: an outcome that will not store does no
+        // identity work under the lock.
+        if decided_verdict_of(
+            result,
+            MeasuredCpu {
+                cpu: 0,
+                identity: String::new(),
+            },
+        )
+        .is_none()
+        {
+            return;
+        }
+        let Some(path) = path else { return };
+        let Some(measured) = measured else { return };
+        if !measured.facts.usable() || measured.facts.xcr0 != xcr0 {
+            store_skipped.set(true);
+            return;
+        }
+        if let Ok(report) = result
+            && report.cpu != measured.cpu
+        {
+            store_skipped.set(true);
+            return;
+        }
+        let host = key_for(&(sources.host)());
+        if !host_key_complete(&host) || host != snapshot_host {
+            tracing::info!("xinuse probe: decided cache store skipped (facts moved)");
+            store_skipped.set(true);
+            return;
+        }
+        let current_facts = (sources.facts_on)(measured.cpu);
+        let measured_inputs = xstate_probe::decided_cache_inputs_from(&measured.facts);
+        if !current_facts.usable()
+            || xstate_probe::decided_cache_inputs_from(&current_facts) != measured_inputs
+        {
+            tracing::info!("xinuse probe: decided cache store skipped (facts moved)");
+            store_skipped.set(true);
+            return;
+        }
+        // The identity captured at measurement time, not a
+        // fresh read at publication: a change since the
+        // measurement is a moved-facts skip.
+        let Some(identity) = measured.identity.clone() else {
+            store_skipped.set(true);
+            return;
+        };
+        if xstate_probe::cpu_identity(measured.cpu).as_deref() != Some(identity.as_str()) {
+            tracing::info!("xinuse probe: decided cache store skipped (facts moved)");
+            store_skipped.set(true);
+            return;
+        }
+        if result.is_err()
+            && !refusal_equivalence_proven(
+                &identity,
+                xstate_probe::allowed_cpu_identities().as_deref(),
+            )
+        {
+            store_skipped.set(true);
+            return;
+        }
+        let verdict = decided_verdict_of(
+            result,
+            MeasuredCpu {
+                cpu: measured.cpu,
+                identity,
+            },
+        );
+        if expired(started) {
+            return;
+        }
+        if let Some(verdict) = verdict
+            && !crate::host_qualification::store(path, &host, &measured_inputs, &verdict)
+        {
+            tracing::info!("xinuse probe: decided cache store failed");
+            DECIDED_CACHE_STORE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            store_failed.set(true);
+        }
+    };
+    // The warning may only promise caching when a store can
+    // plausibly happen: a path, a complete host key and usable
+    // key facts, checked with the same tests the load uses.
+    let store_plausible =
+        path.is_some() && host_key_complete(&snapshot_host) && (sources.facts)().usable();
+    let result = measure(
+        &|| match path.map(load) {
+            Some(Ok(verdict)) => Some(verdict.into_result(&key_for(&(sources.host)()).boot_id)),
+            Some(Err(why)) => {
+                tracing::info!("xinuse probe: decided cache miss ({why})");
+                None
+            }
+            None => None,
+        },
+        store,
+        &|| {
+            if store_plausible {
+                announce(&qualify_warning(path))
+            } else {
+                announce(QUALIFY_WARNING_NOT_CACHED)
+            }
+        },
+    );
+    if store_failed.get()
+        && let Some(path) = path
+    {
+        announce(&qualify_warning_unwritable(path));
+    }
+    if store_skipped.get() {
+        announce("x86-64-v3 qualification: decided verdict not cached (store skipped)\n");
+    }
+    let (hits, misses, store_failures) = decided_cache_counts();
+    tracing::debug!(
+        "xinuse probe: decided cache counts hits={hits} misses={misses} store_failures={store_failures}"
+    );
+    if expired(started) {
+        return Err(format!(
+            "the qualification {}: the budget is spent",
+            xstate_probe::DID_NOT_FINISH_MARKER
+        ));
+    }
+    if let Ok(report) = &result
+        && report.calibration.ends_with("(decided-cached)")
+    {
+        announce("x86-64-v3 qualification: decided-cached\n");
+    }
+    result
+}
+
+/// The fresh-measurement step with its probe as a parameter, for the tests.
+/// A refusal is the probe's own text; [`probe_naming_host`] names
+/// the host on it.
+#[cfg(all(target_arch = "x86_64", test))]
+fn fresh_probe_with(
+    warn: &mut dyn FnMut(&str),
+    probe: impl FnOnce() -> Result<xstate_probe::ProbeReport, xstate_probe::ProbeRefusal>,
+) -> Result<xstate_probe::ProbeReport, AdmissionRefusal> {
+    // The refuse-only probe test seam answers first, so nothing
+    // measured-or-forced is ever mistaken for this attempt's verdict.
+    if let Some(forced) = xstate_probe::forced_probe_refusal() {
+        return Err(forced);
+    }
+    warn(QUALIFY_WARNING);
+    probe()
 }
 
 /// [`qualify_host`] with this host's key and the XINUSE probe as parameters,
@@ -2019,14 +2708,56 @@ fn cached_probe_at(
 #[cfg(target_arch = "x86_64")]
 fn qualify_host_with(
     host: &crate::host_qualification::HostKey,
+    deadline: Option<(std::time::Instant, std::time::Duration)>,
     probe: impl FnOnce(u64) -> Result<xstate_probe::ProbeReport, AdmissionRefusal>,
 ) -> Result<Qualification, AdmissionRefusal> {
-    let xcr0 = fixed_host_checks()?;
+    let deadline_refusal = || {
+        format!(
+            "the qualification {}: the budget is spent",
+            xstate_probe::DID_NOT_FINISH_MARKER
+        )
+    };
+    let past_deadline = |deadline: Option<(std::time::Instant, std::time::Duration)>| {
+        deadline.is_some_and(|(started, budget)| started.elapsed() > budget)
+    };
+    if past_deadline(deadline) {
+        return Err(deadline_refusal());
+    }
+    let xcr0 = match fixed_host_checks() {
+        Ok(xcr0) => xcr0,
+        Err(why) if past_deadline(deadline) => {
+            tracing::debug!("late fixed-check error past deadline: {why}");
+            return Err(deadline_refusal());
+        }
+        Err(why) => return Err(why),
+    };
     // The refuse-only XCR0 test seam, before any cached probe report can
     // stand in for measuring (see `xstate_probe::XCR0_EXTRA_TEST_ENV`).
-    xstate_probe::check_forced_extra_bits(xcr0)?;
-    let probe = probe_naming_host(host, xcr0, probe)?;
-    let facts = capture(&probe)?;
+    if let Err(why) = xstate_probe::check_forced_extra_bits(xcr0) {
+        if past_deadline(deadline) {
+            return Err(deadline_refusal());
+        }
+        return Err(why);
+    }
+    let probe = match probe_naming_host(host, xcr0, probe) {
+        Ok(probe) => probe,
+        Err(why) if past_deadline(deadline) => {
+            tracing::debug!("late probe error past deadline: {why}");
+            return Err(deadline_refusal());
+        }
+        Err(why) => return Err(why),
+    };
+    let facts = match capture(&probe) {
+        Ok(facts) => facts,
+        Err(why) if past_deadline(deadline) => {
+            tracing::debug!("late capture error past deadline: {why}");
+            return Err(deadline_refusal());
+        }
+        Err(why) => return Err(why),
+    };
+    if past_deadline(deadline) {
+        return Err(deadline_refusal());
+    }
     Ok((probe, facts))
 }
 
@@ -2049,10 +2780,10 @@ fn fixed_host_checks() -> Result<u64, AdmissionRefusal> {
 }
 
 /// No x86-64 qualification exists on another architecture
-/// ([`qualify_host_cached_announcing`]).
+/// ([`qualify_host_announcing`]).
 #[cfg(not(target_arch = "x86_64"))]
 fn fixed_host_checks() -> Result<u64, AdmissionRefusal> {
-    qualify_host_cached_announcing(&mut |_| {}).map(|_| 0)
+    qualify_host_announcing(&mut |_| {}).map(|_| 0)
 }
 
 /// Refuses a host with a user-dynamic xstate feature (AMX TILEDATA, bit 18) in
@@ -2132,6 +2863,21 @@ pub(crate) mod tests {
         );
     }
 
+    /// Serializes every test that drives the decided cache, so
+    /// process-global counter deltas are read under one lock and
+    /// cannot be satisfied by another test's increments.
+    fn decided_cache_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// This host's live XCR0, as the probe's layout reads it:
+    /// cache tests that re-read key facts on a pinned CPU must
+    /// use the live value, not a planted one.
+    fn live_xcr0() -> u64 {
+        xstate_probe::Layout::host().unwrap().xcr0
+    }
+
     /// A report the default probe could produce for `xcr0`.
     fn probe_report(xcr0: u64) -> xstate_probe::ProbeReport {
         let cases = xstate_probe::expected_case_count(xcr0);
@@ -2164,177 +2910,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Runs [`cached_probe_at`] once and returns its result, whether the probe
-    /// ran and what it warned.
-    fn probe_through_cache(
-        path: Option<&std::path::Path>,
-        xcr0: u64,
-        answer: Result<xstate_probe::ProbeReport, xstate_probe::ProbeRefusal>,
-    ) -> (
-        Result<xstate_probe::ProbeReport, AdmissionRefusal>,
-        bool,
-        Vec<String>,
-    ) {
-        let mut ran = false;
-        let mut warnings = Vec::new();
-        let result = cached_probe_at(
-            path,
-            &cache_host(),
-            xcr0,
-            &mut |line: &str| warnings.push(line.to_owned()),
-            || {
-                ran = true;
-                answer
-            },
-        );
-        (result, ran, warnings)
-    }
-
-    /// The first v3 admission on a host measures, warning once on stderr, and
-    /// caches the passing report; later ones reuse it without measuring or
-    /// warning (<https://github.com/rrnewton/hermit/issues/4515>).
-    #[test]
-    fn a_passing_probe_is_measured_once_and_announced() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("hermit").join("probe.json");
-        let (result, ran, warnings) =
-            probe_through_cache(Some(&path), 0x2e7, Ok(probe_report(0x2e7)));
-        assert_eq!(result, Ok(probe_report(0x2e7)));
-        assert!(ran);
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].starts_with("WARNING: "), "{warnings:?}");
-        assert!(
-            warnings[0].contains(&path.display().to_string()),
-            "{warnings:?}"
-        );
-        assert_eq!(warnings[0].matches('\n').count(), 1, "{warnings:?}");
-        let (result, ran, warnings) =
-            probe_through_cache(Some(&path), 0x2e7, Err("must not probe".into()));
-        assert_eq!(result, Ok(probe_report(0x2e7)));
-        assert!(!ran);
-        assert!(warnings.is_empty(), "{warnings:?}");
-    }
-
-    /// A refusal host load or timing can change is not cached, and a
-    /// different XCR0 measures again.
-    #[test]
-    fn a_refusal_or_a_new_xcr0_measures_again() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("probe.json");
-        let (result, ran, _) = probe_through_cache(Some(&path), 0x2e7, Err("refused".into()));
-        assert_eq!(result, Err("refused".into()));
-        assert!(ran);
-        let (result, ran, _) = probe_through_cache(Some(&path), 0x2e7, Ok(probe_report(0x2e7)));
-        assert!(ran && result.is_ok());
-        let (result, ran, _) = probe_through_cache(Some(&path), 0x207, Ok(probe_report(0x207)));
-        assert_eq!(result, Ok(probe_report(0x207)));
-        assert!(ran, "XCR0 is part of the key");
-    }
-
-    /// A coverage refusal is measured once and then answered from the
-    /// cache without measuring or warning, like a pass; a different
-    /// XCR0 does not reuse it.
-    #[test]
-    fn a_deterministic_refusal_is_measured_once() {
-        const COVERAGE: &str =
-            "XCR0 0x2ff enables components the XINUSE probe does not cover (it covers 0x2e7)";
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("probe.json");
-        let (result, ran, warnings) = probe_through_cache(Some(&path), 0x2e7, Err(COVERAGE.into()));
-        assert_eq!(result, Err(COVERAGE.into()));
-        assert!(ran);
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        let (result, ran, warnings) =
-            probe_through_cache(Some(&path), 0x2e7, Ok(probe_report(0x2e7)));
-        assert_eq!(result, Err(COVERAGE.into()), "the cached refusal answers");
-        assert!(!ran, "a cached coverage refusal must not re-measure");
-        assert!(warnings.is_empty(), "{warnings:?}");
-        let (result, ran, _) = probe_through_cache(Some(&path), 0x207, Ok(probe_report(0x207)));
-        assert_eq!(result, Ok(probe_report(0x207)));
-        assert!(ran, "XCR0 is part of the refusal's key too");
-    }
-
-    /// Only coverage and FPU-reload refusals are answered from the cache
-    /// on a second admission. Every other family — the repetitions
-    /// instability included, until its own follow-up — measures again,
-    /// as do calibration, inconclusive, deadline, counter and reused
-    /// refusals.
-    #[test]
-    fn only_coverage_and_fpu_reload_refusals_are_cached() {
-        for cached in [
-            "XCR0 0x2ff enables components the XINUSE probe does not cover (it covers 0x2e7)",
-            "XCR0 0x207 enables only some of the AVX-512 components",
-            "XCR0 0x2e7 enables PKRU but the kernel has not enabled protection keys \
-             (OSPKE is clear)",
-            "XINUSE is not stable across a host FPU reload: XSTATE_BV 0x2e5 against 0x2e7",
-        ] {
-            let directory = tempfile::tempdir().unwrap();
-            let path = directory.path().join("probe.json");
-            let (result, ran, _) = probe_through_cache(Some(&path), 0x2e7, Err(cached.into()));
-            assert_eq!(result, Err(cached.into()), "{cached}");
-            assert!(ran, "{cached}");
-            let (result, ran, _) = probe_through_cache(Some(&path), 0x2e7, Ok(probe_report(0x2e7)));
-            assert_eq!(result, Err(cached.into()), "{cached}: second admission");
-            assert!(!ran, "{cached}: second admission re-measured");
-        }
-        for transient in [
-            "XINUSE is not stable across repetitions: the reference image changed",
-            "the interrupt-counter calibration on CPU 3 did not finish",
-            "no Reload trial was certified in 8 attempts; the result is inconclusive",
-            "the XINUSE probe did not finish within 120 seconds, so its result would be inconclusive",
-            "the PMU counter was lost and reopened too many times",
-            "cannot read /proc/stat: permission denied",
-            "XCR0 0x2ff enables components the XINUSE probe does not cover (it covers 0x2e7) \
-             (reused refusal: measured by another Hermit process on this host 3s ago)",
-        ] {
-            let directory = tempfile::tempdir().unwrap();
-            let path = directory.path().join("probe.json");
-            let (result, ran, _) = probe_through_cache(Some(&path), 0x2e7, Err(transient.into()));
-            assert_eq!(result, Err(transient.into()), "{transient}");
-            assert!(ran, "{transient}");
-            let (result, ran, _) = probe_through_cache(Some(&path), 0x2e7, Ok(probe_report(0x2e7)));
-            assert_eq!(
-                result,
-                Ok(probe_report(0x2e7)),
-                "{transient}: second admission"
-            );
-            assert!(ran, "{transient}: second admission did not measure");
-        }
-    }
-
-    /// The load side re-checks a stored refusal against today's
-    /// classifier: a refusal this build would no longer store is a
-    /// miss and measures, never an answer. Stored coverage and
-    /// FPU-reload refusals are answered without measuring; a stored
-    /// repetitions refusal is not.
-    #[test]
-    fn a_stored_refusal_is_rechecked_on_load() {
-        const COVERAGE: &str =
-            "XCR0 0x2ff enables components the XINUSE probe does not cover (it covers 0x2e7)";
-        const RELOAD: &str =
-            "XINUSE is not stable across a host FPU reload: XSTATE_BV 0x2e5 against 0x2e7";
-        const REPETITIONS: &str =
-            "XINUSE is not stable across repetitions: the reference image changed";
-        for (stored, want_ran) in [(COVERAGE, false), (RELOAD, false), (REPETITIONS, true)] {
-            let directory = tempfile::tempdir().unwrap();
-            let path = directory.path().join("probe.json");
-            crate::host_qualification::store(
-                &path,
-                &cache_host(),
-                &probe_cache_inputs(0x2e7),
-                &CachedProbeVerdict::Refused(stored.into()),
-            );
-            let (result, ran, _) = probe_through_cache(Some(&path), 0x2e7, Ok(probe_report(0x2e7)));
-            assert_eq!(ran, want_ran, "{stored}");
-            if want_ran {
-                assert_eq!(result, Ok(probe_report(0x2e7)), "{stored}");
-            } else {
-                assert_eq!(result, Err(stored.into()), "{stored}");
-            }
-        }
-    }
-
-    /// An FPU-reload instability refusal, fresh or reused, names the host's
+    /// An FPU-reload instability refusal names the host's
     /// CPU signature and cpu0's microcode, as literal text; an unread value
     /// is "unknown"; every other refusal family comes back unchanged.
     #[test]
@@ -2344,12 +2920,10 @@ pub(crate) mod tests {
         // cache_host(): AuthenticAMD family 0x1a model 0x11 stepping 0x0, microcode 0xb101054.
         const NAMED: &str = " (host CPU AuthenticAMD family 0x1a model 0x11 stepping 0x0, \
                              microcode 0xb101054 on cpu0)";
-        let reused = format!(
-            "{RELOAD} (reused refusal: measured by another Hermit process on this host 3s ago)"
-        );
+        let detailed = format!("{RELOAD}, first difference at save-area byte 512");
         for (reason, want) in [
             (RELOAD.to_owned(), format!("{RELOAD}{NAMED}")),
-            (reused.clone(), format!("{reused}{NAMED}")),
+            (detailed.clone(), format!("{detailed}{NAMED}")),
         ] {
             assert_eq!(
                 name_reload_refusal(reason.clone(), &cache_host()),
@@ -2373,7 +2947,7 @@ pub(crate) mod tests {
             "XINUSE is not stable across a hypervisor exit: XSTATE_BV 0x2e5 against 0x2e7",
             "the interrupt-counter calibration on CPU 3 did not finish",
             "XCR0 0x2ff enables components the XINUSE probe does not cover (it covers 0x2e7) \
-             (reused refusal: measured by another Hermit process on this host 3s ago)",
+             (planted suffix)",
         ] {
             assert_eq!(
                 name_reload_refusal(other.into(), &cache_host()),
@@ -2383,12 +2957,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// Admission names the host on an FPU-reload refusal exactly once,
-    /// whether the cached probe measured it or answered it from the cache, and
-    /// the cache keeps the probe's own text. The probe `hermit
-    /// host-capabilities` runs goes through the same step.
+    /// Admission names the host on an FPU-reload refusal exactly once;
+    /// this probe-step test measures through its own planted probe
+    /// each time (the decided cache sits in the production caller).
     #[test]
-    fn the_probe_step_names_the_host_once_measured_or_cached() {
+    fn the_probe_step_names_the_host_on_every_measurement() {
         const RELOAD: &str =
             "XINUSE is not stable across a host FPU reload: XSTATE_BV 0x2e5 against 0x2e7";
         // cache_host()'s CPU signature and microcode, as the naming writes them.
@@ -2396,41 +2969,30 @@ pub(crate) mod tests {
             "{RELOAD} (host CPU AuthenticAMD family 0x1a model 0x11 stepping 0x0, \
              microcode 0xb101054 on cpu0)"
         );
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("probe.json");
-        let through_cache = |answer: Result<xstate_probe::ProbeReport, String>| {
+        let through_fresh = |answer: Result<xstate_probe::ProbeReport, String>| {
             let mut ran = false;
-            let result = probe_naming_host(&cache_host(), 0x2e7, |xcr0| {
-                cached_probe_at(Some(&path), &cache_host(), xcr0, &mut |_| {}, || {
+            let result = probe_naming_host(&cache_host(), 0x2e7, |_xcr0| {
+                fresh_probe_with(&mut |_| {}, || {
                     ran = true;
                     answer
                 })
             });
             (result, ran)
         };
-        let (result, ran) = through_cache(Err(RELOAD.into()));
+        let (result, ran) = through_fresh(Err(RELOAD.into()));
         assert_eq!(
             result,
             Err(named.clone()),
             "a measured refusal is named once"
         );
         assert!(ran, "the first admission measures");
-        assert_eq!(
-            crate::host_qualification::load::<CachedProbeVerdict>(
-                &path,
-                &cache_host(),
-                &probe_cache_inputs(0x2e7)
-            ),
-            Some(CachedProbeVerdict::Refused(RELOAD.into())),
-            "the cache keeps the probe's own text"
-        );
-        let (result, ran) = through_cache(Ok(probe_report(0x2e7)));
+        let (result, ran) = through_fresh(Ok(probe_report(0x2e7)));
         assert_eq!(
             result,
-            Err(named.clone()),
-            "a cached refusal is named once too"
+            Ok(probe_report(0x2e7)),
+            "the second admission measures again and can pass"
         );
-        assert!(!ran, "the second admission is answered from the cache");
+        assert!(ran, "no verdict may stand in for measuring");
 
         let fresh = probe_naming_host(&cache_host(), 0x2e7, |_| Err(RELOAD.into()));
         assert_eq!(
@@ -2445,41 +3007,1711 @@ pub(crate) mod tests {
         );
     }
 
-    /// A cached report whose recorded fields this host's probe would not
-    /// produce is a miss: the case count and the forced-exit arm are bound
-    /// into recordings, so an edited or foreign file never supplies them.
+    /// The qualification warning names this host's cache by
+    /// case: no cache path, an unwritable path, or the
+    /// cached-verdict text. The production probe announces
+    /// the case matching its attempt's path, and a store
+    /// failure after the measurement announces the
+    /// unwritable case as a second line.
     #[test]
-    fn a_cached_report_that_disagrees_with_this_host_is_a_miss() {
-        type Edit = fn(&mut xstate_probe::ProbeReport);
-        let edits: [(&str, Edit); 5] = [
-            ("cases", |r| r.cases = 1),
-            ("forced exit", |r| r.forced_exit = true),
-            ("repetitions", |r| r.repetitions += 1),
-            ("certified pairs", |r| r.certified_pairs += 1),
-            ("xcr0", |r| r.xcr0 ^= 1 << 9),
-        ];
-        for (field, edit) in edits {
-            let directory = tempfile::tempdir().unwrap();
-            let path = directory.path().join("probe.json");
-            let mut edited = probe_report(0x2e7);
-            edit(&mut edited);
-            crate::host_qualification::store(
-                &path,
-                &cache_host(),
-                &probe_cache_inputs(0x2e7),
-                &CachedProbeVerdict::Passed(edited),
+    fn the_qualification_warning_names_this_hosts_cache() {
+        assert_eq!(qualify_warning(None), QUALIFY_WARNING_NOT_CACHED);
+        let dir = tempfile::TempDir::new().expect("dir");
+        let wanted = dir.path().join("v.json");
+        assert_eq!(qualify_warning(Some(&wanted)), QUALIFY_WARNING);
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").expect("file");
+        let blocked = file.join("v.json");
+        let unwritable = qualify_warning(Some(&blocked));
+        assert!(
+            unwritable.contains("measured again on every run")
+                && unwritable.contains(&blocked.display().to_string()),
+            "{unwritable:?}"
+        );
+        // Production: an attempt with no cache path announces
+        // the not-cached text, verbatim, through the probe.
+        let host = cache_host();
+        let xcr0 = live_xcr0();
+        let warnings = std::cell::RefCell::new(Vec::new());
+        let decided = decided_probe_at(
+            None,
+            &DecidedSources {
+                host: &|| host.clone(),
+                facts: &|| {
+                    xstate_probe::decided_key_facts(xcr0, &xstate_probe::ProbeOptions::default())
+                },
+                facts_on: &|cpu| {
+                    xstate_probe::decided_key_facts_on(cpu, &xstate_probe::ProbeOptions::default())
+                },
+            },
+            xcr0,
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(30),
+            &|text| warnings.borrow_mut().push(text.to_owned()),
+            |_, _, measure_announce| {
+                measure_announce();
+                Err("counter unstable".to_owned())
+            },
+        );
+        assert!(decided.is_err());
+        assert_eq!(
+            warnings.borrow().as_slice(),
+            [QUALIFY_WARNING_NOT_CACHED.to_owned()]
+        );
+    }
+
+    /// The auto answer is pinned at first use for the process -
+    /// a decided dynamic refusal included - through the production
+    /// pin path: a second answer never replaces it. Undecided
+    /// through the same path measures every time and pins
+    /// nothing: a pin-everything mutant fails both assertions.
+    #[test]
+    fn a_dynamic_auto_refusal_is_pinned_for_the_process() {
+        let cell = std::sync::OnceLock::new();
+        let measures = std::cell::Cell::new(0usize);
+        let dynamic = AutoHost::Refused {
+            why: "planted dynamic refusal".to_owned(),
+            dynamic: true,
+        };
+        let first = pinned_auto_host(&cell, || {
+            measures.set(measures.get() + 1);
+            dynamic.clone()
+        });
+        let second = pinned_auto_host(&cell, || {
+            measures.set(measures.get() + 1);
+            AutoHost::Admitted { cached: false }
+        });
+        assert_eq!(first, dynamic);
+        assert_eq!(second, dynamic, "the pinned answer stands");
+        assert_eq!(measures.get(), 1, "measured once per process");
+        assert_eq!(cell.get(), Some(&dynamic));
+
+        let cell = std::sync::OnceLock::new();
+        let measures = std::cell::Cell::new(0usize);
+        for _ in 0..2 {
+            let answer = pinned_auto_host(&cell, || {
+                measures.set(measures.get() + 1);
+                AutoHost::Undecided {
+                    why: "planted undecided".to_owned(),
+                }
+            });
+            assert!(matches!(answer, AutoHost::Undecided { .. }), "{answer:?}");
+        }
+        assert_eq!(measures.get(), 2, "undecided measures every time");
+        assert!(cell.get().is_none(), "undecided pins nothing");
+    }
+
+    /// An undecided (did-not-finish) qualification retries once:
+    /// admit on the retry, a decided refusal on the retry stands,
+    /// and still-undecided becomes Undecided - never a refusal.
+    #[test]
+    fn an_undecided_qualification_retries_once_then_stays_undecided() {
+        let dnf = || AutoHost::Refused {
+            why: "the interrupt-counter calibration on CPU 2 did not \
+                  finish in 20 windows"
+                .into(),
+            dynamic: true,
+        };
+        let calls = std::cell::Cell::new(0usize);
+        let budgets = std::cell::RefCell::new(Vec::new());
+        let sequence = |answers: Vec<AutoHost>| {
+            calls.set(0);
+            budgets.borrow_mut().clear();
+            let answers = std::cell::RefCell::new(answers.into_iter());
+            measure_auto_host_with(
+                None,
+                || false,
+                || false,
+                default_qualify_budget(),
+                |started, budget| {
+                    budgets.borrow_mut().push((started, budget));
+                    calls.set(calls.get() + 1);
+                    answers.borrow_mut().next().expect("qualified too often")
+                },
+            )
+        };
+        assert_eq!(
+            sequence(vec![dnf(), AutoHost::Admitted { cached: false }]),
+            AutoHost::Admitted { cached: false },
+            "the retry can admit"
+        );
+        // A decided refusal is never retried: one answer suffices,
+        // and a second qualification would panic the sequence.
+        assert_eq!(
+            sequence(vec![AutoHost::Refused {
+                why: "decided".into(),
+                dynamic: true,
+            }]),
+            AutoHost::Refused {
+                why: "decided".into(),
+                dynamic: true,
+            },
+            "a decided refusal stands without a retry"
+        );
+        assert_eq!(
+            sequence(vec![
+                dnf(),
+                AutoHost::Refused {
+                    why: "decided".into(),
+                    dynamic: true,
+                },
+            ]),
+            AutoHost::Refused {
+                why: "decided".into(),
+                dynamic: true,
+            },
+            "a decided retry answer stands"
+        );
+        match sequence(vec![dnf(), dnf()]) {
+            AutoHost::Undecided { why } => {
+                assert!(why.contains("did not finish"), "{why}");
+            }
+            other => panic!("still undecided must not decide: {other:?}"),
+        }
+        assert_eq!(calls.get(), 2, "exactly two qualification calls");
+        {
+            let recorded = budgets.borrow();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(
+                recorded[0], recorded[1],
+                "the retry keeps the first attempt's one clock and total budget"
             );
-            let (result, ran, _) = probe_through_cache(Some(&path), 0x2e7, Ok(probe_report(0x2e7)));
-            assert!(ran, "{field}: a disagreeing report was reused");
-            assert_eq!(result, Ok(probe_report(0x2e7)), "{field}");
+        }
+        // The lock-wait timeout's real text, end to end through
+        // the shared builder: it retries and stays Undecided,
+        // never a decided refusal.
+        let lock_dnf = || AutoHost::Refused {
+            why: xstate_probe::lock_wait_refusal(
+                std::path::Path::new("/run/user/probe.lock"),
+                std::time::Duration::from_millis(180_000),
+            ),
+            dynamic: true,
+        };
+        match sequence(vec![lock_dnf(), lock_dnf()]) {
+            AutoHost::Undecided { why } => {
+                assert!(why.contains("still held after"), "{why}");
+            }
+            other => panic!("a lock-wait timeout must be undecided: {other:?}"),
+        }
+        assert_eq!(calls.get(), 2, "exactly two qualification calls");
+        // Each load-dependent producer text, end to end through
+        // the retry: inconclusive trials and exhausted counter
+        // reopenings stay Undecided, never decided refusals.
+        for text in [
+            xstate_probe::inconclusive_refusal(xstate_probe::asm::Mode::Reload, 200),
+            xstate_probe::unreliable_refusal("the counter lost coverage", 5),
+        ] {
+            let load_dnf = || AutoHost::Refused {
+                why: text.clone(),
+                dynamic: true,
+            };
+            match sequence(vec![load_dnf(), load_dnf()]) {
+                AutoHost::Undecided { why } => {
+                    assert!(why.contains("did not finish"), "{why}");
+                }
+                other => panic!("load-dependent text must be undecided: {other:?}"),
+            }
+            assert_eq!(calls.get(), 2, "exactly two qualification calls");
+        }
+        assert_eq!(
+            sequence(vec![lock_dnf(), AutoHost::Admitted { cached: false }]),
+            AutoHost::Admitted { cached: false },
+            "a lock-wait timeout then admitted stands"
+        );
+        assert_eq!(calls.get(), 2, "exactly two qualification calls");
+    }
+
+    /// An undecided outcome is never pinned: the cell stays empty
+    /// and the next caller measures again. Pinning it (the split
+    /// removed) fails the second assertion.
+    #[test]
+    fn an_undecided_outcome_is_never_pinned() {
+        let cell = std::sync::OnceLock::new();
+        let undecided = AutoHost::Undecided {
+            why: "planted undecided".to_owned(),
+        };
+        assert_eq!(pin_unless_undecided(&cell, undecided.clone()), undecided);
+        assert!(cell.get().is_none(), "undecided must not pin");
+        assert_eq!(
+            pin_unless_undecided(&cell, AutoHost::Admitted { cached: false }),
+            AutoHost::Admitted { cached: false }
+        );
+        assert_eq!(cell.get(), Some(&AutoHost::Admitted { cached: false }));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn only_decided_host_fact_refusals_are_stored() {
+        let measured = MeasuredCpu {
+            cpu: 3,
+            identity: "planted".into(),
+        };
+        let fpu = format!(
+            "{} XSTATE_BV 0x2fd against 0x2ff",
+            xstate_probe::FPU_RELOAD_INSTABILITY
+        );
+        assert!(matches!(
+            decided_verdict_of(&Err(fpu), measured.clone()),
+            Some(DecidedVerdict::Refused(_, _))
+        ));
+        let decided = "the interrupts-taken counter failed calibration: \
+                       counter disagreement: the counter saw 312 interrupts"
+            .to_owned();
+        assert!(matches!(
+            decided_verdict_of(&Err(decided), measured.clone()),
+            Some(DecidedVerdict::Refused(_, _))
+        ));
+        for refusal in [
+            "a probe arm failed".to_owned(),
+            "the interrupts-taken counter failed calibration: the counter saw 232".to_owned(),
+            "XINUSE is not stable across a hypervisor exit: XSTATE_BV 0x2fd".to_owned(),
+            "wrapper quoting counter disagreement: the counter saw 312 interrupts".to_owned(),
+            xstate_probe::inconclusive_refusal(xstate_probe::asm::Mode::Reload, 200),
+            format!(
+                "{} XSTATE_BV 0x2fd against 0x2ff; the probe did not finish",
+                xstate_probe::FPU_RELOAD_INSTABILITY
+            ),
+        ] {
+            assert!(
+                decided_verdict_of(&Err(refusal.clone()), measured.clone()).is_none(),
+                "stored a non-decided refusal: {refusal}"
+            );
         }
     }
 
-    /// Under a hypervisor nothing is cached; elsewhere the cache file is used.
+    /// The decided-only cache: a qualified verdict is stored
+    /// and reused without measuring again; an undecided outcome
+    /// is never stored; a decided refusal is stored and replays
+    /// with the decided-cached marker; a corrupt file probes.
+    #[cfg(target_arch = "x86_64")]
     #[test]
-    fn nothing_is_cached_under_a_hypervisor() {
-        assert_eq!(cache_path_for(true), None);
-        assert_eq!(cache_path_for(false), probe_cache_path());
+    fn decided_verdicts_are_cached_and_undecided_never_are() {
+        let _cache_guard = decided_cache_test_lock();
+        let counts_before = decided_cache_counts();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("decided.json");
+        let host = cache_host();
+        let xcr0 = live_xcr0();
+        let budget = std::time::Duration::from_secs(30);
+        let hypervisor = std::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0;
+        let mut report = probe_report(xcr0);
+        report.forced_exit = hypervisor;
+        // The measured CPU is this host's candidate, never a
+        // planted number this process could not measure.
+        report.cpu = xstate_probe::candidate_cpu().unwrap_or(report.cpu);
+        let measures = std::cell::Cell::new(0usize);
+        let announcements = std::cell::RefCell::new(Vec::<String>::new());
+        let run = |result: Result<xstate_probe::ProbeReport, String>| {
+            decided_probe_at(
+                Some(&path),
+                &DecidedSources {
+                    host: &|| host.clone(),
+                    facts: &|| {
+                        xstate_probe::decided_key_facts(
+                            xcr0,
+                            &xstate_probe::ProbeOptions::default(),
+                        )
+                    },
+                    facts_on: &|cpu| {
+                        xstate_probe::decided_key_facts_on(
+                            cpu,
+                            &xstate_probe::ProbeOptions::default(),
+                        )
+                    },
+                },
+                xcr0,
+                std::time::Instant::now(),
+                budget,
+                &|line| announcements.borrow_mut().push(line.to_owned()),
+                |_, store, measure_announce| {
+                    measure_announce();
+                    measures.set(measures.get() + 1);
+                    let result = result.clone();
+                    let measured = xstate_probe::MeasuredFacts {
+                        cpu: report.cpu,
+                        identity: xstate_probe::cpu_identity(report.cpu),
+                        facts: xstate_probe::decided_key_facts(
+                            xcr0,
+                            &xstate_probe::ProbeOptions::default(),
+                        ),
+                    };
+                    store(Some(&measured), &result);
+                    result
+                },
+            )
+        };
+        // Undecided first: measured, never stored.
+        let dnf = "the probe did not finish within 30 seconds".to_owned();
+        assert!(run(Err(dnf)).is_err());
+        assert!(!path.exists(), "an undecided outcome was stored");
+        // Qualified: stored, then reused without measuring.
+        assert!(run(Ok(report.clone())).is_ok());
+        assert!(path.exists());
+        let before = measures.get();
+        let hit = run(Ok(report.clone())).unwrap();
+        assert_eq!(measures.get(), before, "a cache hit measured again");
+        assert!(
+            hit.calibration.ends_with("(decided-cached)"),
+            "{}",
+            hit.calibration
+        );
+        assert_eq!(
+            announcements.borrow().as_slice(),
+            [
+                "x86-64-v3 qualification: decided cache miss (missing)\n".to_owned(),
+                QUALIFY_WARNING.to_owned(),
+                "x86-64-v3 qualification: decided cache miss (missing)\n".to_owned(),
+                QUALIFY_WARNING.to_owned(),
+                "x86-64-v3 qualification: decided-cached\n".to_owned()
+            ],
+            "a hit announces provenance and no measurement warning; \
+             each measuring run first announces its visible miss (M3)"
+        );
+        // A corrupt entry probes fresh instead of reusing.
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(run(Ok(report.clone())).is_ok());
+        assert_eq!(measures.get(), before + 1, "a corrupt entry was trusted");
+        // A decided refusal: stored, replayed marked as cached.
+        std::fs::remove_file(&path).unwrap();
+        let decided = "the interrupts-taken counter failed calibration: \
+                       counter disagreement: the counter saw 312 interrupts"
+            .to_owned();
+        assert!(run(Err(decided.clone())).is_err());
+        let before = measures.get();
+        let replayed = run(Err(decided)).unwrap_err();
+        assert_eq!(measures.get(), before, "a cached refusal measured again");
+        assert!(
+            replayed.contains("(decided-cached: boot boot-a)"),
+            "{replayed}"
+        );
+        // Misses and hits are counted, not only logged. Both
+        // snapshots are taken under decided_cache_test_lock, so
+        // these deltas are this test's own.
+        let (hits, misses, store_failures) = decided_cache_counts();
+        // Exact deltas for this test's own runs under the lock:
+        // misses on the undecided, qualified, corrupt and
+        // decided-refusal loads; hits on the qualified replay
+        // and the decided-refusal replay.
+        assert_eq!(
+            hits,
+            counts_before.0 + 2,
+            "hits {hits} vs {counts_before:?}"
+        );
+        assert_eq!(
+            misses,
+            counts_before.1 + 4,
+            "misses {misses} vs {counts_before:?}"
+        );
+        assert_eq!(
+            store_failures, counts_before.2,
+            "no store failure is expected in this run"
+        );
+    }
+
+    /// Every HostKey component change misses; an unreadable
+    /// entry misses; concurrent writers never tear a verdict.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn decided_cache_misses_per_key_component_and_survives_writers() {
+        let _cache_guard = decided_cache_test_lock();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("decided.json");
+        let host = cache_host();
+        let xcr0 = live_xcr0();
+        let budget = std::time::Duration::from_secs(30);
+        let mut report = probe_report(xcr0);
+        report.forced_exit = std::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0;
+        let measures = std::cell::Cell::new(0usize);
+        let run_with = |host: &crate::host_qualification::HostKey, xcr0: u64| {
+            decided_probe_at(
+                Some(&path),
+                &DecidedSources {
+                    host: &|| host.clone(),
+                    facts: &|| {
+                        xstate_probe::decided_key_facts(
+                            xcr0,
+                            &xstate_probe::ProbeOptions::default(),
+                        )
+                    },
+                    facts_on: &|cpu| {
+                        xstate_probe::decided_key_facts_on(
+                            cpu,
+                            &xstate_probe::ProbeOptions::default(),
+                        )
+                    },
+                },
+                xcr0,
+                std::time::Instant::now(),
+                budget,
+                &|_| {},
+                |_, store, _| {
+                    measures.set(measures.get() + 1);
+                    let result = Ok(report.clone());
+                    let measured = xstate_probe::MeasuredFacts {
+                        cpu: report.cpu,
+                        identity: xstate_probe::cpu_identity(report.cpu),
+                        facts: xstate_probe::decided_key_facts(
+                            xcr0,
+                            &xstate_probe::ProbeOptions::default(),
+                        ),
+                    };
+                    store(Some(&measured), &result);
+                    result
+                },
+            )
+        };
+        assert!(run_with(&host, xcr0).is_ok());
+        assert_eq!(measures.get(), 1);
+        // One changed component at a time: each misses and re-measures.
+        let variants: Vec<crate::host_qualification::HostKey> = vec![
+            crate::host_qualification::HostKey {
+                kernel_release: "other".into(),
+                ..host.clone()
+            },
+            crate::host_qualification::HostKey {
+                boot_id: "boot-b".into(),
+                ..host.clone()
+            },
+            crate::host_qualification::HostKey {
+                cpu: "other cpu".into(),
+                ..host.clone()
+            },
+            crate::host_qualification::HostKey {
+                microcode: "0x0".into(),
+                ..host.clone()
+            },
+        ];
+        // A changed binary identity still HITS: the key
+        // compares the algorithm version constant, never the
+        // binary, so a binary without a GNU build id caches
+        // exactly like one with it (lead's H5).
+        let other_binary = crate::host_qualification::HostKey {
+            hermit_binary: "other".into(),
+            ..host.clone()
+        };
+        let before = measures.get();
+        assert!(run_with(&other_binary, xcr0).is_ok());
+        assert_eq!(
+            measures.get(),
+            before,
+            "a changed binary identity re-measured"
+        );
+        for variant in &variants {
+            let before = measures.get();
+            assert!(run_with(variant, xcr0).is_ok());
+            assert_eq!(measures.get(), before + 1, "a changed key component hit");
+            // Restore the base host's entry for the next variant.
+            std::fs::remove_file(&path).unwrap();
+            assert!(run_with(&host, xcr0).is_ok());
+        }
+        // Changed CPUID facts and changed options miss through
+        // the load itself: the same entry under mutated key
+        // facts is no hit.
+        {
+            let mut normalized = host.clone();
+            normalized.hermit_binary = xstate_probe::DECIDED_CACHE_ALGORITHM_VERSION.to_owned();
+            let mut changed_cpuid =
+                xstate_probe::decided_key_facts(xcr0, &xstate_probe::ProbeOptions::default());
+            changed_cpuid.cpuid_facts.push_str(" changed");
+            assert!(
+                matches!(
+                    crate::host_qualification::load_checked::<DecidedVerdict>(
+                        &path,
+                        &normalized,
+                        &xstate_probe::decided_cache_inputs_from(&changed_cpuid),
+                    ),
+                    Err(crate::host_qualification::LoadMiss::OtherKey)
+                ),
+                "changed cpuid facts hit"
+            );
+            let changed_options = xstate_probe::decided_key_facts(
+                xcr0,
+                &xstate_probe::ProbeOptions {
+                    repetitions: xstate_probe::ProbeOptions::default().repetitions + 1,
+                    ..xstate_probe::ProbeOptions::default()
+                },
+            );
+            assert!(
+                matches!(
+                    crate::host_qualification::load_checked::<DecidedVerdict>(
+                        &path,
+                        &normalized,
+                        &xstate_probe::decided_cache_inputs_from(&changed_options),
+                    ),
+                    Err(crate::host_qualification::LoadMiss::OtherKey)
+                ),
+                "changed options hit"
+            );
+        }
+        // A changed XCR0 (an inputs component) misses too. The
+        // fake report still carries the old xcr0, so the run
+        // measures and then fails capture validation inside the
+        // probe result check - the measure count is the point.
+        let before = measures.get();
+        let _ = run_with(&host, xcr0 ^ (1 << 3));
+        assert_eq!(measures.get(), before + 1, "a changed xcr0 hit");
+        // An unreadable entry (a directory in its place) misses.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let before = measures.get();
+        assert!(run_with(&host, xcr0).is_ok());
+        assert_eq!(
+            measures.get(),
+            before + 1,
+            "an unreadable entry was trusted"
+        );
+        std::fs::remove_dir(&path).unwrap();
+        // Concurrent writers: every load is a complete verdict
+        // or a miss, never torn.
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..20 {
+                        let _ = decided_probe_at(
+                            Some(&path),
+                            &DecidedSources {
+                                host: &|| host.clone(),
+                                facts: &|| {
+                                    xstate_probe::decided_key_facts(
+                                        xcr0,
+                                        &xstate_probe::ProbeOptions::default(),
+                                    )
+                                },
+                                facts_on: &|cpu| {
+                                    xstate_probe::decided_key_facts_on(
+                                        cpu,
+                                        &xstate_probe::ProbeOptions::default(),
+                                    )
+                                },
+                            },
+                            xcr0,
+                            std::time::Instant::now(),
+                            budget,
+                            &|_| {},
+                            |_, store, _| {
+                                let result = Ok(report.clone());
+                                let measured = xstate_probe::MeasuredFacts {
+                                    cpu: report.cpu,
+                                    identity: xstate_probe::cpu_identity(report.cpu),
+                                    facts: xstate_probe::decided_key_facts(
+                                        xcr0,
+                                        &xstate_probe::ProbeOptions::default(),
+                                    ),
+                                };
+                                store(Some(&measured), &result);
+                                result
+                            },
+                        );
+                    }
+                });
+            }
+        });
+        let hit = run_with(&host, xcr0).unwrap();
+        assert_eq!(hit.xcr0, xcr0);
+    }
+
+    /// Hit validation re-reads live: an unusable or changed
+    /// measured CPU, a report that no longer describes this
+    /// host, and a loaded refusal that is not decided each miss.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_loaded_verdict_is_revalidated_against_current_facts() {
+        let xcr0 = 0x2ff;
+        let options = xstate_probe::ProbeOptions::default();
+        let mut report = probe_report(xcr0);
+        report.forced_exit = std::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0;
+        // The measured CPU is this host's candidate, never a
+        // planted number this process could not measure.
+        report.cpu = xstate_probe::candidate_cpu().unwrap_or(report.cpu);
+        let measured = MeasuredCpu {
+            cpu: report.cpu,
+            identity: xstate_probe::cpu_identity(report.cpu).unwrap(),
+        };
+        let good = DecidedVerdict::Qualified(report.clone(), measured.clone());
+        assert!(validate_decided_hit(&good, xcr0, &options).is_ok());
+        // Identity changed since the measurement.
+        let changed = DecidedVerdict::Qualified(
+            report.clone(),
+            MeasuredCpu {
+                identity: "pkg=9 core=9 microcode=0x0".into(),
+                ..measured.clone()
+            },
+        );
+        assert!(validate_decided_hit(&changed, xcr0, &options).is_err());
+        // A CPU no probe in this process could measure now.
+        let unusable = DecidedVerdict::Qualified(
+            report.clone(),
+            MeasuredCpu {
+                cpu: usize::MAX,
+                identity: measured.identity.clone(),
+            },
+        );
+        assert!(validate_decided_hit(&unusable, xcr0, &options).is_err());
+        // Report and metadata disagree about the CPU: the
+        // report's CPU is the planted one, so no second usable
+        // CPU on this host is needed to plant the disagreement.
+        let mismatched = DecidedVerdict::Qualified(
+            {
+                let mut report = report.clone();
+                report.cpu = measured.cpu + 1;
+                report
+            },
+            measured.clone(),
+        );
+        assert!(validate_decided_hit(&mismatched, xcr0, &options).is_err());
+        // The report no longer describes this host's XCR0.
+        assert!(validate_decided_hit(&good, 0x2e7, &options).is_err());
+        // Semantic corruption is a miss, never a qualified hit:
+        // zero or wrong cells, zero or mismatched pairs, and an
+        // extreme cell count whose pair multiplication overflows.
+        for corrupt in [
+            {
+                let mut report = report.clone();
+                report.cells = 0;
+                report
+            },
+            {
+                let mut report = report.clone();
+                report.cells += 1;
+                report.certified_pairs = (report.cells as u64) * u64::from(report.repetitions);
+                report
+            },
+            {
+                let mut report = report.clone();
+                report.certified_pairs = 0;
+                report
+            },
+            {
+                let mut report = report.clone();
+                report.certified_pairs += 1;
+                report
+            },
+            {
+                let mut report = report.clone();
+                report.cells = usize::MAX;
+                report.certified_pairs = u64::MAX;
+                report
+            },
+            {
+                // Report-only XCR0 corruption: the cell count
+                // still matches this host's XCR0, so only the
+                // report-vs-host XCR0 check can catch it.
+                let mut report = report.clone();
+                report.xcr0 = 0x2e7;
+                report
+            },
+        ] {
+            let verdict = DecidedVerdict::Qualified(corrupt, measured.clone());
+            assert!(validate_decided_hit(&verdict, xcr0, &options).is_err());
+        }
+        // A loaded refusal that is not decided never validates.
+        let undecided = DecidedVerdict::Refused(
+            "the probe did not finish within 30 seconds".into(),
+            measured,
+        );
+        assert!(validate_decided_hit(&undecided, xcr0, &options).is_err());
+    }
+
+    /// No identity, no cache: each empty HostKey field refuses
+    /// the cache path, so an entry can neither be read nor
+    /// written under a key that does not bind the host.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn an_empty_identity_refuses_the_decided_cache() {
+        let host = cache_host();
+        for empty in [
+            crate::host_qualification::HostKey {
+                boot_id: String::new(),
+                ..host.clone()
+            },
+            crate::host_qualification::HostKey {
+                microcode: String::new(),
+                ..host.clone()
+            },
+            crate::host_qualification::HostKey {
+                cpu: String::new(),
+                ..host.clone()
+            },
+            crate::host_qualification::HostKey {
+                kernel_release: String::new(),
+                ..host.clone()
+            },
+        ] {
+            assert!(decided_cache_path(&empty).is_none());
+        }
+        // The binary identity is not a gate: the key compares
+        // the algorithm version constant instead, so a binary
+        // with no GNU build id - fallback form included, the
+        // form cache_host carries - still caches, exactly off
+        // a hypervisor.
+        assert_eq!(
+            decided_cache_path(&host).is_some(),
+            !under_hypervisor(),
+            "a fallback-form binary identity still caches"
+        );
+        let hex_host = crate::host_qualification::HostKey {
+            hermit_binary: "80c24dcca7a4129ba9086695b0ce0e19fee3674b".into(),
+            ..host.clone()
+        };
+        assert_eq!(
+            decided_cache_path(&hex_host).is_some(),
+            !under_hypervisor(),
+            "a build-id identity caches exactly off a hypervisor"
+        );
+    }
+
+    /// A forced answer neither reads nor writes the cache: the
+    /// cache path itself refuses while the seam is set.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_forced_answer_never_touches_the_decided_cache() {
+        // The wiring, through an injected reader: no test here
+        // touches process-global environment, so nothing races
+        // concurrent env reads in other tests. Every set value
+        // of the auto-host seam - the four documented ones, a
+        // malformed one and empty - counts as a forced answer
+        // and gets no cache path.
+        for value in [
+            "hypervisor",
+            "qualification-refused",
+            "qualification-refused-dynamic",
+            "qualification-undecided",
+            "not-a-value",
+            "",
+        ] {
+            let read =
+                |name: &str| (name == AUTO_HOST_TEST_ENV).then(|| std::ffi::OsString::from(value));
+            assert!(forced_answer_set(&read), "{value}");
+            assert!(
+                decided_cache_path_with(&cache_host(), forced_answer_set(&read)).is_none(),
+                "{value}: a forced answer got a cache path"
+            );
+        }
+        // Unset: a path exactly off a hypervisor.
+        let unset = |_: &str| None;
+        assert!(!forced_answer_set(&unset));
+        assert_eq!(
+            decided_cache_path_with(&cache_host(), forced_answer_set(&unset)).is_some(),
+            !under_hypervisor()
+        );
+        // The probe-refusal seam alone is not a forced answer:
+        // it does not exclude the cache.
+        let probe_only = |name: &str| {
+            (name == xstate_probe::PROBE_REFUSAL_TEST_ENV)
+                .then(|| std::ffi::OsString::from("calibration"))
+        };
+        assert!(!forced_answer_set(&probe_only));
+        // The production wrapper itself, through the injected
+        // reader: a set auto-host seam yields no cache path,
+        // and unset yields one exactly off a hypervisor. A
+        // wrapper rewired to the probe-refusal seam fails the
+        // first of these by name.
+        let read = |name: &str| {
+            (name == AUTO_HOST_TEST_ENV).then(|| std::ffi::OsString::from("hypervisor"))
+        };
+        assert!(
+            decided_cache_path_reading(&cache_host(), &read).is_none(),
+            "a set auto-host seam got a cache path through the wrapper"
+        );
+        let unset = |_: &str| None;
+        assert_eq!(
+            decided_cache_path_reading(&cache_host(), &unset).is_some(),
+            !under_hypervisor()
+        );
+    }
+
+    /// With no budget remaining the retry never runs: the first
+    /// undecided answer stands after exactly one qualification.
+    #[test]
+    fn a_spent_budget_skips_the_retry() {
+        let calls = std::cell::Cell::new(0usize);
+        let host = measure_auto_host_with(
+            None,
+            || false,
+            || false,
+            std::time::Duration::ZERO,
+            |_, _| {
+                calls.set(calls.get() + 1);
+                AutoHost::Refused {
+                    why: "the probe did not finish within 30 seconds".into(),
+                    dynamic: true,
+                }
+            },
+        );
+        assert!(matches!(host, AutoHost::Undecided { .. }), "{host:?}");
+        assert_eq!(calls.get(), 1, "the retry ran with no budget left");
+    }
+
+    /// A probe error that arrives only after the deadline is
+    /// normalized to the named deadline refusal by
+    /// qualify_host_with, never propagated as its own text:
+    /// a late error must not escape the one-clock budget as a
+    /// decided-looking refusal.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_late_probe_error_is_normalized_to_the_deadline_refusal() {
+        let host = crate::host_qualification::HostKey::current();
+        let outcome = qualify_host_with(
+            &host,
+            Some((
+                std::time::Instant::now(),
+                std::time::Duration::from_millis(1),
+            )),
+            |_| {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                Err("planted late refusal".to_owned())
+            },
+        );
+        let why = outcome.unwrap_err();
+        assert!(
+            why.contains("did not finish") && why.contains("the budget is spent"),
+            "{why}"
+        );
+        assert!(!why.contains("planted late refusal"), "{why}");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn no_cache_under_a_hypervisor_or_with_an_empty_identity() {
+        let host = cache_host();
+        assert!(decided_cache_eligible(&host, false, false));
+        assert!(!decided_cache_eligible(&host, true, false));
+        assert!(!decided_cache_eligible(&host, false, true));
+        let mut empty = host.clone();
+        empty.boot_id.clear();
+        assert!(!decided_cache_eligible(&empty, false, false));
+        let mut empty = host.clone();
+        empty.microcode.clear();
+        assert!(!decided_cache_eligible(&empty, false, false));
+    }
+
+    /// Through the whole decided_probe: an FPU-reload refusal
+    /// is stored and replays from cache; a non-host-fact
+    /// refusal is never stored.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn fpu_refusals_are_stored_and_other_refusals_are_not() {
+        let _cache_guard = decided_cache_test_lock();
+        let host = cache_host();
+        let xcr0 = live_xcr0();
+        let mut report = probe_report(xcr0);
+        report.cpu = xstate_probe::candidate_cpu().unwrap_or(report.cpu);
+        let run = |path: &std::path::Path,
+                   result: Result<xstate_probe::ProbeReport, String>,
+                   measures: &std::cell::Cell<usize>| {
+            decided_probe_at(
+                Some(path),
+                &DecidedSources {
+                    host: &|| host.clone(),
+                    facts: &|| {
+                        xstate_probe::decided_key_facts(
+                            xcr0,
+                            &xstate_probe::ProbeOptions::default(),
+                        )
+                    },
+                    facts_on: &|cpu| {
+                        xstate_probe::decided_key_facts_on(
+                            cpu,
+                            &xstate_probe::ProbeOptions::default(),
+                        )
+                    },
+                },
+                xcr0,
+                std::time::Instant::now(),
+                std::time::Duration::from_secs(30),
+                &|_| {},
+                |_, store, _| {
+                    measures.set(measures.get() + 1);
+                    let measured = xstate_probe::MeasuredFacts {
+                        cpu: report.cpu,
+                        identity: xstate_probe::cpu_identity(report.cpu),
+                        facts: xstate_probe::decided_key_facts(
+                            xcr0,
+                            &xstate_probe::ProbeOptions::default(),
+                        ),
+                    };
+                    store(Some(&measured), &result);
+                    result
+                },
+            )
+        };
+        // As production stores it: named once at measurement by
+        // probe_naming_host (cache_host()'s signature).
+        let fpu = format!(
+            "{} XSTATE_BV 0x2fd against 0x2ff (host CPU AuthenticAMD \
+             family 0x1a model 0x11 stepping 0x0, microcode 0xb101054 on cpu0)",
+            xstate_probe::FPU_RELOAD_INSTABILITY
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("decided.json");
+        let measures = std::cell::Cell::new(0usize);
+        let first = run(&path, Err(fpu), &measures);
+        assert!(path.exists(), "an FPU-reload refusal was not stored");
+        let second = run(&path, Ok(report.clone()), &measures);
+        assert_eq!(measures.get(), 1, "the stored FPU refusal did not hit");
+        let why = second.unwrap_err();
+        assert!(why.contains("(decided-cached: boot "), "{why}");
+        assert_eq!(
+            why.matches("(host CPU ").count(),
+            1,
+            "the cached replay names the host exactly once: {why}"
+        );
+        assert_eq!(first.unwrap_err(), {
+            let mut plain = why.clone();
+            plain.truncate(plain.find(" (decided-cached:").unwrap());
+            plain
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("decided.json");
+        let measures = std::cell::Cell::new(0usize);
+        let _ = run(&path, Err("a probe arm failed".to_owned()), &measures);
+        assert!(!path.exists(), "a non-host-fact refusal was stored");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn an_identity_that_moved_since_measurement_prevents_publication() {
+        let _cache_guard = decided_cache_test_lock();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("decided.json");
+        let host = cache_host();
+        let xcr0 = live_xcr0();
+        let mut report = probe_report(xcr0);
+        report.cpu = xstate_probe::candidate_cpu().unwrap_or(report.cpu);
+        let outcome = decided_probe_at(
+            Some(&path),
+            &DecidedSources {
+                host: &|| host.clone(),
+                facts: &|| {
+                    xstate_probe::decided_key_facts(xcr0, &xstate_probe::ProbeOptions::default())
+                },
+                facts_on: &|cpu| {
+                    xstate_probe::decided_key_facts_on(cpu, &xstate_probe::ProbeOptions::default())
+                },
+            },
+            xcr0,
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(30),
+            &|_| {},
+            |_, store, _| {
+                let result = Ok(report.clone());
+                let measured = xstate_probe::MeasuredFacts {
+                    cpu: report.cpu,
+                    identity: Some("sig=moved microcode=0x0".to_owned()),
+                    facts: xstate_probe::decided_key_facts(
+                        xcr0,
+                        &xstate_probe::ProbeOptions::default(),
+                    ),
+                };
+                store(Some(&measured), &result);
+                result
+            },
+        );
+        assert!(outcome.is_ok());
+        assert!(
+            !path.exists(),
+            "a verdict was stored under a moved identity"
+        );
+    }
+
+    /// An entry stored under an older algorithm version
+    /// misses: bumping DECIDED_CACHE_ALGORITHM_VERSION with a
+    /// calibration semantics change discards every older entry.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn an_older_algorithm_versions_entry_misses() {
+        let _cache_guard = decided_cache_test_lock();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("decided.json");
+        let host = crate::host_qualification::HostKey::current();
+        let xcr0 = live_xcr0();
+        let options = xstate_probe::ProbeOptions::default();
+        let facts = xstate_probe::decided_key_facts(xcr0, &options);
+        let inputs = xstate_probe::decided_cache_inputs_from(&facts);
+        let old_inputs = inputs.replacen(
+            xstate_probe::DECIDED_CACHE_ALGORITHM_VERSION,
+            "xinuse-v0",
+            1,
+        );
+        let mut report = probe_report(xcr0);
+        report.forced_exit = std::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0;
+        report.cpu = xstate_probe::candidate_cpu().unwrap_or(report.cpu);
+        let verdict = DecidedVerdict::Qualified(
+            report.clone(),
+            MeasuredCpu {
+                cpu: report.cpu,
+                identity: xstate_probe::cpu_identity(report.cpu).unwrap(),
+            },
+        );
+        let mut normalized = host.clone();
+        normalized.hermit_binary = xstate_probe::DECIDED_CACHE_ALGORITHM_VERSION.to_owned();
+        assert!(crate::host_qualification::store(
+            &path,
+            &normalized,
+            &old_inputs,
+            &verdict
+        ));
+        let measures = std::cell::Cell::new(0usize);
+        let result = decided_probe_at(
+            Some(&path),
+            &DecidedSources {
+                host: &crate::host_qualification::HostKey::current,
+                facts: &|| xstate_probe::decided_key_facts(xcr0, &options),
+                facts_on: &|cpu| xstate_probe::decided_key_facts_on(cpu, &options),
+            },
+            xcr0,
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(30),
+            &|_| {},
+            |_, store, _| {
+                measures.set(measures.get() + 1);
+                let result = Ok(report.clone());
+                let measured = xstate_probe::MeasuredFacts {
+                    cpu: report.cpu,
+                    identity: xstate_probe::cpu_identity(report.cpu),
+                    facts: xstate_probe::decided_key_facts(xcr0, &options),
+                };
+                store(Some(&measured), &result);
+                result
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(measures.get(), 1, "an older-version entry hit");
+        // Same-version control: the entry just stored under the
+        // current version hits without measuring again.
+        let result = decided_probe_at(
+            Some(&path),
+            &DecidedSources {
+                host: &crate::host_qualification::HostKey::current,
+                facts: &|| xstate_probe::decided_key_facts(xcr0, &options),
+                facts_on: &|cpu| xstate_probe::decided_key_facts_on(cpu, &options),
+            },
+            xcr0,
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(30),
+            &|_| {},
+            |_, store, _| {
+                measures.set(measures.get() + 1);
+                let result = Ok(report.clone());
+                let measured = xstate_probe::MeasuredFacts {
+                    cpu: report.cpu,
+                    identity: xstate_probe::cpu_identity(report.cpu),
+                    facts: xstate_probe::decided_key_facts(xcr0, &options),
+                };
+                store(Some(&measured), &result);
+                result
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(measures.get(), 1, "a same-version entry did not hit");
+    }
+
+    /// The wall-age cap fails closed: a verdict older than the
+    /// cap, and one with a future mtime, both read as expired.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn decided_age_cap_fails_closed_on_a_future_timestamp() {
+        let now = std::time::SystemTime::now();
+        assert!(!decided_age_expired(now, now));
+        assert!(decided_age_expired(
+            now - (DECIDED_CACHE_MAX_AGE + std::time::Duration::from_secs(1)),
+            now
+        ));
+        // A future mtime cannot be a decision this boot made.
+        assert!(decided_age_expired(
+            now + std::time::Duration::from_secs(60),
+            now
+        ));
+    }
+
+    /// The algorithm-version guard: changing either calibration
+    /// source fails here until the change is decided: bump
+    /// DECIDED_CACHE_ALGORITHM_VERSION when calibration
+    /// semantics changed, or re-pin here with the reason when
+    /// they did not. The older-entry test above proves a version
+    /// change actually discards entries.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn calibration_source_changes_force_an_algorithm_version_decision() {
+        use sha2::Digest as _;
+
+        let mut hasher = sha2::Sha256::new();
+        for source in [
+            include_str!("xstate_probe/mod.rs"),
+            include_str!("xstate_probe/irq_counter.rs"),
+            include_str!("xstate_probe/asm.rs"),
+        ] {
+            let production = source
+                .split("\n#[cfg(test)]\nmod tests")
+                .next()
+                .expect("production prefix");
+            hasher.update(production.as_bytes());
+            hasher.update([0]);
+        }
+        assert_eq!(
+            hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+            // The xinuse-v3 calibration merged with the per-host
+            // calibration cache, which re-judges cached sums by
+            // this same verdict.
+            "d81918c1f83a04ff4a80c138e8b01b8cea9de6e68b45c1802cbc285057f766f4",
+            "calibration source changed: bump DECIDED_CACHE_ALGORITHM_VERSION \
+             if calibration semantics changed, then update this pin deliberately"
+        );
+        assert_eq!(
+            xstate_probe::DECIDED_CACHE_ALGORITHM_VERSION,
+            "xinuse-v3",
+            "the pinned source above is the xinuse-v3 calibration semantics"
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn an_expired_pass_is_never_published() {
+        let _cache_guard = decided_cache_test_lock();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("decided.json");
+        let host = cache_host();
+        let xcr0 = live_xcr0();
+        let mut report = probe_report(xcr0);
+        report.forced_exit = std::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0;
+        report.cpu = xstate_probe::candidate_cpu().unwrap_or(report.cpu);
+        let facts = xstate_probe::decided_key_facts(xcr0, &xstate_probe::ProbeOptions::default());
+        let sources = DecidedSources {
+            host: &|| host.clone(),
+            facts: &|| {
+                xstate_probe::decided_key_facts(xcr0, &xstate_probe::ProbeOptions::default())
+            },
+            facts_on: &|cpu| {
+                xstate_probe::decided_key_facts_on(cpu, &xstate_probe::ProbeOptions::default())
+            },
+        };
+        let measures = std::cell::Cell::new(0usize);
+        for result in [
+            Ok(report.clone()),
+            Err("the interrupts-taken counter failed calibration: \
+                 counter disagreement: the counter saw 312 interrupts"
+                .to_owned()),
+        ] {
+            let outcome = decided_probe_at(
+                Some(&path),
+                &sources,
+                xcr0,
+                std::time::Instant::now(),
+                std::time::Duration::from_millis(1),
+                &|_| {},
+                |_, store, _| {
+                    measures.set(measures.get() + 1);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    let measured = xstate_probe::MeasuredFacts {
+                        cpu: report.cpu,
+                        identity: xstate_probe::cpu_identity(report.cpu),
+                        facts: facts.clone(),
+                    };
+                    store(Some(&measured), &result);
+                    result
+                },
+            );
+            assert!(
+                matches!(&outcome, Err(why) if why.contains("did not finish")),
+                "{outcome:?}"
+            );
+            assert!(!path.exists(), "an expired result was published");
+        }
+        assert_eq!(
+            measures.get(),
+            2,
+            "the expired outcomes were refused before measuring"
+        );
+        // Positive control: the same measurement inside its
+        // budget publishes.
+        let outcome = decided_probe_at(
+            Some(&path),
+            &sources,
+            xcr0,
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(30),
+            &|_| {},
+            |_, store, _| {
+                measures.set(measures.get() + 1);
+                let result = Ok(report.clone());
+                let measured = xstate_probe::MeasuredFacts {
+                    cpu: report.cpu,
+                    identity: xstate_probe::cpu_identity(report.cpu),
+                    facts: facts.clone(),
+                };
+                store(Some(&measured), &result);
+                result
+            },
+        );
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(measures.get(), 3);
+        assert!(path.exists(), "an unexpired pass was not published");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn changed_measured_cpu_facts_prevent_publication() {
+        let _cache_guard = decided_cache_test_lock();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("decided.json");
+        let host = cache_host();
+        let xcr0 = live_xcr0();
+        let mut report = probe_report(xcr0);
+        report.forced_exit = std::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0;
+        report.cpu = xstate_probe::candidate_cpu().unwrap_or(report.cpu);
+        let outcome = decided_probe_at(
+            Some(&path),
+            &DecidedSources {
+                host: &|| host.clone(),
+                facts: &|| {
+                    xstate_probe::decided_key_facts(xcr0, &xstate_probe::ProbeOptions::default())
+                },
+                facts_on: &|cpu| {
+                    let mut moved = xstate_probe::decided_key_facts_on(
+                        cpu,
+                        &xstate_probe::ProbeOptions::default(),
+                    );
+                    moved.cpuid_facts.push_str(" moved");
+                    moved
+                },
+            },
+            xcr0,
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(30),
+            &|_| {},
+            |_, store, _| {
+                let result = Ok(report.clone());
+                let measured = xstate_probe::MeasuredFacts {
+                    cpu: report.cpu,
+                    identity: xstate_probe::cpu_identity(report.cpu),
+                    facts: xstate_probe::decided_key_facts(
+                        xcr0,
+                        &xstate_probe::ProbeOptions::default(),
+                    ),
+                };
+                store(Some(&measured), &result);
+                result
+            },
+        );
+        assert!(outcome.is_ok());
+        assert!(!path.exists(), "a verdict was stored after its facts moved");
+        // Positive control: with the measured CPU's facts
+        // unchanged at publication, the same outcome publishes.
+        let outcome = decided_probe_at(
+            Some(&path),
+            &DecidedSources {
+                host: &|| host.clone(),
+                facts: &|| {
+                    xstate_probe::decided_key_facts(xcr0, &xstate_probe::ProbeOptions::default())
+                },
+                facts_on: &|cpu| {
+                    xstate_probe::decided_key_facts_on(cpu, &xstate_probe::ProbeOptions::default())
+                },
+            },
+            xcr0,
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(30),
+            &|_| {},
+            |_, store, _| {
+                let result = Ok(report.clone());
+                let measured = xstate_probe::MeasuredFacts {
+                    cpu: report.cpu,
+                    identity: xstate_probe::cpu_identity(report.cpu),
+                    facts: xstate_probe::decided_key_facts(
+                        xcr0,
+                        &xstate_probe::ProbeOptions::default(),
+                    ),
+                };
+                store(Some(&measured), &result);
+                result
+            },
+        );
+        assert!(outcome.is_ok());
+        assert!(path.exists(), "unchanged facts did not publish");
+    }
+
+    /// A real store failure (the cache path's parent is a
+    /// regular file, so the atomic write cannot land) counts
+    /// exactly one store failure, separately from misses, and
+    /// the measured result still stands.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_store_failure_is_counted_separately_from_misses() {
+        let _cache_guard = decided_cache_test_lock();
+        let counts_before = decided_cache_counts();
+        let directory = tempfile::tempdir().unwrap();
+        let blocker = directory.path().join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let path = blocker.join("decided.json");
+        let host = cache_host();
+        let xcr0 = live_xcr0();
+        let mut report = probe_report(xcr0);
+        report.cpu = xstate_probe::candidate_cpu().unwrap_or(report.cpu);
+        let outcome = decided_probe_at(
+            Some(&path),
+            &DecidedSources {
+                host: &|| host.clone(),
+                facts: &|| {
+                    xstate_probe::decided_key_facts(xcr0, &xstate_probe::ProbeOptions::default())
+                },
+                facts_on: &|cpu| {
+                    xstate_probe::decided_key_facts_on(cpu, &xstate_probe::ProbeOptions::default())
+                },
+            },
+            xcr0,
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(30),
+            &|_| {},
+            |_, store, _| {
+                let result = Ok(report.clone());
+                let measured = xstate_probe::MeasuredFacts {
+                    cpu: report.cpu,
+                    identity: xstate_probe::cpu_identity(report.cpu),
+                    facts: xstate_probe::decided_key_facts(
+                        xcr0,
+                        &xstate_probe::ProbeOptions::default(),
+                    ),
+                };
+                store(Some(&measured), &result);
+                result
+            },
+        );
+        assert!(outcome.is_ok(), "{outcome:?}");
+        let (_hits, _misses, store_failures) = decided_cache_counts();
+        assert_eq!(
+            store_failures,
+            counts_before.2 + 1,
+            "the store failure was not counted exactly once"
+        );
+    }
+
+    /// Unusable key facts - any one live input unobserved -
+    /// miss on load and never store, through the whole probe:
+    /// the facts providers are planted, so this holds on every
+    /// host.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn unusable_key_facts_miss_and_never_store() {
+        let _cache_guard = decided_cache_test_lock();
+        let host = cache_host();
+        let xcr0 = live_xcr0();
+        let budget = std::time::Duration::from_secs(30);
+        let mut report = probe_report(xcr0);
+        report.cpu = xstate_probe::candidate_cpu().unwrap_or(report.cpu);
+        let real_facts =
+            xstate_probe::decided_key_facts(xcr0, &xstate_probe::ProbeOptions::default());
+        let mutations: Vec<(&str, xstate_probe::DecidedKeyFacts)> = vec![
+            (
+                "livepatch unknown",
+                xstate_probe::DecidedKeyFacts {
+                    livepatch: None,
+                    ..real_facts.clone()
+                },
+            ),
+            (
+                "nohz unknown",
+                xstate_probe::DecidedKeyFacts {
+                    nohz_full: None,
+                    ..real_facts.clone()
+                },
+            ),
+            (
+                "perf does not open",
+                xstate_probe::DecidedKeyFacts {
+                    perf_opens: false,
+                    ..real_facts.clone()
+                },
+            ),
+        ];
+        for (name, mutated) in mutations {
+            let lines: std::cell::RefCell<Vec<String>> = Default::default();
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("decided.json");
+            let outcome = decided_probe_at(
+                Some(&path),
+                &DecidedSources {
+                    host: &|| host.clone(),
+                    facts: &|| mutated.clone(),
+                    facts_on: &|_| mutated.clone(),
+                },
+                xcr0,
+                std::time::Instant::now(),
+                budget,
+                &|line: &str| lines.borrow_mut().push(line.to_owned()),
+                |_, store, _| {
+                    let result = Ok(report.clone());
+                    let measured = xstate_probe::MeasuredFacts {
+                        cpu: report.cpu,
+                        identity: xstate_probe::cpu_identity(report.cpu),
+                        facts: mutated.clone(),
+                    };
+                    store(Some(&measured), &result);
+                    result
+                },
+            );
+            assert!(outcome.is_ok(), "{name}: {outcome:?}");
+            assert!(!path.exists(), "{name}: an unusable verdict was stored");
+            assert!(
+                lines
+                    .borrow()
+                    .iter()
+                    .any(|line| line.contains("decided verdict not cached (store skipped)")),
+                "{name}: the skipped store was not announced: {:?}",
+                lines.borrow()
+            );
+        }
+    }
+
+    /// The HostKey re-read at store time must equal the
+    /// snapshot this attempt loaded under: a host that moves
+    /// mid-attempt publishes nothing.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_moved_host_key_prevents_publication() {
+        let _cache_guard = decided_cache_test_lock();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("decided.json");
+        let host = cache_host();
+        let xcr0 = live_xcr0();
+        let mut report = probe_report(xcr0);
+        report.cpu = xstate_probe::candidate_cpu().unwrap_or(report.cpu);
+        let moved = std::cell::Cell::new(false);
+        let current_host = || {
+            if moved.get() {
+                crate::host_qualification::HostKey {
+                    kernel_release: "moved-kernel".into(),
+                    ..host.clone()
+                }
+            } else {
+                host.clone()
+            }
+        };
+        let outcome = decided_probe_at(
+            Some(&path),
+            &DecidedSources {
+                host: &current_host,
+                facts: &|| {
+                    xstate_probe::decided_key_facts(xcr0, &xstate_probe::ProbeOptions::default())
+                },
+                facts_on: &|cpu| {
+                    xstate_probe::decided_key_facts_on(cpu, &xstate_probe::ProbeOptions::default())
+                },
+            },
+            xcr0,
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(30),
+            &|_| {},
+            |_, store, _| {
+                moved.set(true);
+                let result = Ok(report.clone());
+                let measured = xstate_probe::MeasuredFacts {
+                    cpu: report.cpu,
+                    identity: xstate_probe::cpu_identity(report.cpu),
+                    facts: xstate_probe::decided_key_facts(
+                        xcr0,
+                        &xstate_probe::ProbeOptions::default(),
+                    ),
+                };
+                store(Some(&measured), &result);
+                result
+            },
+        );
+        assert!(outcome.is_ok());
+        assert!(
+            !path.exists(),
+            "a verdict was stored after its host key moved"
+        );
+    }
+
+    /// An incomplete HostKey (any one identity field empty)
+    /// reads no entry and writes none, through the whole probe.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn an_incomplete_host_key_never_reads_or_writes_the_cache() {
+        let _cache_guard = decided_cache_test_lock();
+        let host = cache_host();
+        let xcr0 = live_xcr0();
+        let budget = std::time::Duration::from_secs(30);
+        let mut report = probe_report(xcr0);
+        report.cpu = xstate_probe::candidate_cpu().unwrap_or(report.cpu);
+        let run_with = |path: &std::path::Path,
+                        host: &crate::host_qualification::HostKey,
+                        measures: &std::cell::Cell<usize>| {
+            decided_probe_at(
+                Some(path),
+                &DecidedSources {
+                    host: &|| host.clone(),
+                    facts: &|| {
+                        xstate_probe::decided_key_facts(
+                            xcr0,
+                            &xstate_probe::ProbeOptions::default(),
+                        )
+                    },
+                    facts_on: &|cpu| {
+                        xstate_probe::decided_key_facts_on(
+                            cpu,
+                            &xstate_probe::ProbeOptions::default(),
+                        )
+                    },
+                },
+                xcr0,
+                std::time::Instant::now(),
+                budget,
+                &|_| {},
+                |_, store, _| {
+                    measures.set(measures.get() + 1);
+                    let result = Ok(report.clone());
+                    let measured = xstate_probe::MeasuredFacts {
+                        cpu: report.cpu,
+                        identity: xstate_probe::cpu_identity(report.cpu),
+                        facts: xstate_probe::decided_key_facts(
+                            xcr0,
+                            &xstate_probe::ProbeOptions::default(),
+                        ),
+                    };
+                    store(Some(&measured), &result);
+                    result
+                },
+            )
+        };
+        // Store gate: each empty field publishes nothing.
+        let incompletes = [
+            crate::host_qualification::HostKey {
+                kernel_release: String::new(),
+                ..host.clone()
+            },
+            crate::host_qualification::HostKey {
+                boot_id: String::new(),
+                ..host.clone()
+            },
+            crate::host_qualification::HostKey {
+                cpu: String::new(),
+                ..host.clone()
+            },
+            crate::host_qualification::HostKey {
+                microcode: String::new(),
+                ..host.clone()
+            },
+        ];
+        for incomplete in &incompletes {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("decided.json");
+            let measures = std::cell::Cell::new(0usize);
+            assert!(run_with(&path, incomplete, &measures).is_ok());
+            assert_eq!(measures.get(), 1);
+            assert!(!path.exists(), "an incomplete host key stored a verdict");
+        }
+        // Load gate: a good entry under the complete host is
+        // not read back under an incomplete one.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("decided.json");
+        let measures = std::cell::Cell::new(0usize);
+        assert!(run_with(&path, &host, &measures).is_ok());
+        assert!(path.exists());
+        assert!(run_with(&path, &incompletes[1], &measures).is_ok());
+        assert_eq!(
+            measures.get(),
+            2,
+            "an incomplete host key read a stored verdict"
+        );
+    }
+
+    /// Refusal equivalence is proven only by a known, nonempty
+    /// allowed set sharing the measured identity exactly.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn refusal_equivalence_needs_every_allowed_cpu_to_share_the_identity() {
+        let same = vec![
+            "sig=a microcode=0x1".to_owned(),
+            "sig=a microcode=0x1".to_owned(),
+        ];
+        assert!(refusal_equivalence_proven(
+            "sig=a microcode=0x1",
+            Some(&same)
+        ));
+        let differing = vec![
+            "sig=a microcode=0x1".to_owned(),
+            "sig=b microcode=0x1".to_owned(),
+        ];
+        assert!(!refusal_equivalence_proven(
+            "sig=a microcode=0x1",
+            Some(&differing)
+        ));
+        assert!(!refusal_equivalence_proven(
+            "sig=a microcode=0x1",
+            Some(&[])
+        ));
+        assert!(!refusal_equivalence_proven("sig=a microcode=0x1", None));
+    }
+
+    /// A cache hit that arrives only after the budget is spent
+    /// is never accepted: the outcome is the named
+    /// did-not-finish and nothing measures.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_late_cache_hit_is_never_accepted() {
+        let _cache_guard = decided_cache_test_lock();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("decided.json");
+        let host = cache_host();
+        let xcr0 = live_xcr0();
+        let mut report = probe_report(xcr0);
+        report.cpu = xstate_probe::candidate_cpu().unwrap_or(report.cpu);
+        let sources = DecidedSources {
+            host: &|| host.clone(),
+            facts: &|| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                xstate_probe::decided_key_facts(xcr0, &xstate_probe::ProbeOptions::default())
+            },
+            facts_on: &|cpu| {
+                xstate_probe::decided_key_facts_on(cpu, &xstate_probe::ProbeOptions::default())
+            },
+        };
+        // Publish a good entry inside a generous budget first.
+        let outcome = decided_probe_at(
+            Some(&path),
+            &sources,
+            xcr0,
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(30),
+            &|_| {},
+            |_, store, _| {
+                let result = Ok(report.clone());
+                let measured = xstate_probe::MeasuredFacts {
+                    cpu: report.cpu,
+                    identity: xstate_probe::cpu_identity(report.cpu),
+                    facts: xstate_probe::decided_key_facts(
+                        xcr0,
+                        &xstate_probe::ProbeOptions::default(),
+                    ),
+                };
+                store(Some(&measured), &result);
+                result
+            },
+        );
+        assert!(outcome.is_ok());
+        assert!(path.exists());
+        // The slow facts read spends the whole budget during
+        // load: the hit it then finds is late and refused by
+        // name, never accepted - had it been accepted, the
+        // outcome would be the stored Ok.
+        let outcome = decided_probe_at(
+            Some(&path),
+            &sources,
+            xcr0,
+            std::time::Instant::now(),
+            std::time::Duration::from_millis(1),
+            &|_| {},
+            |_, _, _| Ok(report.clone()),
+        );
+        assert!(
+            matches!(&outcome, Err(why) if why.contains("did not finish")),
+            "{outcome:?}"
+        );
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -2544,74 +4776,6 @@ pub(crate) mod tests {
         let inputs = kvm_fixed_cache_inputs();
         assert!(inputs.contains("xcr0=0x7"), "{inputs}");
         assert!(inputs.contains("xsave_size=832"), "{inputs}");
-    }
-
-    /// When the cache cannot be written the warning says it is measured again,
-    /// not that it is cached.
-    #[test]
-    fn an_unwritable_cache_is_announced_as_such() {
-        let directory = tempfile::tempdir().unwrap();
-        let blocker = directory.path().join("hermit");
-        std::fs::write(&blocker, b"a file where the directory would go").unwrap();
-        let path = blocker.join("probe.json");
-        let (result, ran, warnings) =
-            probe_through_cache(Some(&path), 0x2e7, Ok(probe_report(0x2e7)));
-        assert!(ran && result.is_ok());
-        assert!(warnings[0].contains("cannot be written"), "{warnings:?}");
-        assert!(!warnings[0].contains("is cached"), "{warnings:?}");
-    }
-
-    /// A process that misses while another holds the probe lock waits, finds
-    /// the other's verdict under the lock and does not measure: concurrent
-    /// cold runs measure once.
-    #[test]
-    fn a_miss_waits_for_the_lock_and_reuses_the_verdict_stored_meanwhile() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("probe.json");
-        let (holding_tx, holding_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let holder = {
-            let path = path.clone();
-            std::thread::spawn(move || {
-                crate::host_qualification::locked(&path, || {
-                    holding_tx.send(()).unwrap();
-                    release_rx.recv().unwrap();
-                    crate::host_qualification::store(
-                        &path,
-                        &cache_host(),
-                        &probe_cache_inputs(0x2e7),
-                        &CachedProbeVerdict::Passed(probe_report(0x2e7)),
-                    );
-                })
-            })
-        };
-        holding_rx.recv().unwrap();
-        let waiter = {
-            let path = path.clone();
-            std::thread::spawn(move || {
-                probe_through_cache(Some(&path), 0x2e7, Err("must not measure".into()))
-            })
-        };
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        release_tx.send(()).unwrap();
-        holder.join().unwrap();
-        let (result, ran, warnings) = waiter.join().unwrap();
-        assert_eq!(result, Ok(probe_report(0x2e7)));
-        assert!(!ran, "the waiter measured instead of reusing the verdict");
-        assert!(warnings.is_empty(), "{warnings:?}");
-    }
-
-    /// Without a cache directory every admission measures, and says so.
-    #[test]
-    fn without_a_cache_directory_every_admission_measures() {
-        for _ in 0..2 {
-            let (result, ran, warnings) = probe_through_cache(None, 0x2e7, Ok(probe_report(0x2e7)));
-            assert!(ran && result.is_ok());
-            assert!(
-                warnings[0].contains("measured again on every run"),
-                "{warnings:?}"
-            );
-        }
     }
 
     /// A host with AMX TILEDATA in XCR0 or in the supported mask is refused by
@@ -2722,8 +4886,32 @@ pub(crate) mod tests {
         }
         let ptrace = request("ptrace");
         assert_eq!(
-            chosen(CpuProfile::X86_64V2, &ptrace, Ok(AutoHost::Admitted)).choice,
-            choice(CpuProfile::X86_64V3, ProfileReason::Admitted, None)
+            chosen(
+                CpuProfile::X86_64V2,
+                &ptrace,
+                Ok(AutoHost::Admitted { cached: false })
+            )
+            .choice,
+            choice(
+                CpuProfile::X86_64V3,
+                ProfileReason::Admitted,
+                Some("measured"),
+            )
+        );
+        // The manifest record carries cache provenance on
+        // every admitted auto run (C6).
+        assert_eq!(
+            chosen(
+                CpuProfile::X86_64V2,
+                &ptrace,
+                Ok(AutoHost::Admitted { cached: true })
+            )
+            .choice,
+            choice(
+                CpuProfile::X86_64V3,
+                ProfileReason::Admitted,
+                Some("decided-cached"),
+            )
         );
         assert_eq!(
             chosen(CpuProfile::X86_64V2, &ptrace, Ok(AutoHost::Hypervisor)),
@@ -2766,6 +4954,35 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(dynamic.choice.reason, ProfileReason::QualificationRefused);
+        // Undecided emits its own reason and log line, never the
+        // refused one: restoring QualificationRefused here fails.
+        let undecided = chosen(
+            CpuProfile::X86_64V2,
+            &ptrace,
+            Ok(AutoHost::Undecided {
+                why: "calibration did not finish".into(),
+            }),
+        );
+        assert_eq!(
+            undecided.choice,
+            choice(
+                CpuProfile::X86_64V2,
+                ProfileReason::QualificationUndecided,
+                Some("calibration did not finish")
+            )
+        );
+        assert_eq!(
+            undecided.log,
+            vec![
+                "x86-64-v3 undecided for this run (calibration did not finish); \
+                 running x86-64-v2. Name --cpu-profile to choose the profile."
+                    .to_owned()
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(ProfileReason::QualificationUndecided).unwrap(),
+            serde_json::json!("qualification-undecided")
+        );
         assert_eq!(
             choose_auto_with(CpuProfile::X86_64V2, false, &ptrace, || Err("bad".into())),
             Err("bad".into())
@@ -2794,14 +5011,16 @@ pub(crate) mod tests {
                 Some(refused(dynamic)),
                 || panic!("a forced refusal consulted this process's admission"),
                 || panic!("a forced refusal consulted the hypervisor bit"),
-                || panic!("a forced refusal qualified the host"),
+                default_qualify_budget(),
+                |_, _| panic!("a forced refusal qualified the host"),
             );
             // And on a host that reports a hypervisor, explicitly.
             let on_a_hypervisor = measure_auto_host_with(
                 Some(refused(dynamic)),
                 || false,
                 || true,
-                || panic!("a forced refusal qualified the host"),
+                default_qualify_budget(),
+                |_, _| panic!("a forced refusal qualified the host"),
             );
             for host in [first, on_a_hypervisor] {
                 assert_eq!(
@@ -2833,17 +5052,18 @@ pub(crate) mod tests {
                 );
             }
         }
-        let qualified = || AutoHost::Admitted;
+        let qualified = || AutoHost::Admitted { cached: false };
         for reported in [false, true] {
             for admitted in [false, true] {
                 let forced_hypervisor = measure_auto_host_with(
                     Some(ForcedHost::Hypervisor),
                     || admitted,
                     || reported,
-                    || panic!("a forced hypervisor qualified the host"),
+                    default_qualify_budget(),
+                    |_, _| panic!("a forced hypervisor qualified the host"),
                 );
                 let expected = if admitted {
-                    AutoHost::Admitted
+                    AutoHost::Admitted { cached: true }
                 } else {
                     AutoHost::Hypervisor
                 };
@@ -2851,11 +5071,17 @@ pub(crate) mod tests {
                     forced_hypervisor, expected,
                     "forced hypervisor, reported hypervisor {reported}, admitted {admitted}"
                 );
-                let unforced = measure_auto_host_with(None, || admitted, || reported, qualified);
+                let unforced = measure_auto_host_with(
+                    None,
+                    || admitted,
+                    || reported,
+                    default_qualify_budget(),
+                    |_, _| qualified(),
+                );
                 let expected = if !admitted && reported {
                     AutoHost::Hypervisor
                 } else {
-                    AutoHost::Admitted
+                    AutoHost::Admitted { cached: admitted }
                 };
                 assert_eq!(
                     unforced, expected,
@@ -2869,7 +5095,8 @@ pub(crate) mod tests {
                 None,
                 || false,
                 || true,
-                || panic!("a reported hypervisor qualified the host"),
+                default_qualify_budget(),
+                |_, _| panic!("a reported hypervisor qualified the host"),
             ),
             AutoHost::Hypervisor
         );
@@ -2887,6 +5114,15 @@ pub(crate) mod tests {
             Ok(Some(ForcedHost::Refused {
                 why: format!("{AUTO_HOST_TEST_ENV}=qualification-refused-dynamic forced it"),
                 dynamic: true,
+            }))
+        );
+        assert_eq!(
+            forced_from(Some("qualification-undecided")),
+            Ok(Some(ForcedHost::Undecided {
+                why: format!(
+                    "{AUTO_HOST_TEST_ENV}=qualification-undecided forced it; \
+                     the qualification did not finish"
+                ),
             }))
         );
         assert_eq!(
@@ -2908,6 +5144,7 @@ pub(crate) mod tests {
             ProfileReason::Admitted,
             ProfileReason::Hypervisor,
             ProfileReason::QualificationRefused,
+            ProfileReason::QualificationUndecided,
             ProfileReason::RequestNotAdmissible,
         ];
         for reason in reasons {
@@ -2919,7 +5156,7 @@ pub(crate) mod tests {
                 reason.host_dependent(),
                 matches!(
                     reason.name(),
-                    "admitted" | "hypervisor" | "qualification-refused"
+                    "admitted" | "hypervisor" | "qualification-refused" | "qualification-undecided"
                 ),
                 "{reason:?}"
             );
@@ -4115,11 +6352,11 @@ pub(crate) mod tests {
         );
     }
     const PINNED_XSTATE_MOD_SHA256: &str =
-        "c93e1b349edbe6238cce3fefe6886b0f0db34da2a6bcd02397effc553c064d06";
+        "636b3755123c0ebbb4963f15c50e125cc2b6ee30b57e9f754389052812b16357";
     const PINNED_IRQ_COUNTER_SHA256: &str =
-        "2d738cdc7afbcfabcd721afc32089953cb6922a7c5bc222e8d544423bade6158";
+        "bd3841e2970b8ac0cbdb11d302519cf0ea32b9307ad4fb7ba4700bcd96496e68";
     const PINNED_ASM_SHA256: &str =
         "1a628a1b00f6763e336201baae51f0867e161902db3cbba519dad1616db247e0";
     const PINNED_HOST_QUALIFICATION_SHA256: &str =
-        "f07cc6d2c8901611d8aebbaae38dea348c1dfc047e5c2d356e83dfee8efef646";
+        "1160290be081ae95d833887f14e83348d66b8ca4d2bc4cb3cbcbb892554f5f87";
 }

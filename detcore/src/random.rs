@@ -571,6 +571,7 @@ mod tests {
     use std::io::IoSlice;
     use std::io::IoSliceMut;
 
+    use reverie::syscalls::RemoteIoVec;
     use reverie::syscalls::Syscall;
     use reverie::syscalls::SyscallArgs;
     use reverie::syscalls::Sysno;
@@ -581,6 +582,24 @@ mod tests {
     struct OwnMemory;
 
     impl MemoryAccess for OwnMemory {
+        const NUMERIC_VECTORED: bool = true;
+
+        fn read_vectored(
+            &self,
+            read_from: &[IoSlice],
+            write_to: &mut [IoSliceMut],
+        ) -> Result<usize, Errno> {
+            reverie::syscalls::read_vectored_by_number(self, read_from, write_to)
+        }
+
+        fn write_vectored(
+            &mut self,
+            read_from: &[IoSlice],
+            write_to: &mut [IoSliceMut],
+        ) -> Result<usize, Errno> {
+            reverie::syscalls::write_vectored_by_number(self, read_from, write_to)
+        }
+
         fn write_with_user_access(
             &mut self,
             addr: AddrMut<u8>,
@@ -607,9 +626,9 @@ mod tests {
                 Ok(n as usize)
             }
         }
-        fn read_vectored(
+        fn read_remote_vectored(
             &self,
-            remote: &[IoSlice],
+            remote: &[RemoteIoVec],
             local: &mut [IoSliceMut],
         ) -> Result<usize, Errno> {
             let n = unsafe {
@@ -628,10 +647,10 @@ mod tests {
                 Ok(n as usize)
             }
         }
-        fn write_vectored(
+        fn write_remote_vectored(
             &mut self,
             local: &[IoSlice],
-            remote: &mut [IoSliceMut],
+            remote: &[RemoteIoVec],
         ) -> Result<usize, Errno> {
             let n = unsafe {
                 libc::process_vm_writev(
@@ -658,18 +677,36 @@ mod tests {
     }
 
     impl MemoryAccess for SecondHalfFailure {
+        const NUMERIC_VECTORED: bool = true;
+
         fn read_vectored(
             &self,
-            _remote: &[IoSlice],
+            read_from: &[IoSlice],
+            write_to: &mut [IoSliceMut],
+        ) -> Result<usize, Errno> {
+            reverie::syscalls::read_vectored_by_number(self, read_from, write_to)
+        }
+
+        fn write_vectored(
+            &mut self,
+            read_from: &[IoSlice],
+            write_to: &mut [IoSliceMut],
+        ) -> Result<usize, Errno> {
+            reverie::syscalls::write_vectored_by_number(self, read_from, write_to)
+        }
+
+        fn read_remote_vectored(
+            &self,
+            _remote: &[RemoteIoVec],
             _local: &mut [IoSliceMut],
         ) -> Result<usize, Errno> {
             panic!("random copying must not read guest memory")
         }
 
-        fn write_vectored(
+        fn write_remote_vectored(
             &mut self,
             _local: &[IoSlice],
-            _remote: &mut [IoSliceMut],
+            _remote: &[RemoteIoVec],
         ) -> Result<usize, Errno> {
             panic!("random copying must use the user-access capability")
         }
@@ -984,7 +1021,8 @@ mod tests {
                 decode_initial_state(&legacy, &config, image),
                 Err(Errno::EPROTO)
             ));
-            let mut untouched = crate::tool_local::ThreadState::new(tid, &config, ());
+            let mut untouched =
+                crate::tool_local::ThreadState::<crate::SeededMode>::new(tid, &config, ());
             let prng_before = serde_json::to_vec(&untouched.prng).unwrap();
             let chaos_before = serde_json::to_vec(&untouched.chaos_prng).unwrap();
             let clock_before = serde_json::to_vec(&untouched.thread_logical_time).unwrap();
@@ -1030,7 +1068,7 @@ mod tests {
             ));
         }
 
-        let mut state = crate::tool_local::ThreadState::new(tid, &config, ());
+        let mut state = crate::tool_local::ThreadState::<crate::SeededMode>::new(tid, &config, ());
         let chaos = serde_json::to_vec(&state.chaos_prng).unwrap();
         let clock = serde_json::to_vec(&state.thread_logical_time).unwrap();
         let metadata = std::sync::Arc::clone(&state.file_metadata);

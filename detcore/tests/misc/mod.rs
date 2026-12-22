@@ -42,6 +42,7 @@ use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use detcore_testutils::emit_line;
 use nix::unistd;
 use reverie::Error;
 use reverie::ExitStatus;
@@ -52,6 +53,42 @@ use reverie::syscalls::Syscall;
 
 #[global_allocator]
 static ALLOC: test_allocator::Global = test_allocator::Global;
+
+/// An oracle for a guest that promises result lines: the run must
+/// succeed, and stdout must carry a line starting with each prefix in
+/// `lines`, with something after the prefix. Without this, a guest
+/// whose printing the runner swallowed still passes wherever the
+/// repetition harness compares stdout, because empty stdout agrees
+/// with itself whatever the guest read. The prefixes name the lines
+/// rather than merely requiring non-empty output, so a stray line
+/// can't stand in for a missing result.
+fn expect_guest_lines(
+    lines: &'static [&'static str],
+) -> impl Fn(&reverie::process::Output, detcore::GlobalState) {
+    move |output, state| {
+        detcore_testutils::expect_success(output, state);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let missing: Vec<_> = lines
+            .iter()
+            .copied()
+            .filter(|prefix| {
+                !stdout
+                    .lines()
+                    .any(|line| line.starts_with(prefix) && line.len() > prefix.len())
+            })
+            .collect();
+        if !missing.is_empty() {
+            // The forked driver reports a child panic without its
+            // message, so write the reason to stderr directly.
+            let why = format!(
+                "guest lines {missing:?} didn't reach the harness, so \
+                 their output can't be compared: {stdout:?}"
+            );
+            let _ = writeln!(std::io::stderr().lock(), "{why}");
+            panic!("{why}");
+        }
+    }
+}
 
 /// Test-only inner tool that turns an otherwise inert getter into a raw kernel
 /// timer-slack observation. Detcore handles the virtual getter itself, so the
@@ -125,11 +162,28 @@ fn det_test_fn_without_pmu<F>(f: F)
 where
     F: Fn() + Send + Sync + 'static,
 {
+    det_test_fn_without_pmu_with_oracle(f, detcore_testutils::expect_success)
+}
+
+/// As [`det_test_fn_without_pmu`], for a guest that promises result
+/// lines: every repetition's stdout must carry them.
+fn det_test_fn_without_pmu_expecting<F>(lines: &'static [&'static str], f: F)
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    det_test_fn_without_pmu_with_oracle(f, expect_guest_lines(lines))
+}
+
+fn det_test_fn_without_pmu_with_oracle<F, O>(f: F, oracle: O)
+where
+    F: Fn() + Send + Sync + 'static,
+    O: Fn(&reverie::process::Output, detcore::GlobalState),
+{
     let config = detcore::Config {
         max_timeslice: None,
         ..Default::default()
     };
-    detcore_testutils::det_test_fn_with_config(true, f, config, detcore_testutils::expect_success)
+    detcore_testutils::det_test_fn_with_config(true, f, config, oracle)
 }
 
 fn det_test_fn_sequential_without_pmu<F>(f: F)
@@ -137,6 +191,19 @@ where
     F: Fn() + Send + Sync + 'static,
 {
     det_test_fn_sequential_without_pmu_with_post_fork(detcore::RunsPostFork::Child, f);
+}
+
+/// As [`det_test_fn_sequential_without_pmu`], for a guest that promises
+/// result lines: every repetition's stdout must carry them.
+fn det_test_fn_sequential_without_pmu_expecting<F>(lines: &'static [&'static str], f: F)
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    det_test_fn_sequential_without_pmu_with_post_fork_and_oracle(
+        detcore::RunsPostFork::Child,
+        f,
+        expect_guest_lines(lines),
+    );
 }
 
 /// As [`det_test_fn_sequential_without_pmu`], at the `standard` /proc level,
@@ -158,13 +225,28 @@ fn det_test_fn_sequential_without_pmu_with_post_fork<F>(runs_post_fork: detcore:
 where
     F: Fn() + Send + Sync + 'static,
 {
+    det_test_fn_sequential_without_pmu_with_post_fork_and_oracle(
+        runs_post_fork,
+        f,
+        detcore_testutils::expect_success,
+    )
+}
+
+fn det_test_fn_sequential_without_pmu_with_post_fork_and_oracle<F, O>(
+    runs_post_fork: detcore::RunsPostFork,
+    f: F,
+    oracle: O,
+) where
+    F: Fn() + Send + Sync + 'static,
+    O: Fn(&reverie::process::Output, detcore::GlobalState),
+{
     let config = detcore::Config {
         max_timeslice: None,
         sequentialize_threads: true,
         runs_post_fork,
         ..Default::default()
     };
-    detcore_testutils::det_test_fn_with_config(true, f, config, detcore_testutils::expect_success)
+    detcore_testutils::det_test_fn_with_config(true, f, config, oracle)
 }
 
 fn madvise_result(address: *mut libc::c_void, len: usize, advice: libc::c_int) -> Result<(), i32> {
@@ -892,56 +974,58 @@ fn timer_slack_virtual_state_is_isolated_from_physical_tracee_body() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let tracer =
-            reverie_ptrace::spawn_fn_with_config::<detcore::Detcore<PhysicalTimerSlackProbe>, _>(
-                move || unsafe {
-                    let bracket = &*bracket;
-                    assert_eq!(libc::prctl(libc::PR_GET_TIMERSLACK), 50_000);
-                    assert_eq!(
-                        std::fs::read_to_string("/proc/self/timerslack_ns")
-                            .unwrap()
-                            .trim(),
-                        "50000"
-                    );
-                    bracket
-                        .physical_before
-                        .store(libc::prctl(libc::PR_GET_DUMPABLE), Ordering::Release);
-                    bracket.stage.store(1, Ordering::Release);
-                    while bracket.stage.load(Ordering::Acquire) != 2 {
-                        std::hint::spin_loop();
-                    }
-
-                    assert_eq!(libc::prctl(libc::PR_SET_TIMERSLACK, VIRTUAL_REQUEST_NS), 0);
-                    assert_eq!(libc::prctl(libc::PR_GET_TIMERSLACK), VIRTUAL_REQUEST_NS);
-                    assert_eq!(
-                        std::fs::read_to_string("/proc/self/timerslack_ns")
-                            .unwrap()
-                            .trim(),
-                        VIRTUAL_REQUEST_NS.to_string()
-                    );
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .open("/proc/self/timerslack_ns")
+        let tracer = reverie_ptrace::spawn_fn_with_config::<
+            detcore::Detcore<detcore::SeededMode<PhysicalTimerSlackProbe>>,
+            _,
+        >(
+            move || unsafe {
+                let bracket = &*bracket;
+                assert_eq!(libc::prctl(libc::PR_GET_TIMERSLACK), 50_000);
+                assert_eq!(
+                    std::fs::read_to_string("/proc/self/timerslack_ns")
                         .unwrap()
-                        .write_all(b"888888888\n")
-                        .unwrap();
-                    assert_eq!(
-                        libc::prctl(libc::PR_GET_TIMERSLACK),
-                        VIRTUAL_PROC_REQUEST_NS
-                    );
-                    bracket
-                        .physical_after
-                        .store(libc::prctl(libc::PR_GET_DUMPABLE), Ordering::Release);
-                    bracket.stage.store(3, Ordering::Release);
-                    while bracket.stage.load(Ordering::Acquire) != 4 {
-                        std::hint::spin_loop();
-                    }
-                },
-                config,
-                true,
-            )
-            .await
-            .unwrap();
+                        .trim(),
+                    "50000"
+                );
+                bracket
+                    .physical_before
+                    .store(libc::prctl(libc::PR_GET_DUMPABLE), Ordering::Release);
+                bracket.stage.store(1, Ordering::Release);
+                while bracket.stage.load(Ordering::Acquire) != 2 {
+                    std::hint::spin_loop();
+                }
+
+                assert_eq!(libc::prctl(libc::PR_SET_TIMERSLACK, VIRTUAL_REQUEST_NS), 0);
+                assert_eq!(libc::prctl(libc::PR_GET_TIMERSLACK), VIRTUAL_REQUEST_NS);
+                assert_eq!(
+                    std::fs::read_to_string("/proc/self/timerslack_ns")
+                        .unwrap()
+                        .trim(),
+                    VIRTUAL_REQUEST_NS.to_string()
+                );
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open("/proc/self/timerslack_ns")
+                    .unwrap()
+                    .write_all(b"888888888\n")
+                    .unwrap();
+                assert_eq!(
+                    libc::prctl(libc::PR_GET_TIMERSLACK),
+                    VIRTUAL_PROC_REQUEST_NS
+                );
+                bracket
+                    .physical_after
+                    .store(libc::prctl(libc::PR_GET_DUMPABLE), Ordering::Release);
+                bracket.stage.store(3, Ordering::Release);
+                while bracket.stage.load(Ordering::Acquire) != 4 {
+                    std::hint::spin_loop();
+                }
+            },
+            config,
+            true,
+        )
+        .await
+        .unwrap();
         let bracket = unsafe { &*bracket };
 
         async fn await_stage(stage: &AtomicU8, expected: u8) {
@@ -1199,6 +1283,36 @@ fn waitid_polls_until_child_exit_and_supports_wnohang() {
                     std::ptr::null_mut::<libc::rusage>(),
                 )
             },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                libc::syscall(
+                    libc::SYS_waitid,
+                    libc::P_PID,
+                    child,
+                    std::ptr::null_mut::<libc::siginfo_t>(),
+                    libc::WEXITED | libc::WNOHANG,
+                    &mut usage,
+                )
+            },
+            0
+        );
+        assert_eq!(usage.ru_maxrss, 123);
+
+        // With a status destination even a no-event poll must be able
+        // to write the empty result.
+        assert_eq!(
+            unsafe {
+                libc::syscall(
+                    libc::SYS_waitid,
+                    libc::P_PID,
+                    child,
+                    std::ptr::without_provenance_mut::<libc::siginfo_t>(1),
+                    libc::WEXITED | libc::WNOHANG,
+                    std::ptr::null_mut::<libc::rusage>(),
+                )
+            },
             -1
         );
         assert_eq!(
@@ -1241,31 +1355,39 @@ fn waitid_polls_until_child_exit_and_supports_wnohang() {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::EAGAIN)
         );
-        assert_eq!(unsafe { libc::close(pidfd) }, 0);
-
-        let blocking_pidfd =
-            unsafe { libc::syscall(libc::SYS_pidfd_open, child, 0) } as libc::c_int;
-        assert!(blocking_pidfd >= 0, "blocking pidfd_open should succeed");
-        let mut blocking_pidfd_info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // With WNOHANG, the same O_NONBLOCK pidfd keeps Linux's no-event
+        // answer: 0, with infop's fields stored as zeros. The sentinel fill
+        // makes those zero checks fail unless waitid stores them.
+        let mut pidfd_nohang_info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            std::ptr::write_bytes(
+                (&mut pidfd_nohang_info as *mut libc::siginfo_t).cast::<u8>(),
+                0xa5,
+                std::mem::size_of::<libc::siginfo_t>(),
+            )
+        };
         assert_eq!(
             unsafe {
                 libc::syscall(
                     libc::SYS_waitid,
                     libc::P_PIDFD,
-                    blocking_pidfd,
-                    &mut blocking_pidfd_info,
-                    libc::WEXITED,
+                    pidfd,
+                    &mut pidfd_nohang_info,
+                    libc::WEXITED | libc::WNOHANG,
                     std::ptr::null_mut::<libc::rusage>(),
                 )
             },
-            -1
+            0
         );
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::EOPNOTSUPP)
-        );
-        assert_eq!(unsafe { libc::close(blocking_pidfd) }, 0);
+        assert_eq!(unsafe { pidfd_nohang_info.si_pid() }, 0);
+        assert_eq!(pidfd_nohang_info.si_signo, 0);
+        assert_eq!(unsafe { libc::close(pidfd) }, 0);
 
+        // The blocking P_PIDFD form now waits for its child; see
+        // waitid_blocking_pidfd_waits_for_child_exit.
+
+        // Linux kernel/exit.c, SYSCALL_DEFINE5(waitid), returns the wait
+        // result without copying siginfo when the caller omits it.
         assert_eq!(
             unsafe {
                 libc::syscall(
@@ -1329,6 +1451,400 @@ fn waitid_polls_until_child_exit_and_supports_wnohang() {
         assert_eq!(usage.ru_stime.tv_sec, 0);
         assert_eq!(usage.ru_stime.tv_usec, 0);
         assert_eq!(usage.ru_maxrss, 0);
+    });
+}
+
+#[test]
+fn waitid_blocking_pidfd_waits_for_child_exit() {
+    det_test_fn_sequential_without_pmu(|| {
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "fork should succeed");
+        if child == 0 {
+            // A virtual-time sleep, so the parent's blocking wait parks
+            // before the exit it reports; the assertions do not depend on it.
+            let pause = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 10_000_000,
+            };
+            unsafe {
+                libc::nanosleep(&pause, std::ptr::null_mut());
+                libc::_exit(42);
+            }
+        }
+        let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, child, 0) } as libc::c_int;
+        assert!(pidfd >= 0, "blocking pidfd_open should succeed");
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe {
+                libc::syscall(
+                    libc::SYS_waitid,
+                    libc::P_PIDFD,
+                    pidfd,
+                    &mut info,
+                    libc::WEXITED,
+                    std::ptr::null_mut::<libc::rusage>(),
+                )
+            },
+            0
+        );
+        assert_eq!(unsafe { info.si_pid() }, child);
+        assert_eq!(info.si_code, libc::CLD_EXITED);
+        assert_eq!(unsafe { info.si_status() }, 42);
+        assert_eq!(unsafe { libc::close(pidfd) }, 0);
+    });
+}
+
+#[test]
+fn waitid_blocking_pidfd_keeps_its_child_when_the_number_is_reused() {
+    det_test_fn_sequential_without_pmu(|| {
+        let mut pipe = [0; 2];
+        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "fork should succeed");
+        if child == 0 {
+            unsafe {
+                libc::close(pipe[1]);
+                let mut byte = 0_u8;
+                let read = libc::read(pipe[0], (&mut byte as *mut u8).cast(), 1);
+                libc::_exit(if read == 1 { 42 } else { 1 });
+            }
+        }
+        unsafe { libc::close(pipe[0]) };
+        let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, child, 0) } as libc::c_int;
+        assert!(pidfd >= 0, "blocking pidfd_open should succeed");
+        let writer = pipe[1];
+        let helper = std::thread::spawn(move || {
+            // Let the main thread park in its blocking wait first (virtual time).
+            let pause = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 10_000_000,
+            };
+            unsafe { libc::nanosleep(&pause, std::ptr::null_mut()) };
+            // Replace the pidfd's number with an unrelated pipe end: dup2
+            // closes the pidfd and reuses its number in one step.
+            let mut spare = [0; 2];
+            assert_eq!(unsafe { libc::pipe(spare.as_mut_ptr()) }, 0);
+            assert_eq!(unsafe { libc::dup2(spare[0], pidfd) }, pidfd);
+            unsafe {
+                libc::close(spare[0]);
+                libc::close(spare[1]);
+            }
+            // Release the child.
+            let byte = 1_u8;
+            assert_eq!(
+                unsafe { libc::write(writer, (&byte as *const u8).cast(), 1) },
+                1
+            );
+            unsafe { libc::close(writer) };
+        });
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let waited = unsafe {
+            libc::syscall(
+                libc::SYS_waitid,
+                libc::P_PIDFD,
+                pidfd,
+                &mut info,
+                libc::WEXITED,
+                std::ptr::null_mut::<libc::rusage>(),
+            )
+        };
+        helper.join().expect("helper thread");
+        assert_eq!(
+            waited, 0,
+            "the retained child, not the reused number, is waited for"
+        );
+        assert_eq!(unsafe { info.si_pid() }, child);
+        assert_eq!(info.si_code, libc::CLD_EXITED);
+        assert_eq!(unsafe { info.si_status() }, 42);
+        assert_eq!(unsafe { libc::close(pidfd) }, 0);
+    });
+}
+
+#[test]
+fn waitid_wnohang_through_an_untracked_clone_pidfd_reports_its_child() {
+    det_test_fn_sequential_without_pmu(|| {
+        // Detcore leaves the pidfd of a CLONE_FILES child out of its
+        // descriptor model (`clone_pidfd_address`), so this descriptor is
+        // open but unknown to Detcore. Linux resolves it, so a polled WNOHANG
+        // wait through it reports the child.
+        let mut pidfd: libc::c_int = -1;
+        let child = unsafe {
+            libc::syscall(
+                libc::SYS_clone,
+                (libc::CLONE_PIDFD | libc::CLONE_FILES | libc::SIGCHLD) as libc::c_ulong,
+                0,
+                &mut pidfd as *mut libc::c_int,
+                0,
+                0,
+            )
+        };
+        assert!(child >= 0, "clone should succeed");
+        if child == 0 {
+            unsafe { libc::_exit(42) };
+        }
+        let child = child as libc::pid_t;
+        assert!(pidfd >= 0, "CLONE_PIDFD should store a pidfd");
+        let tick = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 1_000_000,
+        };
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let mut polls = 0;
+        loop {
+            let polled = unsafe {
+                libc::syscall(
+                    libc::SYS_waitid,
+                    libc::P_PIDFD,
+                    pidfd,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG,
+                    std::ptr::null_mut::<libc::rusage>(),
+                )
+            };
+            assert_eq!(
+                polled,
+                0,
+                "a WNOHANG wait through the untracked pidfd failed: {}",
+                std::io::Error::last_os_error()
+            );
+            if unsafe { info.si_pid() } != 0 {
+                break;
+            }
+            polls += 1;
+            assert!(polls < 10_000, "no WNOHANG poll reported the child's exit");
+            unsafe { libc::nanosleep(&tick, std::ptr::null_mut()) };
+        }
+        assert_eq!(unsafe { info.si_pid() }, child);
+        assert_eq!(info.si_code, libc::CLD_EXITED);
+        assert_eq!(unsafe { info.si_status() }, 42);
+        assert_eq!(unsafe { libc::close(pidfd) }, 0);
+    });
+}
+
+#[test]
+fn waitid_pidfd_answers_einval_for_a_negative_id() {
+    det_test_fn_sequential_without_pmu(|| {
+        // Linux reads the id as a 32-bit pid_t and refuses a negative
+        // P_PIDFD id with EINVAL before it looks up any descriptor
+        // (`kernel_waitid_prepare`, kernel/exit.c), in the blocking and the
+        // WNOHANG form alike. Each id is a full register: -1 sign-extended,
+        // -1 zero-extended (as glibc passes an id_t), and INT_MIN.
+        const NEGATIVE_IDS: [libc::c_long; 3] =
+            [-1, 0x0000_0000_ffff_ffff, libc::pid_t::MIN as libc::c_long];
+        for options in [libc::WEXITED, libc::WEXITED | libc::WNOHANG] {
+            for id in NEGATIVE_IDS {
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                let result = unsafe {
+                    libc::syscall(
+                        libc::SYS_waitid,
+                        libc::P_PIDFD,
+                        id,
+                        &mut info,
+                        options,
+                        std::ptr::null_mut::<libc::rusage>(),
+                    )
+                };
+                assert_eq!(
+                    result, -1,
+                    "waitid(P_PIDFD, {id:#x}, {options:#x}) unexpectedly succeeded"
+                );
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::EINVAL),
+                    "waitid(P_PIDFD, {id:#x}, {options:#x}) returned the wrong errno"
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn waitid_pidfd_stop_continue_probe_keeps_its_child_across_a_hand_off() {
+    // A pinned schedule seed, so the interleaving the test needs is the same
+    // on every run.
+    const SEED: u64 = 1;
+    let config = detcore::Config {
+        max_timeslice: None,
+        sequentialize_threads: true,
+        runs_post_fork: detcore::RunsPostFork::Child,
+        sched_seed: Some(SEED),
+        ..Default::default()
+    };
+    detcore_testutils::det_test_fn_with_config(
+        true,
+        waitid_pidfd_stop_continue_probe_body,
+        config,
+        detcore_testutils::expect_success,
+    );
+}
+
+/// A stopped or continued state, which the scheduler does not model, is
+/// probed in the kernel in one shot, after the probe's resource request has
+/// let other threads run. Linux resolves a pidfd once, at entry
+/// (`kernel_waitid_prepare`, kernel/exit.c), so the probe must name the
+/// pidfd's process and not the guest's descriptor number, which a helper
+/// thread here replaces with a pipe end in every round. The child runs,
+/// blocked on a pipe, so the probe finds no event.
+fn waitid_pidfd_stop_continue_probe_body() {
+    const ROUNDS: i32 = 8;
+    let mut pipe = [0; 2];
+    assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+    let child = unsafe { libc::fork() };
+    assert!(child >= 0, "fork should succeed");
+    if child == 0 {
+        unsafe {
+            libc::close(pipe[1]);
+            let mut byte = 0_u8;
+            let read = libc::read(pipe[0], (&mut byte as *mut u8).cast(), 1);
+            libc::_exit(if read == 1 { 42 } else { 1 });
+        }
+    }
+    unsafe { libc::close(pipe[0]) };
+    let mut spare = [0; 2];
+    assert_eq!(unsafe { libc::pipe(spare.as_mut_ptr()) }, 0);
+    let spare_read = spare[0];
+    // The round's pidfd number, the round the main thread has begun (-1 to
+    // stop), and the last round whose number the helper has replaced.
+    let slot = std::sync::Arc::new(AtomicI32::new(-1));
+    let go = std::sync::Arc::new(AtomicI32::new(0));
+    let done = std::sync::Arc::new(AtomicI32::new(0));
+    let helper = {
+        let (slot, go, done) = (slot.clone(), go.clone(), done.clone());
+        std::thread::spawn(move || {
+            let mut seen = 0;
+            loop {
+                let round = go.load(Ordering::SeqCst);
+                if round < 0 {
+                    break;
+                }
+                if round != seen {
+                    // dup2 closes the pidfd and reuses its number in one step.
+                    let number = slot.load(Ordering::SeqCst);
+                    assert_eq!(unsafe { libc::dup2(spare_read, number) }, number);
+                    seen = round;
+                    done.store(round, Ordering::SeqCst);
+                }
+                // Nothing preempts a spinning thread without a timeslice
+                // bound, so it yields.
+                unsafe { libc::sched_yield() };
+            }
+        })
+    };
+    let mut inside = 0;
+    for round in 1..=ROUNDS {
+        let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, child, 0) } as libc::c_int;
+        assert!(pidfd >= 0, "round {round}: pidfd_open should succeed");
+        slot.store(pidfd, Ordering::SeqCst);
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        go.store(round, Ordering::SeqCst);
+        // No syscall between the store and the wait, and no preemption: the
+        // helper replaces the number at a hand-off inside the wait, or after.
+        let waited = unsafe {
+            libc::syscall(
+                libc::SYS_waitid,
+                libc::P_PIDFD,
+                pidfd,
+                &mut info,
+                libc::WSTOPPED | libc::WCONTINUED | libc::WNOHANG,
+                std::ptr::null_mut::<libc::rusage>(),
+            )
+        };
+        let error = std::io::Error::last_os_error();
+        if done.load(Ordering::SeqCst) == round {
+            inside += 1;
+        }
+        assert_eq!(
+            waited, 0,
+            "round {round}: the wait resolved its descriptor after entry, where another thread \
+             had replaced it: {error}"
+        );
+        assert_eq!(
+            unsafe { info.si_pid() },
+            0,
+            "round {round}: a running child has no stop or continue to report"
+        );
+        while done.load(Ordering::SeqCst) != round {
+            unsafe { libc::sched_yield() };
+        }
+        assert_eq!(unsafe { libc::close(pidfd) }, 0);
+    }
+    go.store(-1, Ordering::SeqCst);
+    helper.join().expect("helper thread");
+    assert!(
+        inside > 0,
+        "no replacement landed inside a wait in {ROUNDS} rounds, so nothing was checked"
+    );
+    // Release the child and reap it.
+    let byte = 1_u8;
+    assert_eq!(
+        unsafe { libc::write(pipe[1], (&byte as *const u8).cast(), 1) },
+        1
+    );
+    unsafe { libc::close(pipe[1]) };
+    let mut status = 0;
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 42);
+    unsafe {
+        libc::close(spare[0]);
+        libc::close(spare[1]);
+    }
+}
+
+#[test]
+fn waitid_blocking_through_a_tracked_clone_pidfd_reaps_its_child() {
+    det_test_fn_sequential_without_pmu(|| {
+        // A CLONE_PIDFD child that shares neither the caller's memory nor its
+        // descriptor table: Detcore tracks its pidfd with the child's
+        // identity (`register_clone_pidfd`), so a blocking wait through it
+        // is retained and reaps the child, where an untracked pidfd's
+        // blocking wait is refused.
+        let mut pidfd: libc::c_int = -1;
+        let child = unsafe {
+            libc::syscall(
+                libc::SYS_clone,
+                (libc::CLONE_PIDFD | libc::SIGCHLD) as libc::c_ulong,
+                0,
+                &mut pidfd as *mut libc::c_int,
+                0,
+                0,
+            )
+        };
+        assert!(child >= 0, "clone should succeed");
+        if child == 0 {
+            // A virtual-time sleep, so the parent's blocking wait parks
+            // before the exit it reports; the assertions do not depend on it.
+            let pause = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 10_000_000,
+            };
+            unsafe {
+                libc::nanosleep(&pause, std::ptr::null_mut());
+                libc::_exit(42);
+            }
+        }
+        let child = child as libc::pid_t;
+        assert!(pidfd >= 0, "CLONE_PIDFD should store a pidfd");
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let waited = unsafe {
+            libc::syscall(
+                libc::SYS_waitid,
+                libc::P_PIDFD,
+                pidfd,
+                &mut info,
+                libc::WEXITED,
+                std::ptr::null_mut::<libc::rusage>(),
+            )
+        };
+        assert_eq!(
+            waited,
+            0,
+            "a blocking wait through the tracked clone pidfd failed: {}",
+            std::io::Error::last_os_error()
+        );
+        assert_eq!(unsafe { info.si_pid() }, child);
+        assert_eq!(info.si_code, libc::CLD_EXITED);
+        assert_eq!(unsafe { info.si_status() }, 42);
+        assert_eq!(unsafe { libc::close(pidfd) }, 0);
     });
 }
 
@@ -1787,7 +2303,7 @@ fn bound_port_survives_closing_dup_alias() {
 
 #[test]
 fn unix_autobind_names_are_deterministic() {
-    det_test_fn_sequential_without_pmu(|| {
+    det_test_fn_sequential_without_pmu_expecting(&["dgram=", "stream=", "seqpacket="], || {
         let mut open_fds = Vec::new();
         let mut names = Vec::new();
         for (socket_type, label) in [
@@ -1840,7 +2356,7 @@ fn unix_autobind_names_are_deterministic() {
                 name.iter()
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
             );
-            println!("{label}={}", String::from_utf8(name).unwrap());
+            emit_line(format!("{label}={}", String::from_utf8(name).unwrap()));
             open_fds.push(fd);
             names.push(observed.sun_path[1..6].to_vec());
         }
@@ -1860,7 +2376,7 @@ fn unix_autobind_names_are_deterministic() {
 
 #[test]
 fn netlink_autobind_port_ids_are_deterministic() {
-    det_test_fn_sequential_without_pmu(|| {
+    det_test_fn_sequential_without_pmu_expecting(&["route=", "usersock=", "generic="], || {
         fn bind_netlink(protocol: libc::c_int) -> (libc::c_int, u32) {
             let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW, protocol) };
             assert!(fd >= 0, "Netlink socket creation failed for {protocol}");
@@ -1910,7 +2426,7 @@ fn netlink_autobind_port_ids_are_deterministic() {
             let (first_fd, first_port_id) = bind_netlink(protocol);
             let (second_fd, second_port_id) = bind_netlink(protocol);
             assert_ne!(first_port_id, second_port_id);
-            println!("{label}={first_port_id},{second_port_id}");
+            emit_line(format!("{label}={first_port_id},{second_port_id}"));
             assert_eq!(unsafe { libc::close(first_fd) }, 0);
             assert_eq!(unsafe { libc::close(second_fd) }, 0);
         }
@@ -2013,11 +2529,11 @@ fn host_held_port_changes_the_guest_visible_port() {
             let listener =
                 std::net::TcpListener::bind((std::net::Ipv4Addr::new(127, 0, 0, 42), 0)).unwrap();
             let port = listener.local_addr().unwrap().port();
-            println!("guest port: {port}");
+            emit_line(format!("guest port: {port}"));
             assert_eq!(port, 32768);
         },
         config,
-        detcore_testutils::expect_success,
+        expect_guest_lines(&["guest port: "]),
     );
 }
 
@@ -2064,11 +2580,11 @@ fn netlink_autobind_succeeds_when_the_deterministic_id_is_taken() {
                     std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
                 )
             };
-            println!("guest autobind: {bound}");
+            emit_line(format!("guest autobind: {bound}"));
             assert_eq!(bound, 0, "netlink autobind failed");
         },
         config,
-        detcore_testutils::expect_success,
+        expect_guest_lines(&["guest autobind: "]),
     );
 }
 
@@ -2081,7 +2597,7 @@ fn netlink_autobind_succeeds_when_the_deterministic_id_is_taken() {
 /// (https://github.com/rrnewton/hermit/issues/3917).
 #[test]
 fn a_futex_wake_reaches_the_longest_waiter_while_another_waits_again() {
-    det_test_fn_sequential_without_pmu(|| {
+    det_test_fn_sequential_without_pmu_expecting(&["wakes "], || {
         use std::sync::atomic::AtomicU32;
         static WORD: AtomicU32 = AtomicU32::new(0);
         static A_READY: AtomicU32 = AtomicU32::new(0);
@@ -2136,10 +2652,10 @@ fn a_futex_wake_reaches_the_longest_waiter_while_another_waits_again() {
             yield_turns(3);
         }
         let a_woken = A_WOKEN.load(Ordering::SeqCst);
-        println!(
+        emit_line(format!(
             "wakes {wakes}, A woken {a_woken}, B woken {}",
             B_WAKES.load(Ordering::SeqCst)
-        );
+        ));
         DONE.store(1, Ordering::SeqCst);
         assert_eq!(futex(libc::FUTEX_WAKE, u32::MAX >> 1), 1);
         a.join().unwrap();
@@ -2395,13 +2911,18 @@ fn futex_wait_bitset_timeout_is_absolute_and_removes_waiter() {
 // have panicked reading the clock.
 #[test]
 fn getrandom_intercepted() {
-    det_test_fn_without_pmu(|| {
+    let lines = &[
+        "SYS_getrandom 1st result: ",
+        "/dev/urandom result: ",
+        "/dev/random result: ",
+    ];
+    det_test_fn_without_pmu_expecting(lines, || {
         let mut got: u64 = 0;
         assert_eq!(
             unsafe { libc::syscall(libc::SYS_getrandom, &mut got as *const u64 as u64, 8, 0) },
             8
         );
-        println!("SYS_getrandom 1st result: {}", got);
+        emit_line(format!("SYS_getrandom 1st result: {}", got));
 
         let dev_urandom = b"/dev/urandom\0";
         let fd = unsafe { libc::open(dev_urandom[..].as_ptr() as *const _, libc::O_RDONLY, 0o644) };
@@ -2411,7 +2932,7 @@ fn getrandom_intercepted() {
             unsafe { libc::syscall(libc::SYS_read, fd, &mut got as *const u64 as u64, 8) },
             8
         );
-        println!("/dev/urandom result: {}", got);
+        emit_line(format!("/dev/urandom result: {}", got));
         assert!(unistd::close(fd).is_ok());
 
         let dev_random = b"/dev/random\0";
@@ -2422,7 +2943,7 @@ fn getrandom_intercepted() {
             unsafe { libc::syscall(libc::SYS_read, fd, &mut got as *const u64 as u64, 8) },
             8
         );
-        println!("/dev/random result: {}", got);
+        emit_line(format!("/dev/random result: {}", got));
         assert!(unistd::close(fd).is_ok());
     })
 }

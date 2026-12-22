@@ -7,7 +7,7 @@
  */
 
 //! Launch preflight for the host tools that selected host nodes need
-//! (dh-63c2n3, option C).
+//! (option C of its design).
 //!
 //! It runs inside the validation unit, after plan and cache returns and before
 //! any graph execution, where it sees the exact selection (focused, `--only`,
@@ -1307,7 +1307,7 @@ mod tests {
         }
     }
 
-    /// dh-63c2n3 v5: when the preflight cannot plan the selection, here a host
+    /// The preflight's v5: when the preflight cannot plan the selection, here a host
     /// build whose population it cannot account, the refusal says so and names
     /// no missing tool. v4 headed it "1 tool(s) a selected host node needs are
     /// missing".

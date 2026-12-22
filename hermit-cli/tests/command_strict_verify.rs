@@ -184,9 +184,9 @@ fn strict_verify_output(
         (output, ())
     });
     // A refusal Hermit classifies and caches as a host fact in the
-    // shared dh-38lkn5 class (decided by is_host_fact_reason,
-    // reused lines included) becomes the same counted skip as the
-    // other v3 cases; every other reused refusal (calibration,
+    // shared dh-38lkn5 class (decided by is_host_fact_reason)
+    // becomes the same counted skip as the other v3 cases; every
+    // other refusal (calibration,
     // deadlines) still returns here and fails the caller's checks.
     if let Some(bead) = v3_bead {
         hermit_test::abort_on_host_fact_v3_refusal_with_bead(

@@ -119,7 +119,7 @@ mod tests {
     /// 53 appends `RecordExecStrings` and `ProcessExecStrings` (package K item
     /// 2b slice 2b-3; 42 on its old base, then 43, 47 and 49 at its rebases onto
     /// 2b-1, 51 on S2b's unlanded head, 52 at its rebase onto main's 51, and
-    /// mechanically 53 at its rebase onto main's 52) and is the current revision.
+    /// mechanically 53 at its rebase onto main's 52).
     /// The table below records the landed history; the reservation list
     /// is unchanged.
     const RESERVED_GLOBAL_RPC_REVISIONS: &[u32] = &[33, 34, 35, 36, 37, 38, 39, 42, 43, 44];
@@ -490,6 +490,105 @@ mod tests {
         // 80 for it in landing order; after(65) at this base, digest computed at
         // this head.
         (66, "ad0d553ff9158ff6", "878bf500cb907b38"),
+        // Adds `TaskStatFacts::start`, a task's recorded start, to the reply
+        // `GlobalResponse::TaskStatFacts` carries, and brings `TaskStatFacts`
+        // into the digest (domain 11, `TASK_STAT_FACTS_WIRE`), as 55 brought
+        // `Resources`'s types: the field changed the reply's layout with the
+        // digest unchanged. The same revision covers the positional fields
+        // this change adds to the two open file models 64 brought into the
+        // digest: `ProcfsFile` (domain 13), which `ExecFdState` carries,
+        // gains the thread and the process its open bound
+        // (`bound_thread_task`, `bound_opener_process`, an `OpenerTask`), and
+        // `OpenFileDescription` (domain 14), which the shared open-file model
+        // encodes, gains the task a selector directory named
+        // (`procfs_selector_task`, a `SelectorTask`). The fields are digested,
+        // and so are the two task records they hold, which procfs.rs defines:
+        // `OpenerTask` and `SelectorTask` join domain 13 (`PROCFS_FILE_WIRE`).
+        // 65 on its own base, renumbered to 67 over main's 65 and 66;
+        // digest computed at this head with the revision test's own rule.
+        (67, "59db234b24f6a62c", "878bf500cb907b38"),
+        // Adds `ProcfsFile::id_map_cursor` and `ProcfsFile::sequence_refusal`:
+        // a process's `uid_map` or `gid_map` description's `seq_file`
+        // iterator, and the refusal a fork's copy of it can carry. Both are
+        // `#[serde(skip)]`, so no message's bytes change, but the `ProcfsFile`
+        // definition, which the digest reads as text (`PROCFS_FILE_WIRE`),
+        // changed, as `Resources`' did at 60. 66 on its own base, renumbered
+        // to 68 over main's 65 and 66; digest computed at this head.
+        (68, "c53fb2c1ee72b6d4", "878bf500cb907b38"),
+        // Widens `GlobalRequest::SetFileTimes` to carry a file's atime beside
+        // its mtime (`FileTimeUpdate`), carries every file time on the wire
+        // as a `FileTime` (signed seconds and nanoseconds: `SetFileTimes`,
+        // `SetFileMtime`, `DeterminizeInode` and its `ObservedMtime`),
+        // inserts `RenderedFileChange::Atime` before `Mtime`, and gives
+        // `RenderedFileState` a leading atime; all are digested
+        // (`FILE_TIME_UPDATE_WIRE`, which now includes `ObservedMtime`,
+        // `RENDERED_FILE_WIRE`, and the request and response enums).
+        // 65 on its old base, 69 over this branch's 67 and 68; digest
+        // measured at this head by the revision guard. Integration
+        // re-derives the number and digest if other lanes' rows land
+        // between 66 and here.
+        (69, "e7a8bfd4b78a9094", "878bf500cb907b38"),
+        // Adds `capture_refusal` to the procfs open file model an exec carries
+        // (`PROCFS_FILE_WIRE`: `ProcfsFile`): why a capture of a `/proc/locks`
+        // description was refused for want of a rewind, which every later read
+        // through the description repeats (`Detcore::drain_procfs`). Bincode
+        // encodes it by position in `PrepareExec`, `MarkPastFirstExecve` and a
+        // `SharedOpenFile` model, so a build at 69 and this one refuse each
+        // other. 67 on its own base, renumbered to 70 over the core chain's
+        // 67 to 69 at integration; digest re-derived over the merged
+        // definitions with the revision test's own rule.
+        (70, "769d54e30c28febf", "878bf500cb907b38"),
+        // Adds `Resources.signal_wake_contract` (dh-ng607m): the typed wake
+        // contract an internal IO poll registration names beside its
+        // interrupt errno, and `SharedPendingEligible`, the claim-aware
+        // shared-pending eligibility query (63 and 64 on its own base,
+        // combined at its rebase onto Git main's 66). Renumbered at integration over the rows above; the
+        // last row's digests are re-derived over the merged definitions
+        // with the revision test's own rule.
+        (71, "61a88f3e450e72f0", "63bb035afdf8b4db"),
+        // `GlobalResponse::StartNewThread` carries the run's choice-session
+        // handle in a serde-skipped field, an in-process capability, and
+        // `GlobalRequest::ChoiceSession` asks for it (answered by
+        // `GlobalResponse::ChoiceSession`) for a thread that registers itself
+        // before its start grant. 66 on its own base, renumbered over 67;
+        // digest measured at this head.
+        (72, "21634bae3b8b967e", "63bb035afdf8b4db"),
+        // Appends `Resources::poll_has_no_descriptors`; only the Resources
+        // digest moves. 65 on its own base, renumbered over 68; digest
+        // measured at this head.
+        (73, "4d2a3854dbd4e059", "1a9342fde24de53e"),
+        // Adds `Resources::host_deadline` and `Resources::host_poll`, the host
+        // deadline and polling spec record-mode timed waiters carry on the host
+        // clock, the Expired answer, and the host deadline on the timer RPCs
+        // (`RegisterAlarm`, `RegisterPosixTimer`); digests the scheduler answers
+        // that cross the RPC (`SCHED_ANSWER_WIRE`, `SCHED_VALUE_WIRE`).
+        // after(66); digest computed at this head.
+        (74, "a51a381c599c5fc4", "5ee97f3678ed0832"),
+        // Adds `OpenFileDescription::pidfd_incarnation`, the incarnation of a
+        // pidfd's process at the pidfd's creation, to the open file
+        // description the shared open-file model encodes
+        // (`OPEN_FILE_MODEL_WIRE`). Bincode encodes it by position in a
+        // `SharedOpenFile` model, so a build with it and one without it
+        // refuse each other. No variant of the two enums changes. Written
+        // as 71 after(70); 67 in its chain, renumbered to 75 over the combined
+        // branch's 67 to 74 at integration; its digest is the one measured
+        // in its chain, since only the last row is checked against this tree.
+        (75, "c9dae72e92b160f5", "5ee97f3678ed0832"),
+        // Adds `GlobalRequest::CaptureForeignFd` and its response, a
+        // `pidfd_getfd` capture carried in memory like a held table, plus
+        // the pidfd ledger incarnation on the open file description.
+        // Written as 67 after(66) on its old base; 68 in its chain, renumbered to 76
+        // at integration, with its chain digest.
+        (76, "d3085c23dd72c602", "5ee97f3678ed0832"),
+        // Adds `proc_mem_image` (a `ProcessImageId`, now in
+        // `OPEN_FILE_MODEL_WIRE`) to the open file description the shared
+        // open-file model encodes, the image a write-served procfs `mem` file
+        // was opened by, and `GlobalRequest::ProcessImageId` and its response,
+        // the image a process runs now. Bincode encodes them by position, so a build
+        // at 76 and this one refuse each other. 67 on its own base,
+        // renumbered to 77 at integration; digest recomputed over the
+        // merged definitions by the revision test itself.
+        (77, "7da32a852d993276", "5ee97f3678ed0832"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
@@ -568,6 +667,15 @@ mod tests {
     ];
     const TASK_CPU_TIMES_WIRE: [&str; 1] = ["pub struct TaskCpuTimes {"];
 
+    /// The facts `GlobalResponse::TaskStatFacts` carries, in
+    /// procfs/task_stat.rs. Its fields cross the RPC in positional bincode
+    /// as the enums' own do, so a field added to it (as revision 67's
+    /// `start` was) changes the response's layout; brought into the digest
+    /// (domain 11) for that reason, as revision 55 brought `Resources`'s
+    /// types (https://github.com/rrnewton/hermit/issues/5338). The types it
+    /// holds from other files (`TaskComm`, `TaskCpus`) are not listed.
+    const TASK_STAT_FACTS_WIRE: [&str; 1] = ["pub struct TaskStatFacts {"];
+
     /// The payload type package K item 2b slice 2b-3 added, which
     /// `RecordExecStrings` and `ProcessExecStrings`'s response carry, in
     /// tool_global.rs.
@@ -589,16 +697,22 @@ mod tests {
 
     /// The procfs open file model, in procfs.rs, that `ExecFdState` carries
     /// across an exec (`GlobalRequest::PrepareExec` and `MarkPastFirstExecve`,
-    /// through `ExecMapsFile` and `ExecProcfsRecord`), and the fdinfo binding
-    /// types its fields hold (`FdinfoOwner`, `FdinfoTable`). Bincode encodes
-    /// its serialized fields by position, so a field added, removed,
-    /// reordered or retyped changes every such message, `#[serde(default)]`
-    /// or not; a `#[serde(skip)]` field does not encode at all. Types it
-    /// carries from elsewhere are not listed (minibeads dh-uxyyj).
-    const PROCFS_FILE_WIRE: [&str; 3] = [
+    /// through `ExecMapsFile` and `ExecProcfsRecord`), the fdinfo binding
+    /// types its fields hold (`FdinfoOwner`, `FdinfoTable`), and the task
+    /// records procfs.rs defines that its fields and the open file
+    /// description's hold (`OpenerTask` in `bound_opener_process`;
+    /// `SelectorTask`, which holds an `OpenerTask`, in
+    /// `procfs_selector_task`). Bincode encodes its serialized fields by
+    /// position, so a field added, removed, reordered or retyped changes every
+    /// such message, `#[serde(default)]` or not; a `#[serde(skip)]` field does
+    /// not encode at all. Types it carries from elsewhere are not listed
+    /// (minibeads dh-uxyyj).
+    const PROCFS_FILE_WIRE: [&str; 5] = [
         "pub(crate) struct ProcfsFile {",
         "pub(crate) enum FdinfoOwner {",
         "pub(crate) struct FdinfoTable {",
+        "pub(crate) struct OpenerTask {",
+        "pub(crate) struct SelectorTask {",
     ];
 
     /// The open file description, in fd.rs, that the shared open-file model
@@ -606,11 +720,46 @@ mod tests {
     /// carries between peers as bytes, which the enums' own digest therefore
     /// cannot see. It holds a `ProcfsFile` and, among others, the
     /// `procfs_selector_opener` this revision adds.
-    const OPEN_FILE_MODEL_WIRE: [&str; 1] = ["struct OpenFileDescription {"];
+    const OPEN_FILE_MODEL_WIRE: [&str; 2] = [
+        "struct OpenFileDescription {",
+        "pub struct ProcessImageId {",
+    ];
 
     /// The pseudoterminal reader-lock payload `GlobalRequest::PtyReader`
     /// carries, in tool_global.rs (revision 66).
     const PTY_READER_WIRE: [&str; 2] = ["pub enum PtyReaderKey {", "pub enum PtyReaderControl {"];
+    /// The scheduler's answers that cross the RPC inside the digested
+    /// messages without being digested before: `ResumeStatus` (in
+    /// `GlobalResponse::RequestResources`) and `FutexAction` (in the futex
+    /// requests), in tool_global.rs, and `SchedValue`, in scheduler.rs. The
+    /// record-mode host-clock waits change them, and a change to them would
+    /// otherwise leave the fingerprint as it was.
+    const SCHED_ANSWER_WIRE: [&str; 2] = ["pub enum ResumeStatus {", "pub enum FutexAction {"];
+    const SCHED_VALUE_WIRE: [&str; 1] = ["pub enum SchedValue {"];
+
+    /// The file-time types in tool_global.rs that the global RPC carries:
+    /// the update `GlobalRequest::SetFileTimes` carries for each of atime and
+    /// mtime, an explicit time or the virtual now (revision 69); `FileTime`,
+    /// the file time an explicit update, `SetFileMtime` and `DeterminizeInode`
+    /// carry; and `ObservedMtime`, the host mtime observation
+    /// `GlobalRequest::DeterminizeInode` carries, whose variants are encoded
+    /// by position and whose `Canonical` payload is a `FileTime`.
+    const FILE_TIME_UPDATE_WIRE: [&str; 3] = [
+        "pub enum FileTimeUpdate {",
+        "pub struct FileTime {",
+        "pub enum ObservedMtime {",
+    ];
+
+    /// The rendered-file types procfs/listing.rs defines that the global RPC
+    /// carries (revision 69): `RenderedFileChange`, in
+    /// `GlobalRequest::RenderedFileState`, whose `Atime` variant comes before
+    /// `Mtime` and so moves the bincode index of the variants after it, and
+    /// `RenderedFileState`, in `GlobalResponse::RenderedFileState`, which
+    /// gains a leading atime.
+    const RENDERED_FILE_WIRE: [&str; 2] = [
+        "pub enum RenderedFileChange {",
+        "pub struct RenderedFileState {",
+    ];
 
     /// The lines of code of the item `source` declares, unindented, on the
     /// line `header`: the attributes just above it (its derives and serde
@@ -659,8 +808,11 @@ mod tests {
     /// `source` and `task_stat`, of 2b-3's in `source`, of the SIGALRM
     /// control in `source` (`SIGALRM_CONTROL_WIRE`), of the lock types in
     /// procfs/locks.rs (`PROCFS_LOCKS_WIRE`), of the procfs open file model
-    /// in procfs.rs (`PROCFS_FILE_WIRE`), and of the open file description
-    /// the shared open-file model encodes, in fd.rs (`OPEN_FILE_MODEL_WIRE`):
+    /// in procfs.rs (`PROCFS_FILE_WIRE`), of the open file description the
+    /// shared open-file model encodes, in fd.rs (`OPEN_FILE_MODEL_WIRE`),
+    /// the task-stat facts in `task_stat` (`TASK_STAT_FACTS_WIRE`), the
+    /// file-time types in `source` (`FILE_TIME_UPDATE_WIRE`), and the
+    /// rendered-file types in procfs/listing.rs (`RENDERED_FILE_WIRE`):
     /// their variants, fields, payload types, order and attributes, not
     /// their documentation.
     fn definition_digest(
@@ -670,6 +822,7 @@ mod tests {
         replayer: &str,
         host_input: &str,
         task_stat: &str,
+        scheduler: &str,
     ) -> String {
         let request = definition(source, "pub enum GlobalRequest {").join("\n");
         let response = definition(source, "pub enum GlobalResponse {").join("\n");
@@ -696,6 +849,14 @@ mod tests {
         let procfs_file = wire_items(include_str!("procfs.rs"), &PROCFS_FILE_WIRE);
         let open_file_model = wire_items(include_str!("fd.rs"), &OPEN_FILE_MODEL_WIRE);
         let pty_reader = wire_items(source, &PTY_READER_WIRE);
+        let task_stat_facts = wire_items(task_stat, &TASK_STAT_FACTS_WIRE);
+        let file_time_update = wire_items(source, &FILE_TIME_UPDATE_WIRE);
+        let rendered_file = wire_items(include_str!("procfs/listing.rs"), &RENDERED_FILE_WIRE);
+        let sched_answers = [
+            wire_items(source, &SCHED_ANSWER_WIRE),
+            wire_items(scheduler, &SCHED_VALUE_WIRE),
+        ]
+        .join("\n");
         fnv_domains(&[
             (0, request.as_bytes()),
             (1, response.as_bytes()),
@@ -706,10 +867,14 @@ mod tests {
             (7, procfs.as_bytes()),
             (8, exec_strings.as_bytes()),
             (10, sigalrm_control.as_bytes()),
+            (18, sched_answers.as_bytes()),
             (12, procfs_locks.as_bytes()),
             (13, procfs_file.as_bytes()),
             (14, open_file_model.as_bytes()),
             (15, pty_reader.as_bytes()),
+            (11, task_stat_facts.as_bytes()),
+            (16, file_time_update.as_bytes()),
+            (17, rendered_file.as_bytes()),
         ])
     }
 
@@ -723,7 +888,7 @@ mod tests {
     /// (https://github.com/rrnewton/hermit/issues/5338). Types defined in
     /// other files that `ResourceID` carries are not listed; covering every
     /// payload's layout mechanically is minibeads dh-uxyyj.
-    const RESOURCES_NESTED_WIRE: [&str; 7] = [
+    const RESOURCES_NESTED_WIRE: [&str; 8] = [
         "pub enum ResourceID {",
         "pub enum Device {",
         "pub struct ExternalOpId {",
@@ -731,6 +896,7 @@ mod tests {
         "pub enum Permission {",
         "pub(crate) enum SigalrmSleepDisposition {",
         "pub(crate) struct InGuestSleepSigalrm {",
+        "pub(crate) enum SignalWakeContract {",
     ];
 
     /// A digest of `Resources` in `source` (resources.rs) and of the types
@@ -754,7 +920,10 @@ mod tests {
         let replayer = include_str!("scheduler/replayer.rs");
         let host_input = detcore_model::HOST_INPUT_RS_SOURCE;
         let task_stat = include_str!("procfs/task_stat.rs");
-        let digest = definition_digest(source, payload, schedule, replayer, host_input, task_stat);
+        let scheduler = include_str!("scheduler.rs");
+        let digest = definition_digest(
+            source, payload, schedule, replayer, host_input, task_stat, scheduler,
+        );
         let resources = include_str!("resources.rs");
         let resources_digest = resources_definition_digest(resources);
         let revision = crate::tool_global::GLOBAL_RPC_REVISION;
@@ -802,7 +971,8 @@ mod tests {
                 schedule,
                 replayer,
                 host_input,
-                task_stat
+                task_stat,
+                scheduler
             ),
             digest
         );
@@ -812,7 +982,9 @@ mod tests {
             1,
         );
         assert_ne!(
-            definition_digest(&added, payload, schedule, replayer, host_input, task_stat),
+            definition_digest(
+                &added, payload, schedule, replayer, host_input, task_stat, scheduler
+            ),
             digest
         );
         // Retype GlobalRequest's VirtualInotifyCookies wherever it sits: later
@@ -824,7 +996,48 @@ mod tests {
         );
         assert_ne!(retyped, source);
         assert_ne!(
-            definition_digest(&retyped, payload, schedule, replayer, host_input, task_stat),
+            definition_digest(
+                &retyped, payload, schedule, replayer, host_input, task_stat, scheduler
+            ),
+            digest
+        );
+        // `ObservedMtime` crosses the wire inside `DeterminizeInode`, by
+        // variant position: swapping two of its variants leaves every caller
+        // compiling but turns one peer's `Unobserved` into the other's
+        // `HostSpecific`, so the swap changes the digest, and so does
+        // retyping its `Canonical` payload.
+        let swapped = source.replacen(
+            "    Unobserved,\n    \
+             /// A stat observed a host mtime that is a real timestamp.\n    \
+             HostSpecific,\n",
+            "    HostSpecific,\n    \
+             /// A stat observed a host mtime that is a real timestamp.\n    \
+             Unobserved,\n",
+            1,
+        );
+        assert_ne!(swapped, source);
+        assert_ne!(
+            definition_digest(
+                &swapped, payload, schedule, replayer, host_input, task_stat, scheduler
+            ),
+            digest
+        );
+        let canonical_retyped = source.replacen(
+            "    Canonical(FileTime),\n",
+            "    Canonical(LogicalTime),\n",
+            1,
+        );
+        assert_ne!(canonical_retyped, source);
+        assert_ne!(
+            definition_digest(
+                &canonical_retyped,
+                payload,
+                schedule,
+                replayer,
+                host_input,
+                task_stat,
+                scheduler
+            ),
             digest
         );
         // A field added to a payload type changes it too, as this change's
@@ -837,7 +1050,9 @@ mod tests {
         );
         assert_ne!(grown, payload);
         assert_ne!(
-            definition_digest(source, &grown, schedule, replayer, host_input, task_stat),
+            definition_digest(
+                source, &grown, schedule, replayer, host_input, task_stat, scheduler
+            ),
             digest
         );
         let documented = payload.replacen(
@@ -853,7 +1068,8 @@ mod tests {
                 schedule,
                 replayer,
                 host_input,
-                task_stat
+                task_stat,
+                scheduler
             ),
             digest
         );
@@ -924,7 +1140,9 @@ mod tests {
         );
         assert_ne!(grown, schedule);
         assert_ne!(
-            definition_digest(source, payload, &grown, replayer, host_input, task_stat),
+            definition_digest(
+                source, payload, &grown, replayer, host_input, task_stat, scheduler
+            ),
             digest
         );
         let carried = schedule.replacen(
@@ -934,7 +1152,9 @@ mod tests {
         );
         assert_ne!(carried, schedule);
         assert_ne!(
-            definition_digest(source, payload, &carried, replayer, host_input, task_stat),
+            definition_digest(
+                source, payload, &carried, replayer, host_input, task_stat, scheduler
+            ),
             digest
         );
         let documented = schedule.replacen(
@@ -950,7 +1170,8 @@ mod tests {
                 &documented,
                 replayer,
                 host_input,
-                task_stat
+                task_stat,
+                scheduler
             ),
             digest
         );
@@ -963,7 +1184,9 @@ mod tests {
         );
         assert_ne!(grown, replayer);
         assert_ne!(
-            definition_digest(source, payload, schedule, &grown, host_input, task_stat),
+            definition_digest(
+                source, payload, schedule, &grown, host_input, task_stat, scheduler
+            ),
             digest
         );
         let retyped = source.replacen(
@@ -973,7 +1196,9 @@ mod tests {
         );
         assert_ne!(retyped, source);
         assert_ne!(
-            definition_digest(&retyped, payload, schedule, replayer, host_input, task_stat),
+            definition_digest(
+                &retyped, payload, schedule, replayer, host_input, task_stat, scheduler
+            ),
             digest
         );
         let documented = replayer.replacen(
@@ -989,7 +1214,8 @@ mod tests {
                 schedule,
                 &documented,
                 host_input,
-                task_stat
+                task_stat,
+                scheduler
             ),
             digest
         );
@@ -1002,7 +1228,15 @@ mod tests {
         );
         assert_ne!(documented, host_input);
         assert_eq!(
-            definition_digest(source, payload, schedule, replayer, &documented, task_stat),
+            definition_digest(
+                source,
+                payload,
+                schedule,
+                replayer,
+                &documented,
+                task_stat,
+                scheduler
+            ),
             digest
         );
         let added = host_input.replacen(
@@ -1011,7 +1245,9 @@ mod tests {
             1,
         );
         assert_ne!(
-            definition_digest(source, payload, schedule, replayer, &added, task_stat),
+            definition_digest(
+                source, payload, schedule, replayer, &added, task_stat, scheduler
+            ),
             digest
         );
         let renamed = host_input.replacen(
@@ -1021,7 +1257,9 @@ mod tests {
         );
         assert_ne!(renamed, host_input);
         assert_ne!(
-            definition_digest(source, payload, schedule, replayer, &renamed, task_stat),
+            definition_digest(
+                source, payload, schedule, replayer, &renamed, task_stat, scheduler
+            ),
             digest
         );
         let rederived = host_input.replacen(
@@ -1031,7 +1269,9 @@ mod tests {
         );
         assert_ne!(rederived, host_input);
         assert_ne!(
-            definition_digest(source, payload, schedule, replayer, &rederived, task_stat),
+            definition_digest(
+                source, payload, schedule, replayer, &rederived, task_stat, scheduler
+            ),
             digest
         );
         // And 2b-1's payload types: a field added to `ThreadDeregistration` or
@@ -1043,7 +1283,9 @@ mod tests {
         );
         assert_ne!(grown, source);
         assert_ne!(
-            definition_digest(&grown, payload, schedule, replayer, host_input, task_stat),
+            definition_digest(
+                &grown, payload, schedule, replayer, host_input, task_stat, scheduler
+            ),
             digest
         );
         let grown = task_stat.replacen(
@@ -1053,7 +1295,42 @@ mod tests {
         );
         assert_ne!(grown, task_stat);
         assert_ne!(
-            definition_digest(source, payload, schedule, replayer, host_input, &grown),
+            definition_digest(
+                source, payload, schedule, replayer, host_input, &grown, scheduler
+            ),
+            digest
+        );
+        // And the task-stat facts `GlobalResponse::TaskStatFacts` carries
+        // (domain 11, since revision 67): a field added to `TaskStatFacts`,
+        // as its `start` was, changes the digest; a doc line does not.
+        let grown = task_stat.replacen(
+            "pub struct TaskStatFacts {\n",
+            "pub struct TaskStatFacts {\n    pub added: u32,\n",
+            1,
+        );
+        assert_ne!(grown, task_stat);
+        assert_ne!(
+            definition_digest(
+                source, payload, schedule, replayer, host_input, &grown, scheduler
+            ),
+            digest
+        );
+        let documented = task_stat.replacen(
+            "pub struct TaskStatFacts {\n",
+            "pub struct TaskStatFacts {\n    /// Documentation only.\n",
+            1,
+        );
+        assert_ne!(documented, task_stat);
+        assert_eq!(
+            definition_digest(
+                source,
+                payload,
+                schedule,
+                replayer,
+                host_input,
+                &documented,
+                scheduler
+            ),
             digest
         );
         let documented = source.replacen(
@@ -1069,7 +1346,8 @@ mod tests {
                 schedule,
                 replayer,
                 host_input,
-                task_stat
+                task_stat,
+                scheduler
             ),
             digest
         );
@@ -1082,13 +1360,17 @@ mod tests {
         );
         assert_ne!(grown, source);
         assert_ne!(
-            definition_digest(&grown, payload, schedule, replayer, host_input, task_stat),
+            definition_digest(
+                &grown, payload, schedule, replayer, host_input, task_stat, scheduler
+            ),
             digest
         );
         let retyped = source.replacen("    pub envp: Vec<u8>,\n", "    pub envp: String,\n", 1);
         assert_ne!(retyped, source);
         assert_ne!(
-            definition_digest(&retyped, payload, schedule, replayer, host_input, task_stat),
+            definition_digest(
+                &retyped, payload, schedule, replayer, host_input, task_stat, scheduler
+            ),
             digest
         );
         let documented = source.replacen(
@@ -1104,7 +1386,8 @@ mod tests {
                 schedule,
                 replayer,
                 host_input,
-                task_stat
+                task_stat,
+                scheduler
             ),
             digest
         );
@@ -1119,7 +1402,7 @@ mod tests {
         assert_ne!(appended, source);
         assert_ne!(
             definition_digest(
-                &appended, payload, schedule, replayer, host_input, task_stat
+                &appended, payload, schedule, replayer, host_input, task_stat, scheduler
             ),
             digest
         );
@@ -1130,7 +1413,9 @@ mod tests {
         );
         assert_ne!(retyped, source);
         assert_ne!(
-            definition_digest(&retyped, payload, schedule, replayer, host_input, task_stat),
+            definition_digest(
+                &retyped, payload, schedule, replayer, host_input, task_stat, scheduler
+            ),
             digest
         );
         let documented = source.replacen(
@@ -1146,7 +1431,8 @@ mod tests {
                 schedule,
                 replayer,
                 host_input,
-                task_stat
+                task_stat,
+                scheduler
             ),
             digest
         );
@@ -1168,7 +1454,8 @@ mod tests {
                 schedule,
                 replayer,
                 host_input,
-                task_stat
+                task_stat,
+                scheduler
             ),
             digest
         );
@@ -1181,7 +1468,8 @@ mod tests {
                 schedule,
                 replayer,
                 host_input,
-                task_stat
+                task_stat,
+                scheduler
             ),
             digest
         );
@@ -1267,6 +1555,7 @@ mod tests {
             include_str!("scheduler/replayer.rs"),
             detcore_model::HOST_INPUT_RS_SOURCE,
             include_str!("procfs/task_stat.rs"),
+            include_str!("scheduler.rs"),
         );
         assert_ne!(
             digest, row.1,

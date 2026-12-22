@@ -64,8 +64,10 @@
 //! its original deadline. Its restart after a stop would have to keep the deadline, which
 //! Detcore does not model for it, so a stop signal does not end a `nanosleep`;
 //! the stop takes effect when the sleep ends, as before. Nor does a signal that
-//! arrives once the deadline has passed: the sleep completes normally and the
-//! signal is delivered as the call returns.
+//! arrives once the sleep is over ([`Scheduler::sleep_is_over`]: on virtual
+//! time once its deadline has passed, on the host clock once its host wait has
+//! ended): the sleep completes normally and the signal is delivered as the
+//! call returns.
 
 use super::Scheduler;
 use super::kernel_signal_bit;
@@ -112,6 +114,80 @@ impl Scheduler {
             }
             _ => None,
         }
+    }
+
+    /// Whether `sleep`, the sleep `dettid`'s filed request is, is over for a
+    /// signal sent at `sent_at`: the signal then does not end it, and is
+    /// delivered as the call returns. This is the one rule for every place a
+    /// signal can end a sleep: the drain of a cross-task signal
+    /// (`drain_sleep_signals`), the scheduler's own send to a queued or a
+    /// parked sleep (`wake_signaled_guest_as`), and whether such a sleep takes
+    /// the scheduler's `SIGCHLD` (`scheduler_sigchld_ends_sleep`). A timed
+    /// signal, a timer's included, reaches them at its due time
+    /// (`signal_sent_at`).
+    ///
+    /// - A `pause` is never over.
+    /// - A sleep on the host clock (`sleeps_on_host_clock`) is over exactly
+    ///   when its host wait has ended (`host_sleep_ended`), which is when its
+    ///   admission grants it (`block_for_one_resource`). Until then it runs:
+    ///   queued before its wait is filed, or parked while its wait is filed
+    ///   and current. Neither its virtual deadline nor `sent_at` decides.
+    ///   Each is a virtual twin, taken from virtual time, which runs ahead of
+    ///   the host clock across branchy work and behind it across work that
+    ///   blocks on the host, so the twins need not follow the host order of
+    ///   the sleep's end and the signal. Record ends the wait at the pass
+    ///   whose host read found it due; replay files the same wait with no
+    ///   host deadline and ends it only at its logged line, so record and
+    ///   replay decide alike.
+    /// - A sleep on virtual time is over once its deadline is at or before
+    ///   `sent_at`: it completes at its timed pop, or at its admission if it
+    ///   never blocked.
+    ///
+    /// Either way an over sleep returns 0, as Linux's `do_nanosleep` does
+    /// once its timer has fired (`if (!t->task) return 0`).
+    pub(super) fn sleep_is_over(
+        &self,
+        dettid: DetTid,
+        sleep: SignalSleep,
+        sent_at: LogicalTime,
+    ) -> bool {
+        let SignalSleep::Nanosleep { deadline } = sleep else {
+            return false;
+        };
+        let on_host_clock = self.request_satisfies(dettid, |request| {
+            request.resources.keys().any(|resource| {
+                matches!(resource, ResourceID::SleepUntil(target)
+                    if self.sleeps_on_host_clock(*target, request.host_deadline))
+            })
+        });
+        if on_host_clock {
+            self.host_sleep_ended(dettid, deadline)
+        } else {
+            deadline <= sent_at
+        }
+    }
+
+    /// Whether a sleep until virtual `target` whose request carries
+    /// `host_deadline` lasts on the host clock: a finite sleep with a host
+    /// deadline, under `hermit record` with real time or its replay. Its wait
+    /// is filed on the host clock (`file_host_wait`), whatever virtual time
+    /// says, and it is over only once that wait has ended
+    /// (`host_sleep_ended`).
+    pub(super) fn sleeps_on_host_clock(
+        &self,
+        target: LogicalTime,
+        host_deadline: Option<u64>,
+    ) -> bool {
+        (self.host_clock_record || self.host_clock_replay)
+            && host_deadline.is_some()
+            && !target.is_indefinite()
+    }
+
+    /// Whether `dettid`'s host-clock sleep until virtual `target` has ended:
+    /// its host wait was taken and ended (`end_host_wait`), in record at the
+    /// pass whose host read found it due, in replay at its logged line.
+    pub(super) fn host_sleep_ended(&self, dettid: DetTid, target: LogicalTime) -> bool {
+        self.host_waits_ended.get(&dettid) == Some(&target)
     }
 
     /// When the signal being sent now was sent: a timed signal's own due time
@@ -301,12 +377,12 @@ impl Scheduler {
         sleep: SignalSleep,
         mut signals: Vec<SigWrapper>,
     ) {
-        if let SignalSleep::Nanosleep { deadline } = sleep
-            && deadline <= self.committed_time
-        {
-            // The deadline has passed: the sleep completes at its timed pop, or
-            // at its admission if it never blocked, and the signal is delivered
-            // as the call returns, as Linux does after the timer has fired.
+        if self.sleep_is_over(dettid, sleep, self.committed_time) {
+            // The sleep completes at its timed pop, or at its admission, and
+            // the signal is delivered as the call returns, as Linux does after
+            // the timer has fired. Dropped from this batch, it stays pending in
+            // the kernel. A sleep still running, on the host clock whatever
+            // virtual time says, is decided below.
             return;
         }
         let interrupting = match self.sleep_interrupting_signals(dettid, sleep) {

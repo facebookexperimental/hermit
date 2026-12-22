@@ -680,3 +680,24 @@ buck_filegroup(
     },
     visibility = ["//hermetic_infra/hermit/fb-only/contract_checks:"],
 )
+
+# The root package's Rust sources and Cargo manifests, and the files
+# ci/rustfmt-exclusions.txt names as pinning its entries' sha256, at their
+# paths, for the pinned-rustfmt contract test
+# (fb-only/contract_checks:check-rustfmt-roots-gate), which assembles its tree
+# from every Hermit package's :rustfmt-sources. The check refuses, by name, an
+# exclusion whose pinning file this tree lacks. The formatting configuration
+# is not here: the gate takes it from tools/rust/ossconfigs/rustfmt.toml, the
+# file the export publishes as the open-source tree's rustfmt.toml.
+buck_filegroup(
+    name = "rustfmt-sources",
+    srcs = glob([
+        "**/*.rs",
+        "**/Cargo.toml",
+    ])
+    + [
+        "hermit-install/private-static/owned/prepare.py",
+        "hermit-install/private-static/owned/source-files.json",
+    ],
+    visibility = ["//hermetic_infra/hermit/fb-only/contract_checks:"],
+)

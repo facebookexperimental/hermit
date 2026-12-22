@@ -42,6 +42,10 @@
 
 #[path = "common/hermit_binary.rs"]
 mod hermit_test;
+// Only `deny_writable_mounts` is used here.
+#[allow(dead_code)]
+#[path = "common/readonly_proc.rs"]
+mod readonly_proc;
 
 use std::fs;
 use std::path::Path;
@@ -234,8 +238,39 @@ fn no_host_core_dumps(command: &mut Command) {
     }
 }
 
+/// The `/proc` a test's Hermit run gets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProcShape {
+    /// The host's: a fresh writable procfs where the host allows one.
+    Host,
+    /// The read-only fallback, the shape of a host whose visible procfs is
+    /// read-only: every writable mount request is refused
+    /// (`readonly_proc::deny_writable_mounts`), so Hermit mounts `/proc`
+    /// read-only.
+    ReadOnly,
+}
+
 /// Compiles and runs one rr test program under Hermit, asserting `expected_exit`.
 fn run_rr_test(basename: &str, expected_exit: i32, args: &[&str], success_marker: Option<&str>) {
+    run_rr_test_on(
+        basename,
+        expected_exit,
+        args,
+        success_marker,
+        ProcShape::Host,
+    );
+}
+
+/// [`run_rr_test`] with the `/proc` shape given.
+fn run_rr_test_on(
+    basename: &str,
+    expected_exit: i32,
+    args: &[&str],
+    success_marker: Option<&str>,
+    shape: ProcShape,
+) {
+    use std::os::unix::process::CommandExt as _;
+
     let binary = compile_test(basename);
 
     let _guard = hermit_run_lock();
@@ -250,18 +285,29 @@ fn run_rr_test(basename: &str, expected_exit: i32, args: &[&str], success_marker
         // Bound every test even if Hermit or a tracee ignores timeout's initial SIGTERM.
         let mut command = Command::new("timeout");
         no_host_core_dumps(&mut command);
+        if shape == ProcShape::ReadOnly {
+            // SAFETY: the filter is installed in the child before exec with
+            // async-signal-safe calls only, and timeout, Hermit and the guest
+            // inherit it; the test process is untouched.
+            unsafe {
+                command.pre_exec(readonly_proc::deny_writable_mounts);
+            }
+        }
         command
             .current_dir(scratch.path())
             .args(["--kill-after", RR_TEST_KILL_AFTER, RR_TEST_TIMEOUT])
-            .arg(env!("CARGO_BIN_EXE_hermit"))
-            .args([
-                "run",
-                "--base-env=minimal",
-                "--max-timeslice=80000000",
-                "--",
-            ])
-            .arg(&binary)
-            .args(args);
+            .arg(env!("CARGO_BIN_EXE_hermit"));
+        if shape == ProcShape::ReadOnly {
+            // The mount filter is inherited, which Hermit refuses by default.
+            command.arg("--unsafe-ignore-host-seccomp");
+        }
+        command.args(["run", "--base-env=minimal", "--max-timeslice=80000000"]);
+        if shape == ProcShape::ReadOnly {
+            // Local networking would need a flags-zero sysfs mount, which the
+            // filter refuses.
+            command.arg("--network=host");
+        }
+        command.arg("--").arg(&binary).args(args);
         let rendered = format!("{command:?}");
         let output = command
             .output()
@@ -282,6 +328,16 @@ fn run_rr_test(basename: &str, expected_exit: i32, args: &[&str], success_marker
             stdout.lines().any(|line| line == marker),
             "rr test {basename} did not print success marker {marker:?}: {rendered}\nstdout:\n{stdout}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stderr),
+        );
+    }
+    if shape == ProcShape::ReadOnly {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr
+                .matches(hermit::proc_mount::READONLY_WARNING.trim())
+                .count(),
+            1,
+            "rr test {basename} must run on the read-only /proc fallback: {rendered}\nstderr:\n{stderr}",
         );
     }
     scratch
@@ -723,6 +779,26 @@ rr_test!(rr_symlink, "symlink", 0, &[]);
 rr_test!(rr_sync, "sync", 0, &[]);
 rr_test!(rr_sync_file_range, "sync_file_range", 0, &[]);
 rr_test!(rr_syscall_bp, "syscall_bp", 0, &[]);
+
+/// rr's syscall_bp on the read-only /proc fallback, the shape of the hosts
+/// where it first failed. It opens /proc/self/mem read-write and writes a
+/// breakpoint byte at rr's page, which a process outside rr does not have, so
+/// Linux answers EIO and the program says it is not running under rr. Hermit
+/// must serve the open and give that answer, without making /proc writable.
+#[test]
+fn rr_syscall_bp_on_a_readonly_proc() {
+    if let Some(reason) = readonly_proc::proc_mem_writes_unforced() {
+        hermit_test::test_skip::record_test_skip("rr_syscall_bp_on_a_readonly_proc", &reason);
+        return;
+    }
+    run_rr_test_on(
+        "syscall_bp",
+        0,
+        &[],
+        Some("Not running under rr"),
+        ProcShape::ReadOnly,
+    );
+}
 rr_test!(
     rr_syscall_in_writable_mem,
     "syscall_in_writable_mem",

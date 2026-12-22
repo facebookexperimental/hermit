@@ -17,7 +17,7 @@ use reverie::syscalls::MemoryAccess;
 use tracing::warn;
 
 use crate::Detcore;
-use crate::RecordOrReplay;
+use crate::run_mode::RunMode;
 
 // Added in Linux 6.13 and not yet exposed by the pinned libc crate.
 const MADV_GUARD_INSTALL: i32 = 102;
@@ -150,7 +150,7 @@ fn validate_common_args(call: syscalls::Madvise) -> Result<(), Error> {
     Ok(())
 }
 
-impl<T: RecordOrReplay> Detcore<T> {
+impl<T: RunMode> Detcore<T> {
     /// Apply a deterministic policy to madvise(2).
     ///
     /// Hints and advice with guest-visible semantics are forwarded to the
@@ -545,7 +545,7 @@ impl BrkMappingCheck {
     }
 }
 
-impl<T: RecordOrReplay> Detcore<T> {
+impl<T: RunMode> Detcore<T> {
     /// `brk(addr)` in a run that declares a launcher
     /// (`Detcore::declares_launcher`), where the kernel's program break is the
     /// launcher's: answered from Detcore's model of the guest's break
@@ -1098,10 +1098,11 @@ VmFlags: rd wr mr mw me gd ac
                         false,
                     ),
                 ] {
-                    let mut tool = crate::syscall_hot_path_tests::detcore::<NoopTool>();
+                    let mut tool =
+                        crate::syscall_hot_path_tests::detcore::<crate::SeededMode<NoopTool>>();
                     tool.cfg.recordreplay_modes = false;
                     tool.cfg.backend = backend;
-                    let mut guest = InjectGuest::<NoopTool>::new(reply);
+                    let mut guest = InjectGuest::<crate::SeededMode>::new(reply);
                     if map {
                         guest = guest.with_memory_map(stack_window());
                     }
@@ -1140,7 +1141,7 @@ VmFlags: rd wr mr mw me gd ac
     fn the_native_exec_backend_never_renders_address_space_files() {
         use crate::record_or_replay::NoopTool;
 
-        let mut tool = crate::syscall_hot_path_tests::detcore::<NoopTool>();
+        let mut tool = crate::syscall_hot_path_tests::detcore::<crate::SeededMode<NoopTool>>();
         tool.cfg.backend = reverie::BackendCapabilities::LITEINST_IN_GUEST;
         assert!(!tool.renders_address_space_files());
         tool.cfg.backend = reverie::BackendCapabilities::KVM;
@@ -1178,10 +1179,11 @@ VmFlags: rd wr mr mw me gd ac
                 (Some(stack_window()), None, false),
             ] {
                 let what = format!("map given {} answer {answer:?}", map.is_some());
-                let mut tool = crate::syscall_hot_path_tests::detcore::<NoopTool>();
+                let mut tool =
+                    crate::syscall_hot_path_tests::detcore::<crate::SeededMode<NoopTool>>();
                 tool.cfg.recordreplay_modes = false;
                 tool.cfg.backend = reverie::BackendCapabilities::KVM;
-                let mut guest = InjectGuest::<NoopTool>::new(Ok(0));
+                let mut guest = InjectGuest::<crate::SeededMode>::new(Ok(0));
                 let map_given = map.is_some();
                 if let Some(map) = map {
                     guest = guest.with_memory_map(map);
@@ -1234,10 +1236,11 @@ VmFlags: rd wr mr mw me gd ac
             ] {
                 for lock in [false, true] {
                     let what = format!("answer {answer:?} lock {lock}");
-                    let mut tool = crate::syscall_hot_path_tests::detcore::<NoopTool>();
+                    let mut tool =
+                        crate::syscall_hot_path_tests::detcore::<crate::SeededMode<NoopTool>>();
                     tool.cfg.recordreplay_modes = false;
                     tool.cfg.backend = reverie::BackendCapabilities::KVM;
-                    let mut guest = InjectGuest::<NoopTool>::new(Ok(0));
+                    let mut guest = InjectGuest::<crate::SeededMode>::new(Ok(0));
                     if let Some(answer) = answer {
                         guest = guest.with_overlap_answer(answer);
                     }
@@ -1344,9 +1347,11 @@ VmFlags: rd wr mr mw me gd ac
                     false,
                 ),
             ] {
-                let mut tool = crate::syscall_hot_path_tests::detcore::<NoopTool>();
+                let mut tool =
+                    crate::syscall_hot_path_tests::detcore::<crate::SeededMode<NoopTool>>();
                 tool.cfg.backend = backend;
-                let mut guest = InjectGuest::<NoopTool>::new(reply).with_memory_map(stack_window());
+                let mut guest =
+                    InjectGuest::<crate::SeededMode>::new(reply).with_memory_map(stack_window());
                 let call = Syscall::from_raw(sysno, SyscallArgs::new(at, 4096, 0, 0, 0, 0));
                 let _ = tool.handle_memory_lock_call(&mut guest, call).await;
                 assert_eq!(

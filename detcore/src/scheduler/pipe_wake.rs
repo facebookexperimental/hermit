@@ -37,6 +37,13 @@ impl Scheduler {
     /// In-memory only; no recording carries it.
     pub(crate) fn record_committed_fatal_signal(&mut self, process: DetPid) {
         self.fatal_signal_doomed.insert(process);
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(D133876930): fatal-signal pidfd exit evidence.
+        // The delivering turn commits the whole group's end, including
+        // where the signal reached a non-leader: retained pidfds answer
+        // `ESRCH` from this evidence after any reap, on every backend,
+        // without waiting for a host-timed death receipt.
+        crate::tool_global::record_pidfd_exit(process);
     }
 
     /// Whether a committed fatal signal doomed `process`, read through

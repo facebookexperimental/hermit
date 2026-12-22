@@ -105,6 +105,7 @@ fn no_result_prints_explicit_absence_without_calling_it_omission() {
     )
     .unwrap();
     let output = run(&["matched", report.path().to_str().unwrap()]);
+    // EXIT-CLASS: hermit (the inspection refusal's own exit status)
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(

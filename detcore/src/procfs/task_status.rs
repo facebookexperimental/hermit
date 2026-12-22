@@ -355,6 +355,7 @@ mod tests {
                 processor: 0,
                 cpu: TaskCpuTimes::default(),
                 permitted: true,
+                start_ticks: 0,
             },
             groups: vec![0, 65534],
             signals: Some(StatusSignals {

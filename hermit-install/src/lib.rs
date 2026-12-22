@@ -12,3 +12,5 @@
 //! e9patch are staged by their external repositories. The core package requires
 //! the ordinary `stage-detcore-liteinst` finalizer after Cargo releases the
 //! target; selecting a package never bypasses its artifact proof.
+
+#![forbid(unsafe_code)]

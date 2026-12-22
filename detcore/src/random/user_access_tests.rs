@@ -27,12 +27,38 @@ mod user_access_tests {
     }
 
     impl MemoryAccess for &mut CapabilityMemory {
-        fn read_vectored(&self, _: &[IoSlice], _: &mut [IoSliceMut]) -> Result<usize, Errno> {
+        const NUMERIC_VECTORED: bool = true;
+
+        fn read_vectored(
+            &self,
+            read_from: &[IoSlice],
+            write_to: &mut [IoSliceMut],
+        ) -> Result<usize, Errno> {
+            reverie::syscalls::read_vectored_by_number(self, read_from, write_to)
+        }
+
+        fn write_vectored(
+            &mut self,
+            read_from: &[IoSlice],
+            write_to: &mut [IoSliceMut],
+        ) -> Result<usize, Errno> {
+            reverie::syscalls::write_vectored_by_number(self, read_from, write_to)
+        }
+
+        fn read_remote_vectored(
+            &self,
+            _: &[RemoteIoVec],
+            _: &mut [IoSliceMut],
+        ) -> Result<usize, Errno> {
             panic!("random copy attempted a guest read")
         }
 
-        fn write_vectored(&mut self, _: &[IoSlice], _: &mut [IoSliceMut]) -> Result<usize, Errno> {
-            panic!("random copy fell back to debugger write_vectored")
+        fn write_remote_vectored(
+            &mut self,
+            _: &[IoSlice],
+            _: &[RemoteIoVec],
+        ) -> Result<usize, Errno> {
+            panic!("random copy fell back to debugger write_remote_vectored")
         }
 
         fn write(&mut self, _: AddrMut<u8>, _: &[u8]) -> Result<usize, Errno> {

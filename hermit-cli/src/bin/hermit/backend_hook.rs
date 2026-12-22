@@ -160,8 +160,6 @@ pub trait BackendAdapter {
     /// Static record preprocessing support. Core retains the ptrace recorder,
     /// canonical program resolver, identity mounts, IO and publication.
     const PREPARES_RECORD: bool = false;
-    /// Static syscall-tracing support, checked before host or artifact work.
-    const SUPPORTS_STRACE: bool = false;
     const EVIDENCE: EvidenceRequirement;
     /// The actual physical runtime's facts, not an assurance or test verdict.
     const CAPABILITIES: reverie::BackendCapabilities;
@@ -201,13 +199,6 @@ pub trait BackendAdapter {
     fn prepare_record_program(&self, _target: &Path) -> Result<Option<PathBuf>, Error> {
         Err(Error::new(super::container::PolicyRefusal)
             .context("this executable-selected backend has not admitted record preparation"))
-    }
-
-    /// Run only this executable's admitted physical tracer. Common logging
-    /// admission has already completed; this hook cannot select a verdict.
-    fn strace(&self, _program: &Path, _args: &[String]) -> Result<ExitStatus, Error> {
-        Err(Error::new(super::container::PolicyRefusal)
-            .context("this executable-selected backend does not support syscall tracing"))
     }
 
     /// Static operation support, checked before input/resource/writer work.
@@ -1178,6 +1169,7 @@ impl VerificationCapture<'_> {
         let mut file = Some(self.log);
         let mut forwarded = self.forwarded_detlogs;
         let budget = self.log_budget;
+        let imprecise_timers_notice = options.imprecise_timers_notice();
         let run = self.run;
         let verification_json = options.adapter_verification_json().map(Path::to_owned);
         let ((output, skid_overshoots, latches, pending), guards) = container.run_with_setup(
@@ -1192,6 +1184,7 @@ impl VerificationCapture<'_> {
                     &mut forwarded,
                     level,
                     budget.clone(),
+                    imprecise_timers_notice,
                 )
             },
             move |guards, config, mut log| {

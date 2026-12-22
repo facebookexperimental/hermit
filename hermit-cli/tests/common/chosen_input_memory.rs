@@ -172,3 +172,38 @@ fn strict_chosen_clone_eperm_refuses_before_original_stack_alias_call() {
         );
     }
 }
+
+/// Hermit's default mode plans no chosen ID, so a `clone3` of the guest is
+/// issued from copies of its arguments that Detcore stages on the guest's stack
+/// below the red zone, where the old Chosen rewrite lay and where this guest
+/// keeps its image. A child with private memory starts from a copy of that
+/// stack and must find the guest's own bytes there, as under the base, where
+/// nothing is staged: they are put back in the child before it runs.
+fn run_default(mode: &str) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hermit"));
+    command
+        .args(["run", "--base-env=minimal", "--"])
+        .arg(guest())
+        .arg(mode);
+    hermit_test::hermit_output(
+        &format!("default-mode old-stack image: {command:?}"),
+        &mut command,
+    )
+}
+
+#[test]
+fn default_mode_clone_preserves_the_old_stack_image_in_the_child() {
+    if own_pid_namespace_unavailable(
+        "default_mode_clone_preserves_the_old_stack_image_in_the_child",
+    ) {
+        return;
+    }
+    let mode = "input";
+    let native = run(mode, None);
+    assert_success(&native, &["native", mode]);
+    assert_eq!(stdout(&native), expected(mode), "{}", stderr(&native));
+
+    let default = run_default(mode);
+    assert_success(&default, &["default", mode]);
+    assert_eq!(stdout(&default), expected(mode), "{}", stderr(&default));
+}

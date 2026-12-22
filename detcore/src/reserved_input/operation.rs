@@ -37,11 +37,12 @@ use reverie::reserved_input::ReservedInputControl;
 use reverie::syscalls::Syscall;
 use reverie::syscalls::SyscallArgs;
 use reverie::syscalls::Sysno;
+use tracing::debug;
 
 use super::acquisition::AcquisitionClass;
 use super::persistent;
 use crate::Detcore;
-use crate::record_or_replay::RecordOrReplay;
+use crate::run_mode::RunMode;
 
 #[derive(Debug, Default)]
 struct State {
@@ -160,21 +161,21 @@ pub(crate) struct NativeCallOperation {
 }
 
 impl NativeCallOperation {
-    pub(crate) fn begin<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    pub(crate) fn begin<T: RunMode, G: Guest<Detcore<T>>>(
         guest: &G,
         call: Syscall,
     ) -> Result<Option<Self>, Error> {
         Self::begin_kind(guest, call, false)
     }
 
-    pub(crate) fn begin_background<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    pub(crate) fn begin_background<T: RunMode, G: Guest<Detcore<T>>>(
         guest: &G,
         call: Syscall,
     ) -> Result<Option<Self>, Error> {
         Self::begin_kind(guest, call, true)
     }
 
-    fn begin_kind<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    fn begin_kind<T: RunMode, G: Guest<Detcore<T>>>(
         guest: &G,
         call: Syscall,
         background: bool,
@@ -591,6 +592,42 @@ impl NativeSyscallObserver for Physical {
     }
 }
 
+/// Host-only fallthrough diagnostic (Diff 1, no behavior change): one
+/// line per `Received` attempt that still refuses membership. Geometry
+/// (`initial_capacity_bound`) is logged where Detcore already decodes
+/// it (`received-geometry` in `scm_rights`); the offline join is by
+/// guest header address — `args[1]` here (the `msghdr` pointer, or
+/// the vector base for `recvmmsg`, plus the entry stride) against
+/// `header=` there. No new id is minted. That join is ambiguous when
+/// a guest reuses a header address, so it is diagnostic only.
+/// Backing class needs a stopped-task mapping snapshot Diff 1 does
+/// not take, so it is recorded unavailable, never guessed. This never
+/// feeds the verdict and never alters error propagation.
+fn log_received_fallthrough(
+    task: InputTaskId,
+    result: Result<i64, reverie::Errno>,
+    facts: Option<&dyn NativeSyscallFacts>,
+    call: &NativeSyscallCall,
+) {
+    let (files_proven_unshared, grant_present) = match facts {
+        Some(facts) => match facts.authority() {
+            Ok(authority) if facts.task() == Some(task) && authority.registration.task == task => (
+                Some(authority.files_proven_unshared),
+                Some(authority.grant.is_some()),
+            ),
+            _ => (None, None),
+        },
+        None => (None, None),
+    };
+    debug!(
+        "[detcore] received-fallthrough number={} args={:?} result={result:?} \
+         files_proven_unshared={files_proven_unshared:?} grant_present={grant_present:?} \
+         initial_capacity_bound=unavailable-at-this-site: no guest geometry at membership stop \
+         backing=unavailable-at-this-site: no mapping snapshot in Diff 1",
+        call.number, call.args,
+    );
+}
+
 fn unknown_membership() -> InputExposure {
     InputExposure {
         target: InputTarget::Unknown,
@@ -675,6 +712,9 @@ fn membership(
             }
             return Ok(Vec::new());
         }
+    }
+    if class == AcquisitionClass::Received {
+        log_received_fallthrough(task, result, facts, call);
     }
     Ok(vec![unknown_membership()])
 }

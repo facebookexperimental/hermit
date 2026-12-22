@@ -129,6 +129,7 @@ static DEFAULT_CFG: LazyLock<Config> = LazyLock::new(|| {
 /// (This is the bottom element of a lattice containing exponentially many possibly Configs.)
 pub static BOTTOM_CFG: LazyLock<Config> = LazyLock::new(|| {
     Config {
+        chaos_passover_bound: 2,
         virtualize_cpuid: false,
         cpu_profile: Default::default(),
         cpu_profile_host: None,
@@ -164,6 +165,7 @@ pub static BOTTOM_CFG: LazyLock<Config> = LazyLock::new(|| {
         // is the kernel's.
         directory_placeholder: None,
         container_procfs: true,
+        proc_mem_force: Default::default(),
         sequentialize_threads: false,
         runs_post_fork: DEFAULT_CFG.runs_post_fork,
         passthru_opt: false,
@@ -213,15 +215,21 @@ pub static BOTTOM_CFG: LazyLock<Config> = LazyLock::new(|| {
         scheduler_turn_cost: None,
         cap_preemption_charge: false,
         virtual_timeout: None,
+        release_barrier_sleep_limit: DEFAULT_CFG.release_barrier_sleep_limit,
+        release_barrier_backstop: DEFAULT_CFG.release_barrier_backstop,
         chaos_timed_wait_spread: None,
         sigint_instakill: false,
         warn_non_zero_binds: false,
         recordreplay_modes: false,
         replaying: false,
+        replay_write_output_files: false,
         sched_heuristic: SchedHeuristic::None,
         strict_schedule_boundaries: false,
         record_preemptions: false,
         record_preemptions_to: None,
+        choice_tape: None,
+        choice_controller: None,
+        choice_record: None,
         replay_preemptions_from: None,
         replay_schedule_from: None,
         replay_exhausted_panic: false,
@@ -257,6 +265,7 @@ pub static BOTTOM_CFG: LazyLock<Config> = LazyLock::new(|| {
         sysinfo_uptime_offset: 60,
         memory: 1024 * 1024 * 1024, //1 GiB
         virtual_cpus: None,
+        kernel_release: None,
         proc_level: Default::default(),
         interrupt_at: vec![],
         happens_before: None,
@@ -290,6 +299,7 @@ pub static BOTTOM_CFG: LazyLock<Config> = LazyLock::new(|| {
 /// (This is drawn from the middle of the lattice of possible Configs.)
 pub static MIDDLE_CFG: LazyLock<Config> = LazyLock::new(|| {
     Config {
+        chaos_passover_bound: 2,
         virtualize_cpuid: true,
         cpu_profile: Default::default(),
         cpu_profile_host: None,
@@ -325,6 +335,7 @@ pub static MIDDLE_CFG: LazyLock<Config> = LazyLock::new(|| {
         // is the kernel's.
         directory_placeholder: None,
         container_procfs: true,
+        proc_mem_force: Default::default(),
         sequentialize_threads: false,
         runs_post_fork: DEFAULT_CFG.runs_post_fork,
         passthru_opt: false,
@@ -374,15 +385,21 @@ pub static MIDDLE_CFG: LazyLock<Config> = LazyLock::new(|| {
         scheduler_turn_cost: None,
         cap_preemption_charge: false,
         virtual_timeout: None,
+        release_barrier_sleep_limit: DEFAULT_CFG.release_barrier_sleep_limit,
+        release_barrier_backstop: DEFAULT_CFG.release_barrier_backstop,
         chaos_timed_wait_spread: None,
         sigint_instakill: false,
         warn_non_zero_binds: false,
         recordreplay_modes: false,
         replaying: false,
+        replay_write_output_files: false,
         sched_heuristic: SchedHeuristic::None,
         strict_schedule_boundaries: false,
         record_preemptions: false,
         record_preemptions_to: None,
+        choice_tape: None,
+        choice_controller: None,
+        choice_record: None,
         replay_preemptions_from: None,
         lenient_replay: false,
         die_on_desync: false,
@@ -418,6 +435,7 @@ pub static MIDDLE_CFG: LazyLock<Config> = LazyLock::new(|| {
         sysinfo_uptime_offset: 60,
         memory: 1024 * 1024 * 1024, //1 GiB
         virtual_cpus: None,
+        kernel_release: None,
         proc_level: Default::default(),
         interrupt_at: vec![],
         happens_before: None,
@@ -451,6 +469,7 @@ pub static MIDDLE_CFG: LazyLock<Config> = LazyLock::new(|| {
 /// (This is the top element of a lattice containing exponentially many possibly Configs.)
 pub static TOP_CFG: LazyLock<Config> = LazyLock::new(|| {
     Config {
+        chaos_passover_bound: 2,
         virtualize_cpuid: true,
         cpu_profile: Default::default(),
         cpu_profile_host: None,
@@ -486,6 +505,7 @@ pub static TOP_CFG: LazyLock<Config> = LazyLock::new(|| {
         // is the kernel's.
         directory_placeholder: None,
         container_procfs: true,
+        proc_mem_force: Default::default(),
         sequentialize_threads: true,
         runs_post_fork: DEFAULT_CFG.runs_post_fork,
         passthru_opt: false,
@@ -535,15 +555,21 @@ pub static TOP_CFG: LazyLock<Config> = LazyLock::new(|| {
         scheduler_turn_cost: None,
         cap_preemption_charge: false,
         virtual_timeout: None,
+        release_barrier_sleep_limit: DEFAULT_CFG.release_barrier_sleep_limit,
+        release_barrier_backstop: DEFAULT_CFG.release_barrier_backstop,
         chaos_timed_wait_spread: None,
         sigint_instakill: true,
         warn_non_zero_binds: false,
         recordreplay_modes: false,
         replaying: false,
+        replay_write_output_files: false,
         sched_heuristic: SchedHeuristic::None,
         strict_schedule_boundaries: false,
         record_preemptions: false,
         record_preemptions_to: None,
+        choice_tape: None,
+        choice_controller: None,
+        choice_record: None,
         replay_preemptions_from: None,
         replay_schedule_from: None,
         replay_exhausted_panic: false,
@@ -579,6 +605,7 @@ pub static TOP_CFG: LazyLock<Config> = LazyLock::new(|| {
         sysinfo_uptime_offset: 60,
         memory: 1024 * 1024 * 1024, //1 GiB
         virtual_cpus: None,
+        kernel_release: None,
         proc_level: Default::default(),
         interrupt_at: vec![],
         happens_before: None,
@@ -607,6 +634,39 @@ pub static TOP_CFG: LazyLock<Config> = LazyLock::new(|| {
         backend.runs_guest_code_between_injections = false;
     })
 });
+
+/// A guest's result text, written straight to its stdout. The print
+/// macros can't carry it: libtest captures them in the test thread, and a
+/// forked guest inherits that capture, so on stable Rust its lines never
+/// reach the descriptor the harness reads. Cases whose harness required
+/// or asserted that stdout then failed under plain `cargo test` for a
+/// reason that had nothing to do with Detcore, while nextest, which
+/// captures at the process, passed them; cases with no such requirement
+/// could pass without that text ever arriving. This is the one
+/// direct-write primitive for Detcore's integration-test guests, so a
+/// new guest has an obvious thing to reach for, and a line-shaped caller builds its
+/// newline on it rather than copying it.
+///
+/// The text goes out as given and the handle is flushed, so the text
+/// needn't end in a newline. That flush matters: Rust's stdout is
+/// line-buffered, so without it a partial line could stay in the buffer
+/// when a forked guest exits. `write_all` may make more than one
+/// underlying write, so nothing here promises a single system call.
+pub fn emit(text: &str) {
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(text.as_bytes()).unwrap();
+    stdout.flush().unwrap();
+}
+
+/// One guest result line, through [`emit`]. The caller formats the line
+/// without its newline, and the newline `println!` would have added goes
+/// on before the call, so the line's bytes are the ones the macro made.
+/// That's all this adds: the direct write, the flush and the reasoning
+/// behind them live in the primitive, in one place.
+pub fn emit_line(mut line: String) {
+    line.push('\n');
+    emit(&line);
+}
 
 /// A basic oracle, which expects a success exit code.
 pub fn expect_success(o: &Output, _s: <Detcore as Tool>::GlobalState) {

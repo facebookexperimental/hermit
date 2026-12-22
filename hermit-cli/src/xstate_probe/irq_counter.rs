@@ -22,10 +22,8 @@
 //!   that its time enabled equals its time running (both are cumulative, so
 //!   equality at a read proves it counted for its whole enabled history);
 //! - a failed read is an error, never a value that could compare equal;
-//! - at startup its count over a spin must bind to the kernel's own count of
-//!   this CPU's interrupts in `/proc/interrupts` - or a binding measured
-//!   earlier on this host under the same key is reused (the calibration
-//!   cache in the parent module, guarded by its probe code version).
+//! - at startup its count over accounted windows must bind to the kernel's
+//!   own counts in `/proc/interrupts` ([`calibration_verdict`]).
 
 use std::fs::File;
 use std::io::Read;
@@ -228,6 +226,24 @@ impl IrqCounter {
         Ok(IrqCounter { fd })
     }
 
+    /// The interrupts taken so far and the event's enabled time in
+    /// nanoseconds (the probe thread's runtime the calibration
+    /// accounting scales by), after checking that the read returned
+    /// all three values and that the event was on the PMU for all of
+    /// its enabled time.
+    pub fn read_with_enabled(&self) -> Result<(u64, u64), CounterRefusal> {
+        let mut values = [0u64; 3];
+        // SAFETY: `values` is 24 writable bytes that outlive the call.
+        let n = unsafe {
+            libc::read(
+                self.fd.as_raw_fd(),
+                values.as_mut_ptr().cast(),
+                std::mem::size_of_val(&values),
+            )
+        };
+        Ok((check_read(n, values)?, values[1]))
+    }
+
     /// The interrupts taken so far, after checking that the read returned all
     /// three values and that the event was on the PMU for all of its enabled
     /// time.
@@ -256,11 +272,18 @@ fn check_read(n: isize, [value, enabled, running]: [u64; 3]) -> Result<u64, Coun
     Ok(value)
 }
 
-/// One CPU's local-timer count and its column total in `/proc/interrupts`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// One CPU's local-timer count and its column total in `/proc/interrupts`,
+/// plus every numeric row's own count. The per-row map exists so a
+/// window delta can check monotonicity row by row: the AGGREGATE total
+/// can hide a decreasing row behind another row's growth, which then
+/// understates the whole-CPU total an exact counter is judged against.
+/// Linux per-IRQ counts
+/// are unsigned int and can also disappear with their device.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CpuInterrupts {
     pub local_timer: u64,
     pub total: u64,
+    pub rows: std::collections::BTreeMap<String, u64>,
 }
 
 /// Parses `/proc/interrupts` text for `cpu`'s column. Rows whose entry in that
@@ -272,11 +295,13 @@ pub fn parse_proc_interrupts(text: &str, cpu: usize) -> Option<CpuInterrupts> {
     let column = lines.next()?.split_whitespace().position(|t| t == want)?;
     let mut local_timer = None;
     let mut total = 0u64;
+    let mut rows = std::collections::BTreeMap::new();
     for line in lines {
         let mut fields = line.split_whitespace();
         let Some(label) = fields.next() else { continue };
         if let Some(Ok(count)) = fields.nth(column).map(str::parse::<u64>) {
             total = total.checked_add(count)?;
+            rows.insert(label.to_string(), count);
             if label == "LOC:" {
                 local_timer = Some(count);
             }
@@ -285,7 +310,22 @@ pub fn parse_proc_interrupts(text: &str, cpu: usize) -> Option<CpuInterrupts> {
     Some(CpuInterrupts {
         local_timer: local_timer?,
         total,
+        rows,
     })
+}
+
+/// Whether two snapshots of one CPU are row-comparable: the same
+/// numeric rows on both sides and every row non-decreasing. A row
+/// that decreased, appeared, or disappeared makes the aggregate
+/// delta unprovable as the whole-CPU total, however the sum moves;
+/// the caller treats such a window as discarded (wrapped), never
+/// as evidence for a decided verdict.
+pub fn rows_monotonic(before: &CpuInterrupts, after: &CpuInterrupts) -> bool {
+    before.rows.len() == after.rows.len()
+        && before
+            .rows
+            .iter()
+            .all(|(label, count)| after.rows.get(label).is_some_and(|next| next >= count))
 }
 
 /// Reads `/proc/interrupts` whole. It is about 1.4 MB on a 316-CPU machine;
@@ -306,52 +346,438 @@ pub fn interrupts_of(text: &str, cpu: usize) -> Result<CpuInterrupts, CounterRef
     })
 }
 
-/// The fewest local-timer interrupts a calibration must see, summed over its
-/// clean spins. [`CALIBRATION_SLACK`] is absolute, so this floor is what keeps
-/// the binding tight: at 190 interrupts the counter must see at least 180 of
-/// them, about 95%, when the reads around the spins take no time. (A single
-/// 70 ms spin sees about 70, where the slack alone would admit about 86%.) A
-/// tickless (`nohz_full`) CPU sees almost none, and there the binding says
-/// nothing.
+/// The fewest local-timer interrupts a calibration must account for,
+/// summed over its used windows as the count expected while the probe
+/// thread ran ([`expected_timer`]). The allowance is capped
+/// ([`calibration_allowance`]), so this floor keeps the lower binding
+/// tight at every load: at 190 expected interrupts the counter must
+/// see at least 7/8 of them, and about 95% when the reads around the
+/// windows take no time. A tickless (`nohz_full`) CPU sees almost
+/// none, and there the binding says nothing.
 pub const MIN_CALIBRATION_TICKS: u64 = 190;
-/// A fixed allowance on top of the proportional one in [`calibration_verdict`].
+/// A fixed allowance on top of the accounted ones in
+/// [`calibration_allowance`].
 pub const CALIBRATION_SLACK: u64 = 10;
+/// The allowance never exceeds the expected count divided by this:
+/// the lower bound's tightness is stated once here and cannot grow
+/// with load, window count, or interrupt traffic - the counter must
+/// have seen at least 7/8 of the expected timer interrupts, at
+/// every load. The divisor is derived, not tuned: a used window's
+/// read share is at most 1/16 by discard (READ_SHARE_DISCARD_DIVISOR),
+/// and the cap - which bounds the whole allowance, boundaries and
+/// slack included - is twice that fraction.
+pub const ALLOWANCE_CAP_DIVISOR: u64 = 8;
 
-/// Whether a calibration binds the counter to the kernel's count: over its
-/// clean spins, summed, the counter must see at least this CPU's local-timer
-/// interrupts and no more than all of its interrupts.
+/// A window whose outside (read) share exceeds 1/this is discarded
+/// instead of accounted: its reads took too much of its interval to
+/// bind. Decoupled from the allowance cap so slow reads alone
+/// cannot consume the whole allowance: at runtime share 1 at most
+/// half of it (1/16 of the timer count against the cap's 1/8) can
+/// come from read share. Longer windows dilute fixed read costs
+/// below this line, which is why collection lengthens them when it
+/// discards for it.
+pub const READ_SHARE_DISCARD_DIVISOR: u64 = 16;
+
+/// Windows below this runtime share never decide the timer-only
+/// lower bound: they are discarded under that name, and if none
+/// above it decide, calibration ends in its named "did not finish"
+/// refusal. This is the earlier gate's 0.50 fallback floor (main
+/// has no runtime-share floor of its own): it sits on the
+/// commonest contended share - one competitor measures mean
+/// 0.4968, a knife edge a small systematic shortfall flips to
+/// did-not-finish - and a looser floor was considered and
+/// reverted for want of a v8-model measured basis
+/// (the replay on record models the earlier scaled-bound design,
+/// not the near-exclusive one). The UPPER bound is not judged
+/// here at all: it is decided only on near-exclusive windows
+/// ([`NEAR_EXCLUSIVE_SHARE`]) against the CPU's whole interrupt
+/// total, where no arrival assumption is needed and an exact
+/// counter can never be refused. Residuals, named: two or more
+/// CPU-bound competitors on every allowed CPU (share near 1/3)
+/// never decide; a CPU-quota-throttled process can be discarded
+/// window after window and never decide; and a host that never
+/// offers a near-exclusive window gets the named no-verdict,
+/// never a decided refusal. The floor is never lowered without
+/// measured share data under this model.
+pub const MIN_RUNTIME_SHARE: f64 = 0.50;
+
+/// The share at or above which a window also decides the UPPER
+/// bound: the probe ran for essentially the whole window, so the
+/// CPU's whole interrupt total over it - every row, unscaled and
+/// uncapped - is what the counter could have counted, with no
+/// arrival assumption for any row class. The two sides cover
+/// different intervals by construction: the share is the
+/// counter's enabled-time delta divided by the measured wall
+/// time between the Instant just before the first counter read
+/// and the read after the last switch sample, while the IRQ
+/// totals are read over the wider bracket that includes the
+/// `/proc` reads themselves - wider on the kernel side by at
+/// most the discarded read share (the separate TSC-based
+/// outside share), which can only widen the total, never
+/// narrow it. An exact counter can
+/// never be refused there. The widening against an overcounting
+/// one stays under about 1/(1 - 0.02 - read share) for even and
+/// probe-correlated arrivals; interrupts landing only in the
+/// at-most-2% slice the probe is off-CPU widen it further - the
+/// 1.316x class is admitted there once those reach about 0.169
+/// of the timer rate (about 8,400 per second of competitor
+/// runtime). That residual admission stays until a measured trace
+/// closes it. Only an upper-bound failure on
+/// these windows is a decided disagreement
+/// ([`CALIBRATION_DECIDED`]).
+pub const NEAR_EXCLUSIVE_SHARE: f64 = 0.98;
+
+/// How a decided calibration disagreement is named inside the
+/// refusal reason [`calibration_verdict`]'s near-exclusive upper
+/// bound produces: the counter and the kernel's counts DISAGREE,
+/// which is a fact of the CPU, kernel and probe code on this host,
+/// not of load or timing. The probe writes this constant verbatim,
+/// and every classifier of calibration refusals matches it, so a
+/// decided refusal is a named failure on every host: it is
+/// never a host-fact skip. It may be cached per boot as a
+/// decided verdict and replayed, marked decided-cached, as
+/// the same named failure. A calibration that merely did not
+/// finish never carries it and is never cached.
+pub const CALIBRATION_DECIDED: &str = "counter disagreement: ";
+
+/// One calibration window's expected local-timer interrupts while the
+/// probe thread ran: the window's local-timer count scaled by the
+/// thread's share of the window on-CPU (`runtime_us` over `wall_us`,
+/// clamped to 1), where the runtime is the counter's own enabled
+/// time. The local timer is periodic on a CPU that stayed busy, so
+/// the share of its interrupts that fell while the thread ran is the
+/// share of the window it ran for, up to one tick at each window
+/// boundary (that boundary is the per-window term of
+/// [`calibration_allowance`]). Scaling is applied only to windows
+/// whose CPU was busy throughout ([`CalibrationWindow::cpu_busy`]):
+/// on a CPU that went idle the tick is not periodic, and such a
+/// window is discarded, never scaled.
+pub fn expected_timer(local_timer: u64, runtime_us: u64, wall_us: u64) -> f64 {
+    if wall_us == 0 {
+        return 0.0;
+    }
+    local_timer as f64 * (runtime_us.min(wall_us) as f64 / wall_us as f64)
+}
+
+/// The lower bound's allowance: the share of the pinned CPU's own
+/// timer interrupts that fell outside the counter's reads (`outside`,
+/// from the TSC: the `/proc` reads around a window lie outside the
+/// counter's interval and take milliseconds on a large machine),
+/// plus [`CALIBRATION_SLACK`] - all capped at the expected count
+/// divided by [`ALLOWANCE_CAP_DIVISOR`], so the bound cannot loosen
+/// as load, window count, or interrupt traffic grow. At zero outside
+/// time the allowance is exactly the slack main had (190 expected,
+/// 180 passes, 179 refuses); window boundary ticks are inside it.
+pub fn calibration_allowance(timer_total: u64, outside: f64, timer_expected: u64) -> u64 {
+    let raw = (timer_total as f64 * outside.clamp(0.0, 1.0)).ceil() as u64 + CALIBRATION_SLACK;
+    raw.min(timer_expected / ALLOWANCE_CAP_DIVISOR)
+}
+
+/// One recorded calibration window: everything the accounting needs,
+/// measured around one spin on the pinned CPU.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CalibrationWindow {
+    /// Interrupts the counter counted inside the window.
+    pub counter: u64,
+    /// The pinned CPU's local-timer interrupts over the window.
+    pub local_timer: u64,
+    /// All interrupts the pinned CPU took over the window.
+    pub cpu_total: u64,
+    /// The probe thread's runtime in the window (the counter's own
+    /// enabled time), microseconds.
+    pub runtime_us: u64,
+    /// The window's wall duration, microseconds.
+    pub wall_us: u64,
+    /// The share of the measured interval outside the counter's
+    /// reads (from the TSC).
+    pub outside: f64,
+    /// The pinned CPU never went idle in the window (its idle plus
+    /// iowait USER_HZ ticks did not advance), so its timer was
+    /// periodic and runtime-share scaling is sound for it.
+    pub cpu_busy: bool,
+    /// The probe thread left its pinned CPU in the window.
+    pub migrated: bool,
+}
+
+/// The accounted windows summed: what [`calibration_verdict`] judges.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CalibrationSums {
+    pub counter: u64,
+    /// Expected timer interrupts while running, before flooring.
+    pub timer_expected: f64,
+    /// The pinned CPU's own local-timer interrupts.
+    pub timer_total: u64,
+    /// The near-exclusive windows' counter sum: the upper bound's
+    /// counter side.
+    pub counter_near: u64,
+    /// The near-exclusive windows' whole CPU interrupt totals,
+    /// unscaled: the upper bound's population.
+    pub total_near: u64,
+    /// Expected timer interrupts while running over the
+    /// near-exclusive windows, before flooring: enough of them
+    /// must accrue before the upper bound can bind.
+    pub timer_near_expected: f64,
+    /// Near-exclusive windows summed into the upper bound.
+    pub used_near: u64,
+    /// Windows summed.
+    pub used: u64,
+    /// Windows discarded, by reason.
+    pub discarded: u64,
+    pub discarded_migrated: u64,
+    pub discarded_idle: u64,
+    pub discarded_outside: u64,
+    pub discarded_share: u64,
+    outside_interrupts: f64,
+}
+
+impl CalibrationSums {
+    /// The summed expected timer interrupts, rounded down: the
+    /// verdict's floor and lower bound are stated in whole ticks
+    /// the counter must have seen.
+    pub fn timer_expected(&self) -> u64 {
+        self.timer_expected.floor() as u64
+    }
+
+    /// The share of the summed interval outside the counter's
+    /// reads, weighted by each used window's own timer interrupts.
+    pub fn outside(&self) -> f64 {
+        if self.timer_total == 0 {
+            0.0
+        } else {
+            self.outside_interrupts / self.timer_total as f64
+        }
+    }
+
+    /// The near-exclusive windows' expected timer interrupts,
+    /// rounded down, in whole ticks.
+    pub fn timer_near_expected(&self) -> u64 {
+        self.timer_near_expected.floor() as u64
+    }
+
+    /// The one verdict entry point collection and tests share.
+    pub fn verdict(&self) -> Result<(), String> {
+        calibration_verdict(
+            self.counter,
+            self.timer_expected(),
+            self.allowance(),
+            self.counter_near,
+            self.total_near,
+            self.timer_near_expected(),
+        )
+    }
+
+    /// This sum's allowance, by [`calibration_allowance`].
+    pub fn allowance(&self) -> u64 {
+        calibration_allowance(self.timer_total, self.outside(), self.timer_expected())
+    }
+}
+
+/// Why one recorded window does not decide, or `None` where it is
+/// summed: the one decision [`sum_windows`] sums by and the
+/// collector's per-window debug line reports, stated once.
+pub fn window_discard_reason(window: &CalibrationWindow) -> Option<&'static str> {
+    if window.migrated {
+        return Some("migrated");
+    }
+    if !window.cpu_busy {
+        return Some("idle");
+    }
+    if window.outside > 1.0 / READ_SHARE_DISCARD_DIVISOR as f64 {
+        return Some("read share");
+    }
+    if window_share(window) < MIN_RUNTIME_SHARE {
+        return Some("below share floor");
+    }
+    None
+}
+
+/// A window's runtime share: the probe thread's runtime over its
+/// wall duration, clamped by construction in [`expected_timer`]'s
+/// terms (a runtime above the wall reads as the whole window).
+pub fn window_share(window: &CalibrationWindow) -> f64 {
+    if window.wall_us == 0 {
+        0.0
+    } else {
+        window.runtime_us.min(window.wall_us) as f64 / window.wall_us as f64
+    }
+}
+
+/// The accounting over recorded windows: deciding windows summed
+/// for both bounds, discards counted by reason.
+/// Sum recorded windows under the accounting rules - pure, so
+/// planted traces test it without a host. A window is used only
+/// where the thread stayed on its pinned CPU, that CPU was busy
+/// throughout (its timer was periodic, so scaling by runtime share
+/// is sound), and its read share is at most the discard bound
+/// (1/16) and its runtime share at least the share floor; every other window is discarded and counted. Host load
+/// therefore changes how many windows a calibration needs, never
+/// what the sums decide.
+pub fn sum_windows(windows: &[CalibrationWindow]) -> CalibrationSums {
+    let mut sum = CalibrationSums::default();
+    for window in windows {
+        match window_discard_reason(window) {
+            Some("migrated") => sum.discarded_migrated += 1,
+            Some("idle") => sum.discarded_idle += 1,
+            Some("read share") => sum.discarded_outside += 1,
+            Some("below share floor") => sum.discarded_share += 1,
+            Some(_) => unreachable!(),
+            None => {
+                let share = window_share(window);
+                sum.used += 1;
+                sum.counter += window.counter;
+                sum.timer_expected +=
+                    expected_timer(window.local_timer, window.runtime_us, window.wall_us);
+                sum.timer_total += window.local_timer;
+                if share >= NEAR_EXCLUSIVE_SHARE {
+                    sum.used_near += 1;
+                    sum.counter_near += window.counter;
+                    sum.total_near += window.cpu_total;
+                    sum.timer_near_expected +=
+                        expected_timer(window.local_timer, window.runtime_us, window.wall_us);
+                }
+                sum.outside_interrupts += window.local_timer as f64 * window.outside;
+                continue;
+            }
+        }
+        sum.discarded += 1;
+    }
+    sum
+}
+
+/// A later count minus an earlier one, or None where the count went
+/// backwards (a wrapped 32-bit `/proc/interrupts` row): the caller
+/// refuses by name instead of summing a wrapped delta into a bound
+/// that would pass anything.
+pub fn count_delta(after: u64, before: u64) -> Option<u64> {
+    after.checked_sub(before)
+}
+
+/// One window from raw before/after samples - pure, so collection
+/// wiring is tested without a host. `counter`, `enabled_ns`,
+/// `local_timer` and `cpu_total` are (before, after) pairs. Ok(None)
+/// where a `/proc` count went backwards (a wrapped 32-bit row): the
+/// window is discarded instead of summed into a vacuous bound. Err
+/// where the counter's own value or enabled time went backwards:
+/// that is a broken counter, refused by name, never a wrap to
+/// discard around. `cpu_busy` and `migrated` are the collector's
+/// own observations.
+#[allow(clippy::too_many_arguments)]
+pub fn window_from_samples(
+    counter: (u64, u64),
+    enabled_ns: (u64, u64),
+    before: &CpuInterrupts,
+    after: &CpuInterrupts,
+    wall_us: u64,
+    outside: f64,
+    cpu_busy: bool,
+    migrated: bool,
+) -> Result<Option<CalibrationWindow>, String> {
+    // The counter itself first: a backwards counter is a broken
+    // counter on any window, named even when the IRQ snapshots are
+    // also incomparable (seat F9) - never masked as a mere discard.
+    let counter =
+        count_delta(counter.1, counter.0).ok_or("the counter went backwards during calibration")?;
+    let enabled = count_delta(enabled_ns.1, enabled_ns.0)
+        .ok_or("the counter's enabled time went backwards during calibration")?;
+    // Row identity and per-row monotonicity are decided HERE, from
+    // the two snapshots themselves: an incomparable pair (a row
+    // decreased, appeared, or disappeared) is an undecided window
+    // exactly like a visible wrap - discarded, never summed into a
+    // bound and never evidence for a decided verdict. Passing this
+    // in as a caller-computed bool would let a flipped argument at
+    // the call site silently resurrect the masked decrease.
+    if !rows_monotonic(before, after) {
+        return Ok(None);
+    }
+    let (local_timer, cpu_total) = (
+        (before.local_timer, after.local_timer),
+        (before.total, after.total),
+    );
+    let (Some(local_timer), Some(cpu_total)) = (
+        count_delta(local_timer.1, local_timer.0),
+        count_delta(cpu_total.1, cpu_total.0),
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(CalibrationWindow {
+        counter,
+        local_timer,
+        cpu_total,
+        runtime_us: enabled / 1000,
+        wall_us,
+        outside,
+        cpu_busy,
+        migrated,
+    }))
+}
+
+/// Whether a calibration binds the counter to the kernel's counts.
+/// The acceptance rule, stated once:
 ///
-/// The `/proc/interrupts` reads around the spin lie outside the counter's
-/// interval, and reading the file takes milliseconds on a large machine, so
-/// timer interrupts during them are in the kernel's count only. `outside` is the
-/// share of the measured interval that the counter did not cover (from the TSC),
-/// and the allowance is that share of the kernel's count, plus
-/// [`CALIBRATION_SLACK`].
+/// - the used windows must account for at least
+///   [`MIN_CALIBRATION_TICKS`] expected local-timer interrupts
+///   (and the near-exclusive ones as many again), or the binding
+///   says nothing - a tickless CPU, or a host that never offered a
+///   near-exclusive window;
+/// - lower bound (the safety direction), timer-only over every
+///   deciding window: the counter must have seen those timer
+///   interrupts, less `allowance` - a counter that misses
+///   interrupts the thread took could certify a trial clean when
+///   an interrupt landed inside it;
+/// - upper bound, on near-exclusive windows only
+///   ([`NEAR_EXCLUSIVE_SHARE`]): the counter there must not exceed
+///   the whole interrupts the pinned CPU itself took in those
+///   windows - every row, unscaled and uncapped - plus
+///   [`CALIBRATION_SLACK`]. No arrival assumption for any row class
+///   is needed there, so an exact counter can never be refused by
+///   it, and an overcounting one refuses whatever its mix. The
+///   bound stays per-CPU until a measured trace
+///   establishes the event's scope on the host classes where the
+///   counter reads above the per-CPU total; widening it on that
+///   hypothesis alone would accept exactly the load-correlated
+///   overcount it exists to refuse.
+///
+/// Only the near-exclusive upper-bound failure is a decided
+/// disagreement: it alone carries [`CALIBRATION_DECIDED`] verbatim
+/// as its lead, the one calibration outcome that is decided:
+/// classifiers name it a decided disagreement, never a host
+/// fact and never a skip. The too-few-ticks refusals and the lower-bound
+/// failure carry no such name: they say the calibration could not
+/// bind (or the counter undercounts in a way load could still
+/// explain), never a decided fact about the counter.
 pub fn calibration_verdict(
     counter: u64,
-    kernel: CpuInterrupts,
-    outside: f64,
+    timer_expected: u64,
+    allowance: u64,
+    counter_near: u64,
+    total_near: u64,
+    timer_near_expected: u64,
 ) -> Result<(), String> {
-    let allowance =
-        (kernel.total as f64 * outside.clamp(0.0, 1.0)).ceil() as u64 + CALIBRATION_SLACK;
-    if kernel.local_timer < MIN_CALIBRATION_TICKS {
+    if timer_expected < MIN_CALIBRATION_TICKS {
         return Err(format!(
-            "only {} local-timer interrupts during the calibration (need \
-             {MIN_CALIBRATION_TICKS}); a tickless CPU cannot bind the counter",
-            kernel.local_timer
+            "only {timer_expected} local-timer interrupts expected while the probe \
+             thread ran during the calibration (need {MIN_CALIBRATION_TICKS}); a \
+             tickless CPU cannot bind the counter"
         ));
     }
-    if counter + allowance < kernel.local_timer {
+    if timer_near_expected < MIN_CALIBRATION_TICKS {
         return Err(format!(
-            "the counter saw {counter} interrupts but the CPU took {} local-timer interrupts \
-             (allowing {allowance} for the reads around the spin)",
-            kernel.local_timer
+            "only {timer_near_expected} local-timer interrupts expected on \
+             near-exclusive windows during the calibration (need \
+             {MIN_CALIBRATION_TICKS}); the upper bound is undecided"
         ));
     }
-    if counter > kernel.total + CALIBRATION_SLACK {
+    if counter + allowance < timer_expected {
         return Err(format!(
-            "the counter saw {counter} interrupts but the CPU took only {} in all",
-            kernel.total
+            "the counter saw {counter} interrupts but the CPU took {timer_expected} \
+             local-timer interrupts while the probe thread ran (allowing \
+             {allowance} for window boundaries and the reads around the windows)"
+        ));
+    }
+    if counter_near > total_near + CALIBRATION_SLACK {
+        return Err(format!(
+            "{CALIBRATION_DECIDED}the counter saw {counter_near} interrupts on \
+             near-exclusive windows but the CPU took only {total_near} in all"
         ));
     }
     Ok(())
@@ -432,8 +858,11 @@ mod tests {
 
     const INTERRUPTS: &str = "            CPU0       CPU1       CPU2\n\
            0:         44          0          0  IR-IO-APIC    2-edge      timer\n\
+          24:        100        200        300  IR-PCI-MSI 524288-edge      nvme0q0\n\
          LOC:  982944332  217340956  303290468   Local timer interrupts\n\
          RES:         10         20         30   Rescheduling interrupts\n\
+         CAL:          1          2          3   Function call interrupts\n\
+         TLB:        400        500        600   TLB shootdowns\n\
          ERR:          0\n\
          MIS:          0\n";
 
@@ -443,7 +872,17 @@ mod tests {
             parse_proc_interrupts(INTERRUPTS, 1),
             Some(CpuInterrupts {
                 local_timer: 217_340_956,
-                total: 217_340_976
+                total: 217_341_678,
+                rows: [
+                    ("0:".to_string(), 0),
+                    ("24:".to_string(), 200),
+                    ("LOC:".to_string(), 217_340_956),
+                    ("RES:".to_string(), 20),
+                    ("CAL:".to_string(), 2),
+                    ("TLB:".to_string(), 500),
+                ]
+                .into_iter()
+                .collect()
             })
         );
         assert_eq!(parse_proc_interrupts(INTERRUPTS, 3), None);
@@ -454,46 +893,545 @@ mod tests {
         );
     }
 
+    /// The masked decrease: a non-LOC row drops 100
+    /// while another grows 200, so the aggregate total still rises -
+    /// the pre-fix subtraction shrank the apparent whole-CPU total
+    /// and could turn an exact count into a decided disagreement.
+    /// Row-comparability must refuse the pair outright.
+    #[test]
+    fn a_masked_row_decrease_is_not_monotonic() {
+        let before = parse_proc_interrupts(
+            "            CPU0\n\
+             LOC:  1000   Local timer interrupts\n\
+            24:   500   PCI-MSI-edge      nvme0q0\n\
+            RES:   10   Rescheduling interrupts\n",
+            0,
+        )
+        .unwrap();
+        let dropped = parse_proc_interrupts(
+            "            CPU0\n\
+             LOC:  1100   Local timer interrupts\n\
+            24:   400   PCI-MSI-edge      nvme0q0\n\
+            RES:   210   Rescheduling interrupts\n",
+            0,
+        )
+        .unwrap();
+        assert!(
+            dropped.total > before.total,
+            "the aggregate masks the drop in this fixture"
+        );
+        assert!(!rows_monotonic(&before, &dropped));
+        // Every row non-decreasing is comparable.
+        let grown = parse_proc_interrupts(
+            "            CPU0\n\
+             LOC:  1100   Local timer interrupts\n\
+            24:   600   PCI-MSI-edge      nvme0q0\n\
+            RES:   210   Rescheduling interrupts\n",
+            0,
+        )
+        .unwrap();
+        assert!(rows_monotonic(&before, &grown));
+        // A row that appears or disappears is incomparable too.
+        let vanished = parse_proc_interrupts(
+            "            CPU0\n\
+             LOC:  1100   Local timer interrupts\n\
+            RES:   210   Rescheduling interrupts\n",
+            0,
+        )
+        .unwrap();
+        assert!(!rows_monotonic(&before, &vanished));
+    }
+
+    /// (counter, timer interrupts expected while running, the CPU's
+    /// whole total on near-exclusive windows, outside share,
+    /// windows) through the shared verdict entry point: the same
+    /// counter and ticks stand for both populations. The
+    /// allowance's timer total is the CPU's own.
+    fn verdict(counter: u64, expected: u64, cpu_total: u64, outside: f64, windows: u64) -> bool {
+        let sum = CalibrationSums {
+            counter,
+            timer_expected: expected as f64,
+            timer_total: expected,
+            counter_near: counter,
+            total_near: cpu_total,
+            timer_near_expected: expected as f64,
+            used: windows,
+            used_near: windows,
+            outside_interrupts: expected as f64 * outside,
+            ..Default::default()
+        };
+        sum.verdict().is_ok()
+    }
+
     #[test]
     fn calibration_binds_the_counter_to_the_kernels_count() {
-        let kernel = CpuInterrupts {
-            local_timer: 196,
-            total: 197,
-        };
         // Measured on CPU 3 of an EPYC 9D85: counter 194, LOC 196, total 197.
-        assert_eq!(calibration_verdict(194, kernel, 0.0), Ok(()));
+        assert!(verdict(194, 196, 197, 0.0, 3));
+        assert!(!verdict(100, 196, 197, 0.0, 3), "misses ticks");
+        assert!(!verdict(400, 196, 197, 0.0, 3), "counts something else");
+        // Measured: counter 198, LOC 224, with the reads outside the counter's
+        // interval taking a tenth of the measured time. At that share the
+        // window is right at the cap, so its allowance is the cap itself.
+        assert!(verdict(198, 224, 230, 0.1, 3));
+        assert!(!verdict(198, 224, 230, 0.0, 3));
+        assert!(!verdict(150, 224, 230, 0.1, 3), "still misses ticks");
+        assert!(!verdict(3, 3, 3, 0.0, 1), "tickless CPU");
+    }
+
+    #[test]
+    fn only_near_exclusive_upper_failures_are_decided() {
+        // The near-exclusive upper-bound failure carries the
+        // decided name verbatim. The lower-bound failure, too few
+        // ticks overall, and too few near-exclusive ticks (upper
+        // bound undecided) never do.
+        let upper = calibration_verdict(400, 196, 13, 400, 197, 196).unwrap_err();
+        assert!(upper.starts_with(CALIBRATION_DECIDED), "{upper}");
+        let lower = calibration_verdict(100, 196, 13, 100, 197, 196).unwrap_err();
+        assert!(!lower.contains(CALIBRATION_DECIDED), "{lower}");
+        let unbound = calibration_verdict(3, 3, 0, 3, 3, 3).unwrap_err();
+        assert!(!unbound.contains(CALIBRATION_DECIDED), "{unbound}");
+        let undecided = calibration_verdict(400, 196, 13, 400, 197, 3).unwrap_err();
+        assert!(!undecided.contains(CALIBRATION_DECIDED), "{undecided}");
         assert!(
-            calibration_verdict(100, kernel, 0.0).is_err(),
-            "misses ticks"
+            undecided.contains("upper bound is undecided"),
+            "{undecided}"
         );
+    }
+
+    #[test]
+    fn the_upper_bound_stays_per_cpu_until_scope_is_measured() {
+        // The Xeon Gold 6138 reading: counter 312 against the pinned
+        // CPU's own total of 237. Unmeasured core scope does not
+        // widen the bound: it refuses here, on this host class,
+        // until a measured trace establishes the event's scope.
+        assert!(!verdict(312, 224, 237, 0.05, 3), "per-CPU bound");
         assert!(
-            calibration_verdict(400, kernel, 0.0).is_err(),
+            !verdict(100_000, 224, 460, 0.05, 3),
             "counts something else"
         );
-        // Measured: counter 198, LOC 224, with the reads outside the counter's
-        // interval taking a tenth of the measured time.
-        let busy = CpuInterrupts {
-            local_timer: 224,
-            total: 230,
+    }
+
+    #[test]
+    fn expected_timer_scales_by_the_runtime_share() {
+        assert_eq!(expected_timer(70, 70_000, 70_000), 70.0);
+        assert_eq!(expected_timer(70, 35_000, 70_000), 35.0);
+        // A runtime reading above the wall (rounding) clamps, never exceeds.
+        assert_eq!(expected_timer(70, 71_000, 70_000), 70.0);
+        assert_eq!(expected_timer(70, 0, 0), 0.0);
+        assert_eq!(expected_timer(0, 70_000, 70_000), 0.0);
+    }
+
+    fn window(
+        counter: u64,
+        local_timer: u64,
+        runtime_us: u64,
+        wall_us: u64,
+        outside: f64,
+    ) -> CalibrationWindow {
+        CalibrationWindow {
+            counter,
+            local_timer,
+            // A fixed non-timer count, never proportional to the
+            // timer count.
+            cpu_total: local_timer + 37,
+            runtime_us,
+            wall_us,
+            outside,
+            cpu_busy: true,
+            migrated: false,
+        }
+    }
+
+    /// Three near-exclusive windows (share 1) whose counter counts
+    /// exactly the whole CPU total of each: the upper bound's
+    /// population every trace below is judged with.
+    fn near_windows() -> Vec<CalibrationWindow> {
+        (0..3)
+            .map(|_| {
+                let w = window(0, 70, 70_000, 70_000, 0.02);
+                CalibrationWindow {
+                    counter: w.cpu_total,
+                    ..w
+                }
+            })
+            .collect()
+    }
+
+    /// The floor's boundary, pinned exactly: an exact counter's
+    /// window at share 0.50 is eligible, at 0.4999 it is
+    /// discarded, and a 0.8x undercounting counter at exactly the
+    /// floor still refuses on the lower bound. Moving the floor
+    /// in either direction turns this test red.
+    #[test]
+    fn the_share_floor_boundary_decides_above_and_discards_below() {
+        let decides = window(70, 70, 35_000, 70_000, 0.0);
+        assert_eq!(window_discard_reason(&decides), None);
+        let below = window(70, 70, 34_993, 70_000, 0.0);
+        assert_eq!(window_discard_reason(&below), Some("below share floor"));
+        // 0.8x at share 0.50, built like planted_traces: the
+        // counter counts 0.8 of the timer interrupts the thread
+        // really took (140 ticks at share 0.50 = 70 per window).
+        let contended = (70.0f64 * 8.0 * 0.8).round() as u64;
+        let mut windows: Vec<CalibrationWindow> = (0..8)
+            .map(|i| {
+                let mut w = window(0, 140, 70_000, 140_000, 0.05);
+                w.counter = contended / 8 + u64::from((i as u64) < contended % 8);
+                w
+            })
+            .collect();
+        let near = (70.0f64 * 3.0 * 0.8).round() as u64;
+        for (i, w) in near_windows().into_iter().enumerate() {
+            windows.push(CalibrationWindow {
+                counter: near / 3 + u64::from((i as u64) < near % 3),
+                ..w
+            });
+        }
+        assert!(
+            sum_windows(&windows).verdict().is_err(),
+            "0.8x at the floor must refuse"
+        );
+    }
+
+    #[test]
+    fn planted_traces_bind_at_every_load() {
+        // Contended windows at share 0.5 plus near-exclusive ones:
+        // a counter counting a fraction k of the timer interrupts
+        // the thread really took. The timer-only lower bound
+        // refuses 0x, 0.5x and 0.8x (below 7/8 by construction);
+        // 1.0x binds.
+        let trace = |k: f64| {
+            let contended = (70.0 * 8.0 * k).round() as u64;
+            let mut windows: Vec<CalibrationWindow> = (0..8)
+                .map(|i| {
+                    let mut w = window(0, 140, 70_000, 140_000, 0.05);
+                    w.counter = contended / 8 + u64::from((i as u64) < contended % 8);
+                    w
+                })
+                .collect();
+            let near = (70.0 * 3.0 * k).round() as u64;
+            for (i, w) in near_windows().into_iter().enumerate() {
+                // Timer-only true hits on the near windows too, as
+                // in the contended set: k of their 70 ticks each.
+                let w = CalibrationWindow {
+                    counter: near / 3 + u64::from((i as u64) < near % 3),
+                    ..w
+                };
+                windows.push(w);
+            }
+            sum_windows(&windows).verdict()
         };
-        assert_eq!(calibration_verdict(198, busy, 0.1), Ok(()));
-        assert!(calibration_verdict(198, busy, 0.0).is_err());
+        assert!(trace(1.0).is_ok(), "exact counter binds");
+        assert!(trace(0.0).is_err(), "zero counter refuses under load");
+        assert!(trace(0.5).is_err(), "half counter refuses");
+        assert!(trace(0.8).is_err(), "0.8x counter refuses");
+        // An overcount is decided only where it can be judged:
+        // on near-exclusive windows a 1.3x counter refuses, with
+        // the decided name; on contended windows alone the upper
+        // bound stays undecided and nothing is decided.
+        let over_near: Vec<CalibrationWindow> = near_windows()
+            .into_iter()
+            .map(|w| CalibrationWindow {
+                counter: (w.cpu_total as f64 * 1.3) as u64,
+                ..w
+            })
+            .collect();
+        let err = sum_windows(&over_near).verdict().unwrap_err();
+        assert!(err.starts_with(CALIBRATION_DECIDED), "{err}");
+        let contended_only: Vec<CalibrationWindow> = (0..8)
+            .map(|_| window(503, 140, 70_000, 140_000, 0.05))
+            .collect();
+        let err = sum_windows(&contended_only).verdict().unwrap_err();
+        assert!(!err.contains(CALIBRATION_DECIDED), "{err}");
+        assert!(err.contains("upper bound is undecided"), "{err}");
+        // The Gold 6138 reading on near-exclusive windows refuses
+        // decided, whatever its interrupt mix: counter 312 against
+        // a whole total of 237 in one window's proportions.
+        let gold: Vec<CalibrationWindow> = (0..3)
+            .map(|_| CalibrationWindow {
+                counter: 104,
+                local_timer: 75,
+                cpu_total: 79,
+                runtime_us: 70_000,
+                wall_us: 70_000,
+                outside: 0.02,
+                cpu_busy: true,
+                migrated: false,
+            })
+            .collect();
+        let err = sum_windows(&gold).verdict().unwrap_err();
+        assert!(err.starts_with(CALIBRATION_DECIDED), "{err}");
+        // An exact counter under interrupt load concentrated in
+        // its runtime is never refused: near windows count the
+        // whole total unscaled, arrival regardless.
+        let loaded_near: Vec<CalibrationWindow> = (0..3)
+            .map(|_| CalibrationWindow {
+                counter: 700,
+                local_timer: 70,
+                cpu_total: 700,
+                runtime_us: 70_000,
+                wall_us: 70_000,
+                outside: 0.02,
+                cpu_busy: true,
+                migrated: false,
+            })
+            .collect();
+        let sum = sum_windows(&loaded_near);
         assert!(
-            calibration_verdict(150, busy, 0.1).is_err(),
-            "still misses ticks"
+            sum.verdict().is_ok(),
+            "exact under load binds: {:?}",
+            sum.verdict()
         );
+        // Below the runtime-share floor no window decides.
+        let below: Vec<CalibrationWindow> = (0..8)
+            .map(|_| window(28, 140, 21_000, 140_000, 0.05))
+            .collect();
+        let sum = sum_windows(&below);
+        assert_eq!(sum.used, 0);
+        assert_eq!(sum.discarded_share, 8);
+        assert!(sum.verdict().is_err(), "below-floor windows never qualify");
+    }
+
+    fn interrupts(local_timer: u64, total: u64) -> CpuInterrupts {
+        CpuInterrupts {
+            local_timer,
+            total,
+            rows: [
+                ("LOC:".to_string(), local_timer),
+                ("RES:".to_string(), total - local_timer),
+            ]
+            .into_iter()
+            .collect(),
+        }
+    }
+
+    #[test]
+    fn window_from_samples_maps_pairs_and_splits_wrap_from_broken() {
+        let window = window_from_samples(
+            (10, 80),
+            (1_000_000, 71_000_000),
+            &interrupts(1000, 2000),
+            &interrupts(1140, 2154),
+            140_000,
+            0.05,
+            true,
+            false,
+        );
+        assert_eq!(
+            window,
+            Ok(Some(CalibrationWindow {
+                counter: 70,
+                local_timer: 140,
+                cpu_total: 154,
+                runtime_us: 70_000,
+                wall_us: 140_000,
+                outside: 0.05,
+                cpu_busy: true,
+                migrated: false,
+            }))
+        );
+        // A wrapped /proc count discards the window.
+        assert_eq!(
+            window_from_samples(
+                (10, 80),
+                (1_000_000, 71_000_000),
+                &interrupts(4_294_967_290, 4_294_969_290),
+                &interrupts(3, 2003),
+                140_000,
+                0.05,
+                true,
+                false,
+            ),
+            Ok(None)
+        );
+        // A masked per-row decrease discards it the same way,
+        // however the aggregate totals move: the snapshots are
+        // decided inside, so mutating the caller to claim
+        // comparability (the old bool argument) cannot revive it.
+        let before = parse_proc_interrupts(
+            "            CPU0\n\
+             LOC:  1000   Local timer interrupts\n\
+            24:   500   PCI-MSI-edge      nvme0q0\n\
+            RES:   500   Rescheduling interrupts\n",
+            0,
+        )
+        .unwrap();
+        let after = parse_proc_interrupts(
+            "            CPU0\n\
+             LOC:  1140   Local timer interrupts\n\
+            24:   400   PCI-MSI-edge      nvme0q0\n\
+            RES:   614   Rescheduling interrupts\n",
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            window_from_samples(
+                (10, 80),
+                (1_000_000, 71_000_000),
+                &before,
+                &after,
+                140_000,
+                0.05,
+                true,
+                false,
+            ),
+            Ok(None)
+        );
+        // A backwards enabled time is likewise named on an
+        // incomparable pair, never masked by the discard (F10).
         assert!(
-            calibration_verdict(
-                3,
-                CpuInterrupts {
-                    local_timer: 3,
-                    total: 3
-                },
-                0.0
+            window_from_samples(
+                (10, 80),
+                (71_000_000, 1_000_000),
+                &before,
+                &after,
+                140_000,
+                0.05,
+                true,
+                false,
             )
-            .is_err(),
-            "tickless CPU"
+            .is_err()
         );
+        // A backwards counter is named even on an incomparable
+        // pair (the counter check comes first, seat F9).
+        assert!(
+            window_from_samples(
+                (80, 10),
+                (1_000_000, 71_000_000),
+                &before,
+                &after,
+                140_000,
+                0.05,
+                true,
+                false,
+            )
+            .is_err()
+        );
+        // The counter's own counts going backwards refuse by name,
+        // and are not decided disagreements.
+        for (counter, enabled) in [
+            ((80, 10), (1_000_000, 71_000_000)),
+            ((10, 80), (71_000_000, 1_000_000)),
+        ] {
+            let err = window_from_samples(
+                counter,
+                enabled,
+                &interrupts(1000, 2000),
+                &interrupts(1140, 2154),
+                140_000,
+                0.05,
+                true,
+                false,
+            )
+            .expect_err("a backwards counter refuses");
+            assert!(!err.contains(CALIBRATION_DECIDED), "{err}");
+        }
+    }
+
+    #[test]
+    fn only_busy_unmigrated_windows_within_the_cap_are_summed() {
+        let good = window(70, 70, 70_000, 70_000, 0.02);
+        let idle = CalibrationWindow {
+            cpu_busy: false,
+            ..good
+        };
+        let migrated = CalibrationWindow {
+            migrated: true,
+            ..good
+        };
+        let slow_reads = CalibrationWindow {
+            outside: 0.5,
+            ..good
+        };
+        let sum = sum_windows(&[good, idle, migrated, slow_reads]);
+        assert_eq!(sum.used, 1);
+        assert_eq!(sum.discarded, 3);
+        assert_eq!(sum.counter, 70);
+        assert_eq!(sum.timer_expected(), 70);
+        // The outside share is weighted by each window's own timer
+        // interrupts, not averaged per window.
+        let a = window(70, 70, 70_000, 70_000, 0.05);
+        let sum = sum_windows(&[a, window(140, 140, 70_000, 70_000, 0.0)]);
+        assert!(
+            (sum.outside() - 3.5 / 210.0).abs() < 1e-12,
+            "{}",
+            sum.outside()
+        );
+        // The read-share discard threshold, pinned: at the fraction
+        // a window is used, just above it discarded.
+        let at_cap = window(
+            70,
+            70,
+            70_000,
+            70_000,
+            1.0 / READ_SHARE_DISCARD_DIVISOR as f64,
+        );
+        assert_eq!(sum_windows(&[at_cap]).used, 1, "at the cap fraction");
+        let over_cap = window(70, 70, 70_000, 70_000, 0.07);
+        assert_eq!(sum_windows(&[over_cap]).discarded_outside, 1, "past it");
+        // An exact timer-only counter whose reads cost 12% of a
+        // short window: collection lengthens the window until the
+        // same fixed read cost is a small share, and there the exact
+        // counter (missing only the timer interrupts during its
+        // reads) binds.
+        let mut exact = window(552, 560, 560_000, 560_000, 0.015);
+        exact.cpu_total = 560; // timer only
+        let sum = sum_windows(&[exact]);
+        assert_eq!(sum.used, 1);
+        assert!(
+            sum.verdict().is_ok(),
+            "exact timer-only counter at diluted read share: {:?}",
+            sum.verdict()
+        );
+    }
+
+    /// The surviving halves of main's deleted spin-sum test,
+    /// restored with main's own distinct numbers so every field
+    /// is pinned separately: an empty (or discarded-only) sum has
+    /// no outside share, and the two-window sum is exact in every
+    /// field the verdict reads. Derived from sum_windows: used
+    /// windows add counter, scaled expected timer and raw timer;
+    /// near-exclusive ones additionally add counter_near,
+    /// total_near and timer_near_expected; outside() weights by
+    /// local-timer interrupts. Swapping counter and timer feeds
+    /// (either direction) breaks at least one equality here.
+    #[test]
+    fn sums_are_exact_across_windows_and_empty_outside_is_zero() {
+        assert_eq!(sum_windows(&[]).outside(), 0.0);
+        let discarded_only = sum_windows(&[window(70, 70, 28_000, 70_000, 0.05)]);
+        assert_eq!(discarded_only.used, 0);
+        assert_eq!(discarded_only.outside(), 0.0);
+        let spin =
+            |counter: u64, local_timer: u64, cpu_total: u64, outside: f64| CalibrationWindow {
+                counter,
+                local_timer,
+                cpu_total,
+                runtime_us: 70_000,
+                wall_us: 70_000,
+                outside,
+                cpu_busy: true,
+                migrated: false,
+            };
+        let sum = sum_windows(&[spin(60, 64, 70, 0.05), spin(130, 132, 140, 0.0)]);
+        assert_eq!(sum.counter, 190);
+        assert_eq!(sum.timer_total, 196);
+        assert_eq!(sum.timer_expected(), 196);
+        assert_eq!(sum.used, 2);
+        assert_eq!(sum.used_near, 2);
+        assert_eq!(sum.counter_near, 190);
+        assert_eq!(sum.total_near, 210);
+        assert_eq!(sum.timer_near_expected(), 196);
+        assert!(
+            (sum.outside() - 3.2 / 196.0).abs() < 1e-12,
+            "{}",
+            sum.outside()
+        );
+    }
+
+    #[test]
+    fn count_delta_refuses_a_wrap() {
+        assert_eq!(count_delta(10, 4), Some(6));
+        assert_eq!(count_delta(4, 4), Some(0));
+        assert_eq!(count_delta(3, 4_294_967_290), None, "32-bit row wrapped");
     }
 
     /// The counter is pinned and counts only the calling thread: bit 2 of the
@@ -512,24 +1450,32 @@ mod tests {
         assert_eq!(COUNTER_FLAGS & (0x3f << 4), 0);
     }
 
-    /// The tightest the binding is, pinned: at the 190-interrupt floor with no
-    /// time outside the counter, 180 passes and 179 does not. And one short
-    /// spin cannot pass on its own, however its counts line up: a 70 ms spin
-    /// measured counter 72, LOC 73, total 74 with 4.7% outside, where the slack
+    /// The tightest the lower binding is, pinned at main's bound: at
+    /// the 190-interrupt floor over a realistic 3 windows with no
+    /// time outside the counter, the allowance is the slack (10), so
+    /// 180 passes and 179 does not; the cap's worst case is 7/8
+    /// (167). And one short window cannot pass on its own, however
+    /// its counts line up: a 70 ms window measured counter 72,
+    /// expected 73, core total 74 with 4.7% outside, where the slack
     /// alone would admit a counter of 59 (81%).
     #[test]
     fn calibration_needs_about_95_percent_of_the_timer_interrupts() {
-        let floor = CpuInterrupts {
-            local_timer: MIN_CALIBRATION_TICKS,
-            total: MIN_CALIBRATION_TICKS,
-        };
-        assert_eq!(calibration_verdict(180, floor, 0.0), Ok(()));
-        assert!(calibration_verdict(179, floor, 0.0).is_err());
-        let one_short_spin = CpuInterrupts {
-            local_timer: 73,
-            total: 74,
-        };
-        assert!(calibration_verdict(72, one_short_spin, 0.047).is_err());
-        assert!(calibration_verdict(59, one_short_spin, 0.047).is_err());
+        let floor = MIN_CALIBRATION_TICKS;
+        assert!(verdict(180, floor, floor, 0.0, 3));
+        assert!(!verdict(179, floor, floor, 0.0, 3));
+        assert_eq!(calibration_allowance(floor, 0.0, floor), CALIBRATION_SLACK);
+        assert_eq!(
+            calibration_allowance(floor, 0.0, floor),
+            CALIBRATION_SLACK,
+            "one tick per window boundary"
+        );
+        // However large the outside share and window count grow, the
+        // allowance never exceeds the stated fraction of expected.
+        assert_eq!(
+            calibration_allowance(1_000_000, 1.0, floor),
+            floor / ALLOWANCE_CAP_DIVISOR
+        );
+        assert!(!verdict(72, 73, 74, 0.047, 1));
+        assert!(!verdict(59, 73, 74, 0.047, 1));
     }
 }

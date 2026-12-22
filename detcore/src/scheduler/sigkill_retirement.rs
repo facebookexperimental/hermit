@@ -692,12 +692,7 @@ impl Scheduler {
                 {
                     self.child_exit_sigchld.join_cohort(process, cohort);
                 }
-                self.blocked.timed_waiters.insert_child_exit(
-                    deadline,
-                    process,
-                    parent,
-                    parent_thread,
-                );
+                self.commit_child_exit(deadline, process, parent, parent_thread);
             }
         }
     }
@@ -1378,7 +1373,7 @@ mod tests {
                 for raw in waiters {
                     let tid = DetTid::from_raw(raw);
                     super::super::test::register_known_thread_for(&mut scheduler, tid);
-                    scheduler.sleep_futex_waiter(&tid, *futex, None, u32::MAX, None);
+                    scheduler.sleep_futex_waiter(&tid, *futex, None, u32::MAX, None, None);
                 }
             }
             let token = scheduler

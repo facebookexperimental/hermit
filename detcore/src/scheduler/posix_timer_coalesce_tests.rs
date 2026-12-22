@@ -138,6 +138,7 @@ impl Family {
             Some(LogicalTime::from_nanos(at)),
             LogicalTime::from_nanos(interval),
             Signal::SIGUSR1.into(),
+            None,
         );
     }
 
@@ -330,6 +331,7 @@ fn a_delivery_reports_the_timer_as_its_stop_found_it() {
         None,
         LogicalTime::from_nanos(0),
         Signal::SIGUSR1.into(),
+        None,
     );
     let info = f
         .sched
@@ -962,8 +964,15 @@ fn a_forked_child_takes_handler_masks_but_no_timer_history() {
 fn arming_itimer_real_ends_the_sigalrm_pair() {
     let mut f = family();
     let t = LogicalTime::from_nanos;
-    f.sched
-        .register_alarm(f.process, f.leader, t(0), t(1_000), t(0), Signal::SIGALRM);
+    f.sched.register_alarm(
+        f.process,
+        f.leader,
+        t(0),
+        t(1_000),
+        t(0),
+        Signal::SIGALRM,
+        None,
+    );
     assert!(
         f.sched
             .signal_unobservable

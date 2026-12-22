@@ -21,7 +21,6 @@
 use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs::File;
-use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirEntryExt;
@@ -32,6 +31,7 @@ use std::sync::Arc;
 
 use detcore::Config;
 use detcore::Detcore;
+use detcore_testutils::emit;
 use reverie::ExitStatus;
 
 fn ino_of_fd(fd: i32) -> u64 {
@@ -294,13 +294,14 @@ fn removals_guest(root: &tempfile::TempDir) {
     assert_eq!(read_back(top - 260, to_bytes.len()), to_bytes);
     drop(stack);
 
-    // Straight to descriptor 1: `println!` in a test thread goes to the
-    // harness's capture buffer, which the forked guest cannot hand back.
+    // Through the shared primitive: a print macro in a test thread goes
+    // to the harness's capture buffer, which the forked guest cannot
+    // hand back.
     let report = format!(
         "retired {number} {removed_directory} {replaced} {held_number}\n\
          kept {linked} {moved} {left_number} {right_number} {unnamed}\n"
     );
-    std::io::Write::write_all(&mut std::io::stdout(), report.as_bytes()).unwrap();
+    emit(&report);
     drop(reopened);
     drop(file);
 }
@@ -734,11 +735,9 @@ fn a_reused_inode_gets_a_fresh_number_however_it_is_first_reached() {
             "{reach:?}: Detcore counted no reused inode in {cycles} cycles, though the guest saw \
              the host reuse a device number"
         );
-        writeln!(
-            std::io::stdout(),
-            "inode reuse: {reach:?} saw {reused} reused inode(s) in {cycles} cycles"
-        )
-        .unwrap();
+        emit(&format!(
+            "inode reuse: {reach:?} saw {reused} reused inode(s) in {cycles} cycles\n"
+        ));
     }
-    writeln!(std::io::stdout(), "inode reuse: checked 5 ways").unwrap();
+    emit("inode reuse: checked 5 ways\n");
 }

@@ -63,6 +63,7 @@ use crate::digest::Digest;
 use crate::dirents::DirentFormat;
 use crate::syscalls::helpers::poll_nfds;
 use crate::types::DetTid;
+use crate::r#unsafe::GuestCopies;
 
 /// One contiguous run of guest bytes a completed syscall moved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,7 +301,7 @@ fn iovec_extents<M: MemoryAccess>(
     let mut iovecs: Vec<libc::iovec> = (0..iov_count)
         .map(|_| unsafe { std::mem::zeroed() })
         .collect();
-    memory.read_values(iov_address.into(), &mut iovecs)?;
+    memory.read_plain_values(iov_address.into(), &mut iovecs)?;
     Ok(iovec_extents_from_slice(&iovecs, moved))
 }
 
@@ -381,7 +382,7 @@ fn msghdr_extents<M: MemoryAccess>(
         return Ok(Vec::new());
     }
     let address: AddrMut<'_, Msghdr> = AddrMut::from_raw(msg_addr).ok_or(Errno::EFAULT)?;
-    let message: Msghdr = memory.read_value(address)?;
+    let message: Msghdr = memory.read_plain(address)?;
     iovec_extents(memory, message.msg_iov as usize, message.msg_iovlen, moved)
 }
 
@@ -415,7 +416,7 @@ fn mmsghdr_extents<M: MemoryAccess>(
     // SAFETY: `mmsghdr` is a plain C record; an all-zero value is a valid
     // staging value that `read_values` immediately overwrites.
     let mut headers: Vec<Mmsghdr> = (0..count).map(|_| unsafe { std::mem::zeroed() }).collect();
-    memory.read_values(address.into(), &mut headers)?;
+    memory.read_plain_values(address.into(), &mut headers)?;
 
     let mut out = Vec::new();
     for header in &headers {
@@ -549,12 +550,12 @@ fn stat_fields<M: MemoryAccess>(memory: &M, call: &Syscall, ret: i64) -> Option<
     let stat: crate::stat::DetStat = match call {
         Syscall::Statx(c) => {
             let addr = c.statx()?.0;
-            (&memory.read_value(addr).ok()?).into()
+            (&memory.read_plain(addr).ok()?).into()
         }
         _ => {
             let (addr, _) = stat_buffer(call)?;
             let addr = AddrMut::<libc::stat>::from_raw(addr? as usize)?;
-            (&memory.read_value(addr).ok()?).into()
+            (&memory.read_plain(addr).ok()?).into()
         }
     };
     let time = |t: &reverie::syscalls::Timespec| format!("{}.{:09}", t.tv_sec, t.tv_nsec);
@@ -1062,6 +1063,7 @@ mod event_tests {
     use reverie::GlobalRPC;
     use reverie::GlobalTool;
     use reverie::Pid;
+    use reverie::syscalls::RemoteIoVec;
     use reverie::syscalls::SyscallArgs;
     use tokio::sync::oneshot;
     use tracing::Event;
@@ -1114,7 +1116,7 @@ mod event_tests {
         /// Spare the digest's aligned eight-byte word reads from
         /// `digest_error`, so that only the wider read at `FIRST_DEST` fails.
         digest_error_spares_words: bool,
-        /// Exact (`read_vectored`) reads, which the digest makes only after a
+        /// Exact (`read_remote_vectored`) reads, which the digest makes only after a
         /// scalar read fails, and the error they return at `FIRST_DEST`.
         exact_reads: Vec<(usize, usize)>,
         exact_error: Option<Errno>,
@@ -1143,7 +1145,7 @@ mod event_tests {
         fn iovec(&self, index: usize) -> (usize, usize) {
             let address = IOV + index * std::mem::size_of::<libc::iovec>();
             let iov: libc::iovec = self
-                .read_value(Addr::<libc::iovec>::from_raw(address).unwrap())
+                .read_plain(Addr::<libc::iovec>::from_raw(address).unwrap())
                 .unwrap();
             (iov.iov_base as usize, iov.iov_len)
         }
@@ -1161,6 +1163,24 @@ mod event_tests {
     }
 
     impl MemoryAccess for EventMemory {
+        const NUMERIC_VECTORED: bool = true;
+
+        fn read_vectored(
+            &self,
+            read_from: &[IoSlice],
+            write_to: &mut [IoSliceMut],
+        ) -> Result<usize, Errno> {
+            reverie::syscalls::read_vectored_by_number(self, read_from, write_to)
+        }
+
+        fn write_vectored(
+            &mut self,
+            read_from: &[IoSlice],
+            write_to: &mut [IoSliceMut],
+        ) -> Result<usize, Errno> {
+            reverie::syscalls::write_vectored_by_number(self, read_from, write_to)
+        }
+
         fn write_with_user_access(
             &mut self,
             addr: AddrMut<u8>,
@@ -1194,18 +1214,18 @@ mod event_tests {
         /// failed; any other vectored read is still a fixture violation. It is
         /// audited like a scalar read, so a phase that forbids memory reads
         /// also forbids this one.
-        fn read_vectored(
+        fn read_remote_vectored(
             &self,
-            remote: &[IoSlice],
+            remote: &[RemoteIoVec],
             local: &mut [IoSliceMut],
         ) -> Result<usize, Errno> {
             let ([remote], [local]) = (remote, local) else {
                 panic!("event fixture must use its scalar memory override")
             };
-            let start = remote.as_ptr() as usize;
-            assert_eq!(remote.len(), local.len());
+            let start = remote.address();
+            assert_eq!(remote.length(), local.len());
             let mut reads = self.1.lock().unwrap();
-            reads.exact_reads.push((start, remote.len()));
+            reads.exact_reads.push((start, remote.length()));
             if reads.import_failed {
                 reads.after_import_error.push("exact-read");
             }
@@ -1222,10 +1242,10 @@ mod event_tests {
             Ok(local.len())
         }
 
-        fn write_vectored(
+        fn write_remote_vectored(
             &mut self,
             _local: &[IoSlice],
-            _remote: &mut [IoSliceMut],
+            _remote: &[RemoteIoVec],
         ) -> Result<usize, Errno> {
             panic!("event fixture must use its scalar memory override")
         }
@@ -1305,7 +1325,7 @@ mod event_tests {
 
     struct EventGuest {
         config: Config,
-        thread: ThreadState<()>,
+        thread: ThreadState<crate::SeededMode>,
         memory: EventMemory,
         injected_iovecs: Vec<(usize, usize)>,
         injected_zero_reads: usize,
@@ -1532,11 +1552,11 @@ mod event_tests {
             self.memory.clone()
         }
 
-        fn thread_state_mut(&mut self) -> &mut ThreadState<()> {
+        fn thread_state_mut(&mut self) -> &mut ThreadState<crate::SeededMode> {
             &mut self.thread
         }
 
-        fn thread_state(&self) -> &ThreadState<()> {
+        fn thread_state(&self) -> &ThreadState<crate::SeededMode> {
             &self.thread
         }
 
@@ -1605,7 +1625,10 @@ mod event_tests {
                         stat.st_mode = libc::S_IFREG | 0o600;
                         stat.st_nlink = 1;
                         stat.st_size = 8;
-                        self.memory.write_value(call.stat().unwrap().0, &stat)?;
+                        self.memory.write_value(
+                            call.stat().unwrap().0.cast::<crate::guest_abi::GuestStat>(),
+                            &crate::guest_abi::GuestStat::from(&stat),
+                        )?;
                         return Ok(0);
                     }
                     Syscall::Fcntl(call) => {
@@ -1775,7 +1798,7 @@ mod event_tests {
             })
         };
         let pid = DetPid::from_raw(1);
-        let mut thread = ThreadState::new(pid, &config, ());
+        let mut thread = ThreadState::<crate::SeededMode>::new(pid, &config, ());
         thread.detpid = Some(pid);
         let fd = DetFd::new(FD, OFlag::O_RDONLY, ty, OpenFileId::new(pid, 99));
         if ty == FdType::Pipe {
@@ -2750,7 +2773,7 @@ mod event_tests {
         fn reported_system_ns(guest: &EventGuest) -> u64 {
             let usage: libc::rusage = guest
                 .memory
-                .read_value(Addr::<libc::rusage>::from_raw(USAGE).unwrap())
+                .read_plain(Addr::<libc::rusage>::from_raw(USAGE).unwrap())
                 .unwrap();
             usage.ru_stime.tv_sec as u64 * 1_000_000_000 + usage.ru_stime.tv_usec as u64 * 1_000
         }
@@ -4243,6 +4266,8 @@ mod tests {
         }
     }
 
+    use reverie::syscalls::RemoteIoVec;
+
     use super::*;
 
     #[test]
@@ -4686,21 +4711,39 @@ mod tests {
     }
 
     impl MemoryAccess for PeekModel {
+        const NUMERIC_VECTORED: bool = true;
+
         fn read_vectored(
             &self,
-            remote: &[std::io::IoSlice],
+            read_from: &[std::io::IoSlice],
+            write_to: &mut [std::io::IoSliceMut],
+        ) -> Result<usize, Errno> {
+            reverie::syscalls::read_vectored_by_number(self, read_from, write_to)
+        }
+
+        fn write_vectored(
+            &mut self,
+            read_from: &[std::io::IoSlice],
+            write_to: &mut [std::io::IoSliceMut],
+        ) -> Result<usize, Errno> {
+            reverie::syscalls::write_vectored_by_number(self, read_from, write_to)
+        }
+
+        fn read_remote_vectored(
+            &self,
+            remote: &[RemoteIoVec],
             local: &mut [std::io::IoSliceMut],
         ) -> Result<usize, Errno> {
             let ([remote], [local]) = (remote, local) else {
                 panic!("one extent per vectored read")
             };
-            self.readv(remote.as_ptr() as usize, local)
+            self.readv(remote.address(), local)
         }
 
-        fn write_vectored(
+        fn write_remote_vectored(
             &mut self,
             _local: &[std::io::IoSlice],
-            _remote: &mut [std::io::IoSliceMut],
+            _remote: &[RemoteIoVec],
         ) -> Result<usize, Errno> {
             unreachable!("the digest does not write")
         }

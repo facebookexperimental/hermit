@@ -121,6 +121,7 @@ rust_library(
         "fbsource//third-party/rust:tempfile",
         "fbsource//third-party/rust:tokio",
         "fbsource//third-party/rust:tracing",
+        "fbsource//third-party/rust:zerocopy",
         "//hermetic_infra/hermit/detcore-model:detcore-model",
     ],
 )
@@ -468,3 +469,15 @@ buck_filegroup(
         "tests/testutils/Cargo.toml",
     ]
 ]
+
+# This package's Rust sources and Cargo manifests, at their paths, for the
+# pinned-rustfmt contract test (fb-only/contract_checks:check-rustfmt-roots-gate),
+# which assembles its tree from every Hermit package's :rustfmt-sources.
+buck_filegroup(
+    name = "rustfmt-sources",
+    srcs = glob([
+        "**/*.rs",
+        "**/Cargo.toml",
+    ]),
+    visibility = ["//hermetic_infra/hermit/fb-only/contract_checks:"],
+)

@@ -19,10 +19,13 @@ it ran under. Replaying it under the other setting (`--replay-preemptions-from`,
 `--replay-schedule-from`, or as an analysis input) is refused. A schedule
 written before the setting was stored states nothing and is replayed under
 either. The setting is not the only input to the handler-return reports:
-`--imprecise-timers`, `--gdbserver` and an inherited seccomp filter turn them
-off too, so `hermit analyze --imprecise-search`, whose search runs without
-them and whose precise replay runs with them, can differ in the timer cases
-below. Record and replay (`hermit record`) run with the copy off; the copy
+`--gdbserver`, an inherited seccomp filter, and imprecise timers where they
+apply (a non-recording `--imprecise-timers` run) turn them off too. A run
+recording preemptions arms every slice end precisely despite
+`--imprecise-timers`, so it asks for the reports exactly as its precise
+replay does: `hermit analyze --imprecise-search`, whose search runs record
+preemptions, therefore observes handler returns in the search and in the
+replay alike. Record and replay (`hermit record`) run with the copy off; the copy
 never asks for handler-return reports there, so its own decisions read what
 `/proc` reads either way.
 
@@ -76,8 +79,10 @@ On ptrace, the copy also asks the backend to report each guest
 `rt_sigreturn` before it runs, so the copy follows handler returns exactly
 instead of guessing them. It asks only when Hermit measured that the guest
 inherits no seccomp filter and no gdbserver is attached (`--gdbserver`),
-and not under `--imprecise-timers`, whose preemption events a reported
-return would cancel past their period without requesting them again.
+and not where imprecise timers apply (a non-recording `--imprecise-timers`
+run), whose preemption events a reported return would cancel past their
+period without requesting them again. A recording run arms precisely
+despite the flag, so the reports are asked for there as in its replay.
 Without the reports the copy guesses returns from the kernel's mask, as it
 always did. The reports cost something, and in a few cases they change
 the run:
