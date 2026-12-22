@@ -124,7 +124,7 @@ keeps is that root's: a ramfs, proc and sysfs, and Hermit's own tmpfs for
 system is a ramfs and not a tmpfs because a tmpfs mounted in a user
 namespace prints the numeric uid and gid of its owner in its options,
 which the recording would keep. The script needs `unshare`, `mount`,
-`pivot_root`, `ldd` and `umount` and user namespaces. The recipe:
+`pivot_root`, `readelf` and `umount` and user namespaces. The recipe:
 
     set -o pipefail
     HERMIT=<the hermit binary> PROBE=<the guest> OUT=<an empty directory> \
@@ -145,7 +145,10 @@ when the copy is whole: 1 for this guest, which prints the seven FIXED lines
 and exits 1, with 1 in `$OUT/status` and 0 in `$OUT/copy-status`. It exits
 with 70 instead when the copy failed or holds no recording, and with 71
 when the namespace ended before it had a recording to copy, so that a
-failed copy cannot be taken for the guest's own exit. Check in the
+failed copy cannot be taken for the guest's own exit. It exits with 72
+instead when a binary doesn't resolve inside the root the libraries it
+resolved on the host, which nothing else would notice; once a recording
+exists, 72 is hermit's own status again. Check in the
 recording without its top-level `exe` file. The recorded paths are the
 0x1aa recording's, and the guest prints the same seven FIXED lines and
 exits 1, byte for byte as in the 0x1aa recording's
