@@ -98,8 +98,80 @@ impl Case {
     }
 }
 
-/// Why the host cannot use the v3 profile, as one sentence for the refusal.
-pub type ProbeRefusal = String;
+/// Why the host cannot use the v3 profile: one sentence for the
+/// refusal, and whether the probe reached no verdict at all. The
+/// producer sets `undecided`, because only it knows whether a
+/// calibration ran out of windows or a counter disagreed; admission
+/// reads the field to decide its one retry, so rewording a message
+/// cannot quietly turn an undecided outcome into a decided refusal
+/// (or the reverse).
+///
+/// The field is the auto retry class, and nothing wider. A refusal
+/// that isn't undecided still needn't be a decided fact about the
+/// host: the calibration lower-bound and too-few-ticks refusals say
+/// the calibration couldn't bind, they don't retry, and they don't
+/// cache either. Cacheability is a separate, narrower question,
+/// which admission answers with the producer-owned leads below
+/// ([`is_decided_calibration_refusal`] and [`FPU_RELOAD_INSTABILITY`],
+/// matched at the lead of live and loaded refusals alike). Only
+/// [`is_did_not_finish_refusal`] is disk-only, because the stored
+/// form this binary writes is text-only by design and the xinuse-v3
+/// key depends on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeRefusal {
+    why: String,
+    undecided: bool,
+}
+
+impl ProbeRefusal {
+    /// A refusal outside the auto retry class. Some of these decide
+    /// a fact about the counter and some only say this run couldn't
+    /// bind it, so this isn't a claim that a caller may cache it.
+    pub fn refused(why: impl Into<String>) -> Self {
+        ProbeRefusal {
+            why: why.into(),
+            undecided: false,
+        }
+    }
+
+    /// An outcome that reached no verdict: attempts, budget or
+    /// decidable windows ran out, which load alone can cause.
+    pub fn did_not_finish(why: impl Into<String>) -> Self {
+        ProbeRefusal {
+            why: why.into(),
+            undecided: true,
+        }
+    }
+
+    pub fn why(&self) -> &str {
+        &self.why
+    }
+
+    pub fn is_undecided(&self) -> bool {
+        self.undecided
+    }
+
+    pub fn into_why(self) -> String {
+        self.why
+    }
+
+    /// This refusal with its sentence rewritten, keeping what the
+    /// producer decided about it: context added on the way up must
+    /// not lose the undecided flag, which is exactly how a text-only
+    /// refusal lost it.
+    pub fn map_why(self, rewrite: impl FnOnce(String) -> String) -> Self {
+        ProbeRefusal {
+            why: rewrite(self.why),
+            undecided: self.undecided,
+        }
+    }
+}
+
+impl std::fmt::Display for ProbeRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
 
 /// How the FPU-reload instability refusal begins. `Probe::compare` writes
 /// this constant verbatim as that refusal's lead, so admission, which
@@ -141,44 +213,45 @@ pub fn is_decided_calibration_refusal(reason: &str) -> bool {
 /// constant so producer and classifier cannot drift.
 pub const DID_NOT_FINISH_MARKER: &str = "did not finish";
 
-/// Whether a probe refusal reason is an undecided outcome: the
-/// probe or its calibration ran out of attempts, budget or
-/// decidable windows without reaching a verdict about the
-/// counter. Undecided is load-dependent by construction, the
-/// counterpart of [`is_decided_calibration_refusal`]'s decided
-/// disagreement.
+/// Whether stored refusal text names an undecided outcome. A live
+/// refusal carries that as [`ProbeRefusal::is_undecided`], set by
+/// its producer; this classifier is only for a verdict loaded from
+/// the decided cache, where the text is all the stored form carries
+/// and validate_decided_hit must refuse to reuse an undecided one.
+/// The stored form is text-only by design in this binary too, not
+/// merely a legacy of older ones, since the xinuse-v3 key binds it.
 pub fn is_did_not_finish_refusal(reason: &str) -> bool {
     reason.contains(DID_NOT_FINISH_MARKER)
 }
 
 /// The inconclusive-trials refusal text, built in one place so
 /// producer and classifier test share the exact bytes.
-pub(crate) fn inconclusive_refusal(mode: Mode, attempts: u32) -> String {
-    format!(
+pub(crate) fn inconclusive_refusal(mode: Mode, attempts: u32) -> ProbeRefusal {
+    ProbeRefusal::did_not_finish(format!(
         "no {mode:?} trial was certified in {attempts} attempts, so the \
          probe {DID_NOT_FINISH_MARKER}: the result is inconclusive"
-    )
+    ))
 }
 
 /// The counter-reopenings-exhausted refusal text, likewise.
-pub(crate) fn unreliable_refusal(why: &str, reopens: u32) -> String {
-    format!(
+pub(crate) fn unreliable_refusal(why: &str, reopens: u32) -> ProbeRefusal {
+    ProbeRefusal::did_not_finish(format!(
         "{why}, and it stayed unreliable after {reopens} \
          reopenings, so the qualification {DID_NOT_FINISH_MARKER}"
-    )
+    ))
 }
 
 /// The probe lock-wait refusal text, built in ONE place so the
 /// production producer and its end-to-end test share the exact
 /// bytes: a queueing timeout is a did-not-finish by construction.
-pub(crate) fn lock_wait_refusal(path: &std::path::Path, wait: std::time::Duration) -> String {
-    format!(
+pub(crate) fn lock_wait_refusal(path: &std::path::Path, wait: std::time::Duration) -> ProbeRefusal {
+    ProbeRefusal::did_not_finish(format!(
         "the probe lock {} was still held after {}ms, so the \
          qualification {DID_NOT_FINISH_MARKER}: another Hermit \
          probe is measuring or stuck",
         path.display(),
         wait.as_millis()
-    )
+    ))
 }
 
 /// How the hypervisor-exit instability refusal begins, written verbatim by
@@ -191,27 +264,27 @@ const HYPERVISOR_EXIT_INSTABILITY: &str = "XINUSE is not stable across a hypervi
 /// at all; PKRU is optional. Any other bit refuses, over all 64 bits.
 pub fn check_xcr0(xcr0: u64) -> Result<(), ProbeRefusal> {
     if xcr0 & !COVERED_XCR0 != 0 {
-        return Err(format!(
+        return Err(ProbeRefusal::refused(format!(
             "XCR0 {xcr0:#x} enables components the XINUSE probe does not cover \
              (it covers {COVERED_XCR0:#x})"
-        ));
+        )));
     }
     if xcr0 & 0b111 != 0b111 {
-        return Err(format!(
+        return Err(ProbeRefusal::refused(format!(
             "XCR0 {xcr0:#x} does not enable x87, SSE and AVX, which x86-64-v3 needs"
-        ));
+        )));
     }
     let avx512 = xcr0 & AVX512_COMPONENTS;
     if avx512 != 0 && avx512 != AVX512_COMPONENTS {
-        return Err(format!(
+        return Err(ProbeRefusal::refused(format!(
             "XCR0 {xcr0:#x} enables only some of the AVX-512 components"
-        ));
+        )));
     }
     let mpx = xcr0 & MPX_COMPONENTS;
     if mpx != 0 && mpx != MPX_COMPONENTS {
-        return Err(format!(
+        return Err(ProbeRefusal::refused(format!(
             "XCR0 {xcr0:#x} enables only some of the MPX components"
-        ));
+        )));
     }
     Ok(())
 }
@@ -229,7 +302,9 @@ fn extra_bits_from(value: Option<&std::ffi::OsStr>) -> Result<u64, ProbeRefusal>
         return Ok(0);
     };
     let malformed = || {
-        format!("{XCR0_EXTRA_TEST_ENV}={value:?} is not a bit mask (decimal, or 0x-prefixed hex)")
+        ProbeRefusal::refused(format!(
+            "{XCR0_EXTRA_TEST_ENV}={value:?} is not a bit mask (decimal, or 0x-prefixed hex)"
+        ))
     };
     let text = value.to_str().ok_or_else(malformed)?;
     let (digits, radix) = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
@@ -276,7 +351,7 @@ fn forced_refusal_from(value: Option<&std::ffi::OsStr>) -> Option<ProbeRefusal> 
              (forced by {PROBE_REFUSAL_TEST_ENV} for tests)"
         )
     };
-    Some(match value.to_str() {
+    Some(ProbeRefusal::refused(match value.to_str() {
         Some("fpu-reload") => fresh(),
         Some("calibration") => format!(
             "the interrupts-taken counter failed calibration: \
@@ -287,7 +362,7 @@ fn forced_refusal_from(value: Option<&std::ffi::OsStr>) -> Option<ProbeRefusal> 
             "{PROBE_REFUSAL_TEST_ENV}={value:?} is not fpu-reload \
              or calibration"
         ),
-    })
+    }))
 }
 
 /// The forced refusal when [`PROBE_REFUSAL_TEST_ENV`] is set, else
@@ -305,10 +380,10 @@ pub fn forced_probe_refusal() -> Option<ProbeRefusal> {
 pub fn pkru_usable(xcr0: u64, ospke: bool) -> Result<bool, ProbeRefusal> {
     let component = xcr0 & (1 << PKRU_COMPONENT) != 0;
     if component && !ospke {
-        return Err(format!(
+        return Err(ProbeRefusal::refused(format!(
             "XCR0 {xcr0:#x} enables PKRU but the kernel has not enabled protection keys \
              (OSPKE is clear)"
-        ));
+        )));
     }
     Ok(component)
 }
@@ -857,10 +932,10 @@ impl Layout {
             components,
         };
         if layout.size == 0 || layout.size + 64 > USED_BYTES {
-            return Err(format!(
+            return Err(ProbeRefusal::refused(format!(
                 "the XSAVE area for XCR0 {xcr0:#x} is {} bytes, outside what the probe holds",
                 layout.size
-            ));
+            )));
         }
         Ok(layout)
     }
@@ -1024,10 +1099,10 @@ fn switches_and_faults() -> Result<i64, ProbeRefusal> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     // SAFETY: `usage` is writable and RUSAGE_THREAD names the calling thread.
     if unsafe { libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) } != 0 {
-        return Err(format!(
+        return Err(ProbeRefusal::refused(format!(
             "getrusage failed: {}",
             std::io::Error::last_os_error()
-        ));
+        )));
     }
     // SAFETY: getrusage succeeded and initialized it.
     let u = unsafe { usage.assume_init() };
@@ -1042,11 +1117,12 @@ fn switches_and_faults() -> Result<i64, ProbeRefusal> {
 fn cpu_timeslices(cpu: usize) -> Result<u64, ProbeRefusal> {
     use std::io::BufRead;
     let file = std::fs::File::open("/proc/schedstat")
-        .map_err(|e| format!("cannot read /proc/schedstat: {e}"))?;
+        .map_err(|e| ProbeRefusal::refused(format!("cannot read /proc/schedstat: {e}")))?;
     let want = format!("cpu{cpu} ");
     let mut text = String::new();
     for line in std::io::BufReader::with_capacity(4096, file).lines() {
-        let line = line.map_err(|e| format!("cannot read /proc/schedstat: {e}"))?;
+        let line =
+            line.map_err(|e| ProbeRefusal::refused(format!("cannot read /proc/schedstat: {e}")))?;
         let done = line.starts_with(&want);
         text.push_str(&line);
         text.push('\n');
@@ -1066,11 +1142,11 @@ pub fn parse_schedstat_timeslices(text: &str, cpu: usize) -> Result<u64, ProbeRe
         .next()
         .and_then(|l| l.strip_prefix("version "))
         .and_then(|v| v.trim().parse::<u32>().ok())
-        .ok_or("/proc/schedstat has no version line")?;
+        .ok_or_else(|| ProbeRefusal::refused("/proc/schedstat has no version line"))?;
     if !(15..=17).contains(&version) {
-        return Err(format!(
+        return Err(ProbeRefusal::refused(format!(
             "/proc/schedstat version {version} is not one whose cpu line the probe reads (15-17)"
-        ));
+        )));
     }
     let want = format!("cpu{cpu}");
     for line in lines {
@@ -1079,10 +1155,16 @@ pub fn parse_schedstat_timeslices(text: &str, cpu: usize) -> Result<u64, ProbeRe
             return fields
                 .nth(8)
                 .and_then(|f| f.parse::<u64>().ok())
-                .ok_or_else(|| format!("/proc/schedstat line for {want} has no timeslice count"));
+                .ok_or_else(|| {
+                    ProbeRefusal::refused(format!(
+                        "/proc/schedstat line for {want} has no timeslice count"
+                    ))
+                });
         }
     }
-    Err(format!("/proc/schedstat has no line for {want}"))
+    Err(ProbeRefusal::refused(format!(
+        "/proc/schedstat has no line for {want}"
+    )))
 }
 
 /// What the probe found, bound into a run's manifest and printed on request.
@@ -1153,11 +1235,11 @@ const PROBE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(180)
 
 /// The one deadline-refusal text every budget check returns.
 fn deadline_refusal(bound: std::time::Duration) -> ProbeRefusal {
-    format!(
+    ProbeRefusal::did_not_finish(format!(
         "the XINUSE probe {DID_NOT_FINISH_MARKER} within {} seconds, so its result \
          would be inconclusive",
         bound.as_secs()
-    )
+    ))
 }
 
 /// Refuses once `started` is more than `bound` ago.
@@ -1184,6 +1266,28 @@ pub(crate) struct MeasuredFacts {
 pub(crate) struct ProbeOutcome {
     pub(crate) measured: Option<MeasuredFacts>,
     pub(crate) result: Result<ProbeReport, ProbeRefusal>,
+}
+
+/// A bounded qualification's verdict and where it came from.
+/// `cached` is set only where the under-lock recheck supplied the
+/// verdict, because this layer is the one place that knows: a
+/// deadline refusal after a hit is not a cached verdict, and a
+/// measured report whose calibration text happens to end with any
+/// particular words is not one either. Admission used to infer this
+/// from a "(decided-cached)" suffix on the calibration sentence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CachedProbe {
+    pub(crate) result: Result<ProbeReport, ProbeRefusal>,
+    pub(crate) cached: bool,
+}
+
+impl CachedProbe {
+    pub(crate) fn measured(result: Result<ProbeReport, ProbeRefusal>) -> Self {
+        CachedProbe {
+            result,
+            cached: false,
+        }
+    }
 }
 
 /// A decided-cache recheck taken under the probe lock.
@@ -1219,7 +1323,7 @@ pub(crate) fn qualify_cached(
     options: ProbeOptions,
     budget: std::time::Duration,
     hooks: &DecidedHooks<'_>,
-) -> Result<ProbeReport, ProbeRefusal> {
+) -> CachedProbe {
     qualify_bounded(options, budget, Some(hooks), CalibrationSource::Cached)
 }
 
@@ -1228,9 +1332,9 @@ fn qualify_bounded(
     budget: std::time::Duration,
     hooks: Option<&DecidedHooks<'_>>,
     source: CalibrationSource,
-) -> Result<ProbeReport, ProbeRefusal> {
+) -> CachedProbe {
     if let Some(forced) = forced_probe_refusal() {
-        return Err(forced);
+        return CachedProbe::measured(Err(forced));
     }
     // SAFETY: getuid has no preconditions.
     let uid = unsafe { libc::getuid() };
@@ -1244,11 +1348,13 @@ fn qualify_bounded(
         {
             Ok(handle) => handle.join().unwrap_or_else(|_| ProbeOutcome {
                 measured: None,
-                result: Err("the probe thread panicked".to_owned()),
+                result: Err(ProbeRefusal::refused("the probe thread panicked")),
             }),
             Err(error) => ProbeOutcome {
                 measured: None,
-                result: Err(format!("cannot start the probe thread: {error}")),
+                result: Err(ProbeRefusal::refused(format!(
+                    "cannot start the probe thread: {error}"
+                ))),
             },
         }
     })
@@ -1262,13 +1368,13 @@ pub fn qualify(options: ProbeOptions) -> Result<ProbeReport, ProbeRefusal> {
     // only. It lives in the coordination directory, which per-test
     // TMPDIR isolation cannot split
     // ([`crate::host_qualification::coordination_dir`]).
-    qualify_bounded(options, CALIBRATION_BUDGET, None, CalibrationSource::Cached)
+    qualify_bounded(options, CALIBRATION_BUDGET, None, CalibrationSource::Cached).result
 }
 
 /// [`qualify`] measuring its calibration fresh: no calibration-cache load
 /// or store, and no decided cache either.
 pub fn qualify_fresh(options: ProbeOptions) -> Result<ProbeReport, ProbeRefusal> {
-    qualify_bounded(options, CALIBRATION_BUDGET, None, CalibrationSource::Fresh)
+    qualify_bounded(options, CALIBRATION_BUDGET, None, CalibrationSource::Fresh).result
 }
 
 /// [`qualify`] with its lock path and probe runner named, for tests.
@@ -1302,6 +1408,7 @@ fn qualify_serialized(
             result: run(options),
         },
     )
+    .result
 }
 
 /// `qualify_serialized` within one total clock: the lock wait
@@ -1317,57 +1424,64 @@ fn qualify_serialized_within(
     budget: std::time::Duration,
     hooks: Option<&DecidedHooks<'_>>,
     run: impl FnOnce(ProbeOptions) -> ProbeOutcome,
-) -> Result<ProbeReport, ProbeRefusal> {
-    if !(MIN_REPETITIONS..=MAX_REPETITIONS).contains(&options.repetitions) {
-        return Err(format!(
-            "the probe needs {MIN_REPETITIONS} to {MAX_REPETITIONS} repetitions, not {}",
-            options.repetitions
-        ));
-    }
-    // The refuse-only test seam, before measuring: with it unset
-    // nothing here runs.
-    if std::env::var_os(XCR0_EXTRA_TEST_ENV).is_some() {
-        // SAFETY: XGETBV with ECX 0, as in `Layout::host`.
-        let xcr0 = unsafe { std::arch::x86_64::_xgetbv(0) };
-        check_forced_extra_bits(xcr0)?;
-    }
-    let remaining = budget.saturating_sub(started.elapsed());
-    if remaining.is_zero() {
-        return Err(deadline_refusal(budget));
-    }
-    let _serialized = ProbeLock::acquire_within(lock_path, remaining)?;
-    check_probe_deadline(started, budget)?;
-    if let Some(hit) = hooks.and_then(|hooks| (hooks.recheck)()) {
+) -> CachedProbe {
+    let mut cached = false;
+    let result = (|| {
+        if !(MIN_REPETITIONS..=MAX_REPETITIONS).contains(&options.repetitions) {
+            return Err(ProbeRefusal::refused(format!(
+                "the probe needs {MIN_REPETITIONS} to {MAX_REPETITIONS} repetitions, not {}",
+                options.repetitions
+            )));
+        }
+        // The refuse-only test seam, before measuring: with it unset
+        // nothing here runs.
+        if std::env::var_os(XCR0_EXTRA_TEST_ENV).is_some() {
+            // SAFETY: XGETBV with ECX 0, as in `Layout::host`.
+            let xcr0 = unsafe { std::arch::x86_64::_xgetbv(0) };
+            check_forced_extra_bits(xcr0)?;
+        }
+        let remaining = budget.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(deadline_refusal(budget));
+        }
+        let _serialized = ProbeLock::acquire_within(lock_path, remaining)?;
         check_probe_deadline(started, budget)?;
-        return hit;
-    }
-    check_probe_deadline(started, budget)?;
-    let remaining = budget.saturating_sub(started.elapsed());
-    let backdated = std::time::Instant::now()
-        .checked_sub(CALIBRATION_BUDGET.saturating_sub(remaining))
-        .unwrap_or_else(std::time::Instant::now);
-    check_probe_deadline(backdated, CALIBRATION_BUDGET)?;
-    // Measuring for real, after the final miss: only now does
-    // the caller announce that qualification takes seconds.
-    if let Some(hooks) = hooks {
-        (hooks.announce)();
-    }
-    options.started = Some(backdated);
-    // One clock for the whole call: the matrix shares the same
-    // budget instant the calibration checks expire at.
-    options.deadline = Some(CALIBRATION_BUDGET);
-    let outcome = run(options);
-    // Publish BEFORE the lock drops, so the next waiter's
-    // under-lock recheck already sees this verdict. The store
-    // hook refuses to START a publication after the deadline;
-    // a store already in flight may still complete past it,
-    // and this call then returns the deadline refusal below
-    // while later runs may reuse that stored verdict.
-    if let Some(hooks) = hooks {
-        (hooks.store)(outcome.measured.as_ref(), &outcome.result);
-    }
-    check_probe_deadline(started, budget)?;
-    outcome.result
+        if let Some(hit) = hooks.and_then(|hooks| (hooks.recheck)()) {
+            // The deadline check comes first: past it this call returns
+            // its own undecided refusal, not the cached verdict.
+            check_probe_deadline(started, budget)?;
+            cached = true;
+            return hit;
+        }
+        check_probe_deadline(started, budget)?;
+        let remaining = budget.saturating_sub(started.elapsed());
+        let backdated = std::time::Instant::now()
+            .checked_sub(CALIBRATION_BUDGET.saturating_sub(remaining))
+            .unwrap_or_else(std::time::Instant::now);
+        check_probe_deadline(backdated, CALIBRATION_BUDGET)?;
+        // Measuring for real, after the final miss: only now does
+        // the caller announce that qualification takes seconds.
+        if let Some(hooks) = hooks {
+            (hooks.announce)();
+        }
+        options.started = Some(backdated);
+        // One clock for the whole call: the matrix shares the same
+        // budget instant the calibration checks expire at.
+        options.deadline = Some(CALIBRATION_BUDGET);
+        let outcome = run(options);
+        // Publish BEFORE the lock drops, so the next waiter's
+        // under-lock recheck already sees this verdict. The store
+        // hook refuses to START a publication after the deadline;
+        // a store already in flight may still complete past it,
+        // and this call then returns the deadline refusal below
+        // while later runs may reuse that stored verdict.
+        if let Some(hooks) = hooks {
+            (hooks.store)(outcome.measured.as_ref(), &outcome.result);
+        }
+        check_probe_deadline(started, budget)?;
+        outcome.result
+    })();
+    CachedProbe { result, cached }
 }
 
 /// An exclusive `flock` on a per-user file in the coordination
@@ -1391,16 +1505,26 @@ impl ProbeLock {
             .write(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
-            .map_err(|e| format!("cannot open the probe lock {}: {e}", path.display()))?;
+            .map_err(|e| {
+                ProbeRefusal::refused(format!(
+                    "cannot open the probe lock {}: {e}",
+                    path.display()
+                ))
+            })?;
         let is_file = file
             .metadata()
-            .map_err(|e| format!("cannot stat the probe lock {}: {e}", path.display()))?
+            .map_err(|e| {
+                ProbeRefusal::refused(format!(
+                    "cannot stat the probe lock {}: {e}",
+                    path.display()
+                ))
+            })?
             .is_file();
         if !is_file {
-            return Err(format!(
+            return Err(ProbeRefusal::refused(format!(
                 "the probe lock {} is not a regular file",
                 path.display()
-            ));
+            )));
         }
         Ok(file)
     }
@@ -1428,7 +1552,10 @@ impl ProbeLock {
             }
             let error = std::io::Error::last_os_error();
             if error.raw_os_error() != Some(libc::EWOULDBLOCK) {
-                return Err(format!("cannot lock {}: {error}", path.display()));
+                return Err(ProbeRefusal::refused(format!(
+                    "cannot lock {}: {error}",
+                    path.display()
+                )));
             }
             if std::time::Instant::now() >= deadline {
                 return Err(lock_wait_refusal(path, wait));
@@ -1454,7 +1581,10 @@ impl ProbeLock {
         if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
             return Ok(None);
         }
-        Err(format!("cannot lock {}: {error}", path.display()))
+        Err(ProbeRefusal::refused(format!(
+            "cannot lock {}: {error}",
+            path.display()
+        )))
     }
 }
 
@@ -1464,10 +1594,10 @@ fn pin_to(cpu: usize) -> Result<(), ProbeRefusal> {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         libc::CPU_SET(cpu, &mut set);
         if libc::sched_setaffinity(0, std::mem::size_of_val(&set), &set) != 0 {
-            return Err(format!(
+            return Err(ProbeRefusal::refused(format!(
                 "cannot pin the probe to CPU {cpu}: {}",
                 std::io::Error::last_os_error()
-            ));
+            )));
         }
     }
     Ok(())
@@ -1496,20 +1626,22 @@ fn rotation_candidates(allowed: &[usize], excluded: &[usize]) -> Vec<usize> {
 fn probe_cpu_excluding(allowed: &[usize], excluded: &[usize]) -> Result<usize, ProbeRefusal> {
     let allowed = rotation_candidates(allowed, excluded);
     let read = || {
-        std::fs::read_to_string("/proc/stat").map_err(|e| format!("cannot read /proc/stat: {e}"))
+        std::fs::read_to_string("/proc/stat")
+            .map_err(|e| ProbeRefusal::refused(format!("cannot read /proc/stat: {e}")))
     };
     let before = read()?;
     std::thread::sleep(std::time::Duration::from_millis(100));
     let after = read()?;
     let nohz = nohz_full_cpus();
     choose_probe_cpu(&allowed, &before, &after, &nohz).ok_or_else(|| {
-        if !allowed.is_empty() && allowed.iter().all(|cpu| nohz.contains(cpu)) {
-            "every CPU the probe may run on is tickless (nohz_full): its local \
-             timer is not periodic, so the counter cannot bind"
-                .to_owned()
-        } else {
-            "the probe may run on no CPU".to_owned()
-        }
+        ProbeRefusal::refused(
+            if !allowed.is_empty() && allowed.iter().all(|cpu| nohz.contains(cpu)) {
+                "every CPU the probe may run on is tickless (nohz_full): its local \
+                 timer is not periodic, so the counter cannot bind"
+            } else {
+                "the probe may run on no CPU"
+            },
+        )
     })
 }
 
@@ -1570,10 +1702,10 @@ fn allowed_cpus() -> Result<Vec<usize>, ProbeRefusal> {
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         if libc::sched_getaffinity(0, std::mem::size_of_val(&set), &mut set) != 0 {
-            return Err(format!(
+            return Err(ProbeRefusal::refused(format!(
                 "cannot read the probe's CPU affinity: {}",
                 std::io::Error::last_os_error()
-            ));
+            )));
         }
         Ok((0..libc::CPU_SETSIZE as usize)
             .filter(|cpu| libc::CPU_ISSET(*cpu, &set))
@@ -1584,7 +1716,7 @@ fn allowed_cpus() -> Result<Vec<usize>, ProbeRefusal> {
 fn current_cpu() -> Result<usize, ProbeRefusal> {
     // SAFETY: sched_getcpu has no preconditions.
     let cpu = unsafe { libc::sched_getcpu() };
-    usize::try_from(cpu).map_err(|_| "sched_getcpu failed".to_owned())
+    usize::try_from(cpu).map_err(|_| ProbeRefusal::refused("sched_getcpu failed"))
 }
 
 /// Waits until the peer thread has published its tid. A peer that ended
@@ -1602,10 +1734,10 @@ fn await_peer_start(
     }
     let ended = handle
         .join()
-        .map_err(|_| "the peer thread panicked".to_owned())?;
+        .map_err(|_| ProbeRefusal::refused("the peer thread panicked"))?;
     Err(match ended {
-        Err(why) => format!("the peer thread did not start: {why}"),
-        Ok(status) => format!("the peer thread ended at once: {status}"),
+        Err(why) => why.map_why(|why| format!("the peer thread did not start: {why}")),
+        Ok(status) => ProbeRefusal::refused(format!("the peer thread ended at once: {status}")),
     })
 }
 
@@ -1679,21 +1811,21 @@ impl Probe {
         check_forced_extra_bits(layout.xcr0)?;
         let mpx = layout.xcr0 & MPX_COMPONENTS == MPX_COMPONENTS;
         if mpx && mpx_offsets(&layout).is_none() {
-            return Err(format!(
+            return Err(ProbeRefusal::refused(format!(
                 "XCR0 {:#x} enables MPX but CPUID leaf 0xD leaves no room for \
                  BNDREGS and BNDCSR in the probe's save area",
                 layout.xcr0
-            ));
+            )));
         }
         let pkru = pkru_usable(layout.xcr0, native_ospke())?;
         let cases = case_list(layout.xcr0)?;
         if cases.len() != expected_case_count(layout.xcr0) {
-            return Err(format!(
+            return Err(ProbeRefusal::refused(format!(
                 "the probe built {} cases for XCR0 {:#x}, expected {}",
                 cases.len(),
                 layout.xcr0,
                 expected_case_count(layout.xcr0)
-            ));
+            )));
         }
         let hypervisor = std::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0;
         // Calibration chooses the probe's CPU: a CPU that has not
@@ -1732,10 +1864,10 @@ impl Probe {
                 // is undecided, never a measurement under the
                 // wrong layout.
                 if Layout::host()? != layout {
-                    return Err(format!(
+                    return Err(ProbeRefusal::did_not_finish(format!(
                         "the XSAVE layout read on CPU {cpu} differs from the \
                          layout the probe measured with: {DID_NOT_FINISH_MARKER}"
-                    ));
+                    )));
                 }
                 *measured = Some(MeasuredFacts {
                     cpu,
@@ -1787,11 +1919,11 @@ impl Probe {
         let reload_bound = syscall_min + save_restore_min;
         let cpuid_min = minimum(1001, || unsafe { asm::hermit_xinuse_cpuid_cycles() });
         if forced_exit && cpuid_min < reload_bound {
-            return Err(format!(
+            return Err(ProbeRefusal::refused(format!(
                 "v3 is not qualified under this hypervisor: CPUID does not exit \
                  (fastest of 1001 took {cpuid_min} cycles, under the {reload_bound}-cycle \
                  cost of a kernel round trip plus a full save and restore)"
-            ));
+            )));
         }
 
         let mut ones = Area::boxed();
@@ -1804,10 +1936,10 @@ impl Probe {
         if unsafe { libc::pipe2(to_peer.as_mut_ptr(), libc::O_CLOEXEC) } != 0
             || unsafe { libc::pipe2(from_peer.as_mut_ptr(), libc::O_CLOEXEC) } != 0
         {
-            return Err(format!(
+            return Err(ProbeRefusal::refused(format!(
                 "cannot create the handshake pipes: {}",
                 std::io::Error::last_os_error()
-            ));
+            )));
         }
         // SAFETY: getpid and gettid have no preconditions.
         let (tgid, tid) = unsafe { (libc::getpid(), libc::gettid()) };
@@ -1948,7 +2080,7 @@ impl Probe {
                 }
                 Ok(status)
             })
-            .map_err(|e| format!("cannot start the peer thread: {e}"))?;
+            .map_err(|e| ProbeRefusal::refused(format!("cannot start the peer thread: {e}")))?;
         let handle = await_peer_start(&tid_slot, handle)?;
         let result = f(self);
         let exit = [asm::PEER_EXIT];
@@ -1956,21 +2088,25 @@ impl Probe {
         let wrote = unsafe { libc::write(self.to_peer[1], exit.as_ptr().cast(), 1) };
         let joined = handle
             .join()
-            .map_err(|_| "the peer thread panicked".to_owned())?;
+            .map_err(|_| ProbeRefusal::refused("the peer thread panicked"))?;
         let status = joined?;
         result?;
         if wrote != 1 {
-            return Err("could not stop the peer thread".into());
+            return Err(ProbeRefusal::refused("could not stop the peer thread"));
         }
         match ArmStatus::from_raw(status) {
             Some(ArmStatus::Ok) => {}
-            other => return Err(format!("the peer thread failed: {other:?}")),
+            other => {
+                return Err(ProbeRefusal::refused(format!(
+                    "the peer thread failed: {other:?}"
+                )));
+            }
         }
         if self.peer.wrong_cpu != 0 {
-            return Err(format!(
+            return Err(ProbeRefusal::refused(format!(
                 "the peer ran off CPU {cpu} in {} of {} rounds",
                 self.peer.wrong_cpu, self.peer.rounds
-            ));
+            )));
         }
         Ok(())
     }
@@ -2006,10 +2142,10 @@ impl Probe {
         }
         let expected = self.report.cells as u64 * u64::from(repetitions);
         if self.report.certified_pairs != expected {
-            return Err(format!(
+            return Err(ProbeRefusal::refused(format!(
                 "the probe certified {} pairs, expected {expected}",
                 self.report.certified_pairs
-            ));
+            )));
         }
         Ok(())
     }
@@ -2025,24 +2161,24 @@ impl Probe {
         let size = self.layout.size;
         for repetition in 0..repetitions {
             self.trial(case, Mode::Reference, peer, mxcsr, 0)
-                .map_err(|e| format!("{e} ({})", where_()))?;
+                .map_err(|e| e.map_why(|why| format!("{why} ({})", where_())))?;
             self.check_reached(case, &where_)?;
             self.trial(case, Mode::Reload, peer, mxcsr, 1)
-                .map_err(|e| format!("{e} ({})", where_()))?;
+                .map_err(|e| e.map_why(|why| format!("{why} ({})", where_())))?;
             self.compare(0, 1, FPU_RELOAD_INSTABILITY, &where_)?;
             if self.forced_exit {
                 self.trial(case, Mode::ForcedExit, peer, mxcsr, 2)
-                    .map_err(|e| format!("{e} ({})", where_()))?;
+                    .map_err(|e| e.map_why(|why| format!("{why} ({})", where_())))?;
                 self.compare(0, 2, HYPERVISOR_EXIT_INSTABILITY, &where_)?;
             }
             if repetition == 0 {
                 self.first.0[..size + 4].copy_from_slice(&self.save[0].0[..size + 4]);
             } else if self.first.0[..size + 4] != self.save[0].0[..size + 4] {
-                return Err(format!(
+                return Err(ProbeRefusal::refused(format!(
                     "XINUSE is not stable across repetitions: the reference image changed \
                      at repetition {repetition} ({})",
                     where_()
-                ));
+                )));
             }
             self.report.certified_pairs += 1;
         }
@@ -2120,24 +2256,35 @@ impl Probe {
                 _ => 0,
             };
             if current_cpu()? != self.cpu {
-                return Err(format!("the probe thread ran off CPU {}", self.cpu));
+                return Err(ProbeRefusal::refused(format!(
+                    "the probe thread ran off CPU {}",
+                    self.cpu
+                )));
             }
             match ArmStatus::from_raw(status) {
                 Some(ArmStatus::Ok) => {}
-                other => return Err(format!("a probe arm failed: {other:?}")),
+                other => {
+                    return Err(ProbeRefusal::refused(format!(
+                        "a probe arm failed: {other:?}"
+                    )));
+                }
             }
             // A sigreturn trial must actually take its signal; a peer round
             // that sends one must too.
             if case.kind == Kind::Sigreturn
                 && PROBE_SIGNALS.load(Ordering::SeqCst) != probe_signals + 1
             {
-                return Err("the sigreturn case's signal was not delivered".into());
+                return Err(ProbeRefusal::refused(
+                    "the sigreturn case's signal was not delivered",
+                ));
             }
             if mode == Mode::Reload
                 && peer == PeerState::DirtyPkruSigreturn
                 && PEER_SIGNALS.load(Ordering::SeqCst) != peer_signals + 1
             {
-                return Err("the peer's sigreturn signal was not delivered".into());
+                return Err(ProbeRefusal::refused(
+                    "the peer's sigreturn signal was not delivered",
+                ));
             }
             self.save[slot].0[self.layout.size..self.layout.size + 4]
                 .copy_from_slice(&ctx.pkru_out.to_le_bytes());
@@ -2224,16 +2371,16 @@ impl Probe {
         for component in 0..64 {
             let bit = 1u64 << component;
             if case.targets & bit != 0 && !self.layout.is_initial(image, pkru, component) {
-                return Err(format!(
+                return Err(ProbeRefusal::refused(format!(
                     "the probe case did not bring component {component} to its initial state ({})",
                     where_()
-                ));
+                )));
             }
             if case.live & bit != 0 && self.layout.is_initial(image, pkru, component) {
-                return Err(format!(
+                return Err(ProbeRefusal::refused(format!(
                     "the probe case left component {component} initial where it should be live ({})",
                     where_()
-                ));
+                )));
             }
         }
         Ok(())
@@ -2256,12 +2403,12 @@ impl Probe {
         let offset = (0..n)
             .find(|i| self.save[reference].0[*i] != self.save[other].0[*i])
             .unwrap_or(0);
-        Err(format!(
+        Err(ProbeRefusal::refused(format!(
             "{lead} XSTATE_BV {:#x} against {:#x}, first difference at save-area byte {offset} ({})",
             header(reference),
             header(other),
             where_()
-        ))
+        )))
     }
 }
 
@@ -2272,16 +2419,18 @@ fn install_signal_counter() -> Result<(), ProbeRefusal> {
         action.sa_sigaction = count_signal as *const () as usize;
         libc::sigemptyset(&mut action.sa_mask);
         if libc::sigaction(SIGUSR1, &action, std::ptr::null_mut()) != 0 {
-            return Err(format!(
+            return Err(ProbeRefusal::refused(format!(
                 "cannot install the probe's SIGUSR1 handler: {}",
                 std::io::Error::last_os_error()
-            ));
+            )));
         }
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
         libc::sigaddset(&mut set, SIGUSR1);
         if libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()) != 0 {
-            return Err("cannot unblock SIGUSR1 for the probe".into());
+            return Err(ProbeRefusal::refused(
+                "cannot unblock SIGUSR1 for the probe",
+            ));
         }
     }
     Ok(())
@@ -2321,7 +2470,7 @@ fn open_calibrated_counter(
     loop {
         check_probe_deadline(started, bound).map_err(CalibrateError::DidNotFinish)?;
         let counter = IrqCounter::open(CpuModel::host())
-            .map_err(|e| CalibrateError::Refused(e.to_string()))?;
+            .map_err(|e| CalibrateError::Refused(ProbeRefusal::refused(e.to_string())))?;
         match calibrate_or_reuse(
             source,
             || consult_calibration_cache(hypervisor),
@@ -2334,6 +2483,9 @@ fn open_calibrated_counter(
                 tracing::debug!("xinuse probe: reopening the interrupt counter: {why}");
             }
             Err(CalibrationFailure::CounterLost(why)) => {
+                // Refused here only means "do not rotate CPUs": the
+                // refusal itself is typed undecided, so admission may
+                // still retry the whole qualification once.
                 return Err(CalibrateError::Refused(unreliable_refusal(
                     &why.to_string(),
                     MAX_COUNTER_REOPENS,
@@ -2425,7 +2577,7 @@ fn calibrate_with(
                           wrapped: u32,
                           lost_spins: &Switches|
      -> CalibrationFailure {
-        CalibrationFailure::DidNotFinish(format!(
+        CalibrationFailure::DidNotFinish(ProbeRefusal::did_not_finish(format!(
             "the interrupt-counter calibration on CPU {cpu} {DID_NOT_FINISH_MARKER} in \
              {windows_tried} windows: {} used windows expected {} local-timer \
              interrupts while the probe thread ran and {} on near-exclusive \
@@ -2447,7 +2599,7 @@ fn calibrate_with(
             lost_spins.involuntary,
             lost_spins.voluntary,
             lost_spins.faults
-        ))
+        )))
     };
     for attempt in 0..CALIBRATION_ATTEMPTS {
         if started.elapsed() > bound || calibration_started.elapsed() > CALIBRATION_BUDGET {
@@ -2516,7 +2668,9 @@ fn calibrate_with(
         let allowance = sum.allowance();
         let cpu_total = sum.total_near;
         sum.verdict().map_err(|why| {
-            CalibrationFailure::Refused(irq_counter::CounterRefusal::Calibration(why).to_string())
+            CalibrationFailure::Refused(ProbeRefusal::refused(
+                irq_counter::CounterRefusal::Calibration(why).to_string(),
+            ))
         })?;
         return Ok((
             format!(
@@ -2561,13 +2715,13 @@ fn calibrate(
     bound: std::time::Duration,
 ) -> Result<(String, irq_counter::CalibrationSums), CalibrationFailure> {
     if cpu_is_nohz_full(cpu) {
-        return Err(CalibrationFailure::Refused(
+        return Err(CalibrationFailure::Refused(ProbeRefusal::refused(
             irq_counter::CounterRefusal::Calibration(format!(
                 "CPU {cpu} is tickless (nohz_full): its local timer is not \
-                 periodic, so the counter cannot bind here"
+                     periodic, so the counter cannot bind here"
             ))
             .to_string(),
-        ));
+        )));
     }
     let exact_idle = cpu_idle_us(cpu).is_some();
     let spin = if exact_idle {
@@ -2595,7 +2749,9 @@ fn measure_window(
     cpu: usize,
     spin: std::time::Duration,
 ) -> Result<(MeasuredWindow, Option<Switches>), CalibrationFailure> {
-    let refused = |e: irq_counter::CounterRefusal| CalibrationFailure::Refused(e.to_string());
+    let refused = |e: irq_counter::CounterRefusal| {
+        CalibrationFailure::Refused(ProbeRefusal::refused(e.to_string()))
+    };
     let lost = CalibrationFailure::CounterLost;
     // SAFETY: RDTSC is available on every x86_64 processor.
     let tsc = || unsafe { std::arch::x86_64::_rdtsc() };
@@ -2655,7 +2811,9 @@ fn measure_window(
         cpu_before != cpu || cpu_after != cpu,
     )
     .map_err(|why| {
-        CalibrationFailure::Refused(irq_counter::CounterRefusal::Calibration(why).to_string())
+        CalibrationFailure::Refused(ProbeRefusal::refused(
+            irq_counter::CounterRefusal::Calibration(why).to_string(),
+        ))
     })?;
     Ok((
         match window {
@@ -2782,7 +2940,8 @@ fn cpu_in_list(text: &str, cpu: usize) -> bool {
 /// Reads `/proc/stat` whole (its per-CPU lines carry the idle count
 /// the busy-throughout test needs).
 fn snapshot_proc_stat() -> Result<String, ProbeRefusal> {
-    std::fs::read_to_string("/proc/stat").map_err(|e| format!("cannot read /proc/stat: {e}"))
+    std::fs::read_to_string("/proc/stat")
+        .map_err(|e| ProbeRefusal::refused(format!("cannot read /proc/stat: {e}")))
 }
 
 /// `cpu`'s idle plus iowait jiffies in a `/proc/stat` text (fields
@@ -3210,10 +3369,10 @@ impl Switches {
         let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
         // SAFETY: `usage` is writable and RUSAGE_THREAD names the calling thread.
         if unsafe { libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) } != 0 {
-            return Err(format!(
+            return Err(ProbeRefusal::refused(format!(
                 "getrusage failed: {}",
                 std::io::Error::last_os_error()
-            ));
+            )));
         }
         // SAFETY: getrusage succeeded and initialized it.
         let u = unsafe { usage.assume_init() };
@@ -3283,20 +3442,22 @@ mod tests {
         assert_eq!(forced_refusal_from(None), None);
         let fresh =
             forced_refusal_from(Some(OsStr::new("fpu-reload"))).expect("fpu-reload refuses");
-        assert!(fresh.starts_with(FPU_RELOAD_INSTABILITY), "{fresh}");
+        assert!(fresh.why().starts_with(FPU_RELOAD_INSTABILITY), "{fresh}");
         let calibration =
             forced_refusal_from(Some(OsStr::new("calibration"))).expect("calibration refuses");
         assert!(
-            calibration.starts_with("the interrupts-taken counter failed calibration:"),
+            calibration
+                .why()
+                .starts_with("the interrupts-taken counter failed calibration:"),
             "{calibration}"
         );
         for refusal in [&fresh, &calibration] {
-            assert!(refusal.contains(PROBE_REFUSAL_TEST_ENV), "{refusal}");
+            assert!(refusal.why().contains(PROBE_REFUSAL_TEST_ENV), "{refusal}");
         }
         for bad in ["", "pass", "admit", "none", "FPU-RELOAD"] {
             let refusal =
                 forced_refusal_from(Some(OsStr::new(bad))).expect("every set value refuses");
-            assert!(refusal.contains(PROBE_REFUSAL_TEST_ENV), "{refusal}");
+            assert!(refusal.why().contains(PROBE_REFUSAL_TEST_ENV), "{refusal}");
         }
     }
 
@@ -3316,12 +3477,13 @@ mod tests {
         for _ in 0..2 {
             let outcome = qualify_serialized(ProbeOptions::default(), &lock_path, |_| {
                 runs.fetch_add(1, Ordering::SeqCst);
-                Err("the interrupts-taken counter failed calibration: \
-                         counter disagreement: planted"
-                    .to_owned())
+                Err(ProbeRefusal::refused(
+                    "the interrupts-taken counter failed calibration: \
+                         counter disagreement: planted",
+                ))
             });
             assert!(
-                matches!(&outcome, Err(reason) if is_decided_calibration_refusal(reason)),
+                matches!(&outcome, Err(reason) if is_decided_calibration_refusal(reason.why())),
                 "{outcome:?}"
             );
         }
@@ -3374,7 +3536,9 @@ mod tests {
                     std::thread::sleep(std::time::Duration::from_millis(200));
                     ProbeOutcome {
                         measured: None,
-                        result: Err("counter disagreement: planted decided".to_owned()),
+                        result: Err(ProbeRefusal::refused(
+                            "counter disagreement: planted decided",
+                        )),
                     }
                 },
             )
@@ -3386,8 +3550,10 @@ mod tests {
             (holder.join().unwrap(), waiter.join().unwrap())
         });
         assert_eq!(runs.load(Ordering::SeqCst), 1, "exactly one probe run");
-        assert_eq!(first, second);
-        assert!(matches!(&first, Err(why) if why.contains("planted decided")));
+        assert_eq!(first.result, second.result);
+        assert!(!first.cached, "the holder measured");
+        assert!(second.cached, "the waiter's verdict came from the recheck");
+        assert!(matches!(&first.result, Err(why) if why.why().contains("planted decided")));
         let _ = std::fs::remove_dir_all(&directory);
     }
 
@@ -3409,7 +3575,7 @@ mod tests {
         let waiter = std::thread::spawn(move || {
             qualify_serialized(ProbeOptions::default(), &waiter_path, |_| {
                 entered_tx.send(()).unwrap();
-                Err("planted refusal".to_owned())
+                Err(ProbeRefusal::refused("planted refusal"))
             })
         });
         assert_eq!(
@@ -3422,18 +3588,18 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the waiter measures once the holder releases");
         let outcome = waiter.join().unwrap();
-        assert!(matches!(&outcome, Err(reason) if reason == "planted refusal"));
+        assert!(matches!(&outcome, Err(reason) if reason.why() == "planted refusal"));
         // The wait itself is bounded: a held lock refuses by name
         // instead of queueing without bound.
         let holder = ProbeLock::acquire(&lock_path).unwrap();
         let refused = ProbeLock::acquire_within(&lock_path, std::time::Duration::from_millis(50))
             .err()
             .expect("a held lock past the bound refuses");
-        assert!(refused.contains("still held after"), "{refused}");
+        assert!(refused.why().contains("still held after"), "{refused}");
         // A queueing event is load-dependent: it classifies as
         // undecided, never as a decided refusal.
-        assert!(is_did_not_finish_refusal(&refused), "{refused}");
-        assert!(!is_decided_calibration_refusal(&refused), "{refused}");
+        assert!(refused.is_undecided(), "{refused}");
+        assert!(!is_decided_calibration_refusal(refused.why()), "{refused}");
         drop(holder);
         // Timeout-then-admitted: a holder that releases inside the
         // bound lets the waiter in; only past the bound refuses.
@@ -3502,7 +3668,9 @@ mod tests {
                     runs.fetch_add(1, Ordering::SeqCst);
                     ProbeOutcome {
                         measured: None,
-                        result: Err("counter disagreement: planted decided".to_owned()),
+                        result: Err(ProbeRefusal::refused(
+                            "counter disagreement: planted decided",
+                        )),
                     }
                 },
             )
@@ -3515,16 +3683,21 @@ mod tests {
             "the waiter measured for itself after the verdictless holder"
         );
         assert!(
-            matches!(&waiter, Err(why) if why.contains("planted decided")),
+            matches!(&waiter.result, Err(why) if why.why().contains("planted decided")),
             "{waiter:?}"
         );
+        assert!(!waiter.cached, "the waiter measured for itself");
         assert_eq!(
             stored.lock().unwrap().clone(),
-            Some(waiter.clone()),
+            Some(waiter.result.clone()),
             "the waiter published its decided verdict before the lock dropped"
         );
         let next = qualify_once(&stored, &runs, &lock_path);
-        assert_eq!(next, waiter, "the next waiter reuses the published verdict");
+        assert_eq!(
+            next.result, waiter.result,
+            "the next waiter reuses the published verdict"
+        );
+        assert!(next.cached, "and says so as a field, not in its text");
         assert_eq!(
             runs.load(Ordering::SeqCst),
             1,
@@ -3542,7 +3715,7 @@ mod tests {
         assert!(check_probe_deadline(started, std::time::Duration::from_secs(60)).is_ok());
         let refusal =
             check_probe_deadline(started, std::time::Duration::from_millis(1)).unwrap_err();
-        assert!(refusal.contains("did not finish"), "{refusal}");
+        assert!(refusal.why().contains("did not finish"), "{refusal}");
     }
 
     /// The overall calibration budget ends rotation with the named
@@ -3791,12 +3964,12 @@ mod tests {
         }
     }
 
-    /// Every real did-not-finish producer's own output classifies
-    /// as undecided through the one exported marker: the probe
-    /// deadline text, the calibration budget text (the same
-    /// producer at the 30 s bound) and the calibration loop's
-    /// did-not-finish builder. Changing a producer's text without
-    /// the constant fails here.
+    /// Every real did-not-finish producer types its own output
+    /// undecided: the probe deadline, the calibration budget (the
+    /// same producer at the 30 s bound), the calibration loop's
+    /// builder, inconclusive trials and exhausted reopenings. The
+    /// stored-text classifier still agrees, because a verdict an
+    /// older binary wrote carries only its text.
     #[test]
     fn every_did_not_finish_producer_classifies_as_undecided() {
         let started = std::time::Instant::now() - std::time::Duration::from_secs(61);
@@ -3806,10 +3979,10 @@ mod tests {
         ] {
             let refusal = check_probe_deadline(started, bound).unwrap_err();
             assert!(
-                is_did_not_finish_refusal(&refusal),
+                refusal.is_undecided() && is_did_not_finish_refusal(refusal.why()),
                 "deadline producer: {refusal}"
             );
-            assert!(!is_decided_calibration_refusal(&refusal), "{refusal}");
+            assert!(!is_decided_calibration_refusal(refusal.why()), "{refusal}");
         }
         let outcome = calibrate_with(
             0,
@@ -3821,17 +3994,30 @@ mod tests {
         let Err(CalibrationFailure::DidNotFinish(why)) = outcome else {
             panic!("all-wrapped calibration must not decide: {outcome:?}");
         };
-        assert!(is_did_not_finish_refusal(&why), "builder producer: {why}");
-        assert!(!is_decided_calibration_refusal(&why), "{why}");
+        assert!(why.is_undecided(), "builder producer: {why}");
+        assert!(!is_decided_calibration_refusal(why.why()), "{why}");
         // The other load-dependent producers, called directly:
         // inconclusive trials and counter reopenings exhausted.
-        for text in [
+        for refusal in [
             inconclusive_refusal(Mode::Reload, MAX_ATTEMPTS),
             unreliable_refusal("the counter lost coverage", MAX_COUNTER_REOPENS),
+            lock_wait_refusal(
+                std::path::Path::new("/run/user/probe.lock"),
+                std::time::Duration::from_millis(1),
+            ),
         ] {
-            assert!(is_did_not_finish_refusal(&text), "{text}");
-            assert!(!is_decided_calibration_refusal(&text), "{text}");
+            assert!(refusal.is_undecided(), "{refusal}");
+            assert!(!is_decided_calibration_refusal(refusal.why()), "{refusal}");
+            // Rewording cannot flip it: the same refusal with every
+            // marker word removed stays undecided, and context added
+            // on the way up keeps the flag.
+            let reworded = refusal.map_why(|_| "no verdict this time".to_owned());
+            assert!(reworded.is_undecided());
+            assert!(!is_did_not_finish_refusal(reworded.why()));
         }
+        // And a decided refusal stays decided however it is worded.
+        let decided = ProbeRefusal::refused("the probe did not finish deciding");
+        assert!(!decided.is_undecided());
     }
 
     #[test]
@@ -3854,7 +4040,7 @@ mod tests {
         let started = std::time::Instant::now() - std::time::Duration::from_secs(31);
         let refusal = check_probe_deadline(started, CALIBRATION_BUDGET).unwrap_err();
         assert!(
-            refusal.contains("did not finish within 30 seconds"),
+            refusal.why().contains("did not finish within 30 seconds"),
             "{refusal}"
         );
     }
@@ -4031,7 +4217,12 @@ mod tests {
         assert_eq!(pkru_usable(0xe7, true), Ok(false));
         assert_eq!(pkru_usable(0xe7, false), Ok(false));
         assert_eq!(pkru_usable(0x7, false), Ok(false));
-        assert!(pkru_usable(0x2e7, false).unwrap_err().contains("OSPKE"));
+        assert!(
+            pkru_usable(0x2e7, false)
+                .unwrap_err()
+                .why()
+                .contains("OSPKE")
+        );
         assert!(pkru_usable(0x207, false).is_err());
     }
 
@@ -4283,11 +4474,13 @@ mod tests {
     fn a_peer_that_cannot_start_is_refused() {
         let tid = AtomicU64::new(0);
         let handle = std::thread::spawn(|| -> Result<u32, ProbeRefusal> {
-            Err("cannot pin the probe to CPU 7: Invalid argument".into())
+            Err(ProbeRefusal::refused(
+                "cannot pin the probe to CPU 7: Invalid argument",
+            ))
         });
         let refusal = await_peer_start(&tid, handle).unwrap_err();
-        assert!(refusal.contains("did not start"), "{refusal}");
-        assert!(refusal.contains("cannot pin"), "{refusal}");
+        assert!(refusal.why().contains("did not start"), "{refusal}");
+        assert!(refusal.why().contains("cannot pin"), "{refusal}");
     }
 
     /// When a failed peer closes its reply descriptor, an arm blocked reading
@@ -4660,7 +4853,10 @@ mod tests {
         assert_eq!(extra_bits_from(Some(OsStr::new("0X18"))), Ok(0x18));
         for bad in ["", "0x", "junk", "0xzz", "-1", "1.5"] {
             let refusal = extra_bits_from(Some(OsStr::new(bad))).unwrap_err();
-            assert!(refusal.contains(XCR0_EXTRA_TEST_ENV), "{bad:?}: {refusal}");
+            assert!(
+                refusal.why().contains(XCR0_EXTRA_TEST_ENV),
+                "{bad:?}: {refusal}"
+            );
         }
     }
 
@@ -5106,7 +5302,7 @@ mod tests {
         assert!(text.contains("calibration cache refused:"));
         // Refused and CounterLost calibrations store nothing.
         for failure in [
-            CalibrationFailure::Refused("no".into()),
+            CalibrationFailure::Refused(ProbeRefusal::refused("no")),
             CalibrationFailure::CounterLost(irq_counter::CounterRefusal::Read),
         ] {
             let stored = Cell::new(false);

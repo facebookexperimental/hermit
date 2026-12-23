@@ -39,6 +39,79 @@ pub type Qualification = (std::convert::Infallible, HostXstate);
 /// Why a profile is refused, after `--cpu-profile <profile> refused: `.
 pub type AdmissionRefusal = String;
 
+/// A host qualification that did not admit, with what its producer
+/// knew about it. `undecided` means no verdict was reached, so auto
+/// may retry once; `cached` means a decided refusal replayed from
+/// the per-boot cache. Both travel as fields from the probe and the
+/// cache, because admission used to recover them by scanning the
+/// sentence for "(decided-cached)" and a did-not-finish marker, and
+/// rewording either message would have flipped behavior silently.
+/// Public entry points still return the sentence alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AdmissionFailure {
+    why: AdmissionRefusal,
+    undecided: bool,
+    cached: bool,
+}
+
+impl AdmissionFailure {
+    fn refused(why: AdmissionRefusal) -> Self {
+        AdmissionFailure {
+            why,
+            undecided: false,
+            cached: false,
+        }
+    }
+
+    fn did_not_finish(why: AdmissionRefusal) -> Self {
+        AdmissionFailure {
+            why,
+            undecided: true,
+            cached: false,
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn from_probe(why: xstate_probe::ProbeRefusal, cached: bool) -> Self {
+        // Only decided verdicts are stored, and a loaded one is
+        // re-validated, so a cached refusal reached a verdict.
+        debug_assert!(!cached || !why.is_undecided());
+        AdmissionFailure {
+            undecided: why.is_undecided(),
+            why: why.into_why(),
+            cached,
+        }
+    }
+}
+
+/// A qualified host and where its verdict came from: the decided
+/// cache (or an admission already pinned in this process, which the
+/// manifest counts the same way), rather than a fresh measurement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QualifiedHost {
+    qualification: Qualification,
+    cached: bool,
+}
+
+/// A probe report with the same provenance, before the host facts
+/// are captured around it.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProbedReport {
+    report: xstate_probe::ProbeReport,
+    cached: bool,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl ProbedReport {
+    fn measured(report: xstate_probe::ProbeReport) -> Self {
+        ProbedReport {
+            report,
+            cached: false,
+        }
+    }
+}
+
 /// A refused CPU profile, carried as an error so that it
 /// crosses the container boundary as a policy refusal (exit 122).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -967,10 +1040,13 @@ enum AutoHost {
     },
     Hypervisor,
     /// `dynamic`: the fixed checks (kernel, CPUID bits, AMX) passed and the
-    /// probe or the facts after it refused.
+    /// probe or the facts after it refused. `undecided` is the
+    /// producer's own field, which the one retry reads; a refusal
+    /// that is still undecided after it becomes Undecided below.
     Refused {
         why: AdmissionRefusal,
         dynamic: bool,
+        undecided: bool,
     },
     /// The calibration reached no verdict (did not finish) even
     /// after one retry: load-dependent, never pinned, and its
@@ -1133,7 +1209,7 @@ fn choose_auto_with(
             choice: chose(CpuProfile::X86_64V2, ProfileReason::Hypervisor, None),
             log: Vec::new(),
         },
-        AutoHost::Refused { why, dynamic } => AutoChoice {
+        AutoHost::Refused { why, dynamic, .. } => AutoChoice {
             log: dynamic
                 .then(|| {
                     format!(
@@ -1225,32 +1301,21 @@ fn measure_auto_host(
                 return AutoHost::Refused {
                     why,
                     dynamic: false,
+                    undecided: false,
                 };
             }
             match admit_announcing_to_within(request, announce, started, remaining) {
-                Ok((report, _facts)) => AutoHost::Admitted {
-                    cached: report.calibration.ends_with("(decided-cached)"),
+                Ok(qualified) => AutoHost::Admitted {
+                    cached: qualified.cached,
                 },
-                Err(why) => AutoHost::Refused { why, dynamic: true },
+                Err(failure) => AutoHost::Refused {
+                    why: failure.why,
+                    dynamic: true,
+                    undecided: failure.undecided,
+                },
             }
         },
     )
-}
-
-/// Whether a refusal reason is an undecided did-not-finish: the
-/// probe's own classifier where the probe exists; elsewhere no
-/// qualification exists, so nothing is undecided.
-#[cfg(target_arch = "x86_64")]
-fn refusal_is_did_not_finish(why: &str) -> bool {
-    xstate_probe::is_did_not_finish_refusal(why)
-}
-
-/// Whether a refusal reason is an undecided did-not-finish: the
-/// probe's own classifier where the probe exists; elsewhere no
-/// qualification exists, so nothing is undecided.
-#[cfg(not(target_arch = "x86_64"))]
-fn refusal_is_did_not_finish(_why: &str) -> bool {
-    false
 }
 
 /// [`measure_auto_host`] with this process's admission, the reported
@@ -1266,7 +1331,13 @@ fn measure_auto_host_with(
     mut qualify: impl FnMut(std::time::Instant, std::time::Duration) -> AutoHost,
 ) -> AutoHost {
     let forced_hypervisor = match forced {
-        Some(ForcedHost::Refused { why, dynamic }) => return AutoHost::Refused { why, dynamic },
+        Some(ForcedHost::Refused { why, dynamic }) => {
+            return AutoHost::Refused {
+                why,
+                dynamic,
+                undecided: false,
+            };
+        }
         Some(ForcedHost::Undecided { why }) => return AutoHost::Undecided { why },
         Some(ForcedHost::Hypervisor) => true,
         None => false,
@@ -1285,10 +1356,10 @@ fn measure_auto_host_with(
     // remaining the first undecided answer stands.
     let started = std::time::Instant::now();
     let first = qualify(started, budget);
-    let AutoHost::Refused { why, .. } = &first else {
+    let AutoHost::Refused { undecided, .. } = &first else {
         return first;
     };
-    if !refusal_is_did_not_finish(why) {
+    if !undecided {
         return first;
     }
     if started.elapsed() >= budget {
@@ -1298,9 +1369,11 @@ fn measure_auto_host_with(
         return AutoHost::Undecided { why };
     }
     match qualify(started, budget) {
-        AutoHost::Refused { why, .. } if refusal_is_did_not_finish(&why) => {
-            AutoHost::Undecided { why }
-        }
+        AutoHost::Refused {
+            why,
+            undecided: true,
+            ..
+        } => AutoHost::Undecided { why },
         other => other,
     }
 }
@@ -1638,6 +1711,8 @@ pub fn admit(request: &AdmissionRequest<'_>) -> Result<Qualification, AdmissionR
     admit_with(request, || {
         qualify_host_announcing(&mut |line: &str| eprint!("{line}"))
     })
+    .map(|qualified| qualified.qualification)
+    .map_err(|failure| failure.why)
 }
 
 /// [`admit`] with the qualification's announcement (that it takes
@@ -1654,6 +1729,8 @@ pub fn admit_announcing_to(
         std::time::Instant::now(),
         default_qualify_budget(),
     )
+    .map(|qualified| qualified.qualification)
+    .map_err(|failure| failure.why)
 }
 
 /// The total lock-wait-plus-calibration budget one qualification
@@ -1676,7 +1753,7 @@ fn admit_announcing_to_within(
     announce: &mut dyn FnMut(&str),
     started: std::time::Instant,
     budget: std::time::Duration,
-) -> Result<Qualification, AdmissionRefusal> {
+) -> Result<QualifiedHost, AdmissionFailure> {
     admit_with(request, || {
         qualify_host_announcing_within(announce, started, budget)
     })
@@ -1701,11 +1778,16 @@ pub fn admit_into_log(
 /// admit without probing.
 fn admit_with(
     request: &AdmissionRequest<'_>,
-    qualify: impl FnOnce() -> Result<Qualification, AdmissionRefusal>,
-) -> Result<Qualification, AdmissionRefusal> {
-    check_request(request)?;
+    qualify: impl FnOnce() -> Result<QualifiedHost, AdmissionFailure>,
+) -> Result<QualifiedHost, AdmissionFailure> {
+    check_request(request).map_err(AdmissionFailure::refused)?;
     if let Some(admitted) = ADMITTED.get() {
-        return Ok(admitted.clone());
+        // An admission already pinned in this process counts as
+        // decided-cached in the manifest, as it always has.
+        return Ok(QualifiedHost {
+            qualification: admitted.clone(),
+            cached: true,
+        });
     }
     let qualified = qualify()?;
     // The qualification covers the XSTATE_BV a guest's own instructions
@@ -1716,7 +1798,20 @@ fn admit_with(
     // tracer inherits it. It is set before the admission becomes visible in
     // [`ADMITTED`], so an admitted launch always runs with it.
     safeptrace::forbid_fpu_register_writes();
-    Ok(ADMITTED.get_or_init(|| qualified).clone())
+    let mut pinned_here = false;
+    let qualification = ADMITTED
+        .get_or_init(|| {
+            pinned_here = true;
+            qualified.qualification
+        })
+        .clone();
+    Ok(QualifiedHost {
+        qualification,
+        // Another thread's pin is a pinned admission like any other;
+        // only the qualification this call pinned keeps its own
+        // provenance.
+        cached: if pinned_here { qualified.cached } else { true },
+    })
 }
 
 /// Refuses a nondefault profile launch that this process did not admit.
@@ -1800,7 +1895,11 @@ pub fn refuse_unadmitted_launch(
 pub fn qualify_host() -> Result<Qualification, AdmissionRefusal> {
     qualify_host_with(&crate::host_qualification::HostKey::current(), None, |_| {
         xstate_probe::qualify_fresh(xstate_probe::ProbeOptions::default())
+            .map(ProbedReport::measured)
+            .map_err(|why| AdmissionFailure::from_probe(why, false))
     })
+    .map(|qualified| qualified.qualification)
+    .map_err(|failure| failure.why)
 }
 
 /// [`admit`]'s host half: the same qualification, through the
@@ -1809,7 +1908,7 @@ pub fn qualify_host() -> Result<Qualification, AdmissionRefusal> {
 #[cfg(target_arch = "x86_64")]
 fn qualify_host_announcing(
     announce: &mut dyn FnMut(&str),
-) -> Result<Qualification, AdmissionRefusal> {
+) -> Result<QualifiedHost, AdmissionFailure> {
     qualify_host_announcing_within(
         announce,
         std::time::Instant::now(),
@@ -1824,7 +1923,7 @@ fn qualify_host_announcing_within(
     announce: &mut dyn FnMut(&str),
     started: std::time::Instant,
     budget: std::time::Duration,
-) -> Result<Qualification, AdmissionRefusal> {
+) -> Result<QualifiedHost, AdmissionFailure> {
     let host = crate::host_qualification::HostKey::current();
     qualify_host_with(&host, Some((started, budget)), |xcr0| {
         decided_probe(&host, xcr0, announce, started, budget)
@@ -1837,7 +1936,7 @@ fn qualify_host_announcing_within(
 #[cfg(not(target_arch = "x86_64"))]
 fn qualify_host_announcing(
     announce: &mut dyn FnMut(&str),
-) -> Result<Qualification, AdmissionRefusal> {
+) -> Result<QualifiedHost, AdmissionFailure> {
     qualify_host_announcing_within(
         announce,
         std::time::Instant::now(),
@@ -1850,12 +1949,12 @@ fn qualify_host_announcing_within(
     _announce: &mut dyn FnMut(&str),
     _started: std::time::Instant,
     _budget: std::time::Duration,
-) -> Result<Qualification, AdmissionRefusal> {
-    Err(
+) -> Result<QualifiedHost, AdmissionFailure> {
+    Err(AdmissionFailure::refused(
         "host qualification for the x86-64-v3 CPU profile is not available \
          on this architecture (aarch64 has no x86 XSTATE probe)"
             .into(),
-    )
+    ))
 }
 
 /// An FPU-reload instability refusal ([`xstate_probe::FPU_RELOAD_INSTABILITY`])
@@ -1891,9 +1990,12 @@ fn name_reload_refusal(
 fn probe_naming_host(
     host: &crate::host_qualification::HostKey,
     xcr0: u64,
-    probe: impl FnOnce(u64) -> Result<xstate_probe::ProbeReport, AdmissionRefusal>,
-) -> Result<xstate_probe::ProbeReport, AdmissionRefusal> {
-    probe(xcr0).map_err(|reason| name_reload_refusal(reason, host))
+    probe: impl FnOnce(u64) -> Result<ProbedReport, AdmissionFailure>,
+) -> Result<ProbedReport, AdmissionFailure> {
+    probe(xcr0).map_err(|failure| AdmissionFailure {
+        why: name_reload_refusal(failure.why, host),
+        ..failure
+    })
 }
 
 /// The name of the KVM fixed-guest qualification's file in the host
@@ -2151,7 +2253,9 @@ impl DecidedVerdict {
     /// reused refusal is MARKED as cached - never byte-identical
     /// to a fresh one - with the decided-cached marker the test
     /// harness accepts deliberately (a load-dependent reuse
-    /// marker stays rejected there).
+    /// marker stays rejected there). The marker is for readers and
+    /// the harness; admission's own provenance is the typed field
+    /// its caller sets, never this suffix.
     fn into_result(
         self,
         boot_id: &str,
@@ -2161,9 +2265,9 @@ impl DecidedVerdict {
                 report.calibration.push_str(" (decided-cached)");
                 Ok(report)
             }
-            DecidedVerdict::Refused(why, _) => {
-                Err(format!("{why} (decided-cached: boot {boot_id})"))
-            }
+            DecidedVerdict::Refused(why, _) => Err(xstate_probe::ProbeRefusal::refused(format!(
+                "{why} (decided-cached: boot {boot_id})"
+            ))),
         }
     }
 }
@@ -2171,8 +2275,8 @@ impl DecidedVerdict {
 /// Whether a probe outcome may be stored, and as what: only a
 /// decided refusal (a decided counter disagreement, replayed
 /// as a named failure, or the FPU-reload instability) - and
-/// never anything
-/// carrying the did-not-finish marker. `measured` names the
+/// never an undecided outcome, as its producer typed it.
+/// `measured` names the
 /// CPU the verdict was measured on.
 #[cfg(target_arch = "x86_64")]
 fn decided_verdict_of(
@@ -2182,11 +2286,11 @@ fn decided_verdict_of(
     match result {
         Ok(report) => Some(DecidedVerdict::Qualified(report.clone(), measured)),
         Err(why)
-            if !xstate_probe::is_did_not_finish_refusal(why)
-                && (xstate_probe::is_decided_calibration_refusal(why)
-                    || why.starts_with(xstate_probe::FPU_RELOAD_INSTABILITY)) =>
+            if !why.is_undecided()
+                && (xstate_probe::is_decided_calibration_refusal(why.why())
+                    || why.why().starts_with(xstate_probe::FPU_RELOAD_INSTABILITY)) =>
         {
-            Some(DecidedVerdict::Refused(why.clone(), measured))
+            Some(DecidedVerdict::Refused(why.why().to_owned(), measured))
         }
         Err(_) => None,
     }
@@ -2210,8 +2314,11 @@ fn validate_decided_hit(
     if xstate_probe::cpu_identity(measured.cpu).as_deref() != Some(measured.identity.as_str()) {
         return Err("measured cpu identity changed");
     }
-    // A loaded refusal is re-classified: only a still-decided
-    // text may stand in for measuring.
+    // A loaded refusal is re-classified from its text, which is
+    // all the stored form carries in this binary too: only a
+    // still-decided text may stand in for measuring, so a decided
+    // lead that gained the did-not-finish marker misses rather than
+    // replaying.
     if let DecidedVerdict::Refused(why, _) = verdict
         && (xstate_probe::is_did_not_finish_refusal(why)
             || !(xstate_probe::is_decided_calibration_refusal(why)
@@ -2334,7 +2441,7 @@ fn decided_probe(
     announce: &mut dyn FnMut(&str),
     started: std::time::Instant,
     budget: std::time::Duration,
-) -> Result<xstate_probe::ProbeReport, AdmissionRefusal> {
+) -> Result<ProbedReport, AdmissionFailure> {
     let path = decided_cache_path(host);
     let announce_cell = std::cell::RefCell::new(announce);
     decided_probe_at(
@@ -2431,18 +2538,21 @@ fn decided_probe_at(
             &Result<xstate_probe::ProbeReport, xstate_probe::ProbeRefusal>,
         ),
         &dyn Fn(),
-    ) -> Result<xstate_probe::ProbeReport, xstate_probe::ProbeRefusal>,
-) -> Result<xstate_probe::ProbeReport, AdmissionRefusal> {
+    ) -> xstate_probe::CachedProbe,
+) -> Result<ProbedReport, AdmissionFailure> {
     if let Some(forced) = xstate_probe::forced_probe_refusal() {
-        return Err(forced);
+        return Err(AdmissionFailure::from_probe(forced, false));
     }
+    let deadline_failure = || {
+        AdmissionFailure::did_not_finish(format!(
+            "the qualification {}: the budget is spent",
+            xstate_probe::DID_NOT_FINISH_MARKER
+        ))
+    };
     let options = xstate_probe::ProbeOptions::default();
     let expired = |started: std::time::Instant| started.elapsed() > budget;
     if expired(started) {
-        return Err(format!(
-            "the qualification {}: the budget is spent",
-            xstate_probe::DID_NOT_FINISH_MARKER
-        ));
+        return Err(deadline_failure());
     }
     // The decided key: the live host with its binary identity
     // replaced by the explicit algorithm version constant, so
@@ -2532,13 +2642,16 @@ fn decided_probe_at(
         }
         if let Ok(verdict) = loaded {
             if expired(started) {
-                return Err(format!(
-                    "the qualification {}: the budget is spent",
-                    xstate_probe::DID_NOT_FINISH_MARKER
-                ));
+                return Err(deadline_failure());
             }
             announce("x86-64-v3 qualification: decided-cached\n");
-            return verdict.into_result(&key_for(&(sources.host)()).boot_id);
+            return verdict
+                .into_result(&key_for(&(sources.host)()).boot_id)
+                .map(|report| ProbedReport {
+                    report,
+                    cached: true,
+                })
+                .map_err(|why| AdmissionFailure::from_probe(why, true));
         }
     } else {
         tracing::info!("xinuse probe: decided cache miss (no identity)");
@@ -2640,7 +2753,7 @@ fn decided_probe_at(
     // key facts, checked with the same tests the load uses.
     let store_plausible =
         path.is_some() && host_key_complete(&snapshot_host) && (sources.facts)().usable();
-    let result = measure(
+    let measured = measure(
         &|| match path.map(load) {
             Some(Ok(verdict)) => Some(verdict.into_result(&key_for(&(sources.host)()).boot_id)),
             Some(Err(why)) => {
@@ -2671,17 +2784,21 @@ fn decided_probe_at(
         "xinuse probe: decided cache counts hits={hits} misses={misses} store_failures={store_failures}"
     );
     if expired(started) {
-        return Err(format!(
-            "the qualification {}: the budget is spent",
-            xstate_probe::DID_NOT_FINISH_MARKER
-        ));
+        return Err(deadline_failure());
     }
-    if let Ok(report) = &result
-        && report.calibration.ends_with("(decided-cached)")
-    {
+    // The under-lock recheck may have supplied this verdict; the
+    // probe says so as a field, where this used to read a suffix
+    // off the calibration sentence.
+    if measured.cached && measured.result.is_ok() {
         announce("x86-64-v3 qualification: decided-cached\n");
     }
-    result
+    measured
+        .result
+        .map(|report| ProbedReport {
+            report,
+            cached: measured.cached,
+        })
+        .map_err(|why| AdmissionFailure::from_probe(why, measured.cached))
 }
 
 /// The fresh-measurement step with its probe as a parameter, for the tests.
@@ -2691,14 +2808,16 @@ fn decided_probe_at(
 fn fresh_probe_with(
     warn: &mut dyn FnMut(&str),
     probe: impl FnOnce() -> Result<xstate_probe::ProbeReport, xstate_probe::ProbeRefusal>,
-) -> Result<xstate_probe::ProbeReport, AdmissionRefusal> {
+) -> Result<ProbedReport, AdmissionFailure> {
     // The refuse-only probe test seam answers first, so nothing
     // measured-or-forced is ever mistaken for this attempt's verdict.
     if let Some(forced) = xstate_probe::forced_probe_refusal() {
-        return Err(forced);
+        return Err(AdmissionFailure::from_probe(forced, false));
     }
     warn(QUALIFY_WARNING);
     probe()
+        .map(ProbedReport::measured)
+        .map_err(|why| AdmissionFailure::from_probe(why, false))
 }
 
 /// [`qualify_host`] with this host's key and the XINUSE probe as parameters,
@@ -2710,13 +2829,13 @@ fn fresh_probe_with(
 fn qualify_host_with(
     host: &crate::host_qualification::HostKey,
     deadline: Option<(std::time::Instant, std::time::Duration)>,
-    probe: impl FnOnce(u64) -> Result<xstate_probe::ProbeReport, AdmissionRefusal>,
-) -> Result<Qualification, AdmissionRefusal> {
+    probe: impl FnOnce(u64) -> Result<ProbedReport, AdmissionFailure>,
+) -> Result<QualifiedHost, AdmissionFailure> {
     let deadline_refusal = || {
-        format!(
+        AdmissionFailure::did_not_finish(format!(
             "the qualification {}: the budget is spent",
             xstate_probe::DID_NOT_FINISH_MARKER
-        )
+        ))
     };
     let past_deadline = |deadline: Option<(std::time::Instant, std::time::Duration)>| {
         deadline.is_some_and(|(started, budget)| started.elapsed() > budget)
@@ -2730,7 +2849,7 @@ fn qualify_host_with(
             tracing::debug!("late fixed-check error past deadline: {why}");
             return Err(deadline_refusal());
         }
-        Err(why) => return Err(why),
+        Err(why) => return Err(AdmissionFailure::refused(why)),
     };
     // The refuse-only XCR0 test seam, before any cached probe report can
     // stand in for measuring (see `xstate_probe::XCR0_EXTRA_TEST_ENV`).
@@ -2738,28 +2857,31 @@ fn qualify_host_with(
         if past_deadline(deadline) {
             return Err(deadline_refusal());
         }
-        return Err(why);
+        return Err(AdmissionFailure::from_probe(why, false));
     }
     let probe = match probe_naming_host(host, xcr0, probe) {
         Ok(probe) => probe,
         Err(why) if past_deadline(deadline) => {
-            tracing::debug!("late probe error past deadline: {why}");
+            tracing::debug!("late probe error past deadline: {}", why.why);
             return Err(deadline_refusal());
         }
         Err(why) => return Err(why),
     };
-    let facts = match capture(&probe) {
+    let facts = match capture(&probe.report) {
         Ok(facts) => facts,
         Err(why) if past_deadline(deadline) => {
             tracing::debug!("late capture error past deadline: {why}");
             return Err(deadline_refusal());
         }
-        Err(why) => return Err(why),
+        Err(why) => return Err(AdmissionFailure::refused(why)),
     };
     if past_deadline(deadline) {
         return Err(deadline_refusal());
     }
-    Ok((probe, facts))
+    Ok(QualifiedHost {
+        qualification: (probe.report, facts),
+        cached: probe.cached,
+    })
 }
 
 /// The qualification's checks of fixed host facts, which give the same answer
@@ -2784,7 +2906,9 @@ fn fixed_host_checks() -> Result<u64, AdmissionRefusal> {
 /// ([`qualify_host_announcing`]).
 #[cfg(not(target_arch = "x86_64"))]
 fn fixed_host_checks() -> Result<u64, AdmissionRefusal> {
-    qualify_host_announcing(&mut |_| {}).map(|_| 0)
+    qualify_host_announcing(&mut |_| {})
+        .map(|_| 0)
+        .map_err(|failure| failure.why)
 }
 
 /// Refuses a host with a user-dynamic xstate feature (AMX TILEDATA, bit 18) in
@@ -2970,40 +3094,45 @@ pub(crate) mod tests {
             "{RELOAD} (host CPU AuthenticAMD family 0x1a model 0x11 stepping 0x0, \
              microcode 0xb101054 on cpu0)"
         );
-        let through_fresh = |answer: Result<xstate_probe::ProbeReport, String>| {
-            let mut ran = false;
-            let result = probe_naming_host(&cache_host(), 0x2e7, |_xcr0| {
-                fresh_probe_with(&mut |_| {}, || {
-                    ran = true;
-                    answer
-                })
-            });
-            (result, ran)
-        };
-        let (result, ran) = through_fresh(Err(RELOAD.into()));
+        let through_fresh =
+            |answer: Result<xstate_probe::ProbeReport, xstate_probe::ProbeRefusal>| {
+                let mut ran = false;
+                let result = probe_naming_host(&cache_host(), 0x2e7, |_xcr0| {
+                    fresh_probe_with(&mut |_| {}, || {
+                        ran = true;
+                        answer
+                    })
+                });
+                (result, ran)
+            };
+        let (result, ran) = through_fresh(Err(xstate_probe::ProbeRefusal::refused(RELOAD)));
         assert_eq!(
             result,
-            Err(named.clone()),
+            Err(AdmissionFailure::refused(named.clone())),
             "a measured refusal is named once"
         );
         assert!(ran, "the first admission measures");
         let (result, ran) = through_fresh(Ok(probe_report(0x2e7)));
         assert_eq!(
             result,
-            Ok(probe_report(0x2e7)),
+            Ok(ProbedReport::measured(probe_report(0x2e7))),
             "the second admission measures again and can pass"
         );
         assert!(ran, "no verdict may stand in for measuring");
 
-        let fresh = probe_naming_host(&cache_host(), 0x2e7, |_| Err(RELOAD.into()));
+        let fresh = probe_naming_host(&cache_host(), 0x2e7, |_| {
+            Err(AdmissionFailure::refused(RELOAD.to_owned()))
+        });
         assert_eq!(
             fresh,
-            Err(named),
+            Err(AdmissionFailure::refused(named)),
             "the uncached probe is named the same way"
         );
         assert_eq!(
-            probe_naming_host(&cache_host(), 0x2e7, |xcr0| Ok(probe_report(xcr0))),
-            Ok(probe_report(0x2e7)),
+            probe_naming_host(&cache_host(), 0x2e7, |xcr0| {
+                Ok(ProbedReport::measured(probe_report(xcr0)))
+            }),
+            Ok(ProbedReport::measured(probe_report(0x2e7))),
             "a pass is returned as is"
         );
     }
@@ -3051,7 +3180,9 @@ pub(crate) mod tests {
             &|text| warnings.borrow_mut().push(text.to_owned()),
             |_, _, measure_announce| {
                 measure_announce();
-                Err("counter unstable".to_owned())
+                xstate_probe::CachedProbe::measured(Err(xstate_probe::ProbeRefusal::refused(
+                    "counter unstable",
+                )))
             },
         );
         assert!(decided.is_err());
@@ -3095,10 +3226,10 @@ pub(crate) mod tests {
                 |_, _, measure_announce| {
                     measure_announce();
                     measures.set(measures.get() + 1);
-                    Ok(probe_report(xcr0))
+                    xstate_probe::CachedProbe::measured(Ok(probe_report(xcr0)))
                 },
             );
-            assert_eq!(decided, Ok(probe_report(xcr0)));
+            assert_eq!(decided, Ok(ProbedReport::measured(probe_report(xcr0))));
             assert_eq!(
                 warnings.borrow().as_slice(),
                 [QUALIFY_WARNING_NOT_CACHED.to_owned()],
@@ -3120,6 +3251,7 @@ pub(crate) mod tests {
         let dynamic = AutoHost::Refused {
             why: "planted dynamic refusal".to_owned(),
             dynamic: true,
+            undecided: false,
         };
         let first = pinned_auto_host(&cell, || {
             measures.set(measures.get() + 1);
@@ -3154,11 +3286,14 @@ pub(crate) mod tests {
     /// and still-undecided becomes Undecided - never a refusal.
     #[test]
     fn an_undecided_qualification_retries_once_then_stays_undecided() {
+        // Deliberately reworded: no did-not-finish marker anywhere,
+        // so only the producer's field can make this retry.
         let dnf = || AutoHost::Refused {
-            why: "the interrupt-counter calibration on CPU 2 did not \
-                  finish in 20 windows"
+            why: "the interrupt-counter calibration on CPU 2 reached \
+                  no verdict in 20 windows"
                 .into(),
             dynamic: true,
+            undecided: true,
         };
         let calls = std::cell::Cell::new(0usize);
         let budgets = std::cell::RefCell::new(Vec::new());
@@ -3189,10 +3324,12 @@ pub(crate) mod tests {
             sequence(vec![AutoHost::Refused {
                 why: "decided".into(),
                 dynamic: true,
+                undecided: false,
             }]),
             AutoHost::Refused {
                 why: "decided".into(),
                 dynamic: true,
+                undecided: false,
             },
             "a decided refusal stands without a retry"
         );
@@ -3202,21 +3339,41 @@ pub(crate) mod tests {
                 AutoHost::Refused {
                     why: "decided".into(),
                     dynamic: true,
+                    undecided: false,
                 },
             ]),
             AutoHost::Refused {
                 why: "decided".into(),
                 dynamic: true,
+                undecided: false,
             },
             "a decided retry answer stands"
         );
         match sequence(vec![dnf(), dnf()]) {
             AutoHost::Undecided { why } => {
-                assert!(why.contains("did not finish"), "{why}");
+                assert!(why.contains("no verdict"), "{why}");
             }
             other => panic!("still undecided must not decide: {other:?}"),
         }
         assert_eq!(calls.get(), 2, "exactly two qualification calls");
+        // The converse: marker words in a decided refusal do not
+        // buy it a retry either.
+        assert_eq!(
+            sequence(vec![AutoHost::Refused {
+                why: "the probe did not finish deciding".into(),
+                dynamic: true,
+                undecided: false,
+            }]),
+            AutoHost::Refused {
+                why: "the probe did not finish deciding".into(),
+                dynamic: true,
+                undecided: false,
+            },
+            "rewording a decided refusal must not retry it"
+        );
+        assert_eq!(calls.get(), 1, "exactly one qualification call");
+        // Restore the two-call record the budget check reads.
+        let _ = sequence(vec![dnf(), dnf()]);
         {
             let recorded = budgets.borrow();
             assert_eq!(recorded.len(), 2);
@@ -3225,15 +3382,19 @@ pub(crate) mod tests {
                 "the retry keeps the first attempt's one clock and total budget"
             );
         }
-        // The lock-wait timeout's real text, end to end through
-        // the shared builder: it retries and stays Undecided,
-        // never a decided refusal.
-        let lock_dnf = || AutoHost::Refused {
-            why: xstate_probe::lock_wait_refusal(
+        // The lock-wait timeout's real producer, end to end: its
+        // typed field retries and stays Undecided, never a decided
+        // refusal.
+        let from_probe = |refusal: xstate_probe::ProbeRefusal| AutoHost::Refused {
+            undecided: refusal.is_undecided(),
+            why: refusal.into_why(),
+            dynamic: true,
+        };
+        let lock_dnf = || {
+            from_probe(xstate_probe::lock_wait_refusal(
                 std::path::Path::new("/run/user/probe.lock"),
                 std::time::Duration::from_millis(180_000),
-            ),
-            dynamic: true,
+            ))
         };
         match sequence(vec![lock_dnf(), lock_dnf()]) {
             AutoHost::Undecided { why } => {
@@ -3242,22 +3403,22 @@ pub(crate) mod tests {
             other => panic!("a lock-wait timeout must be undecided: {other:?}"),
         }
         assert_eq!(calls.get(), 2, "exactly two qualification calls");
-        // Each load-dependent producer text, end to end through
-        // the retry: inconclusive trials and exhausted counter
-        // reopenings stay Undecided, never decided refusals.
-        for text in [
+        // Each load-dependent producer, end to end through the
+        // retry: inconclusive trials and exhausted counter
+        // reopenings stay Undecided, never decided refusals. Their
+        // sentences are replaced wholesale first, so the retry can
+        // only be reading the field.
+        for refusal in [
             xstate_probe::inconclusive_refusal(xstate_probe::asm::Mode::Reload, 200),
             xstate_probe::unreliable_refusal("the counter lost coverage", 5),
         ] {
-            let load_dnf = || AutoHost::Refused {
-                why: text.clone(),
-                dynamic: true,
-            };
+            let refusal = refusal.map_why(|_| "no verdict this time".to_owned());
+            let load_dnf = || from_probe(refusal.clone());
             match sequence(vec![load_dnf(), load_dnf()]) {
                 AutoHost::Undecided { why } => {
-                    assert!(why.contains("did not finish"), "{why}");
+                    assert_eq!(why, "no verdict this time");
                 }
-                other => panic!("load-dependent text must be undecided: {other:?}"),
+                other => panic!("a load-dependent producer must be undecided: {other:?}"),
             }
             assert_eq!(calls.get(), 2, "exactly two qualification calls");
         }
@@ -3299,26 +3460,39 @@ pub(crate) mod tests {
             xstate_probe::FPU_RELOAD_INSTABILITY
         );
         assert!(matches!(
-            decided_verdict_of(&Err(fpu), measured.clone()),
+            decided_verdict_of(
+                &Err(xstate_probe::ProbeRefusal::refused(fpu)),
+                measured.clone()
+            ),
             Some(DecidedVerdict::Refused(_, _))
         ));
         let decided = "the interrupts-taken counter failed calibration: \
                        counter disagreement: the counter saw 312 interrupts"
             .to_owned();
         assert!(matches!(
-            decided_verdict_of(&Err(decided), measured.clone()),
+            decided_verdict_of(
+                &Err(xstate_probe::ProbeRefusal::refused(decided)),
+                measured.clone()
+            ),
             Some(DecidedVerdict::Refused(_, _))
         ));
         for refusal in [
-            "a probe arm failed".to_owned(),
-            "the interrupts-taken counter failed calibration: the counter saw 232".to_owned(),
-            "XINUSE is not stable across a hypervisor exit: XSTATE_BV 0x2fd".to_owned(),
-            "wrapper quoting counter disagreement: the counter saw 312 interrupts".to_owned(),
-            xstate_probe::inconclusive_refusal(xstate_probe::asm::Mode::Reload, 200),
-            format!(
-                "{} XSTATE_BV 0x2fd against 0x2ff; the probe did not finish",
-                xstate_probe::FPU_RELOAD_INSTABILITY
+            xstate_probe::ProbeRefusal::refused("a probe arm failed"),
+            xstate_probe::ProbeRefusal::refused(
+                "the interrupts-taken counter failed calibration: the counter saw 232",
             ),
+            xstate_probe::ProbeRefusal::refused(
+                "XINUSE is not stable across a hypervisor exit: XSTATE_BV 0x2fd",
+            ),
+            xstate_probe::ProbeRefusal::refused(
+                "wrapper quoting counter disagreement: the counter saw 312 interrupts",
+            ),
+            xstate_probe::inconclusive_refusal(xstate_probe::asm::Mode::Reload, 200),
+            // Decided-looking words, undecided producer: the field wins.
+            xstate_probe::ProbeRefusal::did_not_finish(format!(
+                "{} XSTATE_BV 0x2fd against 0x2ff; no verdict",
+                xstate_probe::FPU_RELOAD_INSTABILITY
+            )),
         ] {
             assert!(
                 decided_verdict_of(&Err(refusal.clone()), measured.clone()).is_none(),
@@ -3349,7 +3523,7 @@ pub(crate) mod tests {
         report.cpu = xstate_probe::candidate_cpu().unwrap_or(report.cpu);
         let measures = std::cell::Cell::new(0usize);
         let announcements = std::cell::RefCell::new(Vec::<String>::new());
-        let run = |result: Result<xstate_probe::ProbeReport, String>| {
+        let run = |result: Result<xstate_probe::ProbeReport, xstate_probe::ProbeRefusal>| {
             decided_probe_at(
                 Some(&path),
                 &DecidedSources {
@@ -3384,13 +3558,15 @@ pub(crate) mod tests {
                         ),
                     };
                     store(Some(&measured), &result);
-                    result
+                    xstate_probe::CachedProbe::measured(result)
                 },
             )
         };
         // Undecided first: measured, never stored.
-        let dnf = "the probe did not finish within 30 seconds".to_owned();
-        assert!(run(Err(dnf)).is_err());
+        // Reworded on purpose: storage follows the field, not words.
+        let dnf = xstate_probe::ProbeRefusal::did_not_finish("no verdict in 30 seconds");
+        let failure = run(Err(dnf)).unwrap_err();
+        assert!(failure.undecided && !failure.cached, "{failure:?}");
         assert!(!path.exists(), "an undecided outcome was stored");
         // Qualified: stored, then reused without measuring.
         assert!(run(Ok(report.clone())).is_ok());
@@ -3398,10 +3574,13 @@ pub(crate) mod tests {
         let before = measures.get();
         let hit = run(Ok(report.clone())).unwrap();
         assert_eq!(measures.get(), before, "a cache hit measured again");
+        assert!(hit.cached, "a hit says so as a field");
+        // The harness marker stays in the text; admission no longer
+        // reads it, which the reworded cases above and below prove.
         assert!(
-            hit.calibration.ends_with("(decided-cached)"),
+            hit.report.calibration.ends_with("(decided-cached)"),
             "{}",
-            hit.calibration
+            hit.report.calibration
         );
         assert_eq!(
             announcements.borrow().as_slice(),
@@ -3421,16 +3600,19 @@ pub(crate) mod tests {
         assert_eq!(measures.get(), before + 1, "a corrupt entry was trusted");
         // A decided refusal: stored, replayed marked as cached.
         std::fs::remove_file(&path).unwrap();
-        let decided = "the interrupts-taken counter failed calibration: \
-                       counter disagreement: the counter saw 312 interrupts"
-            .to_owned();
+        let decided = xstate_probe::ProbeRefusal::refused(
+            "the interrupts-taken counter failed calibration: \
+             counter disagreement: the counter saw 312 interrupts",
+        );
         assert!(run(Err(decided.clone())).is_err());
         let before = measures.get();
         let replayed = run(Err(decided)).unwrap_err();
         assert_eq!(measures.get(), before, "a cached refusal measured again");
+        assert!(replayed.cached && !replayed.undecided, "{replayed:?}");
         assert!(
-            replayed.contains("(decided-cached: boot boot-a)"),
-            "{replayed}"
+            replayed.why.contains("(decided-cached: boot boot-a)"),
+            "{}",
+            replayed.why
         );
         // Misses and hits are counted, not only logged. Both
         // snapshots are taken under decided_cache_test_lock, so
@@ -3504,7 +3686,7 @@ pub(crate) mod tests {
                         ),
                     };
                     store(Some(&measured), &result);
-                    result
+                    xstate_probe::CachedProbe::measured(result)
                 },
             )
         };
@@ -3647,7 +3829,7 @@ pub(crate) mod tests {
                                     ),
                                 };
                                 store(Some(&measured), &result);
-                                result
+                                xstate_probe::CachedProbe::measured(result)
                             },
                         );
                     }
@@ -3655,7 +3837,8 @@ pub(crate) mod tests {
             }
         });
         let hit = run_with(&host, xcr0).unwrap();
-        assert_eq!(hit.xcr0, xcr0);
+        assert_eq!(hit.report.xcr0, xcr0);
+        assert!(hit.cached);
     }
 
     /// Hit validation re-reads live: an unusable or changed
@@ -3755,9 +3938,33 @@ pub(crate) mod tests {
         // A loaded refusal that is not decided never validates.
         let undecided = DecidedVerdict::Refused(
             "the probe did not finish within 30 seconds".into(),
-            measured,
+            measured.clone(),
         );
         assert!(validate_decided_hit(&undecided, xcr0, &options).is_err());
+        // A decided lead doesn't rescue stored text carrying the
+        // marker, in either cacheable form: the fail-closed
+        // direction is that such an entry misses forever rather
+        // than replaying as a decided refusal.
+        for text in [
+            format!(
+                "the interrupts-taken counter failed calibration: \
+                 counter disagreement: the counter saw 312 interrupts; \
+                 the probe {} within 30 seconds",
+                xstate_probe::DID_NOT_FINISH_MARKER
+            ),
+            format!(
+                "{} XSTATE_BV 0x2fd against 0x2ff; the probe {} \
+                 within 30 seconds",
+                xstate_probe::FPU_RELOAD_INSTABILITY,
+                xstate_probe::DID_NOT_FINISH_MARKER
+            ),
+        ] {
+            let refused = DecidedVerdict::Refused(text.clone(), measured.clone());
+            assert!(
+                validate_decided_hit(&refused, xcr0, &options).is_err(),
+                "{text}"
+            );
+        }
     }
 
     /// No identity, no cache: each empty HostKey field refuses
@@ -3881,8 +4088,9 @@ pub(crate) mod tests {
             |_, _| {
                 calls.set(calls.get() + 1);
                 AutoHost::Refused {
-                    why: "the probe did not finish within 30 seconds".into(),
+                    why: "the probe reached no verdict within 30 seconds".into(),
                     dynamic: true,
+                    undecided: true,
                 }
             },
         );
@@ -3907,15 +4115,13 @@ pub(crate) mod tests {
             )),
             |_| {
                 std::thread::sleep(std::time::Duration::from_millis(5));
-                Err("planted late refusal".to_owned())
+                Err(AdmissionFailure::refused("planted late refusal".to_owned()))
             },
         );
         let why = outcome.unwrap_err();
-        assert!(
-            why.contains("did not finish") && why.contains("the budget is spent"),
-            "{why}"
-        );
-        assert!(!why.contains("planted late refusal"), "{why}");
+        assert!(why.undecided && !why.cached, "{why:?}");
+        assert!(why.why.contains("the budget is spent"), "{}", why.why);
+        assert!(!why.why.contains("planted late refusal"), "{}", why.why);
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -3945,7 +4151,7 @@ pub(crate) mod tests {
         let mut report = probe_report(xcr0);
         report.cpu = xstate_probe::candidate_cpu().unwrap_or(report.cpu);
         let run = |path: &std::path::Path,
-                   result: Result<xstate_probe::ProbeReport, String>,
+                   result: Result<xstate_probe::ProbeReport, xstate_probe::ProbeRefusal>,
                    measures: &std::cell::Cell<usize>| {
             decided_probe_at(
                 Some(path),
@@ -3979,7 +4185,7 @@ pub(crate) mod tests {
                         ),
                     };
                     store(Some(&measured), &result);
-                    result
+                    xstate_probe::CachedProbe::measured(result)
                 },
             )
         };
@@ -3993,18 +4199,24 @@ pub(crate) mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("decided.json");
         let measures = std::cell::Cell::new(0usize);
-        let first = run(&path, Err(fpu), &measures);
+        let first = run(
+            &path,
+            Err(xstate_probe::ProbeRefusal::refused(fpu)),
+            &measures,
+        );
         assert!(path.exists(), "an FPU-reload refusal was not stored");
         let second = run(&path, Ok(report.clone()), &measures);
         assert_eq!(measures.get(), 1, "the stored FPU refusal did not hit");
-        let why = second.unwrap_err();
+        let replayed = second.unwrap_err();
+        assert!(replayed.cached && !replayed.undecided, "{replayed:?}");
+        let why = replayed.why;
         assert!(why.contains("(decided-cached: boot "), "{why}");
         assert_eq!(
             why.matches("(host CPU ").count(),
             1,
             "the cached replay names the host exactly once: {why}"
         );
-        assert_eq!(first.unwrap_err(), {
+        assert_eq!(first.unwrap_err().why, {
             let mut plain = why.clone();
             plain.truncate(plain.find(" (decided-cached:").unwrap());
             plain
@@ -4012,7 +4224,11 @@ pub(crate) mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("decided.json");
         let measures = std::cell::Cell::new(0usize);
-        let _ = run(&path, Err("a probe arm failed".to_owned()), &measures);
+        let _ = run(
+            &path,
+            Err(xstate_probe::ProbeRefusal::refused("a probe arm failed")),
+            &measures,
+        );
         assert!(!path.exists(), "a non-host-fact refusal was stored");
     }
 
@@ -4052,7 +4268,7 @@ pub(crate) mod tests {
                     ),
                 };
                 store(Some(&measured), &result);
-                result
+                xstate_probe::CachedProbe::measured(result)
             },
         );
         assert!(outcome.is_ok());
@@ -4120,7 +4336,7 @@ pub(crate) mod tests {
                     facts: xstate_probe::decided_key_facts(xcr0, &options),
                 };
                 store(Some(&measured), &result);
-                result
+                xstate_probe::CachedProbe::measured(result)
             },
         );
         assert!(result.is_ok());
@@ -4147,7 +4363,7 @@ pub(crate) mod tests {
                     facts: xstate_probe::decided_key_facts(xcr0, &options),
                 };
                 store(Some(&measured), &result);
-                result
+                xstate_probe::CachedProbe::measured(result)
             },
         );
         assert!(result.is_ok());
@@ -4202,10 +4418,13 @@ pub(crate) mod tests {
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>(),
-            // The xinuse-v3 calibration merged with the per-host
-            // calibration cache, which re-judges cached sums by
-            // this same verdict.
-            "d81918c1f83a04ff4a80c138e8b01b8cea9de6e68b45c1802cbc285057f766f4",
+            // Refusals carry their undecided flag as a field now,
+            // and every producer, verdict and sentence is otherwise
+            // the xinuse-v3 calibration's, so the version stays: a
+            // decided verdict measured before this change means the
+            // same thing after it. The calibration code digest below
+            // still moves, as it must for any probe source change.
+            "929bbf72546da5cb824552a0e136586e03538fefef5e18192aab931688489065",
             "calibration source changed: bump DECIDED_CACHE_ALGORITHM_VERSION \
              if calibration semantics changed, then update this pin deliberately"
         );
@@ -4240,9 +4459,10 @@ pub(crate) mod tests {
         let measures = std::cell::Cell::new(0usize);
         for result in [
             Ok(report.clone()),
-            Err("the interrupts-taken counter failed calibration: \
-                 counter disagreement: the counter saw 312 interrupts"
-                .to_owned()),
+            Err(xstate_probe::ProbeRefusal::refused(
+                "the interrupts-taken counter failed calibration: \
+                 counter disagreement: the counter saw 312 interrupts",
+            )),
         ] {
             let outcome = decided_probe_at(
                 Some(&path),
@@ -4260,11 +4480,11 @@ pub(crate) mod tests {
                         facts: facts.clone(),
                     };
                     store(Some(&measured), &result);
-                    result
+                    xstate_probe::CachedProbe::measured(result)
                 },
             );
             assert!(
-                matches!(&outcome, Err(why) if why.contains("did not finish")),
+                matches!(&outcome, Err(why) if why.undecided && !why.cached),
                 "{outcome:?}"
             );
             assert!(!path.exists(), "an expired result was published");
@@ -4292,7 +4512,7 @@ pub(crate) mod tests {
                     facts: facts.clone(),
                 };
                 store(Some(&measured), &result);
-                result
+                xstate_probe::CachedProbe::measured(result)
             },
         );
         assert!(outcome.is_ok(), "{outcome:?}");
@@ -4342,7 +4562,7 @@ pub(crate) mod tests {
                     ),
                 };
                 store(Some(&measured), &result);
-                result
+                xstate_probe::CachedProbe::measured(result)
             },
         );
         assert!(outcome.is_ok());
@@ -4375,7 +4595,7 @@ pub(crate) mod tests {
                     ),
                 };
                 store(Some(&measured), &result);
-                result
+                xstate_probe::CachedProbe::measured(result)
             },
         );
         assert!(outcome.is_ok());
@@ -4425,7 +4645,7 @@ pub(crate) mod tests {
                     ),
                 };
                 store(Some(&measured), &result);
-                result
+                xstate_probe::CachedProbe::measured(result)
             },
         );
         assert!(outcome.is_ok(), "{outcome:?}");
@@ -4498,7 +4718,7 @@ pub(crate) mod tests {
                         facts: mutated.clone(),
                     };
                     store(Some(&measured), &result);
-                    result
+                    xstate_probe::CachedProbe::measured(result)
                 },
             );
             assert!(outcome.is_ok(), "{name}: {outcome:?}");
@@ -4565,7 +4785,7 @@ pub(crate) mod tests {
                     ),
                 };
                 store(Some(&measured), &result);
-                result
+                xstate_probe::CachedProbe::measured(result)
             },
         );
         assert!(outcome.is_ok());
@@ -4622,7 +4842,7 @@ pub(crate) mod tests {
                         ),
                     };
                     store(Some(&measured), &result);
-                    result
+                    xstate_probe::CachedProbe::measured(result)
                 },
             )
         };
@@ -4738,7 +4958,7 @@ pub(crate) mod tests {
                     ),
                 };
                 store(Some(&measured), &result);
-                result
+                xstate_probe::CachedProbe::measured(result)
             },
         );
         assert!(outcome.is_ok());
@@ -4754,10 +4974,10 @@ pub(crate) mod tests {
             std::time::Instant::now(),
             std::time::Duration::from_millis(1),
             &|_| {},
-            |_, _, _| Ok(report.clone()),
+            |_, _, _| xstate_probe::CachedProbe::measured(Ok(report.clone())),
         );
         assert!(
-            matches!(&outcome, Err(why) if why.contains("did not finish")),
+            matches!(&outcome, Err(why) if why.undecided && !why.cached),
             "{outcome:?}"
         );
     }
@@ -4974,6 +5194,7 @@ pub(crate) mod tests {
             Ok(AutoHost::Refused {
                 why: "AMX".into(),
                 dynamic: false,
+                undecided: false,
             }),
         );
         assert_eq!(
@@ -4991,6 +5212,7 @@ pub(crate) mod tests {
             Ok(AutoHost::Refused {
                 why: "the probe's deadline passed".into(),
                 dynamic: true,
+                undecided: false,
             }),
         );
         assert_eq!(
@@ -5076,6 +5298,7 @@ pub(crate) mod tests {
                     AutoHost::Refused {
                         why: why.clone(),
                         dynamic,
+                        undecided: false,
                     }
                 );
                 let auto =
@@ -5509,9 +5732,25 @@ pub(crate) mod tests {
         let admitted = admit_with(&request("ptrace"), || {
             // The ban is not yet in force while the host qualifies.
             assert!(!safeptrace::fpu_register_writes_forbidden());
-            Ok((report.clone(), host.clone()))
+            Ok(QualifiedHost {
+                qualification: (report.clone(), host.clone()),
+                cached: false,
+            })
         });
-        assert_eq!(admitted, Ok((report, host.clone())));
+        assert_eq!(
+            admitted,
+            Ok(QualifiedHost {
+                qualification: (report, host.clone()),
+                cached: false,
+            })
+        );
+        // A second admission is the pin, and counts as cached even
+        // though its calibration text says nothing of the kind.
+        let pinned = admit_with(&request("ptrace"), || {
+            panic!("a pinned admission probed the host")
+        })
+        .unwrap();
+        assert!(pinned.cached);
         assert!(safeptrace::fpu_register_writes_forbidden());
         assert_eq!(refuse_unadmitted_launch(&config, true), Ok(()));
         assert!(refuse_unadmitted_launch(&config, false).is_err());
@@ -6400,7 +6639,7 @@ pub(crate) mod tests {
         );
     }
     const PINNED_XSTATE_MOD_SHA256: &str =
-        "636b3755123c0ebbb4963f15c50e125cc2b6ee30b57e9f754389052812b16357";
+        "1e3413f47fea874ad33f274cd7047b3779250ebf2e06cdd1e105092c20989d1a";
     const PINNED_IRQ_COUNTER_SHA256: &str =
         "bd3841e2970b8ac0cbdb11d302519cf0ea32b9307ad4fb7ba4700bcd96496e68";
     const PINNED_ASM_SHA256: &str =
