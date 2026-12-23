@@ -526,7 +526,8 @@ buck_filegroup(
     ],
 )
 
-# The source snapshot the e2e cells read: the src/ of
+# The source snapshot the e2e cells and the timeout-calibration
+# contract check read: the src/ of
 # //hermetic_infra/hermit/ci/buck-e2e:bundle, at upstream paths. It holds what
 # `test-harness run`, the manifest planner's --source-snapshot check and the
 # guests' arguments read for the cells that package defines (measured: every
@@ -556,7 +557,10 @@ buck_filegroup(
         ]
     },
     target_compatible_with = ["fbcode//opensource/macros:broken-in-oss"],
-    visibility = ["//hermetic_infra/hermit/ci/buck-e2e:"],
+    visibility = [
+        "//hermetic_infra/hermit/ci/buck-e2e:",
+        "//hermetic_infra/hermit/fb-only/contract_checks:",
+    ],
 )
 
 # The three roots check.exit_status_class scans (hermit-cli/tests,

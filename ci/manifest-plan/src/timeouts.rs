@@ -1,8 +1,10 @@
-// Copyright (c) Meta Platforms, Inc. and affiliates.
-// All rights reserved.
-
-// This source code is licensed under the BSD-style license found in the
-// LICENSE file in the root directory of this source tree.
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
 
 pub const MANIFEST_SCHEMA: u64 = 3;
 pub const DEFAULTS_FILE: &str = "defaults.yaml";
@@ -2332,6 +2334,207 @@ pub fn resolve_timeout_seconds(
     cell_override.or(bucket_override).unwrap_or(global_default)
 }
 
+/// The formula-drift check over every retained timeout calibration:
+/// each table's required bounds recompute from its p90s, its
+/// configured bounds cover them, and the dated evidence counts and
+/// ceilings still say what they said when they were measured.
+///
+/// This is a library function rather than only a unit test because
+/// fbsource has no target for this crate's unit tests (they need
+/// inputs outside the package; ci/manifest-plan/BUCK), and a budget
+/// change lands there first. The unit test below and the fbsource
+/// contract check (fb-only/contract_checks) both call this, so
+/// neither tree keeps its own copy. It returns how many calibrations
+/// the formula loop checked, and it panics by cell name on drift.
+pub fn check_retained_p90_calibrations() -> usize {
+    fn assert_covers(configured: u64, required: u64) {
+        assert!(configured >= required);
+    }
+
+    assert_eq!(TIMEOUT_CALIBRATION_CUTOFF_UTC, "2026-09-03T02:18:30Z");
+    assert_eq!(
+        CALIBRATED_CI_CELL_COUNT,
+        DEFAULT_COVERED_CI_CELL_COUNT + EXPLICIT_TIMEOUT_CALIBRATIONS.len()
+    );
+    assert_eq!(
+        KVM_RATCHET_CALIBRATION_SHA,
+        "92bacf12deba6a717f77cfcbd6afefc5ffb383f2"
+    );
+    assert_eq!(
+        KVM_RATCHET_CALIBRATION_COMPLETED_UTC,
+        "2026-09-04T04:39:00Z"
+    );
+    assert_eq!(
+        KVM_TIMED_PROGRESS_BAR_REQUALIFICATION_SHA,
+        "f190205a7b3e65e7ebf347ba0875b668fd72d9a7"
+    );
+    assert_eq!(
+        KVM_TIMED_PROGRESS_BAR_REQUALIFICATION_COMPLETED_UTC,
+        "2026-09-05T03:43:05Z"
+    );
+    assert_eq!(
+        KVM_RATCHET_CI_CELL_COUNT,
+        KVM_RATCHET_DEFAULT_COVERED_CI_CELL_COUNT + KVM_RATCHET_TIMEOUT_CALIBRATIONS.len()
+    );
+    assert_covers(
+        DEFAULT_TEST_CPU_TIMEOUT_SECONDS,
+        DEFAULT_COVERED_MAX_REQUIRED_CPU_SECONDS,
+    );
+    assert_covers(
+        DEFAULT_TEST_WALL_TIMEOUT_SECONDS,
+        DEFAULT_COVERED_MAX_REQUIRED_WALL_SECONDS,
+    );
+    assert_covers(
+        DEFAULT_TEST_CPU_TIMEOUT_SECONDS,
+        KVM_RATCHET_DEFAULT_COVERED_MAX_REQUIRED_CPU_SECONDS,
+    );
+    assert_covers(
+        DEFAULT_TEST_WALL_TIMEOUT_SECONDS,
+        KVM_RATCHET_DEFAULT_COVERED_MAX_REQUIRED_WALL_SECONDS,
+    );
+    assert_eq!(
+        KVM_NEXT40_QUALIFICATION_SHA,
+        "4d8f866102882b6eeabdf99cc7e81433cc3c95c5"
+    );
+    assert_eq!(
+        KVM_NEXT40_QUALIFICATION_COMPLETED_UTC,
+        "2026-09-04T20:26:39Z"
+    );
+    assert_eq!(KVM_NEXT40_QUALIFIED_CI_CELL_COUNT, 30);
+    assert_covers(
+        DEFAULT_TEST_CPU_TIMEOUT_SECONDS,
+        KVM_NEXT40_DEFAULT_COVERED_MAX_REQUIRED_CPU_SECONDS,
+    );
+    assert_covers(
+        DEFAULT_TEST_WALL_TIMEOUT_SECONDS,
+        KVM_NEXT40_DEFAULT_COVERED_MAX_REQUIRED_WALL_SECONDS,
+    );
+    assert_eq!(
+        KVM_2026_09_08_EVIDENCE_SHA,
+        "9d4bb692ddfe02241e6341a2faeb83782215e1a5"
+    );
+    assert_eq!(
+        KVM_2026_09_08_EVIDENCE_COMPLETED_UTC,
+        "2026-09-08T14:03:16Z"
+    );
+    assert_eq!(KVM_2026_09_08_SELECTED_CI_CELL_COUNT, 21);
+    assert_covers(
+        DEFAULT_TEST_CPU_TIMEOUT_SECONDS,
+        KVM_2026_09_08_MAX_REQUIRED_CPU_SECONDS,
+    );
+    assert_covers(
+        DEFAULT_TEST_WALL_TIMEOUT_SECONDS,
+        KVM_2026_09_08_MAX_REQUIRED_WALL_SECONDS,
+    );
+    assert_eq!(
+        IPC_DETERMINISM_CHAOS_EVIDENCE_SHA,
+        "0b26fb782192e017ef9103e27d017f8c73ceeeb4"
+    );
+    assert_eq!(
+        IPC_DETERMINISM_CHAOS_EVIDENCE_COMPLETED_UTC,
+        "2026-09-15T22:07:28Z"
+    );
+    assert_eq!(IPC_DETERMINISM_CHAOS_SELECTED_CI_CELL_COUNT, 1);
+    assert_eq!(
+        PTRACE_2026_09_24_EVIDENCE_SHA,
+        "17effafddad25b445d21beb33fd74bc4bf5c7bf1"
+    );
+    assert_eq!(
+        PTRACE_2026_09_24_EVIDENCE_COMPLETED_UTC,
+        "2026-09-25T03:15:24Z"
+    );
+    assert_eq!(PTRACE_2026_09_24_SELECTED_CI_CELL_COUNT, 4);
+    assert_eq!(
+        PROCFS_MOUNTINFO_2026_09_25_EVIDENCE_SHA,
+        "ab7f0dd15120aeecea647940feca712741ec214d"
+    );
+    assert_eq!(
+        PROCFS_MOUNTINFO_2026_09_25_EVIDENCE_COMPLETED_UTC,
+        "2026-10-04T09:41:42Z"
+    );
+    assert_eq!(PROCFS_MOUNTINFO_2026_09_25_SELECTED_CI_CELL_COUNT, 1);
+    assert_eq!(
+        SELECT_REPLAY_2026_10_03_SELECTED_CI_CELL_COUNT,
+        SELECT_REPLAY_2026_10_03_TESTS.len()
+    );
+    assert_eq!(
+        DBT_MATRIX_2026_09_29_EVIDENCE_SHA,
+        "12371d6cbf8a56c69175baea5baeb7507ca7e9cf"
+    );
+    assert_eq!(
+        DBT_MATRIX_2026_09_29_EVIDENCE_COMPLETED_UTC,
+        "2026-09-29T06:09:53Z"
+    );
+    assert_eq!(DBT_MATRIX_2026_09_29_SELECTED_CI_CELL_COUNT, 41);
+    const {
+        assert!(
+            DBT_MATRIX_2026_09_29_MAX_MEASURED_CPU_MILLIS < DEFAULT_TEST_CPU_TIMEOUT_SECONDS * 1000
+        );
+        assert!(
+            DBT_MATRIX_2026_09_29_MAX_MEASURED_WALL_MILLIS
+                < DEFAULT_TEST_WALL_TIMEOUT_SECONDS * 1000
+        );
+    }
+    assert_eq!(
+        SABRE_2026_10_03_EVIDENCE_SHA,
+        "c3f7b2bcfa0061d1cc6a308ac51761ff0ed29101"
+    );
+    assert_eq!(
+        SABRE_2026_10_03_EVIDENCE_COMPLETED_UTC,
+        "2026-10-03T20:42:34Z"
+    );
+    assert_eq!(SABRE_2026_10_03_SELECTED_CI_CELL_COUNT, 128);
+    assert_eq!(SABRE_2026_10_03_PROMOTED_CI_FALSE_TESTS.len(), 8);
+    const {
+        assert!(SABRE_2026_10_03_MAX_MEASURED_CPU_MILLIS < DEFAULT_TEST_CPU_TIMEOUT_SECONDS * 1000);
+        assert!(
+            SABRE_2026_10_03_MAX_MEASURED_WALL_MILLIS < DEFAULT_TEST_WALL_TIMEOUT_SECONDS * 1000
+        );
+    }
+    assert_eq!(NON_CI_CELL_COUNT, 173);
+    let mut checked = 0;
+    for calibration in EXPLICIT_TIMEOUT_CALIBRATIONS
+        .iter()
+        .chain(&KVM_2026_11_26_TIMEOUT_CALIBRATIONS)
+        .chain(&KVM_2026_11_27_TIMEOUT_CALIBRATIONS)
+        .chain(&KVM_RATCHET_TIMEOUT_CALIBRATIONS)
+        .chain(&DBT_2026_10_25_TIMEOUT_CALIBRATIONS)
+        .chain(&LITEINST_2026_09_16_TIMEOUT_CALIBRATIONS)
+        .chain(&LITEINST_2026_09_17_TIMEOUT_CALIBRATIONS)
+        .chain(&CHAOS_2026_12_23_TIMEOUT_CALIBRATIONS)
+        .copied()
+    {
+        check_timeout_calibration(calibration);
+        checked += 1;
+    }
+    checked
+}
+
+/// One calibration entry against the ordinary formulas. Split out
+/// so the contract check can plant a drifted entry and require the
+/// refusal, rather than trusting a loop nobody has seen fail.
+pub fn check_timeout_calibration(calibration: TimeoutCalibration) {
+    assert!(calibration.samples > 0);
+    assert_eq!(
+        calibration.required_cpu_seconds,
+        cpu_bound_from_p90_usec(calibration.p90_cpu_usec),
+        "{} {}/{} CPU formula drifted",
+        calibration.test,
+        calibration.mode,
+        calibration.backend
+    );
+    assert_eq!(
+        calibration.required_wall_seconds,
+        wall_bound_from_p90_millis(calibration.p90_wall_millis),
+        "{} {}/{} wall formula drifted",
+        calibration.test,
+        calibration.mode,
+        calibration.backend
+    );
+    assert!(calibration.configured_cpu_seconds >= calibration.required_cpu_seconds);
+    assert!(calibration.configured_wall_seconds >= calibration.required_wall_seconds);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2363,186 +2566,7 @@ mod tests {
 
     #[test]
     fn retained_p90_calibrations_recompute_and_cover_every_exception() {
-        fn assert_covers(configured: u64, required: u64) {
-            assert!(configured >= required);
-        }
-
-        assert_eq!(TIMEOUT_CALIBRATION_CUTOFF_UTC, "2026-09-03T02:18:30Z");
-        assert_eq!(
-            CALIBRATED_CI_CELL_COUNT,
-            DEFAULT_COVERED_CI_CELL_COUNT + EXPLICIT_TIMEOUT_CALIBRATIONS.len()
-        );
-        assert_eq!(
-            KVM_RATCHET_CALIBRATION_SHA,
-            "92bacf12deba6a717f77cfcbd6afefc5ffb383f2"
-        );
-        assert_eq!(
-            KVM_RATCHET_CALIBRATION_COMPLETED_UTC,
-            "2026-09-04T04:39:00Z"
-        );
-        assert_eq!(
-            KVM_TIMED_PROGRESS_BAR_REQUALIFICATION_SHA,
-            "f190205a7b3e65e7ebf347ba0875b668fd72d9a7"
-        );
-        assert_eq!(
-            KVM_TIMED_PROGRESS_BAR_REQUALIFICATION_COMPLETED_UTC,
-            "2026-09-05T03:43:05Z"
-        );
-        assert_eq!(
-            KVM_RATCHET_CI_CELL_COUNT,
-            KVM_RATCHET_DEFAULT_COVERED_CI_CELL_COUNT + KVM_RATCHET_TIMEOUT_CALIBRATIONS.len()
-        );
-        assert_covers(
-            DEFAULT_TEST_CPU_TIMEOUT_SECONDS,
-            DEFAULT_COVERED_MAX_REQUIRED_CPU_SECONDS,
-        );
-        assert_covers(
-            DEFAULT_TEST_WALL_TIMEOUT_SECONDS,
-            DEFAULT_COVERED_MAX_REQUIRED_WALL_SECONDS,
-        );
-        assert_covers(
-            DEFAULT_TEST_CPU_TIMEOUT_SECONDS,
-            KVM_RATCHET_DEFAULT_COVERED_MAX_REQUIRED_CPU_SECONDS,
-        );
-        assert_covers(
-            DEFAULT_TEST_WALL_TIMEOUT_SECONDS,
-            KVM_RATCHET_DEFAULT_COVERED_MAX_REQUIRED_WALL_SECONDS,
-        );
-        assert_eq!(
-            KVM_NEXT40_QUALIFICATION_SHA,
-            "4d8f866102882b6eeabdf99cc7e81433cc3c95c5"
-        );
-        assert_eq!(
-            KVM_NEXT40_QUALIFICATION_COMPLETED_UTC,
-            "2026-09-04T20:26:39Z"
-        );
-        assert_eq!(KVM_NEXT40_QUALIFIED_CI_CELL_COUNT, 30);
-        assert_covers(
-            DEFAULT_TEST_CPU_TIMEOUT_SECONDS,
-            KVM_NEXT40_DEFAULT_COVERED_MAX_REQUIRED_CPU_SECONDS,
-        );
-        assert_covers(
-            DEFAULT_TEST_WALL_TIMEOUT_SECONDS,
-            KVM_NEXT40_DEFAULT_COVERED_MAX_REQUIRED_WALL_SECONDS,
-        );
-        assert_eq!(
-            KVM_2026_09_08_EVIDENCE_SHA,
-            "9d4bb692ddfe02241e6341a2faeb83782215e1a5"
-        );
-        assert_eq!(
-            KVM_2026_09_08_EVIDENCE_COMPLETED_UTC,
-            "2026-09-08T14:03:16Z"
-        );
-        assert_eq!(KVM_2026_09_08_SELECTED_CI_CELL_COUNT, 21);
-        assert_covers(
-            DEFAULT_TEST_CPU_TIMEOUT_SECONDS,
-            KVM_2026_09_08_MAX_REQUIRED_CPU_SECONDS,
-        );
-        assert_covers(
-            DEFAULT_TEST_WALL_TIMEOUT_SECONDS,
-            KVM_2026_09_08_MAX_REQUIRED_WALL_SECONDS,
-        );
-        assert_eq!(
-            IPC_DETERMINISM_CHAOS_EVIDENCE_SHA,
-            "0b26fb782192e017ef9103e27d017f8c73ceeeb4"
-        );
-        assert_eq!(
-            IPC_DETERMINISM_CHAOS_EVIDENCE_COMPLETED_UTC,
-            "2026-09-15T22:07:28Z"
-        );
-        assert_eq!(IPC_DETERMINISM_CHAOS_SELECTED_CI_CELL_COUNT, 1);
-        assert_eq!(
-            PTRACE_2026_09_24_EVIDENCE_SHA,
-            "17effafddad25b445d21beb33fd74bc4bf5c7bf1"
-        );
-        assert_eq!(
-            PTRACE_2026_09_24_EVIDENCE_COMPLETED_UTC,
-            "2026-09-25T03:15:24Z"
-        );
-        assert_eq!(PTRACE_2026_09_24_SELECTED_CI_CELL_COUNT, 4);
-        assert_eq!(
-            PROCFS_MOUNTINFO_2026_09_25_EVIDENCE_SHA,
-            "ab7f0dd15120aeecea647940feca712741ec214d"
-        );
-        assert_eq!(
-            PROCFS_MOUNTINFO_2026_09_25_EVIDENCE_COMPLETED_UTC,
-            "2026-10-04T09:41:42Z"
-        );
-        assert_eq!(PROCFS_MOUNTINFO_2026_09_25_SELECTED_CI_CELL_COUNT, 1);
-        assert_eq!(
-            SELECT_REPLAY_2026_10_03_SELECTED_CI_CELL_COUNT,
-            SELECT_REPLAY_2026_10_03_TESTS.len()
-        );
-        assert_eq!(
-            DBT_MATRIX_2026_09_29_EVIDENCE_SHA,
-            "12371d6cbf8a56c69175baea5baeb7507ca7e9cf"
-        );
-        assert_eq!(
-            DBT_MATRIX_2026_09_29_EVIDENCE_COMPLETED_UTC,
-            "2026-09-29T06:09:53Z"
-        );
-        assert_eq!(DBT_MATRIX_2026_09_29_SELECTED_CI_CELL_COUNT, 41);
-        const {
-            assert!(
-                DBT_MATRIX_2026_09_29_MAX_MEASURED_CPU_MILLIS
-                    < DEFAULT_TEST_CPU_TIMEOUT_SECONDS * 1000
-            );
-            assert!(
-                DBT_MATRIX_2026_09_29_MAX_MEASURED_WALL_MILLIS
-                    < DEFAULT_TEST_WALL_TIMEOUT_SECONDS * 1000
-            );
-        }
-        assert_eq!(
-            SABRE_2026_10_03_EVIDENCE_SHA,
-            "c3f7b2bcfa0061d1cc6a308ac51761ff0ed29101"
-        );
-        assert_eq!(
-            SABRE_2026_10_03_EVIDENCE_COMPLETED_UTC,
-            "2026-10-03T20:42:34Z"
-        );
-        assert_eq!(SABRE_2026_10_03_SELECTED_CI_CELL_COUNT, 128);
-        assert_eq!(SABRE_2026_10_03_PROMOTED_CI_FALSE_TESTS.len(), 8);
-        const {
-            assert!(
-                SABRE_2026_10_03_MAX_MEASURED_CPU_MILLIS < DEFAULT_TEST_CPU_TIMEOUT_SECONDS * 1000
-            );
-            assert!(
-                SABRE_2026_10_03_MAX_MEASURED_WALL_MILLIS
-                    < DEFAULT_TEST_WALL_TIMEOUT_SECONDS * 1000
-            );
-        }
-        assert_eq!(NON_CI_CELL_COUNT, 173);
-        for calibration in EXPLICIT_TIMEOUT_CALIBRATIONS
-            .iter()
-            .chain(&KVM_2026_11_26_TIMEOUT_CALIBRATIONS)
-            .chain(&KVM_2026_11_27_TIMEOUT_CALIBRATIONS)
-            .chain(&KVM_RATCHET_TIMEOUT_CALIBRATIONS)
-            .chain(&DBT_2026_10_25_TIMEOUT_CALIBRATIONS)
-            .chain(&LITEINST_2026_09_16_TIMEOUT_CALIBRATIONS)
-            .chain(&LITEINST_2026_09_17_TIMEOUT_CALIBRATIONS)
-            .chain(&CHAOS_2026_12_23_TIMEOUT_CALIBRATIONS)
-            .copied()
-        {
-            assert!(calibration.samples > 0);
-            assert_eq!(
-                calibration.required_cpu_seconds,
-                cpu_bound_from_p90_usec(calibration.p90_cpu_usec),
-                "{} {}/{} CPU formula drifted",
-                calibration.test,
-                calibration.mode,
-                calibration.backend
-            );
-            assert_eq!(
-                calibration.required_wall_seconds,
-                wall_bound_from_p90_millis(calibration.p90_wall_millis),
-                "{} {}/{} wall formula drifted",
-                calibration.test,
-                calibration.mode,
-                calibration.backend
-            );
-            assert!(calibration.configured_cpu_seconds >= calibration.required_cpu_seconds);
-            assert!(calibration.configured_wall_seconds >= calibration.required_wall_seconds);
-        }
+        assert!(check_retained_p90_calibrations() > 0);
     }
 
     #[test]

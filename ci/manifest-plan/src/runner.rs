@@ -84,48 +84,28 @@ use crate::stress_series::HostCapabilities;
 use crate::stress_series::HostCapability;
 #[cfg(test)]
 use crate::stress_series::HostCapabilityVerdict;
-#[cfg(test)]
 use crate::timeouts::CHAOS_2026_12_23_TIMEOUT_CALIBRATIONS;
-#[cfg(test)]
 use crate::timeouts::CHAOS_CONTENTION_2026_12_23_TIMEOUT_CALIBRATIONS;
-#[cfg(test)]
 use crate::timeouts::COMPAT_REPLAY_FULL_2026_10_20_ENABLED_CELL_COUNT;
-#[cfg(test)]
 use crate::timeouts::DBT_2026_10_25_TIMEOUT_CALIBRATIONS;
-#[cfg(test)]
 use crate::timeouts::DBT_FLIP_2026_10_27_TIMEOUT_CALIBRATIONS;
-#[cfg(test)]
 use crate::timeouts::DBT_MATRIX_2026_09_29_ENABLED_CI_FALSE_TESTS;
-#[cfg(test)]
 use crate::timeouts::DBT_MATRIX_2026_09_29_PROMOTED_CI_FALSE_TESTS;
-#[cfg(test)]
 use crate::timeouts::DEFAULT_TEST_CPU_TIMEOUT_SECONDS;
-#[cfg(test)]
 use crate::timeouts::DEFAULT_TEST_WALL_TIMEOUT_SECONDS;
 use crate::timeouts::DEFAULTS_FILE;
-#[cfg(test)]
 use crate::timeouts::EXPLICIT_TIMEOUT_CALIBRATIONS;
-#[cfg(test)]
 use crate::timeouts::FLIP_2026_10_30_TIMEOUT_CALIBRATIONS;
-#[cfg(test)]
 use crate::timeouts::KVM_2026_11_08_TIMEOUT_CALIBRATIONS;
-#[cfg(test)]
 use crate::timeouts::KVM_2026_11_26_TIMEOUT_CALIBRATIONS;
-#[cfg(test)]
 use crate::timeouts::KVM_2026_11_27_TIMEOUT_CALIBRATIONS;
-#[cfg(test)]
 use crate::timeouts::KVM_RATCHET_TIMEOUT_CALIBRATIONS;
-#[cfg(test)]
 use crate::timeouts::LITEINST_2026_09_16_TIMEOUT_CALIBRATIONS;
-#[cfg(test)]
 use crate::timeouts::LITEINST_2026_09_17_TIMEOUT_CALIBRATIONS;
 use crate::timeouts::MANIFEST_SCHEMA;
 use crate::timeouts::ResolvedTestTimeouts;
-#[cfg(test)]
 use crate::timeouts::SABRE_2026_10_03_PROMOTED_CI_FALSE_TESTS;
-#[cfg(test)]
 use crate::timeouts::SELECT_REPLAY_2026_10_03_TESTS;
-#[cfg(test)]
 use crate::timeouts::STRICT_COMPAT_FOLD_2026_10_01_SELECTED_CI_CELL_COUNT;
 use crate::timeouts::TimeoutMultipliers;
 use crate::timeouts::resolve_test_timeouts;
@@ -13153,6 +13133,394 @@ fn execute_observed_until(
     Ok(attempt)
 }
 
+/// The manifest audit: the shipped plan's timeout exceptions are
+/// exactly the retained calibration partition, and every named
+/// batch keeps the bounds its evidence gave it.
+///
+/// `root` is a Hermit root. Loading the manifests reads
+/// `tests/e2e/manifests/*.yaml`, refuses a program that doesn't
+/// exist below it, and reads `.gitmodules` to tell an uninitialized
+/// submodule's programs from missing ones. This is a library function rather
+/// than only a unit test because fbsource has no target for this
+/// crate's unit tests (they need inputs outside the package;
+/// ci/manifest-plan/BUCK), its tree has neither the reverie
+/// submodule nor Git metadata, and a budget change lands there
+/// first. A Buck-built binary also has no default checkout root
+/// (`compiled_manifest_dir!` panics under `buck_build`), so the
+/// caller names the root: the unit test passes this checkout, and
+/// the fbsource contract check (fb-only/contract_checks) passes a
+/// declared snapshot of the manifests. One implementation, so
+/// neither tree keeps its own copy.
+///
+/// It returns (manifest documents, required cells, calibrated
+/// exceptions) so a caller can show the check wasn't vacuous, and
+/// it panics by cell name when the partition doesn't match.
+pub fn check_shipped_plan_matches_the_frozen_timeout_calibration_partition(
+    root: &Path,
+) -> (usize, usize, usize) {
+    let manifests = ManifestSet::load(root).unwrap();
+    let required = manifests
+        .select(&Selection {
+            population: Some(Population::Required),
+            ..Selection::default()
+        })
+        .unwrap();
+    let enabled = manifests
+        .select(&Selection {
+            population: Some(Population::Enabled),
+            ..Selection::default()
+        })
+        .unwrap();
+    // https://github.com/rrnewton/hermit/pull/2425 adds these two qualified
+    // cells after the frozen calibration. Keep their identities explicit
+    // without changing the historical population or timeout overrides.
+    let regular_sink = required
+        .iter()
+        .filter(|cell| cell.id.test == "c-programs/record-replay-file-state-regular-sink")
+        .map(|cell| (cell.id.mode.as_str(), cell.id.backend.as_deref()))
+        .collect::<BTreeSet<_>>();
+    // Its KVM verify cell joins on 2026-10-08 (the KVM zero-class
+    // qualification: three non-vacuous canonical passes on the validation
+    // host), also with the default timeouts and no calibration change.
+    // Its DBT verify cell joins the same day on the same evidence (the DBT
+    // zero-class qualification), again with the default timeouts.
+    // Its liteinst and in-guest-trap verify cells join the same day too,
+    // from ten clean in-guest verify runs each with the maximum timeslice
+    // disabled (https://github.com/rrnewton/hermit/issues/3745), again with
+    // the default timeouts. Its SaBRe verify cell left the required
+    // population when SaBRe was archived on 2026-10-25 (crate::archived).
+    // Its ptrace replay cell joins on 2026-10-30 with the 338-cell flip
+    // of sweep-clean cells, with the default timeouts (22 CPU s, 57 s
+    // wall, like its verify cells) and no calibration change.
+    assert_eq!(
+        regular_sink,
+        BTreeSet::from([
+            ("verify", Some("dbt")),
+            ("verify", Some("in-guest-trap")),
+            ("verify", Some("kvm")),
+            ("verify", Some("liteinst")),
+            ("verify", Some("ptrace")),
+            ("replay", Some("ptrace")),
+        ])
+    );
+    // https://github.com/rrnewton/hermit/pull/3231 qualifies three new
+    // cells without revising the frozen calibration or any timeout override.
+    // DBT verification now joins after whole-fixture qualification, with
+    // the same default bounds and no calibration change.
+    for population in [&required, &enabled] {
+        let rng = population
+            .iter()
+            .filter(|cell| cell.id.test == "c-programs/random-readv-stream")
+            .collect::<Vec<_>>();
+        assert_eq!(rng.len(), 4);
+        assert_eq!(
+            rng.iter()
+                .map(|cell| (cell.id.mode.as_str(), cell.id.backend.as_deref()))
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                ("verify", Some("ptrace")),
+                ("verify", Some("dbt")),
+                ("verify", Some("kvm")),
+                ("replay", Some("ptrace")),
+            ])
+        );
+        for cell in rng {
+            assert_eq!(cell.cpu_timeout_seconds, DEFAULT_TEST_CPU_TIMEOUT_SECONDS);
+            assert_eq!(cell.timeout_seconds, DEFAULT_TEST_WALL_TIMEOUT_SECONDS);
+        }
+    }
+    // https://github.com/rrnewton/hermit/pull/3580 selects ptrace replay of
+    // the two select programs, with the ordinary bounds.
+    for population in [&required, &enabled] {
+        for test in SELECT_REPLAY_2026_10_03_TESTS {
+            let replay = population
+                .iter()
+                .filter(|cell| cell.id.test == test && cell.id.mode == "replay")
+                .collect::<Vec<_>>();
+            assert_eq!(replay.len(), 1, "{test}");
+            assert_eq!(replay[0].id.backend.as_deref(), Some("ptrace"), "{test}");
+            assert_eq!(
+                replay[0].cpu_timeout_seconds,
+                DEFAULT_TEST_CPU_TIMEOUT_SECONDS
+            );
+            assert_eq!(replay[0].timeout_seconds, DEFAULT_TEST_WALL_TIMEOUT_SECONDS);
+        }
+    }
+    // How many cells are required is not pinned: the committed plan
+    // records it, the manifest gate holds the plan to the manifests, and
+    // a cell flip shows up as a diff of that plan
+    // (https://github.com/rrnewton/hermit/issues/3606). The checks here
+    // are of the named batches' bounds.
+    // The SaBRe verify selections of 2026-10-03 have the ordinary bounds,
+    // and the ones that were enabled with ci:false became required. Since
+    // SaBRe was archived on 2026-10-25 (crate::archived) they are required
+    // by the archived run type instead of full.
+    fn sabre_verify<'a>(population: &'a [SelectedCell], test: &str) -> Option<&'a SelectedCell> {
+        population.iter().find(|cell| {
+            cell.id.test == test
+                && cell.id.mode == "verify"
+                && cell.id.backend.as_deref() == Some("sabre")
+        })
+    }
+    let archived = manifests
+        .select(&Selection {
+            population: Some(Population::Required),
+            labels: vec![crate::archived::ARCHIVED_RUN_TYPE.into()],
+            ..Selection::default()
+        })
+        .unwrap();
+    for test in SABRE_2026_10_03_PROMOTED_CI_FALSE_TESTS {
+        assert!(
+            sabre_verify(&required, test).is_none(),
+            "{test} verify/sabre is required by full though SaBRe is archived"
+        );
+        let cell = sabre_verify(&archived, test)
+            .unwrap_or_else(|| panic!("{test} verify/sabre is not required"));
+        assert_eq!(cell.cpu_timeout_seconds, DEFAULT_TEST_CPU_TIMEOUT_SECONDS);
+        assert_eq!(cell.timeout_seconds, DEFAULT_TEST_WALL_TIMEOUT_SECONDS);
+    }
+    // Slice S13 of https://github.com/rrnewton/hermit/issues/3301 selected three
+    // DBT verify cells that were enabled with ci:false and enabled one new
+    // ci:false DBT verify cell; the timeouts module names them.
+    let dbt_verify = |population: &[SelectedCell], test: &str| {
+        population.iter().any(|cell| {
+            cell.id.test == test
+                && cell.id.mode == "verify"
+                && cell.id.backend.as_deref() == Some("dbt")
+        })
+    };
+    for test in DBT_MATRIX_2026_09_29_PROMOTED_CI_FALSE_TESTS {
+        assert!(
+            dbt_verify(&required, test),
+            "{test} verify/dbt is not required"
+        );
+    }
+    for test in DBT_MATRIX_2026_09_29_ENABLED_CI_FALSE_TESTS {
+        assert!(
+            dbt_verify(&enabled, test),
+            "{test} verify/dbt is not enabled"
+        );
+        // The whole io-uring fallback verify/DBT cell is now required after
+        // 20 independent strict canonical pairs passed at ed4a5dd90da2.
+        assert!(
+            dbt_verify(&required, test),
+            "{test} verify/dbt is not required"
+        );
+    }
+
+    // The two dated LiteInst groups were qualified on the ptrace-owned
+    // hybrid. The owner reset of 2026-10-04 switched every LiteInst cell
+    // off while in-guest Detcore replaces it
+    // (https://github.com/rrnewton/hermit/issues/3745, step 1 of
+    // https://github.com/rrnewton/hermit/issues/3520), and the groups are
+    // history: they qualify nothing. LiteInst cells came back on
+    // 2026-10-08 only on the new architecture, with fresh evidence: verify
+    // cells of in-guest LiteInst (liteinst, and in-guest-trap with site
+    // patching off) that passed ten clean verify runs each with the
+    // maximum timeslice disabled, which in-guest LiteInst requires. So
+    // every enabled LiteInst or in-guest-trap cell, a hybrid-group member
+    // included, must be a verify cell that carries exactly that
+    // relaxation and the default bounds, never a hybrid-era calibration.
+    // The census covers every run type and the occasional tests, so a
+    // cell that full validation would skip is caught too.
+    let enabled_anywhere = manifests
+        .select(&Selection {
+            population: Some(Population::Enabled),
+            all_run_types: true,
+            include_occasional: true,
+            ..Selection::default()
+        })
+        .unwrap();
+    let in_guest = enabled_anywhere
+        .iter()
+        .filter(|cell| {
+            matches!(
+                cell.id.backend.as_deref(),
+                Some("liteinst" | "in-guest-trap")
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(!in_guest.is_empty());
+    for cell in &in_guest {
+        let backend = cell.id.backend.as_deref().unwrap();
+        let name = format!("{} {}/{backend}", cell.id.test, cell.id.mode);
+        assert_eq!(cell.id.mode, "verify", "{name}");
+        assert_eq!(
+            cell_hermit_args(&cell.test.modes[&cell.id.mode], backend),
+            ["--max-timeslice=disabled"],
+            "{name}"
+        );
+        assert_eq!(
+            (cell.cpu_timeout_seconds, cell.timeout_seconds),
+            (
+                DEFAULT_TEST_CPU_TIMEOUT_SECONDS,
+                DEFAULT_TEST_WALL_TIMEOUT_SECONDS
+            ),
+            "{name}"
+        );
+    }
+    let hybrid_group_cells = LITEINST_2026_09_16_TIMEOUT_CALIBRATIONS
+        .iter()
+        .chain(&LITEINST_2026_09_17_TIMEOUT_CALIBRATIONS)
+        .filter(|calibration| {
+            in_guest.iter().any(|cell| {
+                cell.id.test == calibration.test
+                    && cell.id.mode == calibration.mode
+                    && cell.id.backend.as_deref() == Some(calibration.backend)
+            })
+        })
+        .count();
+    // Hybrid-group cells do come back, on the in-guest evidence above, so
+    // the checks above are not vacuous for them.
+    assert!(hybrid_group_cells > 0);
+
+    let observed = enabled
+        .iter()
+        .filter(|cell| {
+            cell.cpu_timeout_seconds != DEFAULT_TEST_CPU_TIMEOUT_SECONDS
+                || cell.timeout_seconds != DEFAULT_TEST_WALL_TIMEOUT_SECONDS
+        })
+        .map(|cell| {
+            (
+                (
+                    cell.id.test.as_str(),
+                    cell.id.mode.as_str(),
+                    cell.id.backend.as_deref().unwrap_or("native"),
+                ),
+                (cell.cpu_timeout_seconds, cell.timeout_seconds),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    // The strict compatibility corpus (fold 1 of
+    // https://github.com/rrnewton/hermit/issues/3448) keeps the 60 s wall
+    // bound its generated validation nodes carried, with CPU one second
+    // below it (a cell's CPU budget must stay below its wall). Its five
+    // former 20-second diagnostics are ordinary cells since the corpus
+    // became strict (2026-10-07). These literals are the check; they are
+    // not read back from compat.yaml.
+    let (compat, observed): (BTreeMap<_, _>, BTreeMap<_, _>) = observed
+        .into_iter()
+        .partition(|((test, _, _), _)| test.starts_with("compat/"));
+    // Its replay cells, the full run's since 2026-10-20, keep the rr run
+    // type's identical bounds.
+    let (compat_replay, compat): (BTreeMap<_, _>, BTreeMap<_, _>) = compat
+        .into_iter()
+        .partition(|((_, mode, _), _)| *mode == "replay");
+    assert_eq!(
+        compat_replay.len(),
+        COMPAT_REPLAY_FULL_2026_10_20_ENABLED_CELL_COUNT
+    );
+    // java, javac and rustc replay under a 177 s wall backstop, three
+    // times the shared 59 s CPU budget (compat.yaml's replay `slow`).
+    for ((test, _, backend), bounds) in &compat_replay {
+        assert_eq!(*backend, "ptrace", "{test}");
+        let wall = if [
+            "compat/java-compile",
+            "compat/java-run",
+            "compat/javac-compile",
+            "compat/javac-run",
+            "compat/rustc",
+        ]
+        .contains(test)
+        {
+            177
+        } else {
+            60
+        };
+        assert_eq!(*bounds, (59, wall), "{test}");
+    }
+    // The four compat DBT cells with a `slow` budget (git, ld, node,
+    // pkg-config at 33/57) are not ptrace corpus cells; assert them
+    // apart and return them to the calibrated set below.
+    let (compat_dbt_slow, compat): (BTreeMap<_, _>, BTreeMap<_, _>) = compat
+        .into_iter()
+        .partition(|((_, _, backend), _)| *backend == "dbt");
+    assert_eq!(compat_dbt_slow.len(), 4);
+    for ((test, mode, _), bounds) in &compat_dbt_slow {
+        assert_eq!(*mode, "verify", "{test}");
+        assert_eq!(*bounds, (33, 57), "{test}");
+    }
+    // The one compat KVM cell with a `slow` budget (rustc at 59/177,
+    // the sibling replay class as a point fix) is likewise not a
+    // ptrace corpus cell; assert it apart the same way.
+    let (compat_kvm_slow, compat): (BTreeMap<_, _>, BTreeMap<_, _>) = compat
+        .into_iter()
+        .partition(|((_, _, backend), _)| *backend == "kvm");
+    assert_eq!(compat_kvm_slow.len(), 1);
+    for ((test, mode, _), bounds) in &compat_kvm_slow {
+        assert_eq!(*test, "compat/rustc");
+        assert_eq!(*mode, "verify", "{test}");
+        assert_eq!(*bounds, (59, 177), "{test}");
+    }
+    let observed: BTreeMap<_, _> = observed
+        .into_iter()
+        .chain(compat_dbt_slow)
+        .chain(compat_kvm_slow)
+        .collect();
+    assert_eq!(
+        compat.len(),
+        STRICT_COMPAT_FOLD_2026_10_01_SELECTED_CI_CELL_COUNT
+    );
+    for ((test, mode, backend), bounds) in &compat {
+        assert_eq!((*mode, *backend), ("verify", "ptrace"), "{test}");
+        assert_eq!(*bounds, (59, 60), "{test}");
+    }
+    let expected = EXPLICIT_TIMEOUT_CALIBRATIONS
+        .iter()
+        .chain(&KVM_RATCHET_TIMEOUT_CALIBRATIONS)
+        .chain(&DBT_2026_10_25_TIMEOUT_CALIBRATIONS)
+        .chain(&DBT_FLIP_2026_10_27_TIMEOUT_CALIBRATIONS)
+        .chain(&FLIP_2026_10_30_TIMEOUT_CALIBRATIONS)
+        .chain(&KVM_2026_11_08_TIMEOUT_CALIBRATIONS)
+        .chain(&KVM_2026_11_26_TIMEOUT_CALIBRATIONS)
+        .chain(&KVM_2026_11_27_TIMEOUT_CALIBRATIONS)
+        .chain(&CHAOS_2026_12_23_TIMEOUT_CALIBRATIONS)
+        .chain(&CHAOS_CONTENTION_2026_12_23_TIMEOUT_CALIBRATIONS)
+        .map(|calibration| {
+            (
+                (calibration.test, calibration.mode, calibration.backend),
+                (
+                    calibration.configured_cpu_seconds,
+                    calibration.configured_wall_seconds,
+                ),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    // By name, not as two whole maps: a cell that silently lost
+    // its calibrated exception (or gained one nobody measured) is
+    // the failure this audit exists for, and burying it in a map
+    // diff of every exception makes the reader do the audit again.
+    if observed != expected {
+        let mut differences = Vec::new();
+        for (cell, bounds) in &expected {
+            match observed.get(cell) {
+                None => differences.push(format!(
+                    "{} {}/{}: calibrated at {:?}, absent from the shipped plan's exceptions",
+                    cell.0, cell.1, cell.2, bounds
+                )),
+                Some(actual) if actual != bounds => differences.push(format!(
+                    "{} {}/{}: calibrated at {:?}, shipped at {:?}",
+                    cell.0, cell.1, cell.2, bounds, actual
+                )),
+                Some(_) => {}
+            }
+        }
+        for (cell, bounds) in &observed {
+            if !expected.contains_key(cell) {
+                differences.push(format!(
+                    "{} {}/{}: shipped at {:?}, with no calibration entry",
+                    cell.0, cell.1, cell.2, bounds
+                ));
+            }
+        }
+        panic!(
+            "the shipped plan's timeout exceptions are not the frozen calibration partition:\n  {}",
+            differences.join("\n  ")
+        );
+    }
+    (manifests.documents.len(), required.len(), expected.len())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -19594,338 +19962,9 @@ fi
     #[test]
     fn shipped_plan_matches_the_frozen_timeout_calibration_partition() {
         let root = crate::compiled_manifest_dir!().join("../..");
-        let manifests = ManifestSet::load(&root).unwrap();
-        let required = manifests
-            .select(&Selection {
-                population: Some(Population::Required),
-                ..Selection::default()
-            })
-            .unwrap();
-        let enabled = manifests
-            .select(&Selection {
-                population: Some(Population::Enabled),
-                ..Selection::default()
-            })
-            .unwrap();
-        // https://github.com/rrnewton/hermit/pull/2425 adds these two qualified
-        // cells after the frozen calibration. Keep their identities explicit
-        // without changing the historical population or timeout overrides.
-        let regular_sink = required
-            .iter()
-            .filter(|cell| cell.id.test == "c-programs/record-replay-file-state-regular-sink")
-            .map(|cell| (cell.id.mode.as_str(), cell.id.backend.as_deref()))
-            .collect::<BTreeSet<_>>();
-        // Its KVM verify cell joins on 2026-10-08 (the KVM zero-class
-        // qualification: three non-vacuous canonical passes on the validation
-        // host), also with the default timeouts and no calibration change.
-        // Its DBT verify cell joins the same day on the same evidence (the DBT
-        // zero-class qualification), again with the default timeouts.
-        // Its liteinst and in-guest-trap verify cells join the same day too,
-        // from ten clean in-guest verify runs each with the maximum timeslice
-        // disabled (https://github.com/rrnewton/hermit/issues/3745), again with
-        // the default timeouts. Its SaBRe verify cell left the required
-        // population when SaBRe was archived on 2026-10-25 (crate::archived).
-        // Its ptrace replay cell joins on 2026-10-30 with the 338-cell flip
-        // of sweep-clean cells, with the default timeouts (22 CPU s, 57 s
-        // wall, like its verify cells) and no calibration change.
-        assert_eq!(
-            regular_sink,
-            BTreeSet::from([
-                ("verify", Some("dbt")),
-                ("verify", Some("in-guest-trap")),
-                ("verify", Some("kvm")),
-                ("verify", Some("liteinst")),
-                ("verify", Some("ptrace")),
-                ("replay", Some("ptrace")),
-            ])
-        );
-        // https://github.com/rrnewton/hermit/pull/3231 qualifies three new
-        // cells without revising the frozen calibration or any timeout override.
-        // DBT verification now joins after whole-fixture qualification, with
-        // the same default bounds and no calibration change.
-        for population in [&required, &enabled] {
-            let rng = population
-                .iter()
-                .filter(|cell| cell.id.test == "c-programs/random-readv-stream")
-                .collect::<Vec<_>>();
-            assert_eq!(rng.len(), 4);
-            assert_eq!(
-                rng.iter()
-                    .map(|cell| (cell.id.mode.as_str(), cell.id.backend.as_deref()))
-                    .collect::<BTreeSet<_>>(),
-                BTreeSet::from([
-                    ("verify", Some("ptrace")),
-                    ("verify", Some("dbt")),
-                    ("verify", Some("kvm")),
-                    ("replay", Some("ptrace")),
-                ])
-            );
-            for cell in rng {
-                assert_eq!(cell.cpu_timeout_seconds, DEFAULT_TEST_CPU_TIMEOUT_SECONDS);
-                assert_eq!(cell.timeout_seconds, DEFAULT_TEST_WALL_TIMEOUT_SECONDS);
-            }
-        }
-        // https://github.com/rrnewton/hermit/pull/3580 selects ptrace replay of
-        // the two select programs, with the ordinary bounds.
-        for population in [&required, &enabled] {
-            for test in SELECT_REPLAY_2026_10_03_TESTS {
-                let replay = population
-                    .iter()
-                    .filter(|cell| cell.id.test == test && cell.id.mode == "replay")
-                    .collect::<Vec<_>>();
-                assert_eq!(replay.len(), 1, "{test}");
-                assert_eq!(replay[0].id.backend.as_deref(), Some("ptrace"), "{test}");
-                assert_eq!(
-                    replay[0].cpu_timeout_seconds,
-                    DEFAULT_TEST_CPU_TIMEOUT_SECONDS
-                );
-                assert_eq!(replay[0].timeout_seconds, DEFAULT_TEST_WALL_TIMEOUT_SECONDS);
-            }
-        }
-        // How many cells are required is not pinned: the committed plan
-        // records it, the manifest gate holds the plan to the manifests, and
-        // a cell flip shows up as a diff of that plan
-        // (https://github.com/rrnewton/hermit/issues/3606). The checks here
-        // are of the named batches' bounds.
-        // The SaBRe verify selections of 2026-10-03 have the ordinary bounds,
-        // and the ones that were enabled with ci:false became required. Since
-        // SaBRe was archived on 2026-10-25 (crate::archived) they are required
-        // by the archived run type instead of full.
-        fn sabre_verify<'a>(
-            population: &'a [SelectedCell],
-            test: &str,
-        ) -> Option<&'a SelectedCell> {
-            population.iter().find(|cell| {
-                cell.id.test == test
-                    && cell.id.mode == "verify"
-                    && cell.id.backend.as_deref() == Some("sabre")
-            })
-        }
-        let archived = manifests
-            .select(&Selection {
-                population: Some(Population::Required),
-                labels: vec![crate::archived::ARCHIVED_RUN_TYPE.into()],
-                ..Selection::default()
-            })
-            .unwrap();
-        for test in SABRE_2026_10_03_PROMOTED_CI_FALSE_TESTS {
-            assert!(
-                sabre_verify(&required, test).is_none(),
-                "{test} verify/sabre is required by full though SaBRe is archived"
-            );
-            let cell = sabre_verify(&archived, test)
-                .unwrap_or_else(|| panic!("{test} verify/sabre is not required"));
-            assert_eq!(cell.cpu_timeout_seconds, DEFAULT_TEST_CPU_TIMEOUT_SECONDS);
-            assert_eq!(cell.timeout_seconds, DEFAULT_TEST_WALL_TIMEOUT_SECONDS);
-        }
-        // Slice S13 of https://github.com/rrnewton/hermit/issues/3301 selected three
-        // DBT verify cells that were enabled with ci:false and enabled one new
-        // ci:false DBT verify cell; the timeouts module names them.
-        let dbt_verify = |population: &[SelectedCell], test: &str| {
-            population.iter().any(|cell| {
-                cell.id.test == test
-                    && cell.id.mode == "verify"
-                    && cell.id.backend.as_deref() == Some("dbt")
-            })
-        };
-        for test in DBT_MATRIX_2026_09_29_PROMOTED_CI_FALSE_TESTS {
-            assert!(
-                dbt_verify(&required, test),
-                "{test} verify/dbt is not required"
-            );
-        }
-        for test in DBT_MATRIX_2026_09_29_ENABLED_CI_FALSE_TESTS {
-            assert!(
-                dbt_verify(&enabled, test),
-                "{test} verify/dbt is not enabled"
-            );
-            // The whole io-uring fallback verify/DBT cell is now required after
-            // 20 independent strict canonical pairs passed at ed4a5dd90da2.
-            assert!(
-                dbt_verify(&required, test),
-                "{test} verify/dbt is not required"
-            );
-        }
-
-        // The two dated LiteInst groups were qualified on the ptrace-owned
-        // hybrid. The owner reset of 2026-10-04 switched every LiteInst cell
-        // off while in-guest Detcore replaces it
-        // (https://github.com/rrnewton/hermit/issues/3745, step 1 of
-        // https://github.com/rrnewton/hermit/issues/3520), and the groups are
-        // history: they qualify nothing. LiteInst cells came back on
-        // 2026-10-08 only on the new architecture, with fresh evidence: verify
-        // cells of in-guest LiteInst (liteinst, and in-guest-trap with site
-        // patching off) that passed ten clean verify runs each with the
-        // maximum timeslice disabled, which in-guest LiteInst requires. So
-        // every enabled LiteInst or in-guest-trap cell, a hybrid-group member
-        // included, must be a verify cell that carries exactly that
-        // relaxation and the default bounds, never a hybrid-era calibration.
-        // The census covers every run type and the occasional tests, so a
-        // cell that full validation would skip is caught too.
-        let enabled_anywhere = manifests
-            .select(&Selection {
-                population: Some(Population::Enabled),
-                all_run_types: true,
-                include_occasional: true,
-                ..Selection::default()
-            })
-            .unwrap();
-        let in_guest = enabled_anywhere
-            .iter()
-            .filter(|cell| {
-                matches!(
-                    cell.id.backend.as_deref(),
-                    Some("liteinst" | "in-guest-trap")
-                )
-            })
-            .collect::<Vec<_>>();
-        assert!(!in_guest.is_empty());
-        for cell in &in_guest {
-            let backend = cell.id.backend.as_deref().unwrap();
-            let name = format!("{} {}/{backend}", cell.id.test, cell.id.mode);
-            assert_eq!(cell.id.mode, "verify", "{name}");
-            assert_eq!(
-                cell_hermit_args(&cell.test.modes[&cell.id.mode], backend),
-                ["--max-timeslice=disabled"],
-                "{name}"
-            );
-            assert_eq!(
-                (cell.cpu_timeout_seconds, cell.timeout_seconds),
-                (
-                    DEFAULT_TEST_CPU_TIMEOUT_SECONDS,
-                    DEFAULT_TEST_WALL_TIMEOUT_SECONDS
-                ),
-                "{name}"
-            );
-        }
-        let hybrid_group_cells = LITEINST_2026_09_16_TIMEOUT_CALIBRATIONS
-            .iter()
-            .chain(&LITEINST_2026_09_17_TIMEOUT_CALIBRATIONS)
-            .filter(|calibration| {
-                in_guest.iter().any(|cell| {
-                    cell.id.test == calibration.test
-                        && cell.id.mode == calibration.mode
-                        && cell.id.backend.as_deref() == Some(calibration.backend)
-                })
-            })
-            .count();
-        // Hybrid-group cells do come back, on the in-guest evidence above, so
-        // the checks above are not vacuous for them.
-        assert!(hybrid_group_cells > 0);
-
-        let observed = enabled
-            .iter()
-            .filter(|cell| {
-                cell.cpu_timeout_seconds != DEFAULT_TEST_CPU_TIMEOUT_SECONDS
-                    || cell.timeout_seconds != DEFAULT_TEST_WALL_TIMEOUT_SECONDS
-            })
-            .map(|cell| {
-                (
-                    (
-                        cell.id.test.as_str(),
-                        cell.id.mode.as_str(),
-                        cell.id.backend.as_deref().unwrap_or("native"),
-                    ),
-                    (cell.cpu_timeout_seconds, cell.timeout_seconds),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        // The strict compatibility corpus (fold 1 of
-        // https://github.com/rrnewton/hermit/issues/3448) keeps the 60 s wall
-        // bound its generated validation nodes carried, with CPU one second
-        // below it (a cell's CPU budget must stay below its wall). Its five
-        // former 20-second diagnostics are ordinary cells since the corpus
-        // became strict (2026-10-07). These literals are the check; they are
-        // not read back from compat.yaml.
-        let (compat, observed): (BTreeMap<_, _>, BTreeMap<_, _>) = observed
-            .into_iter()
-            .partition(|((test, _, _), _)| test.starts_with("compat/"));
-        // Its replay cells, the full run's since 2026-10-20, keep the rr run
-        // type's identical bounds.
-        let (compat_replay, compat): (BTreeMap<_, _>, BTreeMap<_, _>) = compat
-            .into_iter()
-            .partition(|((_, mode, _), _)| *mode == "replay");
-        assert_eq!(
-            compat_replay.len(),
-            COMPAT_REPLAY_FULL_2026_10_20_ENABLED_CELL_COUNT
-        );
-        // java, javac and rustc replay under a 177 s wall backstop, three
-        // times the shared 59 s CPU budget (compat.yaml's replay `slow`).
-        for ((test, _, backend), bounds) in &compat_replay {
-            assert_eq!(*backend, "ptrace", "{test}");
-            let wall = if [
-                "compat/java-compile",
-                "compat/java-run",
-                "compat/javac-compile",
-                "compat/javac-run",
-                "compat/rustc",
-            ]
-            .contains(test)
-            {
-                177
-            } else {
-                60
-            };
-            assert_eq!(*bounds, (59, wall), "{test}");
-        }
-        // The four compat DBT cells with a `slow` budget (git, ld, node,
-        // pkg-config at 33/57) are not ptrace corpus cells; assert them
-        // apart and return them to the calibrated set below.
-        let (compat_dbt_slow, compat): (BTreeMap<_, _>, BTreeMap<_, _>) = compat
-            .into_iter()
-            .partition(|((_, _, backend), _)| *backend == "dbt");
-        assert_eq!(compat_dbt_slow.len(), 4);
-        for ((test, mode, _), bounds) in &compat_dbt_slow {
-            assert_eq!(*mode, "verify", "{test}");
-            assert_eq!(*bounds, (33, 57), "{test}");
-        }
-        // The one compat KVM cell with a `slow` budget (rustc at 59/177,
-        // the sibling replay class as a point fix) is likewise not a
-        // ptrace corpus cell; assert it apart the same way.
-        let (compat_kvm_slow, compat): (BTreeMap<_, _>, BTreeMap<_, _>) = compat
-            .into_iter()
-            .partition(|((_, _, backend), _)| *backend == "kvm");
-        assert_eq!(compat_kvm_slow.len(), 1);
-        for ((test, mode, _), bounds) in &compat_kvm_slow {
-            assert_eq!(*test, "compat/rustc");
-            assert_eq!(*mode, "verify", "{test}");
-            assert_eq!(*bounds, (59, 177), "{test}");
-        }
-        let observed: BTreeMap<_, _> = observed
-            .into_iter()
-            .chain(compat_dbt_slow)
-            .chain(compat_kvm_slow)
-            .collect();
-        assert_eq!(
-            compat.len(),
-            STRICT_COMPAT_FOLD_2026_10_01_SELECTED_CI_CELL_COUNT
-        );
-        for ((test, mode, backend), bounds) in &compat {
-            assert_eq!((*mode, *backend), ("verify", "ptrace"), "{test}");
-            assert_eq!(*bounds, (59, 60), "{test}");
-        }
-        let expected = EXPLICIT_TIMEOUT_CALIBRATIONS
-            .iter()
-            .chain(&KVM_RATCHET_TIMEOUT_CALIBRATIONS)
-            .chain(&DBT_2026_10_25_TIMEOUT_CALIBRATIONS)
-            .chain(&DBT_FLIP_2026_10_27_TIMEOUT_CALIBRATIONS)
-            .chain(&FLIP_2026_10_30_TIMEOUT_CALIBRATIONS)
-            .chain(&KVM_2026_11_08_TIMEOUT_CALIBRATIONS)
-            .chain(&KVM_2026_11_26_TIMEOUT_CALIBRATIONS)
-            .chain(&KVM_2026_11_27_TIMEOUT_CALIBRATIONS)
-            .chain(&CHAOS_2026_12_23_TIMEOUT_CALIBRATIONS)
-            .chain(&CHAOS_CONTENTION_2026_12_23_TIMEOUT_CALIBRATIONS)
-            .map(|calibration| {
-                (
-                    (calibration.test, calibration.mode, calibration.backend),
-                    (
-                        calibration.configured_cpu_seconds,
-                        calibration.configured_wall_seconds,
-                    ),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        assert_eq!(observed, expected);
+        let (documents, required, calibrated) =
+            check_shipped_plan_matches_the_frozen_timeout_calibration_partition(&root);
+        assert!(documents > 0 && required > 0 && calibrated > 0);
     }
 
     #[test]
