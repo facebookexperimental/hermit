@@ -8223,6 +8223,10 @@ pub(crate) struct KernelSignalWait {
     /// identify, which may be one whose loss matters, so no later stop may
     /// replace it (`would_replace_precious`).
     held_unidentified: bool,
+    /// The backend hold generation this wait last accounted for. A different
+    /// one at an injection entry means an injection outside the wait changed
+    /// the slot, and the wait adopts that hold before guarding it.
+    held_generation: Option<u64>,
     /// The signals `hold_until_return` added because a host-timed source armed
     /// by a guest can post them; a committed signal never lifts these
     /// (`admit`).
@@ -8248,7 +8252,11 @@ pub(crate) struct KernelSignalWait {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct HeldSignal {
     signal: i32,
-    queue: SignalQueue,
+    /// The queue it came off, where `/proc` named the stop. A stop only the
+    /// backend can name (`Guest::injection_held_signal`) has none, and such a
+    /// signal never merges with a later one here: keeping a refusal where
+    /// Linux would merge is better than losing a signal.
+    queue: Option<SignalQueue>,
     kind: HeldKind,
 }
 
@@ -8301,7 +8309,7 @@ pub(crate) enum HeldSignalLoss {
 /// back, and its caller then applies the unsupported-operation policy
 /// (`refuse_held_signal_loss`). A complete successful repair preserving signal
 /// information needs additional framework support with the current generic
-/// API: the backend holds one signal, does not say which, and delivers it
+/// API: the backend holds one signal and may not say which, and delivers it
 /// without the tool. A Detcore-only refusal or capability withdrawal can
 /// prevent the determinism regression.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -8419,6 +8427,7 @@ impl KernelSignalWait {
             blocked_in_place: false,
             held: None,
             held_unidentified: false,
+            held_generation: None,
             host_timed: 0,
             committed: 0,
             private: 0,
@@ -8842,6 +8851,43 @@ impl KernelSignalWait {
         self.inject_absorbing_from(guest, call, first, false).await
     }
 
+    /// Adopts a hold this wait hasn't accounted for, by generation: an
+    /// injection outside the wait may have filled the slot or overwritten a
+    /// hold the wait recorded. Only a proven backend stop in a deadline wait
+    /// is harmless.
+    fn adopt_unaccounted_hold<T, G>(&mut self, guest: &mut G)
+    where
+        T: RunMode,
+        G: Guest<Detcore<T>>,
+    {
+        if let reverie::InjectionHeldSignal::Held(held) = guest.injection_held_signal()
+            && self.held_generation != Some(held.generation())
+        {
+            self.held_generation = Some(held.generation());
+            self.held_unidentified = false;
+            self.held = Some(HeldSignal {
+                signal: held.number(),
+                queue: None,
+                kind: if held.backend_own() && self.deadline {
+                    HeldKind::Harmless
+                } else {
+                    HeldKind::Precious
+                },
+            });
+        }
+    }
+
+    /// Records the backend's current hold generation as accounted for.
+    fn note_hold_generation<T, G>(&mut self, guest: &mut G)
+    where
+        T: RunMode,
+        G: Guest<Detcore<T>>,
+    {
+        if let reverie::InjectionHeldSignal::Held(held) = guest.injection_held_signal() {
+            self.held_generation = Some(held.generation());
+        }
+    }
+
     /// `inject_absorbing`, taking `first`, if any, as the state read before the
     /// first injection. For `first_probe`, a signal that would end the wait does
     /// not end it, and one that stops the injection is held
@@ -8873,6 +8919,7 @@ impl KernelSignalWait {
             if !first_probe && before.pending & ends_wait != 0 {
                 return Err(self.restart_errno.into());
             }
+            self.adopt_unaccounted_hold(guest);
             let next = before.next_dequeued(before.blocked);
             if let Some((signal, queue)) = next
                 && self.would_replace_precious(signal, queue)
@@ -8899,7 +8946,9 @@ impl KernelSignalWait {
                 );
                 return Err(self.refusal(Some(signal), HeldSignalLoss::Replaced));
             }
+            let held_before = guest.injection_held_signal();
             let result = guest.inject(call).await;
+            self.note_hold_generation(guest);
             let Err(errno) = result else {
                 return Ok(result);
             };
@@ -8924,8 +8973,13 @@ impl KernelSignalWait {
                 return Ok(result);
             }
             let identified =
-                next.filter(|&(signal, queue)| stop_took_only(&before, &after, signal, queue));
-            let Some((signal, queue)) = identified else {
+                identified_stop(&before, &after, held_before, guest.injection_held_signal());
+            let Some(IdentifiedStop {
+                signal,
+                queue,
+                backend_own,
+            }) = identified
+            else {
                 // A signal that `before` did not show stopped the injection. The
                 // backend holds it in place of any held one and delivers it when
                 // the guest resumes, but `/proc` cannot name it. If the backend
@@ -8960,8 +9014,19 @@ impl KernelSignalWait {
                 self.held_unidentified = true;
                 continue;
             };
+            // A stop with no queue wasn't pending at the read before the
+            // injection, so the guard above never saw what it replaced.
+            if queue.is_none() && self.holds_precious() {
+                tracing::trace!(
+                    "[tid {}] signal {} stopped an injection and replaced the held signal {:?}; the wait is refused",
+                    self.tid,
+                    signal,
+                    self.held
+                );
+                return Err(self.refusal(Some(signal), HeldSignalLoss::Replaced));
+            }
             let bit = kernel_sigset_bit(signal);
-            let verdict = match self.stop_verdict(&before, signal) {
+            let verdict = match self.stop_verdict(&before, signal, backend_own) {
                 // A probe made by `inject_first_probe` holds a signal that would
                 // end the wait and runs again.
                 StopVerdict::End(_)
@@ -9023,7 +9088,23 @@ impl KernelSignalWait {
 
     /// What a stop by `signal` means for the wait, given the kernel's state
     /// `before` the injection (see `inject_absorbing`).
-    fn stop_verdict(&self, before: &KernelSignalState, signal: i32) -> StopVerdict {
+    fn stop_verdict(
+        &self,
+        before: &KernelSignalState,
+        signal: i32,
+        backend_own: bool,
+    ) -> StopVerdict {
+        // A stop the backend proved is its own isn't a guest signal, and
+        // `interrupting` already excludes it. The number alone wouldn't prove
+        // that, since a guest can send the timer number itself and Hermit
+        // promises its default action, so only the backend's proof earns this.
+        if backend_own {
+            return if self.deadline {
+                StopVerdict::Absorb(HeldKind::Harmless)
+            } else {
+                StopVerdict::End(Errno::ERESTARTNOINTR)
+            };
+        }
         let bit = kernel_sigset_bit(signal);
         let interrupts = if self.consumed & bit != 0 {
             if !self.deadline {
@@ -9077,7 +9158,9 @@ impl KernelSignalWait {
         self.held_unidentified
             || self.held.is_some_and(|held| {
                 held.kind == HeldKind::Precious
-                    && !(signal == held.signal && queue == held.queue && signal < KERNEL_SIGRTMIN)
+                    && !(signal == held.signal
+                        && held.queue == Some(queue)
+                        && signal < KERNEL_SIGRTMIN)
             })
     }
 
@@ -9396,23 +9479,31 @@ impl KernelSignalWait {
         // The first held signal that a stop replaced, as the refusal to return once
         // the mask is back.
         let mut loss = None;
+        self.adopt_unaccounted_hold(guest);
         while attempts < ATTEMPTS {
             let state = crate::syscalls::read_guest_group_wait_signal_state(guest)?;
             if let Some(before) = stopped.take() {
-                let replaced = self.absorb_restoration_stop(&before, &state);
+                let (before, held_before) = before;
+                let replaced = self.absorb_restoration_stop(
+                    &before,
+                    &state,
+                    held_before,
+                    guest.injection_held_signal(),
+                );
                 loss = loss.or(replaced);
             }
             if state.blocked == guest_mask {
                 return loss.map_or(Ok(()), Err);
             }
             attempts += 1;
+            let held_before = guest.injection_held_signal();
             match inject_signal_mask(guest, guest_mask, scratch).await {
                 Ok(()) => return loss.map_or(Ok(()), Err),
                 // Stopped by a signal: the next read records the stop and decides
                 // whether the mask took effect.
                 Err(errno) if probe_was_interrupted_by_signal(errno) => {
                     last_error = Some(errno);
-                    stopped = Some(state);
+                    stopped = Some((state, held_before));
                 }
                 // The call could not run, so the mask is unchanged.
                 Err(errno) => {
@@ -9422,8 +9513,13 @@ impl KernelSignalWait {
             }
         }
         let state = crate::syscalls::read_guest_group_wait_signal_state(guest)?;
-        if let Some(before) = stopped.take() {
-            let replaced = self.absorb_restoration_stop(&before, &state);
+        if let Some((before, held_before)) = stopped.take() {
+            let replaced = self.absorb_restoration_stop(
+                &before,
+                &state,
+                held_before,
+                guest.injection_held_signal(),
+            );
             loss = loss.or(replaced);
         }
         if state.blocked == guest_mask {
@@ -9457,11 +9553,16 @@ impl KernelSignalWait {
         &mut self,
         before: &KernelSignalState,
         after: &KernelSignalState,
+        held_before: reverie::InjectionHeldSignal,
+        held_after: reverie::InjectionHeldSignal,
     ) -> Option<Error> {
-        let identified = before
-            .next_dequeued(before.blocked)
-            .filter(|&(signal, queue)| stop_took_only(before, after, signal, queue));
-        let Some((signal, queue)) = identified else {
+        let identified = identified_stop(before, after, held_before, held_after);
+        let Some(IdentifiedStop {
+            signal,
+            queue,
+            backend_own,
+        }) = identified
+        else {
             let loss = self
                 .holds_precious()
                 .then(|| self.refusal(None, HeldSignalLoss::Restoration));
@@ -9474,11 +9575,16 @@ impl KernelSignalWait {
             self.held_unidentified = true;
             return loss;
         };
-        let loss = self
-            .would_replace_precious(signal, queue)
-            .then(|| self.refusal(Some(signal), HeldSignalLoss::Restoration));
-        let kind = match self.stop_verdict(before, signal) {
+        let loss = (queue.map_or(self.holds_precious(), |queue| {
+            self.would_replace_precious(signal, queue)
+        }))
+        .then(|| self.refusal(Some(signal), HeldSignalLoss::Restoration));
+        let kind = match self.stop_verdict(before, signal, backend_own) {
             StopVerdict::Absorb(kind) => kind,
+            // The call's result is decided, so a proven backend stop that
+            // would end a non-deadline wait is harmless here rather than
+            // precious over the next restoration stop.
+            StopVerdict::End(_) if backend_own => HeldKind::Harmless,
             StopVerdict::End(_) => HeldKind::Precious,
         };
         let kind = self.held.map_or(kind, |held| held.kind.max(kind));
@@ -9564,6 +9670,76 @@ fn set_signal_mask_call(cell: Addr<'_, KernelSigset>) -> syscalls::RtSigprocmask
         .with_set(Some(cell.cast()))
         .with_oldset(None)
         .with_sigsetsize(KERNEL_SIGSET_SIZE)
+}
+
+/// One stop a wait can name, with its queue where `/proc` supplied one and
+/// whether the backend proved the signal is its own mechanism's.
+struct IdentifiedStop {
+    signal: i32,
+    queue: Option<SignalQueue>,
+    backend_own: bool,
+}
+
+/// The signal a stop took, where `/proc`, the backend, or both can name it.
+/// Where the backend's hold changed across the injection it names the signal,
+/// and `/proc` supplies the queue only when it agrees about the number; a
+/// disagreement, a changed mask or disposition, or a second signal gone from
+/// a queue withholds identification, as it did before the backend could
+/// answer. Only a backend that can't answer leaves `/proc` to decide alone:
+/// a tracking backend whose hold didn't change proves this injection took
+/// no signal into its slot.
+fn identified_stop(
+    before: &KernelSignalState,
+    after: &KernelSignalState,
+    held_before: reverie::InjectionHeldSignal,
+    held_after: reverie::InjectionHeldSignal,
+) -> Option<IdentifiedStop> {
+    let proc = before
+        .next_dequeued(before.blocked)
+        .filter(|&(signal, queue)| stop_took_only(before, after, signal, queue));
+    if matches!(held_before, reverie::InjectionHeldSignal::Unknown)
+        || matches!(held_after, reverie::InjectionHeldSignal::Unknown)
+    {
+        return proc.map(|(signal, queue)| IdentifiedStop {
+            signal,
+            queue: Some(queue),
+            backend_own: false,
+        });
+    }
+    let held = match (held_before, held_after) {
+        (_, reverie::InjectionHeldSignal::None) => return None,
+        (reverie::InjectionHeldSignal::None, reverie::InjectionHeldSignal::Held(h)) => h,
+        (reverie::InjectionHeldSignal::Held(a), reverie::InjectionHeldSignal::Held(b)) => {
+            if a.generation() == b.generation() {
+                return None;
+            }
+            b
+        }
+        _ => return None,
+    };
+    if before.blocked != after.blocked
+        || before.caught != after.caught
+        || before.ignored != after.ignored
+    {
+        return None;
+    }
+    let departed = (before.thread_pending & !after.thread_pending)
+        | (before.shared_pending & !after.shared_pending);
+    if departed & !kernel_sigset_bit(held.number()) != 0
+        || (before.thread_pending & !after.thread_pending)
+            & (before.shared_pending & !after.shared_pending)
+            != 0
+    {
+        return None;
+    }
+    match proc {
+        Some((signal, _)) if signal != held.number() => None,
+        _ => Some(IdentifiedStop {
+            signal: held.number(),
+            queue: proc.map(|(_, queue)| queue),
+            backend_own: held.backend_own(),
+        }),
+    }
 }
 
 /// Whether a signal stop between the kernel states `before` and `after` took
@@ -12235,6 +12411,14 @@ pub(crate) mod kernel_signal_wait_failures {
         /// injection (`taken`, `MaskOutcome::StoppedBy`) replaces the one there,
         /// as Reverie's ptrace backend does (`hold_pending_signal`).
         held_slot: Option<i32>,
+        /// Whether the guest names `held_slot` (`Guest::injection_held_signal`),
+        /// as the ptrace backend does. Off by default, as a backend that cannot
+        /// say what it holds.
+        reports_held: bool,
+        /// Holds this kernel has taken, as the backend's generation counts them.
+        held_generation: u64,
+        /// Signals whose holds the backend proves are its own.
+        backend_own: KernelSigset,
         /// The signals that a stop dropped from `held_slot`, in order. A standard
         /// signal that replaces itself is merged, as Linux merges a second one
         /// sent while the first is pending, and is not lost.
@@ -12254,6 +12438,7 @@ pub(crate) mod kernel_signal_wait_failures {
     impl FakeKernel {
         /// The backend holds `signal`, which stopped an injection.
         fn hold(&mut self, signal: i32) {
+            self.held_generation = self.held_generation.wrapping_add(1);
             if let Some(previous) = self.held_slot.replace(signal)
                 && !(previous == signal && signal < KERNEL_SIGRTMIN)
             {
@@ -13367,6 +13552,25 @@ pub(crate) mod kernel_signal_wait_failures {
         }
         async fn daemonize(&mut self) {
             panic!("a blocked wait must not daemonize")
+        }
+        fn injection_held_signal(&mut self) -> reverie::InjectionHeldSignal {
+            let kernel = self.kernel.lock().unwrap();
+            if !kernel.reports_held {
+                return reverie::InjectionHeldSignal::Unknown;
+            }
+            match kernel.held_slot {
+                None => reverie::InjectionHeldSignal::None,
+                Some(number) => reverie::HeldInjectionSignal::new(
+                    number,
+                    kernel.held_generation,
+                    Some([0; reverie::SIGNAL_INFO_SIZE]),
+                    kernel.backend_own & kernel_sigset_bit(number) != 0,
+                )
+                .map_or(
+                    reverie::InjectionHeldSignal::None,
+                    reverie::InjectionHeldSignal::Held,
+                ),
+            }
         }
         async fn inject<S: SyscallInfo>(&mut self, syscall: S) -> Result<i64, Errno> {
             let (number, args) = syscall.into_parts();
@@ -14758,6 +14962,69 @@ pub(crate) mod kernel_signal_wait_failures {
         );
     }
 
+    /// Proven backend stops during restoration don't refuse the next stop,
+    /// even without a deadline: the call's result is already decided, so a
+    /// stop that would end the wait is harmless here rather than precious.
+    /// A real signal over that hold is then kept by name.
+    #[tokio::test]
+    async fn restoration_keeps_a_proven_backend_stop_harmless() {
+        let perf = reverie::PERF_EVENT_SIGNAL as i32;
+        let (mut guest, kernel) = WaitGuest::live(guest_mask());
+        let _proc = scripted_proc(&kernel);
+        let mut wait = blocked_wait(&mut guest, &kernel).await;
+        {
+            let mut kernel = kernel.lock().unwrap();
+            kernel.reports_held = true;
+            kernel.backend_own = kernel_sigset_bit(perf);
+            kernel.caught = kernel_sigset_bit(libc::SIGCHLD);
+            kernel.outcomes.extend([
+                MaskOutcome::StoppedBy(perf),
+                MaskOutcome::StoppedBy(perf),
+                MaskOutcome::StoppedBy(libc::SIGCHLD),
+            ]);
+        }
+
+        wait.restore(&mut guest, None).await.unwrap();
+
+        assert_eq!(kernel.lock().unwrap().blocked, guest_mask());
+        assert_eq!(kernel.lock().unwrap().held_slot, Some(libc::SIGCHLD));
+        assert_eq!(
+            wait.held.map(|held| (held.signal, held.kind)),
+            Some((libc::SIGCHLD, HeldKind::Precious))
+        );
+    }
+
+    /// A hold left by an injection outside the wait after its last probe is
+    /// adopted before restoration, so a restoration stop over it refuses
+    /// instead of dropping it silently.
+    #[tokio::test]
+    async fn restoration_adopts_an_out_of_band_hold() {
+        let (mut guest, kernel) = WaitGuest::live(guest_mask());
+        let _proc = scripted_proc(&kernel);
+        let mut wait = blocked_wait(&mut guest, &kernel).await;
+        {
+            let mut kernel = kernel.lock().unwrap();
+            kernel.reports_held = true;
+            kernel.caught = kernel_sigset_bit(libc::SIGWINCH);
+            kernel.hold(libc::SIGCHLD);
+            kernel
+                .outcomes
+                .push_back(MaskOutcome::StoppedBy(libc::SIGWINCH));
+        }
+
+        let error = refusal(wait.restore(&mut guest, None).await);
+
+        assert_eq!(
+            (error.held, error.replacing, error.loss),
+            (
+                Some(libc::SIGCHLD),
+                Some(libc::SIGWINCH),
+                HeldSignalLoss::Restoration
+            )
+        );
+        assert_eq!(kernel.lock().unwrap().blocked, guest_mask());
+    }
+
     #[tokio::test]
     async fn a_mask_that_signals_keep_stopping_ends_the_run_instead_of_resuming_the_guest() {
         let (mut guest, kernel) = WaitGuest::live(guest_mask());
@@ -15202,7 +15469,7 @@ pub(crate) mod kernel_signal_wait_failures {
             wait.held,
             Some(HeldSignal {
                 signal: libc::SIGUSR1,
-                queue: SignalQueue::Thread,
+                queue: Some(SignalQueue::Thread),
                 kind: HeldKind::Harmless,
             })
         );
@@ -15722,6 +15989,243 @@ pub(crate) mod kernel_signal_wait_failures {
         }
     }
 
+    /// A stop by the backend's own preemption signal, arriving after the read
+    /// before an injection, is named by the backend itself
+    /// (`Guest::injection_held_signal`) and kept as harmless, so a real signal
+    /// pending at the next read does not refuse the wait. Without that record
+    /// the stop stayed unidentified and precious forever, and a long terminal
+    /// poll that collected one refused when the resize's `SIGWINCH` arrived.
+    /// A backend that cannot name its hold keeps the old refusal, which the
+    /// test above pins.
+    #[tokio::test]
+    async fn a_backend_named_preemption_stop_does_not_refuse_the_next_signal() {
+        let winch = kernel_sigset_bit(libc::SIGWINCH);
+        let (mut guest, kernel) = WaitGuest::live(guest_mask());
+        {
+            let mut kernel = kernel.lock().unwrap();
+            kernel.reports_held = true;
+            kernel.backend_own = kernel_sigset_bit(reverie::PERF_EVENT_SIGNAL as i32);
+            kernel.stops_for_pending = true;
+            kernel.caught = winch;
+            kernel.outcomes = VecDeque::from([
+                MaskOutcome::StoppedBy(reverie::PERF_EVENT_SIGNAL as i32),
+                MaskOutcome::StoppedBy(libc::SIGWINCH),
+            ]);
+            // Pending only after the first read, as a resize during the wait is.
+        }
+        let _proc = scripted_proc(&kernel);
+        let mut wait =
+            KernelSignalWait::new(&guest, 0, true, Errno::ERESTARTNOHAND).with_deadline(true);
+        wait.hold_until_return(winch);
+
+        let result = inject_mask_absorbing(&mut wait, &mut guest, guest_mask()).await;
+
+        assert!(matches!(result, Ok(Ok(0))), "{result:?}");
+        assert!(!wait.held_unidentified);
+        assert_eq!(
+            wait.held.map(|held| (held.signal, held.queue, held.kind)),
+            Some((libc::SIGWINCH, None, HeldKind::Precious)),
+            "the resize took the slot from the backend's own stop"
+        );
+        assert_eq!(
+            kernel.lock().unwrap().lost,
+            vec![reverie::PERF_EVENT_SIGNAL as i32]
+        );
+        assert_eq!(kernel.lock().unwrap().held_slot, Some(libc::SIGWINCH));
+    }
+
+    /// A backend-named late stop over a precious hold refuses in the probe
+    /// path, in both verdicts: naming the stop must not move it out of the arm
+    /// that refused it when it was anonymous.
+    #[tokio::test]
+    async fn a_backend_named_late_stop_over_a_precious_hold_is_refused() {
+        for late in [libc::SIGWINCH, libc::SIGUSR1] {
+            let (mut guest, kernel) = WaitGuest::live(guest_mask());
+            {
+                let mut kernel = kernel.lock().unwrap();
+                kernel.reports_held = true;
+                kernel.caught = kernel_sigset_bit(libc::SIGCHLD) | kernel_sigset_bit(late);
+                kernel.outcomes = VecDeque::from([
+                    MaskOutcome::StoppedBy(libc::SIGCHLD),
+                    MaskOutcome::StoppedBy(late),
+                ]);
+            }
+            let _proc = scripted_proc(&kernel);
+            let mut wait =
+                KernelSignalWait::new(&guest, 0, true, Errno::ERESTARTNOHAND).with_deadline(true);
+            wait.hold_until_return(
+                kernel_sigset_bit(libc::SIGCHLD) | kernel_sigset_bit(libc::SIGWINCH),
+            );
+            let result = inject_mask_absorbing(&mut wait, &mut guest, guest_mask()).await;
+            let error = refusal(result);
+            assert_eq!(
+                (error.held, error.replacing),
+                (Some(libc::SIGCHLD), Some(late)),
+                "late={late}"
+            );
+            assert_eq!(
+                kernel.lock().unwrap().lost,
+                vec![libc::SIGCHLD],
+                "late={late}"
+            );
+        }
+    }
+
+    /// A second stop by the backend's own signal differs from the first by its
+    /// generation, so it doesn't degrade to unidentified and refuse the next
+    /// real signal.
+    #[tokio::test]
+    async fn a_second_backend_stop_is_named_by_its_generation() {
+        let perf = reverie::PERF_EVENT_SIGNAL as i32;
+        let (mut guest, kernel) = WaitGuest::live(guest_mask());
+        {
+            let mut kernel = kernel.lock().unwrap();
+            kernel.reports_held = true;
+            kernel.backend_own = kernel_sigset_bit(perf);
+            kernel.caught = kernel_sigset_bit(libc::SIGWINCH);
+            kernel.outcomes = VecDeque::from([
+                MaskOutcome::StoppedBy(perf),
+                MaskOutcome::StoppedBy(perf),
+                MaskOutcome::StoppedBy(libc::SIGWINCH),
+            ]);
+        }
+        let _proc = scripted_proc(&kernel);
+        let mut wait =
+            KernelSignalWait::new(&guest, 0, true, Errno::ERESTARTNOHAND).with_deadline(true);
+        wait.hold_until_return(kernel_sigset_bit(libc::SIGWINCH));
+        let result = inject_mask_absorbing(&mut wait, &mut guest, guest_mask()).await;
+        assert!(matches!(result, Ok(Ok(0))), "{result:?}");
+        assert!(!wait.held_unidentified);
+        assert_eq!(kernel.lock().unwrap().held_slot, Some(libc::SIGWINCH));
+    }
+
+    /// The timer number without the backend's proof stays precious, as a guest
+    /// `kill` of it must: the next real signal refuses rather than drop it.
+    #[tokio::test]
+    async fn an_unproven_timer_number_stays_precious() {
+        let perf = reverie::PERF_EVENT_SIGNAL as i32;
+        let (mut guest, kernel) = WaitGuest::live(guest_mask());
+        {
+            let mut kernel = kernel.lock().unwrap();
+            kernel.reports_held = true;
+            kernel.caught = kernel_sigset_bit(libc::SIGWINCH);
+            kernel.outcomes = VecDeque::from([
+                MaskOutcome::StoppedBy(perf),
+                MaskOutcome::StoppedBy(libc::SIGWINCH),
+            ]);
+        }
+        let _proc = scripted_proc(&kernel);
+        let mut wait =
+            KernelSignalWait::new(&guest, 0, true, Errno::ERESTARTNOHAND).with_deadline(true);
+        wait.hold_until_return(kernel_sigset_bit(libc::SIGWINCH));
+        let result = inject_mask_absorbing(&mut wait, &mut guest, guest_mask()).await;
+        let error = refusal(result);
+        assert_eq!(
+            (error.held, error.replacing),
+            (Some(perf), Some(libc::SIGWINCH))
+        );
+        assert_eq!(kernel.lock().unwrap().lost, vec![perf]);
+    }
+
+    /// The cross-check withholds identification where the sources disagree,
+    /// where a second signal left a queue, where the mask changed, and where
+    /// a tracking backend's hold didn't change at all.
+    #[test]
+    fn identified_stop_cross_checks_the_backend_against_proc() {
+        let held = |number, generation| {
+            reverie::HeldInjectionSignal::new(number, generation, None, false).map_or(
+                reverie::InjectionHeldSignal::Unknown,
+                reverie::InjectionHeldSignal::Held,
+            )
+        };
+        let state = |thread, shared, blocked| KernelSignalState {
+            pending: thread | shared,
+            thread_pending: thread,
+            shared_pending: shared,
+            blocked,
+            ..Default::default()
+        };
+        let winch = kernel_sigset_bit(libc::SIGWINCH);
+        let chld = kernel_sigset_bit(libc::SIGCHLD);
+        // Proc names SIGWINCH, the backend holds SIGCHLD: disagreement.
+        assert!(
+            identified_stop(
+                &state(winch, 0, 0),
+                &state(0, 0, 0),
+                reverie::InjectionHeldSignal::None,
+                held(libc::SIGCHLD, 1)
+            )
+            .is_none()
+        );
+        // A second signal left a queue beside the held one.
+        assert!(
+            identified_stop(
+                &state(winch | chld, 0, 0),
+                &state(0, 0, 0),
+                reverie::InjectionHeldSignal::None,
+                held(libc::SIGWINCH, 1)
+            )
+            .is_none()
+        );
+        // The mask changed around the stop.
+        assert!(
+            identified_stop(
+                &state(0, 0, 0),
+                &state(0, 0, winch),
+                reverie::InjectionHeldSignal::None,
+                held(libc::SIGWINCH, 1)
+            )
+            .is_none()
+        );
+        // A tracking backend whose hold didn't change took no signal.
+        assert!(
+            identified_stop(
+                &state(winch, 0, 0),
+                &state(0, 0, 0),
+                held(libc::SIGWINCH, 1),
+                held(libc::SIGWINCH, 1)
+            )
+            .is_none()
+        );
+        // Agreement supplies the queue.
+        let stop = identified_stop(
+            &state(winch, 0, 0),
+            &state(0, 0, 0),
+            reverie::InjectionHeldSignal::None,
+            held(libc::SIGWINCH, 1),
+        )
+        .expect("agreed stop");
+        assert_eq!(
+            (stop.signal, stop.queue),
+            (libc::SIGWINCH, Some(SignalQueue::Thread))
+        );
+    }
+
+    /// A hold an injection outside the wait left in the slot is adopted, so a
+    /// pending signal can't replace it silently.
+    #[tokio::test]
+    async fn an_unaccounted_hold_is_adopted_before_the_guard() {
+        let (mut guest, kernel) = stopping_guest(kernel_sigset_bit(libc::SIGWINCH), 0);
+        {
+            let mut kernel = kernel.lock().unwrap();
+            kernel.reports_held = true;
+            kernel.caught = kernel_sigset_bit(libc::SIGWINCH);
+            kernel.hold(libc::SIGCHLD);
+        }
+        let _proc = scripted_proc(&kernel);
+        let mut wait =
+            KernelSignalWait::new(&guest, 0, true, Errno::ERESTARTNOHAND).with_deadline(true);
+        wait.hold_until_return(kernel_sigset_bit(libc::SIGWINCH));
+        let result = inject_mask_absorbing(&mut wait, &mut guest, guest_mask()).await;
+        let error = refusal(result);
+        assert_eq!(
+            (error.held, error.replacing),
+            (Some(libc::SIGCHLD), Some(libc::SIGWINCH))
+        );
+        assert!(kernel.lock().unwrap().lost.is_empty());
+        assert_eq!(kernel.lock().unwrap().held_slot, Some(libc::SIGCHLD));
+    }
+
     /// In a wait with a deadline, a held `SIGCHLD` that would not end the wait
     /// is not dropped when another pending signal would stop the next
     /// injection. The injection used to be made, and the stop replaced the held
@@ -15772,7 +16276,7 @@ pub(crate) mod kernel_signal_wait_failures {
             KernelSignalWait::new(&guest, 0, false, Errno::ERESTARTNOHAND).with_deadline(true);
         wait.held = Some(HeldSignal {
             signal: libc::SIGUSR1,
-            queue: SignalQueue::Thread,
+            queue: Some(SignalQueue::Thread),
             kind: HeldKind::Precious,
         });
         kernel.lock().unwrap().pending = kernel_sigset_bit(libc::SIGWINCH);
@@ -15804,7 +16308,7 @@ pub(crate) mod kernel_signal_wait_failures {
         let mut wait = KernelSignalWait::new(&guest, 0, false, Errno::ERESTARTSYS);
         wait.held = Some(HeldSignal {
             signal: libc::SIGUSR1,
-            queue: SignalQueue::Thread,
+            queue: Some(SignalQueue::Thread),
             kind: HeldKind::Precious,
         });
 
@@ -16488,17 +16992,17 @@ pub(crate) mod kernel_signal_wait_failures {
         };
         let plain = KernelSignalWait::for_select(&guest);
         assert_eq!(
-            plain.stop_verdict(&before, libc::SIGALRM),
+            plain.stop_verdict(&before, libc::SIGALRM, false),
             StopVerdict::End(Errno::ERESTARTNOHAND)
         );
         let masked = KernelSignalWait::for_select(&guest).with_wait_mask(Some(bit(libc::SIGALRM)));
         assert_eq!(
-            masked.stop_verdict(&before, libc::SIGALRM),
+            masked.stop_verdict(&before, libc::SIGALRM, false),
             StopVerdict::Absorb(HeldKind::Precious)
         );
         let unblocking = KernelSignalWait::for_select(&guest).with_wait_mask(Some(0));
         assert_eq!(
-            unblocking.stop_verdict(&before, libc::SIGUSR2),
+            unblocking.stop_verdict(&before, libc::SIGUSR2, false),
             StopVerdict::End(Errno::ERESTARTNOHAND)
         );
     }

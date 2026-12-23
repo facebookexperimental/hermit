@@ -296,6 +296,10 @@ where
         }
     }
 
+    fn injection_held_signal(&mut self) -> reverie::InjectionHeldSignal {
+        self.inner.injection_held_signal()
+    }
+
     async fn inject_with_purpose<S: SyscallInfo>(
         &mut self,
         syscall: S,

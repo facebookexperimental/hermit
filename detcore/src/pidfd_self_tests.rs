@@ -271,6 +271,18 @@ impl<T: RunMode<RecordReplay: reverie::Tool<ThreadState = ()>>> Guest<Detcore<T>
     fn pidfd_self_spelling(&self) -> PidfdSelfSpelling {
         self.spelling
     }
+    fn injection_held_signal(&mut self) -> reverie::InjectionHeldSignal {
+        reverie::HeldInjectionSignal::new(
+            libc::SIGWINCH,
+            9,
+            Some([5; reverie::SIGNAL_INFO_SIZE]),
+            false,
+        )
+        .map_or(
+            reverie::InjectionHeldSignal::Unknown,
+            reverie::InjectionHeldSignal::Held,
+        )
+    }
     fn descriptor_provider(&self) -> Option<Arc<dyn reverie::DescriptorProvider>> {
         Some(self.provider.clone())
     }
@@ -587,6 +599,23 @@ fn the_adapter_forwards_the_provider_regsets_and_memory_store() {
             ]
         );
     })
+}
+
+/// The adapter gives the wrapped thread's held signal at runtime, with its
+/// generation and siginfo, not the trait's `Unknown` default. The source
+/// audit proves the name exists; this proves the body forwards.
+#[test]
+fn the_adapter_forwards_the_injection_held_signal() {
+    let respelled = respelling(pidfd_send_signal(register(GROUP), 0, 0, 0));
+    let mut inner = ScriptGuest::<crate::SeededMode>::new(PidfdSelfSpelling::Legacy);
+    let want = inner.injection_held_signal();
+    assert!(matches!(
+        want,
+        reverie::InjectionHeldSignal::Held(held)
+            if held.number() == libc::SIGWINCH && held.generation() == 9 && !held.backend_own()
+    ));
+    let mut adapter = PhysicalSpelling::<_, Detcore>::new(&mut inner, respelled);
+    assert_eq!(adapter.injection_held_signal(), want);
 }
 
 /// Through Detcore's forwarding, with the slot armed: the record tool
