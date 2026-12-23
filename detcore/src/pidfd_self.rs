@@ -248,6 +248,10 @@ where
         self.inner.memory()
     }
 
+    fn write_proc_mem_prefix(&mut self, address: u64, bytes: &[u8]) -> Result<usize, Errno> {
+        self.inner.write_proc_mem_prefix(address, bytes)
+    }
+
     unsafe fn tool_syscall(&self, number: Sysno, args: [usize; 6]) -> Result<usize, Errno> {
         // SAFETY: forwarding preserves the caller's syscall and safety obligations.
         unsafe { self.inner.tool_syscall(number, args) }
@@ -267,6 +271,14 @@ where
 
     async fn set_regs(&mut self, regs: libc::user_regs_struct) -> Result<(), Error> {
         self.inner.set_regs(regs).await
+    }
+
+    async fn get_regset(&mut self, nt: u32, buf: &mut [u8]) -> Result<usize, Error> {
+        self.inner.get_regset(nt, buf).await
+    }
+
+    async fn set_regset(&mut self, nt: u32, buf: &[u8]) -> Result<usize, Error> {
+        self.inner.set_regset(nt, buf).await
     }
 
     async fn stack(&mut self) -> Self::Stack {
@@ -601,6 +613,10 @@ where
 
     fn watch_hits_keep_timer_events(&self) -> bool {
         self.inner.watch_hits_keep_timer_events()
+    }
+
+    fn descriptor_provider(&self) -> Option<std::sync::Arc<dyn reverie::DescriptorProvider>> {
+        self.inner.descriptor_provider()
     }
 
     fn descriptor_status(&self, fd: i32) -> Result<reverie::DescriptorStatus, reverie::FactError> {

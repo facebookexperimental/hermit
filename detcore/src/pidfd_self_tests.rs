@@ -12,6 +12,7 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::task::Context;
 use std::task::Poll;
@@ -88,6 +89,8 @@ struct ScriptGuest<T: RunMode<RecordReplay: reverie::Tool<ThreadState = ()>>> {
     replies: Mutex<VecDeque<Result<i64, Errno>>>,
     injected: Mutex<Vec<(Route, Sysno, SyscallArgs)>>,
     rpcs: Mutex<Vec<GlobalRequest>>,
+    provider: Arc<ScriptProvider>,
+    guest_calls: Mutex<Vec<String>>,
     _tool: std::marker::PhantomData<T>,
 }
 
@@ -106,6 +109,8 @@ impl<T: RunMode<RecordReplay: reverie::Tool<ThreadState = ()>>> ScriptGuest<T> {
             replies: Mutex::new(VecDeque::new()),
             injected: Mutex::new(Vec::new()),
             rpcs: Mutex::new(Vec::new()),
+            provider: Arc::new(ScriptProvider),
+            guest_calls: Mutex::new(Vec::new()),
             _tool: std::marker::PhantomData,
         }
     }
@@ -127,6 +132,52 @@ impl<T: RunMode<RecordReplay: reverie::Tool<ThreadState = ()>>> ScriptGuest<T> {
 
     fn rpcs(&self) -> Vec<GlobalRequest> {
         self.rpcs.lock().unwrap().clone()
+    }
+}
+
+/// A descriptor provider with no tables: only its identity matters here, and
+/// nothing in these tests may ask it a question.
+struct ScriptProvider;
+
+impl reverie::DescriptorProvider for ScriptProvider {
+    fn link(&self, _: Pid, _: std::os::fd::RawFd) -> std::io::Result<std::path::PathBuf> {
+        panic!("the scripted provider has no tables")
+    }
+    fn fdinfo(&self, _: Pid, _: std::os::fd::RawFd) -> std::io::Result<Option<String>> {
+        panic!("the scripted provider has no tables")
+    }
+    fn metadata(
+        &self,
+        _: Pid,
+        _: std::os::fd::RawFd,
+    ) -> std::io::Result<Option<reverie::DescriptorMetadata>> {
+        panic!("the scripted provider has no tables")
+    }
+    fn duplicate(
+        &self,
+        _: Pid,
+        _: Pid,
+        _: std::os::fd::RawFd,
+    ) -> std::io::Result<std::os::fd::OwnedFd> {
+        panic!("the scripted provider has no tables")
+    }
+    fn fds_share_description(
+        &self,
+        _: Pid,
+        _: std::os::fd::RawFd,
+        _: std::os::fd::RawFd,
+    ) -> std::io::Result<bool> {
+        panic!("the scripted provider has no tables")
+    }
+    fn visit_fds(
+        &self,
+        _: Pid,
+        _: &mut dyn FnMut(std::os::fd::RawFd) -> bool,
+    ) -> std::io::Result<()> {
+        panic!("the scripted provider has no tables")
+    }
+    fn task_exists(&self, _: Pid) -> bool {
+        panic!("the scripted provider has no tables")
     }
 }
 
@@ -219,6 +270,31 @@ impl<T: RunMode<RecordReplay: reverie::Tool<ThreadState = ()>>> Guest<Detcore<T>
     }
     fn pidfd_self_spelling(&self) -> PidfdSelfSpelling {
         self.spelling
+    }
+    fn descriptor_provider(&self) -> Option<Arc<dyn reverie::DescriptorProvider>> {
+        Some(self.provider.clone())
+    }
+    async fn get_regset(&mut self, nt: u32, buf: &mut [u8]) -> Result<usize, Error> {
+        self.guest_calls
+            .lock()
+            .unwrap()
+            .push(format!("get_regset {nt:#x} {}", buf.len()));
+        buf[..8].fill(0x7e);
+        Ok(8)
+    }
+    async fn set_regset(&mut self, nt: u32, buf: &[u8]) -> Result<usize, Error> {
+        self.guest_calls
+            .lock()
+            .unwrap()
+            .push(format!("set_regset {nt:#x} {buf:?}"));
+        Err(Errno::EINVAL.into())
+    }
+    fn write_proc_mem_prefix(&mut self, address: u64, bytes: &[u8]) -> Result<usize, Errno> {
+        self.guest_calls
+            .lock()
+            .unwrap()
+            .push(format!("write_proc_mem_prefix {address:#x} {bytes:?}"));
+        Ok(bytes.len().saturating_sub(1))
     }
     fn set_timer(&mut self, _: reverie::TimerSchedule) -> Result<(), Error> {
         panic!("no timer is configured")
@@ -466,6 +542,51 @@ fn the_adapter_forwards_the_overlap_question_to_the_wrapped_thread() {
         Ok(false),
         "the adapter must give the wrapped thread's own overlap answer"
     );
+}
+
+/// The adapter gives the wrapped thread's own answers for the provider, the
+/// regset pair and the `/proc/<task>/mem` store, and none of them is the
+/// trait default: a provider with the same identity, a filled regset, the
+/// backend's `EINVAL`, and a short prefix. The source audit in hermit-cli
+/// proves these names exist, but it would pass a forwarder that returned
+/// `None` or `ENOSYS`, which is the silent default the forwards exist to
+/// stop. Nothing reaches them through the adapter today; as with the overlap
+/// question above, they keep it a complete wrapper.
+#[test]
+fn the_adapter_forwards_the_provider_regsets_and_memory_store() {
+    let respelled = respelling(pidfd_send_signal(register(GROUP), 0, 0, 0));
+    futures::executor::block_on(async {
+        let mut inner = ScriptGuest::<crate::SeededMode>::new(PidfdSelfSpelling::Legacy);
+        let expected = inner.descriptor_provider().expect("the scripted provider");
+        {
+            let mut adapter = PhysicalSpelling::<_, Detcore>::new(&mut inner, respelled);
+            let provider = adapter
+                .descriptor_provider()
+                .expect("the adapter must give the wrapped thread's provider");
+            assert!(Arc::ptr_eq(&provider, &expected));
+            let mut buf = [0u8; 16];
+            assert_eq!(adapter.get_regset(0x202, &mut buf).await.unwrap(), 8);
+            assert_eq!(&buf[..8], &[0x7e; 8]);
+            assert!(matches!(
+                adapter.set_regset(0x9999, &[1, 2, 3]).await,
+                Err(Error::Errno(Errno::EINVAL))
+            ));
+            assert_eq!(
+                adapter.write_proc_mem_prefix(0x7000_0000, &[9, 8, 7, 6]),
+                Ok(3)
+            );
+            assert_eq!(adapter.write_proc_mem_prefix(0, &[]), Ok(0));
+        }
+        assert_eq!(
+            *inner.guest_calls.lock().unwrap(),
+            vec![
+                "get_regset 0x202 16".to_owned(),
+                "set_regset 0x9999 [1, 2, 3]".to_owned(),
+                "write_proc_mem_prefix 0x70000000 [9, 8, 7, 6]".to_owned(),
+                "write_proc_mem_prefix 0x0 []".to_owned(),
+            ]
+        );
+    })
 }
 
 /// Through Detcore's forwarding, with the slot armed: the record tool
