@@ -136,25 +136,76 @@ fn clock_name(id: i32) -> String {
     }
 }
 
-/// Under `hermit record` with real time (`Detcore::timed_waits_on_host_clock`),
-/// the refusal of an absolute `clock_nanosleep` on `clockid`, naming the
-/// clock, or `None` for the two clocks such a sleep can wait on there:
-/// `CLOCK_MONOTONIC`, whose absolute value is a host deadline as it is, and
-/// `CLOCK_REALTIME`, which converts through one recorded read. Every other
-/// clock has no conversion to the host's `CLOCK_MONOTONIC` there: a CPU
-/// clock's value is CPU time, `CLOCK_TAI` and the alarm clocks stand at an
-/// offset from realtime, `CLOCK_BOOTTIME` counts the host's suspends, and
-/// the remaining ids have no sleeps on Linux. Read as `CLOCK_MONOTONIC`,
-/// such a sleep ended at once, early, or never.
-pub(crate) fn host_clock_absolute_sleep_refusal(clockid: ClockId) -> Option<String> {
-    match raw_clock_id(clockid) {
-        libc::CLOCK_REALTIME | libc::CLOCK_MONOTONIC => None,
-        id => Some(format!(
+/// What an absolute `clock_nanosleep` can do under `hermit record` with real
+/// time (`Detcore::timed_waits_on_host_clock`), by its clock alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AbsoluteSleepClock {
+    /// The sleep can wait, on a host `CLOCK_MONOTONIC` deadline:
+    /// `CLOCK_MONOTONIC`, whose absolute value is that deadline as it is, and
+    /// `CLOCK_REALTIME`, which converts through one recorded read.
+    HostDeadline,
+    /// The clock has sleeps on Linux, but no value of it converts to a host
+    /// monotonic deadline, so one recorded read of the clock itself decides:
+    /// a deadline it has reached returns at once, and one it has not is
+    /// refused by name. A CPU clock counts CPU time, `CLOCK_TAI` stands at an
+    /// offset from realtime, and `CLOCK_BOOTTIME` counts the host's suspends.
+    /// Read as `CLOCK_MONOTONIC`, such a sleep ended at once, early, or
+    /// never; a deadline already reached needs no conversion at all, which
+    /// is where the virtualized CPU-clock sleep draws the same line
+    /// (`Detcore::cpu_clock_sleep`).
+    ReachedOrRefused,
+    /// Linux's own answer for the id, whatever the deadline (`clock_nanosleep`,
+    /// kernel/time/posix-timers.c: a clock with no `nsleep` answers
+    /// EOPNOTSUPP, and an id with no clock EINVAL).
+    NoSleep(Errno),
+    /// An alarm clock, refused by name with the reason given. Its sleeps also
+    /// need `CAP_WAKE_ALARM`, which a reading of the clock cannot decide, so
+    /// a reached deadline is not on its own a sleep Linux would have served.
+    Refused(String),
+}
+
+/// [`AbsoluteSleepClock`] for `clockid`, total over every id a guest can
+/// name. The fixed clocks split as Linux's `posix_clocks` table splits them,
+/// and a negative id is a CPU clock, a clock descriptor, or no clock at all
+/// (`cpu_clock::classify`). `CLOCK_THREAD_CPUTIME_ID` has no `nsleep`
+/// (`clock_thread`, kernel/time/posix-cpu-timers.c), while a negative thread
+/// clock does, so the two spellings of a thread's clock differ here as they
+/// do on Linux.
+pub(crate) fn absolute_sleep_clock(clockid: ClockId) -> AbsoluteSleepClock {
+    use AbsoluteSleepClock::*;
+    let id = raw_clock_id(clockid);
+    match id {
+        libc::CLOCK_REALTIME | libc::CLOCK_MONOTONIC => HostDeadline,
+        libc::CLOCK_PROCESS_CPUTIME_ID | libc::CLOCK_BOOTTIME | libc::CLOCK_TAI => ReachedOrRefused,
+        libc::CLOCK_THREAD_CPUTIME_ID
+        | libc::CLOCK_MONOTONIC_RAW
+        | libc::CLOCK_REALTIME_COARSE
+        | libc::CLOCK_MONOTONIC_COARSE => NoSleep(Errno::EOPNOTSUPP),
+        libc::CLOCK_REALTIME_ALARM | libc::CLOCK_BOOTTIME_ALARM => Refused(format!(
             "an absolute sleep on {} under record: only absolute CLOCK_MONOTONIC and \
-             CLOCK_REALTIME sleeps have a host-clock deadline",
+             CLOCK_REALTIME sleeps have a host-clock deadline, and an alarm sleep also \
+             needs CAP_WAKE_ALARM",
             clock_name(id)
         )),
+        id if id < 0 => match cpu_clock::classify(id) {
+            ClockIdClass::Cpu(_) => ReachedOrRefused,
+            ClockIdClass::NoCpuClock => NoSleep(Errno::EINVAL),
+            // The one negative id left names a clock descriptor, which Linux
+            // gives no sleeps.
+            ClockIdClass::Other => NoSleep(Errno::EOPNOTSUPP),
+        },
+        _ => NoSleep(Errno::EINVAL),
     }
+}
+
+/// The refusal of an absolute `clock_nanosleep` under record on a clock with
+/// no host-clock deadline, naming the clock.
+pub(crate) fn host_clock_absolute_sleep_refusal(clockid: ClockId) -> String {
+    format!(
+        "an absolute sleep on {} under record that would have to wait: only absolute \
+         CLOCK_MONOTONIC and CLOCK_REALTIME sleeps have a host-clock deadline",
+        clock_name(raw_clock_id(clockid))
+    )
 }
 
 /// Under `hermit record` with real time, the refusal of an arming of a POSIX
@@ -1586,19 +1637,29 @@ impl<T: RunMode> Detcore<T> {
                         // yielding. Monotonic takes the absolute time
                         // directly; realtime converts through a recorded
                         // read; the virtual twin rebases onto it, clamped at
-                        // now. Every other clock has no host deadline and is
-                        // refused by name before any read
-                        // (`host_clock_absolute_sleep_refusal`).
+                        // now. Every other clock `absolute_sleep_clock`
+                        // decides: Linux's own errno where it gives the id no
+                        // sleep, a refusal by name for an alarm clock, and
+                        // otherwise one recorded read of the clock itself.
                         use syscalls::ClockId;
-                        if let Some(reason) = host_clock_absolute_sleep_refusal(call.clockid()) {
-                            return Err(self
-                                .refuse_on_host_clock(
-                                    guest,
-                                    Sysno::clock_nanosleep,
-                                    Errno::ENOSYS,
-                                    &reason,
-                                )
-                                .await);
+                        match absolute_sleep_clock(call.clockid()) {
+                            AbsoluteSleepClock::HostDeadline => {}
+                            AbsoluteSleepClock::NoSleep(errno) => return Err(errno.into()),
+                            AbsoluteSleepClock::Refused(reason) => {
+                                return Err(self
+                                    .refuse_on_host_clock(
+                                        guest,
+                                        Sysno::clock_nanosleep,
+                                        Errno::ENOSYS,
+                                        &reason,
+                                    )
+                                    .await);
+                            }
+                            AbsoluteSleepClock::ReachedOrRefused => {
+                                return self
+                                    .absolute_sleep_without_host_deadline(guest, call, target_time)
+                                    .await;
+                            }
                         }
                         let now = thread_observe_time(guest).await;
                         // A signal that stops an arming read ends the sleep
@@ -1630,8 +1691,8 @@ impl<T: RunMode> Detcore<T> {
                                 ),
                             )
                         } else {
-                            // CLOCK_MONOTONIC, the one other clock the
-                            // refusal above admits.
+                            // CLOCK_MONOTONIC, the one other clock with a
+                            // host deadline.
                             let monotonic = self
                                 .recorded_host_monotonic_ns_arming(
                                     guest,
@@ -1691,6 +1752,58 @@ impl<T: RunMode> Detcore<T> {
             }
             _ => unreachable!("Unexpected, unhandled flag value"),
         }
+    }
+
+    /// An absolute sleep under record on a clock with no host-clock deadline
+    /// ([`AbsoluteSleepClock::ReachedOrRefused`]): one recorded read of the
+    /// clock itself, through the recorder as a guest's own `clock_gettime`
+    /// goes there, so replay serves the same reading and reads no clock. A
+    /// deadline that reading has reached returns at once, as Linux's expired
+    /// timer does and as the virtualized CPU-clock sleep already did; one it
+    /// has not reached is refused by name, since nothing converts it to the
+    /// host monotonic deadline a recorded wait lasts until.
+    ///
+    /// The read also carries the rest of a CPU clock's validity, because the
+    /// host answers `clock_gettime` and `clock_nanosleep` alike for a task
+    /// that doesn't exist or a thread of another process, and a guest that
+    /// read the clock a moment earlier gets a sleep consistent with what it
+    /// read. The caller's own thread clock is the one case a reading can't
+    /// decide, so it's asked first (`Detcore::cpu_clock_has_no_sleep_for_caller`).
+    /// A signal that stops the read ends the sleep with Linux's code for an
+    /// absolute one, as the monotonic and realtime arming reads do, and no
+    /// sleep is filed either way.
+    async fn absolute_sleep_without_host_deadline<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: NanosleepFamily,
+        target_time: LogicalTime,
+    ) -> Result<i64, Error> {
+        if let ClockIdClass::Cpu(clock) = cpu_clock::classify(raw_clock_id(call.clockid()))
+            && self
+                .cpu_clock_has_no_sleep_for_caller(guest, Sysno::clock_nanosleep, clock)
+                .await?
+        {
+            return Err(Errno::EINVAL.into());
+        }
+        let reading = self
+            .recorded_host_clock_once(
+                guest,
+                call.clockid(),
+                ExpiryKind::Sleep,
+                Errno::ERESTARTNOHAND,
+            )
+            .await?;
+        if target_time.as_nanos() <= reading {
+            return Ok(0);
+        }
+        Err(self
+            .refuse_on_host_clock(
+                guest,
+                Sysno::clock_nanosleep,
+                Errno::ENOSYS,
+                &host_clock_absolute_sleep_refusal(call.clockid()),
+            )
+            .await)
     }
 
     /// Sleep for `time`: on the virtual clock where threads are

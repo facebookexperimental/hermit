@@ -173,12 +173,12 @@ impl LogicalTime {
 
     /// Creates a new `LogicalTime` from the specified number of microseconds.
     pub fn from_micros(micros: u64) -> Self {
-        LogicalTime(micros * NANOS_PER_MICRO)
+        LogicalTime(micros.saturating_mul(NANOS_PER_MICRO))
     }
 
     /// Creates a new `LogicalTime` from the specified number of milliseconds.
     pub fn from_millis(millis: u64) -> Self {
-        LogicalTime(millis * NANOS_PER_MILLI)
+        LogicalTime(millis.saturating_mul(NANOS_PER_MILLI))
     }
 
     /// Creates a new `LogicalTime` from the specified number of nanoseconds.
@@ -188,13 +188,17 @@ impl LogicalTime {
 
     /// Creates a new `LogicalTime` from the specified number of nanoseconds.
     pub fn from_big_nanos(nanos: u128) -> Self {
-        // No good solution for this until we change the internal rep to 128 bit:
-        LogicalTime(nanos as u64)
+        // Saturating until the internal rep is 128 bit, never wrapping:
+        LogicalTime(u64::try_from(nanos).unwrap_or(u64::MAX))
     }
 
-    /// Creates a new `LogicalTime` from the specified number of seconds.
+    /// Creates a new `LogicalTime` from the specified number of seconds,
+    /// saturating as every constructor and `Add` here does. A plain
+    /// multiplication wrapped: a guest's `tv_sec` of 2^55 became exactly
+    /// zero in a release build, which turned a deadline a billion years out
+    /// into one already reached, and panicked where overflow checks stay on.
     pub fn from_secs(secs: u64) -> Self {
-        LogicalTime(secs * NANOS_PER_SEC)
+        LogicalTime(secs.saturating_mul(NANOS_PER_SEC))
     }
 
     /// Returns the fractional part of this `LogicalTime`, in microseconds.

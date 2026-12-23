@@ -250,6 +250,43 @@ impl<T: RunMode> Detcore<T> {
         }
     }
 
+    /// Whether Linux gives `clock` no sleep for a reason a reading of it
+    /// can't decide, since both clocks read perfectly well. A path that
+    /// leaves the rest of a CPU clock's validity to the host still asks this.
+    ///
+    /// - The calling thread's own thread clock (`posix_cpu_nsleep`,
+    ///   kernel/time/posix-cpu-timers.c:1579-1582 at v6.16).
+    /// - A process clock naming the calling thread's own id, where that
+    ///   thread isn't its process's leader. Only `clock_gettime` takes the
+    ///   caller's own id as naming its process ([`ClockLookup`]);
+    ///   `clock_nanosleep` requires a process's id. A leader's own id is its
+    ///   process's, so that spelling is an ordinary process clock.
+    ///
+    /// A nested PID namespace's id is translated as
+    /// [`Self::cpu_clock_pid_task`] translates it, with that call's refusals.
+    pub(crate) async fn cpu_clock_has_no_sleep_for_caller<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        sysno: Sysno,
+        clock: CpuClock,
+    ) -> Result<bool, Error> {
+        match clock.owner {
+            CpuClockOwner::Thread(0) => Ok(true),
+            CpuClockOwner::Thread(pid) => Ok(
+                self.cpu_clock_pid_task(guest, sysno, pid).await? == guest.thread_state().dettid
+            ),
+            CpuClockOwner::Process(0) => Ok(false),
+            CpuClockOwner::Process(pid) => {
+                let named = self.cpu_clock_pid_task(guest, sysno, pid).await?;
+                let thread = guest.thread_state();
+                Ok(named == thread.dettid
+                    && thread
+                        .detpid
+                        .is_some_and(|detpid| thread.dettid.as_raw() != detpid.as_raw()))
+            }
+        }
+    }
+
     /// The task the positive `pid` of a CPU clock id names. At depth 0 the pid
     /// is the DetTid. In a nested PID namespace it is a pid of that namespace,
     /// translated through the scheduler's record (`scheduler::pid_namespaces`):
