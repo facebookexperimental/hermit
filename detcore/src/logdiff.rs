@@ -647,6 +647,29 @@ static RECORD_START: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
+/// A committed scheduler turn, as the scheduler logs one: `COMMIT turn N`
+/// at a word boundary, with the turn number in group 2. The boundary is
+/// the whole point, and this is the one place that decides it. The
+/// scheduler also logs `NONCOMMIT turn N` where it refuses a turn — a
+/// polling retry it requeues, a child waiter it parks — and that spelling
+/// contains `COMMIT turn` as a substring, so a plain substring search
+/// reads a refused turn as a committed one and keeps the whole line,
+/// poll attempt and deadline included. The comparator below reads the
+/// match from here, and so does the record/replay test that places a
+/// SIGCHLD between committed turns, so those two can't drift apart.
+/// Other readers still spell their own match for their own domains, and
+/// `historical_is_commit` stays deliberately looser, since it judges a
+/// commit message that may carry no turn number.
+static COMMIT_TURN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(\bCOMMIT turn )([0-9][0-9_]*)\b").unwrap());
+
+/// Where `message`'s committed turn begins, if it logs one
+/// (`COMMIT_TURN`). A `NONCOMMIT` line answers `None`, however much of
+/// the committed spelling it contains.
+pub fn commit_turn_start(message: &str) -> Option<usize> {
+    COMMIT_TURN.find(message).map(|m| m.start())
+}
+
 /// Byte offsets at which each record starts.
 fn record_starts(contents: &str) -> Vec<usize> {
     RECORD_START
@@ -1102,8 +1125,6 @@ fn first_different_message_indices(
 fn first_divergent_message(message: &LogMessage<'_>) -> String {
     static FINISHED_SYSCALL: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(finish syscall #)[0-9][0-9_]*").unwrap());
-    static COMMIT_TURN: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(\bCOMMIT turn )[0-9][0-9_]*\b").unwrap());
     static COMMITTED_TIME: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(\b(?:at time|on previously committed) )[0-9][0-9_]*(?:\.[0-9_]+)?(?:ns|s)?\b")
             .unwrap()
@@ -1178,14 +1199,12 @@ fn parse_virtual_nanoseconds(value: &str, unit: Option<&str>) -> Option<u64> {
 }
 
 fn historical_commit_position(message: &str) -> Option<(u64, Option<u64>)> {
-    static TURN: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\bCOMMIT turn ([0-9][0-9_]*)\b").unwrap());
     static TIME: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\b(?:at time|on previously committed) ([0-9][0-9_]*(?:\.[0-9_]+)?)(ns|s)?\b")
             .unwrap()
     });
 
-    let turn = parse_underscored_u64(TURN.captures(message)?.get(1)?.as_str())?;
+    let turn = parse_underscored_u64(COMMIT_TURN.captures(message)?.get(2)?.as_str())?;
     let virtual_nanoseconds = TIME.captures(message).and_then(|captures| {
         parse_virtual_nanoseconds(
             captures.get(1)?.as_str(),
@@ -2455,6 +2474,69 @@ mod test {
         let file = tempfile::NamedTempFile::new().expect("create temporary log");
         std::fs::write(file.path(), contents).expect("write temporary log");
         file
+    }
+
+    /// A refused turn contains the committed spelling as a substring, so
+    /// only the word boundary keeps it out. The planted lines carry the
+    /// scheduler's own stems, as `text.lines()` sees them, with tails
+    /// abbreviated the way the fixtures in this file already are; the
+    /// anchor decides on the boundary and the turn number, and no tail
+    /// reaches either. A substring search accepts every refused line
+    /// here, so this case goes red if the anchor ever comes off.
+    #[test]
+    fn a_noncommit_turn_is_not_a_committed_turn() {
+        let committed = "INFO detcore::scheduler: [sched-step5] >>> COMMIT turn 253, \
+                         dettid 3 using resources {InternalIOPolling: W}";
+        let start = super::commit_turn_start(committed).expect("a committed turn");
+        assert_eq!(&committed[start..start + 15], "COMMIT turn 253");
+        // At the very start of a line, and with an underscored number.
+        assert_eq!(
+            super::commit_turn_start("COMMIT turn 1_024, dettid 3"),
+            Some(0)
+        );
+
+        // The other committed spelling, a background grant. It has no
+        // `, dettid `, so a reader that truncates on that separator keeps
+        // it whole; the anchor still has to let it in, virtual
+        // nanoseconds and structured suffix included.
+        let background = " COMMIT turn 60, BACKGROUND dettid 3 (maybe-blocking)";
+        assert_eq!(super::commit_turn_start(background), Some(1));
+        assert_eq!(
+            super::historical_commit_position(background),
+            Some((60, None))
+        );
+
+        for refused in [
+            "INFO detcore::scheduler: [scheduler] NONCOMMIT turn 242, SKIP dettid 3 \
+             polling resource Resources { tid: DetPid(3), resources: \
+             {InternalIOPolling: W}, poll_attempt: 113 }",
+            "INFO detcore::scheduler: [scheduler] NONCOMMIT turn 250, parking dettid 3 \
+             for child ChildWaitSpec { selector: Exact(DetPid(11)) }",
+            "NONCOMMIT turn 249, SKIP dettid 11 which wanted resource \
+             SleepUntil(LogicalTime(1767225600087194285)) (blocking)",
+            // The sharpest case: this refused line does contain
+            // `, dettid `, so a reader that searches for the substring and
+            // truncates on that separator reports `COMMIT turn 61,
+            // dettid 3`, a record indistinguishable from a committed turn.
+            " NONCOMMIT turn 61, dettid 3 changed priority to 5",
+            // No turn number, and a guest path that merely mentions one
+            // without the scheduler's shape.
+            "INFO detcore::scheduler: COMMIT turn, dettid 3",
+            "DETLOG openat(\"/tmp/XCOMMIT turn 7\")",
+        ] {
+            assert_eq!(
+                super::commit_turn_start(refused),
+                None,
+                "not a committed turn: {refused}"
+            );
+            assert_eq!(super::historical_commit_position(refused), None);
+        }
+
+        // The comparator reads the same anchor, so the two can't drift.
+        assert_eq!(
+            super::historical_commit_position(committed),
+            Some((253, None))
+        );
     }
 
     #[test]

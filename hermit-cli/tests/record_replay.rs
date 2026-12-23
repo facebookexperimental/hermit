@@ -11372,7 +11372,11 @@ fn sigchld_boundary_records(log: &Path) -> Vec<String> {
         .unwrap_or_else(|error| panic!("failed to read {}: {error}", log.display()));
     text.lines()
         .filter_map(|line| {
-            if let Some(start) = line.find("COMMIT turn ") {
+            // Anchored where Detcore's own comparator anchors it: a
+            // NONCOMMIT line contains "COMMIT turn " as a substring, so a
+            // plain search would keep every polling skip and child-wait
+            // parking whole, poll attempt included.
+            if let Some(start) = detcore::logdiff::commit_turn_start(line) {
                 let record = &line[start..];
                 // "COMMIT turn N, dettid D using ...": keep the turn and thread.
                 let end = record
