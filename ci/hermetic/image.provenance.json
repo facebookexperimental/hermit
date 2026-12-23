@@ -7,18 +7,18 @@
         "note": "Two independent same-host builds agreed byte-for-byte. This does not establish cross-host reproducibility; issue 5031 tracks the cross-host fixes these builds carry (sandboxed builds, deterministic Rust flags)."
     },
     "repin": {
-        "superseded_reference": "localhost/hermit-hermetic-validate@sha256:8cc3da4d4aad5a5322ab6358bfb805c4f3662db1ce5cab217289547cb3f5752f",
-        "superseded_archive_sha256": "00e0b5e547d7f7905ca88c77e880833d2d29bb1f980d05ac1debec6104bdb08f",
-        "replacement_reference": "localhost/hermit-hermetic-validate@sha256:9199f5d11d8f6aa4886974f4a69d644dee6892915d8ff17015846bc8eca56785",
-        "rationale": "The 8cc3da4d root pins stable Rust 1.97.1 while fbsource and both repository pins moved to the exact stable 1.100.0. This repin moves the image toolchain to that same stable, made reproducible as a pure function of its locked inputs by two clean isolated Nix stores agreeing byte-for-byte, so host and pinned-root validation run the same compiler and image contents."
+        "superseded_reference": "localhost/hermit-hermetic-validate@sha256:9199f5d11d8f6aa4886974f4a69d644dee6892915d8ff17015846bc8eca56785",
+        "superseded_archive_sha256": "340128fee195c69d8889b16853b0bcbac0b7bd9a81be1207e7d7a0898039e96c",
+        "replacement_reference": "localhost/hermit-hermetic-validate@sha256:679aefe86176cf6e85122984a44c159a399de724c50f6d509d6c5eec029cf15a",
+        "rationale": "The 9199f5d1 root pairs Cargo 1.100.0 with cargo-nextest 0.9.100, which does not understand Cargo's build directory layout v2: it warns that build/<pkg>/<hash>/output is missing (the file is now run/stdout) and silently drops build-script runtime environment from test processes, and it cannot list tests that link a dylib dependency. This repin moves nextest to 0.9.154, made reproducible as a pure function of its locked inputs by two clean isolated Nix stores agreeing byte-for-byte, holding nixpkgs, the overlay and the toolchain still so nextest is the one variable."
     },
     "source": {
         "repository": "https://github.com/rrnewton/hermit",
-        "git_commit": "42bdb31c2c667b15d42fb9e6a8a63b03c353fa0b",
-        "git_tree": "c89dd821f02d107404ffe88ab7747faa19fe3693",
+        "git_commit": "08e513dd3c74ef2c0b4de4f0c401d36b69ce256c",
+        "git_tree": "dd9ec3eddd2f7a47e9462725423f4b847a132c45",
         "clean": true,
-        "git_archive_sha256": "e627776d6358f1618fb608fa8fe95298936686e2662db47a005b51aa17eef47e",
-        "git_archive_size_bytes": 118927360,
+        "git_archive_sha256": "2fcb900d77aced4359694bb707011d1871f7d520d0a400e09de941a18ad75025",
+        "git_archive_size_bytes": 119142400,
         "inputs": [
             {
                 "path": "ci/hermetic/build-image.sh",
@@ -32,8 +32,8 @@
             },
             {
                 "path": "ci/hermetic/flake.nix",
-                "sha256": "3961751285569479d4294d6d148fab701057e4f3a6591909119311c56fdd65dc",
-                "size_bytes": 17524
+                "sha256": "4381b85515a09052439cf9a40702cd788da90fac585af58eda0a4106b39feae3",
+                "size_bytes": 17919
             },
             {
                 "path": "ci/hermetic/guest-paths.txt",
@@ -45,11 +45,11 @@
     "nix": {
         "version": "nix (Nix) 2.36.0",
         "system": "x86_64-linux",
-        "derivation_path": "/nix/store/1cqbfxcj41ajdh81vkv56aha5k21gryc-hermit-hermetic-validate.tar.gz.drv",
-        "derivation_sha256": "dfc0bbaad515c803b542e664ceeb1a0b96013039192ae02fd6c5a061e4dae50d",
-        "output_path": "/nix/store/h3aqbz9h1lw8497spj2jbg3dgig4ma1l-hermit-hermetic-validate.tar.gz",
-        "output_nar_hash": "sha256-E1hV9H/Vi78O5XIIDvefNowSqjXKsY3xxBweTAn5Pn8=",
-        "output_nar_size_bytes": 1727875864,
+        "derivation_path": "/nix/store/davz910lhk8djv101nrf3gb5jc2p3xc4-hermit-hermetic-validate.tar.gz.drv",
+        "derivation_sha256": "e06f3c3009be2b2ff2ae60471bf36c5aa21618e778b27dacd46e8c7e7102fbff",
+        "output_path": "/nix/store/d1pc73k4x31md71xb2fz26k50fkaj0dh-hermit-hermetic-validate.tar.gz",
+        "output_nar_hash": "sha256-trNG+4eu+swzZzrM00TjUHnlU/l1rL4k+cpFW6S+j3Y=",
+        "output_nar_size_bytes": 1730949304,
         "locked_inputs": [
             {
                 "name": "nixpkgs",
@@ -65,9 +65,9 @@
         "realized_inputs": [
             {
                 "name": "cargo-nextest",
-                "path": "/nix/store/v77lykabpvpw45ax86ib1vhx95878z0w-cargo-nextest-0.9.100",
-                "nar_hash": "sha256-T+i3BM12w0VHD5E76xZaMz6H07URNYS/RiwKXfF7Xx4=",
-                "nar_size_bytes": 17284408
+                "path": "/nix/store/2bc5xkg1rmlbn0yz7d2d987nsf1wxd8p-cargo-nextest-0.9.154",
+                "nar_hash": "sha256-foNQl1BM10Eu+VZl6sBKSLo+Xyg/t9r8NeepVppxzuw=",
+                "nar_size_bytes": 26868464
             },
             {
                 "name": "coreutils",
@@ -84,28 +84,29 @@
         ]
     },
     "flake_reattestation": {
-        "built_flake_sha256": "3961751285569479d4294d6d148fab701057e4f3a6591909119311c56fdd65dc",
-        "current_flake_sha256": "3961751285569479d4294d6d148fab701057e4f3a6591909119311c56fdd65dc",
+        "built_flake_sha256": "4381b85515a09052439cf9a40702cd788da90fac585af58eda0a4106b39feae3",
+        "current_flake_sha256": "e3ade5ed7d2bdbd3fc276ee220c94ce591a1ddf33d2ed3af5b72f5b119994a88",
         "stub_text": "throw \"groups.nix evaluated: monolith depends on groups\"\n",
-        "evaluated_drv_path": "/nix/store/1cqbfxcj41ajdh81vkv56aha5k21gryc-hermit-hermetic-validate.tar.gz.drv",
+        "evaluated_drv_path": "/nix/store/davz910lhk8djv101nrf3gb5jc2p3xc4-hermit-hermetic-validate.tar.gz.drv",
         "nix_version": "nix (Nix) 2.36.0",
-        "evaluated_commit": "42bdb31c2c667b15d42fb9e6a8a63b03c353fa0b"
+        "evaluated_commit": "54d6b337d84270c46ec649c8aa60852085051262"
     },
     "evidence_limitations": [
         "Each service ran under systemd-run with PATH and NIX_SSL_CERT_FILE set explicitly, plus a private HOME, TMPDIR and NIX_CONF_DIR the build script selected; fetches went through the host forward proxy (with-proxy). Only variable names were recorded, not their values.",
         "Each build substituted only from cache.nixos.org under its trusted key; the realized inputs (rust-script, cargo-nextest and coreutils) were built in each clean store, since no clean store held them. Substituted paths are trusted by Nix signature or content hash and NAR hash, not rebuilt.",
         "Both builds forced the Nix sandbox on (--option sandbox true, sandbox-fallback = false) under a single-user Nix with an empty build-users-group, so builders ran in sandbox user namespaces with a fixed build directory and no host shell or host path is an image input. This host has no nixbld users, which the previous receipt's wording assumed.",
         "Build logs, unit records and Nix path-info records were retained only on the build host; this receipt does not authenticate them.",
-        "The superseded 8cc3da4d archive was not rebuilt for this receipt; its 00e0b5e5 SHA-256 is carried from the prior receipt that produced the replaced pin.",
+        "The superseded 9199f5d1 archive was not rebuilt for this receipt; its 340128fe SHA-256 is carried from the prior receipt that produced the replaced pin.",
         "The recorded build-source commit and tree are historical review evidence. The commit is a local snapshot of the fbsource Hermit tree plus the repin inputs, made because the new flake does not exist in Git until this change lands and exports; live verification establishes equivalence only for the four enumerated image input files, not the complete source tree or archive.",
-        "The flake.nix input was also re-attested by abort-stub evaluation: with groups.nix replaced by a throw, the monolith derivation re-evaluates to the same path the two builds built (flake_reattestation), so the monolith does not depend on groups.nix."
+        "The flake.nix input was also re-attested by abort-stub evaluation: with groups.nix replaced by a throw, the monolith derivation re-evaluates to the same path the two builds built (flake_reattestation), so the monolith does not depend on groups.nix.",
+        "After both builds, a comment-only edit to ci/hermetic/flake.nix named the 0.9.151 minimum (built 4381b855 at 17,919 bytes, current e3ade5ed at 17,951). The source record keeps the built inputs and archive; the flake re-attestation carries the current flake, whose abort-stub evaluation returned the built derivation, and the checker refuses any other divergence."
     ],
     "runs": [
         {
-            "run_id": "rust449-image-a.service",
-            "source_snapshot_identity": "src@1048697:2256799",
-            "nix_store_identity": "nix@1048697:2262137",
-            "podman_store_identity": "podman-data@1048697:3010255",
+            "run_id": "nextest449-image-a.service",
+            "source_snapshot_identity": "src@145:400924944",
+            "nix_store_identity": "nix-root@145:400937484",
+            "podman_store_identity": "podman-data@145:400937485",
             "full_rebuild_observed": true,
             "resource_bound": {
                 "wall_seconds": 2400,
@@ -117,39 +118,39 @@
                 "service_result": "success",
                 "exit_status": 0,
                 "oom_kills": 0,
-                "last_observed_memory_peak_bytes": 8590200832,
-                "last_observed_cpu_nanoseconds": 1641580322000
+                "last_observed_memory_peak_bytes": 8590225408,
+                "last_observed_cpu_nanoseconds": 1705082928000
             },
             "artifact": {
-                "archive_sha256": "340128fee195c69d8889b16853b0bcbac0b7bd9a81be1207e7d7a0898039e96c",
-                "archive_size_bytes": 1727875747,
-                "loaded_reference": "localhost/hermit-hermetic-validate@sha256:9199f5d11d8f6aa4886974f4a69d644dee6892915d8ff17015846bc8eca56785",
+                "archive_sha256": "33937879023d850201c7e7ed4794b573c3aa931ac3d39635c12c717b90066208",
+                "archive_size_bytes": 1730949188,
+                "loaded_reference": "localhost/hermit-hermetic-validate@sha256:679aefe86176cf6e85122984a44c159a399de724c50f6d509d6c5eec029cf15a",
                 "manifest_media_type": "application/vnd.docker.distribution.manifest.v2+json",
-                "manifest_digest": "sha256:9199f5d11d8f6aa4886974f4a69d644dee6892915d8ff17015846bc8eca56785",
+                "manifest_digest": "sha256:679aefe86176cf6e85122984a44c159a399de724c50f6d509d6c5eec029cf15a",
                 "manifest_size_bytes": 598,
-                "config_digest": "sha256:7f4443f82d150372693e4f55620ddba1945bad9f3832208b1224c450bd0d2106",
+                "config_digest": "sha256:58513164c5005c4c7aa06c6b3a8937daa4bff47f8ca3a21e443d5c48a832e18e",
                 "config_size_bytes": 21925,
                 "layers": [
                     {
-                        "digest": "sha256:47aa44f8597a3030d126d9414febf22dafd39658068571042dc254126f69ad5b",
-                        "size_bytes": 5674465280
+                        "digest": "sha256:60ba5abd3fcf55e0b293a50ff7d60759b70fb67b674852e0566812bc064e70a2",
+                        "size_bytes": 5684049920
                     },
                     {
-                        "digest": "sha256:7f226584d64d6c06fe8574360555bf83ff4af70955feddbb3dc45064439fb276",
+                        "digest": "sha256:3d7b89abbe9b8ec1d794158d1ca37403a048c5ab07777af54dc25ea653be6535",
                         "size_bytes": 144527360
                     }
                 ],
                 "diff_ids": [
-                    "sha256:47aa44f8597a3030d126d9414febf22dafd39658068571042dc254126f69ad5b",
-                    "sha256:7f226584d64d6c06fe8574360555bf83ff4af70955feddbb3dc45064439fb276"
+                    "sha256:60ba5abd3fcf55e0b293a50ff7d60759b70fb67b674852e0566812bc064e70a2",
+                    "sha256:3d7b89abbe9b8ec1d794158d1ca37403a048c5ab07777af54dc25ea653be6535"
                 ]
             }
         },
         {
-            "run_id": "rust449-image-b.service",
-            "source_snapshot_identity": "src@1048697:1078020",
-            "nix_store_identity": "nix@1048697:1083356",
-            "podman_store_identity": "podman-data@1048697:1831473",
+            "run_id": "nextest449-image-b.service",
+            "source_snapshot_identity": "src@145:402127412",
+            "nix_store_identity": "nix-root@145:402132756",
+            "podman_store_identity": "podman-data@145:402132757",
             "full_rebuild_observed": true,
             "resource_bound": {
                 "wall_seconds": 2400,
@@ -161,31 +162,31 @@
                 "service_result": "success",
                 "exit_status": 0,
                 "oom_kills": 0,
-                "last_observed_memory_peak_bytes": 8590200832,
-                "last_observed_cpu_nanoseconds": 1542951874000
+                "last_observed_memory_peak_bytes": 8590221312,
+                "last_observed_cpu_nanoseconds": 1663719933000
             },
             "artifact": {
-                "archive_sha256": "340128fee195c69d8889b16853b0bcbac0b7bd9a81be1207e7d7a0898039e96c",
-                "archive_size_bytes": 1727875747,
-                "loaded_reference": "localhost/hermit-hermetic-validate@sha256:9199f5d11d8f6aa4886974f4a69d644dee6892915d8ff17015846bc8eca56785",
+                "archive_sha256": "33937879023d850201c7e7ed4794b573c3aa931ac3d39635c12c717b90066208",
+                "archive_size_bytes": 1730949188,
+                "loaded_reference": "localhost/hermit-hermetic-validate@sha256:679aefe86176cf6e85122984a44c159a399de724c50f6d509d6c5eec029cf15a",
                 "manifest_media_type": "application/vnd.docker.distribution.manifest.v2+json",
-                "manifest_digest": "sha256:9199f5d11d8f6aa4886974f4a69d644dee6892915d8ff17015846bc8eca56785",
+                "manifest_digest": "sha256:679aefe86176cf6e85122984a44c159a399de724c50f6d509d6c5eec029cf15a",
                 "manifest_size_bytes": 598,
-                "config_digest": "sha256:7f4443f82d150372693e4f55620ddba1945bad9f3832208b1224c450bd0d2106",
+                "config_digest": "sha256:58513164c5005c4c7aa06c6b3a8937daa4bff47f8ca3a21e443d5c48a832e18e",
                 "config_size_bytes": 21925,
                 "layers": [
                     {
-                        "digest": "sha256:47aa44f8597a3030d126d9414febf22dafd39658068571042dc254126f69ad5b",
-                        "size_bytes": 5674465280
+                        "digest": "sha256:60ba5abd3fcf55e0b293a50ff7d60759b70fb67b674852e0566812bc064e70a2",
+                        "size_bytes": 5684049920
                     },
                     {
-                        "digest": "sha256:7f226584d64d6c06fe8574360555bf83ff4af70955feddbb3dc45064439fb276",
+                        "digest": "sha256:3d7b89abbe9b8ec1d794158d1ca37403a048c5ab07777af54dc25ea653be6535",
                         "size_bytes": 144527360
                     }
                 ],
                 "diff_ids": [
-                    "sha256:47aa44f8597a3030d126d9414febf22dafd39658068571042dc254126f69ad5b",
-                    "sha256:7f226584d64d6c06fe8574360555bf83ff4af70955feddbb3dc45064439fb276"
+                    "sha256:60ba5abd3fcf55e0b293a50ff7d60759b70fb67b674852e0566812bc064e70a2",
+                    "sha256:3d7b89abbe9b8ec1d794158d1ca37403a048c5ab07777af54dc25ea653be6535"
                 ]
             }
         }

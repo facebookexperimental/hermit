@@ -31,7 +31,7 @@
     },
     "source": {
         "repository": "https://github.com/rrnewton/hermit",
-        "definition_commit": "42bdb31c2c667b15d42fb9e6a8a63b03c353fa0b",
+        "definition_commit": "54d6b337d84270c46ec649c8aa60852085051262",
         "inputs": [
             {
                 "path": "ci/hermetic/groups.nix",
@@ -40,8 +40,8 @@
             },
             {
                 "path": "ci/hermetic/flake.nix",
-                "sha256": "3961751285569479d4294d6d148fab701057e4f3a6591909119311c56fdd65dc",
-                "size_bytes": 17524
+                "sha256": "e3ade5ed7d2bdbd3fc276ee220c94ce591a1ddf33d2ed3af5b72f5b119994a88",
+                "size_bytes": 17951
             },
             {
                 "path": "ci/hermetic/flake.lock",

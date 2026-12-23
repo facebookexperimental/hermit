@@ -98,7 +98,13 @@
         preBuild = deterministicRustFlags;
         doCheck = false;
       };
-      cargoNextestVersion = "0.9.100";
+      # 0.9.143 is the first release that fully understands Cargo 1.100's
+      # build directory layout v2 (0.9.131 reads run/stdout but still puts
+      # the wrong directory on the dylib search path); 0.9.100 silently
+      # dropped build-script runtime environment from test processes.
+      # Pin current, per the policy above; .config/nextest.toml carries
+      # 0.9.151 as the minimum, for the grouped-test fix there.
+      cargoNextestVersion = "0.9.154";
       cargoNextest = pinnedRustPlatform.buildRustPackage {
         pname = "cargo-nextest";
         version = cargoNextestVersion;
@@ -106,9 +112,9 @@
           owner = "nextest-rs";
           repo = "nextest";
           rev = "cargo-nextest-${cargoNextestVersion}";
-          hash = "sha256-MbgX/n6TC5hz66gvRAc7A0xFWbF2Ec68gMxCgPFpeoQ=";
+          hash = "sha256-D6jHantkfc6/EkpKVA1ityQlitmrKw+Erwgi4UaSG9w=";
         };
-        cargoHash = "sha256-jRBFjJB38JI9whFpImYlMx0znQj1+cdeu4Nc+nYc7OI=";
+        cargoHash = "sha256-4lzcTkyeUUg98hGNuhnWhd7cWodlS3arqliZoDRvRYg=";
         preBuild = deterministicRustFlags;
         cargoBuildFlags = [ "-p" "cargo-nextest" ];
         cargoTestFlags = [ "-p" "cargo-nextest" ];

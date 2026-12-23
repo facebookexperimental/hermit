@@ -49,8 +49,9 @@ use hermit_manifest_plan::timeouts::TEST_CPU_TIMEOUT_MULTIPLIER_ENV;
 
 const ATTEMPT_ENV: &str = "NEXTEST_ATTEMPT";
 // cargo-nextest 0.9.116 replaced this private variable with the public one
-// above. The pinned validation image deliberately retains the declared 0.9.100
-// minimum, so accept the legacy spelling only when the public contract is
+// above. The declared minimum is now 0.9.151, so every admitted nextest
+// sets the public name; the legacy spelling stays accepted for recorded
+// attempts and tests, only when the public contract is
 // absent. A process carrying both must agree byte-for-byte.
 const LEGACY_ATTEMPT_ENV: &str = "__NEXTEST_ATTEMPT";
 const RUN_ID_ENV: &str = "NEXTEST_RUN_ID";

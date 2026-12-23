@@ -8,7 +8,7 @@ remains available as an explicit diagnostic path.
 ## What this is
 
 A nix-built OCI image that pins the toolchain, the exact `rust-script 0.36.0`
-and `cargo-nextest 0.9.100` developer tools used by portable CI, and every
+and `cargo-nextest 0.9.154` developer tools used by portable CI, and every
 system executable a required portable manifest cell runs as a hermit guest,
 plus a runner that executes a command inside it. The guest-tool inventory was
 audited from the selected portable population, including commands reached
@@ -92,18 +92,25 @@ checker is read-only and does not build, load, inspect, or silently repair an
 image. Both `-h` and `--help` describe this interface; its unit tests run with
 `rust-script --test ci/hermetic/check-image-provenance.rs`.
 
-The current pin is the 9199f5d1 image that `image.digest` and
+The current pin is the 679aefe8 image that `image.digest` and
 `image.provenance.json` record; those two files govern, and this paragraph
-only summarizes them. It supersedes 8cc3da4d, whose root pinned stable Rust
-1.97.1: the repin moves the image toolchain to the exact stable 1.100.0
-fbsource and both repository pins moved to, holding nixpkgs still so the
-toolchain is the one variable. Earlier pins in the lineage added `curl` for
+only summarizes them. It supersedes 9199f5d1, whose root paired Cargo
+1.100.0 with cargo-nextest 0.9.100: that nextest does not understand
+Cargo's build directory layout v2, so it warned that
+`build/<pkg>/<hash>/output` was missing (the file is now `run/stdout`)
+and silently dropped build-script runtime environment from test
+processes, while tests linking a dylib dependency could not even list.
+This repin moves nextest to 0.9.154, holding nixpkgs, the overlay and
+the toolchain still so nextest is the one variable; `.config/nextest.toml`
+requires 0.9.151: 0.9.143 first handles both halves of the
+layout, and 0.9.151 fixes a grouped test that could end the run unrun. Earlier pins in the lineage moved the toolchain to stable
+1.100.0, added `curl` for
 `test.record_replay` (https://github.com/rrnewton/hermit/issues/3786) and
 liblzma for libunwind's static pkg-config closure (after Reverie
 https://github.com/rrnewton/reverie/pull/942). Two builds of the recorded
 source commit used independent source snapshots, physical Nix stores that
 did not exist before the build, and Podman stores; both produced the same
-archive bytes and loaded the same 9199f5d1 image (full digests, layer
+archive bytes and loaded the same 679aefe8 image (full digests, layer
 sizes, and run identities are in the receipt, not duplicated here).
 
 This proves same-host reproducibility for the recorded method only; it makes no
@@ -117,7 +124,7 @@ since no clean store held them. Both builds forced the Nix sandbox on (`--option
 issue-5031 fix), so no host shell or host path is an image input. The receipt
 records the build-time Nix version; its evidence limitations name what it does
 not preserve: the service environment's values, the build logs and path-info
-records, and the superseded 8cc3da4d archive bytes. `build-image.sh` remains
+records, and the superseded 9199f5d1 archive bytes. `build-image.sh` remains
 useful for a local one-off build, but one such build is not sufficient
 evidence for another reviewed repin. A future repin must replace the digest
 and provenance together with two new agreeing isolated builds.

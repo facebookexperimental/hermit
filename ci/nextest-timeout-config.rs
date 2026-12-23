@@ -1368,7 +1368,7 @@ fn fail_fast_from_env() -> Result<bool, String> {
 }
 
 fn exact_filter(identity: &nextest_cpu::AttemptIdentity) -> String {
-    // Nextest 0.9.100 equality matcher syntax, not a regex or substring match.
+    // Nextest equality matcher syntax (0.9.100 through the pinned 0.9.154), not a regex or substring match.
     // Unicode escapes also preserve leading/trailing whitespace and delimiters.
     fn escape(value: &str) -> String {
         value
@@ -2860,7 +2860,7 @@ mod tests {
     #[test]
     fn adds_one_default_wrapper_inherited_by_ci_without_changing_wall_scaling() {
         let source = concat!(
-            "nextest-version = \"0.9.100\"\n",
+            "nextest-version = \"0.9.151\"\n",
             "[profile.default]\n",
             "slow-timeout = { period = \"57s\", terminate-after = 1, grace-period = \"2s\" }\n",
             "[profile.ci]\n",

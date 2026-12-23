@@ -1101,7 +1101,7 @@ struct RunPaths {
 /// The counted run of the whole population: the required tests and the gap rows together, so
 /// the gap rows run under the same executables, budgets and backend. NEXTEST_RETRIES=0 overrides
 /// any inherited value, the profile and every per-test override (measured with cargo-nextest
-/// 0.9.100), so every test runs exactly once. HERMIT_NEXTEST_FAIL_FAST=0 likewise overrides the
+/// 0.9.100, and rechecked at the pinned 0.9.154), so every test runs exactly once. HERMIT_NEXTEST_FAIL_FAST=0 likewise overrides the
 /// executor's fail-fast default: a known-gap row's expected failure is diagnostic, and the
 /// ledger can judge only a run that attempted the whole population. RUST_BACKTRACE=0 keeps a
 /// panic's output in the form the signatures match (std's "note: run with `RUST_BACKTRACE=1`"

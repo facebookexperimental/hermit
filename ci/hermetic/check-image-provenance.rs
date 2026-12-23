@@ -37,10 +37,10 @@ use sha2::Sha256;
 const PROVENANCE: &str = "ci/hermetic/image.provenance.json";
 const PIN: &str = "ci/hermetic/image.digest";
 const METHOD: &str = "two-clean-isolated-nix-stores-v1";
-const SUPERSEDED_REFERENCE: &str = "localhost/hermit-hermetic-validate@sha256:8cc3da4d4aad5a5322ab6358bfb805c4f3662db1ce5cab217289547cb3f5752f";
+const SUPERSEDED_REFERENCE: &str = "localhost/hermit-hermetic-validate@sha256:9199f5d11d8f6aa4886974f4a69d644dee6892915d8ff17015846bc8eca56785";
 const SUPERSEDED_ARCHIVE_SHA256: &str =
-    "00e0b5e547d7f7905ca88c77e880833d2d29bb1f980d05ac1debec6104bdb08f";
-/// The replaced 8cc3da4d root pins Rust 1.97.1; the rationale must name the property
+    "340128fee195c69d8889b16853b0bcbac0b7bd9a81be1207e7d7a0898039e96c";
+/// The replaced 9199f5d1 root pairs Cargo 1.100.0 with cargo-nextest 0.9.100; the rationale must name the property
 /// this repin repairs (the pin is now the reproducible isolated build).
 const RATIONALE_MARKER: &str = "reproducible";
 /// Both isolated builds recorded `nix --version` before building.
@@ -51,14 +51,15 @@ const INPUT_PATHS: [&str; 4] = [
     "ci/hermetic/flake.nix",
     "ci/hermetic/guest-paths.txt",
 ];
-const EVIDENCE_LIMITATIONS: [&str; 7] = [
+const EVIDENCE_LIMITATIONS: [&str; 8] = [
     "Each service ran under systemd-run with PATH and NIX_SSL_CERT_FILE set explicitly, plus a private HOME, TMPDIR and NIX_CONF_DIR the build script selected; fetches went through the host forward proxy (with-proxy). Only variable names were recorded, not their values.",
     "Each build substituted only from cache.nixos.org under its trusted key; the realized inputs (rust-script, cargo-nextest and coreutils) were built in each clean store, since no clean store held them. Substituted paths are trusted by Nix signature or content hash and NAR hash, not rebuilt.",
     "Both builds forced the Nix sandbox on (--option sandbox true, sandbox-fallback = false) under a single-user Nix with an empty build-users-group, so builders ran in sandbox user namespaces with a fixed build directory and no host shell or host path is an image input. This host has no nixbld users, which the previous receipt's wording assumed.",
     "Build logs, unit records and Nix path-info records were retained only on the build host; this receipt does not authenticate them.",
-    "The superseded 8cc3da4d archive was not rebuilt for this receipt; its 00e0b5e5 SHA-256 is carried from the prior receipt that produced the replaced pin.",
+    "The superseded 9199f5d1 archive was not rebuilt for this receipt; its 340128fe SHA-256 is carried from the prior receipt that produced the replaced pin.",
     "The recorded build-source commit and tree are historical review evidence. The commit is a local snapshot of the fbsource Hermit tree plus the repin inputs, made because the new flake does not exist in Git until this change lands and exports; live verification establishes equivalence only for the four enumerated image input files, not the complete source tree or archive.",
     "The flake.nix input was also re-attested by abort-stub evaluation: with groups.nix replaced by a throw, the monolith derivation re-evaluates to the same path the two builds built (flake_reattestation), so the monolith does not depend on groups.nix.",
+    "After both builds, a comment-only edit to ci/hermetic/flake.nix named the 0.9.151 minimum (built 4381b855 at 17,919 bytes, current e3ade5ed at 17,951). The source record keeps the built inputs and archive; the flake re-attestation carries the current flake, whose abort-stub evaluation returned the built derivation, and the checker refuses any other divergence.",
 ];
 
 struct ExpectedRun {
@@ -72,20 +73,20 @@ struct ExpectedRun {
 
 const EXPECTED_RUNS: [ExpectedRun; 2] = [
     ExpectedRun {
-        run_id: "rust449-image-a.service",
-        source_snapshot_identity: "src@1048697:2256799",
-        nix_store_identity: "nix@1048697:2262137",
-        podman_store_identity: "podman-data@1048697:3010255",
-        memory_peak_bytes: 8590200832,
-        cpu_nanoseconds: 1641580322000,
+        run_id: "nextest449-image-a.service",
+        source_snapshot_identity: "src@145:400924944",
+        nix_store_identity: "nix-root@145:400937484",
+        podman_store_identity: "podman-data@145:400937485",
+        memory_peak_bytes: 8590225408,
+        cpu_nanoseconds: 1705082928000,
     },
     ExpectedRun {
-        run_id: "rust449-image-b.service",
-        source_snapshot_identity: "src@1048697:1078020",
-        nix_store_identity: "nix@1048697:1083356",
-        podman_store_identity: "podman-data@1048697:1831473",
-        memory_peak_bytes: 8590200832,
-        cpu_nanoseconds: 1542951874000,
+        run_id: "nextest449-image-b.service",
+        source_snapshot_identity: "src@145:402127412",
+        nix_store_identity: "nix-root@145:402132756",
+        podman_store_identity: "podman-data@145:402132757",
+        memory_peak_bytes: 8590221312,
+        cpu_nanoseconds: 1663719933000,
     },
 ];
 
@@ -515,11 +516,11 @@ fn validate_semantics(root: &Value) -> Result<(), String> {
         "flake_reattestation",
     )?;
     if string(reatt, "built_flake_sha256", "flake_reattestation")?
-        != "3961751285569479d4294d6d148fab701057e4f3a6591909119311c56fdd65dc"
+        != "4381b85515a09052439cf9a40702cd788da90fac585af58eda0a4106b39feae3"
         || string(reatt, "stub_text", "flake_reattestation")?
             != "throw \"groups.nix evaluated: monolith depends on groups\"\n"
         || string(reatt, "evaluated_drv_path", "flake_reattestation")?
-            != "/nix/store/1cqbfxcj41ajdh81vkv56aha5k21gryc-hermit-hermetic-validate.tar.gz.drv"
+            != "/nix/store/davz910lhk8djv101nrf3gb5jc2p3xc4-hermit-hermetic-validate.tar.gz.drv"
         || string(reatt, "nix_version", "flake_reattestation")? != "nix (Nix) 2.36.0"
     {
         return Err("flake_reattestation must record the abort-stub evaluation exactly".into());
@@ -529,10 +530,10 @@ fn validate_semantics(root: &Value) -> Result<(), String> {
         "flake_reattestation.current_flake_sha256",
     )?;
     if string(reatt, "current_flake_sha256", "flake_reattestation")?
-        != "3961751285569479d4294d6d148fab701057e4f3a6591909119311c56fdd65dc"
+        != "e3ade5ed7d2bdbd3fc276ee220c94ce591a1ddf33d2ed3af5b72f5b119994a88"
     {
         return Err(
-            "flake_reattestation.current_flake_sha256 must pin the evaluated 39617512 flake; a later flake needs a new evaluation"
+            "flake_reattestation.current_flake_sha256 must pin the evaluated e3ade5ed flake; a later flake needs a new evaluation"
                 .into(),
         );
     }
@@ -577,13 +578,13 @@ fn validate_semantics(root: &Value) -> Result<(), String> {
     let new = string(repin, "replacement_reference", "repin")?;
     if old != SUPERSEDED_REFERENCE {
         return Err(format!(
-            "repin.superseded_reference must retain the replaced 8cc3da4d reference {SUPERSEDED_REFERENCE:?}"
+            "repin.superseded_reference must retain the replaced 9199f5d1 reference {SUPERSEDED_REFERENCE:?}"
         ));
     }
     let old_archive = string(repin, "superseded_archive_sha256", "repin")?;
     if old_archive != SUPERSEDED_ARCHIVE_SHA256 {
         return Err(format!(
-            "repin.superseded_archive_sha256 must retain the 8cc3da4d build's 00e0b5e5 archive SHA-256 {SUPERSEDED_ARCHIVE_SHA256:?}"
+            "repin.superseded_archive_sha256 must retain the 9199f5d1 build's 340128fe archive SHA-256 {SUPERSEDED_ARCHIVE_SHA256:?}"
         ));
     }
     if old == new || !string(repin, "rationale", "repin")?.contains(RATIONALE_MARKER) {
@@ -659,14 +660,10 @@ fn validate_semantics(root: &Value) -> Result<(), String> {
         return Err(format!("source.inputs paths differ: {input_paths:?}"));
     }
     if flake_input_hash.as_deref()
-        != Some(string(
-            reatt,
-            "current_flake_sha256",
-            "flake_reattestation",
-        )?)
+        != Some(string(reatt, "built_flake_sha256", "flake_reattestation")?)
     {
         return Err(
-            "flake_reattestation.current_flake_sha256 must equal the flake.nix input hash".into(),
+            "the flake.nix source input must be the built flake the archive holds; the current flake belongs to the re-attestation".into(),
         );
     }
 
@@ -820,6 +817,17 @@ fn validate_semantics(root: &Value) -> Result<(), String> {
                 "{context} does not retain the exact successful resource result"
             ));
         }
+        // cgroup memory.peak may sit a little above memory.max from kernel
+        // accounting (the two recorded builds exceed the cap by under
+        // 300 KiB), but a peak far beyond the bound means the bound was
+        // never really applied, whatever the exact constants say.
+        let peak = unsigned(result, "last_observed_memory_peak_bytes", "result")?;
+        let cap = unsigned(bound, "memory_max_bytes", "resource_bound")?;
+        if peak > cap + 16 * 1024 * 1024 {
+            return Err(format!(
+                "{context} memory peak {peak} is far beyond its {cap} bound"
+            ));
+        }
         validate_artifact(
             field(run, "artifact", &context)?,
             &format!("{context}.artifact"),
@@ -871,6 +879,22 @@ fn verify_files(repo: &Path, root: &Value) -> Result<(), String> {
             fs::read(repo.join(path)).map_err(|error| format!("cannot read {path}: {error}"))?;
         let expected_hash = string(input, "sha256", &context)?;
         let expected_size = unsigned(input, "size_bytes", &context)?;
+        if path == "ci/hermetic/flake.nix" {
+            // The source record describes its own archive, so its flake
+            // is the built one. The live flake may differ only as far as
+            // the re-attestation bridges it: built hash here, current
+            // hash there, same derivation evaluated.
+            let reatt = field(root, "flake_reattestation", "provenance")?;
+            if expected_hash != string(reatt, "built_flake_sha256", "flake_reattestation")?
+                || sha256(&bytes) != string(reatt, "current_flake_sha256", "flake_reattestation")?
+            {
+                return Err(
+                    "flake.nix diverges from the built input in a way the re-attestation does not bridge"
+                        .into(),
+                );
+            }
+            continue;
+        }
         if sha256(&bytes) != expected_hash || bytes.len() as u64 != expected_size {
             return Err(format!(
                 "{path} differs from the proven build input; rebuild twice and replace the provenance together with the pin"
@@ -1723,7 +1747,7 @@ mod tests {
             (
                 "/flake_reattestation/current_flake_sha256",
                 Value::String("a".repeat(64)),
-                "must pin the evaluated 39617512 flake",
+                "must pin the evaluated e3ade5ed flake",
             ),
             (
                 "/flake_reattestation/evaluated_drv_path",
@@ -2345,7 +2369,7 @@ mod tests {
         assert!(
             validate_semantics(&reference)
                 .unwrap_err()
-                .contains("must retain the replaced 8cc3da4d reference")
+                .contains("must retain the replaced 9199f5d1 reference")
         );
 
         let mut archive = record();
@@ -2353,7 +2377,7 @@ mod tests {
         assert!(
             validate_semantics(&archive)
                 .unwrap_err()
-                .contains("must retain the 8cc3da4d build's 00e0b5e5 archive SHA-256")
+                .contains("must retain the 9199f5d1 build's 340128fe archive SHA-256")
         );
     }
 

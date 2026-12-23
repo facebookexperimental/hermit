@@ -94,8 +94,9 @@ fn render(argv: &[String]) -> String {
 
 const PRINTS_ONLY: &str = "prints Cargo's version or help";
 
-/// Measured on 2026-11-15 under strace with cargo-nextest 0.9.100, the version
-/// setup.nextest installs, in a workspace whose lock file was stale: the only
+/// Measured on 2026-11-15 under strace with cargo-nextest 0.9.100 (the
+/// version setup.nextest installed then; it now installs 0.9.154), in a
+/// workspace whose lock file was stale: the only
 /// Cargo call of `cargo nextest show-config version` was `cargo locate-project
 /// --workspace --message-format=plain`, and the lock file stayed
 /// byte-identical. The tests repeat the measurement. Only that exact call is
@@ -1319,14 +1320,14 @@ mod tests {
             (
                 "cargo nextest show-config version >/dev/null 2>&1 || if command -v with-proxy \
                  >/dev/null 2>&1; then with-proxy cargo install cargo-nextest --locked --version \
-                 0.9.100; else cargo install cargo-nextest --version 0.9.100; fi",
+                 0.9.154; else cargo install cargo-nextest --version 0.9.154; fi",
                 &[
                     ("nextest show-config version", "unresolved"),
                     (
-                        "install cargo-nextest --locked --version 0.9.100",
+                        "install cargo-nextest --locked --version 0.9.154",
                         "unresolved",
                     ),
-                    ("install cargo-nextest --version 0.9.100", "unresolved"),
+                    ("install cargo-nextest --version 0.9.154", "unresolved"),
                 ],
             ),
             (

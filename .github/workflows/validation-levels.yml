@@ -24,7 +24,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  NEXTEST_VERSION: "0.9.100"
+  NEXTEST_VERSION: "0.9.154"
   RUST_SCRIPT_VERSION: "0.36.0"
   RUSTFLAGS: -D warnings -C link-arg=-llzma
   RUSTDOCFLAGS: -D warnings

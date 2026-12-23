@@ -334,7 +334,8 @@ fn suite_population(
     let executed = passed.checked_add(failed).ok_or_else(|| {
         format!("nextest-test-results line {line}: passed + failed overflows u64")
     })?;
-    // nextest 0.9.100's libtest-json adapter subtracts selected ignored tests
+    // nextest's libtest-json adapter (measured at 0.9.100 and again at the
+    // pinned 0.9.154, whose sentinel bytes match) subtracts selected ignored tests
     // from an unsigned running count. Its two observed sentinel shapes are
     // `0 - ignored` when none ran and `0 - executed` when a selected subset
     // ran. In both cases the suite-start `test_count` is the exact population.

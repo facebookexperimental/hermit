@@ -95,7 +95,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  NEXTEST_VERSION: "0.9.100"
+  NEXTEST_VERSION: "0.9.154"
   # Pinned to the version the fleet's dev boxes run, so the interpreter that
   # resolves `#!/usr/bin/env rust-script` here is the same one that resolved it
   # for the local validate run a PR is being compared against.

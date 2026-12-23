@@ -3,6 +3,10 @@
 set -uo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# A host fallback run must not read per-user nextest preferences that the
+# pinned root never sees. The environment form covers every invocation
+# below, prepared and standalone alike.
+export NEXTEST_USER_CONFIG_FILE=none
 readonly SCRIPT_DIR
 readonly RESULT_WRITER="$SCRIPT_DIR/nextest-test-results.rs"
 readonly TIMEOUT_CONFIG_WRITER="$SCRIPT_DIR/nextest-timeout-config.rs"
@@ -304,7 +308,8 @@ function merge_case_filter { # $1: output array name; $2: the case filter; the r
     # before `--`: ((<node filterset>) | ...) & (<case filter>), or the case
     # filter alone when the node has none. A named case outside the node's
     # population is then unlisted, and check_selected_cases_listed refuses
-    # it by name. The grammar is nextest 0.9.100's: -E and --filterset (with
+    # it by name. The grammar is nextest's (0.9.100 through the pinned
+    # 0.9.154): -E and --filterset (with
     # its alias --filter-expr) take a separate or `=` value, and -E also an
     # attached one; the values of its other value-taking options are
     # skipped, so a value is never read as a filterset. A short cluster
@@ -346,8 +351,11 @@ function merge_case_filter { # $1: output array name; $2: the case filter; the r
                 --success-output|--status-level|--final-status-level|\
                 --message-format|--message-format-version|--archive-file|\
                 --archive-format|--extract-to|--cargo-metadata|--workspace-remap|\
-                --binaries-metadata|--target-dir-remap|--config-file|\
-                --tool-config-file|-P|--profile|--color)
+                --binaries-metadata|--target-dir-remap|--build-dir-remap|\
+                --config-file|--user-config-file|--tool-config-file|-P|\
+                --profile|--color|--cargo-message-format|--flaky-result|\
+                --max-progress-running|--show-progress|--stress-count|\
+                --stress-duration|-R|--rerun|--debugger|--tracer)
                 if (($# < 2)); then
                     printf 'run-nextest-counted: %s requires a value\n' "$arg" >&2
                     return 2

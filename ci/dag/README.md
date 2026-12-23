@@ -190,7 +190,7 @@ The pressure runner's batch preparation similarly retains the Nextest setup
 prerequisite: ten nodes including LiteInst, or nine without it. This adds 600
 seconds to those declared preparation paths (6000 and 5100 seconds), while
 preserving the existing 7200-second whole-run bound and the smaller exact-cell
-preparation sets. The pinned image already includes Nextest 0.9.100; its
+preparation sets. The pinned image already includes Nextest 0.9.154; its
 separate mounted Cargo target keeps image metadata distinct from host metadata.
 
 ### Runner dependency

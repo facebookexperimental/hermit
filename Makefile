@@ -247,6 +247,7 @@ LINT_CHECK_TARGETS := \
     lint-check-retry-fetch \
     lint-check-podman-graph-root \
     lint-check-apt-install-cached \
+    lint-check-install-nextest \
     lint-check-build-tools-opt-in \
     lint-check-pinned-root-cache \
     lint-check-checker-scheduling \
@@ -386,6 +387,9 @@ lint-check-podman-graph-root:
 
 lint-check-apt-install-cached:
 	./ci/apt-install-cached-test.sh
+
+lint-check-install-nextest:
+	./ci/test-install-nextest.sh
 
 lint-check-build-tools-opt-in:
 	./scripts/test-build-tools-opt-in.sh
