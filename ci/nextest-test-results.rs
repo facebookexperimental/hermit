@@ -16,6 +16,7 @@
 //! ```
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -187,6 +188,11 @@ struct ParsedEvents {
     filtered_tests: u64,
     results: Vec<TestResult>,
     expected_attempts: Vec<ExpectedTest>,
+    /// Executing tests nextest started but never gave a terminal event,
+    /// which is how its libtest-json adapter reports a test a cancel
+    /// caught between retries. CPU reconciliation is the only reader;
+    /// these tests have no verdict, so they never become result rows.
+    unfinished_tests: BTreeSet<(SuiteIdentity, String)>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -393,6 +399,8 @@ fn parse_event_text_with_inventory(
     let mut open_suites = BTreeMap::<SuiteIdentity, OpenSuite>::new();
     let mut population_by_suite = BTreeMap::<SuiteIdentity, u64>::new();
     let mut executed_by_suite = BTreeMap::<SuiteIdentity, u64>::new();
+    let mut started_tests = BTreeSet::<(SuiteIdentity, String)>::new();
+    let mut terminated_tests = BTreeSet::<(SuiteIdentity, String)>::new();
     let mut suite_passed = 0u64;
     let mut suite_failed = 0u64;
     let mut saw_event = false;
@@ -554,9 +562,31 @@ fn parse_event_text_with_inventory(
                         "nextest-test-results line {line_number}: test names suite {key:?} without one unambiguous open typed suite"
                     )
                 })?;
-                if matches!(event, "started" | "ignored") {
+                if event == "ignored" {
+                    terminated_tests.insert((suite.identity.clone(), test));
                     continue;
                 }
+                if event == "started" {
+                    // Nextest also starts ignored cases it never runs, and
+                    // one of those can be left without an ignored event by
+                    // the same cancel. Only a case the inventory says
+                    // executes can be unfinished; the legacy path without
+                    // an inventory can't tell, and it carries no CPU
+                    // records to reconcile either.
+                    let executes = match inventory {
+                        Some(inventory) => inventory
+                            .suite(&suite.identity)?
+                            .testcases
+                            .get(&test)
+                            .is_some_and(|case| case.eligible("ok")),
+                        None => true,
+                    };
+                    if executes {
+                        started_tests.insert((suite.identity.clone(), test));
+                    }
+                    continue;
+                }
+                terminated_tests.insert((suite.identity.clone(), test.clone()));
                 let episode_count = if event == "ok" {
                     &mut suite.passed
                 } else {
@@ -637,13 +667,18 @@ fn parse_event_text_with_inventory(
         filtered_tests,
         results,
         expected_attempts,
+        unfinished_tests: started_tests
+            .difference(&terminated_tests)
+            .cloned()
+            .collect(),
     })
 }
 
 /// Reconcile the typed attempts with the CPU wrapper's records.
-/// Also returns the identities of attempts a fail-fast cancel killed in
-/// flight (signal completions with no typed attempt); the caller records
-/// those as cancelled, never as passed (dh-825jy).
+/// Also returns the identities of attempts a fail-fast cancel left
+/// without a typed attempt, whether it killed them in flight or caught
+/// their test between retries; the caller records those as cancelled,
+/// never as passed (dh-825jy).
 fn reconcile_cpu_attempts_with_cancelled(
     parsed: &ParsedEvents,
     directory: &Path,
@@ -726,19 +761,76 @@ fn reconcile_cpu_attempts_with_cancelled(
         .filter(|identity| !expected.contains_key(*identity))
         .cloned()
         .collect::<Vec<_>>();
-    // A fail-fast cancel kills attempts in flight: the CPU wrapper holds a
-    // record for each, killed by a signal, but nextest never reported a
-    // typed attempt for them. Those are cancelled attempts, kept in the
-    // CPU report as such - not a disagreement, and never a pass. An
-    // unexpected record that EXITED (any code) or hit its CPU budget is a
-    // real disagreement: a test that ran to a verdict nextest did not
-    // report. Missing records likewise still refuse (dh-825jy).
+    // A fail-fast cancel leaves two kinds of attempt without a typed
+    // attempt, and nextest measured at 0.9.100 and 0.9.154 emits the same
+    // shapes for both. It kills attempts in flight, which the wrapper
+    // records as signal completions. It also catches a test between
+    // retries: the attempts that already ran exited with a failure or
+    // hit their CPU budget, nextest had started the test, and its
+    // libtest-json adapter then closes the suite with counts that match
+    // only the terminals present and never reports this test at all.
+    // Both kinds are cancelled attempts, kept in the CPU report as such -
+    // not a disagreement, and never a pass.
+    //
+    // The second kind needs the typed stream to vouch for it, because an
+    // exited attempt on its own is just as consistent with a lost
+    // terminal. A test qualifies only when nextest started it and gave it
+    // no terminal, and its records are the complete sequence from
+    // attempt 1 with no success among them. A success exit would have
+    // ended the test, a gap means a record is missing, and a test with a
+    // terminal already has its verdict, so each of those still refuses
+    // below, as does every missing record (dh-825jy).
+    let unfinished = parsed
+        .unfinished_tests
+        .iter()
+        // Stress suites have no wrapper identity, as above; an attempt
+        // that claims one is unexpected rather than aliased onto the
+        // ordinary suite. A suite absent from the binary map names no
+        // attempt identity either.
+        .filter(|(suite, _)| suite.stress_index.is_none())
+        .filter_map(|(suite, test)| {
+            binary_map
+                .identity_for_suite(&suite.package, &suite.binary, &suite.kind)
+                .ok()
+                .map(|(package, binary)| (package.to_string(), binary.to_string(), test.clone()))
+        })
+        .collect::<BTreeSet<_>>();
+    let mut unexpected_by_test = BTreeMap::<(String, String, String), Vec<&AttemptIdentity>>::new();
+    for identity in &unexpected {
+        unexpected_by_test
+            .entry((
+                identity.package.clone(),
+                identity.binary.clone(),
+                identity.test.clone(),
+            ))
+            .or_default()
+            .push(identity);
+    }
+    // `unexpected` comes from a BTreeMap's keys, so each test's attempts
+    // are already in attempt order and a complete sequence is exactly
+    // 1..=len. Comparing against the position keeps a huge attempt
+    // number from allocating anything.
+    let cancelled_between_retries = unexpected_by_test
+        .iter()
+        .filter(|(test, identities)| {
+            unfinished.contains(*test)
+                && identities.iter().enumerate().all(|(position, identity)| {
+                    identity.attempt == position as u64 + 1
+                        && !actual[*identity].completion.is_success()
+                })
+        })
+        .map(|(test, _)| test.clone())
+        .collect::<BTreeSet<_>>();
     let (cancelled, unexpected): (Vec<AttemptIdentity>, Vec<AttemptIdentity>) =
         unexpected.into_iter().partition(|identity| {
             matches!(
                 actual[identity].completion,
                 AttemptCompletion::Signal { .. } | AttemptCompletion::SupervisorSignal { .. }
-            )
+            ) || cancelled_between_retries.contains(&(
+                identity.package.clone(),
+                identity.binary.clone(),
+                identity.test.clone(),
+            ))
         });
     if !missing.is_empty() || !unexpected.is_empty() {
         return Err(format!(
@@ -1546,6 +1638,26 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), ProducerError> {
         (None, None, None) => (None, Vec::new()),
         _ => unreachable!("argument pairing was checked above"),
     };
+    // A cancel is what leaves an executing test without a typed terminal,
+    // and a cancelled run doesn't succeed. Refusing here keeps that
+    // invariant in this program rather than resting it on the caller also
+    // supplying an expected executed count. The unfinished set only means
+    // this with an inventory, which is what separates executing cases
+    // from ignored ones nextest starts and never reports; cancelled
+    // attempts need no such help, since an ignored case ran none.
+    if status == 0 && !cancelled_attempts.is_empty() {
+        return Err(format!(
+            "nextest-test-results: successful nextest status disagrees with cancelled attempt(s) {cancelled_attempts:?}"
+        )
+        .into());
+    }
+    if status == 0 && inventory.is_some() && !parsed.unfinished_tests.is_empty() {
+        return Err(format!(
+            "nextest-test-results: successful nextest status disagrees with unfinished test(s) {:?}",
+            parsed.unfinished_tests
+        )
+        .into());
+    }
     let results = if schema_5 {
         apply_cancelled_attempts(
             apply_skid_infra_markers(
@@ -2449,6 +2561,149 @@ mod tests {
         #[test]
         fn binary_map_requires_inventory_for_failed_nextest() {
             check_binary_map_requires_inventory(100);
+        }
+
+        /// Nextest starts ignored cases it never runs, and a cancel can
+        /// leave one of those without an ignored event beside a test it
+        /// genuinely caught between retries. The inventory is what tells
+        /// them apart, so only the executing test's attempt reconciles.
+        /// The same inputs under a successful status refuse, because a
+        /// cancel is the only thing that explains a missing terminal.
+        #[test]
+        fn cancel_between_retries_needs_an_executing_case_and_a_failed_run() {
+            let inventory = inventory(
+                json!({
+                    "runs": case(false, None),
+                    "slow": case(false, None),
+                    "skip": case(true, Some("ignored")),
+                }),
+                json!({}),
+            );
+            let inv = loaded(&inventory);
+            let rows = [
+                start("lib", 3),
+                event("started", "skip"),
+                event("started", "runs"),
+                event("started", "slow"),
+                event("ok", "runs"),
+                end("lib", 1, 0, 1, 1),
+            ];
+            let parsed = parse(&rows, &inv).unwrap();
+            assert_eq!(
+                parsed
+                    .unfinished_tests
+                    .iter()
+                    .map(|(_, test)| test.as_str())
+                    .collect::<Vec<_>>(),
+                ["slow"]
+            );
+
+            let records = Scratch::new();
+            for record in [
+                identified_attempt("pkg", "pkg", "runs", 1, AttemptCompletion::Exit { code: 0 }),
+                identified_attempt(
+                    "pkg",
+                    "pkg",
+                    "slow",
+                    1,
+                    AttemptCompletion::Exit { code: 23 },
+                ),
+            ] {
+                write_record(&records.0, &record);
+            }
+            let (_, cancelled) =
+                reconcile_cpu_attempts_with_cancelled(&parsed, &records.0, &inv.binary_map)
+                    .unwrap();
+            assert_eq!(cancelled.len(), 1);
+            assert_eq!(cancelled[0].test, "slow");
+
+            // An attempt claiming the ignored case is still a disagreement.
+            let planted = Scratch::new();
+            for record in [
+                identified_attempt("pkg", "pkg", "runs", 1, AttemptCompletion::Exit { code: 0 }),
+                identified_attempt(
+                    "pkg",
+                    "pkg",
+                    "skip",
+                    1,
+                    AttemptCompletion::Exit { code: 23 },
+                ),
+            ] {
+                write_record(&planted.0, &record);
+            }
+            let error = reconcile_cpu_attempts_with_cancelled(&parsed, &planted.0, &inv.binary_map)
+                .unwrap_err();
+            assert!(
+                error.contains("unexpected=") && error.contains("skip"),
+                "{error}"
+            );
+
+            // End to end: the failed run publishes its one typed row, and a
+            // successful status over the same bytes publishes nothing.
+            let scratch = Scratch::new();
+            let inventory_bytes = serde_json::to_vec(&inventory).unwrap();
+            let inventory_path = scratch.0.join("inventory.json");
+            fs::write(&inventory_path, &inventory_bytes).unwrap();
+            let map_path = scratch.0.join("binary-map.json");
+            write_binary_map_atomic(
+                &map_path,
+                &BinaryMap::from_nextest_inventory(&inventory_bytes).unwrap(),
+            )
+            .unwrap();
+            let events = scratch.0.join("events.jsonl");
+            fs::write(&events, text(&rows)).unwrap();
+            let invoke = |status: u64, name: &str, records: &Path| {
+                let counts = scratch.0.join(format!("{name}-counts.json"));
+                let cpu = scratch.0.join(format!("{name}-cpu.json"));
+                let result = run(vec![
+                    "--inventory".into(),
+                    inventory_path.display().to_string(),
+                    events.display().to_string(),
+                    status.to_string(),
+                    counts.display().to_string(),
+                    records.display().to_string(),
+                    map_path.display().to_string(),
+                    cpu.display().to_string(),
+                ]
+                .into_iter());
+                (result, counts, cpu)
+            };
+
+            let (result, counts, cpu) = invoke(100, "cancelled", &records.0);
+            result.unwrap();
+            let report = TestResults::from_json_slice(&fs::read(&counts).unwrap()).unwrap();
+            assert_eq!((report.executed_tests, report.filtered_tests), (1, 2));
+            let results = report.results.unwrap();
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].id, "pkg$runs");
+            let cpu_report: CpuReport = serde_json::from_slice(&fs::read(&cpu).unwrap()).unwrap();
+            assert_eq!(cpu_report.attempts.len(), 2);
+
+            let (result, counts, cpu) = invoke(0, "green", &records.0);
+            let error = result.unwrap_err();
+            assert_eq!(error.exit_code(), 2);
+            assert!(
+                error.to_string().contains("successful nextest status")
+                    && error.to_string().contains("slow"),
+                "{error}"
+            );
+            assert!(!counts.exists() && !cpu.exists());
+
+            // A green run that simply lost the unfinished test's records
+            // is silent test loss, and it refuses the same way.
+            let lost = Scratch::new();
+            write_record(
+                &lost.0,
+                &identified_attempt("pkg", "pkg", "runs", 1, AttemptCompletion::Exit { code: 0 }),
+            );
+            let (result, counts, cpu) = invoke(0, "lost", &lost.0);
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains("unfinished test(s)")
+                    && error.to_string().contains("slow"),
+                "{error}"
+            );
+            assert!(!counts.exists() && !cpu.exists());
         }
     }
 
@@ -3448,8 +3703,8 @@ mod tests {
     /// dh-825jy, the bb8e4570 shape: a fail-fast cancel leaves two
     /// in-flight attempts with signal CPU records and no typed attempts.
     /// They reconcile as cancelled - the real failure stays named, the
-    /// cancelled attempts are kept and never passed - while an unexpected
-    /// record that EXITED still refuses.
+    /// cancelled attempts are kept and never passed - while an exited
+    /// record past a test's terminal still refuses.
     #[test]
     fn fail_fast_cancelled_attempts_reconcile_as_cancelled() {
         let events = concat!(
@@ -3514,7 +3769,8 @@ mod tests {
         assert_eq!(attempts[0].outcome, TestAttemptOutcome::Failed);
         assert_eq!(attempts[1].outcome, TestAttemptOutcome::Cancelled);
 
-        // An unexpected record that EXITED is still a disagreement.
+        // An exited record past the terminal is still a disagreement:
+        // that test has its verdict, so no cancel explains it.
         let exited = Scratch::new();
         for record in [
             attempt("passes", 1, AttemptCompletion::Exit { code: 0 }),
@@ -3526,6 +3782,185 @@ mod tests {
         let error = reconcile_cpu_attempts_with_cancelled(&parsed, &exited.0, &sample_binary_map())
             .unwrap_err();
         assert!(error.contains("unexpected="), "{error}");
+    }
+
+    /// The shape nextest 0.9.100 and 0.9.154 both emit when a second test
+    /// is cancelled between retries, and the one a counted run lost 680
+    /// typed rows to: `fails_fast` exhausts its retries and triggers the
+    /// cancel, while tests that had already failed an attempt or hit
+    /// their CPU budget get no terminal at all, and the suite closes with
+    /// counts matching only the terminals present. Those attempts
+    /// reconcile as cancelled and the named failure survives; no row is
+    /// invented for a test whose retries never finished.
+    #[test]
+    fn cancel_between_retries_reconciles_exited_and_over_budget_attempts() {
+        let events = concat!(
+            "{\"type\":\"suite\",\"event\":\"started\",\"test_count\":6,\"nextest\":{\"crate\":\"suite\",\"test_binary\":\"suite\",\"kind\":\"lib\"}}\n",
+            "{\"type\":\"test\",\"event\":\"started\",\"name\":\"suite::suite$fails_fast\"}\n",
+            "{\"type\":\"test\",\"event\":\"started\",\"name\":\"suite::suite$slow_fails\"}\n",
+            "{\"type\":\"test\",\"event\":\"started\",\"name\":\"suite::suite$other_fails\"}\n",
+            "{\"type\":\"test\",\"event\":\"started\",\"name\":\"suite::suite$over_budget\"}\n",
+            "{\"type\":\"test\",\"event\":\"started\",\"name\":\"suite::suite$slow_pass\"}\n",
+            "{\"type\":\"test\",\"event\":\"started\",\"name\":\"suite::suite$skipped\"}\n",
+            "{\"type\":\"test\",\"event\":\"ignored\",\"name\":\"suite::suite$skipped\"}\n",
+            "{\"type\":\"test\",\"event\":\"failed\",\"name\":\"suite::suite$fails_fast#3\"}\n",
+            "{\"type\":\"test\",\"event\":\"ok\",\"name\":\"suite::suite$slow_pass\"}\n",
+            "{\"type\":\"suite\",\"event\":\"failed\",\"passed\":1,\"failed\":1,\"ignored\":1,\"measured\":0,\"filtered_out\":3,\"nextest\":{\"crate\":\"suite\",\"test_binary\":\"suite\",\"kind\":\"lib\"}}\n",
+        );
+        let parsed = parse_event_text(events).unwrap();
+        assert_eq!(parsed.executed_tests, 2);
+        assert_eq!(
+            parsed
+                .unfinished_tests
+                .iter()
+                .map(|(_, test)| test.as_str())
+                .collect::<Vec<_>>(),
+            ["other_fails", "over_budget", "slow_fails"]
+        );
+
+        let terminal_records = || {
+            vec![
+                attempt("fails_fast", 1, AttemptCompletion::Exit { code: 23 }),
+                attempt("fails_fast", 2, AttemptCompletion::Exit { code: 23 }),
+                attempt("fails_fast", 3, AttemptCompletion::Exit { code: 23 }),
+                attempt("slow_pass", 1, AttemptCompletion::Exit { code: 0 }),
+            ]
+        };
+        let reconcile = |extra: Vec<AttemptRecord>| {
+            let scratch = Scratch::new();
+            for record in terminal_records().into_iter().chain(extra) {
+                write_record(&scratch.0, &record);
+            }
+            reconcile_cpu_attempts_with_cancelled(&parsed, &scratch.0, &sample_binary_map())
+        };
+
+        // Two exited attempts, one exited attempt, and a CPU budget hit
+        // before a retry the cancel then killed in flight.
+        let (report, cancelled) = reconcile(vec![
+            attempt("slow_fails", 1, AttemptCompletion::Exit { code: 23 }),
+            attempt("slow_fails", 2, AttemptCompletion::Exit { code: 23 }),
+            attempt("other_fails", 1, AttemptCompletion::Exit { code: 23 }),
+            attempt(
+                "over_budget",
+                1,
+                AttemptCompletion::CpuTimeout {
+                    cpu_budget_usec: 10_000,
+                    observed_cpu_usec: 12_345,
+                },
+            ),
+            attempt("over_budget", 2, AttemptCompletion::Signal { signal: 15 }),
+        ])
+        .unwrap();
+        assert_eq!(report.attempts.len(), 9);
+        assert_eq!(
+            cancelled
+                .iter()
+                .map(|identity| (identity.test.as_str(), identity.attempt))
+                .collect::<Vec<_>>(),
+            [
+                ("other_fails", 1),
+                ("over_budget", 1),
+                ("over_budget", 2),
+                ("slow_fails", 1),
+                ("slow_fails", 2),
+            ]
+        );
+
+        // Schema 5 keeps exactly the terminal rows: the failure keeps its
+        // three attempts and no cancelled test gains a verdict.
+        let rows = apply_skip_markers(parsed.results.clone(), &[]).unwrap();
+        let rows = apply_cancelled_attempts(rows, &cancelled, Some(&sample_binary_map())).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.id.as_str(), row.passed, row.attempts))
+                .collect::<Vec<_>>(),
+            [("suite$fails_fast", false, 3), ("suite$slow_pass", true, 1)]
+        );
+
+        // Everything the typed stream doesn't vouch for still refuses by
+        // name, so this admits a cancel and nothing else.
+        let refusals: Vec<(&str, Vec<AttemptRecord>)> = vec![
+            (
+                "a success exit would have ended the test",
+                vec![attempt(
+                    "slow_fails",
+                    1,
+                    AttemptCompletion::Exit { code: 0 },
+                )],
+            ),
+            (
+                "a success after a failure is a lost terminal too",
+                vec![
+                    attempt("slow_fails", 1, AttemptCompletion::Exit { code: 23 }),
+                    attempt("slow_fails", 2, AttemptCompletion::Exit { code: 0 }),
+                ],
+            ),
+            (
+                "attempt 1 is missing",
+                vec![attempt(
+                    "slow_fails",
+                    2,
+                    AttemptCompletion::Exit { code: 23 },
+                )],
+            ),
+            (
+                "a signal kill doesn't fill a gap",
+                vec![
+                    attempt("slow_fails", 1, AttemptCompletion::Exit { code: 23 }),
+                    attempt("slow_fails", 3, AttemptCompletion::Signal { signal: 15 }),
+                ],
+            ),
+            (
+                "an absurd attempt number isn't a sequence",
+                vec![attempt(
+                    "slow_fails",
+                    u64::MAX,
+                    AttemptCompletion::Exit { code: 23 },
+                )],
+            ),
+            (
+                "nextest never started this test",
+                vec![attempt(
+                    "never_started",
+                    1,
+                    AttemptCompletion::Exit { code: 23 },
+                )],
+            ),
+            (
+                "an ignored test ran no attempt",
+                vec![attempt("skipped", 1, AttemptCompletion::Exit { code: 23 })],
+            ),
+            (
+                "the terminal test has its verdict already",
+                vec![attempt(
+                    "fails_fast",
+                    4,
+                    AttemptCompletion::Exit { code: 23 },
+                )],
+            ),
+            (
+                "a CPU budget hit past a terminal refuses as well",
+                vec![attempt(
+                    "slow_pass",
+                    2,
+                    AttemptCompletion::CpuTimeout {
+                        cpu_budget_usec: 10_000,
+                        observed_cpu_usec: 12_345,
+                    },
+                )],
+            ),
+        ];
+        for (reason, extra) in refusals {
+            let planted = extra
+                .iter()
+                .map(|record| record.identity.test.clone())
+                .collect::<Vec<_>>();
+            let error = reconcile(extra).unwrap_err();
+            assert!(
+                error.contains("unexpected=") && planted.iter().any(|test| error.contains(test)),
+                "{reason}: {error}"
+            );
+        }
     }
 
     #[test]
