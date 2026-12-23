@@ -1042,59 +1042,29 @@ impl Drop for PrivateTmpName {
     }
 }
 
-fn assert_recordings_equal_while_host_mountinfo_stable(
+/// Record twice and require the same guest mountinfo outside the device
+/// column, returning the first recording. The caller runs inside a private
+/// mount namespace, so this compares the two recordings directly: it takes
+/// no host mount table around them and it does not retry. Host churn can't
+/// explain a difference here; only host administration on a shown row
+/// during the pair could, as the case's own comment names.
+fn assert_independent_recordings_equal(
     mut record: impl FnMut(&str) -> Vec<u8>,
     label: &str,
 ) -> Vec<u8> {
-    for attempt in 1..=3 {
-        let before_first = fs::read("/proc/self/mountinfo").expect("read host mountinfo");
-        let first = record("first independent mountinfo recording");
-        let after_first = fs::read("/proc/self/mountinfo").expect("read host mountinfo");
-        let before_second = fs::read("/proc/self/mountinfo").expect("read host mountinfo");
-        let second = record("second independent mountinfo recording");
-        let after_second = fs::read("/proc/self/mountinfo").expect("read host mountinfo");
-        if before_first == after_first
-            && after_first == before_second
-            && before_second == after_second
-        {
-            let first_without_devices = mountinfo_without_device_column(&first)
-                .unwrap_or_else(|error| panic!("{label}: first recording: {error}"));
-            let second_without_devices = mountinfo_without_device_column(&second)
-                .unwrap_or_else(|error| panic!("{label}: second recording: {error}"));
-            assert_eq!(
-                first_without_devices,
-                second_without_devices,
-                "{label}: recording output differed outside mountinfo's device column while the host mount table was stable; {}",
-                first_mountinfo_row_difference(&first_without_devices, &second_without_devices)
-            );
-            return first;
-        }
-        let host_change = [
-            ("before first", &before_first, "after first", &after_first),
-            ("after first", &after_first, "before second", &before_second),
-            (
-                "before second",
-                &before_second,
-                "after second",
-                &after_second,
-            ),
-        ]
-        .into_iter()
-        .find(|(_, left, _, right)| left != right)
-        .map(|(left_label, left, right_label, right)| {
-            format!(
-                "{left_label} versus {right_label}: {}",
-                first_mountinfo_row_difference(left, right)
-            )
-        });
-        if attempt == 3 {
-            panic!(
-                "{label}: host /proc/self/mountinfo changed around all three recording pairs; last observed change: {}",
-                host_change.as_deref().unwrap_or("unavailable")
-            );
-        }
-    }
-    unreachable!()
+    let first = record("first independent mountinfo recording");
+    let second = record("second independent mountinfo recording");
+    let first_without_devices = mountinfo_without_device_column(&first)
+        .unwrap_or_else(|error| panic!("{label}: first recording: {error}"));
+    let second_without_devices = mountinfo_without_device_column(&second)
+        .unwrap_or_else(|error| panic!("{label}: second recording: {error}"));
+    assert_eq!(
+        first_without_devices,
+        second_without_devices,
+        "{label}: recording output differed outside mountinfo's device column; {}",
+        first_mountinfo_row_difference(&first_without_devices, &second_without_devices)
+    );
+    first
 }
 
 fn mountinfo_without_device_column(contents: &[u8]) -> Result<Vec<u8>, &'static str> {
@@ -2634,7 +2604,90 @@ fn record_mount_namespace_fdinfo_replays_the_observed_unlisted_identity() {
 
 #[test]
 fn independent_mountinfo_recordings_are_canonical() {
+    const INNER: &str = "HERMIT_MOUNTINFO_RECORDINGS_INNER";
+    if std::env::var_os(INNER).is_none() {
+        // Both recordings run inside one mount namespace of this test's own,
+        // made recursively private before either starts. The container mount
+        // table already hides every host mount outside the mounts Hermit
+        // installed, the base mountpoints and their ancestors, so an
+        // unrelated host mount couldn't reach the guest; what a hot host
+        // could still do between two recordings is unmount a shown row's
+        // path and mount something else there. Private propagation stops
+        // host mounts, unmounts and per-mount flag changes from reaching
+        // this table. What it can't stop is what the kernel shares rather
+        // than propagates: detaching a mount whose dentry the host removes
+        // or renames over, renaming an ancestor directory, and remounting
+        // a shown row's superblock. Each needs host administration on a
+        // shown row during the pair, not hot-host churn. The test used to
+        // read the host's whole mountinfo around each pair instead and
+        // retry three times, which failed it for a credential tmpfs the guest never sees.
+        //
+        // There's no PID namespace and no fresh procfs here. The host's
+        // /proc/self/mountinfo already describes the caller's namespace, and
+        // a fresh procfs would need a host that admits one.
+        // The lock belongs here as well as inside. It's process-local, so
+        // without this a plain multi-threaded run of the binary would put
+        // these recordings beside other cases' Hermit executions.
+        let _guard = hermit_record_lock();
+        let mut command = ReverieCommand::new(std::env::current_exe().expect("find test binary"));
+        command
+            .args([
+                "--exact",
+                "independent_mountinfo_recordings_are_canonical",
+                "--nocapture",
+            ])
+            .env(INNER, "1")
+            .map_root()
+            .unshare(Namespace::MOUNT)
+            .mount(Mount::new("/").rprivate());
+        let output = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build namespace test runtime")
+            .block_on(command.output())
+            .expect("launch mountinfo recordings namespace");
+        assert_eq!(
+            output.status,
+            reverie::process::ExitStatus::Exited(0),
+            "independent mountinfo recordings failed in their private mount namespace:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // Libtest exits 0 when an exact filter matches nothing, so the
+        // status alone doesn't prove the inner case ran. The inner half
+        // prints this marker only after its assertions.
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|line| line == "ran: independent_mountinfo_recordings_are_canonical"),
+            "the inner mountinfo case didn't run:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
     let _guard = hermit_record_lock();
+    // The namespace really is private, rather than a slave of the host's
+    // that host mounts would keep reaching: no row carries a propagation
+    // tag. Without this the comparison below could pass on a quiet host
+    // while the isolation it relies on wasn't there.
+    let table = fs::read_to_string("/proc/self/mountinfo").expect("read own mountinfo");
+    let tagged: Vec<&str> = table
+        .lines()
+        .filter(|line| {
+            line.split(" - ")
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .any(|field| field.starts_with("master:") || field.starts_with("shared:"))
+        })
+        .collect();
+    assert!(
+        tagged.is_empty(),
+        "this test's mounts carry propagation tags, so host mounts can reach them:\n{}",
+        tagged.join("\n")
+    );
 
     // Every host TMPDIR a recording used, by name: none may reach the guest.
     let host_tmpdir_names = std::cell::RefCell::new(Vec::new());
@@ -2655,10 +2708,8 @@ fn independent_mountinfo_recordings_are_canonical() {
         command_output(command, label).stdout
     };
 
-    let first = assert_recordings_equal_while_host_mountinfo_stable(
-        record_once,
-        "independent mountinfo recordings",
-    );
+    let first =
+        assert_independent_recordings_equal(record_once, "independent mountinfo recordings");
     let text = std::str::from_utf8(&first).expect("mountinfo should be UTF-8");
     assert!(text.contains("/tmpvol/.hermit/etc/group"));
     // The host TMPDIR holding the recording's staged /etc reaches the guest by
@@ -2675,6 +2726,8 @@ fn independent_mountinfo_recordings_are_canonical() {
         "a staged /etc's host directory reached the guest's mountinfo:\n{text}"
     );
     assert!(!text.contains("/.tmp"));
+    // On a line of its own, after libtest's `test <name> ... `.
+    println!("\nran: independent_mountinfo_recordings_are_canonical");
 }
 
 #[test]
