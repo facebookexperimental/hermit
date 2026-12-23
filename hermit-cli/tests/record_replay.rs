@@ -7679,6 +7679,53 @@ fn replay_output_policies_keep_writes_inside_the_disposable_root() {
     );
 }
 
+/// A guest that holds a regular file open while 300 short-lived
+/// children inherit that descriptor, open the same file again, and
+/// exit without closing either descriptor, then reads through its
+/// original descriptor and prints `survived held`. It is a small C
+/// program rather than an interpreter script because recording
+/// stores the full contents of every file-backed mapping, so an
+/// interpreter boot put a 233 MB main-process stream beside the
+/// descriptor accounting this guest exists to exercise; the fork
+/// loop itself records almost nothing, since clone and wait4 are
+/// not subscribed and each child's open goes to that child's own
+/// stream.
+const PLACEHOLDER_PINS_SOURCE: &str = r#"
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int main(void) {
+  int held = open("held.txt", O_RDWR | O_CREAT, 0600);
+  if (held < 0 || write(held, "held", 4) != 4) {
+    return 1;
+  }
+  for (int i = 0; i < 300; i++) {
+    pid_t pid = fork();
+    if (pid < 0) {
+      return 3;
+    }
+    if (pid == 0) {
+      int extra = open("held.txt", O_RDONLY);
+      _exit(extra < 0 ? 2 : 0);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 0) {
+      return 3;
+    }
+  }
+  char bytes[4];
+  if (lseek(held, 0, SEEK_SET) != 0 || read(held, bytes, 4) != 4) {
+    return 1;
+  }
+  printf("survived %.4s\n", bytes);
+  return 0;
+}
+"#;
+
 /// Placeholder pins die with their thread groups (6805 round 3):
 /// under a 256-descriptor soft limit, a guest that spawns more
 /// short-lived processes than that — each inheriting the parent's
@@ -7689,28 +7736,20 @@ fn replay_output_policies_keep_writes_inside_the_disposable_root() {
 #[test]
 fn replay_releases_placeholder_pins_when_processes_exit() {
     let _guard = hermit_record_lock();
+    let build = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let source = build.path().join("placeholder_pins.c");
+    fs::write(&source, PLACEHOLDER_PINS_SOURCE).expect("write the guest's source");
+    let guest = build.path().join("placeholder_pins");
+    let compilation = Command::new("cc")
+        .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&guest)
+        .output()
+        .expect("compile the placeholder-pins guest");
+    assert!(compilation.status.success(), "{compilation:?}");
     let data_dir = tempfile::tempdir().expect("failed to create recording directory");
     let work = tempfile::tempdir().expect("failed to create guest working directory");
-    // Explicit line strings: a Rust backslash-newline continuation
-    // would strip the Python indentation it is meant to preserve.
-    let script = concat!(
-        "import os, sys\n",
-        "held = os.open('held.txt', os.O_RDWR | os.O_CREAT, 0o600)\n",
-        "os.write(held, b'held')\n",
-        "for i in range(300):\n",
-        "    pid = os.fork()\n",
-        "    if pid == 0:\n",
-        "        try:\n",
-        "            extra = os.open('held.txt', os.O_RDONLY)\n",
-        "        except OSError:\n",
-        "            os._exit(2)\n",
-        "        os._exit(0)\n",
-        "    status = os.waitpid(pid, 0)[1]\n",
-        "    if os.waitstatus_to_exitcode(status) != 0:\n",
-        "        sys.exit(3)\n",
-        "os.lseek(held, 0, 0)\n",
-        "print('survived', os.read(held, 4).decode(), flush=True)\n",
-    );
     let run = |subcommand: &[&str], what: &str| {
         let mut command = Command::new("timeout");
         command
@@ -7722,7 +7761,7 @@ fn replay_releases_placeholder_pins_when_processes_exit() {
             .arg(data_dir.path())
             .current_dir(work.path());
         if subcommand[0] == "record" {
-            command.args(["--", "python3", "-c", script]);
+            command.arg("--").arg(&guest);
         }
         command_output(command, what)
     };
