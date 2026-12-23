@@ -549,7 +549,7 @@ fn preemption_replay_preserves_equal_rcb_software_callback_boundaries() {
         }
         command
             .arg(format!("--record-preemptions-to={}", record.display()))
-            // This test asserts an empty Hermit stderr; a `--pinned-cpu`
+            // This test asserts Hermit stderr exactly; a `--pinned-cpu`
             // notice (another run holds the CPU) is placement, not what it
             // checks.
             .arg("--pinned-cpu-notice=off")
@@ -561,7 +561,13 @@ fn preemption_replay_preserves_equal_rcb_software_callback_boundaries() {
         let output = hermit_binary::hermit_output_attempts(&rendered, 1, &mut command);
         assert_success(&output, &rendered);
         assert_eq!(output.stdout, b"CLOCK_OK\n");
-        assert!(output.stderr.is_empty(), "{output:?}");
+        // The read-only /proc warning is host placement, like the
+        // pinned-CPU notice above: this guest never writes procfs.
+        assert!(
+            output.stderr.is_empty()
+                || output.stderr == hermit::proc_mount::READONLY_WARNING.as_bytes(),
+            "{output:?}"
+        );
         output
     };
     let recorded = run(&recorded_path, None);
