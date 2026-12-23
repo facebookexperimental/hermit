@@ -245,6 +245,7 @@ LINT_CHECK_TARGETS := \
     lint-check-assert-test-dependencies \
     lint-check-image-provenance \
     lint-check-retry-fetch \
+    lint-check-podman-graph-root \
     lint-check-apt-install-cached \
     lint-check-build-tools-opt-in \
     lint-check-pinned-root-cache \
@@ -379,6 +380,9 @@ lint-check-image-provenance:
 
 lint-check-retry-fetch:
 	./ci/hermetic/tests/test-retry-fetch.sh
+
+lint-check-podman-graph-root:
+	./ci/hermetic/tests/test-podman-graph-root.sh
 
 lint-check-apt-install-cached:
 	./ci/apt-install-cached-test.sh
