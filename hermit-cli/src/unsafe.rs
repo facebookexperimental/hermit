@@ -37,6 +37,17 @@ pub(crate) fn lgetxattr(path: &CStr, name: &CStr, buffer: &mut [u8]) -> std::io:
     answer_size(unsafe { libc::lgetxattr(path.as_ptr(), name.as_ptr(), buffer.cast(), size) })
 }
 
+/// `lremovexattr(2)`: removes the extended attribute `name` of the entry at
+/// `path`, never following a symlink. An attribute the entry doesn't carry
+/// answers `ENODATA`, which the caller decides about.
+pub(crate) fn lremovexattr(path: &CStr, name: &CStr) -> std::io::Result<()> {
+    // SAFETY: both strings are NUL-terminated and the call only reads them.
+    if unsafe { libc::lremovexattr(path.as_ptr(), name.as_ptr()) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// The pointer a size-probing call takes: null for an empty buffer, as a
 /// call that only asks for the size has always been made.
 fn buffer_ptr(buffer: &mut [u8]) -> *mut u8 {

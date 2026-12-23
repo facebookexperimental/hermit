@@ -615,7 +615,13 @@ fn stderr_of(output: &Output) -> String {
 /// The single materialized rootfs under a per-test XDG cache. Local images'
 /// trees live in their own cache directory, `oci-rootfs-local`.
 fn find_rootfs(cache: &Path) -> PathBuf {
-    let base = cache.join("hermit").join("oci-rootfs-local");
+    find_rootfs_in(cache, "oci-rootfs-local")
+}
+
+/// The single materialized rootfs in one cache directory (`oci-rootfs-local`
+/// for local images, `oci-rootfs-store` for store images).
+fn find_rootfs_in(cache: &Path, directory: &str) -> PathBuf {
+    let base = cache.join("hermit").join(directory);
     let mut rootfs_dirs: Vec<PathBuf> = std::fs::read_dir(&base)
         .unwrap_or_else(|e| panic!("cache base {} unreadable: {e}", base.display()))
         .filter_map(|entry| entry.ok().map(|e| e.path().join("rootfs")))
@@ -1620,11 +1626,26 @@ fn malformed_local_images_are_refused_by_name() {
 
 /// A scripted `podman` that records argv and serves one store image, so the
 /// store path is regression-tested without a real podman or network.
+#[derive(Clone)]
 struct FakePodman {
     bin_dir: PathBuf,
     log: PathBuf,
     graph_root: PathBuf,
     layer: PathBuf,
+    /// The `GraphDriver` JSON `image inspect` answers with. One layer by
+    /// default; [`FakePodman::serve_layers`] points it at several.
+    graph_driver: String,
+    /// The image config `image inspect` answers with.
+    config: String,
+    /// Where it's set, `unshare` refuses with this on stderr, as a
+    /// podman that can't enter a user namespace does.
+    unshare_failure: Option<String>,
+    /// A barrier directory for the concurrent case, with this run's name
+    /// in it. The `unshare` arm records every call this run makes there,
+    /// and the run named `first` holds its first call open until the
+    /// test writes `release`, so the other run is known to arrive while
+    /// the first is inside the tree rather than hoped to.
+    barrier: Option<(PathBuf, String)>,
 }
 
 fn write_fake_podman(tmp: &Path) -> FakePodman {
@@ -1650,8 +1671,22 @@ case "$1" in
     printf '%s\n' "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     ;;
   unshare)
+    if [ -n "${FAKE_PODMAN_UNSHARE_FAILURE:-}" ]; then
+      echo "$FAKE_PODMAN_UNSHARE_FAILURE" >&2
+      exit 42
+    fi
+    if [ -n "${FAKE_PODMAN_BARRIER:-}" ]; then
+      printf '%s\n' "$*" >> "$FAKE_PODMAN_BARRIER/$FAKE_PODMAN_LABEL.unshare"
+      if [ "$FAKE_PODMAN_LABEL" = first ] && [ ! -e "$FAKE_PODMAN_BARRIER/first-held" ]; then
+        : > "$FAKE_PODMAN_BARRIER/first-held"
+        while [ ! -e "$FAKE_PODMAN_BARRIER/release" ]; do sleep 0.01; done
+      fi
+    fi
     shift
-    exec "$@"
+    # A real user namespace, as `podman unshare` gives: layer entries the
+    # plain invoking user cannot read (mode 0111 directories, mapped
+    # sub-UID owners) are readable here and nowhere else.
+    exec unshare -Urm -- "$@"
     ;;
   image)
     case "$*" in
@@ -1665,7 +1700,7 @@ case "$1" in
         printf '%s' "$FAKE_PODMAN_CONFIG"
         ;;
       *GraphDriver*)
-        printf '{"Name":"overlay","Data":{"UpperDir":"%s"}}' "$FAKE_PODMAN_LAYER"
+        printf '%s' "$FAKE_PODMAN_GRAPHDRIVER"
         ;;
       *)
         echo "unexpected podman args: $*" >&2
@@ -1682,15 +1717,42 @@ esac
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let graph_driver = serde_json::json!({
+        "Name": "overlay",
+        "Data": {"UpperDir": layer},
+    })
+    .to_string();
     FakePodman {
         bin_dir,
         log: tmp.join("podman.log"),
         graph_root: tmp.join("graphroot"),
         layer,
+        graph_driver,
+        config: r#"{"Env":["TEST_ENV=from-image","STORE_ENV=from-store","PATH=/bin"],"WorkingDir":"/opt/appdir","Cmd":["/bin/guest"],"Entrypoint":null}"#
+            .to_string(),
+        unshare_failure: None,
+        barrier: None,
     }
 }
 
 impl FakePodman {
+    /// Serve `layers` (base first) as the image's overlay diffs, in the
+    /// shape podman reports them: the topmost layer as `UpperDir` and the
+    /// rest colon-joined, topmost first, as `LowerDir`.
+    fn serve_layers(&mut self, layers: &[PathBuf]) {
+        let (upper, lower) = layers.split_last().expect("at least one layer");
+        let lower: Vec<String> = lower
+            .iter()
+            .rev()
+            .map(|layer| layer.display().to_string())
+            .collect();
+        self.graph_driver = serde_json::json!({
+            "Name": "overlay",
+            "Data": {"UpperDir": upper, "LowerDir": lower.join(":")},
+        })
+        .to_string();
+    }
+
     fn command(&self, cache: &Path, args: &[String]) -> Output {
         let fake_path = format!(
             "{}:{}",
@@ -1704,13 +1766,39 @@ impl FakePodman {
             .env("PATH", fake_path)
             .env("FAKE_PODMAN_LOG", &self.log)
             .env("FAKE_PODMAN_GRAPHROOT", &self.graph_root)
-            .env("FAKE_PODMAN_LAYER", &self.layer)
-            .env(
-                "FAKE_PODMAN_CONFIG",
-                r#"{"Env":["TEST_ENV=from-image","STORE_ENV=from-store","PATH=/bin"],"WorkingDir":"/opt/appdir","Cmd":["/bin/guest"],"Entrypoint":null}"#,
-            )
+            .env("FAKE_PODMAN_GRAPHDRIVER", &self.graph_driver)
+            .env("FAKE_PODMAN_CONFIG", &self.config)
             .stdin(std::process::Stdio::null());
+        match &self.unshare_failure {
+            Some(failure) => command.env("FAKE_PODMAN_UNSHARE_FAILURE", failure),
+            None => command.env_remove("FAKE_PODMAN_UNSHARE_FAILURE"),
+        };
+        match &self.barrier {
+            Some((dir, label)) => command
+                .env("FAKE_PODMAN_BARRIER", dir)
+                .env("FAKE_PODMAN_LABEL", label),
+            None => command
+                .env_remove("FAKE_PODMAN_BARRIER")
+                .env_remove("FAKE_PODMAN_LABEL"),
+        };
         hermit_test::hermit_output("hermit fake-podman run", &mut command)
+    }
+
+    /// Run the image's guest under `--strict`, with `guest_args` after
+    /// its name.
+    fn run_guest(&self, cache: &Path, guest_args: &[&str]) -> Output {
+        let mut args: Vec<String> = [
+            "run",
+            "--image=store-test:latest",
+            "--strict",
+            "--",
+            "/bin/guest",
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+        args.extend(guest_args.iter().map(|arg| arg.to_string()));
+        self.command(cache, &args)
     }
 
     fn recorded(&self) -> String {
@@ -1747,12 +1835,817 @@ fn store_reference_still_materializes_via_podman_store() {
         "info --format",
         "pull --policy=never store-test:latest",
         "image inspect",
-        "unshare cp -a",
+        "__hermit-apply-overlay-layer",
     ] {
         assert!(
             recorded.contains(needle),
             "fake podman must record {needle:?}\nrecorded:\n{recorded}"
         );
+    }
+}
+
+/// One overlayfs whiteout on disk: a character device 0:0, mode 0000,
+/// carrying the deleted entry's own name. Only a user namespace may create
+/// one unprivileged, which is also where podman created the real thing.
+fn write_whiteout(path: &Path) {
+    let output = Command::new("unshare")
+        .args(["-Urm", "--", "mknod", "-m", "0000"])
+        .arg(path)
+        .args(["c", "0", "0"])
+        .output()
+        .expect("run unshare to create a whiteout node");
+    assert!(
+        output.status.success(),
+        "creating whiteout {} failed: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn write_fifo(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let path_c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: the string is NUL-terminated and outlives the call.
+    let rc = unsafe { libc::mkfifo(path_c.as_ptr(), 0o644) };
+    assert_eq!(
+        rc,
+        0,
+        "mkfifo {}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+}
+
+/// Where the store cache's readiness marker lives for the one tree in
+/// `cache`, so a case can show a failure wrote none.
+fn store_ready_marker(cache: &Path) -> PathBuf {
+    find_rootfs_in(cache, "oci-rootfs-store")
+        .parent()
+        .unwrap()
+        .join(".hermit-oci-ready")
+}
+
+fn set_xattr(path: &Path, name: &str, value: &[u8]) {
+    use std::os::unix::ffi::OsStrExt;
+    let path_c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    let name_c = std::ffi::CString::new(name).unwrap();
+    // SAFETY: both strings are NUL-terminated and the value outlives the call.
+    let rc = unsafe {
+        libc::lsetxattr(
+            path_c.as_ptr(),
+            name_c.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    };
+    assert_eq!(
+        rc,
+        0,
+        "lsetxattr {} {name}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+}
+
+fn xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    let path_c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    let name_c = std::ffi::CString::new(name).unwrap();
+    let mut buffer = vec![0u8; 64];
+    // SAFETY: both strings are NUL-terminated and the buffer is writable.
+    let rc = unsafe {
+        libc::lgetxattr(
+            path_c.as_ptr(),
+            name_c.as_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+        )
+    };
+    (rc >= 0).then(|| {
+        buffer.truncate(rc as usize);
+        buffer
+    })
+}
+
+/// The store path honours what overlay storage actually writes, which
+/// isn't what a tar layer writes. A deletion is a same-name character
+/// device 0:0 rather than a `.wh.` marker, and an opaque directory
+/// carries `user.overlay.opaque=y`, so a materializer looking only for
+/// marker names resurrects deleted files — loudly when a later layer
+/// re-adds the path and meets the device node, quietly otherwise.
+///
+/// The layers here are the diffs a real isolated podman store writes
+/// for an equivalent archive, rebuilt by hand so the test needs no
+/// podman. They also cover the neighbouring merge rules a plain
+/// `cp -a` gets wrong. The copy settles nothing at its destination: it
+/// writes a regular file through a symlink standing there, absolute
+/// ones included, blocks forever on a FIFO, and refuses a dangling
+/// symlink, so a lower layer could choose a host path and a later
+/// layer its new contents. Those payload shapes are planted here,
+/// beside a directory the invoking user
+/// can't read, file/directory changes, hardlinks in both directions,
+/// an opaque attribute that isn't `y`, a tar opaque marker, and
+/// overlay bookkeeping on a file.
+#[test]
+fn store_layers_honour_overlay_whiteouts_and_opaque_directories() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut fake = write_fake_podman(tmp.path());
+    let base = fake.layer.clone();
+    let write = |path: PathBuf, bytes: &[u8]| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+    };
+
+    // A host file outside the cache entirely. A lower-layer symlink
+    // points at it and the upper layer puts a regular file at that
+    // name, so an unsettled copy overwrites it.
+    let sentinel = tmp.path().join("host-sentinel.txt");
+    std::fs::write(&sentinel, b"host\n").unwrap();
+
+    // Layer 1: everything the next layer deletes, hides or replaces.
+    write(base.join("data/helper.deb"), b"v1\n");
+    write(base.join("keep.txt"), b"keep\n");
+    write(base.join("gone.txt"), b"gone\n");
+    write(base.join("legacy.txt"), b"legacy\n");
+    std::os::unix::fs::symlink("keep.txt", base.join("link.txt")).unwrap();
+    std::fs::hard_link(base.join("keep.txt"), base.join("hard.txt")).unwrap();
+    write(base.join("d/old.txt"), b"old\n");
+    write(base.join("d/sub/x"), b"x\n");
+    write(base.join("secret/gone2.txt"), b"g2\n");
+    write(base.join("f2d"), b"file\n");
+    write(base.join("d2f/x"), b"x\n");
+    // The destinations a plain copy mishandles: a live symlink to an
+    // in-tree victim, an absolute one to the host sentinel, a dangling
+    // one, and a FIFO, with a regular file going the other way.
+    write(base.join("victim.txt"), b"victim\n");
+    std::os::unix::fs::symlink("victim.txt", base.join("s2f")).unwrap();
+    std::os::unix::fs::symlink(&sentinel, base.join("escape.txt")).unwrap();
+    std::os::unix::fs::symlink("no-such-target", base.join("dangling.txt")).unwrap();
+    write_fifo(&base.join("fifo2f"));
+    write(base.join("f2fifo"), b"file\n");
+    // A tar marker's own name as a symlink to the sentinel. Sequential
+    // layers can't actually leave that name standing for the upper
+    // marker to meet, because this layer's marker is itself classified
+    // as a whiteout and taken off after its copy, so what's pinned
+    // here is the deletion. The production rule settles marker names
+    // anyway, since a partial tree or a concurrent run can leave one
+    // standing and a copy writes through it exactly as through a file's
+    // destination.
+    write(base.join("marked.txt"), b"marked\n");
+    std::os::unix::fs::symlink(&sentinel, base.join(".wh.marked.txt")).unwrap();
+    // Opaque in name only, a tar opaque marker's directory, and
+    // hardlinks both ways round.
+    write(base.join("n/keep-n.txt"), b"keep-n\n");
+    write(base.join("m/old-m.txt"), b"old-m\n");
+    write(base.join("hl-a"), b"a-old\n");
+    write(base.join("hl-b"), b"b-old\n");
+    write(base.join("pair-a"), b"pair\n");
+    std::fs::hard_link(base.join("pair-a"), base.join("pair-b")).unwrap();
+
+    // Layer 2: the whiteouts, the opaque directory and the type changes.
+    let upper = tmp.path().join("store-layer-2");
+    for rel in [
+        "gone.txt",
+        "link.txt",
+        "hard.txt",
+        "data/helper.deb",
+        "secret/gone2.txt",
+    ] {
+        let path = upper.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write_whiteout(&path);
+    }
+    // A store diff shouldn't carry tar markers, but one that does must
+    // still mean what it meant before.
+    write(upper.join(".wh.legacy.txt"), b"");
+    write(upper.join(".wh.marked.txt"), b"pwned-marker\n");
+    write(upper.join("d/new.txt"), b"new\n");
+    set_xattr(&upper.join("d"), "user.overlay.opaque", b"y");
+    write(upper.join("f2d/y"), b"y\n");
+    write(upper.join("d2f"), b"now-file\n");
+    write(upper.join("s2f"), b"s2f-upper\n");
+    write(upper.join("escape.txt"), b"escape-upper\n");
+    write(upper.join("dangling.txt"), b"dangling-upper\n");
+    write(upper.join("fifo2f"), b"fifo2f-upper\n");
+    write_fifo(&upper.join("f2fifo"));
+    // Exactly "y" hides the lower contents, and this isn't it, so
+    // podman's own merged view keeps keep-n.txt and Hermit must too.
+    write(upper.join("n/new-n.txt"), b"new-n\n");
+    set_xattr(&upper.join("n"), "user.overlay.opaque", b"n");
+    write(upper.join("m/.wh..wh..opq"), b"");
+    write(upper.join("m/new-m.txt"), b"new-m\n");
+    write(upper.join("hl-a"), b"hl-upper\n");
+    std::fs::hard_link(upper.join("hl-a"), upper.join("hl-b")).unwrap();
+    std::os::unix::fs::symlink("victim.txt", upper.join("pair-a")).unwrap();
+    // Bookkeeping a file can carry, as a container's upper layer writes
+    // it and as storage keeps a planted one.
+    write(upper.join("origin.txt"), b"origin\n");
+    set_xattr(&upper.join("origin.txt"), "user.overlay.origin", b"fh=1");
+    set_xattr(&upper.join("origin.txt"), "user.overlay.impure", b"y");
+    // The invoking user can't list this directory, so only a scan inside
+    // the user namespace finds the whiteout in it.
+    std::fs::set_permissions(upper.join("secret"), std::fs::Permissions::from_mode(0o111)).unwrap();
+
+    // Layer 3: the deleted file comes back with new contents. This is
+    // the run that used to die in `cp` before the guest started.
+    let top = tmp.path().join("store-layer-3");
+    write(top.join("data/helper.deb"), b"v3\n");
+    fake.serve_layers(&[base, upper, top]);
+
+    let cache = tmp.path().join("cache");
+    let output = fake.command(
+        &cache,
+        &[
+            "run".to_string(),
+            "--image=store-test:latest".to_string(),
+            "--strict".to_string(),
+            "--".to_string(),
+            "/bin/guest".to_string(),
+            "read:/data/helper.deb".to_string(),
+            "read:/d/new.txt".to_string(),
+            "read:/gone.txt".to_string(),
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "store run failed\nstdout:\n{}\nstderr:\n{}",
+        stdout_of(&output),
+        stderr_of(&output)
+    );
+    let stdout = stdout_of(&output);
+    assert!(stdout.contains("FILE /data/helper.deb=v3\n"), "{stdout}");
+    assert!(stdout.contains("FILE /d/new.txt=new\n"), "{stdout}");
+    assert!(stdout.contains("FILE /gone.txt=ERR2"), "{stdout}");
+
+    let rootfs = find_rootfs_in(&cache, "oci-rootfs-store");
+    let absent = |rel: &str| {
+        assert!(
+            std::fs::symlink_metadata(rootfs.join(rel)).is_err(),
+            "{rel} must not survive materialization"
+        );
+    };
+    // Deleted file, symlink and hardlink alike; the unreadable
+    // directory's whiteout counts too.
+    for rel in [
+        "gone.txt",
+        "link.txt",
+        "hard.txt",
+        "legacy.txt",
+        "secret/gone2.txt",
+        "d/old.txt",
+        "d/sub",
+        "d2f/x",
+    ] {
+        absent(rel);
+    }
+    // Deleting a hardlink removes that name, not the file.
+    assert_eq!(std::fs::read(rootfs.join("keep.txt")).unwrap(), b"keep\n");
+    assert_eq!(
+        std::fs::metadata(rootfs.join("keep.txt")).unwrap().nlink(),
+        1,
+        "the surviving hardlink name stands alone"
+    );
+    assert_eq!(std::fs::read(rootfs.join("d/new.txt")).unwrap(), b"new\n");
+    assert_eq!(
+        xattr(&rootfs.join("d"), "user.overlay.opaque"),
+        None,
+        "overlay bookkeeping isn't part of the guest's filesystem"
+    );
+    assert_eq!(std::fs::read(rootfs.join("f2d/y")).unwrap(), b"y\n");
+    assert_eq!(std::fs::read(rootfs.join("d2f")).unwrap(), b"now-file\n");
+
+    use std::os::unix::fs::FileTypeExt;
+    // The assertion that can't pass by accident: nothing reached the
+    // host file the lower layer's symlink pointed at.
+    assert_eq!(
+        std::fs::read(&sentinel).unwrap(),
+        b"host\n",
+        "the merge must not write through a symlink to a host path"
+    );
+    // Each planted destination became the upper layer's entry whole,
+    // and the symlink's victim kept its own contents.
+    for (rel, contents) in [
+        ("s2f", &b"s2f-upper\n"[..]),
+        ("escape.txt", b"escape-upper\n"),
+        ("dangling.txt", b"dangling-upper\n"),
+        ("fifo2f", b"fifo2f-upper\n"),
+        ("victim.txt", b"victim\n"),
+    ] {
+        let meta = std::fs::symlink_metadata(rootfs.join(rel)).unwrap();
+        assert!(
+            meta.is_file() && !meta.file_type().is_symlink(),
+            "{rel} must be the upper layer's regular file, not {meta:?}"
+        );
+        assert_eq!(std::fs::read(rootfs.join(rel)).unwrap(), contents, "{rel}");
+    }
+    assert!(
+        std::fs::symlink_metadata(rootfs.join("f2fifo"))
+            .unwrap()
+            .file_type()
+            .is_fifo(),
+        "a file the upper layer replaces with a FIFO becomes one"
+    );
+    // The marker deleted its target and left nothing of itself.
+    absent("marked.txt");
+    absent(".wh.marked.txt");
+    // Opaque is a value: "n" keeps the lower contents, the tar marker
+    // hides them, and neither spelling survives into the guest's tree.
+    assert_eq!(
+        std::fs::read(rootfs.join("n/keep-n.txt")).unwrap(),
+        b"keep-n\n"
+    );
+    assert_eq!(
+        std::fs::read(rootfs.join("n/new-n.txt")).unwrap(),
+        b"new-n\n"
+    );
+    assert_eq!(xattr(&rootfs.join("n"), "user.overlay.opaque"), None);
+    absent("m/old-m.txt");
+    absent("m/.wh..wh..opq");
+    assert_eq!(
+        std::fs::read(rootfs.join("m/new-m.txt")).unwrap(),
+        b"new-m\n"
+    );
+    // A pair in the upper layer arrives as a pair, and replacing one
+    // name of a lower pair leaves the other name its own file.
+    let hl_a = std::fs::metadata(rootfs.join("hl-a")).unwrap();
+    let hl_b = std::fs::metadata(rootfs.join("hl-b")).unwrap();
+    assert_eq!(
+        (hl_a.ino(), hl_a.nlink()),
+        (hl_b.ino(), 2),
+        "the upper pair"
+    );
+    assert_eq!(std::fs::read(rootfs.join("hl-b")).unwrap(), b"hl-upper\n");
+    assert!(
+        std::fs::symlink_metadata(rootfs.join("pair-a"))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the replaced name is the upper layer's symlink"
+    );
+    let pair_b = std::fs::symlink_metadata(rootfs.join("pair-b")).unwrap();
+    assert!(
+        pair_b.is_file() && pair_b.nlink() == 1,
+        "the other name stays a regular file of its own: {pair_b:?}"
+    );
+    assert_eq!(std::fs::read(rootfs.join("pair-b")).unwrap(), b"pair\n");
+    // Bookkeeping comes off a file too, not only off directories.
+    assert_eq!(
+        std::fs::read(rootfs.join("origin.txt")).unwrap(),
+        b"origin\n"
+    );
+    for name in ["user.overlay.origin", "user.overlay.impure"] {
+        assert_eq!(
+            xattr(&rootfs.join("origin.txt"), name),
+            None,
+            "{name} isn't part of the guest's filesystem"
+        );
+    }
+}
+
+/// An opaque root hides the whole lower tree, which the scan has to see
+/// because it starts at the layer's own root rather than at its
+/// children. The upper layer here carries a runnable image of its own,
+/// since nothing below it survives.
+#[test]
+fn store_opaque_root_hides_the_lower_tree() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut fake = write_fake_podman(tmp.path());
+    let base = fake.layer.clone();
+    std::fs::write(base.join("lower-only.txt"), b"lower\n").unwrap();
+    std::fs::create_dir_all(base.join("lower-dir")).unwrap();
+    std::fs::write(base.join("lower-dir/x"), b"x\n").unwrap();
+
+    let upper = tmp.path().join("store-layer-2");
+    std::fs::create_dir_all(upper.join("bin")).unwrap();
+    std::fs::create_dir_all(upper.join("opt/appdir")).unwrap();
+    std::fs::copy(guest_binary(), upper.join("bin/guest")).unwrap();
+    std::fs::set_permissions(
+        upper.join("bin/guest"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::write(upper.join("upper.txt"), b"upper\n").unwrap();
+    set_xattr(&upper, "user.overlay.opaque", b"y");
+    fake.serve_layers(&[base, upper]);
+
+    let cache = tmp.path().join("cache");
+    let output = fake.run_guest(&cache, &["read:/upper.txt", "read:/lower-only.txt"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "store run failed\nstdout:\n{}\nstderr:\n{}",
+        stdout_of(&output),
+        stderr_of(&output)
+    );
+    let stdout = stdout_of(&output);
+    assert!(stdout.contains("FILE /upper.txt=upper\n"), "{stdout}");
+    assert!(stdout.contains("FILE /lower-only.txt=ERR2"), "{stdout}");
+    let rootfs = find_rootfs_in(&cache, "oci-rootfs-store");
+    for rel in ["lower-only.txt", "lower-dir"] {
+        assert!(
+            std::fs::symlink_metadata(rootfs.join(rel)).is_err(),
+            "{rel} must not survive an opaque root"
+        );
+    }
+    assert_eq!(
+        xattr(&rootfs, "user.overlay.opaque"),
+        None,
+        "the root's bookkeeping comes off too"
+    );
+}
+
+/// A store tree an interrupted run left unready doesn't poison its
+/// cache entry. The planted state is what that run leaves behind: a
+/// whiteout node the copy hadn't taken off again, a stale file the
+/// image doesn't name, a directory the plain invoking user can't list,
+/// and a stale symlink to a host file, with no readiness marker.
+/// Applying onto it either failed every retry at the node or kept the
+/// stale entries in the guest's tree.
+#[test]
+fn store_materialization_recovers_from_partial_tree() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let fake = write_fake_podman(tmp.path());
+    std::fs::write(fake.layer.join("data.txt"), b"data\n").unwrap();
+    let cache = tmp.path().join("cache");
+    let output = fake.run_guest(&cache, &["read:/data.txt"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the first run failed\nstdout:\n{}\nstderr:\n{}",
+        stdout_of(&output),
+        stderr_of(&output)
+    );
+
+    let sentinel = tmp.path().join("host-sentinel.txt");
+    std::fs::write(&sentinel, b"host\n").unwrap();
+    let rootfs = find_rootfs_in(&cache, "oci-rootfs-store");
+    std::fs::remove_file(store_ready_marker(&cache)).unwrap();
+    write_whiteout(&rootfs.join("leftover-node"));
+    std::fs::write(rootfs.join("stale.txt"), b"stale\n").unwrap();
+    std::fs::create_dir_all(rootfs.join("locked")).unwrap();
+    std::fs::write(rootfs.join("locked/x"), b"x\n").unwrap();
+    std::fs::set_permissions(
+        rootfs.join("locked"),
+        std::fs::Permissions::from_mode(0o111),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&sentinel, rootfs.join("stale-link")).unwrap();
+    // The image's own file is gone too, so a run that reused the tree
+    // as it stands couldn't pass this either.
+    std::fs::remove_file(rootfs.join("data.txt")).unwrap();
+
+    let output = fake.run_guest(&cache, &["read:/data.txt", "read:/stale.txt"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the recovering run failed\nstdout:\n{}\nstderr:\n{}",
+        stdout_of(&output),
+        stderr_of(&output)
+    );
+    let stdout = stdout_of(&output);
+    assert!(stdout.contains("FILE /data.txt=data\n"), "{stdout}");
+    assert!(stdout.contains("FILE /stale.txt=ERR2"), "{stdout}");
+    let rootfs = find_rootfs_in(&cache, "oci-rootfs-store");
+    for rel in ["leftover-node", "stale.txt", "locked", "stale-link"] {
+        assert!(
+            std::fs::symlink_metadata(rootfs.join(rel)).is_err(),
+            "{rel} must not survive into the rebuilt tree"
+        );
+    }
+    assert_eq!(
+        std::fs::read(&sentinel).unwrap(),
+        b"host\n",
+        "clearing unlinks a stale symlink rather than emptying its target"
+    );
+    assert!(
+        store_ready_marker(&cache).exists(),
+        "the rebuilt tree is ready"
+    );
+    assert!(
+        fake.recorded().contains("__hermit-clear-overlay-rootfs"),
+        "the clear went through podman's namespace:\n{}",
+        fake.recorded()
+    );
+}
+
+/// The merge's refusals, planted one at a time, because an ordinary
+/// image never reaches any of them. A metacopy or redirect attribute
+/// says an entry's data lives outside its layer, so copying the layer
+/// would build a tree that's quietly missing it; a podman that can't
+/// enter a user namespace has no fallback to copying as the plain
+/// user, which would skip what that user can't read. Each case starts
+/// no guest and writes no readiness marker, so a later run isn't
+/// handed the tree that failed.
+#[test]
+fn store_merge_refuses_planted_attributes_and_a_failing_unshare() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut fake = write_fake_podman(tmp.path());
+
+    // One image per planted attribute, in a layer of its own over the
+    // runnable base, and a cache of its own.
+    for (case, rel, attribute, value) in [
+        ("metacopy", "data.txt", "user.overlay.metacopy", &b"y"[..]),
+        ("redirect", "moved", "user.overlay.redirect", b"elsewhere"),
+    ] {
+        let upper = tmp.path().join(format!("store-layer-{case}"));
+        std::fs::create_dir_all(upper.join("moved")).unwrap();
+        std::fs::write(upper.join("data.txt"), b"data\n").unwrap();
+        set_xattr(&upper.join(rel), attribute, value);
+        fake.serve_layers(&[fake.layer.clone(), upper]);
+        let cache = tmp.path().join(format!("cache-{case}"));
+        let output = fake.run_guest(&cache, &[]);
+        assert_refused_by_name(&output, case, &[attribute, rel, "Re-export the image"]);
+        assert!(
+            !store_ready_marker(&cache).exists(),
+            "{case}: a refused merge writes no readiness marker"
+        );
+    }
+
+    // Podman is present and holds the image, and it can't enter a user
+    // namespace. The clear is the first work that needs the namespace,
+    // so that's where the failure lands, with podman's own stderr kept.
+    fake.serve_layers(&[fake.layer.clone()]);
+    fake.unshare_failure = Some("podman unshare exploded: no user namespace here".to_string());
+    let cache = tmp.path().join("cache-unshare");
+    let output = fake.run_guest(&cache, &[]);
+    assert_refused_by_name(
+        &output,
+        "failing unshare",
+        &[
+            "clearing the unready rootfs",
+            "podman unshare exploded",
+            "exit status: 42",
+        ],
+    );
+    assert!(
+        !store_ready_marker(&cache).exists(),
+        "a failing unshare writes no readiness marker"
+    );
+    assert!(
+        std::fs::read_dir(find_rootfs_in(&cache, "oci-rootfs-store"))
+            .unwrap()
+            .next()
+            .is_none(),
+        "nothing was copied as the plain user instead"
+    );
+}
+
+/// Parallel runs of one uncached image against a shared cache, which
+/// is an ordinary thing to do on these hosts. The barrier holds the
+/// first run inside its clear, and the test then waits for the kernel
+/// to say the second run is blocked on the cache entry's lock — a
+/// waiter line in `/proc/locks` for that directory's inode — before it
+/// lets the first go. Nothing here sleeps and hopes: without the lock
+/// no waiter ever appears, because the second run walks straight into
+/// the same tree, and that's the failure this case reports. With it,
+/// the second run rechecks the marker once the first has written it
+/// and reuses the finished tree, which its empty `unshare` record
+/// shows rather than only its exit status.
+#[test]
+fn concurrent_store_runs_materialize_one_image_once() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut fake = write_fake_podman(tmp.path());
+    let sentinel = tmp.path().join("host-sentinel.txt");
+    std::fs::write(&sentinel, b"host\n").unwrap();
+    // The escape and the hang, so an interleaved copy that recreated a
+    // settled destination would have something to write through.
+    std::fs::write(fake.layer.join("victim.txt"), b"victim\n").unwrap();
+    std::os::unix::fs::symlink(&sentinel, fake.layer.join("escape.txt")).unwrap();
+    write_fifo(&fake.layer.join("fifo2f"));
+    let upper = tmp.path().join("store-layer-2");
+    std::fs::create_dir_all(&upper).unwrap();
+    std::fs::write(upper.join("escape.txt"), b"escape-upper\n").unwrap();
+    std::fs::write(upper.join("fifo2f"), b"fifo2f-upper\n").unwrap();
+    fake.serve_layers(&[fake.layer.clone(), upper]);
+
+    let barrier = tmp.path().join("barrier");
+    std::fs::create_dir_all(&barrier).unwrap();
+    let cache = tmp.path().join("cache");
+    let run = |label: &str| {
+        let mut fake = fake.clone();
+        fake.barrier = Some((barrier.clone(), label.to_string()));
+        let cache = cache.clone();
+        std::thread::spawn(move || fake.run_guest(&cache, &["read:/escape.txt", "read:/fifo2f"]))
+    };
+    // Wait for observable state, with a bound only to stop a broken run
+    // from hanging the binary. The bound is wall time and generous,
+    // because these hosts run hot and Hermit's startup isn't what the
+    // case measures.
+    let wait_for = |what: &str, mut ready: Box<dyn FnMut() -> bool>| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        while std::time::Instant::now() < deadline {
+            if ready() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        eprintln!("timed out waiting for {what}");
+        false
+    };
+
+    let first = run("first");
+    let held = barrier.join("first-held");
+    assert!(
+        wait_for(
+            "the first run to hold the tree",
+            Box::new(move || held.exists())
+        ),
+        "the first run never reached its clear"
+    );
+    let entry = find_rootfs_in(&cache, "oci-rootfs-store")
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let inode = std::fs::metadata(&entry).unwrap().ino();
+    let second = run("second");
+    // A blocked flock waiter reads `2288: -> FLOCK ADVISORY WRITE <pid>
+    // 00:8c:<inode> 0 EOF` in /proc/locks. The second run reaching
+    // `unshare` instead is the unlocked outcome, and it ends the wait
+    // just as definitively, so a regression fails at once rather than
+    // at the bound.
+    let blocked = move || {
+        std::fs::read_to_string("/proc/locks").is_ok_and(|locks| {
+            locks
+                .lines()
+                .any(|line| line.contains(" -> ") && line.contains(&format!(":{inode} ")))
+        })
+    };
+    let entered = barrier.join("second.unshare");
+    let arrived = wait_for(
+        "the second run to block on the cache entry's lock",
+        Box::new(move || blocked() || entered.exists()),
+    );
+    let second_entered = barrier.join("second.unshare").exists();
+    let waiter = arrived && !second_entered;
+    // Let the first run finish whatever the wait found, so a failure
+    // reports the runs rather than leaving one held in the barrier.
+    std::fs::write(barrier.join("release"), b"").unwrap();
+    let first = first.join().unwrap();
+    let second = second.join().unwrap();
+
+    assert!(
+        waiter && !second_entered,
+        "the second run must wait on the entry's lock instead of entering the tree \
+         (waiter seen: {waiter}, unshare reached: {second_entered})"
+    );
+    for (label, output) in [("first", &first), ("second", &second)] {
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "the {label} run failed\nstdout:\n{}\nstderr:\n{}",
+            stdout_of(output),
+            stderr_of(output)
+        );
+        let stdout = stdout_of(output);
+        assert!(
+            stdout.contains("FILE /escape.txt=escape-upper\n"),
+            "{label}: {stdout}"
+        );
+        assert!(
+            stdout.contains("FILE /fifo2f=fifo2f-upper\n"),
+            "{label}: {stdout}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(&sentinel).unwrap(),
+        b"host\n",
+        "no interleaved copy wrote through the lower layer's symlink"
+    );
+    // One materialization, not two: the first run cleared and applied
+    // both layers, and the second never entered the namespace at all.
+    let first_calls = std::fs::read_to_string(barrier.join("first.unshare")).unwrap();
+    assert_eq!(
+        first_calls.lines().count(),
+        3,
+        "a clear and two layers:\n{first_calls}"
+    );
+    assert!(
+        first_calls.contains("__hermit-clear-overlay-rootfs"),
+        "{first_calls}"
+    );
+    assert!(
+        !barrier.join("second.unshare").exists(),
+        "the second run reused the finished tree"
+    );
+    assert!(store_ready_marker(&cache).exists(), "the tree is ready");
+}
+
+/// `--entrypoint` follows podman's flag for the shapes that mean
+/// something: an empty value or `[]` clears the Entrypoint, a plain
+/// value is one program, a JSON array is a program with arguments, and
+/// touching it resets the image's Cmd. A value podman would misparse
+/// refuses by name instead. Without the flag the composition is
+/// unchanged, which
+/// the first run pins — a builder image's entrypoint still wraps
+/// whatever Cmd or program the run gives it.
+#[test]
+fn entrypoint_override_clears_replaces_and_resets_cmd() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut fake = write_fake_podman(tmp.path());
+    for (name, contents) in [
+        ("marker-entry", "from-entrypoint\n"),
+        ("marker-cmd", "from-cmd\n"),
+        ("marker-explicit", "from-explicit\n"),
+        ("marker-json", "from-json\n"),
+        ("marker-arg", "from-arg\n"),
+    ] {
+        std::fs::write(fake.layer.join(name), contents).unwrap();
+    }
+    fake.config = serde_json::json!({
+        "Env": ["TEST_ENV=from-image", "STORE_ENV=from-store", "PATH=/bin"],
+        "WorkingDir": "/opt/appdir",
+        "Entrypoint": ["/bin/guest", "read:/marker-entry"],
+        "Cmd": ["/bin/guest", "read:/marker-cmd"],
+    })
+    .to_string();
+    let cache = tmp.path().join("cache");
+    let run = |extra: &[&str]| {
+        let mut args: Vec<String> = ["run", "--image=store-test:latest", "--strict"]
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect();
+        args.extend(extra.iter().map(|arg| arg.to_string()));
+        fake.command(&cache, &args)
+    };
+    let ran = |extra: &[&str]| {
+        let output = run(extra);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{extra:?} failed\nstdout:\n{}\nstderr:\n{}",
+            stdout_of(&output),
+            stderr_of(&output)
+        );
+        stdout_of(&output)
+    };
+
+    // No flag: Entrypoint wraps Cmd, exactly as before.
+    let stdout = ran(&[]);
+    assert!(stdout.contains("from-entrypoint"), "{stdout}");
+    assert!(stdout.contains("from-cmd"), "{stdout}");
+
+    // Cleared: the explicit program runs as itself. This is the run a
+    // builder image needs.
+    let stdout = ran(&["--entrypoint=", "--", "/bin/guest", "read:/marker-explicit"]);
+    assert!(stdout.contains("from-explicit"), "{stdout}");
+    assert!(!stdout.contains("from-entrypoint"), "{stdout}");
+    assert!(!stdout.contains("from-cmd"), "{stdout}");
+
+    // The other spelling of cleared, which podman accepts too.
+    let stdout = ran(&[
+        "--entrypoint=[]",
+        "--",
+        "/bin/guest",
+        "read:/marker-explicit",
+    ]);
+    assert!(stdout.contains("from-explicit"), "{stdout}");
+    assert!(!stdout.contains("from-entrypoint"), "{stdout}");
+    assert!(!stdout.contains("from-cmd"), "{stdout}");
+
+    // Replaced with no program: the new entrypoint stands alone,
+    // because changing it reset Cmd.
+    let stdout = ran(&["--entrypoint=/bin/guest"]);
+    assert!(stdout.contains("GUEST_MARKER=hello-from-image"), "{stdout}");
+    assert!(!stdout.contains("from-entrypoint"), "{stdout}");
+    assert!(!stdout.contains("from-cmd"), "{stdout}");
+
+    // A JSON array carries arguments, and the program after `--`
+    // becomes more of them.
+    let stdout = ran(&[
+        r#"--entrypoint=["/bin/guest","read:/marker-json"]"#,
+        "--",
+        "read:/marker-arg",
+    ]);
+    assert!(stdout.contains("from-json"), "{stdout}");
+    assert!(stdout.contains("from-arg"), "{stdout}");
+    assert!(!stdout.contains("from-cmd"), "{stdout}");
+
+    // The refusals name the problem and start no guest.
+    for (extra, needle) in [
+        (vec!["--entrypoint="], "no guest program"),
+        (vec![r#"--entrypoint=["/bin/guest""#], "--entrypoint"),
+        (vec!["--entrypoint=[]"], "no guest program"),
+        (vec![r#"--entrypoint=[""]"#], "--entrypoint"),
+        (vec!["--entrypoint=[null]"], "--entrypoint"),
+        (vec![r#"--entrypoint=["/bin/guest",7]"#], "--entrypoint"),
+    ] {
+        let output = run(&extra);
+        assert_ne!(
+            output.status.code(),
+            Some(0),
+            "{extra:?} must refuse\nstdout:\n{}\nstderr:\n{}",
+            stdout_of(&output),
+            stderr_of(&output)
+        );
+        assert!(
+            stderr_of(&output).contains(needle),
+            "{extra:?} must name {needle:?}: {}",
+            stderr_of(&output)
+        );
+        assert!(!stdout_of(&output).contains("GUEST_MARKER"), "{extra:?}");
     }
 }
 

@@ -931,6 +931,15 @@ fn main_application<A: backend_hook::BackendAdapter>(adapter: A, selected_by_exe
             }
         }
     }
+    if let Some(result) = image::maybe_run_overlay_role() {
+        match result {
+            Ok(()) => return,
+            Err(error) => {
+                display_entry_error("Overlay layer helper failed", &error);
+                std::process::exit(125);
+            }
+        }
+    }
     let entry_argv = std::env::args_os().collect::<Vec<_>>();
     // Keep composition failure deferred until descriptor retirement: it may
     // not replace the primary cleanup errno/status or the pending-stamp path.

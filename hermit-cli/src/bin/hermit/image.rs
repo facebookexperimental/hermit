@@ -84,6 +84,19 @@ const DEV_SYMLINKS: &[(&str, &str)] = &[
 /// and `~/.cache/hermit/oci-rootfs-local` (local images) reclaims them.
 const ROOTFS_LAYOUT_VERSION: &str = "rootfs-layout-v4-dev";
 
+/// The podman-store overlay merge a store tree was built by, mixed into
+/// store cache keys only. Trees built before this field existed kept
+/// files the image deleted, because the merge didn't honour overlay
+/// whiteouts, and their readiness markers would have Hermit reuse them
+/// forever. Local images read tar layers and always honoured
+/// whiteouts, so their keys don't move. The trees share
+/// [`STORE_ROOTFS_DIR`] with the Hermits that keyed them the old way,
+/// though, so each version's prune sees the other's trees as
+/// unreferenced and alternating versions rebuild each other's trees.
+/// That's a cache that thrashes, never a wrong tree, and it ends when
+/// the older Hermits retire.
+const STORE_OVERLAY_MERGE: &str = "overlay-whiteouts-v1";
+
 /// Which tree of an image a run gets.
 ///
 /// `hermit run --audit` keeps whatever the guest writes under `/outbox`, so
@@ -345,13 +358,18 @@ fn rootfs_cache_dir(image_ref: &str) -> Result<PathBuf, Error> {
     rootfs_cache_dir_for(image_ref, RootfsVariant::Plain)
 }
 
-/// [`rootfs_cache_dir`] for one [`RootfsVariant`]. The plain tree's key is
-/// exactly the key [`rootfs_cache_dir`] has always computed; the audited
-/// tree's key adds a third NUL-separated field, so the two never alias.
+/// [`rootfs_cache_dir`] for one [`RootfsVariant`]. A store tree's key
+/// names the overlay merge that built it ([`STORE_OVERLAY_MERGE`]), and
+/// the audited tree's key adds a further NUL-separated field, so the two
+/// never alias.
 fn rootfs_cache_dir_for(image_ref: &str, variant: RootfsVariant) -> Result<PathBuf, Error> {
     Ok(hermit_cache_root()
         .join(STORE_ROOTFS_DIR)
-        .join(rootfs_cache_key(image_ref, variant)))
+        .join(rootfs_cache_key(
+            image_ref,
+            variant,
+            Some(STORE_OVERLAY_MERGE),
+        )))
 }
 
 /// The directory of store images' trees. Earlier Hermits kept every tree,
@@ -380,13 +398,19 @@ fn hermit_cache_root() -> PathBuf {
 }
 
 /// The cache key of `image_ref`'s tree of `variant` (the basename of its
-/// cache entry).
-fn rootfs_cache_key(image_ref: &str, variant: RootfsVariant) -> String {
-    // NUL-separate the two fields so no image reference can collide with a
+/// cache entry), with `merge` naming how its layers were merged where
+/// that has ever changed: store trees pass [`STORE_OVERLAY_MERGE`], and
+/// local trees pass nothing, which keeps their keys exactly as they were.
+fn rootfs_cache_key(image_ref: &str, variant: RootfsVariant, merge: Option<&str>) -> String {
+    // NUL-separate the fields so no image reference can collide with a
     // different (reference, layout) pair by concatenation.
     let mut keyed = Vec::from(image_ref.as_bytes());
     keyed.push(0);
     keyed.extend_from_slice(ROOTFS_LAYOUT_VERSION.as_bytes());
+    if let Some(merge) = merge {
+        keyed.push(0);
+        keyed.extend_from_slice(merge.as_bytes());
+    }
     if variant == RootfsVariant::Audited {
         keyed.push(0);
         keyed.extend_from_slice(AUDITED_ROOTFS_LAYOUT.as_bytes());
@@ -408,14 +432,14 @@ const LOCAL_ROOTFS_DIR: &str = "oci-rootfs-local";
 /// domain-separated with a NUL-delimited prefix: a command-line store
 /// reference cannot contain a NUL byte, so no raw store reference string
 /// (for example the literal `oci-dir@sha256:...`) can ever alias a local
-/// key. Store keys and the layout version mixed in by `rootfs_cache_dir`
-/// are unchanged. The entry lives in [`LOCAL_ROOTFS_DIR`].
+/// key. The entry lives in [`LOCAL_ROOTFS_DIR`].
 fn local_rootfs_cache_dir(identity: &str, variant: RootfsVariant) -> Result<PathBuf, Error> {
     Ok(hermit_cache_root()
         .join(LOCAL_ROOTFS_DIR)
         .join(rootfs_cache_key(
             &format!("\0hermit-local-image\0{identity}"),
             variant,
+            None,
         )))
 }
 
@@ -916,21 +940,41 @@ pub(crate) fn materialize_rootfs(
         None => rootfs_cache_dir_for(&canonical_image_ref(image_ref), variant)?,
     };
     let rootfs = cache.join("rootfs");
-    if ready_marker(&cache).exists() {
+    let cached = |identity| {
         tracing::info!(
             "Reusing cached OCI rootfs for {} at {}",
             image_ref,
             rootfs.display()
         );
-        return Ok(MaterializedRootfs {
-            path: rootfs,
+        MaterializedRootfs {
+            path: rootfs.clone(),
             identity,
-        });
+        }
+    };
+    if ready_marker(&cache).exists() {
+        return Ok(cached(identity));
     }
 
-    tracing::info!("Materializing OCI rootfs for {}", image_ref);
     std::fs::create_dir_all(&rootfs)
         .with_context(|| format!("Failed to create rootfs cache dir {}", rootfs.display()))?;
+    // One materializer per cache entry, from the readiness recheck
+    // through the marker write. Parallel runs of one uncached image
+    // against a shared cache are ordinary, and without the lock the
+    // clear below made their race worse than a wrong tree: a run that
+    // checked the marker just before a concurrent run finished would
+    // empty the finished tree, possibly with that run's guest already
+    // executing in it, and interleaved copies could recreate a lower
+    // layer's symlink after the other run settled that destination.
+    // The entry is what's locked, not its parent, so different images
+    // still materialize in parallel and prune — which locks the parent
+    // and keeps live entries — gains no lock ordering to reason about.
+    // A Hermit old enough not to take this lock stays part of the
+    // version-thrash residual [`STORE_OVERLAY_MERGE`] names.
+    let _materializing = lock_cache_dir(&cache)?;
+    if ready_marker(&cache).exists() {
+        return Ok(cached(identity));
+    }
+    tracing::info!("Materializing OCI rootfs for {}", image_ref);
 
     // Copy the merged tree out of the local podman store's overlay layers.
     let materialized = match &resolved_store {
@@ -957,7 +1001,7 @@ pub(crate) fn materialize_rootfs(
 
 /// Copy the merged rootfs out of the podman store's overlay layers.
 /// Returns `Ok(false)` when no store holds the image. Layers apply
-/// base-first; overlay whiteouts are honored.
+/// base-first onto a cleared tree; overlay whiteouts are honored.
 fn materialize_via_podman_store(
     store: &crate::app::podman_store::PodmanStore,
     resolved: &crate::app::podman_store::ResolvedImage,
@@ -971,6 +1015,14 @@ fn materialize_via_podman_store(
     if layers.is_empty() {
         return Ok(false);
     }
+    // Nothing here is ready: the caller rechecked the marker under the
+    // entry's lock and holds it through the marker write, so no
+    // concurrent materializer can be in this tree either. Anything
+    // standing in the rootfs is a partial tree from a run that died
+    // partway — whiteout nodes the copy hadn't taken off again
+    // included — and applying onto it would keep whatever the image
+    // doesn't name.
+    clear_unready_rootfs(rootfs)?;
     // overlay_dirs is topmost-first; overlay application is base-first.
     for layer in layers.iter().rev() {
         apply_overlay_layer(Path::new(layer), rootfs)?;
@@ -1012,21 +1064,27 @@ fn remove_tree(path: &Path) {
     }
 }
 
-/// An exclusive `flock` on the rootfs cache directory (the cache entries'
-/// parent), held by a local-image publish from its readiness check through
-/// the rename into place. Every such publish re-checks readiness under it
-/// and clears only an entry that is not a ready tree; and since a ready tree
-/// reaches the final location only through such a publish, none can appear
-/// between that check and the clear. A ready tree is therefore never deleted
-/// by a publish. Prune holds it from its live set through its last removal
-/// ([`prune_cache_dirs`]), so prune never removes one either. Released when
-/// dropped, and by the kernel if the process dies.
+/// An exclusive `flock` on one rootfs cache directory, held over the
+/// whole span a readiness check has to stay true for. A local-image
+/// publish locks the entries' parent from its readiness check through
+/// the rename into place. Every such publish re-checks readiness under
+/// it and clears only an entry that is not a ready tree; and since a
+/// ready tree reaches the final location only through such a publish,
+/// none can appear between that check and the clear. A ready tree is
+/// therefore never deleted by a publish. Prune locks that same parent
+/// from its live set through its last removal ([`prune_cache_dirs`]),
+/// so prune never removes one either. A store materialization instead
+/// locks its own cache entry ([`materialize_rootfs`]), from its
+/// readiness recheck through the clear, the layers, the finishing
+/// steps and the marker write, so a concurrent winner of that image is
+/// never cleared while different images still materialize in parallel.
+/// Released when dropped, and by the kernel if the process dies.
 struct CacheDirLock {
     _held: std::fs::File,
 }
 
 /// Takes [`CacheDirLock`] on `base`, waiting for any other holder. A failure
-/// to open or lock refuses the publish (or prune) rather than racing it.
+/// to open or lock refuses the work rather than racing it.
 fn lock_cache_dir(base: &Path) -> Result<CacheDirLock, Error> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
@@ -1457,97 +1515,599 @@ fn finish_materialized_rootfs(
     Ok(())
 }
 
-/// Apply one overlay layer onto `rootfs`, honoring whiteouts.
-fn apply_overlay_layer(layer: &Path, rootfs: &Path) -> Result<(), Error> {
-    // Whiteouts first: `.wh.<name>` deletes `<name>`; `.wh..wh..opq` makes
-    // the containing directory opaque (clear its current contents).
-    let mut whiteouts: Vec<PathBuf> = Vec::new();
-    collect_whiteouts(layer, layer, &mut whiteouts);
-    for whiteout in &whiteouts {
-        let rel = whiteout.strip_prefix(layer).unwrap_or(whiteout);
-        if rel.file_name().and_then(|n| n.to_str()) == Some(".wh..wh..opq") {
-            let dir = rootfs.join(rel.parent().map(|p| p.to_path_buf()).unwrap_or_default());
-            if dir.is_dir() {
-                for entry in std::fs::read_dir(&dir)? {
-                    let path = entry?.path();
-                    if path.is_dir() && !path.is_symlink() {
-                        let _ = std::fs::remove_dir_all(&path);
-                    } else {
-                        let _ = std::fs::remove_file(&path);
-                    }
-                }
-            }
-        } else if let Some(name) = rel
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|n| n.strip_prefix(".wh."))
-        {
-            let target = rootfs
-                .join(rel.parent().map(|p| p.to_path_buf()).unwrap_or_default())
-                .join(name);
-            if target.is_dir() && !target.is_symlink() {
-                let _ = std::fs::remove_dir_all(&target);
-            } else {
-                let _ = std::fs::remove_file(&target);
-            }
+/// The private role this binary re-executes itself in to apply one store
+/// overlay layer, under `podman unshare`. See [`apply_overlay_layer`].
+pub(super) const APPLY_LAYER_ENTRY: &str = "__hermit-apply-overlay-layer";
+
+/// The private role that clears an unready store rootfs, under the same
+/// `podman unshare`. See [`clear_unready_rootfs`].
+pub(super) const CLEAR_ROOTFS_ENTRY: &str = "__hermit-clear-overlay-rootfs";
+
+/// Overlay bookkeeping a directory may carry in a store diff. Rootless
+/// storage writes the `user.` spelling and rootful storage the
+/// `trusted.` one, and the kernel means the same by both.
+const OVERLAY_OPAQUE: &[&str] = &["user.overlay.opaque", "trusted.overlay.opaque"];
+
+/// Overlay attributes that say an entry's data lives somewhere this diff
+/// doesn't name. An image layer shouldn't carry them — containers/storage
+/// unpacks a layer whole, and only a running container's upper layer
+/// gains them — so one that does is refused rather than merged into a
+/// tree that's quietly missing the data.
+const OVERLAY_ELSEWHERE: &[&str] = &[
+    "user.overlay.metacopy",
+    "trusted.overlay.metacopy",
+    "user.overlay.redirect",
+    "trusted.overlay.redirect",
+];
+
+/// Overlay bookkeeping that isn't part of the guest's filesystem and
+/// comes off the copy again.
+const OVERLAY_BOOKKEEPING: &[&str] = &[
+    "user.overlay.opaque",
+    "trusted.overlay.opaque",
+    "user.overlay.impure",
+    "trusted.overlay.impure",
+    "user.overlay.origin",
+    "trusted.overlay.origin",
+];
+
+/// One piece of merge work for podman's user namespace.
+enum OverlayRole<'a> {
+    /// Clear everything standing in an unready rootfs.
+    Clear { rootfs: &'a Path },
+    /// Apply one store diff onto the tree below it.
+    Apply { layer: &'a Path, rootfs: &'a Path },
+}
+
+impl OverlayRole<'_> {
+    #[cfg(test)]
+    fn rootfs(&self) -> &Path {
+        match self {
+            Self::Clear { rootfs } | Self::Apply { rootfs, .. } => rootfs,
         }
     }
-    // Copy the layer's payload (excluding whiteout markers) with `cp -a` so
-    // modes, symlinks, and hardlinks survive exactly as in the buildah path.
-    // The copy runs under `podman unshare` because layer entries can be
-    // owned by mapped sub-UIDs the plain invoking user cannot read.
+
+    /// What a failure names, so an error says which work didn't happen.
+    fn work(&self) -> String {
+        match self {
+            Self::Clear { rootfs } => {
+                format!("clearing the unready rootfs {}", rootfs.display())
+            }
+            Self::Apply { layer, .. } => format!("applying overlay layer {}", layer.display()),
+        }
+    }
+}
+
+/// Apply one overlay layer onto `rootfs`, honouring whiteouts.
+fn apply_overlay_layer(layer: &Path, rootfs: &Path) -> Result<(), Error> {
+    run_overlay_role(OverlayRole::Apply { layer, rootfs })
+}
+
+/// Clear everything standing in `rootfs`, which holds no ready tree.
+///
+/// A run that died partway leaves whatever it had copied, whiteout
+/// nodes included, and the next run used to apply the base layer onto
+/// that: a 0:0 node met a regular file and every retry failed the same
+/// way, while a stale file the image doesn't name quietly stayed in
+/// the guest's tree. Clearing first makes the tree a function of the
+/// image alone again. The caller holds the cache entry's lock and has
+/// just rechecked the marker under it, which is what makes emptying
+/// the tree safe: no concurrent materializer is in it, and no finished
+/// tree can appear between that check and this clear.
+fn clear_unready_rootfs(rootfs: &Path) -> Result<(), Error> {
+    run_overlay_role(OverlayRole::Clear { rootfs })
+}
+
+/// Run `role` in this binary re-executed under `podman unshare`,
+/// because only that user namespace can read a layer and write the
+/// tree: entries belong to mapped sub-UIDs, and a directory the plain
+/// invoking user can't list still holds whiteouts that count, in a
+/// partial tree as much as in a diff. Scanning or deleting outside the
+/// namespace would skip both silently. There's no fallback to working
+/// as the plain user: a podman that can't enter a user namespace fails
+/// the materialization by name, and no readiness marker is written.
+fn run_overlay_role(role: OverlayRole<'_>) -> Result<(), Error> {
     let started = std::time::Instant::now();
     let mut attempt = 0;
     loop {
         let mut command = Command::new("podman");
         #[cfg(test)]
         crate::app::podman_store::isolate_for_test(&mut command);
+        command.arg("unshare");
+        overlay_role_command(&mut command, &role)?;
         let output = command
-            .args(["unshare", "cp", "-a"])
-            .arg(format!("{}/.", layer.display()))
-            .arg(format!("{}/", rootfs.display()))
             .stdin(Stdio::null())
             .output()
-            .context("Failed to spawn `podman unshare cp` to apply an overlay layer")?;
+            .with_context(|| format!("Failed to spawn `podman unshare` for {}", role.work()))?;
         if output.status.success() {
-            break;
+            return Ok(());
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
         attempt += 1;
         if !crate::app::podman_store::podman_database_locked(&stderr)
             || !crate::app::podman_store::wait_for_podman_lock(attempt, started)
         {
+            let detail = format!("{}{}", stdout.trim(), stderr.trim());
             return Err(Error::msg(format!(
-                "cp failed applying overlay layer {} (exit {}): {}",
-                layer.display(),
+                "{} failed (exit {}): {}",
+                role.work(),
                 output.status,
-                stderr.trim()
+                detail.trim()
             )));
         }
     }
-    // Drop any whiteout markers the copy carried over.
-    let mut copied: Vec<PathBuf> = Vec::new();
-    collect_whiteouts(rootfs, rootfs, &mut copied);
-    for marker in copied {
-        let _ = std::fs::remove_file(&marker);
+}
+
+/// Append this binary, in `role`, to `command`.
+///
+/// The executable is named by path rather than through `/proc/self/exe`,
+/// which would name podman by the time the command runs. The other
+/// private helpers re-execute `/proc/self/exe` so a replaced binary
+/// can't change their protocol mid-run, and that isn't available here:
+/// podman sits in between, and `/proc/<pid>/exe` isn't readable from
+/// inside its namespace. A path is what remains, and the role runs with
+/// the caller's own mapped ids either way. A libtest executable doesn't
+/// enter the production main, so it re-executes an explicit test role
+/// that runs the identical merge.
+fn overlay_role_command(command: &mut Command, role: &OverlayRole<'_>) -> Result<(), Error> {
+    let exe = std::env::current_exe()
+        .context("cannot locate this Hermit executable to merge overlay layers")?;
+    command.arg(exe);
+    #[cfg(not(test))]
+    match role {
+        OverlayRole::Clear { rootfs } => command.arg(CLEAR_ROOTFS_ENTRY).arg(rootfs),
+        OverlayRole::Apply { layer, rootfs } => {
+            command.arg(APPLY_LAYER_ENTRY).arg(layer).arg(rootfs)
+        }
+    };
+    #[cfg(test)]
+    {
+        command
+            .arg("--exact")
+            .arg("app::image::tests::apply_overlay_layer_entry")
+            .arg("--nocapture")
+            .arg("--test-threads=1")
+            .env(TEST_ROOTFS, role.rootfs());
+        match role {
+            OverlayRole::Clear { .. } => command.env_remove(TEST_LAYER),
+            OverlayRole::Apply { layer, .. } => command.env(TEST_LAYER, layer),
+        };
     }
     Ok(())
 }
 
-fn collect_whiteouts(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+#[cfg(test)]
+pub(super) const TEST_LAYER: &str = "HERMIT_TEST_APPLY_OVERLAY_LAYER";
+#[cfg(test)]
+pub(super) const TEST_ROOTFS: &str = "HERMIT_TEST_APPLY_OVERLAY_ROOTFS";
+
+/// Called before normal CLI parsing or logging. Returning `None` is the
+/// normal CLI path; a recognized but malformed private entry is an
+/// explicit error.
+pub(super) fn maybe_run_overlay_role() -> Option<Result<(), Error>> {
+    let mut args = std::env::args_os().skip(1);
+    let entry = args.next()?;
+    let applying = if entry == APPLY_LAYER_ENTRY {
+        true
+    } else if entry == CLEAR_ROOTFS_ENTRY {
+        false
+    } else {
+        return None;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(".wh.") {
-            out.push(path.clone());
+    Some((|| {
+        let layer = if applying {
+            Some(PathBuf::from(args.next().context("missing overlay layer")?))
+        } else {
+            None
+        };
+        let rootfs = PathBuf::from(args.next().context("missing rootfs")?);
+        anyhow::ensure!(args.next().is_none(), "unexpected overlay role arguments");
+        super::retire_inherited_descriptors(&[])
+            .context("retire unsolicited overlay role descriptors")?;
+        match layer {
+            Some(layer) => apply_overlay_layer_here(&layer, &rootfs),
+            None => clear_rootfs_here(&rootfs),
         }
-        if path.is_dir() && !path.is_symlink() && path != root {
-            collect_whiteouts(&path, root, out);
+    })())
+}
+
+/// Refuse a rootfs that isn't a real directory, before anything is
+/// deleted from it or copied into it: a symlink there would aim the
+/// whole merge at whatever it points at.
+fn real_rootfs(rootfs: &Path) -> Result<(), Error> {
+    let meta = std::fs::symlink_metadata(rootfs)
+        .with_context(|| format!("Failed to inspect rootfs {}", rootfs.display()))?;
+    anyhow::ensure!(
+        meta.is_dir() && !meta.file_type().is_symlink(),
+        "refusing to merge overlay layers into {}: it isn't a real directory, \
+         and merging there would write outside the cache",
+        rootfs.display()
+    );
+    Ok(())
+}
+
+/// Remove everything standing in `rootfs`, in this process, which the
+/// caller has put inside podman's user namespace. Entries go by name
+/// and symlinks aren't followed, so a stale link to a host path is
+/// unlinked rather than emptied.
+fn clear_rootfs_here(rootfs: &Path) -> Result<(), Error> {
+    real_rootfs(rootfs)?;
+    for child in std::fs::read_dir(rootfs)
+        .with_context(|| format!("Failed to read unready rootfs {}", rootfs.display()))?
+    {
+        remove_entry(&child?.path())?;
+    }
+    Ok(())
+}
+
+/// What one entry of a store diff means for the tree below it.
+enum LayerEntry {
+    /// A directory, opaque where the diff marks it so.
+    Directory { rel: PathBuf, opaque: bool },
+    /// An entry the diff deletes, named by the path it deletes and by
+    /// the marker the copy will carry over. Overlay storage writes a
+    /// same-name character device 0:0; a tar layer's `.wh.<name>` marker
+    /// shouldn't reach a diff, but it means the same thing if it does.
+    Whiteout { target: PathBuf, marker: PathBuf },
+    /// A tar layer's opaque marker, `.wh..wh..opq`, where the diff's
+    /// own spelling is the attribute on the directory itself.
+    OpaqueMarker { dir: PathBuf, marker: PathBuf },
+    /// Anything else the diff carries: a file, symlink, FIFO or device.
+    Payload { rel: PathBuf },
+}
+
+/// Apply `layer` onto `rootfs` in this process, which the caller has put
+/// inside podman's user namespace.
+///
+/// Within one layer the deletions act on the lower layers' tree only, as
+/// they do for tar layers in [`crate::app::image_source`]: the merge
+/// clears opaque directories and applies whiteouts before it copies the
+/// layer's own entries over them. The copy itself settles nothing, so
+/// the merge settles every destination first. GNU `cp -a` writes a
+/// regular file *through* a symlink standing at its destination — an
+/// absolute one included, which lets a lower layer choose a host path
+/// and this layer choose its new contents — blocks forever on a FIFO
+/// there, and refuses a dangling symlink, a 0:0 node and either
+/// direction of a file/directory change. Two rules cover the whole
+/// domain, whatever types meet: a directory's destination is a real
+/// directory or absent, settled shallowest first so a symlink a lower
+/// layer planted where this layer has a directory is removed before
+/// anything is deleted or copied through it, and every other entry's
+/// destination is absent, markers included, because a `.wh.` marker
+/// copies over a planted symlink exactly as a file does.
+fn apply_overlay_layer_here(layer: &Path, rootfs: &Path) -> Result<(), Error> {
+    real_rootfs(rootfs)?;
+    let entries = scan_overlay_layer(layer)?;
+    let mut directories: Vec<(&PathBuf, bool)> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            LayerEntry::Directory { rel, opaque } => Some((rel, *opaque)),
+            _ => None,
+        })
+        .collect();
+    directories.sort_by_key(|(rel, _)| rel.components().count());
+
+    for (rel, _) in &directories {
+        let target = rootfs.join(rel);
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            Ok(_) => remove_entry(&target)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(
+                    Error::from(error).context(format!("Failed to inspect {}", target.display()))
+                );
+            }
         }
     }
+    let opaque = directories
+        .iter()
+        .filter(|(_, opaque)| *opaque)
+        .map(|(rel, _)| (*rel).clone())
+        .chain(entries.iter().filter_map(|entry| match entry {
+            LayerEntry::OpaqueMarker { dir, .. } => Some(dir.clone()),
+            _ => None,
+        }));
+    for rel in opaque {
+        let dir = rootfs.join(&rel);
+        // Settled above, so it's a real directory or absent.
+        match std::fs::read_dir(&dir) {
+            Ok(children) => {
+                for child in children {
+                    remove_entry(&child?.path())?;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(Error::from(error)
+                    .context(format!("Failed to read opaque directory {}", dir.display())));
+            }
+        }
+    }
+    for entry in &entries {
+        if let LayerEntry::Whiteout { target, .. } = entry {
+            remove_entry(&rootfs.join(target))?;
+        }
+    }
+    // Every destination the copy will create as something other than a
+    // directory, gone before the copy runs. The tar applier removes
+    // each non-directory payload's existing entry for the same reason;
+    // a diff also carries its markers, so they settle here too. An
+    // overlay whiteout's marker is its target and is already gone.
+    for entry in &entries {
+        let destination = match entry {
+            LayerEntry::Directory { .. } => continue,
+            LayerEntry::Whiteout { marker, .. } | LayerEntry::OpaqueMarker { marker, .. } => marker,
+            LayerEntry::Payload { rel } => rel,
+        };
+        remove_entry(&rootfs.join(destination))?;
+    }
+
+    // Copy the layer with `cp -a` so modes, mtimes, symlinks, hardlinks
+    // and extended attributes survive as storage wrote them. The copy
+    // creates every non-directory entry whole, since nothing stands at
+    // its destination: a hardlink pair in this layer arrives as a pair,
+    // and a name whose other hardlink a whiteout removed stands alone.
+    let output = Command::new("cp")
+        .arg("-a")
+        .arg(format!("{}/.", layer.display()))
+        .arg(format!("{}/", rootfs.display()))
+        .stdin(Stdio::null())
+        .output()
+        .context("Failed to spawn `cp` to apply an overlay layer")?;
+    if !output.status.success() {
+        return Err(Error::msg(format!(
+            "cp failed applying overlay layer {} (exit {}): {}",
+            layer.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+
+    // The copy carried the whiteout nodes and the overlay bookkeeping
+    // over with the payload. Neither belongs to the guest: a 0:0 node
+    // left standing is what a later layer's re-added file met, and an
+    // opaque attribute describes a merge that's already happened. The
+    // bookkeeping comes off files as well as directories, because a
+    // file can carry `origin` and storage keeps a planted one.
+    for entry in &entries {
+        match entry {
+            LayerEntry::Whiteout { marker, .. } | LayerEntry::OpaqueMarker { marker, .. } => {
+                remove_entry(&rootfs.join(marker))?;
+            }
+            LayerEntry::Directory { rel, .. } | LayerEntry::Payload { rel } => {
+                strip_overlay_xattrs(&rootfs.join(rel))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read a whole store diff: every entry in it, classified, with the
+/// layer's own root first so an opaque root counts too. A directory
+/// that can't be read is an error rather than a directory with nothing
+/// in it, and symlinks are never followed.
+fn scan_overlay_layer(layer: &Path) -> Result<Vec<LayerEntry>, Error> {
+    let mut entries = vec![classify_layer_entry(layer, PathBuf::new())?];
+    let mut pending = vec![PathBuf::new()];
+    while let Some(rel) = pending.pop() {
+        let dir = layer.join(&rel);
+        let mut children: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .with_context(|| {
+                format!(
+                    "Failed to read overlay layer directory {}; the image can't be \
+                     materialized without knowing what's in it",
+                    dir.display()
+                )
+            })?
+            .map(|child| child.map(|child| rel.join(child.file_name())))
+            .collect::<std::io::Result<_>>()?;
+        // A stable order, so a failure names the same entry every run.
+        children.sort();
+        for child in children {
+            let entry = classify_layer_entry(layer, child)?;
+            if let LayerEntry::Directory { rel, .. } = &entry {
+                pending.push(rel.clone());
+            }
+            entries.push(entry);
+        }
+    }
+    Ok(entries)
+}
+
+fn classify_layer_entry(layer: &Path, rel: PathBuf) -> Result<LayerEntry, Error> {
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::fs::MetadataExt;
+
+    let path = layer.join(&rel);
+    let meta = std::fs::symlink_metadata(&path)
+        .with_context(|| format!("Failed to inspect overlay layer entry {}", path.display()))?;
+    let attributes = xattr_names(&path)?;
+    if let Some(name) = attributes
+        .iter()
+        .find(|name| OVERLAY_ELSEWHERE.contains(&name.as_str()))
+    {
+        anyhow::bail!(
+            "refusing overlay layer entry {rel:?} in {}: it carries {name}, which says \
+             its data lives outside this layer, so copying the layer would build a tree \
+             that's missing it. Re-export the image with its layers stored whole: \
+             re-pulling returns the same bytes, because the attribute is in the layer.",
+            layer.display()
+        );
+    }
+    anyhow::ensure!(
+        !rel.as_os_str().is_empty() || (meta.is_dir() && !meta.file_type().is_symlink()),
+        "refusing overlay layer {}: its root isn't a real directory",
+        layer.display()
+    );
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        // Opaque is a value, not a presence. The kernel hides the lower
+        // contents only where the attribute is exactly "y", and storage
+        // preserves a planted "n", so honouring the name alone would
+        // delete files podman's own merged view keeps.
+        let mut opaque = false;
+        for name in attributes
+            .iter()
+            .filter(|name| OVERLAY_OPAQUE.contains(&name.as_str()))
+        {
+            opaque |= xattr_value(&path, name)? == b"y";
+        }
+        return Ok(LayerEntry::Directory { rel, opaque });
+    }
+    // Overlayfs spells a deletion as a character device 0:0 under the
+    // deleted entry's own name, whatever that entry was.
+    if meta.file_type().is_char_device() && meta.rdev() == 0 {
+        anyhow::ensure!(
+            !rel.as_os_str().is_empty(),
+            "refusing overlay layer {}: its root is a whiteout",
+            layer.display()
+        );
+        return Ok(LayerEntry::Whiteout {
+            target: rel.clone(),
+            marker: rel,
+        });
+    }
+    if let Some(name) = rel.file_name().and_then(|name| name.to_str())
+        && let Some(target) = name.strip_prefix(".wh.")
+    {
+        let parent = rel.parent().map(Path::to_path_buf).unwrap_or_default();
+        if name == ".wh..wh..opq" {
+            return Ok(LayerEntry::OpaqueMarker {
+                dir: parent,
+                marker: rel,
+            });
+        }
+        anyhow::ensure!(
+            !target.is_empty() && target != "." && target != ".." && !target.contains('/'),
+            "refusing whiteout {rel:?} in {}: a whiteout may only delete one named entry \
+             in its own directory, never \".\" or \"..\"",
+            layer.display()
+        );
+        return Ok(LayerEntry::Whiteout {
+            target: parent.join(target),
+            marker: rel,
+        });
+    }
+    Ok(LayerEntry::Payload { rel })
+}
+
+fn xattr_path(path: &Path) -> Result<std::ffi::CString, Error> {
+    use std::os::unix::ffi::OsStrExt;
+
+    std::ffi::CString::new(path.as_os_str().as_bytes())
+        .with_context(|| format!("overlay layer path {} holds a NUL", path.display()))
+}
+
+/// The value of extended attribute `name` on `path`, never following a
+/// symlink. `name` came from listing that same entry, so a value that
+/// can't be read is an error rather than an attribute to guess at.
+fn xattr_value(path: &Path, name: &str) -> Result<Vec<u8>, Error> {
+    let path_c = xattr_path(path)?;
+    let name_c = std::ffi::CString::new(name)
+        .with_context(|| format!("overlay attribute {name:?} holds a NUL"))?;
+    let mut buffer = vec![0u8; 64];
+    loop {
+        match crate::r#unsafe::lgetxattr(&path_c, &name_c, &mut buffer) {
+            Ok(size) => {
+                buffer.truncate(size);
+                return Ok(buffer);
+            }
+            Err(error) if error.raw_os_error() == Some(libc::ERANGE) => {
+                buffer.resize(buffer.len() * 2, 0);
+            }
+            Err(error) => {
+                return Err(Error::from(error).context(format!(
+                    "Failed to read the {name} attribute of {}",
+                    path.display()
+                )));
+            }
+        }
+    }
+}
+
+/// The extended attribute names of `path`, never following a symlink. A
+/// filesystem without extended attributes carries none, which also means
+/// no directory in it can be opaque.
+fn xattr_names(path: &Path) -> Result<Vec<String>, Error> {
+    let path_c = xattr_path(path)?;
+    let mut buffer = vec![0u8; 4096];
+    loop {
+        match crate::r#unsafe::llistxattr(&path_c, &mut buffer) {
+            Ok(size) => {
+                buffer.truncate(size);
+                return Ok(buffer
+                    .split(|byte| *byte == 0)
+                    .filter(|name| !name.is_empty())
+                    .map(|name| String::from_utf8_lossy(name).into_owned())
+                    .collect());
+            }
+            Err(error) if error.raw_os_error() == Some(libc::ERANGE) => {
+                buffer.resize(buffer.len() * 2, 0);
+            }
+            Err(error) if error.raw_os_error() == Some(libc::ENOTSUP) => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(Error::from(error).context(format!(
+                    "Failed to list the extended attributes of {}",
+                    path.display()
+                )));
+            }
+        }
+    }
+}
+
+/// Take the overlay bookkeeping off a copied entry. An attribute the
+/// copy didn't carry — `trusted.` ones need privilege the copy may not
+/// have had — is already gone.
+fn strip_overlay_xattrs(path: &Path) -> Result<(), Error> {
+    use std::os::unix::ffi::OsStrExt;
+
+    if std::fs::symlink_metadata(path).is_err() {
+        return Ok(());
+    }
+    let path_c = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .with_context(|| format!("rootfs path {} holds a NUL", path.display()))?;
+    for name in OVERLAY_BOOKKEEPING {
+        let name_c = std::ffi::CString::new(*name).expect("a literal attribute name");
+        match crate::r#unsafe::lremovexattr(&path_c, &name_c) {
+            Ok(()) => {}
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENODATA) | Some(libc::ENOTSUP) | Some(libc::EPERM)
+                ) => {}
+            Err(error) => {
+                return Err(Error::from(error)
+                    .context(format!("Failed to remove {name} from {}", path.display())));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Remove one entry of the tree being built, a directory with everything
+/// in it. An entry that isn't there is already deleted; every other
+/// failure stops the materialization, since a tree that kept what the
+/// image deleted is worse than no tree.
+fn remove_entry(path: &Path) -> Result<(), Error> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(Error::from(error).context(format!("Failed to inspect {}", path.display())));
+        }
+    };
+    let removed = if meta.is_dir() && !meta.file_type().is_symlink() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    removed.with_context(|| {
+        format!(
+            "Failed to remove {} while merging overlay layers",
+            path.display()
+        )
+    })
 }
 
 /// Resolve an absolute guest path to its on-host location *inside* the rootfs,
@@ -1641,6 +2201,24 @@ pub(crate) fn resolve_in_rootfs(rootfs: &Path, guest_abs: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The merge role for this libtest executable, which
+    /// [`overlay_role_command`] re-executes under `podman unshare`: a
+    /// named layer applies, and a rootfs alone clears. Run as an
+    /// ordinary case it does nothing, because nothing named a rootfs,
+    /// so it isn't coverage of anything; the integration cases drive
+    /// the merge through the real binary.
+    #[test]
+    fn apply_overlay_layer_entry() {
+        let Some(rootfs) = std::env::var_os(TEST_ROOTFS) else {
+            return;
+        };
+        match std::env::var_os(TEST_LAYER) {
+            Some(layer) => apply_overlay_layer_here(Path::new(&layer), Path::new(&rootfs))
+                .expect("apply the overlay layer"),
+            None => clear_rootfs_here(Path::new(&rootfs)).expect("clear the unready rootfs"),
+        }
+    }
 
     #[test]
     fn cache_key_is_filesystem_safe_and_stable() {
@@ -2108,27 +2686,52 @@ mod tests {
         );
     }
 
-    /// The plain tree's cache key is exactly the key computed before audited
-    /// trees existed (the reference, a NUL, the layout version), so every
-    /// cached plain tree stays valid; the audited tree's key differs from it
-    /// for store and local images alike.
+    /// A store tree's cache key names the overlay merge that built it, so
+    /// a tree materialized before the merge honoured whiteouts — one
+    /// holding files the image deleted, behind a readiness marker — is
+    /// rebuilt rather than reused. A local tree's key is exactly what it
+    /// was, since tar layers always honoured whiteouts, and the audited
+    /// tree's key differs from the plain one for both.
     #[test]
-    fn the_audited_tree_has_its_own_key_and_the_plain_key_is_unchanged() {
+    fn the_audited_tree_has_its_own_key_and_store_keys_name_the_merge() {
+        let key = |fields: &[&str]| {
+            let mut keyed = Vec::new();
+            for (at, field) in fields.iter().enumerate() {
+                if at > 0 {
+                    keyed.push(0);
+                }
+                keyed.extend_from_slice(field.as_bytes());
+            }
+            Digest::new(&keyed).to_string()
+        };
         let reference = "docker.io/library/busybox@sha256:abc123";
-        let mut keyed = Vec::from(reference.as_bytes());
-        keyed.push(0);
-        keyed.extend_from_slice(ROOTFS_LAYOUT_VERSION.as_bytes());
-        let before = Digest::new(&keyed).to_string();
         let plain = rootfs_cache_dir_for(reference, RootfsVariant::Plain).unwrap();
-        assert_eq!(plain.file_name().unwrap().to_str().unwrap(), before);
+        assert_eq!(
+            plain.file_name().unwrap().to_str().unwrap(),
+            key(&[reference, ROOTFS_LAYOUT_VERSION, STORE_OVERLAY_MERGE])
+        );
+        assert_ne!(
+            plain.file_name().unwrap().to_str().unwrap(),
+            key(&[reference, ROOTFS_LAYOUT_VERSION]),
+            "a tree built before the merge honoured whiteouts must not be reused"
+        );
         assert_eq!(plain, rootfs_cache_dir(reference).unwrap());
         let audited = rootfs_cache_dir_for(reference, RootfsVariant::Audited).unwrap();
         assert_ne!(plain, audited);
         assert_eq!(plain.parent(), audited.parent());
         let identity =
             "oci-dir@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let local = local_rootfs_cache_dir(identity, RootfsVariant::Plain).unwrap();
+        let mut keyed = Vec::from(format!("\0hermit-local-image\0{identity}").as_bytes());
+        keyed.push(0);
+        keyed.extend_from_slice(ROOTFS_LAYOUT_VERSION.as_bytes());
+        assert_eq!(
+            local.file_name().unwrap().to_str().unwrap(),
+            Digest::new(&keyed).to_string(),
+            "local trees keep their keys"
+        );
         assert_ne!(
-            local_rootfs_cache_dir(identity, RootfsVariant::Plain).unwrap(),
+            local,
             local_rootfs_cache_dir(identity, RootfsVariant::Audited).unwrap()
         );
     }

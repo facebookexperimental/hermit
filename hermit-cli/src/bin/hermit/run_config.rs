@@ -1745,6 +1745,15 @@ mod tests {
         ("strace-only", &["--strace-only"]),
         ("tmp", &["--tmp=/tmp/guest tmp"]),
         ("image", &["--image=docker.io/library/busybox@sha256:00"]),
+        // The empty value, because clearing an Entrypoint is the form a
+        // recorded builder run is likeliest to lose.
+        (
+            "entrypoint",
+            &[
+                "--image=docker.io/library/busybox@sha256:00",
+                "--entrypoint=",
+            ],
+        ),
         ("audit", &["--audit=/tmp/audit record"]),
         // INTERNAL (`hermit reproduce`'s rerun): saved as given, like any
         // option; a step record's `inputs` leave it out.
@@ -1795,6 +1804,24 @@ mod tests {
         ("manifest", &["--manifest=never"]),
     ];
 
+    /// Further forms of an option the table above already samples once,
+    /// where one form can't prove what another risks. The census in
+    /// `every_option_has_a_round_trip_sample` reads the table alone, so
+    /// it still holds exactly one row per option; both round trips read
+    /// these as well.
+    const EXTRA_RUN_SAMPLES: &[(&str, &[&str])] = &[
+        // The empty entrypoint is the form likeliest to be lost, and the
+        // JSON array is the one with quoting to lose: brackets, quotes,
+        // an escaped quote and a space, all inside one scalar string.
+        (
+            "entrypoint",
+            &[
+                "--image=docker.io/library/busybox@sha256:00",
+                r#"--entrypoint=["/bin/bash","-lc","echo \"hi there\""]"#,
+            ],
+        ),
+    ];
+
     /// Every sample row with its section.
     fn samples() -> impl Iterator<Item = (Section, &'static str, &'static [&'static str])> {
         let rows = |section, rows: &'static [(&'static str, &'static [&'static str])]| {
@@ -1802,6 +1829,16 @@ mod tests {
                 .map(move |(long, tokens)| (section, *long, *tokens))
         };
         rows(Section::Global, GLOBAL_SAMPLES).chain(rows(Section::Run, RUN_SAMPLES))
+    }
+
+    /// [`samples`] and the further forms in [`EXTRA_RUN_SAMPLES`], which
+    /// is what a round trip has to carry.
+    fn sample_forms() -> impl Iterator<Item = (Section, &'static str, &'static [&'static str])> {
+        samples().chain(
+            EXTRA_RUN_SAMPLES
+                .iter()
+                .map(|(long, tokens)| (Section::Run, *long, *tokens)),
+        )
     }
 
     /// The guest every sample runs, with arguments that look like options.
@@ -1895,7 +1932,7 @@ mod tests {
     /// it too.
     #[test]
     fn every_option_survives_a_manifest_and_from() {
-        for (section, long, tokens) in samples() {
+        for (section, long, tokens) in sample_forms() {
             let named_v2 = match section {
                 Section::Global => argv(tokens, &["--cpu-profile", "x86-64-v2"], GUEST),
                 Section::Run => argv(
@@ -2332,7 +2369,7 @@ mod tests {
     fn every_option_survives_save_and_load() {
         let (default, reloaded_default, _) = save_and_load(&sample_argv(Section::Run, &[]));
         assert_eq!(default, reloaded_default);
-        for (section, long, tokens) in samples() {
+        for (section, long, tokens) in sample_forms() {
             let (before, after, saved) = save_and_load(&sample_argv(section, tokens));
             assert_eq!(before, after, "--{long}: {saved:#?}");
             let entries = match section {

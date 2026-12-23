@@ -2272,9 +2272,20 @@ Hermit runs). The guest gets an isolated writable `/tmp`,
 the image's declared environment over the minimal base environment
 (`--base-env` is not applied with `--image`), a fresh `/proc`, and a
 minimal `/dev` (`null`, `zero`, `full`, `random`, `urandom`, `pts`). The
-image's `Entrypoint` always wraps the program, as in Docker: an explicit
-program (and its arguments) replace only the image's `Cmd`, which is the
-default when no program is given.
+image's `Entrypoint` wraps the program by default, as in Docker: an
+explicit program (and its arguments) replace only the image's `Cmd`,
+which is the default when no program is given. `--entrypoint` overrides
+it, so a builder image can run as something other than its default
+program. It follows podman's flag for the shapes that mean something:
+`--entrypoint=` or `--entrypoint=[]` clears the entrypoint, a plain
+value is one program and is never split on spaces, a JSON array of
+strings is a program with arguments, and touching the entrypoint
+resets the image's `Cmd`, so a replaced entrypoint stands alone where
+the run gives no program. Where podman would misparse a value instead
+— malformed JSON, or an array holding anything but strings — Hermit
+refuses it by name rather than inventing a program, and a cleared
+entrypoint with no program is refused by name too. Run configs,
+manifests and audit records hold the flag as given, so a recorded run reproduces with the same override.
 
 `--mount` and `--bind` compose with `--image` much as with
 `docker run`: their targets are paths inside the image rootfs, created

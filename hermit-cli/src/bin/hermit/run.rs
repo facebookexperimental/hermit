@@ -2535,6 +2535,28 @@ pub struct RunOpts {
     #[clap(long, value_name = "OCI-REFERENCE")]
     image: Option<String>,
 
+    /// Override the image's `Entrypoint`, so an image built to run one
+    /// program can run another. This follows `podman run --entrypoint`
+    /// for the shapes that mean something: a plain value is one program
+    /// and is never split on spaces (`--entrypoint=/bin/bash`), a JSON
+    /// array of strings is a program with arguments
+    /// (`--entrypoint='["/bin/bash","-lc"]'`), an empty value or `[]`
+    /// clears the entrypoint altogether (`--entrypoint= -- /bin/sh
+    /// script.sh`), which is what running a builder image as something
+    /// else usually wants, and touching the entrypoint resets the
+    /// image's `Cmd`, again as podman does. Where podman would misparse
+    /// a value instead of refusing it, Hermit refuses it by name:
+    /// malformed JSON, an array holding anything but strings, and an
+    /// array whose first string is empty don't become a program nobody
+    /// meant. With no program after `--` a replaced entrypoint stands
+    /// alone, and a cleared one leaves nothing to run, which Hermit
+    /// refuses by name too. Without this flag
+    /// nothing changes, and the image's `Entrypoint` still wraps the
+    /// program or, where the run gives none, its `Cmd`. Needs `--image`
+    /// (or `hermit oci run`, which takes the image as a positional).
+    #[clap(long, value_name = "PROGRAM", allow_hyphen_values = true)]
+    entrypoint: Option<String>,
+
     /// Run the guest as an auditable step and write its record to DIR, which
     /// must be absent or an empty directory. `hermit reproduce DIR` reruns the
     /// step and checks that it produces the same output. An audited run is an
@@ -13815,6 +13837,75 @@ fn oci_argv_applies_entrypoint_and_cmd_defaults() {
 }
 
 #[test]
+fn entrypoint_override_parses_podmans_shapes_and_refuses_the_rest() {
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    // Clearing, in both spellings podman accepts for it.
+    for cleared in ["", "[]"] {
+        assert_eq!(
+            RunOpts::entrypoint_override(cleared).unwrap(),
+            Vec::<String>::new(),
+            "{cleared:?}"
+        );
+    }
+    assert_eq!(
+        RunOpts::entrypoint_override("/bin/bash").unwrap(),
+        s(&["/bin/bash"])
+    );
+    // One program, never split on spaces: a path may hold one.
+    assert_eq!(
+        RunOpts::entrypoint_override("/bin/my shell -lc").unwrap(),
+        s(&["/bin/my shell -lc"])
+    );
+    assert_eq!(
+        RunOpts::entrypoint_override(r#"["/bin/bash","-lc","echo hi"]"#).unwrap(),
+        s(&["/bin/bash", "-lc", "echo hi"])
+    );
+    // Nothing is trimmed, so a space before a bracket names a program
+    // with a space in it where podman would still read JSON.
+    assert_eq!(
+        RunOpts::entrypoint_override(r#" ["/bin/bash"]"#).unwrap(),
+        s(&[r#" ["/bin/bash"]"#])
+    );
+    // The shapes podman misparses into a program or a holed argv.
+    for refused in [
+        r#"[""]"#,
+        "[null]",
+        r#"["/bin/bash""#,
+        r#"["/bin/bash",7]"#,
+        "[7]",
+    ] {
+        let message = RunOpts::entrypoint_override(refused)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("--entrypoint"), "{refused}: {message}");
+    }
+    // The composition the override feeds: a cleared entrypoint with the
+    // Cmd it reset leaves an explicit program alone, and nothing at all
+    // where the run gave none.
+    assert_eq!(
+        RunOpts::oci_argv(&[], &[], Some(PathBuf::from("/bin/sh")), s(&["x.sh"])),
+        Some((PathBuf::from("/bin/sh"), s(&["x.sh"])))
+    );
+    assert_eq!(RunOpts::oci_argv(&[], &[], None, vec![]), None);
+    assert_eq!(
+        RunOpts::oci_argv(&s(&["/bin/bash", "-lc"]), &[], None, vec![]),
+        Some((PathBuf::from("/bin/bash"), s(&["-lc"]))),
+        "a replaced entrypoint stands alone, without the image's Cmd"
+    );
+}
+
+#[test]
+fn entrypoint_without_an_image_is_refused_by_name() {
+    let mut opts = RunOpts::parse_from(["fakehermit", "--entrypoint=/bin/sh", "--", "/bin/sh"]);
+    let message = opts
+        .validate_args_with_perf_support(true)
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("--entrypoint"), "message: {message}");
+    assert!(message.contains("--image"), "message: {message}");
+}
+
+#[test]
 fn image_conflicts_with_no_namespace_with_explanatory_error() {
     // Its image paths reach Hermit's cache and podman: keep both in this test's own folder.
     let isolated_home = tempfile::tempdir().expect("an isolated cache root and podman home");
@@ -15555,8 +15646,10 @@ impl RunOpts {
     ///
     /// With an explicit program, the image Entrypoint (if any) is prepended and
     /// the explicit program replaces Cmd. With no program, Entrypoint+Cmd
-    /// becomes the program. Without an image this only enforces that a program
-    /// was given, as clap did when PROGRAM was required.
+    /// becomes the program. `--entrypoint` replaces or clears the
+    /// Entrypoint first and resets Cmd, as podman's flag does. Without an
+    /// image this refuses that flag and otherwise only enforces that a
+    /// program was given, as clap did when PROGRAM was required.
     fn resolve_image_default_program(&mut self) -> Result<(), Error> {
         if self.image_program_resolved {
             return Ok(());
@@ -15569,6 +15662,11 @@ impl RunOpts {
             self.image = Some(crate::app::image::canonical_image_ref(image));
         }
         let Some(image) = self.image.clone() else {
+            if self.entrypoint.is_some() {
+                anyhow::bail!(
+                    "--entrypoint overrides an image's Entrypoint, so it needs an image:                      pass --image=REFERENCE (or run `hermit oci run IMAGE --entrypoint=...`),                      or drop --entrypoint"
+                );
+            }
             if self.program.is_none() {
                 anyhow::bail!("no guest program given; pass a program after `--`");
             }
@@ -15620,6 +15718,12 @@ impl RunOpts {
             Some(c) => (c.entrypoint, c.cmd),
             None => (Vec::new(), Vec::new()),
         };
+        // Touching the entrypoint resets Cmd, so a replaced entrypoint
+        // doesn't inherit arguments meant for the image's own program.
+        let (entrypoint, cmd) = match &self.entrypoint {
+            Some(value) => (Self::entrypoint_override(value)?, Vec::new()),
+            None => (entrypoint, cmd),
+        };
         match Self::oci_argv(
             &entrypoint,
             &cmd,
@@ -15631,11 +15735,50 @@ impl RunOpts {
                 self.args = args;
                 Ok(())
             }
+            None if self.entrypoint.is_some() => anyhow::bail!(
+                "no guest program given: --entrypoint= cleared the Entrypoint of image \
+                 {image} and changing it reset the image's Cmd, so nothing is left to run \
+                 by default; pass an explicit guest program after `--`"
+            ),
             None => anyhow::bail!(
                 "image {image} declares no Entrypoint or Cmd to run by default; \
                  pass an explicit guest program after `--`"
             ),
         }
+    }
+
+    /// The `--entrypoint` value as an argv: empty and `[]` clear the
+    /// entrypoint, a value starting with `[` must be a JSON array of
+    /// strings, and anything else is one program, never split on spaces
+    /// or trimmed, so a space before a bracket is part of a program
+    /// name. Podman composes the meaningful shapes the same way and
+    /// barely refuses anything else — malformed JSON becomes a program
+    /// literally named for the text, and `[null]` or `["/bin/sh",7]`
+    /// become an argv with holes in it. Hermit refuses those by name
+    /// rather than inventing a program nobody meant.
+    fn entrypoint_override(value: &str) -> Result<Vec<String>, Error> {
+        if value.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !value.starts_with('[') {
+            return Ok(vec![value.to_string()]);
+        }
+        let argv: Vec<String> = serde_json::from_str(value).map_err(|error| {
+            Error::msg(format!(
+                "--entrypoint={value} starts with '[', so it must be a JSON array of \
+                 strings such as '[\"/bin/bash\",\"-lc\"]', and it isn't: {error}. Give one \
+                 program instead, or --entrypoint= to clear the image's Entrypoint."
+            ))
+        })?;
+        if argv.is_empty() {
+            return Ok(argv);
+        }
+        anyhow::ensure!(
+            argv.first().is_some_and(|program| !program.is_empty()),
+            "--entrypoint={value} names no program; give --entrypoint= or --entrypoint=[] \
+             to clear the image's Entrypoint, or a JSON array whose first string is the program"
+        );
+        Ok(argv)
     }
 
     /// OCI argv composition: Entrypoint is always prepended; an explicit program
