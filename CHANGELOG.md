@@ -32,6 +32,10 @@ branches from 0.5.0.
   qualifies, and is refused by the host checks where it does not.
   Host CPUID still cannot reach a trial, because no preemption record
   binds the host's CPUID state.
+- The pinned Rust toolchain moves to stable 1.100.0, the release the
+  internal build already uses, and the hermetic validation image is
+  rebuilt and repinned with it from two clean isolated Nix stores that
+  agreed byte for byte. The five composed mini images didn't change.
 - `/proc/locks`: a guest whose list is longer than a page gets the list as
   of one moment. The kernel prints the file a page per `read` and restarts
   its walk at every `read`, so a lock the host took or released between two

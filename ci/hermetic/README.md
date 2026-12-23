@@ -92,18 +92,18 @@ checker is read-only and does not build, load, inspect, or silently repair an
 image. Both `-h` and `--help` describe this interface; its unit tests run with
 `rust-script --test ci/hermetic/check-image-provenance.rs`.
 
-The current pin is the 8cc3da4d image that `image.digest` and
+The current pin is the 9199f5d1 image that `image.digest` and
 `image.provenance.json` record; those two files govern, and this paragraph
-only summarizes them. It supersedes 4e1605ec, whose root pinned nightly Rust:
-the repin moves the image toolchain to the exact stable 1.97.1 the
-repository builds with, retaining the gVisor C++ test libraries 4e1605ec
-added. Earlier pins in the lineage added `curl` for
+only summarizes them. It supersedes 8cc3da4d, whose root pinned stable Rust
+1.97.1: the repin moves the image toolchain to the exact stable 1.100.0
+fbsource and both repository pins moved to, holding nixpkgs still so the
+toolchain is the one variable. Earlier pins in the lineage added `curl` for
 `test.record_replay` (https://github.com/rrnewton/hermit/issues/3786) and
 liblzma for libunwind's static pkg-config closure (after Reverie
 https://github.com/rrnewton/reverie/pull/942). Two builds of the recorded
 source commit used independent source snapshots, physical Nix stores that
 did not exist before the build, and Podman stores; both produced the same
-archive bytes and loaded the same 8cc3da4d image (full digests, layer
+archive bytes and loaded the same 9199f5d1 image (full digests, layer
 sizes, and run identities are in the receipt, not duplicated here).
 
 This proves same-host reproducibility for the recorded method only; it makes no
@@ -112,12 +112,12 @@ bounded to 2 CPUs (`CPUQuota=200%`), 8 GiB of memory with no swap and 2400
 seconds of wall time, running `nix --store <build-root>/nix-root build .#image`
 with fetches through the host forward proxy: each new store substituted only
 from cache.nixos.org under its trusted key, and the recorded realized inputs
-(rust-script, cargo-nextest and coreutils) were removed and rebuilt in each
-store. Both builds forced the Nix sandbox on (`--option sandbox true`, the
+(rust-script, cargo-nextest and coreutils) were built in each clean store,
+since no clean store held them. Both builds forced the Nix sandbox on (`--option sandbox true`, the
 issue-5031 fix), so no host shell or host path is an image input. The receipt
 records the build-time Nix version; its evidence limitations name what it does
 not preserve: the service environment's values, the build logs and path-info
-records, and the superseded 4e1605ec archive bytes. `build-image.sh` remains
+records, and the superseded 8cc3da4d archive bytes. `build-image.sh` remains
 useful for a local one-off build, but one such build is not sufficient
 evidence for another reviewed repin. A future repin must replace the digest
 and provenance together with two new agreeing isolated builds.
@@ -430,7 +430,7 @@ its required single-run and 200-run evidence remain unexecuted in this change.
   explicit `/tmp` the backend-abstraction gate failed at `mktemp`, and it failed
   in its *negative control*, so it reported itself untrustworthy rather than
   passing vacuously. Good failure mode; the directory still has to exist.
-- The image pins `rustc 1.97.1 (8bab26f4f 2026-07-14)`, the exact stable
+- The image pins `rustc 1.100.0 (0ef1bc386 2026-11-09)`, the exact stable
   release `rust-toolchain.toml` names, so host and pinned-root validation
   use the same compiler rather than quietly splitting.
 

@@ -37,14 +37,14 @@ use sha2::Sha256;
 const PROVENANCE: &str = "ci/hermetic/image.provenance.json";
 const PIN: &str = "ci/hermetic/image.digest";
 const METHOD: &str = "two-clean-isolated-nix-stores-v1";
-const SUPERSEDED_REFERENCE: &str = "localhost/hermit-hermetic-validate@sha256:4e1605ecbb13a6c5c6f45f4259f49e2c07efb21a7e6e7b7aabb5b97329232d6e";
+const SUPERSEDED_REFERENCE: &str = "localhost/hermit-hermetic-validate@sha256:8cc3da4d4aad5a5322ab6358bfb805c4f3662db1ce5cab217289547cb3f5752f";
 const SUPERSEDED_ARCHIVE_SHA256: &str =
-    "df1f0dd4f9aa0c82fd6fedceac64d5607143add2f8d0d40a0163850b19289453";
-/// The replaced 4e1605ec root pins nightly Rust; the rationale must name the property
+    "00e0b5e547d7f7905ca88c77e880833d2d29bb1f980d05ac1debec6104bdb08f";
+/// The replaced 8cc3da4d root pins Rust 1.97.1; the rationale must name the property
 /// this repin repairs (the pin is now the reproducible isolated build).
 const RATIONALE_MARKER: &str = "reproducible";
 /// Both isolated builds recorded `nix --version` before building.
-const RECORDED_NIX_VERSION: &str = "nix (Nix) 2.35.2";
+const RECORDED_NIX_VERSION: &str = "nix (Nix) 2.36.0";
 const INPUT_PATHS: [&str; 4] = [
     "ci/hermetic/build-image.sh",
     "ci/hermetic/flake.lock",
@@ -52,13 +52,13 @@ const INPUT_PATHS: [&str; 4] = [
     "ci/hermetic/guest-paths.txt",
 ];
 const EVIDENCE_LIMITATIONS: [&str; 7] = [
-    "Each service ran under systemd-run with only PATH and NIX_SSL_CERT_FILE set explicitly; fetches went through the host forward proxy (with-proxy). Only variable names were recorded, not their values.",
-    "Each build substituted only from cache.nixos.org under its trusted key; the removed realized inputs (rust-script, cargo-nextest and coreutils) were rebuilt in each store. Substituted paths are trusted by Nix signature or content hash and NAR hash, not rebuilt.",
-    "Both builds forced the Nix sandbox on (--option sandbox true), so builders ran as unprivileged nixbld users with a fixed build directory; no host shell or host path is an image input. This is the issue-5031 fix the previous receipt could not claim (its builds ran unsandboxed).",
+    "Each service ran under systemd-run with PATH and NIX_SSL_CERT_FILE set explicitly, plus a private HOME, TMPDIR and NIX_CONF_DIR the build script selected; fetches went through the host forward proxy (with-proxy). Only variable names were recorded, not their values.",
+    "Each build substituted only from cache.nixos.org under its trusted key; the realized inputs (rust-script, cargo-nextest and coreutils) were built in each clean store, since no clean store held them. Substituted paths are trusted by Nix signature or content hash and NAR hash, not rebuilt.",
+    "Both builds forced the Nix sandbox on (--option sandbox true, sandbox-fallback = false) under a single-user Nix with an empty build-users-group, so builders ran in sandbox user namespaces with a fixed build directory and no host shell or host path is an image input. This host has no nixbld users, which the previous receipt's wording assumed.",
     "Build logs, unit records and Nix path-info records were retained only on the build host; this receipt does not authenticate them.",
-    "The superseded 4e1605ec archive was not rebuilt for this receipt; its df1f0dd4 SHA-256 is carried from the prior receipt that produced the replaced pin.",
-    "The recorded build-source commit and tree are historical review evidence. Rebases can rewrite their ancestry; live verification establishes equivalence only for the four enumerated image input files, not the complete source tree or archive.",
-    "The flake.nix input was re-attested by evaluation, not by rebuild: the builds below used flake.nix 663f05a9; the current file is b0ac537c, accepted only because the pinned derivation re-evaluates identically with groups.nix aborting (flake_reattestation).",
+    "The superseded 8cc3da4d archive was not rebuilt for this receipt; its 00e0b5e5 SHA-256 is carried from the prior receipt that produced the replaced pin.",
+    "The recorded build-source commit and tree are historical review evidence. The commit is a local snapshot of the fbsource Hermit tree plus the repin inputs, made because the new flake does not exist in Git until this change lands and exports; live verification establishes equivalence only for the four enumerated image input files, not the complete source tree or archive.",
+    "The flake.nix input was also re-attested by abort-stub evaluation: with groups.nix replaced by a throw, the monolith derivation re-evaluates to the same path the two builds built (flake_reattestation), so the monolith does not depend on groups.nix.",
 ];
 
 struct ExpectedRun {
@@ -72,20 +72,20 @@ struct ExpectedRun {
 
 const EXPECTED_RUNS: [ExpectedRun; 2] = [
     ExpectedRun {
-        run_id: "hermetic-stable-abseil-repin5-c.service",
-        source_snapshot_identity: "src@50:3834828530",
-        nix_store_identity: "nix-root/nix@50:3834843063",
-        podman_store_identity: "musestable-5213-abseil-repin/c/podman-data",
-        memory_peak_bytes: 8590163968,
-        cpu_nanoseconds: 1774605025000,
+        run_id: "rust449-image-a.service",
+        source_snapshot_identity: "src@1048697:2256799",
+        nix_store_identity: "nix@1048697:2262137",
+        podman_store_identity: "podman-data@1048697:3010255",
+        memory_peak_bytes: 8590200832,
+        cpu_nanoseconds: 1641580322000,
     },
     ExpectedRun {
-        run_id: "hermetic-stable-abseil-repin5-d.service",
-        source_snapshot_identity: "src@50:3834836059",
-        nix_store_identity: "nix-root/nix@50:3834843081",
-        podman_store_identity: "musestable-5213-abseil-repin/d/podman-data",
-        memory_peak_bytes: 8590176256,
-        cpu_nanoseconds: 1776617838000,
+        run_id: "rust449-image-b.service",
+        source_snapshot_identity: "src@1048697:1078020",
+        nix_store_identity: "nix@1048697:1083356",
+        podman_store_identity: "podman-data@1048697:1831473",
+        memory_peak_bytes: 8590200832,
+        cpu_nanoseconds: 1542951874000,
     },
 ];
 
@@ -515,11 +515,11 @@ fn validate_semantics(root: &Value) -> Result<(), String> {
         "flake_reattestation",
     )?;
     if string(reatt, "built_flake_sha256", "flake_reattestation")?
-        != "663f05a959d1c741729e0b79a8dc39a7bf55503c98df758a54f3976f99469a53"
+        != "3961751285569479d4294d6d148fab701057e4f3a6591909119311c56fdd65dc"
         || string(reatt, "stub_text", "flake_reattestation")?
             != "throw \"groups.nix evaluated: monolith depends on groups\"\n"
         || string(reatt, "evaluated_drv_path", "flake_reattestation")?
-            != "/nix/store/0am28327vyciiq0s4ahlz03d2kfc2rbk-hermit-hermetic-validate.tar.gz.drv"
+            != "/nix/store/1cqbfxcj41ajdh81vkv56aha5k21gryc-hermit-hermetic-validate.tar.gz.drv"
         || string(reatt, "nix_version", "flake_reattestation")? != "nix (Nix) 2.36.0"
     {
         return Err("flake_reattestation must record the abort-stub evaluation exactly".into());
@@ -529,10 +529,10 @@ fn validate_semantics(root: &Value) -> Result<(), String> {
         "flake_reattestation.current_flake_sha256",
     )?;
     if string(reatt, "current_flake_sha256", "flake_reattestation")?
-        != "b0ac537cbbf3978e03c7ff2b1980945ec2f677821fcc902fe1d7eb05f53f5393"
+        != "3961751285569479d4294d6d148fab701057e4f3a6591909119311c56fdd65dc"
     {
         return Err(
-            "flake_reattestation.current_flake_sha256 must pin the evaluated b0ac537c flake; a later flake needs a new evaluation"
+            "flake_reattestation.current_flake_sha256 must pin the evaluated 39617512 flake; a later flake needs a new evaluation"
                 .into(),
         );
     }
@@ -577,13 +577,13 @@ fn validate_semantics(root: &Value) -> Result<(), String> {
     let new = string(repin, "replacement_reference", "repin")?;
     if old != SUPERSEDED_REFERENCE {
         return Err(format!(
-            "repin.superseded_reference must retain the replaced 4e1605ec reference {SUPERSEDED_REFERENCE:?}"
+            "repin.superseded_reference must retain the replaced 8cc3da4d reference {SUPERSEDED_REFERENCE:?}"
         ));
     }
     let old_archive = string(repin, "superseded_archive_sha256", "repin")?;
     if old_archive != SUPERSEDED_ARCHIVE_SHA256 {
         return Err(format!(
-            "repin.superseded_archive_sha256 must retain the 4e1605ec build's df1f0dd4 archive SHA-256 {SUPERSEDED_ARCHIVE_SHA256:?}"
+            "repin.superseded_archive_sha256 must retain the 8cc3da4d build's 00e0b5e5 archive SHA-256 {SUPERSEDED_ARCHIVE_SHA256:?}"
         ));
     }
     if old == new || !string(repin, "rationale", "repin")?.contains(RATIONALE_MARKER) {
@@ -1723,7 +1723,7 @@ mod tests {
             (
                 "/flake_reattestation/current_flake_sha256",
                 Value::String("a".repeat(64)),
-                "must pin the evaluated b0ac537c flake",
+                "must pin the evaluated 39617512 flake",
             ),
             (
                 "/flake_reattestation/evaluated_drv_path",
@@ -2345,7 +2345,7 @@ mod tests {
         assert!(
             validate_semantics(&reference)
                 .unwrap_err()
-                .contains("must retain the replaced 4e1605ec reference")
+                .contains("must retain the replaced 8cc3da4d reference")
         );
 
         let mut archive = record();
@@ -2353,7 +2353,7 @@ mod tests {
         assert!(
             validate_semantics(&archive)
                 .unwrap_err()
-                .contains("must retain the 4e1605ec build's df1f0dd4 archive SHA-256")
+                .contains("must retain the 8cc3da4d build's 00e0b5e5 archive SHA-256")
         );
     }
 

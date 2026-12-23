@@ -8046,7 +8046,7 @@ the host syscall-table test will fail by name\n"
         );
         let wrong = command.replace(
             reference,
-            "localhost/hermit-hermetic-validate@sha256:8cc3da4d4aad5a5322ab6358bfb805c4f3662db1ce5cab217289547cb3f5752f",
+            "localhost/hermit-hermetic-validate@sha256:9199f5d11d8f6aa4886974f4a69d644dee6892915d8ff17015846bc8eca56785",
         );
         assert!(refresh_pinned_root_environment("e2e.manifest_system_utils", &wrong).is_err());
         // Committed DAG: exactly the system-utils bucket carries it.

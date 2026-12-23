@@ -45,7 +45,7 @@
     },
     "source": {
         "repository": "https://github.com/rrnewton/hermit",
-        "definition_commit": "efacb97b0a46744b774fe3fcc191ec44fbf8fd0f",
+        "definition_commit": "42bdb31c2c667b15d42fb9e6a8a63b03c353fa0b",
         "inputs": [
             {
                 "path": "ci/hermetic/groups.nix",
@@ -54,12 +54,12 @@
             },
             {
                 "path": "ci/hermetic/flake.nix",
-                "sha256": "b0ac537cbbf3978e03c7ff2b1980945ec2f677821fcc902fe1d7eb05f53f5393",
-                "size_bytes": 17305
+                "sha256": "3961751285569479d4294d6d148fab701057e4f3a6591909119311c56fdd65dc",
+                "size_bytes": 17524
             },
             {
                 "path": "ci/hermetic/flake.lock",
-                "sha256": "4dd3d1f5e3eb8162627729bef5e334895671eda44f94bab2cf5d80a28c0cf8e0",
+                "sha256": "c499b88d200aaa823102e36b763861a857bee0a8244e9cf3d4aea202958e9b6b",
                 "size_bytes": 1193
             },
             {
@@ -84,8 +84,8 @@
             },
             {
                 "name": "rust-overlay",
-                "revision": "ab450d47a3f906d19de1b332915bfc6e5b29c853",
-                "nar_hash": "sha256-48/4bbmK3W3Av3YPnrFb/tVQXPvBwU6kyM3Pb13VVD8="
+                "revision": "5aa410a1df0e4e9c25f3818320651c2bddf66aff",
+                "nar_hash": "sha256-fosvQ7eeQMrh6RvUXotBc6d92dHskAI6tu1EERJQ2LY="
             }
         ]
     },
