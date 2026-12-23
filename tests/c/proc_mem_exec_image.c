@@ -29,7 +29,14 @@
  * give.
  *   s4  no exec: the opener's forked child writes zero bytes through the file
  *       it inherited. Linux returns 0 for a zero-length write before it
- *       touches any memory (mem_rw's loop never runs).
+ *       touches any memory (mem_rw's loop never runs);
+ *   s6  no exec, beside s4: the same forked child writes three actual bytes
+ *       through the inherited file. The opener stays alive waiting for the
+ *       child, so Linux takes its user reference (mem_rw's mmget_not_zero)
+ *       and writes the opener's array; the child's own copy-on-write copy of
+ *       the array doesn't change. The guest prints the call's result and
+ *       errno with both copies classified byte for byte, and its runner
+ *       compares them with what each mode must give.
  */
 
 #define _GNU_SOURCE
@@ -82,11 +89,37 @@ static int unchanged(void) {
   return 1;
 }
 
+/* The three bytes a scenario writes at target[4], where it writes any. */
+static const unsigned char write_bytes[3] = {0xaa, 0xbb, 0xcc};
+
+/*
+ * How one copy of the array stands, byte for byte: every byte still the
+ * fill, or exactly the written bytes at 4 and the fill everywhere else.
+ * Anything else is "other", which no mode's expectation admits.
+ */
+static const char* target_state(const unsigned char* copy) {
+  int same = 1;
+  int written = 1;
+  for (size_t i = 0; i < sizeof(target); i++) {
+    unsigned char expect =
+        i >= 4 && i < 4 + sizeof(write_bytes) ? write_bytes[i - 4] : FILL;
+    same = same && copy[i] == FILL;
+    written = written && copy[i] == expect;
+  }
+  return same ? "unchanged" : written ? "written" : "other";
+}
+
+static void copy_target(unsigned char* copy) {
+  for (size_t i = 0; i < sizeof(target); i++) {
+    copy[i] = target[i];
+  }
+}
+
 /* The new image's write through the file into its own array. */
 static int write_new_image(int fd, const char* scenario) {
-  static const unsigned char bytes[3] = {0xaa, 0xbb, 0xcc};
   errno = 0;
-  ssize_t rc = pwrite(fd, bytes, sizeof(bytes), (off_t)(uintptr_t)&target[4]);
+  ssize_t rc = pwrite(
+      fd, write_bytes, sizeof(write_bytes), (off_t)(uintptr_t)&target[4]);
   int err = rc < 0 ? errno : 0;
   int same = unchanged();
   printf(
@@ -297,6 +330,104 @@ static int s4_open_and_fork(void) {
   return WEXITSTATUS(wstatus);
 }
 
+/* What s6's child reports: its write's result, and its own copy after it. */
+struct s6_report {
+  ssize_t rc;
+  int err;
+  unsigned char child[sizeof(target)];
+};
+
+static void write_all(int fd, const void* buf, size_t len) {
+  const unsigned char* at = buf;
+  while (len > 0) {
+    ssize_t done = write(fd, at, len);
+    if (done < 0 && errno == EINTR) {
+      continue;
+    }
+    if (done <= 0) {
+      die("write report");
+    }
+    at += done;
+    len -= (size_t)done;
+  }
+}
+
+static void read_all(int fd, void* buf, size_t len) {
+  unsigned char* at = buf;
+  while (len > 0) {
+    ssize_t done = read(fd, at, len);
+    if (done < 0 && errno == EINTR) {
+      continue;
+    }
+    if (done <= 0) {
+      die("read report");
+    }
+    at += done;
+    len -= (size_t)done;
+  }
+}
+
+/*
+ * s6: the forked child writes three actual bytes through the inherited
+ * file, where s4 writes none. The child reports its result and its own
+ * copy of the array over a pipe; the opener, which stays alive throughout,
+ * reads the report, waits for the child, and only then copies its own
+ * array, so both copies stand as the write left them. The guest decides
+ * nothing about the outcome: it prints the one line and exits 0 once the
+ * protocol completes, because what the write must give differs by mode
+ * and belongs to the runner.
+ */
+static int s6_open_and_fork_a_writer(void) {
+  int report_pipe[2];
+  if (pipe2(report_pipe, O_CLOEXEC) != 0) {
+    die("pipe2");
+  }
+  int fd = open("/proc/self/mem", O_RDWR);
+  if (fd < 0) {
+    die("open /proc/self/mem");
+  }
+  pid_t child = fork();
+  if (child < 0) {
+    die("fork");
+  }
+  if (child == 0) {
+    close(report_pipe[0]);
+    /* Zeroed whole: no padding byte of the report is left to chance. */
+    struct s6_report report;
+    memset(&report, 0, sizeof(report));
+    errno = 0;
+    report.rc = pwrite(
+        fd, write_bytes, sizeof(write_bytes), (off_t)(uintptr_t)&target[4]);
+    report.err = report.rc < 0 ? errno : 0;
+    copy_target(report.child);
+    write_all(report_pipe[1], &report, sizeof(report));
+    close(report_pipe[1]);
+    _exit(0);
+  }
+  close(report_pipe[1]);
+  struct s6_report report;
+  read_all(report_pipe[0], &report, sizeof(report));
+  close(report_pipe[0]);
+  int wstatus;
+  if (waitpid(child, &wstatus, 0) != child) {
+    die("waitpid");
+  }
+  if (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0) {
+    fprintf(stderr, "proc-mem-exec: the child failed\n");
+    return 2;
+  }
+  unsigned char parent[sizeof(target)];
+  copy_target(parent);
+  printf(
+      "proc-mem-exec: s6 rc=%zd errno=%s child=%s parent=%s\n",
+      report.rc,
+      errno_name(report.err),
+      target_state(report.child),
+      target_state(parent));
+  fflush(stdout);
+  return 0;
+}
+
 /* s5: the first exec, to an image that opens the file itself. */
 static int s5_exec(char* self) {
   char* const args[] = {self, "s5-mid", NULL};
@@ -344,6 +475,9 @@ int main(int argc, char** argv) {
   if (argc == 2 && strcmp(argv[1], "s4") == 0) {
     return s4_open_and_fork();
   }
+  if (argc == 2 && strcmp(argv[1], "s6") == 0) {
+    return s6_open_and_fork_a_writer();
+  }
   if (argc == 2 && strcmp(argv[1], "s5") == 0) {
     return s5_exec(argv[0]);
   }
@@ -353,6 +487,6 @@ int main(int argc, char** argv) {
   if (argc == 3 && strcmp(argv[1], "s5-after") == 0) {
     return write_new_image(atoi(argv[2]), "s5");
   }
-  fprintf(stderr, "usage: %s s1|s2|s3|s4|s5\n", argv[0]);
+  fprintf(stderr, "usage: %s s1|s2|s3|s4|s5|s6\n", argv[0]);
   return 2;
 }

@@ -6407,7 +6407,8 @@ fn readonly_proc_record_replay_serves_a_guests_writes_to_its_own_memory() {
 }
 
 /// The one result line tests/c/proc_mem_exec_image.c prints for `scenario`:
-/// the new image's write through a /proc mem file of its opener's old image.
+/// a write through a /proc mem file by a writer that isn't the image which
+/// opened it, whether a new image after an exec or a forked child.
 fn proc_mem_exec_image_line<'a>(output: &'a str, scenario: &str) -> Option<&'a str> {
     let prefix = format!("proc-mem-exec: {scenario} rc=");
     let mut lines = output.lines().filter(|line| line.starts_with(&prefix));
@@ -6419,14 +6420,17 @@ fn proc_mem_exec_image_line<'a>(output: &'a str, scenario: &str) -> Option<&'a s
     line
 }
 
-/// tests/c/proc_mem_exec_image.c's `scenario` (s1 to s5), natively first and
+/// tests/c/proc_mem_exec_image.c's `scenario` (s1 to s6), natively first and
 /// then under ptrace on the read-only /proc fallback, with `extra` run flags.
 /// In s1 to s3 and s5, natively the write moves nothing and returns 0: the file
 /// names its opener's old image, which nothing uses after the exec (fs/proc/base.c:
 /// proc_mem_open pins the mm struct, and mem_rw's mmget_not_zero fails). In s4,
 /// which makes no exec, the opener's forked child writes zero bytes through the
-/// inherited file, and mem_rw's loop never runs, so it returns 0. So a failure
-/// under Hermit is Hermit's.
+/// inherited file, and mem_rw's loop never runs, so it returns 0. In s6 the
+/// same child writes three actual bytes, and there Linux does the write: the
+/// opener stays alive waiting, so mmget_not_zero succeeds and mem_rw writes
+/// the opener's array, while the child's own copy-on-write copy doesn't
+/// change. So a failure under Hermit is Hermit's.
 fn proc_mem_exec_image_run(scenario: &str, extra: &[&str]) -> (Output, Vec<String>) {
     let program = proc_mem_exec_image_native(scenario);
     let mut args: Vec<String> = [
@@ -6450,8 +6454,12 @@ fn proc_mem_exec_image_run(scenario: &str, extra: &[&str]) -> (Output, Vec<Strin
 }
 
 /// The native leg of a tests/c/proc_mem_exec_image.c `scenario`
-/// (`proc_mem_exec_image_run`): the guest must print Linux's result, a return
-/// of 0 with its array unchanged. Returns the guest's path for the Hermit legs.
+/// (`proc_mem_exec_image_run`): the guest must print Linux's result. That's a
+/// return of 0 with its array unchanged in every scenario but s6, where the
+/// forked child's three bytes land in the opener's array and its own copy
+/// doesn't change; the guest classifies both copies byte for byte, so
+/// `parent=written` means exactly the written bytes at 4 and the fill
+/// everywhere else. Returns the guest's path for the Hermit legs.
 fn proc_mem_exec_image_native(scenario: &str) -> String {
     let program = proc_mem_exec_image_guest()
         .to_str()
@@ -6462,7 +6470,11 @@ fn proc_mem_exec_image_native(scenario: &str) -> String {
         .output()
         .expect("failed to run the proc-mem-exec-image guest natively");
     let native_stdout = stdout(&native);
-    let native_want = format!("proc-mem-exec: {scenario} rc=0 errno=0 unchanged=1");
+    let native_want = if scenario == "s6" {
+        "proc-mem-exec: s6 rc=3 errno=0 child=unchanged parent=written".to_owned()
+    } else {
+        format!("proc-mem-exec: {scenario} rc=0 errno=0 unchanged=1")
+    };
     assert!(
         native.status.success()
             && proc_mem_exec_image_line(&native_stdout, scenario) == Some(native_want.as_str()),
@@ -6471,15 +6483,31 @@ fn proc_mem_exec_image_native(scenario: &str) -> String {
     program
 }
 
-/// The two Hermit legs of a tests/c/proc_mem_exec_image.c scenario, after its
-/// native leg: the new image's write through a /proc mem file of its opener's
-/// old image is refused by name, before anything is written. Fail-closed, the
-/// run ends at the write as a policy refusal and the guest prints no result;
-/// with unsupported operations allowed, the write fails with EIO and the new
-/// image is unchanged. Linux instead moves nothing and returns 0; a refusal is
-/// what Detcore can promise, because it cannot tell whether another process
-/// still shares that old memory.
+/// The two Hermit legs of a tests/c/proc_mem_exec_image.c exec scenario,
+/// after its native leg: the new image's write through a /proc mem file of
+/// its opener's old image is refused by name, before anything is written
+/// (`assert_proc_mem_write_refused`). With unsupported operations allowed
+/// the write fails with EIO and the new image is unchanged. Linux instead
+/// moves nothing and returns 0; a refusal is what Detcore can promise,
+/// because it cannot tell whether another process still shares that old
+/// memory.
 fn assert_proc_mem_exec_image_refused(scenario: &str) {
+    let want = format!("proc-mem-exec: {scenario} rc=-1 errno=EIO unchanged=1");
+    assert_proc_mem_write_refused(scenario, &want);
+}
+
+/// The two Hermit legs of a tests/c/proc_mem_exec_image.c scenario whose
+/// write Detcore refuses, after its native leg. Fail-closed, the run ends at
+/// the write as a policy refusal and the guest prints no result at all,
+/// because the refused call never returns to it; with unsupported
+/// operations allowed, the guest sees the refusal's EIO and must print
+/// exactly `allowed_want`, which is where the scenario shows that nothing
+/// moved. The EIO alone isn't the promise: it's only the fallback errno of
+/// a refusal the fail-closed leg has to name as a policy refusal first.
+/// The ptrace path doesn't carry the refusal's reason across the container
+/// boundary (the record test below says the same of its own path), so the
+/// class line and the missing result are what this leg can require.
+fn assert_proc_mem_write_refused(scenario: &str, allowed_want: &str) {
     let (output, _) = proc_mem_exec_image_run(scenario, &[]);
     assert_eq!(
         stderr(&output)
@@ -6507,10 +6535,9 @@ fn assert_proc_mem_exec_image_refused(scenario: &str) {
         "the run must be on the read-only /proc fallback: {output:?}"
     );
     assert_success(&output, &argv);
-    let want = format!("proc-mem-exec: {scenario} rc=-1 errno=EIO unchanged=1");
     assert_eq!(
         proc_mem_exec_image_line(&stdout(&output), scenario),
-        Some(want.as_str()),
+        Some(allowed_want),
         "with unsupported operations allowed the refusal is EIO and moves nothing: {output:?}"
     );
 }
@@ -6701,6 +6728,46 @@ fn readonly_proc_returns_zero_for_another_processs_zero_length_proc_mem_write() 
             "a zero-length write returns 0 as natively ({extra:?}): {output:?}"
         );
     }
+}
+
+/// Three actual bytes written through a /proc/self/mem file a forked child
+/// inherited, on the read-only /proc fallback, beside s4's zero-length
+/// write: the case s4 can't reach, because Linux answers a zero total
+/// before it touches any memory, and Detcore makes that check before its
+/// image check too.
+///
+/// The native leg runs first and it isn't a refusal at all. The file names
+/// the opener's memory, the opener stays alive waiting for the child, and
+/// Linux writes its array, leaving the child's own copy as it was. Under
+/// Hermit the descriptor carries the opener's `ProcessImageId` and only
+/// that image is served (`proc_mem_writer` in detcore/src/fd.rs), so a
+/// child of the opener is another process however the file reached it.
+/// That's a clean refusal rather than Linux's answer, which is the honest
+/// trade here: the served page writes name the writer's own stopped task,
+/// so serving this one naively would put the bytes in the child's copy,
+/// exactly the copy Linux leaves alone. Checking both copies is what tells
+/// that failure from a correct refusal. The fail-closed leg therefore
+/// ends at the write as a policy refusal with no result line, and only
+/// the allowed leg sees the fallback EIO, with both copies unchanged
+/// byte for byte (`assert_proc_mem_write_refused`). The fail-closed leg
+/// can't also check
+/// the copies in the guest, since the call never returns to it; what closes
+/// that side is the handler's order, which judges the writer's image before
+/// it writes any page.
+#[test]
+fn readonly_proc_refuses_a_forked_childs_proc_mem_write_of_actual_bytes() {
+    if let Some(reason) = readonly_proc::proc_mem_writes_unforced() {
+        record_test_skip(
+            "readonly_proc_refuses_a_forked_childs_proc_mem_write_of_actual_bytes",
+            &reason,
+        );
+        return;
+    }
+    let _guard = hermit_run_guard();
+    assert_proc_mem_write_refused(
+        "s6",
+        "proc-mem-exec: s6 rc=-1 errno=EIO child=unchanged parent=unchanged",
+    );
 }
 
 /// The skip these tests take: only a host that does not force a process's
