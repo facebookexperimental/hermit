@@ -663,10 +663,10 @@ pub(crate) fn qualifier_stream_cap(path: &Path) -> Result<usize, String> {
                 name(strings, symbol.st_name, "symbol")?.len(),
                 "symbol names",
             )?;
-            if kind == section_header::SHT_DYNSYM {
-                if let Some(version) = symbol_versions.get(index).copied().flatten() {
-                    add(&mut name_bytes, version.len(), "version names")?;
-                }
+            if kind == section_header::SHT_DYNSYM
+                && let Some(version) = symbol_versions.get(index).copied().flatten()
+            {
+                add(&mut name_bytes, version.len(), "version names")?;
             }
         }
     }
@@ -704,11 +704,10 @@ pub(crate) fn qualifier_stream_cap(path: &Path) -> Result<usize, String> {
                     name(strings, symbol.st_name, "relocated symbol")?.len(),
                     "relocated names",
                 )?;
-                if linked == Some(section_header::SHT_DYNSYM) {
-                    if let Some(version) = symbol_versions.get(relocation.r_sym).copied().flatten()
-                    {
-                        add(&mut name_bytes, version.len(), "version names")?;
-                    }
+                if linked == Some(section_header::SHT_DYNSYM)
+                    && let Some(version) = symbol_versions.get(relocation.r_sym).copied().flatten()
+                {
+                    add(&mut name_bytes, version.len(), "version names")?;
                 }
             }
         }

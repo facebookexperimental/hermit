@@ -361,9 +361,17 @@ fn sha256_hex(data: &[u8]) -> String {
     }
     message.extend_from_slice(&bit_len.to_be_bytes());
     let mut w = [0u32; 64];
-    for chunk in message.chunks_exact(64) {
-        for (i, word) in chunk.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+    // Padding above makes the length a multiple of 64. chunks_exact would
+    // drop a remainder without saying so, which is exactly the silent wrong
+    // digest this assertion rules out.
+    let (chunks, remainder) = message.as_chunks::<64>();
+    assert!(
+        remainder.is_empty(),
+        "padded SHA-256 message is not whole blocks"
+    );
+    for chunk in chunks {
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
