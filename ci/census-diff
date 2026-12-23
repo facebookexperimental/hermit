@@ -35,6 +35,11 @@ Drop records: lines "Test-Dropped: <id> -- <reason>" (commit trailers
   still arrives here and fails by name. This checker resolves nothing
   itself: it sees one suite's base, while the records reach every
   counted node.
+  A rename is a disappearance plus an addition, and the addition
+  doesn't satisfy this check: nothing here can tell a renamed test
+  from a deleted one beside a new one. Declare the old ID in the
+  change that renames it, naming the new test in the reason, rather
+  than leaving the next validate to find it.
 Exit: 0 pass, 1 unrecorded disappearance / unreasoned skip|omit /
   malformed drop record, 2 usage.
 """
