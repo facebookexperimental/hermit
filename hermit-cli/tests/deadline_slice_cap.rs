@@ -1482,6 +1482,12 @@ fn a_recording_keeps_lone_slice_ends_and_marks_them() {
 /// replay of a recording that stopped at every end takes none without a
 /// stop, since it checks every RIP that recording read; a preemption replay
 /// of it takes them, since it checks none.
+///
+/// Recording changes the schedule replay and only it. Its record sits below
+/// the stopless format, where a skipped end has no honest recording, so that
+/// run takes every end with a precise stop and still reaches the same
+/// outcome; the preemption replay records at the current format and keeps
+/// skipping.
 #[test]
 fn replays_take_recorded_lone_slice_ends_the_same_way() {
     let (recorded, marked, marked_record) = lone_record("wait-short", false);
@@ -1508,17 +1514,43 @@ fn replays_take_recorded_lone_slice_ends_the_same_way() {
             option.trim_start_matches("--")
         ));
         let _ = fs::remove_file(&rerecorded);
-        let lazy = lone_run_with(
+        let recording = lone_run_with(
             "wait-short",
             "1000",
             false,
-            &format!("{}-marked", option.trim_start_matches("--")),
+            &format!("{}-marked-recording", option.trim_start_matches("--")),
             &[
                 format!("{option}={}", marked.display()),
                 format!("--record-preemptions-to={}", rerecorded.display()),
             ],
         );
-        let eager = replay(marked.as_path(), true, "marked-eager");
+        // A schedule replay that records skips nothing, so the skipping run
+        // is the one that records nothing. A preemption replay records at
+        // the current format and skips either way.
+        let (lazy, recording) = if option == "--replay-schedule-from" {
+            assert_eq!(
+                recording.stopless,
+                Some(0),
+                "{option}: a recording replay skipped an end its record can't hold"
+            );
+            let lazy = replay(marked.as_path(), false, "marked");
+            assert_eq!(recording.stdout, lazy.stdout, "{option}: outputs differ");
+            assert_eq!(
+                recording.desynced, lazy.desynced,
+                "{option}: desyncs differ"
+            );
+            (lazy, Some(recording))
+        } else {
+            (recording, None)
+        };
+        // The recording schedule replay already stopped at every end, so it
+        // is that option's eager run; a second one would only spend the
+        // node's CPU allowance.
+        let eager = if option == "--replay-schedule-from" {
+            recording.expect("the recording schedule replay")
+        } else {
+            replay(marked.as_path(), true, "marked-eager")
+        };
         assert_eq!(lazy.stdout, eager.stdout, "{option}: outputs differ");
         assert_eq!(lazy.info, eager.info, "{option}: INFO logs differ");
         assert_eq!(lazy.desynced, eager.desynced, "{option}: desyncs differ");
@@ -1550,7 +1582,10 @@ fn replays_take_recorded_lone_slice_ends_the_same_way() {
         // which the replay fixes outside this change decide.
         let skipped = lazy.stopless.expect("the replay reports a count");
         assert!(skipped > 0, "{option}: no marked end taken without a stop");
-        assert_eq!(eager.stopless, None, "{option}");
+        assert!(
+            eager.stopless.is_none_or(|skipped| skipped == 0),
+            "{option}: the eager run skipped an end"
+        );
         let all_stops = replay(unmarked.as_path(), false, "unmarked");
         let skipped = all_stops.stopless.expect("the replay reports a count");
         if option == "--replay-schedule-from" {

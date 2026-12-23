@@ -24384,23 +24384,6 @@ impl Scheduler {
         Some(earliest_poll_deadline)
     }
 
-    /// Whether no guest thread other than `dtid` can run before `dtid` next
-    /// enters Detcore, judged at `dtid`'s grant from scheduler state alone
-    /// (`Config::eager_lone_preemptions`). Stricter than
-    /// [`Scheduler::nothing_else_can_run`], which lets a timer, a host or an
-    /// idle poller count as waiting: here nothing else may be queued, every
-    /// other registered thread must wait for what only a guest's own call
-    /// brings (a futex wake without a timeout, a child's change of state, a
-    /// signal), with no signal already pending for it, and nothing may be
-    /// pending that a scheduler pass acts on by itself: no deadline, alarm,
-    /// interval or POSIX timer, no poll deadline, no call waiting on a host,
-    /// no physical child, no deferred `SIGCHLD`, no happens-before program,
-    /// and nothing queued for a pass's prefix
-    /// ([`Scheduler::pass_has_pending_work`]).
-    ///
-    /// While that holds, nothing changes it but `dtid`'s own requests, so
-    /// every scheduler pass until `dtid` next enters Detcore grants `dtid`
-    /// again: a timeslice end in between decides nothing, and `dtid`'s next
     /// The latest committed turn an idle poller's failed attempt must not
     /// precede (`is_idle_guest_poller`): the latest turn known to be progress
     /// (`last_progress`), or the latest grant of a guest-state-only poller
@@ -24674,9 +24657,42 @@ impl Scheduler {
                 .any(|thread| self.left_without_a_committed_exit(*thread))
     }
 
-    /// A strong yield issued, on a backend whose loopback pollers yield to their peers
-    /// (today SaBRe), before a zero-timeout poll while the task owns a
-    /// entry can process it at its branch count with the same effect.
+    /// Whether no guest thread other than `dtid` can run before `dtid` next
+    /// enters Detcore, judged at `dtid`'s grant from scheduler state alone
+    /// (`Config::eager_lone_preemptions`). Stricter than
+    /// [`Scheduler::nothing_else_can_run`], which lets a timer, a host or an
+    /// idle poller count as waiting: here nothing else may be queued, every
+    /// other registered thread must wait for what only a guest's own call
+    /// brings (a futex wake without a timeout, a child's change of state, a
+    /// signal), with no signal already pending for it, and nothing may be
+    /// pending that a scheduler pass acts on by itself: no deadline, alarm,
+    /// interval or POSIX timer, no poll deadline, no call waiting on a host,
+    /// no physical child, no deferred `SIGCHLD`, no happens-before program,
+    /// and nothing queued for a pass's prefix
+    /// ([`Scheduler::pass_has_pending_work`]).
+    ///
+    /// While that holds, nothing changes it but `dtid`'s own requests, so
+    /// every scheduler pass until `dtid` next enters Detcore grants `dtid`
+    /// again: a timeslice end in between decides nothing, and `dtid`'s next
+    /// entry processes every end it ran past.
+    ///
+    /// Two kinds of pending work sit outside a pass's prefix and still break
+    /// that. A rejoin log readmits a call the kernel ran, an
+    /// `rt_sigsuspend` included, at the turn the recording logged and
+    /// whatever else is runnable (`step2c_process_io_blockers`), and each
+    /// slice end advances the turn, so a thread sleeping in the kernel
+    /// beside a log isn't waiting only on a guest. A death Linux is still
+    /// delivering isn't either: a namespace zap, a signal ending a thread
+    /// group, a SIGKILL whose victim couldn't be named, a granted exit, a
+    /// committed SIGKILL, an exec teardown, a fatal signal, or an alarm
+    /// deferred behind an exec barrier can each wake a child waiter at a
+    /// moment the host chose. Most of those fields clear as processes are
+    /// reaped; an unresolved SIGKILL never does, since an unnamed victim
+    /// makes every child wait count as input that may still arrive, so such
+    /// a run stops precisely from then on. That's still narrower than
+    /// `doomed_process_pending`'s record of threads that left
+    /// without a committed exit, which nothing forgets and which would end
+    /// lone preemptions for the rest of a run after one signal death.
     fn runs_alone_until_it_enters_detcore(&self, dtid: DetTid) -> bool {
         self.run_queue.tids().all(|tid| *tid == dtid)
             && !self.pass_has_pending_work()
@@ -24687,6 +24703,16 @@ impl Scheduler {
             && self.blocked.physical_child_ready.is_empty()
             && self.blocked.sigchld_deferred.is_empty()
             && self.happens_before.is_none()
+            && ((self.rejoin_writer.is_none() && self.rejoin_replay.is_none())
+                || self.blocked.rt_sigsuspend_blockers.is_empty())
+            && self.namespace_zap_victims.is_empty()
+            && self.signal_death_victims.is_empty()
+            && !self.unresolved_sigkill
+            && self.thread_tree.granted_exits.is_empty()
+            && self.sigkilled_processes.is_empty()
+            && self.exec_teardowns.is_empty()
+            && self.fatal_signal_doomed.is_empty()
+            && self.alarm_exec_deferred.is_empty()
             && self
                 .next_turns
                 .keys()
@@ -28701,6 +28727,101 @@ mod test {
         assert!(with(None, &child_wait));
         assert!(!with(Some(batch), &child_wait));
         assert!(!with(Some(inbound), &child_wait));
+    }
+
+    /// Work a pass acts on outside its prefix still means no thread runs
+    /// alone. A rejoin log readmits a kernel-running `rt_sigsuspend` at the
+    /// turn it logged, whatever else is runnable, and each slice end
+    /// advances that turn; without a log, or with one and nobody sleeping in
+    /// the kernel, the thread beside it still runs alone. A death Linux is
+    /// still delivering can wake the child waiter parked beside the runner
+    /// at a moment the host chose, in each of the shapes the scheduler
+    /// records one.
+    #[test]
+    fn a_rejoin_log_or_a_death_linux_is_still_delivering_means_no_thread_runs_alone() {
+        let runner = DetTid::from_raw(3);
+        let other = DetTid::from_raw(5);
+        let with = |prepare: &dyn Fn(&mut Scheduler)| {
+            let mut sched = Scheduler::new(&lone_config());
+            register_known_thread(&mut sched, runner);
+            register_known_thread(&mut sched, other);
+            prepare(&mut sched);
+            sched.runs_alone_until_it_enters_detcore(runner)
+        };
+        let sigsuspend = |sched: &mut Scheduler| {
+            sched
+                .blocked
+                .rt_sigsuspend_blockers
+                .insert(other, ExternalOpId::new(other, 1));
+        };
+        let child_wait = |sched: &mut Scheduler| {
+            sched.blocked.child_waiters.insert(
+                other,
+                (DetPid::from_raw(5), normal_wait(ChildWaitSelector::Any)),
+            );
+        };
+        assert!(with(&sigsuspend));
+        // A log alone changes nothing while nobody sleeps in the kernel.
+        assert!(with(&|sched| {
+            child_wait(sched);
+            sched.rejoin_replay = Some(std::collections::VecDeque::new());
+        }));
+        assert!(!with(&|sched| {
+            sigsuspend(sched);
+            sched.rejoin_replay = Some(std::collections::VecDeque::new());
+        }));
+        let dir = tempfile::tempdir().expect("a rejoin log directory");
+        assert!(!with(&|sched| {
+            sigsuspend(sched);
+            sched.rejoin_writer = Some(RejoinWriter::create(dir.path()).unwrap());
+        }));
+
+        let child = DetPid::from_raw(9);
+        type Death = Box<dyn Fn(&mut Scheduler)>;
+        let deaths: Vec<Death> = vec![
+            Box::new(move |sched: &mut Scheduler| {
+                sched.namespace_zap_victims.insert(child);
+            }),
+            Box::new(move |sched: &mut Scheduler| {
+                sched.signal_death_victims.insert(child);
+            }),
+            Box::new(move |sched: &mut Scheduler| sched.unresolved_sigkill = true),
+            Box::new(move |sched: &mut Scheduler| {
+                sched.thread_tree.granted_exits.insert(child);
+            }),
+            Box::new(move |sched: &mut Scheduler| {
+                sched.sigkilled_processes.insert(child);
+            }),
+            Box::new(move |sched: &mut Scheduler| {
+                sched.fatal_signal_doomed.insert(child);
+            }),
+            Box::new(move |sched: &mut Scheduler| {
+                sched.exec_teardowns.insert(
+                    child,
+                    ExecTeardown {
+                        caller: DetTid::from_raw(9),
+                        mm: MmId::initial(DetTid::from_raw(9)),
+                        siblings: Default::default(),
+                        observed: Default::default(),
+                    },
+                );
+            }),
+            Box::new(move |sched: &mut Scheduler| {
+                sched
+                    .alarm_exec_deferred
+                    .insert(child, (other, Signal::SIGALRM));
+            }),
+        ];
+        assert!(with(&child_wait), "the waiter alone leaves it alone");
+        for (index, death) in deaths.iter().enumerate() {
+            assert!(
+                !with(&|sched| {
+                    child_wait(sched);
+                    death(sched);
+                }),
+                "pending death {index}"
+            );
+        }
     }
 
     /// A queued thread, even an idle poller that

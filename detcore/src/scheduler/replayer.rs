@@ -2920,6 +2920,54 @@ mod tests {
         }
     }
 
+    /// A `--prefix-search` trial's record cut inside a run of lone ends
+    /// (`PreemptionRecord::replayed_prefix`) still ends its last slice at
+    /// the recorded count, without a stop. The lone proof behind the mark
+    /// means no other thread can run before this one next enters Detcore,
+    /// so the end decides nothing about who runs next; it only makes the
+    /// event exist. Clearing the mark, as the prefix once did, leaves a
+    /// Branch with no RIP and nothing following, which
+    /// `timer_preemption_branches` gives no end at all: the continuation's
+    /// timeslice then decides the count, and analyze refuses the trial for
+    /// departing at an event the prefix never guided (hello_race seed 5,
+    /// event 790, where 100 recorded branches ran 1,098).
+    #[test]
+    fn a_prefix_cut_inside_a_run_of_lone_ends_ends_its_last_slice_exactly() {
+        use crate::preemptions::PreemptionRecord;
+        use crate::preemptions::STOPLESS_SLICE_ENDS_FORMAT;
+        let mut b = builder::SchedTestBuilder::new();
+        let schedule = vec![
+            b.other(SOME_RIP, tid(3)),
+            b.branch(99, tid(3)).taken_without_stop(),
+            b.branch(3, tid(3)).taken_without_stop(),
+            b.branch(100, tid(3)).taken_without_stop(),
+            b.branch(100, tid(3)).taken_without_stop(),
+            b.branch(13, tid(3)).taken_without_stop(),
+        ];
+        let record = PreemptionRecord::from_sched_events(schedule)
+            .with_format(Some(STOPLESS_SLICE_ENDS_FORMAT));
+        assert!(record.notes_background_starts());
+        // Every cut inside the run, not only one length: the search can
+        // land on any of them.
+        for len in 2..record.schedevents().len() {
+            let prefix = record.replayed_prefix(len);
+            prefix.validate().unwrap();
+            let events = prefix.schedevents().clone();
+            let mut replayer = Replayer::new(events.clone());
+            for (index, event) in events.iter().enumerate().take(len - 1) {
+                let next = &events[index + 1];
+                assert_eq!(
+                    replayer.observe_event(event),
+                    ReplayAction::Continue(Some(ReplayedSliceEnd {
+                        length: LogicalTime::from_rcbs(u64::from(next.count)),
+                        stopless: true,
+                    })),
+                    "prefix of {len}, event {index}"
+                );
+            }
+        }
+    }
+
     /// In a run of marked ends that ends at the thread's own check-in, only
     /// the last end keeps its stop: every earlier end stays visible in a
     /// lowered re-record without its mark, because a Branch follows it

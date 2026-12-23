@@ -1019,7 +1019,8 @@ impl PreemptionRecord {
     /// events. A start at or past the cut comes after the last event, and is
     /// dropped. Kept, it would be due there and keep the schedule lasting,
     /// holding the unguided rest of the run to the record. Where it falls is
-    /// the next event's decision, as the last slice's end is.
+    /// the next event's decision, unlike a lone slice end, which decides
+    /// nothing about who runs next.
     ///
     /// The record keeps its lone-slice ends taken without a stop
     /// (`SchedEvent::stopless`), which only a record that notes its starts
@@ -1028,9 +1029,18 @@ impl PreemptionRecord {
     /// reached its own check-in from such an end with no branch between is
     /// refused, since the end would vanish
     /// (`forget_stopless_marks_below_their_format`). The mark of the last
-    /// event is cleared, as that lowering clears it: where the slice running
-    /// at the prefix's end ends is the next event's decision, which the trial
-    /// leaves to the scheduler.
+    /// event stays, unlike the callback checkpoints at the prefix's end. A
+    /// checkpoint ends a slice at a check-in that happens either way, so
+    /// keeping it would make the next event's decision for the continuation;
+    /// a lone end is the only thing that makes its Branch event happen at
+    /// its recorded count, and the proof behind the mark (no other thread
+    /// can run before this one next enters Detcore,
+    /// `Scheduler::runs_alone_until_it_enters_detcore`) means it decides
+    /// nothing about who runs next. Cleared, the event would be branches
+    /// with no RIP and nothing following, which a replay gives no slice end
+    /// at all (`Replayer::timer_preemption_branches`): the continuation's
+    /// timeslice would decide the count, and the trial would depart at an
+    /// event the prefix claims to have replayed.
     pub fn replayed_prefix(&self, len: usize) -> PreemptionRecord {
         self.prefix_of(len, true)
     }
@@ -1177,9 +1187,6 @@ impl PreemptionRecord {
                 prefix
                     .background_starts
                     .retain(|start| usize::try_from(start.after).is_ok_and(|after| after < len));
-                if let Some(last) = prefix.global.last_mut() {
-                    last.stopless = false;
-                }
             } else {
                 prefix.forget_background_starts();
             }
@@ -6207,12 +6214,16 @@ mod tests {
     /// its lone thread reached its own check-in from, as in
     /// `a_lowering_that_would_hide_a_stopless_end_is_refused`. At every
     /// length the prefix validates, keeps the record's format and the claim,
-    /// keeps exactly the starts before its last event, and keeps every mark
-    /// but the last event's. The whole schedule, and any length of a record
-    /// that notes no starts, give exactly `schedule_prefix`. A shorter
-    /// `schedule_prefix` past that end is still refused: the edits and the
-    /// trials built from a schedule keep the refusal. Keeping a start at
-    /// the cut (`after <= len`), or the last event's mark, fails this test.
+    /// keeps exactly the starts before its last event, and keeps every mark,
+    /// the last event's included: that mark is the only guidance its count
+    /// has, so a prefix cut inside a run of lone ends would otherwise claim
+    /// an event its replay runs past unguided, and analyze would refuse the
+    /// trial for a departure the prefix built in. The whole schedule, and
+    /// any length of a record that notes no starts, give exactly
+    /// `schedule_prefix`. A shorter `schedule_prefix` past that end is still
+    /// refused: the edits and the trials built from a schedule keep the
+    /// refusal. Keeping a start at the cut (`after <= len`), or clearing
+    /// the last event's mark, fails this test.
     #[test]
     fn a_replayed_prefix_keeps_the_starts_it_reaches_its_format_and_its_marks() {
         let (lone, other) = (DetTid::from_raw(3), DetTid::from_raw(5));
@@ -6267,11 +6278,7 @@ mod tests {
             );
             assert!(prefix.notes_background_starts(), "{len}");
             assert_eq!(prefix.background_starts, before(len), "{len}");
-            let mut kept = marks(&noting)[..len].to_vec();
-            if let Some(last) = kept.last_mut() {
-                *last = false;
-            }
-            assert_eq!(marks(&prefix), kept, "{len}");
+            assert_eq!(marks(&prefix), marks(&noting)[..len], "{len}");
         }
         assert_eq!(
             noting.replayed_prefix(events.len()),

@@ -9138,6 +9138,8 @@ the host syscall-table test will fail by name\n"
             "a_budget_ends_analyze_with_a_partial_report_that_resume_finishes",
             // The undecodable-record refusal's (analyze and bisect).
             "analyze_and_bisect_refuse_an_undecodable_stream_record_by_its_header",
+            // The prefix boundary's recorded continuation.
+            "a_recorded_prefix_continuation_carries_no_forged_address",
         ];
         for case in cases {
             assert!(

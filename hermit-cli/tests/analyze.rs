@@ -674,6 +674,139 @@ fn analyze_nanosleep_threads_rejects_indistinguishable_baseline() {
     );
 }
 
+/// A prefix cut inside a run of lone slice ends, continued at a timeslice
+/// shorter than the gap to the thread's next check-in and recorded, carries
+/// no forged address, and the recorded continuation replays cleanly. The
+/// catch-up once stamped the check-in a thousand branches ahead onto every
+/// slice in between, and a cut at an end the check-in follows with no branch
+/// between was refused at flush, since a schedule replay records below the
+/// stopless format. Both shapes come from the schedule this host records, so
+/// the test doesn't pin event numbers a compiler change would move.
+#[test]
+#[ignore = "slow: replays chaos schedules; requires PMU branch counters and working mount namespaces"]
+fn a_recorded_prefix_continuation_carries_no_forged_address() {
+    use detcore::preemptions::PreemptionReader;
+    use detcore_model::schedule::Op;
+
+    let _guard = analyze_lock();
+    let workspace =
+        tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("failed to create a workspace");
+    let dir = workspace.path();
+    // Only this guest, not the whole workload set: the node's per-test CPU
+    // cap is the binding cost here.
+    compile_rust(
+        &repository().join("flaky-tests/hello_race.rs"),
+        &dir.join("hello_race"),
+    );
+    let run = |label: &str, args: &[String]| {
+        let mut command = Command::new(hermit_test::hermit_binary());
+        command
+            .current_dir(dir)
+            .args(["run", "--timeout=60", "--base-env=minimal"])
+            .args(["--cpu-profile=x86-64-v2", "--rng-seed=0", "--fuzz-seed=0"])
+            .args(args)
+            .args([
+                "--expired-wait-charge=each",
+                "--sleep-registration=when-chosen",
+                "--sched-seed=5",
+                "--epoch=2026-01-01T00:00:00+00:00",
+                "--",
+                "./hello_race",
+            ]);
+        let output = hermit_test::hermit_output(label, &mut command);
+        (output, label.to_owned())
+    };
+    let recorded = dir.join("hello_race-5.json");
+    let (output, _) = run(
+        "record hello_race seed 5",
+        &[
+            "--chaos".to_owned(),
+            "--chaos-seeded-timeslice".to_owned(),
+            format!("--record-preemptions-to={}", recorded.display()),
+        ],
+    );
+    assert!(
+        recorded.is_file(),
+        "the recording wrote nothing: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let target = PreemptionReader::try_new(&recorded).unwrap().into_inner();
+    let events = target.schedevents();
+    // Inside a run of lone ends, with several short slices still to run
+    // before the thread next enters Detcore.
+    let inside = (0..events.len())
+        .find(|&i| {
+            events[i].stopless
+                && events[i + 1..]
+                    .iter()
+                    .take_while(|e| e.op == Op::Branch && e.dettid == events[i].dettid)
+                    .map(|e| u64::from(e.count))
+                    .sum::<u64>()
+                    > 500
+        })
+        .expect("the schedule holds a long run of lone ends");
+    // The continuation also runs through ends a check-in follows with no
+    // branch between, so recording it at all covers the flush refusal.
+    assert!(
+        events[inside..].windows(2).any(|pair| pair[0].stopless
+            && pair[1].op == Op::OtherInstructions
+            && pair[1].dettid == pair[0].dettid),
+        "the schedule holds a lone end at a check-in"
+    );
+    for (name, len) in [("inside", inside + 1)] {
+        let prefix = dir.join(format!("{name}.preempts"));
+        target
+            .replayed_prefix(len)
+            .with_chaos_timeslice(Some(1005))
+            .write_to_disk(&prefix)
+            .unwrap();
+        let continuation = dir.join(format!("{name}-out.preempts"));
+        let (output, _) = run(
+            &format!("record the {name} continuation"),
+            &[
+                format!("--replay-schedule-from={}", prefix.display()),
+                format!("--record-preemptions-to={}", continuation.display()),
+            ],
+        );
+        // The guest itself may exit nonzero; what mustn't happen is a
+        // refusal, a desync, or a record that never lands.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            continuation.is_file() && !stderr.contains("DESYNC") && !stderr.contains("Error:"),
+            "{name}: the recorded continuation failed: {stderr}"
+        );
+        let realized = PreemptionReader::try_new(&continuation)
+            .unwrap()
+            .into_inner();
+        let realized = realized.schedevents();
+        // No slice the guest ran past carries the address of the check-in
+        // that eventually stopped it.
+        if let Some(check_in) = realized[len..]
+            .iter()
+            .position(|e| e.op == Op::OtherInstructions)
+        {
+            let rip = realized[len + check_in].end_rip;
+            assert!(rip.is_some(), "{name}: the check-in read no address");
+            assert!(
+                realized[len..len + check_in]
+                    .iter()
+                    .all(|e| e.end_rip != rip),
+                "{name}: a continuation slice carries the check-in's address"
+            );
+        }
+        // And the record is one a replay can follow, strictly.
+        let (output, _) = run(
+            &format!("replay the {name} continuation"),
+            &[format!("--replay-schedule-from={}", continuation.display())],
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("DESYNC") && !stderr.contains("Error:"),
+            "{name}: the recorded continuation doesn't replay: {stderr}"
+        );
+    }
+}
+
 /// A stopped replay establishes neither a baseline outcome nor a realized
 /// schedule. The outer bound is distinct from Hermit's own timeout marker.
 #[test]

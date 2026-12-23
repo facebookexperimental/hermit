@@ -1782,11 +1782,15 @@ impl AnalyzeOpts {
     /// then let the scheduler go on without chaos, with timeslices of
     /// `continuation`. The trial's record keeps the callback checkpoints
     /// within the prefix ([`PreemptionRecord::replayed_prefix`]), so its
-    /// slices end where the recording's did, all but the one running at the
-    /// prefix's end: where that slice ends decides what runs next, which is
-    /// event `len`'s decision. A trial that replayed it would already make
-    /// that decision, and the search would name the event before it, with
-    /// the thread that ran up to it on both sides of the pair. It also keeps
+    /// slices end where the recording's did, all but the one a checkpoint
+    /// ended at the prefix's end: where that slice ends decides what runs
+    /// next, which is event `len`'s decision. A trial that replayed it
+    /// would already make that decision, and the search would name the
+    /// event before it, with the thread that ran up to it on both sides of
+    /// the pair. A lone end taken without a stop isn't such a decision,
+    /// since no other thread could run, and the record keeps it even last:
+    /// without it the continuation's timeslice would decide that event's
+    /// count, and the trial would depart inside its own prefix. It also keeps
     /// the background starts the prefix reaches and the recording's format,
     /// with the lone-slice ends taken without a stop that only that format
     /// holds; stated in the trials' shared format below it, a record whose
@@ -5811,8 +5815,9 @@ mod tests {
     /// Some(3) with 1 timeslice ends taken without a stop"), and the search
     /// fails at its first trial after the endpoint replays, as a partner
     /// team's `--prefix-search` run did on a `draw=run` seed. The last
-    /// event's mark is cleared: where the slice running at the prefix's end
-    /// ends is decided by the continuation.
+    /// event keeps its mark too: a lone end decides nothing about who runs
+    /// next, and without the mark the continuation's timeslice would decide
+    /// its count, so the trial would depart at an event the prefix claims.
     #[test]
     fn a_prefix_trial_keeps_a_stopless_end_before_its_threads_check_in() {
         use detcore::preemptions::BackgroundStart;
@@ -5869,7 +5874,7 @@ mod tests {
             .iter()
             .map(|event| event.stopless)
             .collect();
-        assert_eq!(marks, [true, false, false, false, false]);
+        assert_eq!(marks, [true, false, false, false, true]);
     }
 
     #[test]
@@ -10075,10 +10080,13 @@ mod tests {
     /// first such trial, as `AnalyzeFailure::ReplayNotReproducible`, naming
     /// record event #26 and the trial, and establishes no deciding event: a
     /// partner team's `--prefix-search` named event #37981 although its
-    /// replays had already desynced at #26084, #37836 and #37966. The control
-    /// search, whose trials follow their prefixes and whose only note lies at
-    /// the prefix's own end (where no event of the prefix is), still decides
-    /// #137.
+    /// replays had already desynced at #26084, #37836 and #37966. A
+    /// departure on the prefix's last event refuses just the same: the
+    /// prefix now guides that event exactly, a lone end included
+    /// (`PreemptionRecord::replayed_prefix`), so the checker needs and gets
+    /// no boundary exception. The control search, whose trials follow their
+    /// prefixes and whose only note lies at the prefix's own end (where no
+    /// event of the prefix is), still decides #137.
     #[test]
     fn a_prefix_trial_that_left_its_prefix_refuses_the_search_and_names_where() {
         use std::sync::Arc;
@@ -10103,8 +10111,16 @@ mod tests {
             reported_at: None,
             message: format!("DESYNC first schedule event {record_event}"),
         };
+        #[derive(Clone, Copy)]
+        enum Departure {
+            None,
+            /// Past record event 26, at 26.
+            Early,
+            /// On the prefix's own last event.
+            AtLast,
+        }
         // A trial meets the target when its prefix holds the deciding event.
-        let runner = |departing: bool| {
+        let runner = |departing: Departure| {
             TrialRunner(Some(Arc::new(move |run: &mut RunData| {
                 let replayed = run
                     .runopts
@@ -10119,10 +10135,15 @@ mod tests {
                     .len();
                 std::fs::copy(&replayed, run.sched_path_out()).unwrap();
                 run.finish_for_test(prefix > deciding, std::time::Duration::from_secs(1));
-                let summary = if departing && prefix > departed {
+                let left_at = match departing {
+                    Departure::None => None,
+                    Departure::Early => (prefix > departed).then_some(departed),
+                    Departure::AtLast => prefix.checked_sub(1),
+                };
+                let summary = if let Some(left_at) = left_at {
                     RunSummary {
                         schedevent_desynced: 1,
-                        desync_notes: vec![note(DesyncKind::ScheduleEvent, departed)],
+                        desync_notes: vec![note(DesyncKind::ScheduleEvent, left_at)],
                         ..Default::default()
                     }
                 } else {
@@ -10141,7 +10162,7 @@ mod tests {
 
         let (mut departing, _departing_workspace) =
             analysis_in(&parent.path().join("departing"), &search);
-        departing.trial_runner = runner(true);
+        departing.trial_runner = runner(Departure::Early);
         let Err(error) = departing.phase5_prefix_search(&target) else {
             panic!("the search took the outcome of a trial that left its prefix");
         };
@@ -10163,9 +10184,26 @@ mod tests {
         }
         assert!(!message.contains("#137"), "{message}");
 
+        // The last event gets no exception. A search whose trials depart
+        // there refuses at its first nonempty prefix, naming that event.
+        let (mut boundary, _boundary_workspace) =
+            analysis_in(&parent.path().join("boundary"), &search);
+        boundary.trial_runner = runner(Departure::AtLast);
+        let Err(error) = boundary.phase5_prefix_search(&target) else {
+            panic!("the search forgave a departure on the prefix's last event");
+        };
+        let message = format!("{error:#}");
+        for expected in [
+            "left them at record event #199 (ScheduleEvent, thread 4)",
+            "no deciding event was established",
+        ] {
+            assert!(message.contains(expected), "no {expected:?}: {message}");
+        }
+        assert!(!message.contains("#137"), "{message}");
+
         let (mut following, _following_workspace) =
             analysis_in(&parent.path().join("following"), &search);
-        following.trial_runner = runner(false);
+        following.trial_runner = runner(Departure::None);
         assert_eq!(
             following.phase5_prefix_search(&target).unwrap().decision,
             deciding
@@ -10175,7 +10213,7 @@ mod tests {
         // prefix: the search refuses rather than take its outcome.
         let (mut unsummarized, _unsummarized_workspace) =
             analysis_in(&parent.path().join("unsummarized"), &search);
-        let follow = runner(false).0.unwrap();
+        let follow = runner(Departure::None).0.unwrap();
         unsummarized.trial_runner = TrialRunner(Some(Arc::new(move |run: &mut RunData| {
             follow(run)?;
             std::fs::remove_file(run.runopts.summary_json.as_ref().unwrap()).unwrap();

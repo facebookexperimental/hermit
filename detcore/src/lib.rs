@@ -2656,7 +2656,7 @@ impl<T: RunMode> Detcore<T> {
     /// from the same deadline arithmetic in the post-hook. Afterwards the
     /// thread keeps running alone, or, if the last grant was not marked
     /// lone, gets the precise timer for its next end.
-    async fn catch_up_lone_slice_ends<G: Guest<Self>>(&self, guest: &mut G) {
+    async fn catch_up_lone_slice_ends<G: Guest<Self>>(&self, guest: &mut G, entry: LoneSliceEntry) {
         let Some(mut end) = guest.thread_state().lone_slice_end else {
             return;
         };
@@ -2669,21 +2669,24 @@ impl<T: RunMode> Detcore<T> {
         // desynced, and the missing RIP is reported as a desync at that
         // end.
         while end <= reached {
-            // An end the replay does not allow without a stop
-            // (`replay_allows_stopless_end`) is taken with the stop of the
-            // check-in whose callback this is: the recording's next event
-            // for such an end is that check-in, at the end's own branch
-            // count, so the guest is stopped there now. It is processed
-            // like the run's earlier skipped ends, which keep the skip
-            // that brought the thread here; only its recorded event
-            // differs, carrying the check-in's RIP instead of a `stopless`
-            // mark (`ThreadState::lone_slice_end_at_check_in`).
-            let stopless = self.replay_allows_stopless_end(guest.thread_state(), end);
+            // Only an end the guest is stopped exactly at, in a check-in
+            // whose callback this is, may carry that stop's RIP
+            // (`lone_end_taken_at_check_in`). Every end the guest ran past
+            // was taken without a stop in this run, whatever a record
+            // expected, and the imprecise backstop stops it at a moment the
+            // host chose, so neither has a RIP to read.
+            let at_check_in = lone_end_taken_at_check_in(
+                entry,
+                end,
+                reached,
+                self.replay_allows_stopless_end(guest.thread_state(), end),
+            );
+            let stopless = !at_check_in;
             {
                 let thread_state = guest.thread_state_mut();
                 thread_state.lone_slice_end = None;
                 thread_state.replaying_lone_slice_end = Some(end);
-                thread_state.lone_slice_end_at_check_in = !stopless;
+                thread_state.lone_slice_end_at_check_in = at_check_in;
             }
             self.take_timer_event(guest).await;
             if stopless {
@@ -2719,7 +2722,9 @@ impl<T: RunMode> Detcore<T> {
     /// latest grant found the thread alone, the timer is for the maximum (not
     /// a manual interrupt), a replay allows it
     /// (`replay_allows_stopless_end`), and the thread holds no turn for a
-    /// signal to its own process and owes no pipe hand-off.
+    /// signal to its own process and owes no pipe hand-off. A run recording
+    /// below the stopless format skips nothing at all
+    /// (`records_below_stopless_format`).
     fn skips_lone_slice_end<G: Guest<Self>>(
         &self,
         guest: &G,
@@ -2728,6 +2733,7 @@ impl<T: RunMode> Detcore<T> {
     ) -> bool {
         let thread_state = guest.thread_state();
         self.cfg.replays_lone_preemptions()
+            && !records_below_stopless_format(&self.cfg)
             && thread_state.lone_grant
             && timer_is_max
             && self.replay_allows_stopless_end(thread_state, end)
@@ -2739,7 +2745,10 @@ impl<T: RunMode> Detcore<T> {
     /// Whether a replay lets a lone thread take its slice end at branch `end`
     /// without a stop. A schedule replay checks the RIP the recording saw at
     /// each end it stopped at, so it takes only an end the recording took
-    /// without a stop (`ThreadState::replayed_stopless_end`). A preemption
+    /// without a stop (`ThreadState::replayed_stopless_end`). Once the
+    /// schedule is over the thread follows no record, so its own maximum
+    /// may go without a stop too, as in a run that replays nothing: a
+    /// prefix trial's continuation has no recorded RIP to check. A preemption
     /// replay reads nothing at an end but its branch count and the recorded
     /// priority, so its recorded end (`ThreadState::replay_rcb_end`), or the
     /// thread's own maximum past the record, may go without a stop, as in a
@@ -2756,7 +2765,11 @@ impl<T: RunMode> Detcore<T> {
         thread_state: &ThreadState<U>,
         end: u64,
     ) -> bool {
-        stopless_end_allowed(self.cfg.replay_schedule_from.is_some(), thread_state, end)
+        stopless_end_allowed(
+            thread_state.follows_replayed_schedule(&self.cfg),
+            thread_state,
+            end,
+        )
     }
 
     /// Update logical thread time with any outstanding ticks of the Reverie clock.  Returns a list
@@ -5820,7 +5833,8 @@ impl<T: RunMode> Tool for Detcore<T> {
         eax: u32,
         ecx: u32,
     ) -> Result<CpuIdResult, Errno> {
-        self.catch_up_lone_slice_ends(guest).await;
+        self.catch_up_lone_slice_ends(guest, LoneSliceEntry::CheckIn)
+            .await;
         trace!("handle_cpuid_event: eax: {}, ecx: {}", eax, ecx);
         // A trapped instruction stops the guest in user code (A5 step 3.2).
         guest.thread_state_mut().delivery_interruption = Some(reverie::Interruption::NotInSyscall);
@@ -5896,7 +5910,8 @@ impl<T: RunMode> Tool for Detcore<T> {
         guest: &mut G,
         request: Rdtsc,
     ) -> Result<RdtscResult, Errno> {
-        self.catch_up_lone_slice_ends(guest).await;
+        self.catch_up_lone_slice_ends(guest, LoneSliceEntry::CheckIn)
+            .await;
         trace!("handle_rdtsc_event: {:?}", request);
         // A trapped instruction stops the guest in user code (A5 step 3.2).
         guest.thread_state_mut().delivery_interruption = Some(reverie::Interruption::NotInSyscall);
@@ -5974,7 +5989,8 @@ impl<T: RunMode> Tool for Detcore<T> {
         if let Some(refusal) = Self::outside_signal_at_delivery(guest, signal as i32) {
             Self::refuse_at_woken_return(guest, &refusal).await
         }
-        self.catch_up_lone_slice_ends(guest).await;
+        self.catch_up_lone_slice_ends(guest, LoneSliceEntry::CheckIn)
+            .await;
         let delivered = self
             .handle_inbound_signal(guest, SigWrapper::from(signal))
             .await?;
@@ -6019,7 +6035,8 @@ impl<T: RunMode> Tool for Detcore<T> {
         if let Some(refusal) = Self::outside_signal_at_delivery(guest, signal) {
             Self::refuse_at_woken_return(guest, &refusal).await
         }
-        self.catch_up_lone_slice_ends(guest).await;
+        self.catch_up_lone_slice_ends(guest, LoneSliceEntry::CheckIn)
+            .await;
         let delivered = self
             .handle_inbound_signal(guest, SigWrapper(signal))
             .await?;
@@ -6055,7 +6072,8 @@ impl<T: RunMode> Tool for Detcore<T> {
         guest: &mut G,
         signal: i32,
     ) -> Result<Option<reverie::SignalAnnouncement>, Errno> {
-        self.catch_up_lone_slice_ends(guest).await;
+        self.catch_up_lone_slice_ends(guest, LoneSliceEntry::CheckIn)
+            .await;
         if !(1..=64).contains(&signal) {
             return Err(Errno::EINVAL);
         }
@@ -6135,7 +6153,8 @@ impl<T: RunMode> Tool for Detcore<T> {
         guest: &mut G,
         announcement: reverie::SignalAnnouncement,
     ) -> Result<(), Errno> {
-        self.catch_up_lone_slice_ends(guest).await;
+        self.catch_up_lone_slice_ends(guest, LoneSliceEntry::CheckIn)
+            .await;
         let Some(index) = guest
             .thread_state()
             .signal_announcements
@@ -6232,7 +6251,8 @@ impl<T: RunMode> Tool for Detcore<T> {
         guest: &mut G,
         status: ExitStatus,
     ) -> Result<(), Errno> {
-        self.catch_up_lone_slice_ends(guest).await;
+        self.catch_up_lone_slice_ends(guest, LoneSliceEntry::CheckIn)
+            .await;
         if !matches!(
             status,
             ExitStatus::Signaled(..) | ExitStatus::SignaledRaw(..)
@@ -7517,7 +7537,8 @@ impl<T: RunMode> Tool for Detcore<T> {
                 "[detcore, dtid {}] lone backstop timer event",
                 guest.thread_state().dettid
             );
-            self.catch_up_lone_slice_ends(guest).await;
+            self.catch_up_lone_slice_ends(guest, LoneSliceEntry::Backstop)
+                .await;
             if let Some(end) = guest.thread_state().lone_slice_end {
                 let now = guest.read_clock().expect("Couldn't read clock");
                 arm_lone_backstop(guest, end.saturating_sub(now));
@@ -7536,7 +7557,8 @@ impl<T: RunMode> Tool for Detcore<T> {
         Self::clear_host_clock_wait_mark(guest);
         // Before anything this callback changes: the slice ends a lone thread
         // ran past came first (`catch_up_lone_slice_ends`).
-        self.catch_up_lone_slice_ends(guest).await;
+        self.catch_up_lone_slice_ends(guest, LoneSliceEntry::CheckIn)
+            .await;
         // During a program interpreter's startup, each call advances the
         // watch for its CPU-level abort, which ends the run with a refusal
         // at the loader's exit (`crate::loader_cpu_abort`). The call is then
@@ -9679,7 +9701,8 @@ impl<T: RunMode> Tool for Detcore<T> {
     ) -> Result<i64, Error> {
         // The slice ends a lone thread ran past came first, as at a named
         // syscall's entry.
-        self.catch_up_lone_slice_ends(guest).await;
+        self.catch_up_lone_slice_ends(guest, LoneSliceEntry::CheckIn)
+            .await;
         let nr = detcore_model::syscall_histogram::raw_syscall_number_key(raw.nr);
         let name = crate::syscall_classification::unknown_syscall_name(nr);
         guest.thread_state_mut().delivery_interruption = Some(reverie::Interruption::KernelRun {
@@ -11352,6 +11375,64 @@ mod timeslice_timer_tests {
 /// arms an end, and the catch-up after a skipped end asks again for the end
 /// it leaves armed (`Detcore::catch_up_lone_slice_ends`'s last step), so both
 /// refuse alike.
+/// How a lone thread next entered Detcore, for
+/// [`Detcore::catch_up_lone_slice_ends`]: a guest check-in, whose stop the
+/// guest's own code chose, or the imprecise backstop timer, whose stop the
+/// host chose.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoneSliceEntry {
+    CheckIn,
+    Backstop,
+}
+
+/// Whether a lone slice end at branch `end`, processed when the guest had
+/// reached `reached`, is taken with the stop of the check-in whose callback
+/// this is, so that its recorded event carries that stop's RIP instead of a
+/// `stopless` mark (`ThreadState::lone_slice_end_at_check_in`).
+///
+/// Only a check-in the guest is stopped exactly at qualifies. An end the
+/// guest ran past was taken without a stop in this run, whatever a record
+/// expected: reading the RIP now would stamp a later check-in's address onto
+/// it, which is how a prefix trial's short continuation once acquired nine
+/// slices carrying the address of the syscall a thousand branches ahead.
+/// The backstop never qualifies either, since where its imprecise timer
+/// lands isn't deterministic, so a RIP read there wouldn't repeat.
+///
+/// At such a check-in the stop is taken only when the replay doesn't allow
+/// the end without one (`replay_allows`: the recording stopped there). A run
+/// recording below the stopless format never skips an end in the first place
+/// (`records_below_stopless_format`), because the check-in's address isn't
+/// the branch end's: other instructions ran between them, and a record
+/// carrying it hard-desyncs when it's replayed with a precise stop.
+fn lone_end_taken_at_check_in(
+    entry: LoneSliceEntry,
+    end: u64,
+    reached: u64,
+    replay_allows: bool,
+) -> bool {
+    entry == LoneSliceEntry::CheckIn && end == reached && !replay_allows
+}
+
+/// Whether this run writes a record that can't hold a `stopless` mark: a
+/// schedule replay notes no background starts, so its record states the
+/// format below theirs (`PreemptionWriter::with_format`), and lowering drops
+/// every mark whose end stays visible while refusing one whose end wouldn't.
+/// Skipping an end there has no honest recording. The guest either ran past
+/// it, so no address names it, or stopped at the check-in after it, whose
+/// address the other instructions between them make a different one; a
+/// record carrying that address hard-desyncs on replay, and a record
+/// carrying the mark is refused at flush when a same-thread check-in follows
+/// at once. Such a run therefore takes every end with a precise stop, as
+/// `--eager-lone-preemptions` does. Analysis trials that record nothing keep
+/// skipping, which is where a prefix search's time goes, and an edited
+/// bisect trial mostly never skipped anyway, since lowering already dropped
+/// its visible marks. Who pays is a direct replay of a format-5 schedule that
+/// also records, and whole-endpoint replays like it: visible marked ends used
+/// to skip honestly, and now each one takes a precise PMU stop.
+fn records_below_stopless_format(cfg: &Config) -> bool {
+    cfg.record_preemptions && cfg.replay_schedule_from.is_some()
+}
+
 fn stopless_end_allowed<U: RunMode>(
     schedule_replay: bool,
     thread_state: &ThreadState<U>,
@@ -11444,6 +11525,79 @@ mod stopless_end_permission_tests {
         assert!(!stopless_end_allowed(false, &thread, 101), "an offset row");
         thread.replayed_stopless_end = Some(100);
         assert!(!stopless_end_allowed(true, &thread, 100), "an offset row");
+    }
+
+    /// Past the end of a replayed schedule a thread follows no record, so
+    /// the continuation's own ends may go without a stop. Asking whether a
+    /// schedule was configured, as the permission once did, refused every
+    /// one of them and sent the catch-up looking for a recorded RIP that
+    /// doesn't exist.
+    #[test]
+    fn a_continuation_past_the_schedule_takes_its_ends_without_a_stop() {
+        let config = Config {
+            replay_schedule_from: Some(std::path::PathBuf::from("prefix.preempts")),
+            ..Config::default()
+        };
+        let mut thread = ThreadState::<crate::SeededMode>::new(DetPid::from_raw(5), &config, ());
+        assert!(thread.follows_replayed_schedule(&config));
+        assert!(!stopless_end_allowed(
+            thread.follows_replayed_schedule(&config),
+            &thread,
+            100
+        ));
+        thread.schedule_replay_over = true;
+        assert!(!thread.follows_replayed_schedule(&config));
+        assert!(stopless_end_allowed(
+            thread.follows_replayed_schedule(&config),
+            &thread,
+            100
+        ));
+    }
+
+    /// A lone end carries a check-in's RIP only when the guest is stopped
+    /// exactly there and the recording stopped there too. An end it ran
+    /// past, and any end the imprecise backstop processes, was taken without
+    /// a stop in this run: hello_race seed 5's 791-event prefix continued at
+    /// 1005 ns once recorded nine slices carrying the address of the syscall
+    /// a thousand branches ahead, and under the backstop that address
+    /// wouldn't even repeat.
+    #[test]
+    fn only_an_exact_check_in_gives_a_lone_end_its_rip() {
+        use LoneSliceEntry::Backstop;
+        use LoneSliceEntry::CheckIn;
+        for replay_allows in [false, true] {
+            assert!(
+                !lone_end_taken_at_check_in(CheckIn, 100, 1_198, replay_allows),
+                "ran past it"
+            );
+            assert!(
+                !lone_end_taken_at_check_in(Backstop, 100, 100, replay_allows),
+                "the host chose this stop"
+            );
+            assert!(!lone_end_taken_at_check_in(
+                Backstop,
+                100,
+                1_198,
+                replay_allows
+            ));
+        }
+        assert!(lone_end_taken_at_check_in(CheckIn, 100, 100, false));
+        assert!(!lone_end_taken_at_check_in(CheckIn, 100, 100, true));
+    }
+
+    /// A schedule replay that records writes below the stopless format, so
+    /// it skips no end at all. A trial recording nothing, and an ordinary
+    /// recording that notes its starts, both keep skipping.
+    #[test]
+    fn only_a_recording_schedule_replay_writes_below_the_stopless_format() {
+        let mut config = Config::default();
+        assert!(!records_below_stopless_format(&config));
+        config.record_preemptions = true;
+        assert!(!records_below_stopless_format(&config), "notes its starts");
+        config.replay_schedule_from = Some(std::path::PathBuf::from("prefix.preempts"));
+        assert!(records_below_stopless_format(&config));
+        config.record_preemptions = false;
+        assert!(!records_below_stopless_format(&config), "records nothing");
     }
 }
 
