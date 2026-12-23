@@ -1,3 +1,11 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
 use std::env;
 use std::fs;
 use std::fs::File;
@@ -47,6 +55,70 @@ fn copy_into_protected_stage(source: &Path, destination: &Path) -> io::Result<()
 }
 
 const REVERIE_GIT_REPOSITORY: &str = "https://github.com/facebookexperimental/reverie.git";
+
+/// The work bound shared by both producer Runners below, and the hang
+/// backstop each of them keeps. The producer's commands (Git, Cargo
+/// metadata, readelf, objdump) and the constructor qualification between
+/// them used to share an absolute 60 s wall deadline per Runner, so a
+/// loaded host could spend the whole deadline before a command was even
+/// spawned; work is now judged by the aggregate CPU the producer itself
+/// uses, with wall left to stop a child that hangs. Neither bound can
+/// interrupt in-process qualification that never returns, which the old
+/// deadline couldn't do either; an outer build cap owns that case. The
+/// wall deadline is still absolute from each Runner's creation, so in the
+/// Git layout, where verification after the proof spawns commands, a host
+/// slower than the eightfold slowdown the testing principles allow for
+/// can still refuse a command before it starts.
+///
+/// Sized from this producer's own completed observations on 2026-12-22,
+/// aggregate CPU over both phases: release in the pinned root 62.49 s
+/// cold, 62.16 s and 61.81 s warm, 62.14 s with `--allocator-fixture`,
+/// and 63.28 s on the host with the pinned toolchain. The budget is
+/// ceil(1.5 x 63.28) = 95 CPU-s, and the 455 s backstop covers 8 x the
+/// largest Runner phase seen (56.39 s of wall for dev constructor
+/// qualification up to its panic, against 56.27 s for that phase
+/// completed in release), under the 600 s cap.
+///
+/// Dev couldn't complete for a reason outside these bounds: its qualifier
+/// panics on a missing dev TLS role, in the pinned root too, after 55.98
+/// CPU-s, with all its readelf and objdump evidence collected and
+/// substantial proof work still ahead of it. That isn't a near-complete
+/// observation, completed dev could plausibly exceed release, and 95
+/// isn't proven to be 1.5x completed dev. Production staging is always
+/// release, and dev can't complete at all today, so the bound can't
+/// refuse valid dev work; the debug test helper's dev staging still needs
+/// a fresh observation once the qualifier is fixed, which keeps
+/// dh-x0h3rv open.
+///
+/// The nested Cargo build between the phases spawns outside a Runner, so
+/// its CPU isn't counted here.
+const PRODUCER_CPU_BUDGET: Duration = Duration::from_secs(95);
+const PRODUCER_WALL_BACKSTOP: Duration = Duration::from_secs(455);
+
+/// Attach the shared budget, and say whether this Runner's commands are
+/// actually CPU-accounted. The caller needs that answer for the final
+/// check, which shouldn't judge a total that leaves children out.
+fn bound_producer_runner(
+    runner: &mut qualifier::Runner,
+    budget: &Option<qualifier::ProducerCpuBudget>,
+    phase: &str,
+) -> bool {
+    let Some(budget) = budget else { return false };
+    match runner
+        .bound_shared_total_cpu_or_wall_backstop(budget.clone())
+        .expect("failed to attach the producer CPU budget")
+    {
+        qualifier::TotalCpuBound::Accounted => true,
+        qualifier::TotalCpuBound::WallBackstopOnly(reason) => {
+            println!(
+                "cargo:warning=LiteInst {phase}: CPU accounting unavailable ({reason}); \
+                 running under the {} s wall backstop only",
+                PRODUCER_WALL_BACKSTOP.as_secs()
+            );
+            false
+        }
+    }
+}
 
 fn main() {
     #[cfg(feature = "native-exec")]
@@ -113,12 +185,28 @@ fn main() {
         "HERMIT_LITEINST_REVERIE_PIN must be a full lowercase 40-hex revision"
     );
     let evidence = constructor_evidence_directory(&out_dir);
+    let cpu_budget = match qualifier::ProducerCpuBudget::new(PRODUCER_CPU_BUDGET) {
+        Ok(budget) => Some(budget),
+        Err(reason) => {
+            println!(
+                "cargo:warning=LiteInst producer: CPU accounting unavailable ({reason}); \
+                 running under the {} s wall backstop only",
+                PRODUCER_WALL_BACKSTOP.as_secs()
+            );
+            None
+        }
+    };
     let mut source_runner = qualifier::Runner::new(
         evidence.join("source-logs"),
-        Duration::from_secs(60),
+        PRODUCER_WALL_BACKSTOP,
         64 * 1024 * 1024,
     )
     .expect("failed to create bounded compiled-source runner");
+    let source_accounted = bound_producer_runner(
+        &mut source_runner,
+        &cpu_budget,
+        "compiled-source resolution",
+    );
     let path_sourced = artifact::reverie_is_path_sourced(
         &fs::read_to_string(&source_manifest).expect("failed to read the nested manifest"),
     )
@@ -327,10 +415,12 @@ fn main() {
         .expect("failed to retain runtime Cargo diagnostics");
     let mut runner = qualifier::Runner::new(
         evidence.join("logs"),
-        Duration::from_secs(60),
+        PRODUCER_WALL_BACKSTOP,
         64 * 1024 * 1024,
     )
     .expect("failed to create bounded constructor proof runner");
+    let proof_accounted =
+        bound_producer_runner(&mut runner, &cpu_budget, "constructor qualification");
     compiled_sources
         .verify_unchanged(&mut runner)
         .expect("compiled sources changed during the runtime build");
@@ -416,4 +506,29 @@ fn main() {
         &serde_json::to_vec_pretty(&staged).expect("failed to serialize staged runtime identity"),
     )
     .expect("failed to retain protected staged runtime identity");
+    // Check the aggregate once more, after qualification and verification.
+    // A Runner checks it only at command boundaries, but most of the proof
+    // runs in process after its last command, and in the gitless layout
+    // the final verification spawns nothing at all, so most of the
+    // measured CPU used to sit past the last check. This is also where the
+    // measurement that sized the budget read the total. Refusing here
+    // still stops the staging script moving its temporary runtime into
+    // place, since it renames only after this build script succeeds.
+    if source_accounted && proof_accounted {
+        let budget = cpu_budget
+            .as_ref()
+            .expect("accounted Runners share a producer CPU budget");
+        let used = budget
+            .used()
+            .expect("failed to read the final producer CPU total");
+        assert!(
+            used <= budget.budget(),
+            "LiteInst producer total CPU bound tripped at the final check: \
+             total CPU {:.2} of {:.2} CPU-s across Runner-accounted child \
+             commands plus this producer's own threads since the budget was \
+             created, including qualification after the last command",
+            used.as_secs_f64(),
+            budget.budget().as_secs_f64()
+        );
+    }
 }
