@@ -55,6 +55,18 @@
 //! The tracked files are `git ls-files -- '*.rs'`, or, in a tree that is not a
 //! Git checkout, the paths in `--tracked-list FILE`, one per line.
 //!
+//! `--fix` formats instead of checking: the identical runs without rustfmt's
+//! `--check`, so the pinned identity, the crate roots and their editions, the
+//! configuration and the exclusions are the check's own rather than a second
+//! copy of them. Refusals still stop it before anything formats, while plan
+//! failures stay contained, as they are in the check: a missing root fails by
+//! name and the other roots still format before the exit says 1. Each rewrite
+//! succeeding isn't the check passing, either, since a child shared by roots
+//! of different editions gets rewritten sequentially and the last run wins, so
+//! a caller that wants the ok line to mean it reruns the check. It is for an
+//! author formatting a tree before submitting it; no gate passes it, so every
+//! gate run is check-only.
+//!
 //! A member without a manifest, a target Cargo could not resolve, or a crate
 //! root missing from the tree fails by name, unless `--left-out FILE` covers
 //! it. Any other filesystem error met while discovering the targets Cargo
@@ -68,17 +80,19 @@
 //! failed.
 //!
 //! Exit status: 0 every root's module tree and every other tracked `.rs` file
-//! is formatted. 1 some file is not (rustfmt's own output above names each one
+//! is formatted (with `--fix`, rustfmt rewrote what wasn't). 1 some file is
+//! not (rustfmt's own output above names each one
 //! with its lines, and the summary lists them), rustfmt failed on one, or a
 //! member or root could not be found; each is named. 2 refused before
 //! checking: the pin, the exclusion list, the manifests or the arguments. 3
 //! the formatter is not the pinned one.
 //!
 //! Usage:
-//!   scripts/check-rustfmt-roots.rs --rustfmt PATH [--repo DIR]
+//!   scripts/check-rustfmt-roots.rs --rustfmt PATH [--fix] [--repo DIR]
 //!       [--tracked-list FILE] [--left-out FILE]
-//!                       check; DIR defaults to the nearest directory, from
-//!                       the working directory up, that holds the pin file
+//!                       check, or with --fix format in place; DIR defaults to
+//!                       the nearest directory, from the working directory up,
+//!                       that holds the pin file
 //!   scripts/check-rustfmt-roots.rs --list-roots [--repo DIR] [--left-out FILE]
 //!                       print each crate root (edition, path, member, kind,
 //!                       name) and what cannot be mapped; no formatter runs
@@ -120,7 +134,7 @@ const FORMATTING_PREFIX: &str = "Formatting ";
 /// The header rustfmt's `--check` prints above each unformatted hunk.
 const DIFF_PREFIX: &str = "Diff in ";
 
-const USAGE: &str = "usage: check-rustfmt-roots.rs --rustfmt PATH [--repo DIR] [--tracked-list FILE] [--left-out FILE]
+const USAGE: &str = "usage: check-rustfmt-roots.rs --rustfmt PATH [--fix] [--repo DIR] [--tracked-list FILE] [--left-out FILE]
        check-rustfmt-roots.rs --list-roots [--repo DIR] [--left-out FILE]
        check-rustfmt-roots.rs --help";
 
@@ -1450,12 +1464,14 @@ fn describe_failure(what: &str, code: i32, read: &RunOutput) -> Vec<String> {
         .collect()
 }
 
-/// The whole check. Ok(true) when everything is formatted and mapped.
+/// The whole check, or with `fix` the identical runs without rustfmt's
+/// `--check`. Ok(true) when everything is formatted and mapped.
 fn check(
     rustfmt: &Path,
     repo: &Path,
     tracked_list: Option<&Path>,
     left_out: &[String],
+    fix: bool,
 ) -> Result<bool, Stop> {
     let pin_path = repo.join(PIN_FILE);
     let pin_text = fs::read_to_string(&pin_path)
@@ -1481,15 +1497,17 @@ fn check(
     let mut editions: BTreeSet<&str> = BTreeSet::new();
     for root in &plan.roots {
         editions.insert(&root.edition);
-        let args = [
+        let mut args = vec![
             root.path.as_str(),
             "--edition",
             root.edition.as_str(),
             "--config-path",
             config_path.as_str(),
-            "--check",
-            "-v",
         ];
+        if !fix {
+            args.push("--check");
+        }
+        args.push("-v");
         let (code, read) = run_rustfmt(rustfmt, repo, &args)?;
         reached.extend(read.reached.iter().cloned());
         if code != 0 {
@@ -1510,14 +1528,17 @@ fn check(
 
     let remaining = per_file_targets(&tracked, &reached, &config.listed);
     for file in &remaining {
-        let args = [
-            "--check",
+        let mut args = Vec::new();
+        if !fix {
+            args.push("--check");
+        }
+        args.extend([
             "--config-path",
             config_path.as_str(),
             "--unstable-features",
             "--skip-children",
             file.as_str(),
-        ];
+        ]);
         let (code, read) = run_rustfmt(rustfmt, repo, &args)?;
         if code != 0 {
             failures.extend(describe_failure(
@@ -1552,7 +1573,12 @@ fn check(
     );
     if failures.is_empty() {
         println!(
-            "{PROG}: ok: every crate root's module tree and every other tracked .rs file is formatted"
+            "{PROG}: ok: every crate root's module tree and every other tracked .rs file is {}",
+            if fix {
+                "formatted in place"
+            } else {
+                "formatted"
+            }
         );
         return Ok(true);
     }
@@ -1582,6 +1608,7 @@ struct Options {
     tracked_list: Option<PathBuf>,
     left_out: Option<PathBuf>,
     list_roots: bool,
+    fix: bool,
     help: bool,
 }
 
@@ -1603,6 +1630,10 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                 options.list_roots = true;
                 continue;
             }
+            "--fix" => {
+                options.fix = true;
+                continue;
+            }
             "--rustfmt" => &mut options.rustfmt,
             "--repo" => &mut options.repo,
             "--tracked-list" => &mut options.tracked_list,
@@ -1616,7 +1647,9 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
     if !options.help && !options.list_roots && options.rustfmt.is_none() {
         return Err(format!("--rustfmt PATH is required\n{USAGE}"));
     }
-    if options.list_roots && (options.rustfmt.is_some() || options.tracked_list.is_some()) {
+    if options.list_roots
+        && (options.rustfmt.is_some() || options.tracked_list.is_some() || options.fix)
+    {
         return Err(format!(
             "--list-roots takes only --repo and --left-out\n{USAGE}"
         ));
@@ -1675,7 +1708,13 @@ fn run(args: &[String]) -> Result<bool, Stop> {
         Some(list) => Some(absolute(list)?),
         None => None,
     };
-    check(&rustfmt, &repo, tracked_list.as_deref(), &left_out)
+    check(
+        &rustfmt,
+        &repo,
+        tracked_list.as_deref(),
+        &left_out,
+        options.fix,
+    )
 }
 
 fn main() -> ExitCode {
@@ -2752,6 +2791,9 @@ mod tests {
                 .contains("unknown argument")
         );
         assert!(parse_args(&args(&["--list-roots", "--rustfmt", "a"])).is_err());
+        assert!(parse_args(&args(&["--list-roots", "--fix"])).is_err());
+        assert!(!parse_args(&args(&["--rustfmt", "a"])).unwrap().fix);
+        assert!(parse_args(&args(&["--rustfmt", "a", "--fix"])).unwrap().fix);
         let options = parse_args(&args(&[
             "--rustfmt",
             "r",
@@ -2792,7 +2834,8 @@ mod tests {
     /// A stand-in rustfmt: prints the pinned identity (or `$FAKE_IDENTITY`),
     /// logs its arguments, prints `Formatting` for each `.rs` argument and
     /// each `FAKE_CHILD path` line inside it (its module tree, roughly), and
-    /// a diff for each such file that contains `UNFORMATTED`.
+    /// for each such file that contains `UNFORMATTED` prints a diff under
+    /// `--check`, or rewrites it without one, as rustfmt does.
     fn fake_rustfmt(dir: &Path, identity: &str) -> PathBuf {
         let path = dir.join("fake-rustfmt");
         executable(
@@ -2801,12 +2844,12 @@ mod tests {
                 "#!/bin/sh\n\
                  if [ \"$1\" = --version ]; then echo '{identity}'; exit 0; fi\n\
                  echo \"$*\" >> \"{log}\"\n\
-                 status=0\n\
+                 status=0; check=0; for arg; do [ \"$arg\" = --check ] && check=1; done\n\
                  for arg; do\n\
                  case \"$arg\" in *.rs)\n\
                  for file in \"$arg\" $(sed -n 's/^FAKE_CHILD //p' \"$arg\"); do\n\
                  echo \"Formatting $PWD/$file\"\n\
-                 if grep -q UNFORMATTED \"$file\"; then echo \"Diff in $PWD/$file:2:\"; echo '-bad⏎'; echo '+good⏎'; status=1; fi\n\
+                 if grep -q UNFORMATTED \"$file\"; then if [ $check = 1 ]; then echo \"Diff in $PWD/$file:2:\"; echo '-bad⏎'; echo '+good⏎'; status=1; else sed -i s/UNFORMATTED/formatted/ \"$file\"; fi; fi\n\
                  done;;\n\
                  esac\n\
                  done\n\
@@ -2851,7 +2894,7 @@ mod tests {
         let (root, list) = small_tree();
         let tools = scratch("tools");
         let rustfmt = fake_rustfmt(&tools, IDENTITY);
-        assert_eq!(check(&rustfmt, &root, Some(&list), &[]), Ok(true));
+        assert_eq!(check(&rustfmt, &root, Some(&list), &[], false), Ok(true));
         let log = fs::read_to_string(tools.join("argv.log")).unwrap();
         let config = format!(
             "{}/{GATE_CONFIG_PREFIX}{}.toml",
@@ -2876,7 +2919,7 @@ mod tests {
         write(&root, "scripts/tool.rs", "UNFORMATTED\n");
         let tools = scratch("tools");
         let rustfmt = fake_rustfmt(&tools, IDENTITY);
-        assert_eq!(check(&rustfmt, &root, Some(&list), &[]), Ok(false));
+        assert_eq!(check(&rustfmt, &root, Some(&list), &[], false), Ok(false));
         let log = fs::read_to_string(tools.join("argv.log")).unwrap();
         assert_eq!(log.lines().count(), 2, "{log}");
         // Each alone fails too: a module child reached only through its
@@ -2885,14 +2928,14 @@ mod tests {
             write(&root, "m/src/child.rs", child);
             write(&root, "scripts/tool.rs", tool);
             assert_eq!(
-                check(&rustfmt, &root, Some(&list), &[]),
+                check(&rustfmt, &root, Some(&list), &[], false),
                 Ok(false),
                 "{child:?} {tool:?}"
             );
         }
         write(&root, "m/src/child.rs", "fine\n");
         write(&root, "scripts/tool.rs", "fine\n");
-        assert_eq!(check(&rustfmt, &root, Some(&list), &[]), Ok(true));
+        assert_eq!(check(&rustfmt, &root, Some(&list), &[], false), Ok(true));
     }
 
     #[test]
@@ -2900,7 +2943,7 @@ mod tests {
         let (root, list) = small_tree();
         let tools = scratch("tools");
         let rustfmt = fake_rustfmt(&tools, "rustfmt 1.9.0-stable (other 2026-07-01)");
-        let Err(Stop::Identity(message)) = check(&rustfmt, &root, Some(&list), &[]) else {
+        let Err(Stop::Identity(message)) = check(&rustfmt, &root, Some(&list), &[], false) else {
             panic!("a formatter with another identity must be refused");
         };
         assert!(
@@ -2919,7 +2962,7 @@ mod tests {
         write(&root, "pinned/pins.json", "no digest\n");
         let tools = scratch("tools");
         let rustfmt = fake_rustfmt(&tools, IDENTITY);
-        let Err(Stop::Refused(message)) = check(&rustfmt, &root, Some(&list), &[]) else {
+        let Err(Stop::Refused(message)) = check(&rustfmt, &root, Some(&list), &[], false) else {
             panic!("an exclusion whose pin does not hold must refuse");
         };
         assert!(
@@ -2939,7 +2982,7 @@ mod tests {
         );
         let tools = scratch("tools");
         let rustfmt = fake_rustfmt(&tools, IDENTITY);
-        assert_eq!(check(&rustfmt, &root, Some(&list), &[]), Ok(false));
+        assert_eq!(check(&rustfmt, &root, Some(&list), &[], false), Ok(false));
         assert!(
             fs::read_to_string(tools.join("argv.log"))
                 .unwrap()
@@ -2947,8 +2990,66 @@ mod tests {
         );
         // The same member, left out by design, passes.
         assert_eq!(
-            check(&rustfmt, &root, Some(&list), &["gone/**".to_string()]),
+            check(
+                &rustfmt,
+                &root,
+                Some(&list),
+                &["gone/**".to_string()],
+                false
+            ),
             Ok(true)
+        );
+    }
+
+    #[test]
+    fn fix_runs_the_checks_own_arguments_without_check_and_then_it_passes() {
+        let (root, list) = small_tree();
+        write(&root, "m/src/child.rs", "UNFORMATTED\n");
+        write(&root, "scripts/tool.rs", "UNFORMATTED\n");
+        let tools = scratch("tools");
+        let rustfmt = fake_rustfmt(&tools, IDENTITY);
+        assert_eq!(check(&rustfmt, &root, Some(&list), &[], true), Ok(true));
+        let config = format!(
+            "{}/{GATE_CONFIG_PREFIX}{}.toml",
+            root.display(),
+            std::process::id()
+        );
+        assert_eq!(
+            fs::read_to_string(tools.join("argv.log")).unwrap(),
+            format!(
+                "m/src/lib.rs --edition 2021 --config-path {config} -v\n\
+                 --config-path {config} --unstable-features --skip-children scripts/tool.rs\n"
+            ),
+            "the check's runs, editions and configuration included, only --check gone"
+        );
+        // The crate root's child and the per-file file were both rewritten,
+        // the excluded file was not touched, and the check now passes.
+        assert_eq!(
+            fs::read_to_string(root.join("m/src/child.rs")).unwrap(),
+            "formatted\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("scripts/tool.rs")).unwrap(),
+            "formatted\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("pinned/frozen.rs")).unwrap(),
+            "UNFORMATTED but excluded\n"
+        );
+        assert_eq!(check(&rustfmt, &root, Some(&list), &[], false), Ok(true));
+        // Another formatter is refused before --fix writes anything, exactly
+        // as the check refuses it.
+        write(&root, "m/src/child.rs", "UNFORMATTED\n");
+        let other = scratch("other");
+        let rustfmt = fake_rustfmt(&other, "rustfmt 1.9.0-stable (other 2026-07-01)");
+        assert!(matches!(
+            check(&rustfmt, &root, Some(&list), &[], true),
+            Err(Stop::Identity(_))
+        ));
+        assert!(!other.join("argv.log").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("m/src/child.rs")).unwrap(),
+            "UNFORMATTED\n"
         );
     }
 }
