@@ -61,7 +61,7 @@ fi
 
 # shellcheck source=tests/e2e/lib/data-handling/common.bash
 source "$(dirname -- "$0")/common.bash"
-require_tools cargo rustc cc sha256sum awk dirname
+require_tools cargo rustc cc sha256sum awk dirname python3
 
 # Compile the dependency graph outside Hermit as a normal warm Cargo cache.
 # Guest rustc then invokes the published build_timestamp proc-macro while
@@ -73,13 +73,34 @@ dependency_dir=$(mktemp -d \
     "$REPO_ROOT/ignored/e2e-data-handling/build-deps.XXXXXX")
 trap 'rm -rf -- "$fixture_dir" "$dependency_dir"' EXIT
 write_crate "$fixture_dir"
-CARGO_TARGET_DIR=$dependency_dir \
-    cargo build --quiet --manifest-path "$fixture_dir/Cargo.toml"
-
-shopt -s nullglob
-proc_macros=("$dependency_dir"/debug/deps/libbuild_timestamp-*.so)
+# The proc macro's path comes from Cargo's own artifact report. Globbing
+# debug/deps/ stopped working with Cargo 1.100, which has no deps/ directory
+# and puts each unit in build/<package>/<hash>/out, and a glob would also
+# happily return a library an earlier build left behind.
+messages=$(CARGO_TARGET_DIR=$dependency_dir \
+    cargo build --quiet --message-format=json-render-diagnostics \
+    --manifest-path "$fixture_dir/Cargo.toml")
+# shellcheck disable=SC2016  # Python source, not shell expansions.
+report='
+import json, sys
+found = set()
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except ValueError:
+        continue
+    target = message.get("target") or {}
+    if message.get("reason") == "compiler-artifact" and target.get("name") == "build_timestamp" and "proc-macro" in (target.get("kind") or []):
+        found.update(name for name in message.get("filenames") or [] if name.endswith(".so"))
+print("\n".join(sorted(found)))
+'
+reported=$(python3 -I -c "$report" <<<"$messages") || {
+    echo "cannot read Cargo's artifact report" >&2
+    exit 1
+}
+mapfile -t proc_macros < <(printf '%s' "$reported" | sed '/^$/d')
 if ((${#proc_macros[@]} != 1)); then
-    echo "expected one build_timestamp proc macro, found ${#proc_macros[@]}" >&2
+    echo "expected one build_timestamp proc macro, Cargo reported ${#proc_macros[@]}" >&2
     exit 1
 fi
 

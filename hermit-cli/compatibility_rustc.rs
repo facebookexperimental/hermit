@@ -24,6 +24,8 @@ use super::compatibility_graph::Package;
 use super::compatibility_graph::Unit;
 use super::compatibility_graph::lower_hex;
 
+include!("src/cargo_layout.rs");
+
 pub const CAPTURE_ENV: &str = "HERMIT_COMPATIBILITY_RUSTC_CAPTURE";
 pub const GATE_ENV: &str = "HERMIT_COMPATIBILITY_RUSTC_GATE";
 pub const CAPTURE_SCHEMA: &str = "hermit-actual-rustc-capture/v3";
@@ -574,11 +576,12 @@ pub fn sysroot_extern_shape(command: &Invocation) -> Result<Option<SysrootShape>
             index += 1;
         }
     }
-    if searches.len() != 1 {
-        return Err(
-            "implicit proc_macro requires the observed single dependency search".to_owned(),
-        );
-    }
+    // How many dependency searches there are is Cargo's layout, not a
+    // property of the compilation. Through 1.99 every unit shared one deps/
+    // directory, so a proc macro got exactly one search; 1.100 names each
+    // dependency with --extern and passes a proc macro no search at all.
+    // What matters is checked in sysroot_semantics for every search there
+    // is: it sits inside the fresh target and holds no proc_macro shadow.
     Ok(Some(SysrootShape {
         arguments,
         host: hosts[0].to_owned(),
@@ -935,17 +938,28 @@ fn actual_source_unit<'a>(
         {
             continue;
         }
+        // Cargo reports a unit's artifacts where rustc wrote them, except
+        // that it uplifts the artifacts a selection asks for to the profile
+        // root and then reports only those. An executable is always in that
+        // case, and so is a selected cdylib, which has no rmeta left in the
+        // unit directory to match on. The profile comes from the output
+        // directory's own layout (src/cargo_layout.rs), because 1.100 puts
+        // the unit four levels below it where 1.99 put it one level below,
+        // in deps/. An output directory Cargo didn't lay out therefore
+        // matches no uplifted artifact at all.
+        // A per-unit directory names its package, so an invocation writing
+        // into another package's unit earns no uplift match; the shared
+        // deps/ never afforded that check.
+        let profile = match cargo_build_output(&options.output) {
+            Some((profile, owner, _)) if owner == package.name => Some(profile),
+            Some(_) => None,
+            None => cargo_unit_profile_dir(&options.output),
+        };
         let output_matches = graph.artifacts.iter().any(|(filename, (owner, artifact))| {
             owner == &package.id
                 && artifact == unit
                 && (filename.parent() == Some(options.output.as_path())
-                    // Cargo publishes an executable one level above rustc's deps output.
-                    || (unit.kind == ["bin"]
-                        && unit.crate_types == ["bin"]
-                        && options.output.file_name() == Some(std::ffi::OsStr::new("deps"))
-                        && filename.parent() == options.output.parent()
-                        && graph.executables.get(&(package.id.clone(), unit.target.clone()))
-                            == Some(filename)))
+                    || (profile.is_some() && filename.parent() == profile.as_deref()))
         });
         if !output_matches {
             continue;
@@ -1266,25 +1280,20 @@ fn prove_auxiliary(
     }) {
         return Err("auxiliary output has a noncanonical relative component".to_owned());
     }
-    let scope = root
-        .strip_prefix(&bundle.target_directory)
-        .map_err(|error| error.to_string())?;
-    let components: Vec<_> = scope.components().collect();
-    let build = components
-        .iter()
-        .position(|component| component.as_os_str() == "build")
-        .ok_or_else(|| "auxiliary build output has no Cargo build scope".to_owned())?;
-    if !(1..=2).contains(&build)
-        || components.len() != build + 3
-        || components
-            .last()
-            .is_none_or(|component| component.as_os_str() != "out")
-    {
-        return Err("auxiliary build output has an unsupported Cargo layout".to_owned());
+    // The build script's OUT_DIR, in either layout, and it has to name this
+    // package: counting components from `build` only ever described the old
+    // depth, and it never checked whose unit it was.
+    let (profile, owner, _) = cargo_build_output(root)
+        .ok_or_else(|| "auxiliary build output has an unsupported Cargo layout".to_owned())?;
+    if owner != package.name {
+        return Err("auxiliary build output belongs to another package".to_owned());
     }
-    let mut output_scope = PathBuf::new();
-    for component in &components[..build] {
-        output_scope.push(component.as_os_str());
+    let output_scope = profile
+        .strip_prefix(&bundle.target_directory)
+        .map_err(|error| error.to_string())?
+        .to_path_buf();
+    if !(1..=2).contains(&output_scope.components().count()) {
+        return Err("auxiliary build output has an unsupported Cargo layout".to_owned());
     }
     let proof = AuxiliaryProof {
         owner_package: package.name.clone(),
@@ -1696,8 +1705,21 @@ pub fn for_invocation_with_reference(
             .and_then(|(value, count)| value.strip_prefix(b"dependency=").map(|path| (path, count)))
         {
             let path = absolute(&cwd, path)?;
+            // Cargo 1.100 also passes a target-triple unit a search in the
+            // host profile it mirrors that unit into, a directory that holds
+            // no artifact and may not exist. Left raw, that absolute path
+            // would make shared_sha256 differ between checkouts with
+            // identical sources. A mirrored unit keeps its package and hash,
+            // so that's what has to match a real artifact directory.
+            let mirrored = cargo_build_output(&path).is_some_and(|(_, package, hash)| {
+                artifact_directories.iter().any(|directory| {
+                    cargo_build_output(directory).is_some_and(|(_, other, other_hash)| {
+                        other == package && other_hash == hash
+                    })
+                })
+            });
             if path.starts_with(&bundle.target_directory)
-                && artifact_directories.contains(path.as_path())
+                && (artifact_directories.contains(path.as_path()) || mirrored)
             {
                 arguments.push(Argument::DependencyDirectory);
                 index += count;
@@ -2056,7 +2078,7 @@ mod tests {
         let bundle = Bundle {
             schema: CAPTURE_SCHEMA.to_owned(),
             wrapper_sha256: "c".repeat(64),
-            target_directory: target,
+            target_directory: target.clone(),
             commands: vec![],
         };
         let actual = for_invocation(&graph, &bundle, &command).unwrap().unwrap();
@@ -2167,6 +2189,142 @@ mod tests {
             for_invocation(&wrong_kind, &bundle, &command)
                 .unwrap_err()
                 .contains("actual Cargo proc-macro")
+        );
+
+        // The same compilation as Cargo 1.100 lays it out, measured on a real
+        // proc macro with two dependencies: the unit writes into
+        // build/<package>/<hash>/out, every dependency arrives by --extern,
+        // and there is no dependency search at all. Cargo reports the helper
+        // in its own unit directory and uplifts nothing here, so the artifact
+        // inventory moves with the invocation.
+        let unit_out = |package: &str, hash: &str| {
+            target
+                .join("debug/build")
+                .join(package)
+                .join(hash)
+                .join("out")
+        };
+        let mut laid_out = Graph::read(&input).unwrap();
+        laid_out.artifacts = laid_out
+            .artifacts
+            .into_iter()
+            .map(|(filename, identity)| {
+                let name = filename.file_name().unwrap().to_owned();
+                let directory = match identity.0.as_str() {
+                    "macro" => unit_out("fixture-macro", "6ff2349ad07dcfa8"),
+                    "helper" => unit_out("helper", "0123456789abcdef"),
+                    _ => unit_out("hermit-run", "fedcba9876543210"),
+                };
+                (directory.join(name), identity)
+            })
+            .collect();
+        let mut modern = command.clone();
+        modern.argv[7] = bytes(&unit_out("fixture-macro", "6ff2349ad07dcfa8"));
+        modern.argv.drain(8..10);
+        let helper = modern.argv.len() - 1;
+        modern.argv[helper] = [
+            b"helper=".as_slice(),
+            &bytes(&unit_out("helper", "0123456789abcdef").join("libhelper.rlib")),
+        ]
+        .concat();
+        modern.sysroot_externs[0].argument = 8;
+        modern.sysroot_externs[0].searches.clear();
+        let modern_semantics = for_invocation(&laid_out, &bundle, &modern)
+            .expect("a proc macro with no dependency search is a real Cargo 1.100 shape")
+            .unwrap();
+        assert!(
+            !modern_semantics
+                .arguments
+                .iter()
+                .any(|arg| matches!(arg, Argument::DependencyDirectory)),
+            "no search was passed, so none may be recorded"
+        );
+
+        // Cargo uplifts what a selection asks for to the profile root and
+        // then reports only that, four levels above the unit directory where
+        // the old layout put it one level above deps/. The invocation still
+        // belongs to the unit, and an output directory Cargo didn't lay out
+        // earns no such match.
+        let mut uplifted = laid_out;
+        uplifted.artifacts = uplifted
+            .artifacts
+            .into_iter()
+            .map(|(filename, identity)| {
+                if identity.0 == "macro" {
+                    (
+                        target.join("debug").join(filename.file_name().unwrap()),
+                        identity,
+                    )
+                } else {
+                    (filename, identity)
+                }
+            })
+            .collect();
+        assert!(
+            for_invocation(&uplifted, &bundle, &modern).is_ok(),
+            "an uplifted artifact belongs to the unit that wrote it"
+        );
+        for stray_out in [
+            target.join("debug/build/fixture-macro/notahash/out"),
+            // Another package's real unit directory: 1.100 names the package,
+            // so this earns no uplift match either.
+            unit_out("helper", "0123456789abcdef"),
+        ] {
+            let mut stray = modern.clone();
+            stray.argv[7] = bytes(&stray_out);
+            assert!(
+                for_invocation(&uplifted, &bundle, &stray).is_err(),
+                "{} matches no uplifted artifact of this package",
+                stray_out.display()
+            );
+        }
+
+        // A target-triple unit also gets a search in the host profile Cargo
+        // mirrors it into, which holds no artifact. It must normalize to a
+        // dependency directory rather than bind the stamp to this checkout's
+        // absolute target path, while a mirrored hash nobody built stays raw.
+        let mirror = target.join("validate/build/helper/0123456789abcdef/out");
+        std::fs::create_dir_all(&mirror).unwrap();
+        let mut mirrored = modern.clone();
+        let search = mirrored.argv.len();
+        mirrored.argv.extend([
+            b"-L".to_vec(),
+            [b"dependency=".as_slice(), &bytes(&mirror)].concat(),
+        ]);
+        mirrored.sysroot_externs[0].searches.push(SysrootSearch {
+            argument: search,
+            directory: bytes(&mirror),
+            canonical_directory: bytes(&mirror),
+            identity: directory_identity(&mirror),
+            candidates: vec![],
+        });
+        let mirrored_semantics = for_invocation(&uplifted, &bundle, &mirrored)
+            .expect("a mirrored host-profile search is a real Cargo 1.100 shape")
+            .unwrap();
+        assert_eq!(
+            mirrored_semantics
+                .arguments
+                .iter()
+                .filter(|arg| matches!(arg, Argument::DependencyDirectory))
+                .count(),
+            1
+        );
+        let unbuilt_dir = target.join("validate/build/helper/0000000000000000/out");
+        std::fs::create_dir_all(&unbuilt_dir).unwrap();
+        let mut unbuilt = mirrored.clone();
+        let last = unbuilt.argv.len() - 1;
+        unbuilt.argv[last] = [b"dependency=".as_slice(), &bytes(&unbuilt_dir)].concat();
+        unbuilt.sysroot_externs[0].searches[0].directory = bytes(&unbuilt_dir);
+        unbuilt.sysroot_externs[0].searches[0].canonical_directory = bytes(&unbuilt_dir);
+        unbuilt.sysroot_externs[0].searches[0].identity = directory_identity(&unbuilt_dir);
+        assert!(
+            for_invocation(&uplifted, &bundle, &unbuilt)
+                .unwrap()
+                .unwrap()
+                .arguments
+                .iter()
+                .any(|arg| matches!(arg, Argument::Raw { bytes } if bytes.starts_with(b"dependency="))),
+            "a unit nobody built isn't normalized away"
         );
     }
 
@@ -2535,7 +2693,7 @@ mod tests {
             },
         );
         aux_graph.units.get_mut(&package.id).unwrap().push(custom);
-        let out = target_directory.join("debug/build/shared-dependency-actual/out");
+        let out = target_directory.join("debug/build/shared-dependency-0123456789abcdef/out");
         aux_graph
             .build_outputs
             .insert(package.id.clone(), [out.clone()].into_iter().collect());
@@ -2588,7 +2746,9 @@ mod tests {
                 }
                 2 => command.source = None,
                 3 => {
-                    command.argv[7] = bytes(&target_directory.join("debug/build/foreign-owner/out"))
+                    command.argv[7] = bytes(
+                        &target_directory.join("debug/build/foreign-owner/0123456789abcdef/out"),
+                    )
                 }
                 _ => changed.commands[0].completion.exit_code = Some(101),
             }
@@ -2821,7 +2981,8 @@ mod tests {
         // A core-owned failed probe participates in cohort equality: two
         // identical failed populations pass, a flipped outcome refuses.
         let mut cohort_graph = graph_for(false);
-        let core_out = target_directory.join("debug/build/hermit-run-actual/out");
+        let core_out = target_directory
+            .join("x86_64-unknown-linux-gnu/validate/build/hermit-run/0123456789abcdef/out");
         cohort_graph
             .build_outputs
             .insert("core".to_owned(), [core_out.clone()].into_iter().collect());
@@ -2893,7 +3054,8 @@ mod tests {
             .last_mut()
             .unwrap()
             .invocation
-            .argv[7] = bytes(&target_directory.join("debug/build/foreign-owner/out"));
+            .argv[7] =
+            bytes(&target_directory.join("debug/build/foreign-owner/0123456789abcdef/out"));
         assert!(
             auxiliary_with_reference(&cohort_graph, &foreign_core_aux, &cohort_failed)
                 .unwrap_err()
@@ -2949,7 +3111,7 @@ mod tests {
         cohort_graph
             .units
             .insert(ext_package.id.clone(), vec![ext_unit]);
-        let ext_out = target_directory.join("debug/build/extension-probe-actual/out");
+        let ext_out = target_directory.join("debug/build/extension-probe/fedcba9876543210/out");
         cohort_graph.build_outputs.insert(
             ext_package.id.clone(),
             [ext_out.clone()].into_iter().collect(),
@@ -3003,7 +3165,7 @@ mod tests {
         );
         let mut ext_foreign = ext_bundle.clone();
         ext_foreign.commands[0].invocation.argv[7] =
-            bytes(&target_directory.join("debug/build/foreign-owner/out"));
+            bytes(&target_directory.join("debug/build/foreign-owner/0123456789abcdef/out"));
         assert!(
             auxiliary_with_reference(&cohort_graph, &ext_foreign, &ext_bundle)
                 .unwrap_err()

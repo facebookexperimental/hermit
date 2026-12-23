@@ -18,7 +18,10 @@
 #   (triple) with CARGO_BUILD_TARGET set, Cargo writes under
 #            TARGET_DIR/<triple>/; the script must stage what Cargo reports
 #            there, not refuse it for a wrong reason.
-# Also: the dev and a custom profile stage into their own deps directories,
+# Also: the dev and a custom profile stage at their own profile roots,
+# which is where Cargo reports the library in both build-directory layouts
+# (through 1.99 the script also verifies the deps copy beside it; 1.100 has
+# no deps directory),
 # Cargo's failure keeps Cargo's status and names the whole command (with
 # --offline), and usage errors exit 2 by name.
 #
@@ -47,12 +50,17 @@ yes_if() { if "$@"; then echo 0; else echo 1; fi; }
 # A workspace whose only member is detcore-liteinst, built as CRATE_TYPES.
 workspace() {
     local root=$1 crate_types=$2
-    mkdir -p "$root/detcore-liteinst/src"
-    printf '[workspace]\nmembers = ["detcore-liteinst"]\nresolver = "2"\n\n[profile.ci]\ninherits = "dev"\n' \
+    mkdir -p "$root/detcore-liteinst/src" "$root/helper/src"
+    printf '[workspace]\nmembers = ["detcore-liteinst", "helper"]\nresolver = "2"\n\n[profile.ci]\ninherits = "dev"\n' \
         >"$root/Cargo.toml"
-    printf '[package]\nname = "detcore-liteinst"\nversion = "0.1.0"\nedition = "2021"\n\n[lib]\ncrate-type = [%s]\n' \
+    # A real dependency, because an unselected unit is what tells the script
+    # which build-directory layout this Cargo used.
+    printf '[package]\nname = "detcore-liteinst"\nversion = "0.1.0"\nedition = "2021"\n\n[lib]\ncrate-type = [%s]\n\n[dependencies]\nhelper = { path = "../helper" }\n' \
         "$crate_types" >"$root/detcore-liteinst/Cargo.toml"
-    printf 'pub fn runtime() -> u32 { 7 }\n' >"$root/detcore-liteinst/src/lib.rs"
+    printf 'pub fn runtime() -> u32 { helper::value() }\n' >"$root/detcore-liteinst/src/lib.rs"
+    printf '[package]\nname = "helper"\nversion = "0.1.0"\nedition = "2021"\n' \
+        >"$root/helper/Cargo.toml"
+    printf 'pub fn value() -> u32 { 7 }\n' >"$root/helper/src/lib.rs"
     env -C "$root" cargo generate-lockfile --offline -q
 }
 
@@ -69,17 +77,17 @@ staged_line() { grep -F 'stage-detcore-liteinst: staged ' "$1.stdout"; }
 ws=$work/ws
 workspace "$ws" '"cdylib", "rlib"' || { echo "FAIL - cannot create the fixture workspace"; exit 1; }
 
-# dev profile: the runtime lands in TARGET/debug/deps, as Cargo reports.
+# dev profile: the runtime lands at TARGET/debug, as Cargo reports.
 stage "$work/dev" --source "$ws" --target-dir "$work/target" --profile dev --offline
-runtime=$work/target/debug/deps/libdetcore_liteinst.so
+runtime=$work/target/debug/libdetcore_liteinst.so
 check "dev: exit 0" "$(yes_if test "$(rc "$work/dev")" = 0)"
-check "dev: stages TARGET/debug/deps/libdetcore_liteinst.so with its sha256" \
+check "dev: stages TARGET/debug/libdetcore_liteinst.so with its sha256" \
     "$(yes_if grep -qF "staged $runtime (sha256 $(sha256sum "$runtime" 2>/dev/null | cut -d' ' -f1))" "$work/dev.stdout")"
 
 # custom profile: its own output directory, never predicted from the name.
 stage "$work/ci" --source "$ws" --target-dir "$work/target" --profile ci --offline
-check "custom profile: stages TARGET/ci/deps/libdetcore_liteinst.so" \
-    "$(yes_if grep -qF "staged $work/target/ci/deps/libdetcore_liteinst.so " "$work/ci.stdout")"
+check "custom profile: stages TARGET/ci/libdetcore_liteinst.so" \
+    "$(yes_if grep -qF "staged $work/target/ci/libdetcore_liteinst.so " "$work/ci.stdout")"
 
 # (stale) the same target directory, after the crate stops building a cdylib.
 workspace "$ws" '"rlib"' || { echo "FAIL - cannot rewrite the fixture workspace"; exit 1; }
@@ -96,8 +104,16 @@ triple=$(rustc -vV | sed -n 's/^host: //p')
 check "triple: the host triple is known" "$(yes_if test -n "$triple")"
 CARGO_BUILD_TARGET=$triple stage "$work/triple" --source "$ws" --target-dir "$work/target-triple" --profile dev --offline
 check "triple: exit 0" "$(yes_if test "$(rc "$work/triple")" = 0)"
-check "triple: stages what Cargo reports, under TARGET/<triple>/debug/deps" \
-    "$(yes_if grep -qF "staged $work/target-triple/$triple/debug/deps/libdetcore_liteinst.so " "$work/triple.stdout")"
+check "triple: stages what Cargo reports, under TARGET/<triple>/debug" \
+    "$(yes_if grep -qF "staged $work/target-triple/$triple/debug/libdetcore_liteinst.so " "$work/triple.stdout")"
+
+# (warm) a deps directory an earlier toolchain left behind, holding other
+# bytes, doesn't refuse a good build: the layout comes from Cargo's report.
+mkdir -p "$work/target/debug/deps"
+printf 'stale runtime from another toolchain\n' >"$work/target/debug/deps/libdetcore_liteinst.so"
+stage "$work/warm" --source "$ws" --target-dir "$work/target" --profile dev --offline
+check "warm: a stale deps copy doesn't refuse the staging" \
+    "$(yes_if test "$(rc "$work/warm")" = 0)"
 
 # Cargo's own failure keeps Cargo's status and names the whole command.
 stage "$work/undefined" --source "$ws" --target-dir "$work/target" --profile no-such-profile --offline

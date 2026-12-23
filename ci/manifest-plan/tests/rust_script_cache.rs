@@ -24,8 +24,9 @@
 //! binary or a test reads such a variable itself, as `compiled_manifest_dir!`
 //! does; the library never does.
 //!
-//! The check reads the dep-info rustc wrote for every library build in the
-//! Cargo `deps` directory this test executable sits in that is current, that
+//! The check reads the dep-info rustc wrote for every library build of this
+//! package in the Cargo profile this test executable was built into that is
+//! current, that
 //! is, matching its recorded source checksums, or (without checksums)
 //! written after each source it lists last changed. Cargo has just
 //! confirmed that the build this test links is current, so it is always
@@ -44,6 +45,8 @@ use std::time::Duration;
 use std::time::SystemTime;
 
 use sha2::Digest;
+
+include!("../../../hermit-cli/src/cargo_layout.rs");
 
 /// Compile-time environment whose value comes from the package manifest,
 /// never from the checkout path or the run: the set the cache accepts from a
@@ -188,12 +191,44 @@ fn path_capable_environment(dep_info: &str) -> Vec<String> {
         .collect()
 }
 
-/// Every current library build in `deps`, with the path-capable
+/// The directories holding this package's unit output in the profile a test
+/// executable was built into. Cargo through 1.99 wrote every unit into one
+/// shared deps/ directory, the test executable's own. Cargo 1.100 gives each
+/// unit build/<package>/<hash>/out, so every unit directory of the package
+/// the executable itself belongs to has to be read: the library this test
+/// links and the alternate builds beside it are in different ones.
+fn package_unit_directories(executable: &Path) -> Vec<PathBuf> {
+    let directory = executable
+        .parent()
+        .expect("the test executable has a parent directory");
+    if let Some((profile, package, _)) = cargo_build_output(directory) {
+        let units = profile.join("build").join(&package);
+        let mut directories: Vec<_> = fs::read_dir(&units)
+            .unwrap_or_else(|error| panic!("reading {}: {error}", units.display()))
+            .map(|entry| entry.expect("listing a package's unit directories").path())
+            .map(|unit| unit.join("out"))
+            .filter(|out| out.is_dir())
+            .collect();
+        directories.sort();
+        return directories;
+    }
+    assert!(
+        cargo_unit_profile_dir(directory).is_some(),
+        "test executable {} is not in a directory Cargo lays out",
+        executable.display()
+    );
+    vec![directory.to_path_buf()]
+}
+
+/// Every current library build in `directories`, with the path-capable
 /// compile-time environment its dep-info records.
-fn current_library_builds(deps: &Path, root: &Path) -> Vec<(PathBuf, Vec<String>)> {
+fn current_library_builds(directories: &[PathBuf], root: &Path) -> Vec<(PathBuf, Vec<String>)> {
     let mut builds = Vec::new();
-    for entry in fs::read_dir(deps).expect("reading Cargo's deps directory") {
-        let path = entry.expect("listing Cargo's deps directory").path();
+    for entry in directories.iter().flat_map(|directory| {
+        fs::read_dir(directory)
+            .unwrap_or_else(|error| panic!("reading {}: {error}", directory.display()))
+    }) {
+        let path = entry.expect("listing a Cargo unit directory").path();
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -223,10 +258,7 @@ fn violations(builds: &[(PathBuf, Vec<String>)]) -> Vec<String> {
 #[test]
 fn no_current_library_build_reads_path_capable_compile_time_environment() {
     let exe = std::env::current_exe().expect("locating this test executable");
-    let deps = exe
-        .parent()
-        .expect("the test executable sits in Cargo's deps directory");
-    let builds = current_library_builds(deps, &workspace_root());
+    let builds = current_library_builds(&package_unit_directories(&exe), &workspace_root());
     assert!(
         !builds.is_empty(),
         "no current dep-info of the hermit-manifest-plan library build beside {}; \
@@ -318,7 +350,7 @@ fn a_violating_build_is_found_beside_a_newer_clean_build() {
     );
     write(&dir.join("src/main.rs"), "", 100);
 
-    let builds = current_library_builds(&deps, &dir);
+    let builds = current_library_builds(std::slice::from_ref(&deps), &dir);
     let names: Vec<_> = builds
         .iter()
         .map(|(path, _)| path.file_name().unwrap().to_str().unwrap().to_owned())
@@ -335,7 +367,7 @@ fn a_violating_build_is_found_beside_a_newer_clean_build() {
     // Once a source changes after every build, none is current, which the
     // test above refuses rather than passing.
     write(&dir.join("src/lib.rs"), "changed", 400);
-    assert!(current_library_builds(&deps, &dir).is_empty());
+    assert!(current_library_builds(std::slice::from_ref(&deps), &dir).is_empty());
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -412,7 +444,10 @@ fn dep_info_freshness_uses_checksums_when_present() {
 
     stamp(&source, 3); // A fresh checkout preserves bytes but advances mtimes.
     assert!(is_current(&dep, &text, &dir));
-    assert_eq!(violations(&current_library_builds(&dir, &dir)).len(), 1);
+    assert_eq!(
+        violations(&current_library_builds(std::slice::from_ref(&dir), &dir)).len(),
+        1
+    );
     let extra = dir.join("extra.rs");
     let extended = format!("{text}# checksum:blake3={hash} file_len:4 extra.rs\n");
     fs::write(&extra, "same").unwrap();
@@ -430,7 +465,7 @@ fn dep_info_freshness_uses_checksums_when_present() {
     fs::write(&alternate, &sha_text).unwrap();
     fs::write(&dep, text.replace("# env-dep:HOME=/path\n", "")).unwrap();
     stamp(&dep, 2);
-    let builds = current_library_builds(&dir, &dir);
+    let builds = current_library_builds(std::slice::from_ref(&dir), &dir);
     assert_eq!(builds.len(), 2);
     let found = violations(&builds);
     assert_eq!(found.len(), 1);
@@ -438,7 +473,7 @@ fn dep_info_freshness_uses_checksums_when_present() {
     fs::write(&source, "diff").unwrap(); // Same length, with an older mtime.
     stamp(&source, 1);
     assert!(!is_current(&dep, &text, &dir));
-    assert!(current_library_builds(&dir, &dir).is_empty());
+    assert!(current_library_builds(std::slice::from_ref(&dir), &dir).is_empty());
     fs::remove_file(&source).unwrap();
     assert!(!is_current(&dep, &text, &dir));
     fs::write(&source, "same").unwrap();

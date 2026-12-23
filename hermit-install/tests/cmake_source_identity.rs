@@ -6,7 +6,6 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
@@ -18,16 +17,22 @@ use std::time::UNIX_EPOCH;
 #[path = "../cmake_source.rs"]
 mod cmake_source;
 
+include!("../../hermit-cli/src/cargo_layout.rs");
+
 fn scratch() -> PathBuf {
     let executable = std::env::current_exe()
         .expect("locate integration test")
         .canonicalize()
         .expect("resolve integration test");
-    let deps = executable.parent().expect("test executable has no parent");
-    assert_eq!(deps.file_name(), Some(OsStr::new("deps")));
-    let profile = deps
-        .parent()
-        .expect("test executable has no Cargo profile directory");
+    let directory = executable.parent().expect("test executable has no parent");
+    // Cargo 1.100 puts a test executable in its own unit directory rather
+    // than in a shared deps/, so the profile comes from the layout itself.
+    let profile = cargo_unit_profile_dir(directory).unwrap_or_else(|| {
+        panic!(
+            "test executable {} is not in a directory Cargo lays out",
+            executable.display()
+        )
+    });
     let root = profile.join(format!(
         "cmake-source-identity-{}-{}",
         std::process::id(),

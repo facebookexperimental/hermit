@@ -18,7 +18,7 @@
 # the liteinst-runtime profile with ThinLTO, qualification, and installation
 # into an installation's rsrcs/ with a receipt. This script builds an
 # UNQUALIFIED runtime in the test executables' own Cargo profile and leaves it
-# in their deps directory, where only a test executable that finds no
+# at their profile root, where only a test executable that finds no
 # installation looks. It never installs it: hermit-install/build.rs forbids
 # exposing such a library as an installed resource.
 #
@@ -55,18 +55,22 @@
 #       --profile PROFILE --target-dir TARGET_DIR
 # and takes the runtime's path from Cargo's own report: the compiler-artifact
 # record for target detcore_liteinst must name exactly one cdylib (.so) inside
-# TARGET_DIR, built by this call (fresh or not). Its copy in the deps
-# directory beside it is the one the test executables use, and must hold the
-# same bytes. No output directory is predicted from the profile name, so a
-# library left by an earlier build is never reported as staged, and a target
+# TARGET_DIR, built by this call (fresh or not), and that file itself is the
+# staged runtime. Cargo through 1.99 also left a copy in the shared deps
+# directory beside it, which is where its test executables sat; when the
+# report shows that layout the copy must be there and hold the same bytes. Cargo 1.100
+# has no deps directory at all, and its test executables resolve the profile
+# root from their own unit directory. No output directory is predicted from
+# the profile name, so a library left by an earlier build is never reported as staged, and a target
 # triple layout (CARGO_BUILD_TARGET) is followed, not refused.
 #
 # Hermit's resolver (liteinst_tool_runtime_library_path in
 # hermit-cli/src/lib.rs) takes HERMIT_LITEINST_TOOL_RUNTIME first, then an
 # installation's rsrcs directory (HERMIT_INSTALL_DIR, or one found beside the
-# executable), then a libdetcore_liteinst.so beside the executable or in its
-# deps directory. This staging serves the last case, which is where the
-# default validation build leaves the runtime (its workspace build compiles
+# executable), then a libdetcore_liteinst.so beside the executable, at the
+# profile root above its unit directory, or in its deps directory
+# (hermit-cli/src/cargo_layout.rs). This staging serves that last case,
+# which is where the default validation build leaves the runtime (its workspace build compiles
 # detcore-liteinst in the same target and profile as the tests), so leave the
 # first two unset when running the executables.
 #
@@ -138,33 +142,67 @@ fi
 # cdylib, one per line; nothing when this tree's library is no cdylib.
 # shellcheck disable=SC2016  # Python source, not shell expansions.
 report='
-import json, sys
-found = set()
+import json, re, sys
+found, layouts = set(), set()
 for line in sys.stdin:
     try:
         message = json.loads(line)
     except ValueError:
         continue
+    if message.get("reason") != "compiler-artifact":
+        continue
     target = message.get("target") or {}
     kinds = target.get("crate_types") or target.get("kind") or []
-    if message.get("reason") == "compiler-artifact" and target.get("name") == "detcore_liteinst" and "cdylib" in kinds:
-        found.update(name for name in message.get("filenames") or [] if name.endswith(".so"))
+    names = message.get("filenames") or []
+    # An unselected unit says which layout this Cargo used: the shared deps
+    # directory through 1.99, its own build/<package>/<hash>/out from 1.100.
+    # What is lying in the directory does not, because 1.100 leaves a deps
+    # directory an earlier toolchain wrote exactly where it was.
+    for name in names:
+        # Anchor on the file directory directory, the way cargo_layout.rs does:
+        # a target directory under a deps/ component, or a package called
+        # deps, must not read as the old layout.
+        parts = name.split("/")
+        if len(parts) >= 2 and parts[-2] == "deps":
+            layouts.add("deps")
+        elif len(parts) >= 5 and parts[-2] == "out" and parts[-5] == "build" and re.fullmatch(r"[0-9a-f]{16}", parts[-3]):
+            layouts.add("unit")
+    if target.get("name") == "detcore_liteinst" and "cdylib" in kinds:
+        found.update(name for name in names if name.endswith(".so"))
+print("layout=" + (layouts.pop() if len(layouts) == 1 else "mixed" if layouts else "unknown"))
 print("\n".join(sorted(found)))
 '
 reported=$(python3 -I -c "$report" <<<"$messages") ||
     fail "cannot read Cargo's artifact report for detcore-liteinst"
-mapfile -t cdylibs < <(printf '%s' "$reported" | sed '/^$/d')
+layout=${reported%%$'\n'*}
+layout=${layout#layout=}
+mapfile -t cdylibs < <(printf '%s' "$reported" | sed '1d;/^$/d')
 ((${#cdylibs[@]} == 1)) ||
     fail "Cargo built detcore-liteinst in $source_tree but reported ${#cdylibs[@]} cdylib file(s) for it (${cdylibs[*]:-none}); this tree's detcore-liteinst must build one cdylib, and a library left by an earlier build is never staged"
 built=$(realpath -e -- "${cdylibs[0]}") || fail "Cargo reported ${cdylibs[0]}, which does not exist"
 [[ $built == "$target_dir"/* ]] ||
     fail "Cargo reported $built, which is not inside the target directory $target_dir"
-runtime=$(dirname -- "$built")/deps/$(basename -- "$built")
+runtime=$built
 [[ -f $runtime && ! -L $runtime && -s $runtime ]] ||
-    fail "Cargo reported $built, but its deps copy $runtime, the one the test executables use, is not a non-empty regular file"
+    fail "Cargo reported $runtime, which is not a non-empty regular file"
 digest=$(sha256sum -- "$runtime") || fail "cannot hash $runtime"
-reported_digest=$(sha256sum -- "$built") || fail "cannot hash $built"
-[[ ${digest%% *} == "${reported_digest%% *}" ]] ||
-    fail "Cargo reported $built, but its deps copy $runtime holds other bytes"
+# Cargo through 1.99 wrote every unit into a shared deps directory and
+# hardlinked the selected library to the profile root, so a test executable
+# in deps/ found the copy beside itself. When Cargo's own report shows that
+# layout, the copy has to be there and hold the same bytes. A warm target
+# doesn't get a vote: 1.100 leaves an old deps/ in place, and its stale copy
+# would otherwise refuse a good build. A report with no unselected unit in
+# it says nothing either way, and there's no test executable in a shared
+# directory to serve.
+[[ $layout != mixed ]] ||
+    fail "Cargo's report shows both build-directory layouts at once, so no deps copy can be trusted"
+deps_copy=$(dirname -- "$built")/deps/$(basename -- "$built")
+if [[ $layout == deps ]]; then
+    [[ -f $deps_copy && ! -L $deps_copy && -s $deps_copy ]] ||
+        fail "Cargo reported $built beside a deps directory, but its deps copy $deps_copy, the one this Cargo's test executables use, is not a non-empty regular file"
+    copy_digest=$(sha256sum -- "$deps_copy") || fail "cannot hash $deps_copy"
+    [[ ${digest%% *} == "${copy_digest%% *}" ]] ||
+        fail "Cargo reported $built, but its deps copy $deps_copy holds other bytes"
+fi
 printf 'stage-detcore-liteinst: staged %s (sha256 %s) for the %s test executables in %s\n' \
     "$runtime" "${digest%% *}" "$profile" "$(dirname -- "$runtime")"

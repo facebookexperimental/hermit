@@ -228,28 +228,30 @@ fn main() {
     }
 }
 
-/// The Cargo artifact directory of the active profile: `OUT_DIR` is
-/// `<target>[/<triple>]/<profile-dir>/build/<package>-<hash>/out`, and the
-/// profile directory's name is the profile's own name except that `dev` uses
-/// `debug`. Derived structurally, because a custom profile's directory is
-/// named after the profile while `PROFILE` only says `release` or `debug`.
+/// The Cargo artifact directory of the active profile, whose name is the
+/// profile's own name except that `dev` uses `debug`. Derived structurally
+/// from `OUT_DIR`, because a custom profile's directory is named after the
+/// profile while `PROFILE` only says `release` or `debug`. Cargo 1.100 puts
+/// a unit one level deeper than 1.99 did, so the shapes and the reasoning
+/// live in `hermit-cli/src/cargo_layout.rs`, included below.
 fn profile_dir_of(out_dir: &Path) -> PathBuf {
-    let build = out_dir
-        .parent()
-        .and_then(Path::parent)
-        .expect("Cargo OUT_DIR is not <profile>/build/<package>/out");
+    let (profile, package, _) = cargo_build_output(out_dir).unwrap_or_else(|| {
+        panic!(
+            "Cargo OUT_DIR {} is neither <profile>/build/<package>/<hash>/out nor \
+             <profile>/build/<package>-<hash>/out",
+            out_dir.display()
+        )
+    });
     assert_eq!(
-        build.file_name().and_then(|name| name.to_str()),
-        Some("build"),
-        "Cargo OUT_DIR {} is not <profile>/build/<package>/out",
+        package,
+        env::var("CARGO_PKG_NAME").expect("Cargo sets CARGO_PKG_NAME for a build script"),
+        "Cargo OUT_DIR {} belongs to another package",
         out_dir.display()
     );
-    build
-        .parent()
-        .expect("Cargo build directory has no profile parent")
-        .to_path_buf()
+    profile
 }
 
+include!("../hermit-cli/src/cargo_layout.rs");
 include!("../hermit-cli/reverie_pin.rs");
 include!("../hermit-cli/reverie_gitlink.rs");
 

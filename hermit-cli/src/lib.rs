@@ -36,6 +36,7 @@ pub mod aarch64_lse;
 pub mod backend_stats;
 pub mod build_info;
 pub mod canonical_verdict;
+mod cargo_layout;
 pub mod chaos_timeslice;
 mod chroot;
 pub mod compatibility;
@@ -1386,12 +1387,13 @@ pub fn liteinst_tool_runtime_library_path() -> io::Result<PathBuf> {
             "Hermit executable has no parent directory",
         )
     })?;
-    if let Some(path) = [
-        directory.join("libdetcore_liteinst.so"),
-        directory.join("deps/libdetcore_liteinst.so"),
-    ]
-    .into_iter()
-    .find(|path| path.is_file())
+    // A test executable under Cargo 1.100 sits in its own unit directory,
+    // with the runtime uplifted to the profile root; before 1.100 both were
+    // in deps/. See cargo_layout for the shapes and their order.
+    if let Some(path) =
+        cargo_layout::cargo_sibling_artifact_candidates(directory, "libdetcore_liteinst.so")
+            .into_iter()
+            .find(|path| path.is_file())
     {
         return validate_liteinst_tool_runtime_library(&path);
     }

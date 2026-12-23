@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+command -v python3 >/dev/null 2>&1 || { printf 'python3 is required to read Cargo artifact report\n' >&2; exit 1; }
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repo_root=$(cd -- "$script_dir/../.." && pwd)
@@ -21,13 +22,37 @@ fi
 
 # Build the immutable proc-macro dependency once. The measured leaf crate is
 # compiled separately below so each run expands build_time_utc! afresh.
-cargo build --manifest-path "$fixture/Cargo.toml" --release --locked
-macro=$(find "$fixture/target/release/deps" -maxdepth 1 \
-    -name 'libbuild_time-*.so' -print -quit)
-if [[ -z "$macro" ]]; then
-    printf 'Could not locate the build-time proc-macro artifact.\n' >&2
+# The proc macro's path comes from Cargo's own artifact report, and exactly
+# one is required. Searching release/deps/ stopped working with Cargo 1.100,
+# which has no deps/ directory and puts each unit in
+# build/<package>/<hash>/out; taking the first match of a search would also
+# accept a stale variant sitting beside the one just built.
+messages=$(cargo build --manifest-path "$fixture/Cargo.toml" --release --locked \
+    --message-format=json-render-diagnostics)
+# shellcheck disable=SC2016  # Python source, not shell expansions.
+report='
+import json, sys
+found = set()
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except ValueError:
+        continue
+    target = message.get("target") or {}
+    if message.get("reason") == "compiler-artifact" and target.get("name") == "build_time" and "proc-macro" in (target.get("kind") or []):
+        found.update(name for name in message.get("filenames") or [] if name.endswith(".so"))
+print("\n".join(sorted(found)))
+'
+reported=$(python3 -I -c "$report" <<<"$messages") || {
+    echo "cannot read Cargo's artifact report" >&2
+    exit 1
+}
+mapfile -t macros < <(printf '%s' "$reported" | sed '/^$/d')
+if ((${#macros[@]} != 1)); then
+    printf 'Expected one build-time proc-macro artifact, Cargo reported %d.\n' "${#macros[@]}" >&2
     exit 1
 fi
+macro=${macros[0]}
 
 mkdir -p "$artifact_dir"
 # -Z threads=1 is unstable; the pinned stable compiler accepts it only
@@ -41,7 +66,7 @@ compile=(
     --crate-type lib
     --emit=obj
     -C opt-level=3
-    -L "dependency=$fixture/target/release/deps"
+    -L "dependency=$(dirname -- "$macro")"
     --extern "build_time=$macro"
     "$fixture/src/lib.rs"
 )

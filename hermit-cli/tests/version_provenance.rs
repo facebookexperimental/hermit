@@ -22,6 +22,8 @@ use tempfile::TempDir;
 
 use self::build_script::build_support;
 
+include!("../src/cargo_layout.rs");
+
 fn git(repo: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .current_dir(repo)
@@ -383,10 +385,8 @@ fn build_script_output(messages: &[serde_json::Value]) -> String {
         .find(|message| message["reason"] == "build-script-executed")
         .and_then(|message| message["out_dir"].as_str())
         .expect("cargo reported no build-script execution");
-    let output = Path::new(out_dir)
-        .parent()
-        .expect("build-script out_dir had no parent")
-        .join("output");
+    let output = cargo_build_script_stdout(Path::new(out_dir))
+        .expect("cargo reported an out_dir it didn't lay out");
     fs::read_to_string(&output).expect("failed to read build-script output")
 }
 
