@@ -79410,8 +79410,9 @@ fn a_socket_reader_beside_a_spinner_is_retried_within_a_poll_upgrade_period() {
 ///
 /// PMU REQUIRED: chaos change points come where the PMU timer ends a slice,
 /// and `--strict` refuses a host whose retired-branch counter fails Reverie's
-/// validation. test.cli and test.cli_on_host skip it by exact name;
-/// privileged-test.pmu_cli_cases runs it.
+/// validation. The `test.cli` node's PMU and CPUID-faulting gates declare it
+/// (fb-only/integration_tests/policy.bzl), so the shard that selects it runs
+/// it behind the exact-counter probe.
 #[test]
 fn chaos_change_points_come_within_a_timeslice_of_turn_charges() {
     let _guard = hermit_run_guard();
@@ -80088,10 +80089,21 @@ fn a_new_thread_past_a_replayed_schedule_gets_its_first_turn_within_a_second() {
 /// and finishes within 10 s of virtual time. Each seed must finish and keep
 /// the worker's longest gap under 5 s.
 ///
+/// The bound has to hold at a small maximum timeslice too, where a 400-turn
+/// floor under the turn count used to nullify it and one turn charge of own
+/// time stayed under the cap as well. At the 5.1 ms maximum seed 1 draws
+/// under `--chaos-seeded-timeslice`, the full guest took 237,709 poller
+/// loops and 125.7 s of worker virtual time, and every seeded seed timed
+/// out at 120 s in a debug build. Twenty chunks keep the regression cheap
+/// while still separating the two by an order of magnitude: five chunks
+/// alone took 7,955 timeouts before, and twenty take 2,797 after. The assertions are on those counts and on
+/// virtual time, never on wall time, so a loaded host can't move them.
+///
 /// PMU REQUIRED: chaos change points come where the PMU timer ends a slice,
 /// and `--strict` refuses a host whose retired-branch counter fails Reverie's
-/// validation. test.cli and test.cli_on_host skip it by exact name;
-/// privileged-test.pmu_cli_cases runs it.
+/// validation. The `test.cli` node's PMU and CPUID-faulting gates declare it
+/// (fb-only/integration_tests/policy.bzl), so the shard that selects it runs
+/// it behind the exact-counter probe.
 #[test]
 fn a_worker_is_not_held_off_by_futex_waits_that_time_out() {
     let _guard = hermit_run_guard();
@@ -80121,6 +80133,52 @@ fn a_worker_is_not_held_off_by_futex_waits_that_time_out() {
         assert!(
             gap_us < 5_000_000,
             "seed {seed}: the worker was held off for {gap_us} us beside the pollers"
+        );
+    }
+    // Two small maxima, because they guard different halves. At 5.1 ms the
+    // thresholds sit well under what keeping only the turn count would give
+    // (the cap's floor alone leaves about 24 more loops a slice), and at
+    // 220 us, shorter than one turn charge, that floor nullified the bound
+    // outright: five chunks took 12,342 timeouts before and take 1,087 now.
+    for (maximum, chunks, most_timeouts, most_us) in [
+        ("--max-timeslice=5103600", "20", 5_000, 3_000_000),
+        ("--max-timeslice=219666", "5", 3_000, 2_500_000),
+    ] {
+        let output = hermit(&[
+            "run",
+            "--strict",
+            "--timeout",
+            "120",
+            "--chaos",
+            "--seed",
+            "1",
+            maximum,
+            "--",
+            &guest,
+            chunks,
+        ]);
+        let out = stdout(&output);
+        assert!(output.status.success(), "{maximum}: {}", stderr(&output));
+        let fields: Vec<&str> = out.split_whitespace().collect();
+        let field = |at: usize| -> u64 {
+            fields
+                .get(at)
+                .and_then(|word| word.parse().ok())
+                .unwrap_or_else(|| panic!("{maximum}: unexpected output {out:?}"))
+        };
+        let (took_us, gap_us, timeouts) = (field(2), field(6), field(8));
+        assert!(
+            timeouts < most_timeouts,
+            "{maximum}: the pollers took {timeouts} loops beside {chunks} chunks, \
+             so their turns aren't spending their slices: {out:?}"
+        );
+        assert!(
+            took_us < most_us,
+            "{maximum}: the worker took {took_us} us of virtual time: {out:?}"
+        );
+        assert!(
+            gap_us < 1_000_000,
+            "{maximum}: the worker was held off for {gap_us} us: {out:?}"
         );
     }
 }

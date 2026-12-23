@@ -3170,10 +3170,22 @@ pub struct Scheduler {
     /// goes when its thread retires (a last turn committed after that may
     /// leave one behind, which nothing reads unless the thread ID returns).
     chaos_turns_in_slice: BTreeMap<DetTid, u64>,
-    /// How many committed turns end a chaos slice: as many as charge one
-    /// maximum timeslice of virtual time, but at least
-    /// `MIN_CHAOS_TURNS_PER_SLICE`; `None` when either is zero or unset.
-    chaos_turns_per_slice: Option<u64>,
+    /// How many consecutive grants a thread that has not yet run must lose
+    /// before its first turn is overdue (`chaos_first_turn_overdue`): the
+    /// configured maximum's turn count, floored at
+    /// `MIN_CHAOS_FIRST_TURN_LOST_GRANTS` so a small maximum doesn't make a
+    /// new thread overdue at once. This one stays run-wide while the spent
+    /// count is per thread, as a liveness cap rather than a slice measure: a
+    /// post-crash bound above the default would want more grants than the
+    /// floor gives, and a new thread shouldn't wait that long for a crash
+    /// dumper; `None` where the configured
+    /// maximum or the turn charge is zero or unset.
+    chaos_first_turn_lost_grants: Option<u64>,
+    /// One scheduler turn charge (`Config::scheduler_turn_charge`), zero
+    /// where that refuses: the own time an overdue first turn still leaves a
+    /// slice (`grant_deadline_hint`), which is what the deadline cap's floor
+    /// gave it before the spent-slice hint stopped taking that floor.
+    scheduler_turn_charge: Duration,
     /// The thread whose grant this pass ended a sleep at its deadline
     /// (`ends_a_due_sleep`), taken by the next `bump_global_time`: such a turn
     /// does not count toward the thread's chaos slice
@@ -6256,13 +6268,47 @@ fn chaos_passover_bound_for(max_timeslice: Option<std::num::NonZeroU64>, base: u
     })
 }
 
-/// The fewest committed turns that end a chaos slice
-/// (`Scheduler::chaos_slice_spent_in_turns`), 200 ms of turn charges at the
-/// default charge, whatever the maximum timeslice. With a small maximum,
-/// own-time slices already end every few turns of a thread that hands off
-/// the CPU, and counting its turns would add a change point every turn or
-/// two.
-const MIN_CHAOS_TURNS_PER_SLICE: u64 = 400;
+/// The fewest consecutive grants a thread that has not yet run must lose
+/// before its first turn is overdue (`Scheduler::chaos_first_turn_overdue`),
+/// 200 ms of turn charges at the default charge, whatever the maximum
+/// timeslice. This floor belongs to the first-turn bound alone and must not
+/// be folded back into the turn count that spends a slice
+/// (`chaos_turns_per_slice`): at a small maximum that count is a turn or a
+/// few, and a new thread overdue after one lost grant would end every slice
+/// at its next check-in, which is the starvation the passover floor
+/// (`chaos_passover_bound_for`) exists to let chaos explore. Keeping this
+/// floor doesn't keep that window whole, though: a turn-spent slice at 50 us
+/// is one turn, perhaps 5 to 21 us of the changer's own work, so 40 passes
+/// can end well short of the 2 ms of passing slices the passover bound
+/// assumes. That's the trade bounding global time makes, and the 50 us
+/// spinner tests are what show the window still opens.
+const MIN_CHAOS_FIRST_TURN_LOST_GRANTS: u64 = 400;
+
+/// How many committed turns end a chaos slice under `maximum`
+/// (`Scheduler::chaos_slice_spent_in_turns`): the number of nominal turn
+/// charges in that maximum, at every maximum. `None` when the maximum is
+/// unset or the turn charge is zero. Nominal still, because
+/// `--cap-preemption-charge` can charge a counted turn less than a whole
+/// one, though a turn nobody charged at all doesn't count
+/// (`bump_global_time`).
+///
+/// There is deliberately no floor. A floor of 400 turns stood here on the
+/// assumption that own-time slices already end every few turns of a thread
+/// that hands off the CPU at a small maximum, and a loop of 10 us timed
+/// futex waits refutes it: such a loop costs about 21 us of the thread's own
+/// time and one turn charge of global time, so at a 5.1 ms maximum a poller
+/// ran a median of 152 to 265 loops per run, and at 220 us a median of 8 or
+/// 9. The bound asks for 11 turns and 1 turn there. Four such pollers beside
+/// a compute worker therefore took 237,709 loops and 125.7 s of worker
+/// virtual time at a seeded 5.1 ms maximum, against 8,554 loops and 5.5 s at
+/// the default, and small seeded maxima timed out where the default finished
+/// in seconds (`tests/c/pollers_beside_worker.c`).
+fn chaos_turns_per_slice(maximum: Option<std::num::NonZeroU64>, charge: Duration) -> Option<u64> {
+    maximum
+        .map(std::num::NonZeroU64::get)
+        .zip(Some(charge.as_nanos() as u64).filter(|charge| *charge > 0))
+        .map(|(slice, charge)| slice.div_ceil(charge))
+}
 
 /// Whether `request` is a sleep whose deadline has come by `now`: a single
 /// `SleepUntil` with a real deadline, neither the zero of a yield epoch nor
@@ -7313,15 +7359,12 @@ impl Scheduler {
             chaos_passed_over: Default::default(),
             chaos_max_timeslice: cfg.max_timeslice,
             chaos_turns_in_slice: Default::default(),
-            chaos_turns_per_slice: cfg
-                .max_timeslice
-                .map(std::num::NonZeroU64::get)
-                .zip(
-                    cfg.scheduler_turn_charge()
-                        .ok()
-                        .filter(|charge| *charge > 0),
-                )
-                .map(|(slice, charge)| slice.div_ceil(charge).max(MIN_CHAOS_TURNS_PER_SLICE)),
+            chaos_first_turn_lost_grants: chaos_turns_per_slice(
+                cfg.max_timeslice,
+                Duration::from_nanos(cfg.scheduler_turn_charge().unwrap_or(0)),
+            )
+            .map(|turns| turns.max(MIN_CHAOS_FIRST_TURN_LOST_GRANTS)),
+            scheduler_turn_charge: Duration::from_nanos(cfg.scheduler_turn_charge().unwrap_or(0)),
             chaos_due_sleep_grant: None,
             chaos_had_turn: Default::default(),
             chaos_first_turn_waits: Default::default(),
@@ -25233,8 +25276,21 @@ impl Scheduler {
         {
             self.previous_turn_tid = Some(resources.tid);
             self.previous_turn_expired_wait = expired_wait;
+            // Only a charged turn counts. An own-signal delivery and a
+            // repeated expired wait commit without a charge, so counting
+            // either would spend a one-turn slice on no global time at all.
+            // A backend-runtime bootstrap turn is the sharpest of the three,
+            // for the reason its clock charge is withheld above: a backend
+            // without such a runtime never makes it, so counting it would
+            // end a slice on one backend where another keeps running, which
+            // at a one-turn bound is the whole slice. A capped preemption
+            // charge still counts, since that turn did move the clock by
+            // something the guest determined.
             if self.chaos_bounds_starvation
                 && !self.schedule_replay_dictates_turns()
+                && !own_signal_delivery
+                && !repeated_expired_wait
+                && !resources.backend_runtime_bootstrap
                 && due_sleep_grant != Some(resources.tid)
             {
                 *self.chaos_turns_in_slice.entry(resources.tid).or_insert(0) += 1;
@@ -25653,14 +25709,25 @@ impl Scheduler {
         Ok(())
     }
 
-    /// The deadline hint a grant to `granted` carries: zero once its turns
-    /// have spent its chaos slice (`chaos_slice_spent_in_turns`) or while a
-    /// thread that has not yet run is overdue for its first turn
-    /// (`chaos_first_turn_overdue`), else the time left before the earliest
-    /// pending deadline (`deadline_remaining_from`).
+    /// The deadline hint a grant to `granted` carries. Zero means exactly
+    /// one thing: the thread's turns have spent its chaos slice
+    /// (`chaos_slice_spent_in_turns`), so the slice ends at its next check-in
+    /// with no floor under it (`ThreadState::cap_timeslice_at_deadline`).
+    /// While a thread that has not yet run is overdue for its first turn
+    /// (`chaos_first_turn_overdue`) the hint is one turn charge instead,
+    /// which is the own time the cap's floor always left that slice, and
+    /// otherwise it's the time left before the earliest pending deadline
+    /// (`deadline_remaining_from`, whose deadlines are all still ahead, so
+    /// it never answers zero). An arming hint comes from that same function,
+    /// so no other path can produce a zero.
     fn grant_deadline_hint(&self, granted: DetTid) -> Option<Duration> {
-        if self.chaos_slice_spent_in_turns(granted) || self.chaos_first_turn_overdue() {
+        if self.chaos_slice_spent_in_turns(granted) {
             Some(Duration::ZERO)
+        } else if self.chaos_first_turn_overdue() {
+            // An overdue bound exists only where the charge parsed positive,
+            // so this can't smuggle the spent slice's zero through.
+            debug_assert!(!self.scheduler_turn_charge.is_zero());
+            Some(self.scheduler_turn_charge)
         } else {
             self.deadline_remaining_from(granted, self.committed_time)
         }
@@ -25711,18 +25778,21 @@ impl Scheduler {
         self.chaos_first_turn_waits = waits;
     }
 
-    /// Whether a thread that has not yet run has lost `chaos_turns_per_slice`
-    /// consecutive grants on priority (`note_chaos_first_turn_waits`): 400 at
-    /// the default settings, about 0.2 s of virtual time. While one has, every
-    /// grant carries a zero deadline hint (`grant_deadline_hint`), so each
-    /// thread that runs ends its slice at its next check-in, and at the
+    /// Whether a thread that has not yet run has lost
+    /// `chaos_first_turn_lost_grants` consecutive grants on priority
+    /// (`note_chaos_first_turn_waits`): 400 at the default settings and at
+    /// every smaller maximum, about 0.2 s of virtual time. While one has,
+    /// every grant carries a one-turn-charge deadline hint
+    /// (`grant_deadline_hint`), so each
+    /// thread that runs ends its slice after one turn charge of its own time,
+    /// and at the
     /// changing thread's bound of such change points (`chaos_passover_bound`:
     /// two under slices of 1 ms or more, up to 40 under shorter ones) the
     /// starvation bound puts the changing thread behind the new one
     /// (`bound_chaos_starvation`). Under slices of 1 ms or more a new thread
     /// then gets its first turn within about 400 grants and a few hundred more
-    /// turns, whatever the threads ahead of it do. The zero hint keeps at least
-    /// one turn charge of the thread's own time (`cap_timeslice_at_deadline`),
+    /// turns, whatever the threads ahead of it do. The hint keeps one turn
+    /// charge of the thread's own time (`cap_timeslice_at_deadline`),
     /// so it does not shorten a slice whose maximum is no longer than that
     /// (0.5 ms at the default charge), and there the new thread waits through
     /// its bound of the changing thread's slices.
@@ -25745,11 +25815,30 @@ impl Scheduler {
         self.chaos_bounds_starvation
             && !self.recordreplay_modes
             && !self.schedule_replay_dictates_turns()
-            && self.chaos_turns_per_slice.is_some_and(|turns| {
+            && self.chaos_first_turn_lost_grants.is_some_and(|turns| {
                 self.chaos_first_turn_waits
                     .values()
                     .any(|lost| *lost >= turns)
             })
+    }
+
+    /// The nominal turn count that spends `dettid`'s slice, from the maximum
+    /// its slices actually run under: the configured one, raised to its
+    /// process's post-crash bound once the switch has taken it
+    /// (`post_crash_bound_for`), exactly as `chaos_passover_bound` raises it.
+    /// A run-wide count would give a crashed thread one turn a slice under a
+    /// 50 us maximum while its slices run to the 200 ms post-crash bound and
+    /// its passover bound stops at two, so the fine slicing the switch exists
+    /// to spare a crash dumper would come back through its turns. The old
+    /// 400-turn floor hid that mismatch by covering both maxima at once.
+    fn chaos_turns_per_slice_for(&self, dettid: DetTid) -> Option<u64> {
+        chaos_turns_per_slice(
+            self.chaos_max_timeslice.map(|max| {
+                self.post_crash_bound_for(dettid)
+                    .map_or(max, |post_crash| post_crash.max(max))
+            }),
+            self.scheduler_turn_charge,
+        )
     }
 
     /// Whether `granted` has taken `chaos_turns_per_slice` committed turns
@@ -25757,12 +25846,14 @@ impl Scheduler {
     /// default settings 400 turns, as many as charge one maximum timeslice
     /// of virtual time. If so, its grant carries a zero deadline hint
     /// (`grant_deadline_hint`), so the thread ends its slice at its next
-    /// check-in once it has run the minimum slice, one turn charge of its own
-    /// time (`cap_timeslice_at_deadline`), and the slice end is a change
-    /// point like any other. A change point therefore comes at the latest
-    /// 400 turns plus one turn charge of the thread's own time into a slice
-    /// (about 100 more turns of 5 us syscalls), unless the thread's own time
-    /// ends it sooner.
+    /// check-in, and the slice end is a change point like any other. No floor
+    /// stands under that hint (`cap_timeslice_at_deadline`): the turns already
+    /// number a whole maximum timeslice of nominal charges, so leaving
+    /// the thread one turn charge of its own time as well added about 100
+    /// more turns of 5 us syscalls at the default, and at a maximum no longer
+    /// than the charge it meant the hint couldn't move the slice end at all.
+    /// A change point therefore comes at the latest one turn past the count,
+    /// unless the thread's own time ends the slice sooner.
     ///
     /// Chaos draws a new priority, and the starvation bound
     /// (`bound_chaos_starvation`) acts, only at a change point. A change point
@@ -25779,9 +25870,15 @@ impl Scheduler {
     ///
     /// Any thread that takes that many turns within one slice is affected,
     /// not only one that hands off the CPU: a thread making turn-taking
-    /// syscalls back to back now gets a change point every 400 turns, where
-    /// its own-time slice could have lasted 20,000 to 40,000 syscalls (10 us
-    /// for most, 5 us for a futex call or `sched_yield`).
+    /// syscalls back to back now gets a change point once its turns number
+    /// a maximum timeslice of nominal charges, where its own-time slice could have
+    /// lasted far longer (20,000 to 40,000 syscalls at the default, 10 us
+    /// for most and 5 us for a futex call or `sched_yield`). At a maximum
+    /// shorter than a few turn charges that is a change point every turn or
+    /// two, which a same-seed race screen has to judge rather than assume
+    /// away: the floor that used to prevent it also let four 10 us futex
+    /// pollers hold a worker for 125.7 s of virtual time at a 5.1 ms maximum
+    /// (`chaos_turns_per_slice`).
     ///
     /// A turn whose grant ended a sleep at its deadline (`ends_a_due_sleep`,
     /// `chaos_due_sleep_grant`) does not count. A sleep is paced by its
@@ -25860,11 +25957,13 @@ impl Scheduler {
         self.chaos_bounds_starvation
             && !self.recordreplay_modes
             && !self.schedule_replay_dictates_turns()
-            && self.chaos_turns_per_slice.is_some_and(|turns| {
-                self.chaos_turns_in_slice
-                    .get(&granted)
-                    .is_some_and(|spent| *spent >= turns)
-            })
+            && self
+                .chaos_turns_per_slice_for(granted)
+                .is_some_and(|turns| {
+                    self.chaos_turns_in_slice
+                        .get(&granted)
+                        .is_some_and(|spent| *spent >= turns)
+                })
     }
 
     /// The virtual time left, from `now`, before the earliest deadline a turn
@@ -25968,9 +26067,11 @@ impl Scheduler {
             .filter(ahead)
             .min();
         let earliest = [timed, poll, queued].into_iter().flatten().min()?;
-        Some(Duration::from_nanos(
-            earliest.as_nanos().saturating_sub(now.as_nanos()),
-        ))
+        let remaining = Duration::from_nanos(earliest.as_nanos().saturating_sub(now.as_nanos()));
+        // Zero is reserved for a spent chaos slice (`grant_deadline_hint`),
+        // and `ahead` keeps every deadline here strictly after `now`.
+        debug_assert!(!remaining.is_zero());
+        Some(remaining)
     }
 
     /// The period of the periodic signal timer `id`, from the model that keeps
@@ -36252,7 +36353,7 @@ mod test {
         };
 
         let (mut sched, time) = setup(&chaos);
-        assert_eq!(sched.chaos_turns_per_slice, Some(400));
+        assert_eq!(sched.chaos_turns_per_slice_for(thread), Some(400));
         commit(&mut sched, &time, 399);
         assert!(!sched.chaos_slice_spent_in_turns(thread), "399 turns");
         let mut retry = Resources::new(thread);
@@ -36302,16 +36403,47 @@ mod test {
         commit(&mut plain, &time, 400);
         assert!(!plain.chaos_slice_spent_in_turns(thread), "without chaos");
 
+        // The count has no floor, so it charges one maximum timeslice at
+        // every maximum a seeded chaos draw can produce. A 400-turn floor
+        // stood here and let four 10 us futex pollers take 237,709 loops
+        // beside a worker at a 5.1 ms maximum.
+        for (maximum, turns) in [
+            (200_000_000, 400),
+            (12_779_429, 26),
+            (5_103_600, 11),
+            (1_000_000, 2),
+            (219_666, 1),
+            (1_005, 1),
+        ] {
+            let config = Config {
+                chaos: true,
+                max_timeslice: std::num::NonZeroU64::new(maximum),
+                ..Config::default()
+            };
+            let sched = Scheduler::new(&config);
+            assert_eq!(
+                sched.chaos_turns_per_slice_for(thread),
+                Some(turns),
+                "a {maximum} ns maximum at a 0.5 ms turn charge"
+            );
+            assert_eq!(
+                sched.chaos_first_turn_lost_grants,
+                Some(turns.max(400)),
+                "a new thread's first turn keeps its floor at {maximum} ns"
+            );
+        }
+        // One committed turn spends a slice whose maximum is shorter than
+        // the charge, and its grant carries the one zero hint.
         let small = Config {
             chaos: true,
-            max_timeslice: std::num::NonZeroU64::new(1_000_000),
+            max_timeslice: std::num::NonZeroU64::new(219_666),
             ..Config::default()
         };
-        assert_eq!(
-            Scheduler::new(&small).chaos_turns_per_slice,
-            Some(400),
-            "a 1 ms timeslice still takes 400 turns"
-        );
+        let (mut small, time) = setup(&small);
+        assert!(!small.chaos_slice_spent_in_turns(thread), "no turns yet");
+        commit(&mut small, &time, 1);
+        assert!(small.chaos_slice_spent_in_turns(thread), "one turn");
+        assert_eq!(small.grant_deadline_hint(thread), Some(Duration::ZERO));
     }
 
     /// A sleep's grant ends a timed wait at its deadline once the deadline
@@ -36354,7 +36486,7 @@ mod test {
     }
 
     /// Under bounded chaos, a queued thread that has not yet run and loses
-    /// `chaos_turns_per_slice` consecutive grants on priority
+    /// `chaos_first_turn_lost_grants` consecutive grants on priority
     /// (`note_chaos_first_turn_waits`, called here as `unblock_guest` calls it
     /// for a non-polling grant) makes every grant end its slice at the next
     /// check-in (`chaos_first_turn_overdue`). Its count goes once it has had
@@ -36398,8 +36530,9 @@ mod test {
         assert!(sched.chaos_first_turn_overdue(), "400 lost grants");
         assert_eq!(
             sched.grant_deadline_hint(runner),
-            Some(Duration::ZERO),
-            "every grant ends its slice at the next check-in"
+            Some(Duration::from_nanos(500_000)),
+            "every grant leaves one turn charge of own time, never the spent \
+             slice's zero"
         );
         sched.recordreplay_modes = true;
         assert!(
@@ -36425,6 +36558,55 @@ mod test {
         ran.chaos_had_turn.insert(newcomer);
         grant(&mut ran, 400);
         assert!(!ran.chaos_first_turn_overdue(), "a thread that has run");
+
+        // At a 50 us maximum the spent count is one turn, which is exactly
+        // where sharing it would've made the newcomer overdue at once. It
+        // still takes 400 lost grants, and the hint is the charge rather
+        // than the spent slice's zero even when the runner's own slice is
+        // spent, because spent wins only for the runner.
+        let small = Config {
+            chaos: true,
+            max_timeslice: std::num::NonZeroU64::new(50_000),
+            ..Config::default()
+        };
+        let mut small_sched = Scheduler::new(&small);
+        for tid in [runner, newcomer] {
+            small_sched.thread_tree.add_child(runner, tid, true);
+            register_known_thread_for(&mut small_sched, tid);
+        }
+        small_sched.priorities.insert(runner, 1000);
+        small_sched.priorities.insert(newcomer, 9000);
+        small_sched.runqueue_push_back(newcomer);
+        small_sched.chaos_had_turn.insert(runner);
+        assert_eq!(small_sched.chaos_turns_per_slice_for(runner), Some(1));
+        for _ in 0..399 {
+            small_sched.note_chaos_first_turn_waits(runner);
+        }
+        assert!(!small_sched.chaos_first_turn_overdue(), "399 at 50 us");
+        small_sched.note_chaos_first_turn_waits(runner);
+        assert!(small_sched.chaos_first_turn_overdue(), "400 at 50 us");
+        assert_eq!(
+            small_sched.grant_deadline_hint(runner),
+            Some(Duration::from_nanos(500_000))
+        );
+        // A spent slice wins the hint over an overdue first turn.
+        small_sched.chaos_turns_in_slice.insert(runner, 1);
+        assert_eq!(
+            small_sched.grant_deadline_hint(runner),
+            Some(Duration::ZERO)
+        );
+
+        // A custom turn cost moves both counts and the hint with it.
+        let costly = Config {
+            chaos: true,
+            max_timeslice: std::num::NonZeroU64::new(50_000),
+            scheduler_turn_cost: std::num::NonZeroU64::new(10_000),
+            ..Config::default()
+        };
+        let costly = Scheduler::new(&costly);
+        assert_eq!(costly.scheduler_turn_charge, Duration::from_nanos(10_000));
+        assert_eq!(costly.chaos_turns_per_slice_for(runner), Some(5));
+        assert_eq!(costly.chaos_first_turn_lost_grants, Some(400));
 
         let mut plain = Scheduler::new(&Config::default());
         for tid in [runner, newcomer] {
@@ -37525,7 +37707,11 @@ mod test {
     /// finite poll and futex timeouts are enforced against this clock.
     #[test]
     fn bootstrap_syscall_turn_withholds_scheduler_time_except_for_polling_retries() {
-        let config = Config::default();
+        // Chaos, so the turn counting below is armed.
+        let config = Config {
+            chaos: true,
+            ..Config::default()
+        };
         let runnable = DetTid::from_raw(13);
         let advance = |request: Resources| {
             // A non-empty run queue keeps the "only waiting on external
@@ -37538,13 +37724,18 @@ mod test {
             sched.bump_global_time(&time, &Ok(request));
             let after = time.lock().unwrap().as_nanos();
             assert_eq!(sched.committed_time, after);
-            (before, after)
+            (
+                before,
+                after,
+                sched.chaos_turns_in_slice.get(&runnable).copied(),
+            )
         };
         let file = ResourceID::Path("/proc/self/maps".into());
 
         let mut guest_turn = Resources::new(runnable);
         guest_turn.resources.insert(file.clone(), Permission::R);
-        let (before, after) = advance(guest_turn.clone());
+        let (before, after, counted) = advance(guest_turn.clone());
+        assert_eq!(counted, Some(1), "a guest turn counts toward its slice");
         assert!(
             after > before,
             "an unmarked committed turn must advance virtual time ({before:?} -> {after:?})"
@@ -37553,10 +37744,15 @@ mod test {
 
         let mut bootstrap_turn = guest_turn;
         bootstrap_turn.backend_runtime_bootstrap = true;
-        let (before, after) = advance(bootstrap_turn);
+        let (before, after, counted) = advance(bootstrap_turn);
         assert_eq!(
             after, before,
             "a turn serving an uncharged bootstrap syscall must not advance virtual time"
+        );
+        assert_eq!(
+            counted, None,
+            "nor count toward the slice, since a backend without such a runtime \
+             never makes that turn"
         );
 
         let mut bootstrap_poll = Resources::new(runnable);
@@ -37564,11 +37760,35 @@ mod test {
             .resources
             .insert(ResourceID::InternalIOPolling, Permission::W);
         bootstrap_poll.backend_runtime_bootstrap = true;
-        let (before, after) = advance(bootstrap_poll);
+        let (before, after, _) = advance(bootstrap_poll);
         assert_eq!(
             after - before,
             per_turn,
             "a marked IO-polling retry must still advance virtual time by one turn"
+        );
+
+        // An own-signal delivery commits without a charge too, so it doesn't
+        // spend a slice either. The identical signal turn after another
+        // thread's turn does count, which keeps the negative honest.
+        let signal = |previous: DetTid| {
+            let mut sched = Scheduler::new(&config);
+            sched.priorities.insert(runnable, DEFAULT_PRIORITY);
+            sched.runqueue_push_back(runnable);
+            sched.previous_turn_tid = Some(previous);
+            let mut request = Resources::new(runnable);
+            request.resources.insert(
+                ResourceID::InboundSignal(detcore_model::schedule::SigWrapper(libc::SIGALRM)),
+                Permission::W,
+            );
+            let time = Mutex::new(GlobalTime::new(&config));
+            sched.bump_global_time(&time, &Ok(request));
+            sched.chaos_turns_in_slice.get(&runnable).copied()
+        };
+        assert_eq!(signal(runnable), None, "its own signal, uncharged");
+        assert_eq!(
+            signal(DetTid::from_raw(99)),
+            Some(1),
+            "a charged signal turn counts"
         );
     }
 
@@ -49870,6 +50090,17 @@ mod test {
         );
         assert_eq!(scheduler.chaos_passover_bound(crashed, waiter), 2);
         assert_eq!(scheduler.chaos_passover_bound(unaffected, waiter), 40);
+        // The turn count that spends a slice follows the same effective
+        // maximum. A run-wide count gave the crashed thread one turn a slice
+        // while its slices run to 200 ms, which is the fine slicing the
+        // switch exists to spare a crash dumper.
+        assert_eq!(scheduler.chaos_turns_per_slice_for(crashed), Some(400));
+        assert_eq!(scheduler.chaos_turns_per_slice_for(unaffected), Some(1));
+        scheduler.chaos_turns_in_slice.insert(crashed, 1);
+        scheduler.chaos_turns_in_slice.insert(unaffected, 1);
+        assert!(!scheduler.chaos_slice_spent_in_turns(crashed));
+        assert!(scheduler.chaos_slice_spent_in_turns(unaffected));
+        scheduler.chaos_turns_in_slice.clear();
         let next = |scheduler: &mut Scheduler| {
             let next = scheduler.run_queue.tentative_pop_next();
             scheduler.run_queue.undo_tentative_pop();
@@ -50024,7 +50255,7 @@ mod test {
             assert!(!scheduler.chaos_had_turn.contains(&waiter));
 
             // The spinner has taken a chaos slice's worth of turns.
-            let turns = scheduler.chaos_turns_per_slice.unwrap();
+            let turns = scheduler.chaos_turns_per_slice_for(spinner).unwrap();
             scheduler.chaos_turns_in_slice.insert(spinner, turns);
             assert_eq!(scheduler.chaos_slice_spent_in_turns(spinner), over);
             assert_eq!(

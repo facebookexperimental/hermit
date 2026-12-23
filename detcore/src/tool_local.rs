@@ -11093,6 +11093,15 @@ impl<T: crate::RunMode> ThreadState<T> {
     /// work. With a shorter floor, a sibling sleeping just over one turn
     /// charge made each slice about 1 us of work per 1-1.5 ms of virtual time.
     ///
+    /// A zero `remaining` takes no such floor, because zero means exactly one
+    /// thing (`Scheduler::grant_deadline_hint`): this thread's committed turns
+    /// have already charged a whole maximum timeslice of global time, so the
+    /// turn that ends its slice isn't time the cap adds. Leaving it a turn
+    /// charge of its own time as well gave a 10 us futex poller about 25 more
+    /// loops a slice, and at a maximum no longer than the charge the cap
+    /// couldn't move the slice end at all, so the bound did nothing where
+    /// seeded chaos maxima mostly fall. One RCB of room stays either way.
+    ///
     /// Only the software slice end moves, which takes effect at the thread's
     /// next check-in: a syscall, signal or timer event. The PMU maximum keeps
     /// its value, so a thread that makes no syscalls still runs to it: a
@@ -11121,14 +11130,24 @@ impl<T: crate::RunMode> ThreadState<T> {
         let one_rcb =
             (NANOS_PER_RCB * clock_multiplier * self.rcb_time_multiplier().as_f64()).ceil() as u64;
         let current = self.thread_logical_time.as_nanos();
-        let cap = current
-            + remaining
-                .max(min_slice)
-                .max(Duration::from_nanos(one_rcb + 1));
+        let floor = if remaining.is_zero() {
+            Duration::ZERO
+        } else {
+            min_slice
+        };
+        let cap = current + remaining.max(floor).max(Duration::from_nanos(one_rcb + 1));
         if cap < end {
             debug!(
-                "[dtid {}] end of slice moved from {} to {}, the earliest pending deadline (current {})",
-                self.dettid, end, cap, current
+                "[dtid {}] end of slice moved from {} to {}, {} (current {})",
+                self.dettid,
+                end,
+                cap,
+                if remaining.is_zero() {
+                    "the slice is spent in turns"
+                } else {
+                    "the earliest pending deadline"
+                },
+                current
             );
             self.end_of_timeslice = Some(cap);
         }
@@ -13158,9 +13177,11 @@ mod timeslice_tests {
         );
     }
 
-    /// The cap never ends a slice sooner than one scheduler turn charge
-    /// (`min_slice`) after it is applied, so the turn it causes costs no more
-    /// virtual time than the work the thread did.
+    /// A deadline cap never ends a slice sooner than one scheduler turn
+    /// charge (`min_slice`) after it is applied, so the turn it causes costs
+    /// no more virtual time than the work the thread did. A spent slice,
+    /// which is the one zero hint, ends at the next check-in instead: its
+    /// turns have already charged a maximum timeslice.
     #[test]
     fn a_deadline_cap_keeps_at_least_one_turn_charge() {
         let config = Config {
@@ -13171,12 +13192,17 @@ mod timeslice_tests {
         state.next_timeslice(&config);
         let now = state.thread_logical_time.as_nanos();
         let turn = Duration::from_nanos(500_000);
-        state.cap_timeslice_at_deadline(Duration::from_nanos(1_000), 1.0, turn, false);
+        // One nanosecond is the least a deadline hint can carry, and it
+        // still takes the floor that zero doesn't.
+        state.cap_timeslice_at_deadline(Duration::from_nanos(1), 1.0, turn, false);
         assert_eq!(state.end_of_timeslice, Some(now + turn));
-        state.cap_timeslice_at_deadline(Duration::ZERO, 1.0, turn, false);
+        state.cap_timeslice_at_deadline(Duration::from_nanos(1_000), 1.0, turn, false);
         assert_eq!(state.end_of_timeslice, Some(now + turn));
         state.cap_timeslice_at_deadline(Duration::from_nanos(700_000), 1.0, turn, false);
         assert_eq!(state.end_of_timeslice, Some(now + turn));
+        // Only one RCB and a nanosecond remain, whatever the floor says.
+        state.cap_timeslice_at_deadline(Duration::ZERO, 1.0, turn, false);
+        assert_eq!(state.end_of_timeslice, Some(now + Duration::from_nanos(11)));
     }
 
     /// Schedule replay follows its recorded turns: the cap leaves its slices
