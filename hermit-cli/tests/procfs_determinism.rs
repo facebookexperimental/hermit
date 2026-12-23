@@ -3227,15 +3227,45 @@ fn fdinfo_mount_ids_match_mountinfo_without_aliasing() {
     assert_ne!(first.0, first.1, "distinct mounts collapsed to one mnt_id");
 }
 
+/// The chroot case both wrappers below re-run by name. One string drives
+/// both exact filters, the inner marker and the `ran:` line each wrapper
+/// requires, so renaming the function without this string fails both
+/// cases rather than passing either vacuously.
+const CHROOT_MOUNTINFO_CASE: &str = "chroot_mountinfo_subset_keeps_fdinfo_identity_consistent";
+
+/// Require the proof that [`CHROOT_MOUNTINFO_CASE`] ran to its assertions.
+///
+/// Libtest exits 0 when an exact filter matches nothing, and the runner's
+/// logfile guard covers only the wrapper it started, so exit 0 alone
+/// doesn't prove an inner case ran. The case prints this marker only
+/// after its assertions, and its outer half prints it again once it has
+/// required the inner one, which is what lets the read-only wrapper see
+/// through the process between them. A line at the end is the right shape
+/// here, unlike [`RanMarker`]: this body has no premise return, since the
+/// runner gates both cases on a writable procfs and requires them in
+/// their RE sibling. No guest can forge the marker, because the compiler
+/// and Hermit both capture their output and the body prints none of it.
+fn assert_chroot_case_ran(stdout: &[u8], stderr: &[u8]) {
+    assert!(
+        String::from_utf8_lossy(stdout)
+            .lines()
+            .any(|line| line == format!("ran: {CHROOT_MOUNTINFO_CASE}")),
+        "the inner {CHROOT_MOUNTINFO_CASE} case didn't run:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(stdout),
+        String::from_utf8_lossy(stderr)
+    );
+}
+
 #[test]
 fn chroot_mountinfo_subset_keeps_fdinfo_identity_consistent_with_readonly_proc() {
+    // The lock belongs here as well as inside, as in
+    // `private_mount_namespace`: it's process-local, so without this a
+    // plain multi-threaded run of the binary would put the inner case's
+    // Hermit run beside other cases'.
+    let _guard = hermit_run_lock();
     let mut command = Command::new(std::env::current_exe().expect("find test binary"));
     command
-        .args([
-            "--exact",
-            "chroot_mountinfo_subset_keeps_fdinfo_identity_consistent",
-            "--nocapture",
-        ])
+        .args(["--exact", CHROOT_MOUNTINFO_CASE, "--nocapture"])
         .env(FORCE_READONLY_PROC_ENV, "1");
     // SAFETY: Only this child's descendants inherit the filter; installation
     // uses async-signal-safe syscalls before exec.
@@ -3251,20 +3281,26 @@ fn chroot_mountinfo_subset_keeps_fdinfo_identity_consistent_with_readonly_proc()
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    assert_chroot_case_ran(&output.stdout, &output.stderr);
 }
 
 #[test]
 fn chroot_mountinfo_subset_keeps_fdinfo_identity_consistent() {
     const INNER: &str = "HERMIT_CHROOT_MOUNTINFO_SUBSET_INNER";
-    if std::env::var_os(INNER).is_none() {
+    let inner = std::env::var_os(INNER);
+    if let Some(inner) = &inner {
+        assert_eq!(
+            inner.to_str(),
+            Some(CHROOT_MOUNTINFO_CASE),
+            "{INNER} names another case, so this process isn't the re-run it claims to be"
+        );
+    }
+    if inner.is_none() {
+        let _guard = hermit_run_lock();
         let mut command = ReverieCommand::new(std::env::current_exe().expect("find test binary"));
         command
-            .args([
-                "--exact",
-                "chroot_mountinfo_subset_keeps_fdinfo_identity_consistent",
-                "--nocapture",
-            ])
-            .env(INNER, "1")
+            .args(["--exact", CHROOT_MOUNTINFO_CASE, "--nocapture"])
+            .env(INNER, CHROOT_MOUNTINFO_CASE)
             .map_root()
             .unshare(Namespace::MOUNT | Namespace::PID)
             .mount(Mount::proc().allow_readonly_fallback());
@@ -3281,6 +3317,11 @@ fn chroot_mountinfo_subset_keeps_fdinfo_identity_consistent() {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        assert_chroot_case_ran(&output.stdout, &output.stderr);
+        // The inner output stops here, so this half repeats the marker it
+        // just required. That's what lets the read-only wrapper, one
+        // process further out, require the same proof.
+        println!("\nran: {CHROOT_MOUNTINFO_CASE}");
         return;
     }
 
@@ -3454,6 +3495,8 @@ fn chroot_mountinfo_subset_keeps_fdinfo_identity_consistent() {
         !mountinfo.contains(root.path().to_str().expect("UTF-8 chroot path")),
         "chroot mountinfo leaked the host-side chroot path:\n{mountinfo}"
     );
+    // On a line of its own, after libtest's `test <name> ... `.
+    println!("\nran: {CHROOT_MOUNTINFO_CASE}");
 }
 
 fn redirected_regular_stdio_fdinfo() -> Vec<u8> {

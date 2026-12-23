@@ -39,6 +39,78 @@ use reverie::process::Namespace;
 static HERMIT_RECORD_LOCK: Mutex<()> = Mutex::new(());
 static WORKLOADS: OnceLock<Vec<Workload>> = OnceLock::new();
 
+/// Run `case` in a user, mount and PID namespace of its own, with its own
+/// procfs, and return `false` in the process that did that; inside, return
+/// `true` so the case body runs there.
+///
+/// A library recording and replay need what the CLI's container gives
+/// `hermit record` and `hermit replay`: root in a user namespace of its
+/// own, with a mount namespace, since the replay mounts and chroots and
+/// the kernel refuses those namespaces with EPERM without it. The cases
+/// that take this each used to write the re-run out in full, and each
+/// accepted exit 0 on its own. Libtest exits 0 when an exact filter
+/// matches nothing, while the runner's logfile guard covers only the
+/// wrapper, so renaming a case without its string would have turned it
+/// into a permanent vacuous pass that no count check would catch.
+///
+/// The outer half therefore also requires a `ran: <case>` line, which the
+/// case prints only after its assertions. A line at the end is the right
+/// shape here, unlike the drop guard `private_mount_namespace` uses in
+/// procfs_determinism.rs: none of these bodies returns early where a
+/// premise is absent, since the runner gates all three on a writable
+/// procfs and requires them in their RE sibling, so the marker can prove
+/// the assertions ran rather than only that the function returned. No
+/// guest can forge it either, because every recording and replay here
+/// pipes the guest's output into the value it returns and no body prints
+/// that value to stdout, so guest text never reaches this pipe.
+fn public_record_namespace(case: &str) -> bool {
+    const INNER: &str = "HERMIT_PUBLIC_RECORD_NAMESPACE_INNER";
+    if let Some(inner) = std::env::var_os(INNER) {
+        assert_eq!(
+            inner.to_str(),
+            Some(case),
+            "{INNER} names another case, so this process isn't the re-run it claims to be"
+        );
+        return true;
+    }
+
+    // The lock belongs here as well as inside. It's process-local, so
+    // without this a plain multi-threaded run of the binary would put the
+    // inner case's Hermit executions beside other cases'.
+    let _guard = hermit_record_lock();
+    let mut command = ReverieCommand::new(std::env::current_exe().expect("find test binary"));
+    command
+        .args(["--exact", case, "--nocapture"])
+        .env(INNER, case)
+        .map_root()
+        .unshare(Namespace::MOUNT | Namespace::PID)
+        .mount(Mount::proc().allow_readonly_fallback());
+    let output = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build namespace test runtime")
+        .block_on(command.output())
+        .expect("launch public record/replay namespace");
+    assert_eq!(
+        output.status,
+        reverie::process::ExitStatus::Exited(0),
+        "{case} failed in its user namespace:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Libtest exits 0 when an exact filter matches nothing, so the status
+    // alone doesn't prove the inner case ran.
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line == format!("ran: {case}")),
+        "the inner {case} case didn't run:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
 #[test]
 fn public_record_entry_points_do_not_start_a_nested_runtime() {
     let data = tempfile::tempdir().expect("create recording directory");
@@ -61,32 +133,8 @@ fn public_record_entry_points_do_not_start_a_nested_runtime() {
 
 #[test]
 fn public_record_uses_the_completed_command_namespace_and_stdio() {
-    const INNER: &str = "HERMIT_PUBLIC_RECORD_REPLAY_INNER";
-    if std::env::var_os(INNER).is_none() {
-        let mut command = ReverieCommand::new(std::env::current_exe().expect("find test binary"));
-        command
-            .args([
-                "--exact",
-                "public_record_uses_the_completed_command_namespace_and_stdio",
-                "--nocapture",
-            ])
-            .env(INNER, "1")
-            .map_root()
-            .unshare(Namespace::MOUNT | Namespace::PID)
-            .mount(Mount::proc().allow_readonly_fallback());
-        let output = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("build namespace test runtime")
-            .block_on(command.output())
-            .expect("launch public record/replay namespace");
-        assert_eq!(
-            output.status,
-            reverie::process::ExitStatus::Exited(0),
-            "public API record/replay failed in its user namespace:\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    const CASE: &str = "public_record_uses_the_completed_command_namespace_and_stdio";
+    if !public_record_namespace(CASE) {
         return;
     }
 
@@ -183,36 +231,14 @@ fn public_record_uses_the_completed_command_namespace_and_stdio() {
     assert!(captured.contains("mounted-content\n"));
     assert_eq!(section_contents(&captured, "STDIN"), "");
     assert!(!captured.contains("unmounted-content"));
+    // On a line of its own, after libtest's `test <name> ... `.
+    println!("\nran: {CASE}");
 }
 
 #[test]
 fn public_record_replay_preserves_distinct_forked_child_streams() {
-    const INNER: &str = "HERMIT_FORKED_STREAM_RECORD_REPLAY_INNER";
-    if std::env::var_os(INNER).is_none() {
-        let mut command = ReverieCommand::new(std::env::current_exe().expect("find test binary"));
-        command
-            .args([
-                "--exact",
-                "public_record_replay_preserves_distinct_forked_child_streams",
-                "--nocapture",
-            ])
-            .env(INNER, "1")
-            .map_root()
-            .unshare(Namespace::MOUNT | Namespace::PID)
-            .mount(Mount::proc().allow_readonly_fallback());
-        let output = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("build namespace test runtime")
-            .block_on(command.output())
-            .expect("launch forked-stream record/replay namespace");
-        assert_eq!(
-            output.status,
-            reverie::process::ExitStatus::Exited(0),
-            "forked-stream record/replay failed in its user namespace:\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    const CASE: &str = "public_record_replay_preserves_distinct_forked_child_streams";
+    if !public_record_namespace(CASE) {
         return;
     }
 
@@ -254,6 +280,7 @@ fn public_record_replay_preserves_distinct_forked_child_streams() {
     let replay = hermit::replay_with_output(data.path()).expect("forked guest should replay");
     assert_eq!(replay.status, reverie::process::ExitStatus::Exited(0));
     assert_eq!(replay.stdout, recording.stdout);
+    println!("\nran: {CASE}");
 }
 
 /// `--mount=type=tmpfs` gives the guest a tmpfs in a mount namespace the
@@ -955,32 +982,8 @@ fn replay_does_not_truncate_its_stdout_through_dev_fd() {
 
 #[test]
 fn public_record_replay_handles_a_deep_serial_fork_chain() {
-    const INNER: &str = "HERMIT_DEEP_FORK_STREAM_RECORD_REPLAY_INNER";
-    if std::env::var_os(INNER).is_none() {
-        let mut command = ReverieCommand::new(std::env::current_exe().expect("find test binary"));
-        command
-            .args([
-                "--exact",
-                "public_record_replay_handles_a_deep_serial_fork_chain",
-                "--nocapture",
-            ])
-            .env(INNER, "1")
-            .map_root()
-            .unshare(Namespace::MOUNT | Namespace::PID)
-            .mount(Mount::proc().allow_readonly_fallback());
-        let output = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("build namespace test runtime")
-            .block_on(command.output())
-            .expect("launch deep-fork record/replay namespace");
-        assert_eq!(
-            output.status,
-            reverie::process::ExitStatus::Exited(0),
-            "deep-fork record/replay failed in its user namespace:\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    const CASE: &str = "public_record_replay_handles_a_deep_serial_fork_chain";
+    if !public_record_namespace(CASE) {
         return;
     }
 
@@ -1016,6 +1019,7 @@ fn public_record_replay_handles_a_deep_serial_fork_chain() {
     let replay = hermit::replay_with_output(data.path()).expect("deep fork chain should replay");
     assert_eq!(replay.status, reverie::process::ExitStatus::Exited(0));
     assert_eq!(replay.stdout, recording.stdout);
+    println!("\nran: {CASE}");
 }
 
 fn section_contents<'a>(output: &'a str, name: &str) -> &'a str {
