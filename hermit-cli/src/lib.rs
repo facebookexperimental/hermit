@@ -171,6 +171,25 @@ pub(crate) fn unit_guest() -> Option<PathBuf> {
         })
         .clone()
 }
+
+/// The program a test that only prepares analyze or bisect options names:
+/// [`unit_guest`] where the build supplies one, and the host's `/bin/true`
+/// elsewhere, as Cargo's tests had before. Preparing admits the CPU
+/// profile now, so a host program that declares x86-64-v3 is refused by
+/// name on a host that can't carry it, before the check such a test means
+/// to reach; the guest declares nothing, so epochs and schedules stay the
+/// subject. It exits with a usage error when run bare, which no test that
+/// names it here does.
+#[cfg(test)]
+pub(crate) fn trial_test_program() -> &'static str {
+    static PROGRAM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        unit_guest().map_or_else(
+            || "/bin/true".to_owned(),
+            |guest| guest.display().to_string(),
+        )
+    })
+}
 mod ptrace_completion;
 #[cfg(test)]
 mod replay_departure_completion_tests;

@@ -3024,6 +3024,64 @@ pub struct RunOpts {
     inexact_branch_counter: fn() -> Option<String>,
 }
 
+/// The CPU profile one admission settled, with everything that admission
+/// bound or had to say: what `hermit analyze` and `hermit bisect` keep
+/// from admitting their run arguments once, so every trial they build
+/// afterwards presents that one CPU
+/// ([`RunOpts::admit_cpu_profile_for_trials`]).
+#[derive(Debug, Clone)]
+pub(crate) struct AdmittedCpuProfile {
+    profile: detcore_model::cpu_profile::CpuProfile,
+    host: Option<detcore_model::cpu_profile::HostXstate>,
+    source: Option<usize>,
+    choice: Option<hermit::cpu_profile_admission::ProfileChoice>,
+    auto_resolution: Option<String>,
+    auto_libc_path: Option<PathBuf>,
+    auto_log: Vec<String>,
+    migrated: bool,
+}
+
+impl AdmittedCpuProfile {
+    /// The named profile the admission settled.
+    pub(crate) fn profile(&self) -> detcore_model::cpu_profile::CpuProfile {
+        self.profile
+    }
+
+    /// A digest of the qualified host facts the admission bound, for a
+    /// resume to prove it presents the CPU its journal did. The name
+    /// alone can't: a v3 guest's leaf 0xD, XGETBV and `arch_prctl`
+    /// answers come from these facts, and a reboot that changed XCR0 or
+    /// another qualifying host keeps the name while changing the
+    /// answers. Every fact a recording binds is in the digest, the
+    /// qualification it passed included. `None` where the profile
+    /// carries no host facts.
+    pub(crate) fn host_facts_digest(&self) -> Option<String> {
+        self.host.as_ref().map(|host| {
+            detcore::Digest::new(&serde_json::to_vec(host).expect("host facts serialize"))
+                .to_string()
+        })
+    }
+
+    /// An admission of `profile` and `host` and nothing else, for tests
+    /// of what a resume refuses.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        profile: detcore_model::cpu_profile::CpuProfile,
+        host: Option<detcore_model::cpu_profile::HostXstate>,
+    ) -> Self {
+        Self {
+            profile,
+            host,
+            source: None,
+            choice: None,
+            auto_resolution: None,
+            auto_libc_path: None,
+            auto_log: Vec::new(),
+            migrated: false,
+        }
+    }
+}
+
 pub(super) fn parse_assignment(src: &str) -> Result<(String, Option<String>), Error> {
     static ENV_RE: LazyLock<regex::Regex> = LazyLock::new(||
         // Here we are extremely permissive, allowing all charecters in the "Portable Character
@@ -16129,6 +16187,64 @@ impl RunOpts {
         }
     }
 
+    /// Admit these run arguments' CPU profile for the trials of one
+    /// `hermit analyze` or `hermit bisect`, as `main` admits a run's
+    /// ([`Self::admit_cpu_profile`]), and give back what the admission
+    /// settled for [`Self::apply_admitted_cpu_profile`] to put on every
+    /// trial. Trials start through [`Self::run`], so without this an
+    /// auto left in a trial reached the library launch, whose resolver
+    /// reads declared needs alone
+    /// (`hermit::cpu_profile_admission::resolve_launch_auto`): on a
+    /// host that qualifies, `hermit run` recorded x86-64-v3 and a
+    /// trial replayed the record as x86-64-v2, where the strict
+    /// checkpoint rightly refused a guest that had taken different
+    /// libc branches. The choice is made once for the invocation
+    /// rather than once per trial, because an undecided qualification
+    /// is not pinned in this process and a later trial could
+    /// otherwise present another CPU from an earlier one.
+    ///
+    /// `None` where auto could not resolve, as for a program it
+    /// cannot read: the run's own checks keep their place and their
+    /// refusals, and what reaches the launch is what a `hermit run` of
+    /// the same arguments would have sent there, no guest under a CPU
+    /// nobody admitted.
+    pub(crate) fn admit_cpu_profile_for_trials(
+        &mut self,
+    ) -> Result<Option<AdmittedCpuProfile>, Error> {
+        self.admit_cpu_profile()?;
+        let config = &self.det_opts.det_config;
+        if config.cpu_profile == detcore_model::cpu_profile::CpuProfile::Auto {
+            return Ok(None);
+        }
+        Ok(Some(AdmittedCpuProfile {
+            profile: config.cpu_profile,
+            host: config.cpu_profile_host.clone(),
+            source: config.cpu_profile_source,
+            choice: self.cpu_profile_choice.clone(),
+            auto_resolution: self.auto_resolution.clone(),
+            auto_libc_path: self.auto_libc_path.clone(),
+            auto_log: self.auto_log.clone(),
+            migrated: self.cpu_profile_migrated,
+        }))
+    }
+
+    /// Present the CPU profile this invocation admitted for its trials
+    /// ([`Self::admit_cpu_profile_for_trials`]), with the host facts
+    /// that admission bound and what auto had to say of the choice, so
+    /// this trial's log, reproducer and options dump name the profile
+    /// that ran.
+    pub(crate) fn apply_admitted_cpu_profile(&mut self, admitted: &AdmittedCpuProfile) {
+        let config = &mut self.det_opts.det_config;
+        config.cpu_profile = admitted.profile;
+        config.cpu_profile_host = admitted.host.clone();
+        config.cpu_profile_source = admitted.source;
+        self.cpu_profile_choice = admitted.choice.clone();
+        self.auto_resolution = admitted.auto_resolution.clone();
+        self.auto_libc_path = admitted.auto_libc_path.clone();
+        self.auto_log = admitted.auto_log.clone();
+        self.cpu_profile_migrated = admitted.migrated;
+    }
+
     /// What this run asks of a CPU profile, as far as admission is concerned.
     fn cpu_profile_request(&self) -> hermit::cpu_profile_admission::AdmissionRequest<'_> {
         let config = &self.det_opts.det_config;
@@ -18760,6 +18876,13 @@ impl RunOpts {
                 "--strace-only",
                 "it turns off thread sequentialization and the rest of determinization, and the \
                  trials' schedule search needs both",
+            ),
+            (
+                config.cpu_profile == detcore_model::cpu_profile::CpuProfile::HostNoRdrand,
+                "--cpu-profile host-no-rdrand",
+                "the trials record and replay preemptions, and no such record binds the host's \
+                 CPUID state, so a record could be replayed against another CPU; name \
+                 --cpu-profile=x86-64-v2 or --cpu-profile=x86-64-v3, which the trials admit",
             ),
             (
                 self.no_sequentialize_threads,
@@ -24826,32 +24949,24 @@ impl RunOpts {
     ///   specification, so `run` hands the scheduler none.
     /// - `--verify-run`: only `main` dispatches to `verify_run()`.
     /// - `--backend-engagement-json`: only `main` writes it.
-    /// - Nondefault `--cpu-profile`: only `main` runs the required host checks
-    ///   and admits the profile.
     /// - `--audit`: only `main` refuses what an audited run cannot record,
     ///   implies `--strict` (the top-level parser) and writes the record; a
     ///   trial would run on the audited tree and write nothing.
     ///
     /// `--skid-margin` is not listed: `hermit analyze` and `hermit bisect`
     /// install it for their trials themselves (`install_pmu_config`).
+    /// Neither is `--cpu-profile`, auto included: they admit it once for
+    /// the invocation and put the named profile, with its qualified host
+    /// facts, on every trial (`admit_cpu_profile_for_trials`). Auto used
+    /// to be left to each launch, whose resolver reads declared needs
+    /// alone, so a trial could present a different CPU from the run that
+    /// recorded its record. Host CPUID is refused for its own reason in
+    /// [`Self::options_trials_refuse`].
     pub(crate) fn options_only_main_applies(&self) -> Vec<&'static str> {
         [
             (self.namespace_only, "--namespace-only"),
             (self.verify, "--verify"),
             (self.audit.is_some(), "--audit"),
-            // Only `main` runs the host qualification the profile admits with.
-            // Not auto: each launch resolves that itself.
-            (
-                !self.det_opts.det_config.cpu_profile.is_default()
-                    && self.det_opts.det_config.cpu_profile
-                        != detcore_model::cpu_profile::CpuProfile::Auto,
-                match self.det_opts.det_config.cpu_profile {
-                    detcore_model::cpu_profile::CpuProfile::HostNoRdrand => {
-                        "--cpu-profile host-no-rdrand"
-                    }
-                    _ => "--cpu-profile x86-64-v3",
-                },
-            ),
             (self.verify_run.is_some(), "--verify-run"),
             (self.happens_before.is_some(), "--happens-before"),
             (

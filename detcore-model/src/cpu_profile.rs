@@ -73,9 +73,11 @@ pub enum CpuProfile {
     /// including every host-CPUID run for a need only that C library
     /// declares. `hermit record start` reads the declarations, the C
     /// library's included: x86-64-v2 unless one declares x86-64-v3 or
-    /// above, admitted afterwards as an explicit x86-64-v3 is. The
-    /// library's launch reads the executable's and interpreter's
-    /// declarations alone. Each resolves it to that named profile
+    /// above, admitted afterwards as an explicit x86-64-v3 is.
+    /// `hermit analyze` and `hermit bisect` admit it as `hermit run`
+    /// does, once for the invocation, so every trial presents the CPU
+    /// a recording run presented. The library's launch reads the
+    /// executable's and interpreter's declarations alone. Each resolves it to that named profile
     /// before qualification and launch, so a run's configuration, its
     /// manifest and a recording only ever hold the named profile, and
     /// replay uses it without deriving it again.
@@ -302,7 +304,9 @@ pub const CPU_PROFILE_LONG_HELP: &str = concat!(
      as the host's CPU allows, and the manifest records the declaration. \
      `hermit record start` resolves auto by the declarations alone, the C library's \
      included, so that a recording does not depend on the host: x86-64-v2 unless one \
-     declares x86-64-v3, admitted or refused by name as an explicit x86-64-v3 is. Hermit's \
+     declares x86-64-v3, admitted or refused by name as an explicit x86-64-v3 is. \
+     `hermit analyze` and `hermit bisect` admit it as `hermit run` does, once for the \
+     invocation, so every trial presents the CPU a recording run presented. Hermit's \
      library launch reads the executable's and interpreter's declarations alone. The chosen profile and why are logged at debug level and written to \
      the run's manifest, and a recording holds the profile; replays and reruns use it and \
      never choose again. x86-64-v2 is exactly the psABI level; recordings made before it \

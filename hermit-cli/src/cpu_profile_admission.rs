@@ -798,8 +798,9 @@ fn auto_profile_on(
 
 /// Resolve a configuration's auto profile for a library launch of `command`
 /// ([`resolve_auto`] of the program it names, found as the launch finds it),
-/// before [`refuse_unadmitted_launch`]. `hermit run` and `hermit record
-/// start` resolve it earlier, before qualification; a configuration naming a
+/// before [`refuse_unadmitted_launch`]. `hermit run`, `hermit record
+/// start`, and the trials of `hermit analyze` and `hermit bisect`
+/// resolve it earlier, before qualification; a configuration naming a
 /// profile is left as it is. A resolved x86-64-v3 is then admitted only as
 /// an explicit one is, so a library launch that never qualified the host
 /// refuses it by name.

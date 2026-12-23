@@ -1020,6 +1020,14 @@ impl RunData {
         config.rng_seed.get_or_insert(target_seed);
         config.fuzz_seed.get_or_insert(target_seed);
 
+        // The one CPU this invocation admitted for its trials, before
+        // validation, as `main` admits a run's before validating it
+        // (`AnalyzeOpts::admit_trial_cpu_profile`). Every trial is built
+        // here or cloned from one that was, so no trial resolves auto
+        // again at its launch.
+        if let Some(admitted) = &aopts.trial_cpu_profile {
+            ro.apply_admitted_cpu_profile(admitted);
+        }
         ro.validate_args()?;
         assert!(ro.det_opts.det_config.sequentialize_threads);
         if aopts.run1_seed.is_some() && !ro.det_opts.det_config.chaos {
@@ -1757,6 +1765,22 @@ impl AnalyzeOpts {
     /// reproducer that applied it.
     pub fn install_trial_pmu_config(&self) -> anyhow::Result<()> {
         RunData::get_raw_runopts(self).install_pmu_config()
+    }
+
+    /// Admit the run arguments' CPU profile once for every trial, as
+    /// `RunOpts::main` admits a run's, before any workspace, schedule
+    /// read or trial exists (`RunOpts::admit_cpu_profile_for_trials`).
+    /// The profile decides which instructions the guest executes, so a
+    /// trial that resolved auto at its own launch, from declared needs
+    /// alone, could replay a record against a different CPU from the
+    /// run that recorded it. A named x86-64-v3 this host cannot carry
+    /// is refused here by the host checks, with the refusal a
+    /// `hermit run` gets. Host CPUID never reaches this:
+    /// `refuse_outputs_trials_overwrite` refuses it first, because no
+    /// preemption record binds the host's CPUID state.
+    pub fn admit_trial_cpu_profile(&mut self) -> anyhow::Result<()> {
+        self.trial_cpu_profile = RunData::get_raw_runopts(self).admit_cpu_profile_for_trials()?;
+        Ok(())
     }
 
     /// Refuse, before any trial, input recordings that number their guests
@@ -3875,10 +3899,6 @@ mod tests {
                 &["--verify", "--happens-before=hb.txt"][..],
                 &["--verify", "--happens-before"][..],
             ),
-            (
-                &["--cpu-profile", "x86-64-v3"][..],
-                &["--cpu-profile x86-64-v3"][..],
-            ),
         ] {
             let mut argv = vec!["hermit", "analyze", "--"];
             argv.extend(run_args);
@@ -3897,6 +3917,9 @@ mod tests {
                 assert!(message.contains(option), "{argv:?}: {option}: {message}");
             }
         }
+        // A CPU profile is not one of them, named or auto: the invocation
+        // admits it once and every trial presents it
+        // (`trials_run_under_the_cpu_profile_hermit_run_admits`).
         for run_args in [
             &[][..],
             &["--strict"][..],
@@ -3904,6 +3927,9 @@ mod tests {
             &["--timeout=5"][..],
             &["--skid-margin=500"][..],
             &["--summary"][..],
+            &["--cpu-profile=auto"][..],
+            &["--cpu-profile=x86-64-v2"][..],
+            &["--cpu-profile=x86-64-v3"][..],
         ] {
             let mut argv = vec!["hermit", "analyze", "--"];
             argv.extend(run_args);
@@ -3988,6 +4014,10 @@ mod tests {
         // (`RunOpts::options_trials_refuse`).
         for (run_arg, named) in [
             ("--strace-only", "--strace-only"),
+            (
+                "--cpu-profile=host-no-rdrand",
+                "--cpu-profile host-no-rdrand",
+            ),
             ("--no-sequentialize-threads", "--no-sequentialize-threads"),
             ("--network=host", "--network=host"),
             ("--no-namespace", "--no-namespace"),
@@ -4184,7 +4214,7 @@ mod tests {
                 "--run1-schedule=/nonexistent/schedule.json",
                 "--",
                 extra,
-                "/bin/true",
+                crate::trial_test_program(),
             ]);
             let args = crate::app::Args::try_parse_from(&argv).unwrap();
             let crate::app::Subcommand::Analyze(mut options) = args.command else {
@@ -4222,7 +4252,7 @@ mod tests {
             "--run1-schedule=/nonexistent/schedule.json",
             "--",
             "--skid-margin=4321",
-            "/bin/true",
+            crate::trial_test_program(),
         ];
         let args = crate::app::Args::try_parse_from(argv).unwrap();
         let crate::app::Subcommand::Analyze(mut options) = args.command else {
@@ -4361,7 +4391,7 @@ mod tests {
             "--run1-schedule=/nonexistent/schedule.json",
             "--",
             "--strict",
-            "/bin/true",
+            crate::trial_test_program(),
         ];
         let args = crate::app::Args::try_parse_from(argv).unwrap();
         let crate::app::Subcommand::Analyze(mut options) = args.command else {

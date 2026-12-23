@@ -2845,6 +2845,28 @@ impl AnalyzeOpts {
             ("--trial-timeout", format!("{:?}", self.trial_timeout)),
             ("--max-log-bytes", format!("{:?}", self.max_log_bytes)),
             ("--backend", format!("{:?}", self.backend)),
+            // The CPU auto admitted, which the run arguments do not show
+            // and a check that can change between runs could decide
+            // otherwise on a resume: its trials would execute other
+            // instructions from the journaled ones. The qualified host
+            // facts go beside the name because they are part of that CPU,
+            // and the journal key's reproducer does not carry them: a
+            // reboot that changed XCR0, or another qualifying host, keeps
+            // x86-64-v3 while changing the leaf 0xD and XGETBV answers a
+            // guest reads.
+            (
+                "--cpu-profile",
+                self.trial_cpu_profile
+                    .as_ref()
+                    .map_or_else(unset, |admitted| admitted.profile().name().to_owned()),
+            ),
+            (
+                "--cpu-profile-host",
+                self.trial_cpu_profile
+                    .as_ref()
+                    .and_then(|admitted| admitted.host_facts_digest())
+                    .unwrap_or_else(unset),
+            ),
         ]
         .into_iter()
         .map(|(option, value)| (option.to_owned(), value))
@@ -3707,6 +3729,7 @@ impl AnalyzeOpts {
         self.refuse_resume_with_image()?;
         self.install_trial_pmu_config()?;
         self.admit_branch_counter(&mut crate::app::tracing::write_stderr_diagnostic)?;
+        self.admit_trial_cpu_profile()?;
         if let Some(notice) =
             self.small_trial_max_timeslice_notice(crate::app::run::installed_skid_margin)
         {
@@ -7159,7 +7182,7 @@ mod tests {
                 format!("--run1-preemptions={}", record.display()),
                 format!("--continuation-timeslice={continuation}"),
                 "--".into(),
-                "/bin/true".into(),
+                crate::trial_test_program().into(),
             ])
             .unwrap();
             let crate::app::Subcommand::Analyze(mut options) = args.command else {
@@ -7187,6 +7210,230 @@ mod tests {
                 "preflight must not create a workspace"
             );
         }
+    }
+
+    /// Every trial runs under the CPU profile `hermit run` admits for its
+    /// run arguments, because the profile decides which instructions the
+    /// guest executes. Trials start through `RunOpts::run`, which skips
+    /// `main`'s admission, so an auto left in a trial reached the library
+    /// launch, whose resolver reads declared needs alone: on a host that
+    /// qualifies, `hermit run` recorded x86-64-v3 and analyze replayed the
+    /// record as x86-64-v2, and the strict checkpoint refused a guest that
+    /// had taken different libc branches. The program here declares
+    /// nothing and names no interpreter, so only the host can decide auto,
+    /// and whichever named profile it decides is the one `hermit run`
+    /// presents. A named x86-64-v3 is admitted the same way, or refused
+    /// by the host checks where this host cannot carry it. What this test
+    /// can't do is tell admission from the launch resolver on a host
+    /// whose answer is v2 either way, since it has to accept v2 or v3 to
+    /// pass where the host doesn't qualify; that trials get the run's
+    /// answer holds because they call the run's own
+    /// `admit_cpu_profile`, and a guest-level case here would only buy
+    /// host-dependent flakiness.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn trials_run_under_the_cpu_profile_hermit_run_admits() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use detcore_model::cpu_profile::CpuProfile;
+        use hermit::cpu_profile_admission::tests::isa_image;
+        use hermit::cpu_profile_admission::tests::put;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("program");
+        put(&program, &isa_image(None, None, false));
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let prepare_on = |global: &[&str], run_args: &[&str], program: &Path| {
+            let mut argv = vec!["hermit".to_owned()];
+            argv.extend(global.iter().map(|arg| (*arg).to_owned()));
+            argv.extend(["analyze".to_owned(), "--".to_owned()]);
+            // The fixture lives under the test's temporary directory,
+            // which Hermit's isolated /tmp would otherwise hide.
+            argv.push("--tmp=/tmp".to_owned());
+            argv.extend(run_args.iter().map(|arg| (*arg).to_owned()));
+            argv.push(program.display().to_string());
+            let args = crate::app::Args::try_parse_from(&argv).unwrap();
+            let crate::app::Subcommand::Analyze(mut options) = args.command else {
+                panic!("{argv:?} is not analyze")
+            };
+            options.prepare(&args.global)?;
+            options.tmp_dir = Some(dir.path().to_path_buf());
+            Ok::<_, anyhow::Error>(*options)
+        };
+        let prepare = |run_args: &[&str]| prepare_on(&[], run_args, &program);
+        let trial_profile = |options: &AnalyzeOpts, name: &str| {
+            let trial = RunData::new_baseline(options, name.to_owned()).unwrap();
+            let config = &trial.runopts.det_opts.det_config;
+            (
+                config.cpu_profile,
+                config.cpu_profile_host.clone(),
+                trial.to_repro(),
+            )
+        };
+
+        // Auto names a profile before any trial exists, binds the host
+        // facts exactly where that profile is x86-64-v3, and every trial
+        // and its reproducer carry the one choice.
+        let options = prepare(&["--cpu-profile=auto"]).unwrap();
+        let (profile, host, repro) = trial_profile(&options, "auto");
+        assert!(
+            matches!(profile, CpuProfile::X86_64V2 | CpuProfile::X86_64V3),
+            "a trial kept {profile}, which the library launch would resolve \
+             from declared needs alone"
+        );
+        assert_eq!(profile == CpuProfile::X86_64V3, host.is_some(), "{profile}");
+        assert!(
+            repro.contains(&format!("--cpu-profile={}", profile.name())),
+            "{repro}"
+        );
+        let (again, again_host, _) = trial_profile(&options, "auto_again");
+        assert_eq!((again, again_host), (profile, host));
+        // A resume must find that CPU again, since the run arguments say
+        // only auto and a check that can change between runs could decide
+        // otherwise by then.
+        let mut options = options;
+        options.analyze_seed = Some(1);
+        assert!(
+            options
+                .identity()
+                .unwrap()
+                .search
+                .contains(&("--cpu-profile".to_owned(), profile.name().to_owned())),
+            "the identity does not name {profile}"
+        );
+
+        // A named x86-64-v2 needs no qualification and stays as it is.
+        let options = prepare(&["--cpu-profile=x86-64-v2"]).unwrap();
+        let (profile, host, repro) = trial_profile(&options, "v2");
+        assert_eq!((profile, host), (CpuProfile::X86_64V2, None));
+        assert!(repro.contains("--cpu-profile=x86-64-v2"), "{repro}");
+
+        // A named x86-64-v3 runs where this host qualifies. Where it does
+        // not, the host checks refuse it by name before any trial, as they
+        // refuse a `hermit run`; the trials no longer refuse it for being
+        // a profile they cannot apply.
+        match prepare(&["--cpu-profile=x86-64-v3"]) {
+            Ok(options) => {
+                let (profile, host, repro) = trial_profile(&options, "v3");
+                assert_eq!(profile, CpuProfile::X86_64V3);
+                assert!(host.is_some(), "v3 without its qualified host facts");
+                assert!(repro.contains("--cpu-profile=x86-64-v3"), "{repro}");
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                assert!(error.downcast_ref::<PolicyRefusal>().is_some(), "{message}");
+                assert!(
+                    message.contains("--cpu-profile x86-64-v3 refused")
+                        && !message.contains("cannot apply"),
+                    "{message}"
+                );
+            }
+        }
+
+        // Host CPUID still cannot reach a trial: trials record and replay
+        // preemptions, and no such record binds the host's CPUID state.
+        let error = prepare(&["--cpu-profile=host-no-rdrand"]).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(error.downcast_ref::<PolicyRefusal>().is_some(), "{message}");
+        assert!(
+            message.contains("--cpu-profile host-no-rdrand"),
+            "{message}"
+        );
+
+        // A backend that cannot carry x86-64-v3 gets x86-64-v2 from auto
+        // whatever the host qualifies for, and a program that declares
+        // x86-64-v3 is refused there by name before any trial, as a
+        // `hermit run` of it is. Neither is guessed at a launch.
+        let options = prepare_on(&["--backend=kvm"], &["--cpu-profile=auto"], &program).unwrap();
+        assert_eq!(
+            options
+                .trial_cpu_profile
+                .as_ref()
+                .map(|admitted| admitted.profile()),
+            Some(CpuProfile::X86_64V2)
+        );
+        let declaring = dir.path().join("declaring");
+        put(&declaring, &isa_image(None, Some(0b111), false));
+        std::fs::set_permissions(&declaring, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let error =
+            prepare_on(&["--backend=kvm"], &["--cpu-profile=auto"], &declaring).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(error.downcast_ref::<PolicyRefusal>().is_some(), "{message}");
+        assert!(
+            message.contains("--cpu-profile x86-64-v3 refused") && message.contains("kvm"),
+            "{message}"
+        );
+    }
+
+    /// A resume proves it presents the CPU its journal did, host facts
+    /// included. The journal key's reproducer carries only
+    /// `--cpu-profile=x86-64-v3`, so identity is the one place that can
+    /// catch a reboot that changed XCR0 or another qualifying host: the
+    /// name stays while the leaf 0xD and XGETBV answers a guest reads
+    /// change, and trials from the two invocations would not be
+    /// comparable.
+    #[test]
+    fn a_resume_refuses_another_cpu_behind_the_same_profile_name() {
+        use detcore_model::cpu_profile::CpuProfile;
+        use detcore_model::cpu_profile::HostXstate;
+
+        use crate::app::run::AdmittedCpuProfile;
+        let mut options = AnalyzeOpts::try_parse_from(["analyze", "--", "/bin/true"]).unwrap();
+        options.analyze_seed = Some(1);
+        let facts = HostXstate {
+            vendor: [0x756e_6547, 0x4965_6e69, 0x6c65_746e],
+            signature: 0x0009_06a6,
+            xcr0: 0xe7,
+            xsave_leaves: vec![[0, 0xe7, 2696, 2696, 0], [2, 256, 576, 0, 0]],
+            xcomp_supp: 0xe7,
+            xcomp_perm: 0xe7,
+            xcomp_guest_perm: 0xe7,
+            xfeature_max: 20,
+            probe_cases: 1115,
+            probe_forced_exit: true,
+        };
+        let identity = |options: &mut AnalyzeOpts, admitted: AdmittedCpuProfile| {
+            options.trial_cpu_profile = Some(admitted);
+            options.identity().unwrap()
+        };
+        let recorded = identity(
+            &mut options,
+            AdmittedCpuProfile::for_test(CpuProfile::X86_64V3, Some(facts.clone())),
+        );
+
+        // The same CPU again is the same analysis.
+        let again = identity(
+            &mut options,
+            AdmittedCpuProfile::for_test(CpuProfile::X86_64V3, Some(facts.clone())),
+        );
+        assert_eq!(recorded.differences(&again), Vec::<String>::new());
+
+        // XCR0 alone changing, under the same name, is another CPU.
+        let mut rebooted = facts.clone();
+        rebooted.xcr0 = 0x67;
+        let rebooted = identity(
+            &mut options,
+            AdmittedCpuProfile::for_test(CpuProfile::X86_64V3, Some(rebooted)),
+        );
+        let differ = recorded.differences(&rebooted);
+        assert_eq!(differ.len(), 1, "{differ:?}");
+        assert!(differ[0].contains("--cpu-profile-host"), "{differ:?}");
+
+        // So is another profile, as a flipped qualification decides.
+        let v2 = identity(
+            &mut options,
+            AdmittedCpuProfile::for_test(CpuProfile::X86_64V2, None),
+        );
+        let differ = recorded.differences(&v2);
+        assert!(
+            differ.iter().any(|line| line.contains("--cpu-profile:")),
+            "{differ:?}"
+        );
+        assert!(
+            differ
+                .iter()
+                .any(|line| line.contains("--cpu-profile-host")),
+            "{differ:?}"
+        );
     }
 
     /// The search continues at the first timeslice whose endpoint trials
@@ -8781,7 +9028,7 @@ mod tests {
         argv.extend(run2.as_deref());
         argv.push("--");
         argv.extend(run_args);
-        argv.push("/bin/true");
+        argv.push(crate::trial_test_program());
         let args = crate::app::Args::try_parse_from(&argv).unwrap();
         let crate::app::Subcommand::Analyze(mut options) = args.command else {
             panic!("{argv:?} is not analyze")
@@ -8820,7 +9067,7 @@ mod tests {
             argv.extend(run2.as_deref());
             argv.push("--");
             argv.extend(run_args);
-            argv.push("/bin/true");
+            argv.push(crate::trial_test_program());
             let args = super::super::super::Args::try_parse_from(&argv).unwrap();
             let super::super::super::Subcommand::Analyze(mut options) = args.command else {
                 panic!("{argv:?} is not analyze")
@@ -8922,7 +9169,7 @@ mod tests {
             argv.extend(run2.as_deref());
             argv.push("--");
             argv.extend(run_args);
-            argv.push("/bin/true");
+            argv.push(crate::trial_test_program());
             let args = crate::app::Args::try_parse_from(&argv).unwrap();
             let crate::app::Subcommand::Analyze(mut options) = args.command else {
                 panic!("{argv:?} is not analyze")
@@ -9027,7 +9274,7 @@ mod tests {
             let run1 = format!("--run1-preemptions={}", run1.display());
             let mut argv = vec!["hermit", "analyze", run1.as_str(), "--"];
             argv.extend(run_args);
-            argv.push("/bin/true");
+            argv.push(crate::trial_test_program());
             let args = crate::app::Args::try_parse_from(&argv).unwrap();
             let crate::app::Subcommand::Analyze(mut options) = args.command else {
                 panic!("{argv:?} is not analyze")
@@ -9161,7 +9408,7 @@ mod tests {
             argv.extend(flags);
             argv.push("--");
             argv.extend(run_args);
-            argv.push("/bin/true");
+            argv.push(crate::trial_test_program());
             let args = crate::app::Args::try_parse_from(&argv).unwrap();
             let crate::app::Subcommand::Analyze(mut options) = args.command else {
                 panic!("{argv:?} is not analyze")
@@ -9387,7 +9634,7 @@ mod tests {
             let run1 = format!("--run1-preemptions={}", run1.display());
             let mut argv = vec!["hermit", "analyze", run1.as_str(), "--"];
             argv.extend(run_args);
-            argv.push("/bin/true");
+            argv.push(crate::trial_test_program());
             let args = crate::app::Args::try_parse_from(&argv).unwrap();
             let crate::app::Subcommand::Analyze(mut options) = args.command else {
                 panic!("{argv:?} is not analyze")
@@ -9627,7 +9874,7 @@ mod tests {
         ] {
             let mut argv = vec!["hermit", "analyze"];
             argv.extend(options);
-            argv.extend(["--", "/bin/true"]);
+            argv.extend(["--", crate::trial_test_program()]);
             let args = crate::app::Args::try_parse_from(&argv).unwrap();
             let crate::app::Subcommand::Analyze(mut analyze) = args.command else {
                 panic!("{argv:?} is not analyze")

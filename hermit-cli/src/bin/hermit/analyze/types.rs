@@ -464,6 +464,13 @@ pub struct AnalyzeOpts {
     #[clap(skip)]
     pub branch_counter_warning: Option<String>,
 
+    /// The CPU profile `admit_trial_cpu_profile` admitted for the run
+    /// arguments, which every trial presents; `None` before it runs, and
+    /// where auto could not resolve, so the run's own checks and the
+    /// launch keep their refusals.
+    #[clap(skip)]
+    pub trial_cpu_profile: Option<crate::app::run::AdmittedCpuProfile>,
+
     /// What the endpoint runs measured so far; the trials' bounds derive
     /// from it ([`AnalyzeOpts::trial_bound`]). Every `RunData` copies these
     /// options when it is created, so a run takes the bound of the endpoints

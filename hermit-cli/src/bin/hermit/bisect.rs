@@ -158,6 +158,7 @@ impl BisectOpts {
             log_budget: global.log_budget(),
             inexact_branch_counter: self.inexact_branch_counter,
             branch_counter_warning: None,
+            trial_cpu_profile: None,
             // Bisect runs no endpoint to measure: its replays are bounded by
             // the run arguments' --timeout alone.
             trial_timeout: crate::app::analyze::TrialTimeout::Off,
@@ -186,6 +187,7 @@ impl BisectOpts {
         analyzer.refuse_unqualified_trial_timeout()?;
         analyzer.install_trial_pmu_config()?;
         analyzer.admit_branch_counter(&mut crate::app::tracing::write_stderr_diagnostic)?;
+        analyzer.admit_trial_cpu_profile()?;
         if let Some(notice) =
             analyzer.small_trial_max_timeslice_notice(crate::app::run::installed_skid_margin)
         {
@@ -345,7 +347,7 @@ mod tests {
                 format!("--epoch={RECORDED}"),
                 "--pipe-wake-latency=3000000".to_owned(),
                 "--chaos".to_owned(),
-                "/bin/true".to_owned(),
+                crate::trial_test_program().to_owned(),
             ])
             .unwrap();
             let crate::app::Subcommand::Bisect(options) = args.command else {
@@ -457,7 +459,7 @@ mod tests {
             "--".to_owned(),
             format!("--epoch={RECORDED}"),
             "--pipe-wake-latency=3000000".to_owned(),
-            "/bin/true".to_owned(),
+            crate::trial_test_program().to_owned(),
         ])
         .unwrap();
         let crate::app::Subcommand::Bisect(options) = args.command else {
@@ -752,7 +754,7 @@ mod tests {
             "--bad=/nonexistent/bad.json",
             "--",
             "--strict",
-            "/bin/true",
+            crate::trial_test_program(),
         ];
         let args = crate::app::Args::try_parse_from(argv).unwrap();
         let crate::app::Subcommand::Bisect(mut options) = args.command else {
@@ -779,6 +781,76 @@ mod tests {
         );
     }
 
+    /// Bisect's replays run under the CPU profile `hermit run` admits for
+    /// its run arguments, as analyze's trials do
+    /// (`trials_run_under_the_cpu_profile_hermit_run_admits` there): auto
+    /// names a profile in `prepare`, before any replay, rather than
+    /// reaching the library launch, whose resolver reads declared needs
+    /// alone and can present a different CPU from the recording run. As
+    /// there, a host whose answer is v2 either way can't tell admission
+    /// from that resolver by test.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn bisect_replays_under_the_cpu_profile_hermit_run_admits() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use detcore_model::cpu_profile::CpuProfile;
+        use hermit::cpu_profile_admission::tests::isa_image;
+        use hermit::cpu_profile_admission::tests::put;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("program");
+        put(&program, &isa_image(None, None, false));
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let (good_path, bad_path) = (dir.path().join("good.json"), dir.path().join("bad.json"));
+        fs::write(
+            &good_path,
+            search_record(vec![SchedEvent::branches(DetTid::from_raw(3), 20)]).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            &bad_path,
+            search_record(vec![SchedEvent::branches(DetTid::from_raw(3), 22)]).to_string(),
+        )
+        .unwrap();
+        let args = crate::app::Args::try_parse_from([
+            "hermit".to_owned(),
+            "bisect".to_owned(),
+            format!("--good={}", good_path.display()),
+            format!("--bad={}", bad_path.display()),
+            "--".to_owned(),
+            format!("--epoch={RECORDED}"),
+            "--pipe-wake-latency=3000000".to_owned(),
+            // The fixture lives under the test's temporary directory,
+            // which Hermit's isolated /tmp would otherwise hide.
+            "--tmp=/tmp".to_owned(),
+            "--cpu-profile=auto".to_owned(),
+            program.display().to_string(),
+        ])
+        .unwrap();
+        let crate::app::Subcommand::Bisect(options) = args.command else {
+            panic!("expected bisect")
+        };
+        let (mut analyzer, _, _) = options.prepare(&args.global).unwrap();
+        analyzer.tmp_dir = Some(dir.path().to_path_buf());
+        let trial =
+            crate::app::analyze::rundata::RunData::new_baseline(&analyzer, "trial".to_owned())
+                .unwrap();
+        let config = &trial.runopts.det_opts.det_config;
+        assert!(
+            matches!(
+                config.cpu_profile,
+                CpuProfile::X86_64V2 | CpuProfile::X86_64V3
+            ),
+            "a replay kept {}, which the library launch would resolve \
+             from declared needs alone",
+            config.cpu_profile
+        );
+        assert_eq!(
+            config.cpu_profile == CpuProfile::X86_64V3,
+            config.cpu_profile_host.is_some()
+        );
+    }
+
     /// Through `main`: bisect refuses run arguments that its replays would
     /// accept and run without (`RunOpts::options_only_main_applies`), before
     /// it reads either schedule. Without one, it reaches the missing
@@ -794,7 +866,7 @@ mod tests {
                 "--",
             ];
             argv.extend(run_args);
-            argv.push("/bin/true");
+            argv.push(crate::trial_test_program());
             let args = crate::app::Args::try_parse_from(&argv).unwrap();
             let crate::app::Subcommand::Bisect(options) = args.command else {
                 panic!("{argv:?} is not bisect")
@@ -814,6 +886,10 @@ mod tests {
             (
                 &["--strace-only"][..],
                 "refuse --strace-only in the run arguments",
+            ),
+            (
+                &["--cpu-profile=host-no-rdrand"][..],
+                "refuse --cpu-profile host-no-rdrand in the run arguments",
             ),
             (
                 &["--no-sequentialize-threads"][..],
@@ -884,7 +960,7 @@ mod tests {
             "--bad=/nonexistent/bad.json",
             "--",
             "--timeout=3",
-            "/bin/true",
+            crate::trial_test_program(),
         ];
         let args = crate::app::Args::try_parse_from(argv).unwrap();
         let crate::app::Subcommand::Bisect(options) = args.command else {
@@ -919,7 +995,7 @@ mod tests {
             "--bad=/nonexistent/bad.json",
             "--",
             "--skid-margin=4321",
-            "/bin/true",
+            crate::trial_test_program(),
         ];
         let args = crate::app::Args::try_parse_from(argv).unwrap();
         let crate::app::Subcommand::Bisect(options) = args.command else {
@@ -1009,7 +1085,7 @@ mod tests {
         let bad = format!("--bad={}", bad.display());
         let mut argv = vec!["hermit", "bisect", good.as_str(), bad.as_str(), "--"];
         argv.extend(run_args);
-        argv.push("/bin/true");
+        argv.push(crate::trial_test_program());
         let args = crate::app::Args::try_parse_from(&argv).unwrap();
         let crate::app::Subcommand::Bisect(options) = args.command else {
             panic!("{argv:?} is not bisect")
@@ -1167,7 +1243,7 @@ mod tests {
             let bad = format!("--bad={}", bad.display());
             let mut argv = vec!["hermit", "bisect", good.as_str(), bad.as_str(), "--"];
             argv.extend(run_args);
-            argv.push("/bin/true");
+            argv.push(crate::trial_test_program());
             let args = super::super::Args::try_parse_from(&argv).unwrap();
             let super::super::Subcommand::Bisect(options) = args.command else {
                 panic!("{argv:?} is not bisect")
@@ -1228,7 +1304,7 @@ mod tests {
             let bad = format!("--bad={}", bad.display());
             let mut argv = vec!["hermit", "bisect", good.as_str(), bad.as_str(), "--"];
             argv.extend(run_args);
-            argv.push("/bin/true");
+            argv.push(crate::trial_test_program());
             let args = crate::app::Args::try_parse_from(&argv).unwrap();
             let crate::app::Subcommand::Bisect(options) = args.command else {
                 panic!("{argv:?} is not bisect")
@@ -1288,7 +1364,7 @@ mod tests {
             let bad = format!("--bad={}", bad.display());
             let mut argv = vec!["hermit", "bisect", good.as_str(), bad.as_str(), "--"];
             argv.extend(run_args);
-            argv.push("/bin/true");
+            argv.push(crate::trial_test_program());
             let args = crate::app::Args::try_parse_from(&argv).unwrap();
             let crate::app::Subcommand::Bisect(options) = args.command else {
                 panic!("{argv:?} is not bisect")
@@ -1375,7 +1451,7 @@ mod tests {
                 good.as_str(),
                 bad.as_str(),
                 "--",
-                "/bin/true",
+                crate::trial_test_program(),
             ];
             let args = crate::app::Args::try_parse_from(argv).unwrap();
             let crate::app::Subcommand::Bisect(options) = args.command else {
