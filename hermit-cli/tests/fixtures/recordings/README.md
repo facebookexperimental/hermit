@@ -113,7 +113,7 @@ combined chain took 0x1bb, because its open events carry a file identity
 this stream doesn't have, so replay now refuses this recording by its
 version (`a_genuine_0x1ba_recording_is_refused_by_its_version`) and it
 stays exactly as it was made. The current-version tests run on the
-0x1bc recording below instead. It was
+0x1bd recording below instead. It was
 recorded from a neutral container root by `record-neutral-root.sh` in
 this directory. A recording made on a host keeps that host's mount table;
 the script runs `hermit record start` in a throwaway user, mount and pid
@@ -194,11 +194,22 @@ Only its top-level `exe` is omitted; nothing else here has been edited,
 relabeled or trimmed. The probe printed the seven FIXED lines and exited
 1, the copy exited 0, its 608 bytes of stdout match the 0x1bb
 recording's exactly, and a fresh copy's autopilot replay also exited 1
-with byte-identical output. The current-version replay test and the
-digest-gate test, with all of its negative controls, run on this
-recording, while the 0x1ba and 0x1bb ones above stay as the genuine
-refusals. All three are required by name in the host-environment and
+with byte-identical output. It was the current-version fixture until 0x1bd below. All four neutral recordings are required by name in the host-environment and
 neutral-root checks.
+
+`1f300d73334a4be093482789696778f5/` is that same guest recorded again at
+RECORD_VERSION 0x1bd on 2026-12-22, with this recipe through the bounded
+wrapper. The script came from the approved head `2c17effedc46`, which copies
+a binary's own loader into the root, because the script in this tree's base
+couldn't run a Buck binary there; the hermit binary was built from the 0x1bd
+change itself (binary sha256
+`23257608670010d8d221deaf2e72d6bdb9aff6312727ca08e731794e41bed0a0`). Only its
+top-level `exe` is omitted. The probe printed the seven FIXED lines and exited
+1, the copy exited 0, and its 608 bytes of stdout match the 0x1bc recording's
+exactly. The 0x1bc recording above now stays as a genuine refusal
+(`a_genuine_0x1bc_recording_is_refused_by_its_version`), because a sleep its
+virtual twin completed holds no clock read for the remainder this replayer
+reads.
 
 When RECORD_VERSION moves, replay refuses the current recording by its
 version: record it again with the script in that change, and update its ID in

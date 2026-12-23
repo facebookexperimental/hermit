@@ -1935,6 +1935,20 @@ pub struct Scheduler {
     /// run-queue mutation is safe.
     pending_cross_task_signals: BTreeMap<DetTid, Vec<SigWrapper>>,
 
+    /// Scheduler wakes of host-clock sleeps held back until after the
+    /// pass's expiries, in the order their sends committed, each with the
+    /// timed due time its send carried. Parent-death signals, `--signal-at`
+    /// and group 2's virtual pop all run before step2b has read the clock,
+    /// so a wake they made at once could beat a deadline already past;
+    /// replay files no host deadline to check instead. The physical signal
+    /// has already been sent, so only the wake waits.
+    deferred_host_sleep_wakes: Vec<(DetTid, SigWrapper, Option<LogicalTime>)>,
+
+    /// Whether step2b is popping its merged expiries, where a timer or
+    /// child-exit `SIGCHLD` is already ordered against every due sleep in
+    /// host time, so its wake needs no deferral.
+    in_host_expiry_pass: bool,
+
     /// Whether the scheduler models which thread the kernel gives a signal it
     /// sends, from the signal masks it reads from the kernel: set from
     /// `Config::models_signal_targets` (serialized threads on ptrace or
@@ -7074,6 +7088,8 @@ impl Scheduler {
             jump_request: None,
             pending_run_queue_removals: Default::default(),
             pending_cross_task_signals: Default::default(),
+            deferred_host_sleep_wakes: Default::default(),
+            in_host_expiry_pass: false,
             models_signal_targets: cfg.models_signal_targets(),
             in_guest_signal_delivery: cfg.in_guest_signal_delivery,
             backend_suspend_woken: BTreeMap::new(),
@@ -8980,6 +8996,8 @@ impl Scheduler {
         self.retire_parked_requests(*dtid);
         self.parked.observed_due_dequeues.remove(dtid);
         self.blocked.sleep_interruptions.remove(dtid);
+        self.deferred_host_sleep_wakes
+            .retain(|(tid, _, _)| tid != dtid);
 
         let _ = self.priorities.remove(dtid);
         self.turn_clocks.remove(dtid);
@@ -13178,7 +13196,7 @@ impl Scheduler {
         // drain before admissions so a thread killed while an admission was
         // still buffered is not re-enqueued.
         self.drain_pending_run_queue_removals();
-        self.drain_pending_cross_task_signals();
+        self.drain_cross_task_signals(false);
         self.drain_pending_run_queue_admissions();
         // Re-admit happens-before threads whose gate a source opened in the
         // last committed turn, with the other deferred admissions: before
@@ -15123,6 +15141,9 @@ impl Scheduler {
     /// however many empty passes record spun, so none changes sides of the
     /// turn.
     fn step2b_process_host_clock(&mut self, global_time: &Arc<Mutex<GlobalTime>>) -> bool {
+        // Every queued host sleep files first, or a due timer or SIGCHLD
+        // below would overtake a sleep the pass cannot see.
+        self.file_queued_host_sleeps();
         self.begin_expiry_pass();
         let committed_before = self.committed_time;
         let expiry_pass;
@@ -15150,7 +15171,9 @@ impl Scheduler {
                     self.dispatch_virtual_pop(global_time, time_ns, evt);
                     popped = true;
                 }
+                self.in_host_expiry_pass = true;
                 popped |= self.pop_merged_expiry_pass(global_time, host_now);
+                self.in_host_expiry_pass = false;
             } else if let Some((time_ns, evt)) = self
                 .blocked
                 .timed_waiters
@@ -15175,7 +15198,9 @@ impl Scheduler {
                     popped = true;
                 }
                 let here = self.expiry_point_pass();
+                self.in_host_expiry_pass = true;
                 popped |= self.apply_logged_expiries(global_time);
+                self.in_host_expiry_pass = false;
                 // The pass's `sigchld` lines must name exactly the SIGCHLDs
                 // committed in an earlier pass, all of them: record pops
                 // every one. Once no line of this pass is left unapplied,
@@ -15222,11 +15247,34 @@ impl Scheduler {
                 {
                     self.line_desync(next, "has no expiry pass at its point");
                 } else {
+                    self.in_host_expiry_pass = true;
                     popped |= self.apply_logged_expiries(global_time);
+                    self.in_host_expiry_pass = false;
                 }
             }
         }
+        // The wakes held back apply here, after the expiries and before
+        // the virtual events their advance made due, because that's where
+        // their times sit. A held wake committed before this pass: a
+        // prefix send carries no time past `committed_before`, and a group
+        // 2 pop was due at or before it. The loop below takes only events
+        // due after `committed_before`, up to the floor the expiries
+        // committed, so running it first would let a later virtual signal
+        // end a sleep an earlier held wake already interrupted. The
+        // expiries still go first, since only they can tell a live sleep
+        // from one whose deadline a sibling's turn carried the clock
+        // across, and replay files no deadline to check instead.
+        self.apply_deferred_host_sleep_wakes();
+        // Held cross-task signals sit at that same time: a sibling sent
+        // each in a turn that had already committed, so draining them
+        // after step2b returned would let the loop below beat an earlier
+        // `tgkill` with a later virtual timer. A pass a barrier ends
+        // before step2b keeps both queues for the pass that reaches it.
+        self.drain_cross_task_signals(true);
         if expiry_pass && self.committed_time > committed_before {
+            // The pass's expiries are decided, so a wake the advance makes
+            // due belongs to this pass rather than leaking to the next.
+            self.in_host_expiry_pass = true;
             while !self.virtual_clock_ends_run() && self.promised_wake_requeued.is_none() {
                 let Some((time_ns, evt)) = self
                     .blocked
@@ -15240,8 +15288,27 @@ impl Scheduler {
                 self.dispatch_virtual_pop(global_time, time_ns, evt);
                 popped = true;
             }
+            self.in_host_expiry_pass = false;
         }
         popped
+    }
+
+    /// Apply the scheduler wakes of host-clock sleeps held back until after
+    /// the expiries (`deferred_host_sleep_wakes`), in commit order and each
+    /// at its own timed due time.
+    fn apply_deferred_host_sleep_wakes(&mut self) {
+        for (dettid, signal, sent_at) in std::mem::take(&mut self.deferred_host_sleep_wakes) {
+            if !self.next_turns.contains_key(&dettid) {
+                continue;
+            }
+            let previous = std::mem::replace(&mut self.signal_sent_at, sent_at);
+            // Directly, not through the deferral again: the expiries this
+            // wake waited for are committed.
+            self.in_host_expiry_pass = true;
+            self.wake_signaled_guest_as(dettid, signal, false);
+            self.in_host_expiry_pass = false;
+            self.signal_sent_at = previous;
+        }
     }
 
     /// Dispatch one virtually popped event, as `step2b_process_timed` does.
@@ -15404,6 +15471,17 @@ impl Scheduler {
                     else {
                         continue;
                     };
+                    // An earlier pop of this pass may have ended the wait
+                    // by signal, replacing its request: only a wait still
+                    // current expires, as with a poller below.
+                    if !self.host_wait_is_current(tid, &wait) {
+                        if wait.kind == ExpiryKind::Sleep
+                            && self.blocked.woken_sleeps.contains(&tid)
+                        {
+                            continue;
+                        }
+                        self.refuse_stale_host_wait(tid, &wait, "at its expiry");
+                    }
                     self.end_host_wait(global_time, tid, wait);
                     self.log_host_expiry(wait.kind, tid, wait.sequence, 0);
                     popped = true;
@@ -18414,6 +18492,24 @@ impl Scheduler {
             );
         }
         if discarded {
+            return;
+        }
+        // A host-clock sleep's wake waits for the pass's expiries, unless
+        // the merged pass itself is sending it, where the order is already
+        // host time. Parent-death signals and `--signal-at` run in the
+        // prefix and group 2's virtual pop runs before the merged
+        // expiries, so none of them can tell a live sleep from one whose
+        // deadline a sibling's turn carried the clock across; replay files
+        // no deadline to check. Step2b files the sleep if it still sits
+        // queued, then applies the wake once
+        // its expiries are committed.
+        if !self.in_host_expiry_pass
+            && let Some(sleep) = self.filed_signal_sleep(dettid)
+            && self.sleep_runs_on_host_clock(dettid, sleep)
+            && !self.sleep_is_over(dettid, sleep, self.signal_sent_at())
+        {
+            self.deferred_host_sleep_wakes
+                .push((dettid, signal, self.signal_sent_at));
             return;
         }
 
@@ -22257,7 +22353,13 @@ impl Scheduler {
                     }
                 }
                 TimedEvent::SignalEvt(id, dtid, sig) => {
-                    self.dispatch_timed_signal(event_ns, id, dtid, sig, false, observed_now)
+                    // Step2b already ran this pass and confirmed no expiry
+                    // was due at its read, so this pop's wake belongs to
+                    // the pass: held back, it would leak across the skip
+                    // and a later host read could flip it into an expiry.
+                    self.in_host_expiry_pass = true;
+                    self.dispatch_timed_signal(event_ns, id, dtid, sig, false, observed_now);
+                    self.in_host_expiry_pass = false;
                 }
             }
             return Err(SkipTurn);
@@ -24857,6 +24959,7 @@ impl Scheduler {
             || self.has_retained_sigkill_wakes()
             || !self.pending_run_queue_removals.is_empty()
             || !self.pending_cross_task_signals.is_empty()
+            || !self.deferred_host_sleep_wakes.is_empty()
             || !self.pending_run_queue_admissions.is_empty()
             || !self.pending_physical_process_exits.is_empty()
             || !self.child_exit_publications_pending.is_empty()
@@ -26537,10 +26640,21 @@ impl Scheduler {
             .insert(dtid, RemovalDisposition::Retire);
     }
 
+    /// Apply every queued cross-task signal, host-clock sleeps included:
+    /// what a caller outside step2's ordering wants, and what its tests pin.
+    #[cfg(test)]
+    fn drain_pending_cross_task_signals(&mut self) {
+        self.drain_cross_task_signals(true);
+    }
+
     /// Apply queued cross-task signal notifications at the deterministic
     /// run-queue mutation point. Re-check the request because a target may have
-    /// exited or completed its wait before this drain.
-    fn drain_pending_cross_task_signals(&mut self) {
+    /// exited or completed its wait before this drain. With `host_sleeps`
+    /// off, a batch for a sleep on the host clock stays pending: step2
+    /// applies it after step2b's expiries, so an expiry due in the pass
+    /// wins over a signal a sibling sent while it held the turn across the
+    /// deadline.
+    fn drain_cross_task_signals(&mut self, host_sleeps: bool) {
         let pending = std::mem::take(&mut self.pending_cross_task_signals);
         for (dettid, mut signals) in pending {
             if self.in_rt_sigsuspend(dettid) {
@@ -26662,7 +26776,20 @@ impl Scheduler {
                     // An emulated `pause` or `nanosleep`, parked in the timed
                     // waiters or still queued with its request
                     // (https://github.com/rrnewton/hermit/issues/3982).
-                    self.drain_sleep_signals(dettid, sleep, signals);
+                    if self.sleep_is_over(dettid, sleep, self.committed_time)
+                        && self.sleep_runs_on_host_clock(dettid, sleep)
+                    {
+                        // Already expired and waiting for its grant: no
+                        // deferral and no second filing, and the signal
+                        // stays pending for the call's return.
+                    } else if host_sleeps || !self.sleep_runs_on_host_clock(dettid, sleep) {
+                        self.drain_sleep_signals(dettid, sleep, signals);
+                    } else {
+                        self.pending_cross_task_signals
+                            .entry(dettid)
+                            .or_default()
+                            .extend(signals);
+                    }
                 }
                 None => {
                     let Some((wake_contract, existing)) = self.internal_io_wake_signals(dettid)
@@ -65405,6 +65532,9 @@ mod test {
     fn signal_modelling_host_clock_scheduler(dir: &std::path::Path, replay: bool) -> Scheduler {
         let mut scheduler = gated_scheduler();
         scheduler.recordreplay_modes = true;
+        // Record and replay register a sleep when chosen; the harness
+        // flips the mode after construction, so state it too.
+        scheduler.queued_sleeps_registered_at_first_pass = false;
         if replay {
             scheduler.host_clock_replay = true;
             scheduler.expiry_replay = Some(Default::default());
@@ -65430,7 +65560,24 @@ mod test {
         deadline: LogicalTime,
         queued: bool,
     ) -> u64 {
-        let host_deadline = host_monotonic_ns() + 3_600_000_000_000;
+        host_clock_nanosleep_at(
+            scheduler,
+            target,
+            deadline,
+            queued,
+            host_monotonic_ns() + 3_600_000_000_000,
+        )
+    }
+
+    /// [`host_clock_nanosleep`] with the host deadline given, for a sleep
+    /// whose deadline a pass's host read finds already due.
+    fn host_clock_nanosleep_at(
+        scheduler: &mut Scheduler,
+        target: DetTid,
+        deadline: LogicalTime,
+        queued: bool,
+        host_deadline: u64,
+    ) -> u64 {
         register_known_thread(scheduler, target);
         let mut request = Resources::new(target);
         request.insert(ResourceID::SleepUntil(deadline), Permission::W);
@@ -65580,6 +65727,69 @@ mod test {
         }
     }
 
+    /// A cross-task signal a sibling sent while it held the turn across a
+    /// host-clock sleep's deadline doesn't interrupt the sleep. Step2 holds
+    /// the batch back from its first drain and applies it after step2b, so
+    /// the pass's expiry goes first -- in record at its host read, in replay
+    /// at the logged line -- and the sleep is over when the signal applies:
+    /// it keeps its request, is granted when chosen and returns 0, with the
+    /// signal delivered as the call returns. Before the ordering, the drain
+    /// ran first and woke a sleep whose deadline was already past, which an
+    /// absolute guest sleep reported as EINTR 200 ms after its deadline.
+    /// The queued row is the guest's shape: record registers a sleep only
+    /// when step 3 chooses it, so the sleep sat queued with no wait filed
+    /// while the sibling ran, and step2b files every queued host sleep
+    /// before it reads the clock.
+    #[test]
+    fn an_expiry_due_in_the_pass_wins_over_a_cross_task_signal() {
+        let deadline = host_sleep_virtual_deadline();
+        let usr1 = kernel_signal_bit(libc::SIGUSR1);
+        for replay in [false, true] {
+            for queued in [false, true] {
+                let case = if replay { "replay" } else { "record" };
+                let dir = tempfile::tempdir().unwrap();
+                let mut scheduler = signal_modelling_host_clock_scheduler(dir.path(), replay);
+                let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+                let target = DetTid::from_raw(100);
+                set_sleeper_state(&mut scheduler, target, sleeper_state(usr1, 0, 0, 0));
+                // Due at any host read the pass makes.
+                let host_deadline = host_monotonic_ns().saturating_sub(200_000_000);
+                host_clock_nanosleep_at(&mut scheduler, target, deadline, queued, host_deadline);
+                scheduler.turn = 7;
+                if replay {
+                    scheduler.expiry_replay = Some(
+                        [mark(7, 0, 0, 0), expiry(7, 0, 0, 0, target, 1)]
+                            .into_iter()
+                            .collect(),
+                    );
+                }
+                // The sibling's send, recorded in its turn and pending for the
+                // drain, with the signal pending in the kernel's queues.
+                record_guest_send(&mut scheduler, target, libc::SIGUSR1);
+                if let Some(state) = scheduler.test_kernel_signal_states.get_mut(&target) {
+                    state.pending |= usr1;
+                    state.thread_pending |= usr1;
+                }
+                scheduler.notify_signal_pending(target, SigWrapper(libc::SIGUSR1));
+                let pass = scheduler.step2_process_blocked(&global_time);
+                assert_eq!(
+                    scheduler.host_waits_ended.get(&target),
+                    Some(&deadline),
+                    "{case} queued={queued} pass={pass:?}: the pass expired the sleep first"
+                );
+                assert_eq!(
+                    scheduler.signal_sleep(target),
+                    Some(SignalSleep::Nanosleep { deadline }),
+                    "{case}"
+                );
+                assert!(scheduler.inbound_signals(target).is_empty(), "{case}");
+                assert!(!scheduler.blocked.woken_sleeps.contains(&target), "{case}");
+                assert!(scheduler.pending_cross_task_signals.is_empty(), "{case}");
+                assert_eq!(scheduler.expiry_refusal, None, "{case} queued={queued}");
+            }
+        }
+    }
+
     /// A signal the scheduler sends at a commit point (`--signal-at`, a
     /// parent-death signal) to a parked host-clock sleep whose host wait is
     /// still running ends it, though virtual time has passed its virtual
@@ -65598,6 +65808,7 @@ mod test {
             host_clock_nanosleep(&mut scheduler, target, host_sleep_virtual_deadline(), false);
             scheduler.committed_time = host_sleep_signal_time();
             scheduler.wake_signaled_guest_as(target, Signal::SIGUSR1, false);
+            scheduler.apply_deferred_host_sleep_wakes();
             assert_eq!(
                 scheduler.inbound_signals(target),
                 vec![SigWrapper::from(Signal::SIGUSR1)],
@@ -65640,6 +65851,7 @@ mod test {
                 "{case}"
             );
             scheduler.wake_signaled_guest(target, Signal::SIGCHLD);
+            scheduler.apply_deferred_host_sleep_wakes();
             assert_eq!(
                 scheduler.inbound_signals(target),
                 vec![SigWrapper(libc::SIGCHLD)],
@@ -65686,6 +65898,7 @@ mod test {
                 "{case}"
             );
             scheduler.wake_signaled_guest(target, Signal::SIGCHLD);
+            scheduler.apply_deferred_host_sleep_wakes();
             assert_eq!(
                 scheduler.inbound_signals(target),
                 vec![SigWrapper(libc::SIGCHLD)],
@@ -65807,6 +66020,7 @@ mod test {
         let previous = scheduler.signal_sent_at.replace(due);
         scheduler.wake_signaled_guest_as(target, SigWrapper(signal), false);
         scheduler.signal_sent_at = previous;
+        scheduler.apply_deferred_host_sleep_wakes();
     }
 
     /// A host-clock timer whose host expiry comes before a parked host-clock
@@ -65954,6 +66168,357 @@ mod test {
                     .is_ok(),
                 "{case}"
             );
+        }
+    }
+
+    /// Every wake source loses to a due host-clock expiry, and an ended
+    /// sleep never files again. A scheduler send in the prefix (a
+    /// parent-death signal or `--signal-at`, both `wake_signaled_guest_as`)
+    /// and a timer or child-exit `SIGCHLD` in step2b meet a queued or
+    /// parked sleep whose deadline is already past: step2b files the
+    /// queued sleep, expires it first, and only then applies the held
+    /// wake, which finds it over. A signal on a later pass, with the
+    /// sleeper queued behind another thread, files no second wait and
+    /// moves no queue position. A blocked cross-task signal parks a queued
+    /// sleep early and drops its skip turn, which is the stated trade of
+    /// filing before the expiry can be decided.
+    #[test]
+    fn no_wake_source_overtakes_a_due_host_clock_expiry() {
+        let deadline = host_sleep_virtual_deadline();
+        let usr1 = kernel_signal_bit(libc::SIGUSR1);
+        for replay in [false, true] {
+            for queued in [false, true] {
+                let case = format!("replay {replay}, queued {queued}, scheduler send");
+                let dir = tempfile::tempdir().unwrap();
+                let mut scheduler = signal_modelling_host_clock_scheduler(dir.path(), replay);
+                let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+                let target = DetTid::from_raw(100);
+                set_sleeper_state(&mut scheduler, target, sleeper_state(usr1, 0, 0, 0));
+                let host_deadline = host_monotonic_ns().saturating_sub(200_000_000);
+                host_clock_nanosleep_at(&mut scheduler, target, deadline, queued, host_deadline);
+                scheduler.turn = 7;
+                if replay {
+                    scheduler.expiry_replay = Some(
+                        [mark(7, 0, 0, 0), expiry(7, 0, 0, 0, target, 1)]
+                            .into_iter()
+                            .collect(),
+                    );
+                }
+                // The prefix send, before any expiry pass.
+                scheduler.wake_signaled_guest_as(target, Signal::SIGUSR1, false);
+                assert!(scheduler.inbound_signals(target).is_empty(), "{case}: held");
+                let _ = scheduler.step2_process_blocked(&global_time);
+                assert_eq!(
+                    scheduler.host_waits_ended.get(&target),
+                    Some(&deadline),
+                    "{case}"
+                );
+                assert!(scheduler.inbound_signals(target).is_empty(), "{case}");
+                assert!(!scheduler.blocked.woken_sleeps.contains(&target), "{case}");
+                // A later cross-task signal, queued behind a sibling: no
+                // second filing, no sequence bump, no queue move.
+                let sibling = DetTid::from_raw(101);
+                register_known_thread(&mut scheduler, sibling);
+                scheduler.run_queue.remove_tid(target);
+                scheduler.runqueue_push_back(sibling);
+                scheduler.runqueue_push_back(target);
+                let sequence = scheduler.host_wait_sequence.get(&target).copied();
+                record_guest_send(&mut scheduler, target, libc::SIGUSR1);
+                if let Some(state) = scheduler.test_kernel_signal_states.get_mut(&target) {
+                    state.pending |= usr1;
+                    state.thread_pending |= usr1;
+                }
+                scheduler.notify_signal_pending(target, SigWrapper(libc::SIGUSR1));
+                let _ = scheduler.step2_process_blocked(&global_time);
+                assert_eq!(
+                    scheduler.host_wait_sequence.get(&target).copied(),
+                    sequence,
+                    "{case}"
+                );
+                assert_eq!(
+                    scheduler.blocked.timed_waiters.host_wait(target),
+                    None,
+                    "{case}"
+                );
+                assert_eq!(
+                    scheduler.run_queue.tids().copied().collect::<Vec<_>>(),
+                    vec![sibling, target],
+                    "{case}: queue order stands"
+                );
+            }
+            // A blocked cross-task signal: the queued sleep parks early.
+            let case = format!("replay {replay}, blocked batch");
+            let dir = tempfile::tempdir().unwrap();
+            let mut scheduler = signal_modelling_host_clock_scheduler(dir.path(), replay);
+            let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+            let target = DetTid::from_raw(100);
+            set_sleeper_state(&mut scheduler, target, sleeper_state(usr1, 0, usr1, 0));
+            host_clock_nanosleep(&mut scheduler, target, deadline, true);
+            record_guest_send(&mut scheduler, target, libc::SIGUSR1);
+            if let Some(state) = scheduler.test_kernel_signal_states.get_mut(&target) {
+                state.pending |= usr1;
+                state.thread_pending |= usr1;
+            }
+            scheduler.notify_signal_pending(target, SigWrapper(libc::SIGUSR1));
+            let _ = scheduler.step2_process_blocked(&global_time);
+            assert!(
+                scheduler.blocked.timed_waiters.host_wait(target).is_some(),
+                "{case}"
+            );
+            assert!(!scheduler.run_queue.contains_tid(target), "{case}");
+            assert!(scheduler.inbound_signals(target).is_empty(), "{case}");
+        }
+    }
+
+    /// Step2b itself delivers a live held wake, orders an unsignaled
+    /// queued sleep against a due host timer in both host-time orders, and
+    /// holds group 2's virtual pop behind a due expiry. A deferred sleeper
+    /// retired before step2b doesn't panic, the held queue counts as
+    /// pending work, and step2d's child-exit pop wakes in its own pass.
+    #[test]
+    fn step2b_files_orders_and_delivers_host_clock_sleeps() {
+        let deadline = host_sleep_virtual_deadline();
+        let usr1 = kernel_signal_bit(libc::SIGUSR1);
+        let chld = kernel_signal_bit(libc::SIGCHLD);
+        for replay in [false, true] {
+            // A live prefix wake step2b itself delivers.
+            let case = format!("replay {replay}, live wake");
+            let dir = tempfile::tempdir().unwrap();
+            let mut scheduler = signal_modelling_host_clock_scheduler(dir.path(), replay);
+            scheduler.test_sends_skip_physical_send = true;
+            let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+            let target = DetTid::from_raw(100);
+            set_sleeper_state(&mut scheduler, target, sleeper_state(usr1, 0, 0, 0));
+            host_clock_nanosleep(&mut scheduler, target, deadline, true);
+            scheduler.wake_signaled_guest_as(target, Signal::SIGUSR1, false);
+            assert!(scheduler.pass_has_pending_work(), "{case}");
+            let _ = scheduler.step2_process_blocked(&global_time);
+            assert_eq!(
+                scheduler.inbound_signals(target),
+                vec![SigWrapper::from(Signal::SIGUSR1)],
+                "{case}"
+            );
+            assert!(scheduler.blocked.woken_sleeps.contains(&target), "{case}");
+            assert!(scheduler.deferred_host_sleep_wakes.is_empty(), "{case}");
+
+            // An unsignaled queued sleep beside a due host timer, both orders.
+            for timer_first in [true, false] {
+                let case = format!("replay {replay}, timer first {timer_first}");
+                let dir = tempfile::tempdir().unwrap();
+                let mut scheduler = signal_modelling_host_clock_scheduler(dir.path(), replay);
+                scheduler.test_sends_skip_physical_send = true;
+                let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+                set_sleeper_state(&mut scheduler, target, sleeper_state(usr1, 0, 0, 0));
+                let now = host_monotonic_ns();
+                let sleep_host = now.saturating_sub(200_000_000);
+                host_clock_nanosleep_at(&mut scheduler, target, deadline, true, sleep_host);
+                scheduler.thread_tree.add_child(target, target, true);
+                let timer_host = if timer_first {
+                    sleep_host - 100_000_000
+                } else {
+                    sleep_host + 100_000_000
+                };
+                scheduler.blocked.timed_waiters.insert_posix_timer(
+                    LogicalTime::from_nanos(1_500_000_000),
+                    DetPid::from_raw(target.as_raw()),
+                    timed_waiters::SignalTarget::Process(target),
+                    7,
+                    Signal::SIGUSR1.into(),
+                    LogicalTime::ZERO,
+                    Some(timer_host),
+                    1,
+                );
+                scheduler.turn = 7;
+                if replay {
+                    let timer = LogLine::Expiry(Expiry {
+                        turn: 7,
+                        wakes: 0,
+                        rejoins: 0,
+                        pass: 0,
+                        kind: ExpiryKind::Timer,
+                        thread: target,
+                        sequence: 1,
+                        steps: 0,
+                    });
+                    let lines = if timer_first {
+                        vec![mark(7, 0, 0, 0), timer]
+                    } else {
+                        vec![mark(7, 0, 0, 0), expiry(7, 0, 0, 0, target, 1), timer]
+                    };
+                    scheduler.expiry_replay = Some(lines.into_iter().collect());
+                }
+                let _ = scheduler.step2_process_blocked(&global_time);
+                if timer_first {
+                    assert!(scheduler.blocked.woken_sleeps.contains(&target), "{case}");
+                    assert_eq!(scheduler.host_waits_ended.get(&target), None, "{case}");
+                } else {
+                    assert_eq!(
+                        scheduler.host_waits_ended.get(&target),
+                        Some(&deadline),
+                        "{case}"
+                    );
+                    assert!(!scheduler.blocked.woken_sleeps.contains(&target), "{case}");
+                }
+                assert_eq!(scheduler.expiry_refusal, None, "{case}");
+            }
+
+            // Group 2's virtual pop against a due sleep.
+            let case = format!("replay {replay}, group 2");
+            let dir = tempfile::tempdir().unwrap();
+            let mut scheduler = signal_modelling_host_clock_scheduler(dir.path(), replay);
+            scheduler.test_sends_skip_physical_send = true;
+            let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+            set_sleeper_state(&mut scheduler, target, sleeper_state(usr1, 0, 0, 0));
+            let sleep_host = host_monotonic_ns().saturating_sub(200_000_000);
+            host_clock_nanosleep_at(&mut scheduler, target, deadline, true, sleep_host);
+            scheduler.thread_tree.add_child(target, target, true);
+            scheduler.blocked.timed_waiters.insert_posix_timer(
+                LogicalTime::ZERO,
+                DetPid::from_raw(target.as_raw()),
+                timed_waiters::SignalTarget::Process(target),
+                7,
+                Signal::SIGUSR1.into(),
+                LogicalTime::ZERO,
+                None,
+                0,
+            );
+            scheduler.turn = 7;
+            if replay {
+                scheduler.expiry_replay = Some(
+                    [mark(7, 0, 0, 0), expiry(7, 0, 0, 0, target, 1)]
+                        .into_iter()
+                        .collect(),
+                );
+            }
+            let _ = scheduler.step2_process_blocked(&global_time);
+            assert_eq!(
+                scheduler.host_waits_ended.get(&target),
+                Some(&deadline),
+                "{case}"
+            );
+            assert!(!scheduler.blocked.woken_sleeps.contains(&target), "{case}");
+
+            // A deferred sleeper retired before step2b.
+            let case = format!("replay {replay}, retired");
+            let dir = tempfile::tempdir().unwrap();
+            let mut scheduler = signal_modelling_host_clock_scheduler(dir.path(), replay);
+            scheduler.test_sends_skip_physical_send = true;
+            let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+            set_sleeper_state(&mut scheduler, target, sleeper_state(usr1, 0, 0, 0));
+            host_clock_nanosleep(&mut scheduler, target, deadline, true);
+            scheduler.wake_signaled_guest_as(target, Signal::SIGUSR1, false);
+            assert!(scheduler.pass_has_pending_work(), "{case}");
+            scheduler.logically_kill_thread(
+                &target,
+                &DetPid::from_raw(100),
+                MmId::initial(DetPid::from_raw(100)),
+            );
+            let _ = scheduler.step2_process_blocked(&global_time);
+            assert!(scheduler.deferred_host_sleep_wakes.is_empty(), "{case}");
+
+            // Step2d's child-exit pop wakes in its own pass.
+            let case = format!("replay {replay}, step2d SIGCHLD");
+            let dir = tempfile::tempdir().unwrap();
+            let mut scheduler = signal_modelling_host_clock_scheduler(dir.path(), replay);
+            scheduler.test_sends_skip_physical_send = true;
+            let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+            set_sleeper_state(&mut scheduler, target, sleeper_state(chld, 0, 0, 0));
+            host_clock_nanosleep(&mut scheduler, target, deadline, false);
+            let child = DetPid::from_raw(101);
+            scheduler.blocked.timed_waiters.insert_child_exit(
+                LogicalTime::from_nanos(1_000),
+                child,
+                DetPid::from_raw(target.as_raw()),
+                target,
+            );
+            scheduler.thread_tree.add_child(target, target, true);
+            scheduler
+                .blocked
+                .timed_waiters
+                .note_child_exit_commit(child, host_monotonic_ns());
+            let _ = scheduler.step2d_decide_host_clock(&global_time, true, false);
+            assert!(
+                scheduler.deferred_host_sleep_wakes.is_empty(),
+                "{case}: no wake leaks across the skip"
+            );
+            assert_eq!(
+                scheduler.inbound_signals(target),
+                vec![SigWrapper(libc::SIGCHLD)],
+                "{case}"
+            );
+            assert!(scheduler.blocked.woken_sleeps.contains(&target), "{case}");
+        }
+    }
+
+    /// A held wake beats a virtual signal the expiry advance makes due,
+    /// because the held wake committed at or before the pass's starting
+    /// committed time and the virtual event is due only after it. Another
+    /// waiter's expiry advances the clock past a POSIX timer for a live
+    /// sleeper; running that loop first would end the sleep with SIGUSR2
+    /// instead of the earlier SIGUSR1.
+    #[test]
+    fn a_held_wake_beats_a_virtual_event_the_advance_makes_due() {
+        let deadline = LogicalTime::from_nanos(5_000_000_000);
+        let usr1 = kernel_signal_bit(libc::SIGUSR1);
+        let usr2 = kernel_signal_bit(libc::SIGUSR2);
+        for replay in [false, true] {
+            for cross_task in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut scheduler = signal_modelling_host_clock_scheduler(dir.path(), replay);
+                scheduler.test_sends_skip_physical_send = true;
+                let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+                let target = DetTid::from_raw(100);
+                let other = DetTid::from_raw(101);
+                set_sleeper_state(&mut scheduler, target, sleeper_state(usr1 | usr2, 0, 0, 0));
+                host_clock_nanosleep(&mut scheduler, target, deadline, true);
+                scheduler.thread_tree.add_child(target, target, true);
+                // The other waiter's expiry commits 2 s; the timer is due at 1.5 s.
+                host_clock_nanosleep_at(
+                    &mut scheduler,
+                    other,
+                    LogicalTime::from_nanos(2_000_000_000),
+                    false,
+                    host_monotonic_ns().saturating_sub(200_000_000),
+                );
+                scheduler.blocked.timed_waiters.insert_posix_timer(
+                    LogicalTime::from_nanos(1_500_000_000),
+                    DetPid::from_raw(100),
+                    timed_waiters::SignalTarget::Process(target),
+                    7,
+                    Signal::SIGUSR2.into(),
+                    LogicalTime::ZERO,
+                    None,
+                    0,
+                );
+                scheduler.turn = 7;
+                if replay {
+                    scheduler.expiry_replay = Some(
+                        [mark(7, 0, 0, 0), expiry(7, 0, 0, 0, other, 1)]
+                            .into_iter()
+                            .collect(),
+                    );
+                }
+                if cross_task {
+                    record_guest_send(&mut scheduler, target, libc::SIGUSR1);
+                    if let Some(state) = scheduler.test_kernel_signal_states.get_mut(&target) {
+                        state.pending |= usr1;
+                        state.thread_pending |= usr1;
+                    }
+                    scheduler.notify_signal_pending(target, SigWrapper(libc::SIGUSR1));
+                } else {
+                    scheduler.wake_signaled_guest_as(target, Signal::SIGUSR1, false);
+                }
+                let _ = scheduler.step2_process_blocked(&global_time);
+                assert_eq!(
+                    scheduler.inbound_signals(target),
+                    vec![SigWrapper::from(Signal::SIGUSR1)],
+                    "replay {replay} cross-task {cross_task}: the earlier held wake ends the sleep"
+                );
+                assert!(
+                    scheduler.deferred_host_sleep_wakes.is_empty(),
+                    "replay {replay}"
+                );
+            }
         }
     }
 

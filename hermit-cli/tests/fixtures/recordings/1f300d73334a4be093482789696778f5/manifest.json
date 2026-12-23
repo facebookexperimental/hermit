@@ -1,0 +1,32 @@
+{
+  "schema": "hermit-recording-manifest/v3",
+  "hermit": {
+    "version": "0.5.8 (fbsource: unknown, fbpkg: hermit:unknown)"
+  },
+  "id": "1f300d73334a4be093482789696778f5",
+  "kind": "full-syscall",
+  "created": "2026-12-22T22:37:35.355180Z",
+  "command": {
+    "program": "/tmp/v2record/work/cpuid-v2-probe",
+    "args": [],
+    "cwd": "/tmp/v2record/work"
+  },
+  "inputs": {
+    "global": {},
+    "run": {},
+    "host_drawn": {}
+  },
+  "cpu_profile": {
+    "profile": "x86-64-v2",
+    "reason": "explicit"
+  },
+  "exit": {
+    "code": 1
+  },
+  "artifacts": {
+    "syscall_recording": {
+      "record_version": 445,
+      "metadata": "metadata.json"
+    }
+  }
+}

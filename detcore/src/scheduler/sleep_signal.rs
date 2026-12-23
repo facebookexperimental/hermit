@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
  */
@@ -70,6 +71,7 @@
 //! call returns.
 
 use super::Scheduler;
+use super::expiry_log::ExpiryKind;
 use super::kernel_signal_bit;
 use crate::resources::NANOSLEEP_FYI;
 use crate::resources::PAUSE_FYI;
@@ -154,17 +156,74 @@ impl Scheduler {
         let SignalSleep::Nanosleep { deadline } = sleep else {
             return false;
         };
-        let on_host_clock = self.request_satisfies(dettid, |request| {
-            request.resources.keys().any(|resource| {
-                matches!(resource, ResourceID::SleepUntil(target)
-                    if self.sleeps_on_host_clock(*target, request.host_deadline))
-            })
-        });
-        if on_host_clock {
+        if self.sleep_runs_on_host_clock(dettid, sleep) {
             self.host_sleep_ended(dettid, deadline)
         } else {
             deadline <= sent_at
         }
+    }
+
+    /// Whether `dettid`'s filed `sleep` runs on the host clock: a
+    /// `nanosleep` whose request carries a host deadline, under record with
+    /// real time or its replay (`sleeps_on_host_clock`).
+    pub(super) fn sleep_runs_on_host_clock(&self, dettid: DetTid, sleep: SignalSleep) -> bool {
+        matches!(sleep, SignalSleep::Nanosleep { .. })
+            && self.request_satisfies(dettid, |request| {
+                request.resources.keys().any(|resource| {
+                    matches!(resource, ResourceID::SleepUntil(target)
+                        if self.sleeps_on_host_clock(*target, request.host_deadline))
+                })
+            })
+    }
+
+    /// File every queued host-clock sleep, before step2b reads the clock.
+    /// A timer or child-exit `SIGCHLD` in the merged pass can only be
+    /// ordered against a sleep the pass can see, so an unfiled sleep would
+    /// lose to both however early its deadline was. Filing here parks a
+    /// sleep no signal reached too, and drops the skip turn its admission
+    /// would have taken; that's the trade a total ordering costs, it's the
+    /// same in record and replay, and the version bump covers it. An
+    /// already-ended sleep never files again (`host_sleep_ended`).
+    pub(super) fn file_queued_host_sleeps(&mut self) {
+        if !self.host_clock_record && !self.host_clock_replay {
+            return;
+        }
+        let queued: Vec<(DetTid, SignalSleep)> = self
+            .run_queue
+            .tids()
+            .filter_map(|tid| {
+                let sleep = self.filed_signal_sleep(*tid)?;
+                self.sleep_runs_on_host_clock(*tid, sleep)
+                    .then_some((*tid, sleep))
+            })
+            .collect();
+        for (tid, sleep) in queued {
+            self.file_queued_host_sleep(tid, sleep);
+        }
+    }
+
+    fn file_queued_host_sleep(&mut self, dettid: DetTid, sleep: SignalSleep) {
+        let SignalSleep::Nanosleep { deadline } = sleep else {
+            return;
+        };
+        if self.host_sleep_ended(dettid, deadline)
+            || self.blocked.timed_waiters.thread_deadline(dettid).is_some()
+            || self.blocked.timed_waiters.host_wait(dettid).is_some()
+            || !self.run_queue.contains_tid(dettid)
+        {
+            return;
+        }
+        let Some(host_deadline) = self
+            .next_turns
+            .get(&dettid)
+            .and_then(|turn| turn.req.try_read())
+            .and_then(Result::ok)
+            .and_then(|request| request.host_deadline)
+        else {
+            return;
+        };
+        self.file_timed_wait(dettid, deadline, Some((host_deadline, ExpiryKind::Sleep)));
+        assert!(self.run_queue.remove_tid(dettid));
     }
 
     /// Whether a sleep until virtual `target` whose request carries

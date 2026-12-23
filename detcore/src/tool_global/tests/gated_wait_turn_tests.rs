@@ -1708,6 +1708,241 @@ async fn an_interrupted_relative_nanosleep_under_record_reports_its_host_time_le
     }
 }
 
+/// A host-clock sleep the scheduler wakes for a signal answers by the host
+/// clock, even when a computing sibling has carried virtual time well past
+/// the sleep's virtual twin during the park. The wake itself is the
+/// scheduler's committed selection of interruption over expiry
+/// (`Scheduler::sleep_is_over` admits it only while the host wait is live),
+/// so a relative sleep with a `rem` reports EINTR with its host time left, a
+/// null `rem` and an absolute sleep report EINTR with no recorded read past
+/// the arming one, and a remainder the host read finds gone completes the
+/// sleep with 0 and leaves `rem` alone. Expiry first answers `Normal` and
+/// returns 0, and the virtual-time control still completes by its twin.
+/// Before the one completion rule in `wait_and_return`, the virtual
+/// comparison ran first and every woken host row returned 0, with a
+/// requested `rem` untouched.
+#[tokio::test]
+async fn a_host_clock_sleep_woken_past_its_virtual_twin_answers_by_the_host_clock() {
+    use reverie::syscalls::ClockId;
+    use reverie::syscalls::family::NanosleepFamily;
+    const ARMED_NS: u64 = 100_000_000_000;
+    const UNTOUCHED: (i64, i64) = (7, 7);
+    let request = |tv_sec: i64| {
+        Box::leak(Box::new(reverie::syscalls::Timespec { tv_sec, tv_nsec: 0 }))
+            as *mut reverie::syscalls::Timespec as usize
+    };
+    let left = || {
+        Box::leak(Box::new(reverie::syscalls::Timespec {
+            tv_sec: 7,
+            tv_nsec: 7,
+        })) as *mut reverie::syscalls::Timespec as usize
+    };
+    let relative = left();
+    let gone = left();
+    let absolute = left();
+    let expired = left();
+    let virtual_left = left();
+    let nanosleep = |rem: Option<usize>| {
+        let call = reverie::syscalls::Nanosleep::new().with_req(Addr::from_raw(request(10)));
+        NanosleepFamily::Nanosleep(match rem {
+            Some(rem) => call.with_rem(AddrMut::from_raw(rem)),
+            None => call,
+        })
+    };
+    struct Row {
+        name: &'static str,
+        host_clock: bool,
+        call: NanosleepFamily,
+        answer: ResumeStatus,
+        reads: Vec<Result<u64, Errno>>,
+        result: Result<i64, Errno>,
+        rem: Option<(usize, (i64, i64))>,
+    }
+    let signaled =
+        || ResumeStatus::Signaled(Some(vec![crate::types::SigWrapper::from(Signal::SIGUSR1)]));
+    let rows = [
+        Row {
+            name: "relative with a rem, host time left",
+            host_clock: true,
+            call: nanosleep(Some(relative)),
+            answer: signaled(),
+            reads: vec![Ok(ARMED_NS), Ok(ARMED_NS + 2_000_000_000)],
+            result: Err(Errno::EINTR),
+            rem: Some((relative, (8, 0))),
+        },
+        Row {
+            name: "relative with a null rem",
+            host_clock: true,
+            call: nanosleep(None),
+            answer: signaled(),
+            reads: vec![Ok(ARMED_NS)],
+            result: Err(Errno::EINTR),
+            rem: None,
+        },
+        Row {
+            name: "absolute CLOCK_MONOTONIC, rem never touched",
+            host_clock: true,
+            call: NanosleepFamily::ClockNanosleep(
+                reverie::syscalls::ClockNanosleep::new()
+                    .with_clockid(ClockId::CLOCK_MONOTONIC)
+                    .with_flags(libc::TIMER_ABSTIME)
+                    .with_req(Addr::from_raw(request(110)))
+                    .with_rem(AddrMut::from_raw(absolute)),
+            ),
+            answer: signaled(),
+            reads: vec![Ok(ARMED_NS)],
+            result: Err(Errno::EINTR),
+            rem: Some((absolute, UNTOUCHED)),
+        },
+        Row {
+            name: "relative with a rem, the host remainder gone by the read",
+            host_clock: true,
+            call: nanosleep(Some(gone)),
+            answer: signaled(),
+            reads: vec![Ok(ARMED_NS), Ok(ARMED_NS + 10_000_000_001)],
+            result: Ok(0),
+            rem: Some((gone, UNTOUCHED)),
+        },
+        Row {
+            name: "expiry first",
+            host_clock: true,
+            call: nanosleep(Some(expired)),
+            answer: ResumeStatus::Normal,
+            reads: vec![Ok(ARMED_NS)],
+            result: Ok(0),
+            rem: Some((expired, UNTOUCHED)),
+        },
+        Row {
+            name: "virtual time completes by its twin",
+            host_clock: false,
+            call: nanosleep(Some(virtual_left)),
+            answer: signaled(),
+            reads: Vec::new(),
+            result: Ok(0),
+            rem: Some((virtual_left, UNTOUCHED)),
+        },
+    ];
+    for row in rows {
+        let name = row.name;
+        let (mut guest, tool) = if row.host_clock {
+            host_clock_turn_guest()
+        } else {
+            let guest = turn_guest(false, Some(0));
+            let tool = tool(&guest);
+            (guest, tool)
+        };
+        // A computing sibling carries virtual time 20 s during the park,
+        // twice the sleep's 10 s twin.
+        guest.clock_step_on_request = 20_000_000_000;
+        let reads = row.reads.len();
+        guest.clock_results = row.reads.into_iter().collect();
+        guest.answers.lock().unwrap().push_back(row.answer);
+        let result = match tool.handle_nanosleep_family(&mut guest, row.call).await {
+            Ok(value) => Ok(value),
+            Err(Error::Errno(errno)) => Err(errno),
+            Err(other) => panic!("{name}: {other:?}"),
+        };
+        assert_eq!(result, row.result, "{name}");
+        if let Some((address, expected)) = row.rem {
+            let rem: reverie::syscalls::Timespec = LocalMemory::new()
+                .read_value(Addr::<reverie::syscalls::Timespec>::from_raw(address).unwrap())
+                .unwrap();
+            assert_eq!((rem.tv_sec, rem.tv_nsec), expected, "{name}");
+        }
+        assert!(
+            guest.clock_results.is_empty(),
+            "{name}: every scripted answer was read"
+        );
+        assert_eq!(
+            guest
+                .injected
+                .iter()
+                .filter(|sysno| **sysno == Sysno::clock_gettime)
+                .count(),
+            reads,
+            "{name}: recorded host reads"
+        );
+        assert!(!guest.thread.stats.syscall_refused, "{name}");
+    }
+}
+
+/// A signal already pending before a host-clock sleep parks carries no
+/// committed selection, so the recorded read decides even where the sleep
+/// asked for no remainder: a past absolute target completes with 0 and its
+/// sentinel standing, and a future null-`rem` sleep returns EINTR. The
+/// in-guest gate is what lets this harness make the signal pending before
+/// the park; the completion rule under it is the same one ptrace runs.
+#[tokio::test]
+async fn a_signal_pending_before_the_park_takes_the_recorded_read() {
+    use reverie::syscalls::ClockId;
+    use reverie::syscalls::family::NanosleepFamily;
+    const ARMED_NS: u64 = 100_000_000_000;
+    let request = |tv_sec: i64| {
+        Box::leak(Box::new(reverie::syscalls::Timespec { tv_sec, tv_nsec: 0 }))
+            as *mut reverie::syscalls::Timespec as usize
+    };
+    let left = Box::leak(Box::new(reverie::syscalls::Timespec {
+        tv_sec: 7,
+        tv_nsec: 7,
+    })) as *mut reverie::syscalls::Timespec as usize;
+    let rows = [
+        (
+            "past absolute, no remainder asked",
+            NanosleepFamily::ClockNanosleep(
+                reverie::syscalls::ClockNanosleep::new()
+                    .with_clockid(ClockId::CLOCK_MONOTONIC)
+                    .with_flags(libc::TIMER_ABSTIME)
+                    .with_req(Addr::from_raw(request(90)))
+                    .with_rem(AddrMut::from_raw(left)),
+            ),
+            Ok(0),
+            Some((left, (7, 7))),
+        ),
+        (
+            "future relative, null rem",
+            NanosleepFamily::Nanosleep(
+                reverie::syscalls::Nanosleep::new().with_req(Addr::from_raw(request(10))),
+            ),
+            Err(Errno::EINTR),
+            None,
+        ),
+    ];
+    for (name, call, expected, rem) in rows {
+        let mut guest = turn_guest(true, Some(0));
+        guest.config.recordreplay_modes = true;
+        guest.config.virtualize_time = false;
+        let tool = tool(&guest);
+        let usr1 = bit(libc::SIGUSR1);
+        let _seam = script(proc_state(usr1, usr1, 0));
+        // The arming read, then the completion read no woken sleep takes.
+        guest.clock_results = [Ok(ARMED_NS), Ok(ARMED_NS + 1_000_000)]
+            .into_iter()
+            .collect();
+        let result = match tool.handle_nanosleep_family(&mut guest, call).await {
+            Ok(value) => Ok(value),
+            Err(Error::Errno(errno)) => Err(errno),
+            Err(other) => panic!("{name}: {other:?}"),
+        };
+        assert_eq!(result, expected, "{name}");
+        assert!(guest.clock_results.is_empty(), "{name}: both reads taken");
+        assert_eq!(
+            guest
+                .injected
+                .iter()
+                .filter(|sysno| **sysno == Sysno::clock_gettime)
+                .count(),
+            2,
+            "{name}"
+        );
+        if let Some((address, want)) = rem {
+            let rem: reverie::syscalls::Timespec = LocalMemory::new()
+                .read_value(Addr::<reverie::syscalls::Timespec>::from_raw(address).unwrap())
+                .unwrap();
+            assert_eq!((rem.tv_sec, rem.tv_nsec), want, "{name}");
+        }
+    }
+}
+
 /// Under `hermit record` with real time, a signal pending for the thread can
 /// stop the host clock read that arms a sleep before its `clock_gettime`
 /// runs: the backend answers `ERESTARTSYS` and holds the signal for delivery

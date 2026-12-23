@@ -6882,11 +6882,17 @@ fn late_dequeue_overrun(text: &str) -> (i64, bool) {
 /// record the timer must stop at the expiry that queued its signal and count
 /// at the dequeue, and `--verify` requires replay to equal the recording.
 ///
-/// Ignored: record does not yet model Linux's dequeue-time overrun for
-/// host-clock POSIX timers. Record keeps no model of the queued signal (the
-/// signal-coalescing model runs only outside record and replay), so every
-/// expiry sends the signal and the overrun is counted at each expiry, where
-/// this guest reads 0 and Linux reads 4.
+/// Ignored, for a capability record mode doesn't have rather than a defect
+/// in the sleep's completion rule: record does not model Linux's
+/// dequeue-time overrun for host-clock POSIX timers. The coalescing model
+/// that keeps the queued signal, stops the timer until its dequeue and
+/// counts the missed periods there (`scheduler::posix_timer_coalesce`) is
+/// gated off under record and replay (`Scheduler::coalesces_alarms`
+/// requires `!recordreplay_modes`), so a recording keeps the legacy
+/// recurrence: every expiry sends the signal and the overrun is counted at
+/// each expiry, where this guest reads 0 and Linux reads 4. Bringing the
+/// case back means recording that queued-signal model and replaying it from
+/// the expiry log, which is separate work.
 #[test]
 #[ignore = "record does not model Linux's dequeue-time overrun for host-clock POSIX timers; overrun is counted at each expiry instead"]
 fn record_verify_reports_a_late_dequeues_overrun_as_linux_does() {
@@ -15221,7 +15227,7 @@ fn a_recording_from_before_rendered_io_and_arch_status_is_refused_by_version() {
     let mut metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
     assert_eq!(
-        metadata["version"], 0x1bc,
+        metadata["version"], 0x1bd,
         "RECORD_VERSION moved; point this test at the current version and the one before"
     );
     metadata["version"] = serde_json::json!(0x197);
@@ -54964,6 +54970,23 @@ const ALARM_SLEEP_KEYS: [&str; 8] = [
 /// The alarm-sleep section's alarm, `alarm(2)`, in microseconds.
 const ALARM_SLEEP_ALARM_US: i64 = 2_000_000;
 
+/// The absolute busy-sender sections' `rem` sentinel, 7.123456789 s rounded
+/// up to whole microseconds (`BUSY_ABSOLUTE_REM_SEC` and
+/// `BUSY_ABSOLUTE_REM_NSEC` in the guest).
+const ABSOLUTE_REM_SENTINEL_US: i64 = 7_123_457;
+
+/// What a sleep line's section asked of `rem`, which decides its rule in
+/// `sleep_landing`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SleepRemainder {
+    /// A relative sleep with a `rem`, zeroed before the call.
+    RelativeRem,
+    /// A relative sleep with a null `rem`; the guest prints -1.
+    NullRem,
+    /// An absolute sleep, whose `rem` Linux never touches.
+    Absolute,
+}
+
 /// A signal the handler's interrupted context places outside the sleep,
 /// before its entry or after its return.
 const DELIVERED_OUTSIDE_THE_SLEEP: &str = "delivered outside the sleep";
@@ -54980,19 +55003,27 @@ const SENT_BEFORE_THE_SLEEP_COULD_END: &str = "the signal was sent before the sl
 /// the guest's read just before the sleep, and T (`return_us`) is its read
 /// just after the sleep returned.
 ///
-/// - `interrupted-sleep`: nanosleep returned -1 with EINTR; time is left
-///   (`do_nanosleep` in kernel/time/hrtimer.c returns 0 instead when none
-///   is); and the time left is at least the request less T. Linux measures
-///   the time left to the sleep's timer, which expires the request after a
-///   start later than N, plus the thread's timer slack, from a read before
-///   T (`do_nanosleep` and `hrtimer_nanosleep` in kernel/time/hrtimer.c), so
+/// - `interrupted-sleep`: the sleep returned -1 with EINTR, and its `rem`
+///   follows the section's rule. A relative sleep with a `rem` has time
+///   left (`do_nanosleep` in kernel/time/hrtimer.c returns 0 instead when
+///   none is), at least the request less T: Linux measures the time left to
+///   the sleep's timer, which expires the request after a start later than
+///   N, plus the thread's timer slack, from a read before T
+///   (`do_nanosleep` and `hrtimer_nanosleep` in kernel/time/hrtimer.c), so
 ///   the exact time left plus the exact T - N is at least the request. The
 ///   guest prints the time left rounded up and T rounded down to whole
 ///   microseconds, which keeps that inequality for the printed integers,
-///   so the check needs no allowance.
-/// - `completed-sleep-exit`: nanosleep returned 0.
-/// - `elsewhere`: nanosleep returned 0; EINTR with the signal delivered
-///   outside the sleep is impossible, as no other signal is sent.
+///   so the check needs no allowance. A null `rem` prints -1, and an
+///   absolute sleep keeps its sentinel, which Linux never touches for
+///   TIMER_ABSTIME.
+/// - `completed-sleep-exit` and `elsewhere`: the sleep returned 0, no
+///   earlier than its deadline (T at least the request: a relative timer
+///   expires the request after a start later than N, and an absolute one
+///   at N plus the request, so a completion before that is an outcome
+///   Linux cannot give, never a scenario not reached), with `rem` as the
+///   guest set it, since Linux writes it only with EINTR. EINTR with the
+///   signal delivered outside the sleep is impossible, as no other signal
+///   is sent.
 /// - `not-run`: the handler never ran; each verdict says what that means.
 ///
 /// There is no upper bound on the time left: Linux measures it to the
@@ -55000,6 +55031,7 @@ const SENT_BEFORE_THE_SLEEP_COULD_END: &str = "the signal was sent before the sl
 /// just after its entry leaves a little more than it asked.
 fn sleep_landing(
     fields: &std::collections::HashMap<String, String>,
+    remainder: SleepRemainder,
 ) -> Result<SleepLanding, String> {
     let ret = coherence_int(fields, "ret")?;
     let errno = coherence_int(fields, "errno")?;
@@ -55011,6 +55043,23 @@ fn sleep_landing(
     let place = fields["where"].as_str();
     let eintr = (ret, errno) == (-1, libc::EINTR as i64);
     let completed = (ret, errno) == (0, 0);
+    let untouched = match remainder {
+        SleepRemainder::RelativeRem => 0,
+        SleepRemainder::NullRem => -1,
+        SleepRemainder::Absolute => ABSOLUTE_REM_SENTINEL_US,
+    };
+    if completed && place != "interrupted-sleep" && returned < sleep {
+        return Err(format!(
+            "the sleep completed at {returned} us, before its {sleep} us deadline: Linux \
+             returns 0 only once the timer has fired"
+        ));
+    }
+    if completed && place != "interrupted-sleep" && left != untouched {
+        return Err(format!(
+            "the sleep completed with left_us={left}, not the {untouched} the guest set: \
+             Linux writes rem only with EINTR, and never for TIMER_ABSTIME"
+        ));
+    }
     match place {
         "interrupted-sleep" => {
             if !eintr {
@@ -55019,17 +55068,30 @@ fn sleep_landing(
                      errno={errno}, not EINTR"
                 ));
             }
-            if left <= 0 {
-                return Err(format!(
-                    "nanosleep returned EINTR with left_us={left}: Linux returns 0 instead \
-                     when no time is left"
-                ));
-            }
-            if left < sleep - returned {
-                return Err(format!(
-                    "only {left} us left of a {sleep} us sleep that ran at most {returned} us: \
-                     the remaining time is inconsistent with the clock reads around the sleep"
-                ));
+            match remainder {
+                SleepRemainder::RelativeRem => {
+                    if left <= 0 {
+                        return Err(format!(
+                            "nanosleep returned EINTR with left_us={left}: Linux returns 0 \
+                             instead when no time is left"
+                        ));
+                    }
+                    if left < sleep - returned {
+                        return Err(format!(
+                            "only {left} us left of a {sleep} us sleep that ran at most \
+                             {returned} us: the remaining time is inconsistent with the \
+                             clock reads around the sleep"
+                        ));
+                    }
+                }
+                SleepRemainder::NullRem | SleepRemainder::Absolute if left != untouched => {
+                    return Err(format!(
+                        "the sleep returned EINTR with left_us={left}, not the {untouched} \
+                         the guest set: a null rem has nothing to write, and Linux never \
+                         touches rem for TIMER_ABSTIME"
+                    ));
+                }
+                SleepRemainder::NullRem | SleepRemainder::Absolute => {}
             }
             Ok(SleepLanding::Interrupted)
         }
@@ -55082,9 +55144,9 @@ fn sleep_landing(
 ///
 /// Any other combination, a missing, duplicate or unknown field, or a
 /// malformed number: `Err`.
-fn busy_sender_verdict(line: &str) -> Result<SleepOutcome, String> {
+fn busy_sender_verdict(line: &str, remainder: SleepRemainder) -> Result<SleepOutcome, String> {
     let fields = exact_fields(line, Some("busy-sender"), &BUSY_SENDER_KEYS)?;
-    let landing = sleep_landing(&fields)?;
+    let landing = sleep_landing(&fields, remainder)?;
     let sleep = coherence_int(&fields, "sleep_us")?;
     let sent_before = coherence_int(&fields, "sent_before_us")?;
     let sent_after = coherence_int(&fields, "sent_after_us")?;
@@ -55128,7 +55190,7 @@ fn busy_sender_verdict(line: &str) -> Result<SleepOutcome, String> {
 /// malformed number: `Err`.
 fn alarm_sleep_verdict(line: &str) -> Result<SleepOutcome, String> {
     let fields = exact_fields(line, Some("alarm-sleep"), &ALARM_SLEEP_KEYS)?;
-    let landing = sleep_landing(&fields)?;
+    let landing = sleep_landing(&fields, SleepRemainder::RelativeRem)?;
     let armed = coherence_int(&fields, "alarm_armed_us")?;
     let returned = coherence_int(&fields, "return_us")?;
     let handler = coherence_int(&fields, "handler_us")?;
@@ -55194,10 +55256,14 @@ fn interrupted_sleep_failure(
 /// recording computes more slowly than Linux on the host clock, but sends
 /// well inside the 5 s host-clock sleep; the guest's comment gives the sizes
 /// and why they fit the per-test CPU base. A recording that decides whether
-/// the sleep is over from its virtual twin leaves the signal pending and
-/// completes the sleep at its host deadline, so the signal lands at the
-/// completed sleep's exit, although it was sent seconds before the sleep
-/// could end.
+/// the sleep is over from its virtual twin either leaves the signal pending
+/// and completes the sleep at its host deadline, so the signal lands at the
+/// completed sleep's exit although it was sent seconds before the sleep
+/// could end, or wakes the sleep for the signal and then judges the wake by
+/// the twin, returning 0 seconds before the deadline with `rem` untouched.
+/// The second is what the landed code printed, and the verdict reads it as
+/// a Linux violation, because Linux returns 0 only once the timer has
+/// fired.
 ///
 /// Linux bounds no scheduling or signal latency, so a line from which the
 /// case under test cannot be read is no Linux violation: a send after the
@@ -55214,16 +55280,112 @@ fn interrupted_sleep_failure(
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn record_ends_a_host_clock_sleep_at_a_computing_siblings_signal() {
+    busy_sender_during_row("busy_sender_usr1_sleep", SleepRemainder::RelativeRem);
+}
+
+/// One busy-sender section whose sibling sends during the sleep, natively
+/// and under `record start --strict --verify --verify-strict`, requiring on
+/// both legs that the signal interrupted the sleep. The replay inside the
+/// recording must match it at canonical bitwise parity with INFO messages
+/// compared, so a pass is also the replay's answer.
+#[cfg(target_arch = "x86_64")]
+fn busy_sender_during_row(section: &str, remainder: SleepRemainder) {
     let _guard = hermit_run_guard();
-    let (native, recorded) = record_timed_waits_native_and_record(&["busy_sender_usr1_sleep"]);
+    let (native, recorded) = record_timed_waits_native_and_record(&[section]);
     let mut failures = Vec::new();
     for (leg, stdout) in [("native", native.as_str()), ("record", recorded.as_str())] {
         eprintln!("observation: {leg}: {stdout}");
         failures.extend(interrupted_sleep_failure(
             leg,
             stdout,
-            busy_sender_verdict(stdout),
+            busy_sender_verdict(stdout, remainder),
         ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The busy-sender row with a null `rem`
+/// (`record_ends_a_host_clock_sleep_at_a_computing_siblings_signal` gives the
+/// sizes and the legs). No remainder is asked for, so the recording takes no
+/// host read at the wake: the scheduler's committed interruption, made while
+/// the host wait was still live, is the whole decision, and the sleep
+/// returns EINTR though virtual time is past its twin. Before the one
+/// completion rule, the virtual comparison returned 0 seconds early, which
+/// `busy_sender_verdict` now reads as the Linux violation it is.
+///
+/// x86_64 only: the guest reads where the signal landed from the x86_64
+/// register context.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn record_ends_a_host_clock_sleep_with_a_null_rem_at_a_computing_siblings_signal() {
+    busy_sender_during_row("busy_sender_null_rem", SleepRemainder::NullRem);
+}
+
+/// The busy-sender row as an absolute CLOCK_MONOTONIC sleep to N plus 5 s,
+/// with `rem` set to a sentinel. Linux never touches `rem` for
+/// TIMER_ABSTIME, and the recording needs no host read at the wake either:
+/// the committed interruption decides, the sleep returns EINTR, and the
+/// sentinel stands. CLOCK_MONOTONIC, not realtime, whose deadline identity
+/// is separate work.
+///
+/// x86_64 only: the guest reads where the signal landed from the x86_64
+/// register context.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn record_ends_an_absolute_host_clock_sleep_at_a_computing_siblings_signal() {
+    busy_sender_during_row("busy_sender_absolute", SleepRemainder::Absolute);
+}
+
+/// The expiry-first control for the busy-sender rows. The guest's
+/// `busy_sender_expiry_first` section makes an absolute CLOCK_MONOTONIC
+/// sleep to N plus 500 ms, so the deadline is known exactly, and its sibling
+/// busy-works on that clock until 700 ms past N before sending. Expiry is
+/// therefore committed before the signal exists, whatever the load: the
+/// sleep returns 0 at or after its deadline with its sentinel `rem`
+/// untouched, and the signal lands at its exit or elsewhere. A fix that
+/// answered EINTR whenever a signal stood pending at the return would fail
+/// here, and so would one that completed the sleep early. Natively and
+/// under `record start --strict --verify --verify-strict`, whose replay must
+/// match at canonical bitwise parity with INFO messages compared; each
+/// leg's line is printed as an observation.
+///
+/// x86_64 only: the guest reads where the signal landed from the x86_64
+/// register context.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn record_completes_a_host_clock_sleep_whose_signal_comes_after_its_deadline() {
+    let _guard = hermit_run_guard();
+    let (native, recorded) = record_timed_waits_native_and_record(&["busy_sender_expiry_first"]);
+    let mut failures = Vec::new();
+    for (leg, stdout) in [("native", native.as_str()), ("record", recorded.as_str())] {
+        eprintln!("observation: {leg}: {stdout}");
+        match busy_sender_verdict(stdout, SleepRemainder::Absolute) {
+            Ok(SleepOutcome::NotReached(_)) => {}
+            Ok(SleepOutcome::Interrupted) => failures.push(format!(
+                "{leg}: the signal interrupted a sleep whose deadline was already past when \
+                 the sibling sent it: {stdout:?}"
+            )),
+            Err(reason) => failures.push(format!("Linux violation: {leg}: {reason}: {stdout:?}")),
+        }
+        // The send itself began past the known deadline, so the case is the
+        // expiry one and not a late delivery of an early send.
+        let fields = match exact_fields(stdout, Some("busy-sender"), &BUSY_SENDER_KEYS) {
+            Ok(fields) => fields,
+            Err(reason) => {
+                failures.push(format!("{leg}: {reason}: {stdout:?}"));
+                continue;
+            }
+        };
+        let (sleep, sent_before) = (
+            coherence_int(&fields, "sleep_us").unwrap(),
+            coherence_int(&fields, "sent_before_us").unwrap(),
+        );
+        if sent_before < sleep {
+            failures.push(format!(
+                "{leg}: the send began at {sent_before} us, before the {sleep} us deadline: \
+                 {stdout:?}"
+            ));
+        }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
@@ -55260,7 +55422,7 @@ fn busy_sender_checks_classify_sends_before_entry_and_after_return() {
             continue;
         }
         for (case, line) in ["pre-entry", "post-return"].into_iter().zip(lines) {
-            let verdict = busy_sender_verdict(line);
+            let verdict = busy_sender_verdict(line, SleepRemainder::RelativeRem);
             if verdict != Ok(SleepOutcome::NotReached(DELIVERED_OUTSIDE_THE_SLEEP)) {
                 failures.push(format!(
                     "{leg} {case}: must read as {DELIVERED_OUTSIDE_THE_SLEEP}, but read as \
@@ -55332,12 +55494,15 @@ fn record_ends_a_host_clock_sleep_at_its_alarm_after_host_blocking_work() {
 /// exact verdict and, for a rejection, a phrase of its reason. No Hermit
 /// run: each case is a synthetic line in the guest's format.
 ///
-/// Busy-sender: the signal interrupting the sleep (`Interrupted`); a
+/// Busy-sender: the signal interrupting the sleep (`Interrupted`), in each
+/// of its remainder shapes; a
 /// completed sleep whose signal was sent before it could end, the shape a
 /// recording that holds the signal prints (`NotReached`, naming the
 /// unbounded wait for a CPU it would need on Linux); a completed sleep sent
 /// after its earliest end, and a send before the sleep's entry or after its
-/// return (`NotReached`); and rejected: EINTR with the handler elsewhere, a
+/// return (`NotReached`); and rejected: a completion before the deadline,
+/// a completion that wrote `rem`, an absolute or null-`rem` line whose
+/// `rem` moved, EINTR with the handler elsewhere, a
 /// remaining time inconsistent with the brackets, EINTR with no time left,
 /// EINTR before the send began, a result that disagrees with the landing,
 /// the signal never delivered, an unknown landing, and malformed lines.
@@ -55415,10 +55580,128 @@ fn busy_sender_verdict_accepts_linux_outcomes_and_rejects_violations() {
     ];
     for (case, line, expected) in busy_accepted {
         assert_eq!(
-            busy_sender_verdict(&line),
+            busy_sender_verdict(&line, SleepRemainder::RelativeRem),
             Ok(expected),
             "busy-sender, {case}: {line:?}"
         );
+    }
+
+    // The remainder shapes the other sections print, and the premature
+    // completion the landed recording printed for the first of them.
+    let variant_cases = [
+        (
+            "a null rem, interrupted",
+            busy(&format!(
+                "ret=-1 errno={eintr} left_us=-1 where=interrupted-sleep \
+                 sleep_us=5000000 sent_before_us=1940726 sent_after_us=1941363 \
+                 return_us=1945231 handler_us=1945156"
+            )),
+            SleepRemainder::NullRem,
+            Ok(SleepOutcome::Interrupted),
+        ),
+        (
+            "an absolute sleep, interrupted, its sentinel standing",
+            busy(&format!(
+                "ret=-1 errno={eintr} left_us={ABSOLUTE_REM_SENTINEL_US} \
+                 where=interrupted-sleep sleep_us=5000000 sent_before_us=1940726 \
+                 sent_after_us=1941363 return_us=1945231 handler_us=1945156"
+            )),
+            SleepRemainder::Absolute,
+            Ok(SleepOutcome::Interrupted),
+        ),
+        (
+            "expiry first, the signal elsewhere",
+            busy(&format!(
+                "ret=0 errno=0 left_us={ABSOLUTE_REM_SENTINEL_US} where=elsewhere \
+                 sleep_us=500000 sent_before_us=700100 sent_after_us=700150 \
+                 return_us=500200 handler_us=700200"
+            )),
+            SleepRemainder::Absolute,
+            Ok(SleepOutcome::NotReached(DELIVERED_OUTSIDE_THE_SLEEP)),
+        ),
+        (
+            "expiry first, the signal at the completed exit",
+            busy(&format!(
+                "ret=0 errno=0 left_us={ABSOLUTE_REM_SENTINEL_US} \
+                 where=completed-sleep-exit sleep_us=500000 sent_before_us=700100 \
+                 sent_after_us=700150 return_us=700300 handler_us=700250"
+            )),
+            SleepRemainder::Absolute,
+            Ok(SleepOutcome::NotReached(
+                "sent after the sleep could have ended",
+            )),
+        ),
+    ];
+    for (case, line, remainder, expected) in variant_cases {
+        assert_eq!(
+            busy_sender_verdict(&line, remainder),
+            expected,
+            "busy-sender, {case}: {line:?}"
+        );
+    }
+    let variant_rejected = [
+        (
+            "a completion seconds before the deadline",
+            busy(
+                "ret=0 errno=0 left_us=0 where=completed-sleep-exit sleep_us=5000000 \
+                 sent_before_us=1940726 sent_after_us=1941363 return_us=1945231 \
+                 handler_us=1945156",
+            ),
+            SleepRemainder::RelativeRem,
+            "Linux returns 0 only once the timer has fired",
+        ),
+        (
+            "a null rem completed before the deadline",
+            busy(
+                "ret=0 errno=0 left_us=-1 where=completed-sleep-exit sleep_us=5000000 \
+                 sent_before_us=1940726 sent_after_us=1941363 return_us=1945231 \
+                 handler_us=1945156",
+            ),
+            SleepRemainder::NullRem,
+            "Linux returns 0 only once the timer has fired",
+        ),
+        (
+            "a completion that wrote rem",
+            busy(
+                "ret=0 errno=0 left_us=12 where=completed-sleep-exit sleep_us=5000000 \
+                 sent_before_us=5000100 sent_after_us=5000150 return_us=5000300 \
+                 handler_us=5000250",
+            ),
+            SleepRemainder::RelativeRem,
+            "Linux writes rem only with EINTR",
+        ),
+        (
+            "an absolute sleep whose rem moved",
+            busy(&format!(
+                "ret=-1 errno={eintr} left_us=3054769 where=interrupted-sleep \
+                 sleep_us=5000000 sent_before_us=1940726 sent_after_us=1941363 \
+                 return_us=1945231 handler_us=1945156"
+            )),
+            SleepRemainder::Absolute,
+            "never touches rem for TIMER_ABSTIME",
+        ),
+        (
+            "a null rem that reports a remainder",
+            busy(&format!(
+                "ret=-1 errno={eintr} left_us=3054769 where=interrupted-sleep \
+                 sleep_us=5000000 sent_before_us=1940726 sent_after_us=1941363 \
+                 return_us=1945231 handler_us=1945156"
+            )),
+            SleepRemainder::NullRem,
+            "a null rem has nothing to write",
+        ),
+    ];
+    for (case, line, remainder, phrase) in &variant_rejected {
+        match busy_sender_verdict(line, *remainder) {
+            Ok(outcome) => {
+                panic!("busy-sender, {case}: must be rejected, but read as {outcome:?}: {line:?}")
+            }
+            Err(reason) => assert!(
+                reason.contains(phrase),
+                "busy-sender, {case}: must be rejected because {phrase:?}, but the reason \
+                 was {reason:?}: {line:?}"
+            ),
+        }
     }
 
     let alarm_accepted = [
@@ -55579,7 +55862,7 @@ fn busy_sender_verdict_accepts_linux_outcomes_and_rejects_violations() {
         ),
     ];
     for (case, line, phrase) in &busy_rejected {
-        match busy_sender_verdict(line) {
+        match busy_sender_verdict(line, SleepRemainder::RelativeRem) {
             Ok(outcome) => {
                 panic!("busy-sender, {case}: must be rejected, but read as {outcome:?}: {line:?}")
             }
@@ -55681,12 +55964,25 @@ fn busy_sender_verdict_accepts_linux_outcomes_and_rejects_violations() {
 /// while the sleep runs. A recording ends the sleep on the host clock, at a
 /// later scheduler pass; an open answered that nothing else can run waits in
 /// the kernel while it holds the turn, so no such pass comes and the run
-/// hangs. A recording of this shape hung before. The run is bounded by
+/// hangs. A recording of this shape hung before.
+///
+/// Ignored, and the cause is now named: the open never polls under record
+/// or replay at all. Both gates on the polling open require
+/// `!recordreplay_modes` (`handle_openat`'s FIFO lookup and
+/// `note_guest_made_fifo`, which records that a guest made the FIFO), so a
+/// recording injects the blocking open as the guest asked it, in the kernel
+/// while it holds the turn. The scheduler case
+/// `a_fifo_open_beside_a_host_clock_sleep_keeps_polling` proves only that a
+/// poll, once filed, keeps polling beside a live host wait; no guest open
+/// files one in these modes. Bringing the case back means running the
+/// polling open under record and replay -- its nonblocking tries, its
+/// peer scan of host descriptors and its recorded open event -- which is
+/// separate work from the sleep's completion rule. The run is bounded by
 /// `timeout`, so a hang fails this test by name instead of wedging the run;
 /// the bound is generous, since the guest needs about 1 s of host time per
 /// run and the verification runs it twice.
 #[test]
-#[ignore = "a recording of a blocking FIFO open beside a host-clock sleep hangs; the same recording hung before the host-clock change too, and the cause is not yet found; https://github.com/facebookexperimental/hermit/issues/602"]
+#[ignore = "the polling FIFO open is gated off under record and replay, so a recording injects the blocking open in the kernel while it holds the turn and hangs; https://github.com/facebookexperimental/hermit/issues/602"]
 fn record_completes_a_fifo_open_beside_a_host_clock_sleep() {
     let _guard = hermit_run_guard();
     let guest = record_timed_waits_guest();
@@ -62940,7 +63236,7 @@ fn the_4505_signal_guests_get_past_their_handlers_under_record() {
     };
     let mut metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
-    assert_eq!(metadata["version"], 0x1bc, "RECORD_VERSION moved");
+    assert_eq!(metadata["version"], 0x1bd, "RECORD_VERSION moved");
     metadata["version"] = serde_json::json!(0x17f);
     // Drop the current recorder's CPU profile fields, so the era check does not fire first.
     if let Some(document) = metadata.as_object_mut() {
@@ -75527,7 +75823,7 @@ fn copy_recording(from: &Path, to: &Path) {
 /// A genuine recording made at the current RECORD_VERSION replays bit
 /// for bit. The fixture under tests/fixtures/recordings is the same
 /// static leak-reporting CPUID probe as the pre-split fixture, recorded
-/// from a neutral container root at 0x1bc (see its README), on the psABI
+/// from a neutral container root at 0x1bd (see its README), on the psABI
 /// x86-64-v2 table it binds by digest. Its guest prints a FIXED line
 /// for each of the seven bits that table hides and exits 1, so a replay
 /// on another table, or one that loses or reorders a recorded event,
@@ -75537,7 +75833,7 @@ fn copy_recording(from: &Path, to: &Path) {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn a_genuine_current_version_recording_replays_bit_for_bit() {
-    const ID: &str = "399b739532674821b8ca26dedb39ce89";
+    const ID: &str = "1f300d73334a4be093482789696778f5";
     let recordings = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recordings");
     let expected =
         fs::read_to_string(recordings.join(format!("{ID}-expected-stdout.txt"))).unwrap();
@@ -75651,6 +75947,37 @@ fn a_genuine_0x1bb_recording_is_refused_by_its_version() {
     );
 }
 
+/// A genuine 0x1bc recording is refused by its version before any
+/// guest runs. That recording is real and stays checked in exactly as
+/// it was made, but a host-clock sleep a signal reached was completed
+/// by its virtual twin there: a relative sleep whose sibling carried
+/// virtual time past the twin holds no clock read for its requested
+/// remainder, so this replayer would consume the next thread event
+/// for that read and desynchronize. The refusal names the recording's
+/// version, 444. A fresh current-version recording of the same guest
+/// replaces this fixture as the replay control; nothing here relabels it.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_genuine_0x1bc_recording_is_refused_by_its_version() {
+    const ID: &str = "399b739532674821b8ca26dedb39ce89";
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/recordings")
+        .join(ID);
+    let run = UnpinnedRun::new();
+    copy_recording(&fixture, &run.data().join(ID));
+    let (status, stdout, stderr) = run.run(&["--log=debug", "replay", "--autopilot", ID], &[]);
+    assert_eq!(
+        status,
+        Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT),
+        "{stderr}"
+    );
+    assert_eq!(stdout, "", "no guest may run:\n{stderr}");
+    assert!(
+        stderr.contains("Version mismatch, recording version RecordVersion(444), replayer version"),
+        "the 0x1bc recording must be refused by its version:\n{stderr}"
+    );
+}
+
 /// A genuine pre-split (0x1a0) recording of a CPUID-dependent guest
 /// is refused by its version before any guest runs. It replayed bit
 /// for bit on the legacy table while the 0x1a1 replayer kept a
@@ -75707,7 +76034,7 @@ fn a_genuine_pre_psabi_recording_is_refused_by_its_version() {
     let metadata_path = edited.data().join(ID).join("metadata.json");
     let mut metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
-    metadata["version"] = 0x1bc.into();
+    metadata["version"] = 0x1bd.into();
     fs::write(&metadata_path, serde_json::to_string(&metadata).unwrap()).unwrap();
     // A current-version recording has an expiry log: the writer's header
     // alone, as a run with no host-clock expiry writes it.
@@ -75733,7 +76060,7 @@ const PRE_PSABI_RECORDING: &str = "7a1b8833fde348c785270b61161d3a17";
 
 /// A current recording of the guest the pre-split fixture ran, under
 /// tests/fixtures/recordings.
-const CURRENT_CPUID_RECORDING: &str = "399b739532674821b8ca26dedb39ce89";
+const CURRENT_CPUID_RECORDING: &str = "1f300d73334a4be093482789696778f5";
 
 /// A current recording of the CPUID probe the pre-split fixture ran,
 /// recorded separately by a current build on the psABI x86-64-v2
@@ -76057,6 +76384,7 @@ fn the_checked_in_pre_psabi_recording_carries_no_host_environment() {
         "5bbf9196adcb434f91a6a9f27e50d8a7",
         "64209a07d9d04c1985f2eaa3bdfe9ec4",
         "399b739532674821b8ca26dedb39ce89",
+        "1f300d73334a4be093482789696778f5",
     ] {
         let metadata: serde_json::Value =
             serde_json::from_slice(&fs::read(root.join(id).join("metadata.json")).unwrap())
@@ -76453,11 +76781,12 @@ fn the_checked_in_recordings_made_from_a_neutral_root_name_no_host_storage() {
     }
     // The neutral-root recordings are required, not merely scanned if
     // present: the genuine 0x1ba and 0x1bb refusals and the current
-    // 0x1bc one, each by name.
+    // 0x1bc and 0x1bd ones, each by name.
     for id in [
         "5bbf9196adcb434f91a6a9f27e50d8a7",
         "64209a07d9d04c1985f2eaa3bdfe9ec4",
         "399b739532674821b8ca26dedb39ce89",
+        "1f300d73334a4be093482789696778f5",
     ] {
         assert!(root.join(id).is_dir(), "missing neutral recording {id}");
         assert!(
@@ -76465,7 +76794,7 @@ fn the_checked_in_recordings_made_from_a_neutral_root_name_no_host_storage() {
             "neutral recording {id} must not be exempt"
         );
     }
-    assert_eq!(scanned, 3, "exactly the three neutral recordings");
+    assert_eq!(scanned, 4, "exactly the four neutral recordings");
     assert!(
         findings.is_empty(),
         "host storage in a checked-in recording's mount table:\n{}",

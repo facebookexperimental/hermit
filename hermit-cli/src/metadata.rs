@@ -1169,7 +1169,20 @@ impl RecordVersion {
 // and the widened open, so the version can't stay: reusing 0x1bb
 // would meet those bytes instead of naming them, and the exact-match
 // gate now refuses the genuine 0x1bb recording by its version.
-pub(crate) const RECORD_VERSION: RecordVersion = RecordVersion(0x1bc);
+// 0x1bc -> 0x1bd: a host-clock sleep a signal reached is completed by
+// the host clock alone, where the virtual comparison used to run first
+// and return 0 whenever a computing sibling had carried virtual time
+// past the sleep's twin. A fixed recording of that case gains the
+// recorded `clock_gettime` the old code never reached, at the point
+// where a relative sleep reads its requested remainder, so a 0x1bc
+// stream replayed here would consume the next thread event for that
+// read and desynchronize. A null `rem` and an absolute sleep take no
+// read, but replay recomputes EINTR where the recording's schedule was
+// built on 0, and a signal pending before a host sleep parked now
+// takes the recorded read that tells a past deadline from a signal
+// that beat it. The exact-match gate refuses the older recording by
+// its version instead.
+pub(crate) const RECORD_VERSION: RecordVersion = RecordVersion(0x1bd);
 
 /// The last recording version whose `x86-64-v2` (named or absent)
 /// means the pre-psABI legacy table.
@@ -1198,7 +1211,7 @@ pub(crate) const LAST_PRE_PSABI_RECORD_VERSION: RecordVersion = RecordVersion(0x
 /// the version exists to prevent.
 ///
 /// RAISE THIS IN THE SAME COMMIT THAT RAISES RECORD_VERSION.
-const HIGHEST_SHIPPED_RECORD_VERSION: u32 = 0x1bc;
+const HIGHEST_SHIPPED_RECORD_VERSION: u32 = 0x1bd;
 
 const _: () = assert!(
     RECORD_VERSION.0 >= HIGHEST_SHIPPED_RECORD_VERSION,
@@ -1983,6 +1996,18 @@ mod tests {
         assert!(!RECORD_VERSION.compatible_with(&RecordVersion(0x139)));
         assert!(!RECORD_VERSION.compatible_with(&RecordVersion(0x138)));
         assert!(!RECORD_VERSION.compatible_with(&RecordVersion(0x135)));
+    }
+
+    #[test]
+    fn pre_host_clock_sleep_completion_recordings_are_refused_by_the_version_gate() {
+        // A 0x1bc recording of a host-clock sleep whose computing sibling
+        // carried virtual time past its twin holds no clock read for the
+        // requested remainder, because the virtual comparison returned 0
+        // before reaching it: this replayer would consume the next thread
+        // event for that read. The gate refuses it by its version, as the
+        // held-sleep-signal epoch above does.
+        assert!(!RECORD_VERSION.compatible_with(&RecordVersion(0x1bc)));
+        assert!(RECORD_VERSION.compatible_with(&RECORD_VERSION));
     }
 
     #[test]

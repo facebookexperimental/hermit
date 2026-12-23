@@ -30,6 +30,10 @@ use detcore_model::config::SleepRegistration;
 /// whose sleepers' signal state the scheduler does not read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnreadableSleeperSignalState {
+    /// `--sleep-registration=when-chosen` under record or replay with real
+    /// time, where step2b files every queued host-clock sleep before it
+    /// reads the clock.
+    when_chosen_host_clock: bool,
     /// What asked for the first pass: the option, or the replayed record.
     source: FirstPassSource,
     /// Why the scheduler reads no sleeper's signal state in this run.
@@ -56,6 +60,18 @@ enum FirstPassSource {
 
 impl std::fmt::Display for UnreadableSleeperSignalState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.when_chosen_host_clock {
+            return write!(
+                f,
+                "when_chosen_host_clock_sleep: --sleep-registration=when-chosen cannot hold \
+                 under hermit record or replay with real time, chaos included, because the \
+                 scheduler files every queued host-clock sleep before it reads the clock so a \
+                 due timer or child-exit SIGCHLD cannot overtake a sleep the pass cannot see; \
+                 the host deadline, not the draw, decides when a real sleep ends, and a \
+                 recording must state what it did; leave the option unset; the guest has not \
+                 started"
+            );
+        }
         let (source, remedy) = match &self.source {
             FirstPassSource::Option => (
                 "--sleep-registration=first-pass".to_owned(),
@@ -90,11 +106,24 @@ impl std::error::Error for UnreadableSleeperSignalState {}
 /// signal state the scheduler does not read, judged on the final
 /// configuration the backend is about to run. The default never asks for the
 /// first pass there (`Config::queued_sleeps_registered_at_first_pass`), and
-/// `hermit record`/`replay` never register at it, so neither is refused. This
-/// check never rewrites the configuration.
+/// `hermit record`/`replay` never register virtual sleeps at it. With real
+/// time they file every queued host-clock sleep before step2b reads the
+/// clock, chaos included, so an explicit `when-chosen` there is refused by
+/// name rather than stored in a recording that didn't follow it. This check
+/// never rewrites the configuration.
 pub fn refuse_unreadable_first_pass_launch(
     config: &Config,
 ) -> Result<(), UnreadableSleeperSignalState> {
+    if config.recordreplay_modes
+        && !config.virtualize_time
+        && config.sleep_registration == Some(SleepRegistration::WhenChosen)
+    {
+        return Err(UnreadableSleeperSignalState {
+            when_chosen_host_clock: true,
+            source: FirstPassSource::Option,
+            unread: Unread::Backend,
+        });
+    }
     if config.reads_sleeper_signal_state()
         || !detcore::preemptions::requests_first_pass_sleep_registration(config)
     {
@@ -121,7 +150,11 @@ pub fn refuse_unreadable_first_pass_launch(
     } else {
         Unread::Unsequentialized
     };
-    Err(UnreadableSleeperSignalState { source, unread })
+    Err(UnreadableSleeperSignalState {
+        when_chosen_host_clock: false,
+        source,
+        unread,
+    })
 }
 
 #[cfg(test)]
@@ -227,6 +260,40 @@ mod tests {
             refusal.contains("; under --no-sequentialize-threads it does not, so"),
             "{refusal}"
         );
+    }
+
+    /// An explicit `when-chosen` is refused under record and replay with
+    /// real time, chaos included, and admitted with virtual time or unset.
+    #[test]
+    fn an_explicit_when_chosen_is_refused_on_the_host_clock() {
+        for chaos in [false, true] {
+            let config = Config {
+                recordreplay_modes: true,
+                virtualize_time: false,
+                chaos,
+                ..prepared(Backend::Ptrace, Some(SleepRegistration::WhenChosen))
+            };
+            let refusal = refuse_unreadable_first_pass_launch(&config)
+                .expect_err("when-chosen on the host clock")
+                .to_string();
+            assert!(
+                refusal.starts_with("when_chosen_host_clock_sleep:"),
+                "{refusal}"
+            );
+            assert!(refusal.contains("chaos included"), "{refusal}");
+            for config in [
+                Config {
+                    virtualize_time: true,
+                    ..config.clone()
+                },
+                Config {
+                    sleep_registration: None,
+                    ..config
+                },
+            ] {
+                assert_eq!(refuse_unreadable_first_pass_launch(&config), Ok(()));
+            }
+        }
     }
 
     /// A replay that leaves the option unset takes its record's rule, so a

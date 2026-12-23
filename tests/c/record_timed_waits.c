@@ -75,6 +75,16 @@
  * - busy_sender_post_return: the same line for a send after the sleep: main
  *   sleeps 100 ms and then says so, the sibling spins until it has, then
  *   sends, and main spins until the send is done.
+ * - busy_sender_null_rem: busy_sender_usr1_sleep with a null rem, so the
+ *   line's left_us is -1.
+ * - busy_sender_absolute: busy_sender_usr1_sleep as a raw
+ *   clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME) to N plus 5 s, with rem
+ *   set to a sentinel Linux never touches for TIMER_ABSTIME.
+ * - busy_sender_expiry_first: the expiry control: an absolute
+ *   CLOCK_MONOTONIC sleep to N plus 500 ms, and a sibling that busy-works
+ *   until CLOCK_MONOTONIC is 700 ms past N, past the known deadline, then
+ *   sends. The sleep returns 0 with its sentinel rem untouched, whether the
+ *   signal lands at its exit or elsewhere.
  * - blocked_sigpipe_then_sleep: with SIGPIPE blocked, a one-byte write to a
  *   pipe whose read end is closed fails with EPIPE and leaves SIGPIPE
  *   pending, which sigpending shows; then a 200 ms nanosleep with that copy
@@ -129,7 +139,8 @@
  * Their lines, one per section, with every time in whole microseconds after
  * N, main's CLOCK_MONOTONIC read just before the sleep (rounded down), and
  * L, the time left in rem in whole microseconds (rounded up, so that any
- * time left shows):
+ * time left shows; -1 for a null rem, and the sentinel's value for an
+ * absolute sleep):
  *   busy-sender ret=R errno=E left_us=L where=W sleep_us=D sent_before_us=X0
  *     sent_after_us=X1 return_us=T handler_us=S
  *   alarm-sleep ret=R errno=E left_us=L where=W sleep_us=D alarm_armed_us=A0
@@ -777,20 +788,33 @@ static void catch_landing_signal(int signal) {
 extern char after_sleep_syscall[];
 
 /*
- * nanosleep as a raw system call, with the global label after_sleep_syscall
+ * A sleep as a raw system call, with the global label after_sleep_syscall
  * on the instruction right after it. Returns the kernel's result: 0, or a
- * negated errno. Never inlined, so that the label is defined once.
+ * negated errno. Never inlined, so that the label is defined once, and one
+ * function for both calls, so that nanosleep and clock_nanosleep share it.
  */
-static __attribute__((noinline)) long raw_nanosleep(const struct timespec* request,
-                                                    struct timespec* left) {
+static __attribute__((noinline)) long raw_sleep(long sysno, long a1, long a2, long a3,
+                                                long a4) {
   long ret;
-  register long rdi __asm__("rdi") = (long)request;
-  register long rsi __asm__("rsi") = (long)left;
+  register long rdi __asm__("rdi") = a1;
+  register long rsi __asm__("rsi") = a2;
+  register long rdx __asm__("rdx") = a3;
+  register long r10 __asm__("r10") = a4;
   __asm__ volatile("syscall\n\t.globl after_sleep_syscall\nafter_sleep_syscall:\n\t"
                    : "=a"(ret)
-                   : "0"((long)SYS_nanosleep), "r"(rdi), "r"(rsi)
+                   : "0"(sysno), "r"(rdi), "r"(rsi), "r"(rdx), "r"(r10)
                    : "rcx", "r11", "memory");
   return ret;
+}
+
+static long raw_nanosleep(const struct timespec* request, struct timespec* left) {
+  return raw_sleep(SYS_nanosleep, (long)request, (long)left, 0, 0);
+}
+
+static long raw_clock_nanosleep_absolute(const struct timespec* request,
+                                         struct timespec* left) {
+  return raw_sleep(SYS_clock_nanosleep, CLOCK_MONOTONIC, TIMER_ABSTIME, (long)request,
+                   (long)left);
 }
 
 /* Where the caught signal landed relative to the raw nanosleep that returned `raw`. */
@@ -852,18 +876,34 @@ static long long landing_micros(long long origin_ns) {
  *
  * busy_sender_pre_entry and busy_sender_post_return print the same line for
  * a send before the sleep and after it. They check the classification: the
- * test requires each to read as delivered outside the sleep.
+ * test requires each to read as delivered outside the sleep. The null-rem
+ * and absolute variants ask the same computing sibling of a sleep whose
+ * answer no remainder can rescue, and expiry_first sends only once the
+ * known absolute deadline is past, so a fix that turned expiry into EINTR
+ * would show there.
  */
 #define BUSY_SENDER_ITERATIONS 600000000LL
 #define BUSY_SENDER_SLEEP_MS 5000
 #define BUSY_PRE_ENTRY_SLEEP_MS 1000
 #define BUSY_PRE_ENTRY_SETTLE_MS 10
 #define BUSY_POST_RETURN_SLEEP_MS 100
+#define BUSY_EXPIRY_SLEEP_MS 500
+#define BUSY_EXPIRY_SEND_MS 700
+/* The absolute sections' rem sentinel; ABSOLUTE_REM_SENTINEL_US in cli.rs. */
+#define BUSY_ABSOLUTE_REM_SEC 7
+#define BUSY_ABSOLUTE_REM_NSEC 123456789
 
 enum busy_sender_case {
   BUSY_SENDER_DURING,
   BUSY_SENDER_PRE_ENTRY,
   BUSY_SENDER_POST_RETURN,
+  BUSY_SENDER_EXPIRY_FIRST,
+};
+
+enum busy_sleep_kind {
+  BUSY_RELATIVE_REM,
+  BUSY_NULL_REM,
+  BUSY_ABSOLUTE,
 };
 
 static enum busy_sender_case busy_sender_case;
@@ -874,6 +914,7 @@ static int busy_sender_sent = 0;
 static long long busy_sender_sent_before_ns = 0;
 static long long busy_sender_sent_after_ns = 0;
 static volatile uint64_t busy_sender_sink = 1;
+static long long busy_sender_origin_ns = 0;
 
 static void* busy_sender(void* arg) {
   (void)arg;
@@ -889,6 +930,8 @@ static void* busy_sender(void* arg) {
   } else if (busy_sender_case == BUSY_SENDER_POST_RETURN) {
     while (!__atomic_load_n(&busy_sender_returned, __ATOMIC_SEQ_CST)) {
     }
+  } else if (busy_sender_case == BUSY_SENDER_EXPIRY_FIRST) {
+    busy_until(busy_sender_origin_ns, BUSY_EXPIRY_SEND_MS);
   }
   long long before = now_ns();
   pthread_kill(busy_sender_target, SIGUSR1);
@@ -904,7 +947,8 @@ static void wait_for_busy_send(void) {
   }
 }
 
-static void run_busy_sender_case(enum busy_sender_case which, long sleep_ms) {
+static void run_busy_sender_case(enum busy_sender_case which, long sleep_ms,
+                                 enum busy_sleep_kind kind) {
   catch_landing_signal(SIGUSR1);
   busy_sender_case = which;
   busy_sender_target = pthread_self();
@@ -917,8 +961,16 @@ static void run_busy_sender_case(enum busy_sender_case which, long sleep_ms) {
     exit(1);
   }
   struct timespec request = duration(sleep_ms);
-  struct timespec left = {0, 0};
+  struct timespec left = kind == BUSY_ABSOLUTE
+      ? (struct timespec){BUSY_ABSOLUTE_REM_SEC, BUSY_ABSOLUTE_REM_NSEC}
+      : (struct timespec){0, 0};
   long long n = now_ns();
+  busy_sender_origin_ns = n;
+  if (kind == BUSY_ABSOLUTE) {
+    long long deadline = n + sleep_ms * 1000000LL;
+    request.tv_sec = deadline / 1000000000LL;
+    request.tv_nsec = deadline % 1000000000LL;
+  }
   __atomic_store_n(&busy_sender_ready, 1, __ATOMIC_SEQ_CST);
   if (which == BUSY_SENDER_PRE_ENTRY) {
     wait_for_busy_send();
@@ -926,7 +978,9 @@ static void run_busy_sender_case(enum busy_sender_case which, long sleep_ms) {
     while (now_ns() - seen < BUSY_PRE_ENTRY_SETTLE_MS * 1000000LL) {
     }
   }
-  long raw = raw_nanosleep(&request, &left);
+  long raw = kind == BUSY_ABSOLUTE ? raw_clock_nanosleep_absolute(&request, &left)
+             : kind == BUSY_NULL_REM ? raw_nanosleep(&request, NULL)
+                                     : raw_nanosleep(&request, &left);
   long long t = now_ns();
   if (which == BUSY_SENDER_POST_RETURN) {
     __atomic_store_n(&busy_sender_returned, 1, __ATOMIC_SEQ_CST);
@@ -937,7 +991,8 @@ static void run_busy_sender_case(enum busy_sender_case which, long sleep_ms) {
   getppid();
   printf("busy-sender ret=%d errno=%ld left_us=%lld where=%s sleep_us=%lld sent_before_us=%lld "
          "sent_after_us=%lld return_us=%lld handler_us=%lld\n",
-         raw < 0 ? -1 : (int)raw, raw < 0 ? -raw : 0L, micros_ceil(timespec_ns(left)),
+         raw < 0 ? -1 : (int)raw, raw < 0 ? -raw : 0L,
+         kind == BUSY_NULL_REM ? -1 : micros_ceil(timespec_ns(left)),
          sleep_landing(raw), sleep_ms * 1000LL,
          micros_floor(n, __atomic_load_n(&busy_sender_sent_before_ns, __ATOMIC_SEQ_CST)),
          micros_floor(n, __atomic_load_n(&busy_sender_sent_after_ns, __ATOMIC_SEQ_CST)),
@@ -945,15 +1000,27 @@ static void run_busy_sender_case(enum busy_sender_case which, long sleep_ms) {
 }
 
 static void busy_sender_usr1_sleep_section(void) {
-  run_busy_sender_case(BUSY_SENDER_DURING, BUSY_SENDER_SLEEP_MS);
+  run_busy_sender_case(BUSY_SENDER_DURING, BUSY_SENDER_SLEEP_MS, BUSY_RELATIVE_REM);
+}
+
+static void busy_sender_null_rem_section(void) {
+  run_busy_sender_case(BUSY_SENDER_DURING, BUSY_SENDER_SLEEP_MS, BUSY_NULL_REM);
+}
+
+static void busy_sender_absolute_section(void) {
+  run_busy_sender_case(BUSY_SENDER_DURING, BUSY_SENDER_SLEEP_MS, BUSY_ABSOLUTE);
+}
+
+static void busy_sender_expiry_first_section(void) {
+  run_busy_sender_case(BUSY_SENDER_EXPIRY_FIRST, BUSY_EXPIRY_SLEEP_MS, BUSY_ABSOLUTE);
 }
 
 static void busy_sender_pre_entry_section(void) {
-  run_busy_sender_case(BUSY_SENDER_PRE_ENTRY, BUSY_PRE_ENTRY_SLEEP_MS);
+  run_busy_sender_case(BUSY_SENDER_PRE_ENTRY, BUSY_PRE_ENTRY_SLEEP_MS, BUSY_RELATIVE_REM);
 }
 
 static void busy_sender_post_return_section(void) {
-  run_busy_sender_case(BUSY_SENDER_POST_RETURN, BUSY_POST_RETURN_SLEEP_MS);
+  run_busy_sender_case(BUSY_SENDER_POST_RETURN, BUSY_POST_RETURN_SLEEP_MS, BUSY_RELATIVE_REM);
 }
 #else
 /* The sections that read the x86_64 register context refuse by name elsewhere. */
@@ -972,6 +1039,18 @@ static void busy_sender_pre_entry_section(void) {
 
 static void busy_sender_post_return_section(void) {
   unsupported_architecture("busy_sender_post_return");
+}
+
+static void busy_sender_null_rem_section(void) {
+  unsupported_architecture("busy_sender_null_rem");
+}
+
+static void busy_sender_absolute_section(void) {
+  unsupported_architecture("busy_sender_absolute");
+}
+
+static void busy_sender_expiry_first_section(void) {
+  unsupported_architecture("busy_sender_expiry_first");
 }
 #endif
 
@@ -1250,6 +1329,12 @@ int main(int argc, char** argv) {
       busy_sender_pre_entry_section();
     } else if (strcmp(section, "busy_sender_post_return") == 0) {
       busy_sender_post_return_section();
+    } else if (strcmp(section, "busy_sender_null_rem") == 0) {
+      busy_sender_null_rem_section();
+    } else if (strcmp(section, "busy_sender_absolute") == 0) {
+      busy_sender_absolute_section();
+    } else if (strcmp(section, "busy_sender_expiry_first") == 0) {
+      busy_sender_expiry_first_section();
     } else if (strcmp(section, "blocked_sigpipe_then_sleep") == 0) {
       blocked_sigpipe_then_sleep_section();
     } else if (strcmp(section, "own_timer_into_sleep") == 0) {

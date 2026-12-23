@@ -1385,6 +1385,11 @@ impl<T: RunMode> Detcore<T> {
         // then, and reports the time left from there, even when Detcore's
         // pass pops the timer later (https://github.com/rrnewton/hermit/issues/4931).
         let mut interrupted_at = None;
+        // Whether the scheduler woke the sleep for the signal that ends it,
+        // rather than the signal already pending before it parked. The
+        // completion rule below reads it, because only a wake carries the
+        // scheduler's committed selection of interruption over expiry.
+        let mut woken_for_signal = false;
         loop {
             // A signal already pending ends the sleep before it parks, and one
             // still pending after a wake ends it; a wake whose signal was taken
@@ -1427,9 +1432,13 @@ impl<T: RunMode> Detcore<T> {
                     match super::signal::sleep_signal(guest, SleepCheck::AfterWake(signals), false)
                         .await?
                     {
-                        SleepSignal::Pending | SleepSignal::Held => break,
+                        SleepSignal::Pending | SleepSignal::Held => {
+                            woken_for_signal = true;
+                            break;
+                        }
                         SleepSignal::Claimed => {
                             claimed = true;
+                            woken_for_signal = true;
                             break;
                         }
                         SleepSignal::None => trace!(
@@ -1442,50 +1451,71 @@ impl<T: RunMode> Detcore<T> {
         }
         let now = thread_observe_time(guest).await;
         let interrupted = interrupted_at.map_or(now, |due| due.min(now));
-        // Linux's `do_nanosleep` returns 0 when no time remains at the
-        // wake, even with a signal pending (it is then delivered as the
-        // call returns): an interrupted sleep never reports EINTR with
-        // no time left. That covers a wake for a signal with no recorded
-        // due time whose remaining time would otherwise be read from a
-        // clock already past the deadline.
-        if sleep_completed_by_deadline(target_time, interrupted) {
-            return Ok(0);
-        }
-        // Under `hermit record` with real time, the remainder comes from
-        // a recorded clock read against the host deadline, not the
-        // virtual clock -- but only when the sleep asked for its
-        // remainder at all: a relative sleep with a non-null `rem`. An
-        // absolute sleep, or a relative one with a null `rem`, takes no
-        // read and returns EINTR below.
+        // The one completion rule for a sleep a signal reached. Linux's
+        // `do_nanosleep` returns 0 when no time remains, even with a signal
+        // pending (it is then delivered as the call returns), and never
+        // reports EINTR with no time left; which clock says whether time
+        // remains is the clock the sleep ran on, never a mixture.
+        //
+        // - A sleep on virtual time is over once the interruption reached
+        //   its deadline, and its remainder counts from the interruption.
+        // - A sleep on the host clock was selected by the scheduler, not by
+        //   its virtual twin: a committed host expiry answers `Normal`
+        //   above, and a wake that names a signal was committed while
+        //   the host wait was still live (`Scheduler::sleep_is_over`, at
+        //   the cross-task drain and at the scheduler's own sends), so a
+        //   woken sleep is interrupted whatever virtual time says. A
+        //   computing sibling carries virtual time past the twin long
+        //   before the host deadline, and judging the wake by the twin
+        //   returned 0 seconds early, with a requested `rem` untouched.
+        //   Its remainder therefore comes only from a recorded host read
+        //   against the host deadline, whose running out completes the
+        //   sleep at the copyout, as Linux's does. A woken absolute sleep,
+        //   or one with a null `rem`, asked for no remainder and needs no
+        //   read: the committed interruption is the whole decision.
+        // - A signal already pending before the sleep parked carries no
+        //   committed selection, because no wait stands filed for the
+        //   scheduler to expire or wake. A host sleep in that state takes
+        //   the recorded read even when it asked for no remainder, since
+        //   only the host clock can tell a deadline already past (a past
+        //   absolute target, above all) from a signal that beat it.
+        //
+        // `remaining` is `None` exactly where no clock was consulted: the
+        // woken host sleep above, which falls through to its interruption
+        // code below.
+        let host_deadline = self
+            .timed_waits_on_host_clock()
+            .then_some(request.host_deadline)
+            .flatten();
         let remainder_requested = call.flags() & libc::TIMER_ABSTIME == 0 && call.rem().is_some();
-        let host_remaining = match (
-            self.timed_waits_on_host_clock(),
-            request.host_deadline,
-            remainder_requested,
-        ) {
-            (true, Some(host_deadline), true) => {
-                Some(host_deadline.saturating_sub(self.recorded_host_monotonic_ns(guest).await?))
+        let remaining = match host_deadline {
+            Some(host_deadline) if remainder_requested || !woken_for_signal => {
+                Some(Duration::from_nanos(host_deadline.saturating_sub(
+                    self.recorded_host_monotonic_ns(guest).await?,
+                )))
             }
-            _ => None,
+            Some(_) => None,
+            None => {
+                if sleep_completed_by_deadline(target_time, interrupted) {
+                    return Ok(0);
+                }
+                Some(remaining_sleep_duration(target_time, interrupted))
+            }
         };
-        let delta = match host_remaining {
-            Some(remaining) => Duration::from_nanos(remaining),
-            None => remaining_sleep_duration(target_time, interrupted),
-        };
-        if delta.is_zero() {
+        if remaining == Some(Duration::ZERO) {
             return Ok(0);
         }
         // Linux never touches remain for TIMER_ABSTIME, even when
-        // a caught signal interrupts the absolute sleep. Under the host
-        // clock it also leaves remain alone when the remainder below
-        // completes the sleep (`do_nanosleep` writes only with EINTR).
+        // a caught signal interrupts the absolute sleep. It also leaves
+        // remain alone when the remainder completes the sleep, which the
+        // zero rule above has already returned (`do_nanosleep` writes only
+        // with EINTR).
         let addr2 = if call.flags() & libc::TIMER_ABSTIME == 0 {
             call.rem()
         } else {
             None
-        }
-        .filter(|_| host_remaining.is_none_or(|remaining| remaining > 0));
-        if let Some(addr2) = addr2 {
+        };
+        if let (Some(addr2), Some(delta)) = (addr2, remaining) {
             info!(
                 "[interrupted] sleep till (until {}), woke up {:?} early, writing into nanosleep rem argument.",
                 target_time, delta
@@ -1520,13 +1550,6 @@ impl<T: RunMode> Detcore<T> {
             )
             .await;
             return result;
-        }
-        // `do_nanosleep`'s rule: a remainder that is not positive
-        // completes with 0, never EINTR with a zero remainder. Absolute
-        // sleeps and null `rem` took no read above, so they fall through
-        // to EINTR whatever the time.
-        if host_remaining.is_some() && delta.is_zero() {
-            return Ok(0);
         }
         Err(reverie::Error::Errno(Errno::EINTR))
     }
