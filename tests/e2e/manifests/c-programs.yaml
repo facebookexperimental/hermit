@@ -2850,6 +2850,12 @@ test:
           in-guest-trap: Record/replay is unsupported by in-guest LiteInst, which in-guest-trap runs with syscall site patching off
       chaos:
         ci: true
+        timeout_seconds:
+          ptrace: 368
+        cpu_timeout_seconds:
+          ptrace: 46
+        slow_reason:
+          ptrace: "The ordinary 22 CPU s was never derived for this cell (ceil(1.5 x 14.298) from one dd-partial-transfers sample; ci/manifest-plan/src/timeouts.rs CHAOS_2026_12_23_TIMEOUT_CALIBRATIONS carries the chain). A chaos cell is 32 seeds times two strict runs plus a comparison, so its cost is Hermit startups and CPU time itself inflates with concurrent invocations: exactly 16 copies of order-violation at once put every copy at 22.699-24.060 CPU s against 15.350 median at 8. Measured 2026-12-23 on the host named in docs/TESTING_ENVIRONMENTS.md (Named measurement hosts), optimized Buck bundle: 11.688 CPU s stock with its five siblings, and 12.701/12.054/13.596 alone at a 4x multiplier. This cell wasn't selected until 2026-09-15, on diversity evidence with no CPU figure. 46 is the bound shared by all six chaos cells; wall is the 8x backstop."
         # Three producers each write twelve records in fixed per-producer order to one
         # pipe, so stdout can expose 36! / (12!^3) = 3384731762521200 classes. The
         # mechanically selected prefix 0..31 produced 32 classes under strict INFO
@@ -12209,6 +12215,12 @@ test:
           in-guest-trap: Record/replay is unsupported by in-guest LiteInst, which in-guest-trap runs with syscall site patching off
       chaos:
         ci: true
+        timeout_seconds:
+          ptrace: 368
+        cpu_timeout_seconds:
+          ptrace: 46
+        slow_reason:
+          ptrace: "The ordinary 22 CPU s was never derived for this cell (ceil(1.5 x 14.298) from one dd-partial-transfers sample; ci/manifest-plan/src/timeouts.rs CHAOS_2026_12_23_TIMEOUT_CALIBRATIONS carries the chain). A chaos cell is 32 seeds times two strict runs plus a comparison, so its cost is Hermit startups and CPU time itself inflates with concurrent invocations: exactly 16 copies of order-violation at once put every copy at 22.699-24.060 CPU s against 15.350 median at 8. Measured 2026-12-23 on the host named in docs/TESTING_ENVIRONMENTS.md (Named measurement hosts), optimized Buck bundle: 10.667 CPU s stock with its five siblings, and 11.917/11.632/13.381 alone at a 4x multiplier. 46 is the bound shared by all six chaos cells, whose typical costs sit within a few CPU-seconds of each other; wall is the 8x backstop."
         # Four workers each record their unique ID once while holding the same mutex,
         # so the observable condvar completion order has exactly 4! = 24 classes. The
         # mechanically selected prefix 0..31 produced 14 classes with normalized

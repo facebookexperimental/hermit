@@ -33323,29 +33323,64 @@ fn branch_free_race_offset_args<'a>(seed: &'a str, extra: &[&'a str]) -> Vec<&'a
 /// seed and option loses nothing, its schedule replay prints the same line
 /// with no desync, and analyze decides that no run matches the target.
 ///
-/// Seed 1 is fixed rather than searched: in the pinned root's own
-/// guest build (GCC 15.3, PIE, Nix glibc) at 30,000 iterations it
-/// loses 30,000 of 60,000 increments on 5 of 5 attempts, while the
-/// host-built guest loses under different seeds entirely; the case
-/// therefore stays on a genuinely racy schedule in the environment
-/// that runs it, without runtime seed probes. With fixed seed 4 at 30,000
-/// iterations the case used 33.03, 28.06 and 28.39 CPU seconds in its
-/// cgroup in the validation profile at this head (the d005dfbdc512
-/// sample of 36.780064 CPU seconds was the earlier seeds 1-8 search
-/// variant, which did more work), so its exact PMU-node cap is 52 CPU
-/// seconds (base 13 under the node's CPU multiplier of 4; above
-/// ceil(1.5 * 33.03) = 50), not the node's ordinary 88-second cap.
+/// The seed comes from a bounded screen rather than a pin, because which
+/// seed loses is a property of the guest stream and the guest is compiled
+/// with the host's `cc` at test time. Seed 1 lost 30,000 of 60,000
+/// increments on 5 of 5 attempts in the pinned root's build (GCC 15.3,
+/// PIE, Nix glibc), and the comment that pinned it already noted that the
+/// host-built guest loses under different seeds entirely; a Buck sweep on
+/// a host with GCC 11.5 and glibc 2.34 then failed the case in 1.2 seconds
+/// because seed 1 lost nothing there. The screen behind the range, run
+/// with that host's `cc` at 30,000 iterations on 2026-12-23: 8 of seeds
+/// 1-32 lost updates with `--chaos-instruction-offset=8` (first seed 4,
+/// losses of 1,295 to 30,000), 0 of 32 lost anything without the offset,
+/// and the fixed control lost nothing at seeds 1-8. Seeds are
+/// deterministic per guest build, so a miss is a statement about a
+/// toolchain rather than a run: at the measured 8/32 rate, seeds 1-12
+/// miss for roughly 3% of fresh toolchains under the obvious independence
+/// model, which isn't proof of breakage on its own. The panic names the
+/// whole screen so that judgment starts from data, and the same-seed run
+/// without the offset keeps the other direction honest: a race that starts
+/// firing without an instruction offset fails here instead of passing as
+/// a found seed. The sibling offset cases screen the same way, over
+/// narrower ranges.
+///
+/// Probes aren't free, and the range stops at 12 because of it. Each
+/// probe measured a median 1.264 CPU seconds through the bounded wrapper,
+/// so a first hit at seed 12 plus the control is about 16.4 CPU seconds
+/// of probes. The case at seed 4 and 30,000 iterations used 33.03, 28.06
+/// and 28.39 CPU seconds in its cgroup in the validation profile with one
+/// probe in it (the d005dfbdc512 sample of 36.780064 CPU seconds was an
+/// earlier seeds 1-8 search variant), which puts that worst screen near
+/// 48 CPU seconds against the exact PMU-node cap of 52 (base 13 under the
+/// node's CPU multiplier of 4), not the node's ordinary 88-second cap.
+/// That's tight rather than comfortable, and a toolchain whose first hit
+/// lands late may need the cap revisited from its own measurement.
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn an_instruction_offset_record_replays_from_its_schedule_and_analyze_verifies_its_endpoints() {
     let _guard = hermit_run_guard();
-    const SEED: u64 = 1;
     const ITERATIONS: &str = "30000";
-    assert!(
-        branch_free_race_lost_at(SEED, &["--chaos-instruction-offset=8"], 30000) > 0,
-        "fixed seed {SEED} at {ITERATIONS} iterations should lose an update"
+    let mut screened = Vec::new();
+    let seed = (1..=12)
+        .find(|seed| {
+            let lost = branch_free_race_lost_at(*seed, &["--chaos-instruction-offset=8"], 30000);
+            screened.push((*seed, lost));
+            lost > 0
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "no seed in 1..=12 lost an update with --chaos-instruction-offset=8 \
+                 at {ITERATIONS} iterations: {screened:?}"
+            )
+        });
+    assert_eq!(
+        branch_free_race_lost_at(seed, &[], 30000),
+        0,
+        "seed {seed} loses an update without the instruction offset, so the \
+         offset isn't what splits its window: {screened:?}"
     );
-    let seed_arg = format!("--sched-seed={SEED}");
+    let seed_arg = format!("--sched-seed={seed}");
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     for (guest, fixed) in [
         (branch_free_race_guest(), false),
@@ -33369,7 +33404,7 @@ fn an_instruction_offset_record_replays_from_its_schedule_and_analyze_verifies_i
 
         let recorded = run(branch_free_race_offset_args(&seed_arg, &[&record_arg]));
         let lost = parse_branch_free_race(&recorded);
-        assert_eq!(lost == 0, fixed, "{label} seed {SEED}: {recorded}");
+        assert_eq!(lost == 0, fixed, "{label} seed {seed}: {recorded}");
         let json = hermit_test::recorded_preemption_json(&record);
         // Both guests record offset decisions, so each record states the
         // offsets format; a record without one states the format below it.

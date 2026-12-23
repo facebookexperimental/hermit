@@ -494,6 +494,173 @@ pub const KVM_2026_11_27_TIMEOUT_CALIBRATIONS: [TimeoutCalibration; 1] = [Timeou
     configured_wall_seconds: 177,
 }];
 
+/// The six ptrace chaos cells a full Buck sweep stopped at the ordinary
+/// 22 CPU s on 2026-12-22, every one on its second attempt with its charge
+/// censored just over the line (22.01-22.09 CPU s). The 22 was never
+/// derived for them, which is the provenance this table replaces:
+/// `DEFAULT_TEST_CPU_TIMEOUT_SECONDS` is ceil(1.5 x 14.298), and 14.298
+/// CPU s is the single completing `data-handling/dd-partial-transfers`
+/// sample that prompted the policy (`docs/TIMEOUT_LADDER.md`). In the
+/// retained census through [`TIMEOUT_CALIBRATION_CUTOFF_UTC`] the other
+/// 487 selected cells required at most
+/// [`DEFAULT_COVERED_MAX_REQUIRED_CPU_SECONDS`] CPU s, and
+/// `c-programs/ipc-determinism` chaos wasn't selected until 2026-09-15,
+/// on diversity evidence with no CPU figure ([`IPC_DETERMINISM_CHAOS_EVIDENCE_SHA`]).
+///
+/// Measured on 2026-12-23 on the host named in
+/// `docs/TESTING_ENVIRONMENTS.md` ("Named measurement hosts"), optimized
+/// Buck bundle, through `test-harness run` as `ci/buck-e2e/cell.sh` invokes
+/// it. Stock, the six cells in one `buck2 test` all passed on attempt 1 at
+/// 9.915-11.688 CPU s. Alone at a 4x CPU multiplier, three repeats each,
+/// typical cost was 11-14 CPU s (about 0.36 CPU s per seed's verify pair;
+/// a chaos cell is 32 seeds times two strict runs plus a comparison over a
+/// tiny guest, so the guest work was never the cost), and every repeat
+/// passed with an identical diversity histogram. CPU time itself inflates
+/// with concurrent Hermit invocations, though: exactly 4, 8 and 16 copies
+/// of `determinism-stress/order-violation` at once gave medians of 14.083,
+/// 15.350 and 23.413 CPU s, with every one of the 16 between 22.699 and
+/// 24.060, and a neighbor spike took `thread-contention` alone to 33.885
+/// and then 40.593 CPU s at host load 106-112, its schedule bit-identical.
+/// Local cells declare no Buck resources, so a sweep starts every runnable
+/// local cell at once; KVM has a concurrency slot in `cell.sh` for a
+/// measured global kernel lock, and ptrace has none.
+///
+/// How 46 follows from those numbers, with one treatment of the spike.
+/// The counted arm alone gives ceil(1.5 x 24.060) = 37 by the ordinary
+/// rule, and that number is already falsified: `thread-contention`
+/// completed at 40.593 CPU s alone during a neighbor spike, so counted
+/// copies of my own aren't the worst regime these cells meet on a shared
+/// host. The spike counts, then, and the bound has to cover it. Applying
+/// 1.5x to it gives 61, past the 60 CPU-s ceiling, and it would size
+/// every run to a contention event rather than to work: the spike's excess
+/// over the cell's 12.467 CPU s quiet repeat was other tenants, with an
+/// identical schedule. 46 is the departure stated plainly — 13% over the
+/// worst case observed anywhere in the session, 1.9x the counted worst
+/// case at 16 copies, and under the ceiling. Whether it clears a full
+/// sweep on a hotter day isn't known, because sixteen copies of one cell
+/// isn't a sweep with ordinary verify cells as neighbors and the knee
+/// between 8 and 16 says inflation isn't linear. The seventh chaos cell's
+/// bound carries none of this argument: its 46 dates from a September p90
+/// of a guest that shrank fourfold in November, and it measured
+/// 14.134-14.393 CPU s here.
+///
+/// One number for six cells is the honest shape, at a price worth naming.
+/// The cost is the shared 64 Hermit startups, the guests are negligible,
+/// and the alone repeats ran cell by cell while host load decayed, so cell
+/// and time are fully confounded and per-cell bounds would encode who ran
+/// during a spike. But 46 is 3.4-3.8x the alone maximum for four of the
+/// six, and the same budget governs the cargo validate flow, which runs
+/// far fewer cells at once than a Buck sweep. It doesn't work as a tight
+/// inner cap any more: a real doubling of per-invocation cost would still
+/// pass alone. Falsifier, observable under the cap: exactly 16 copies of
+/// `order-violation` at once completing with a maximum above 37 CPU s
+/// (ceil(1.5 x the 24.060 measured here) means real per-invocation
+/// growth or a missing ptrace slot to chase, and no budget is raised
+/// again first. Alone repeats can't carry a falsifier of their own,
+/// since `thread-contention`'s alone median here was already 33.885
+/// CPU s under neighbor load.
+///
+/// What's not known: whether per-invocation cost grew since September.
+/// The census is recorded as counts only, so nothing in the source shows
+/// whether five of these six were in it; if they were, their p90 was at
+/// most 8 CPU s, against 11.4-14.4 alone now, with route, host and load
+/// all differing. That doesn't prove growth, and it doesn't prove its
+/// absence either. The concurrency arm has one batch per width, run in
+/// ascending order while background load rose, and nobody has profiled
+/// ptrace to name a lock; the tightness inside each width makes a width
+/// effect the best explanation, and the KVM comparison is an analogy.
+///
+/// The p90 fields are the nearest rank over three alone repeats, which is
+/// the maximum, not a percentile of a distribution. These five recompute
+/// exactly by the ordinary formulas and their configured bounds cover
+/// their required ones, so they join the formula-drift check like any
+/// ordinary entry. `thread-contention` sits apart below, because it's
+/// the first entry in any calibration table configured below its required
+/// bound and no existing table is precedent for that: the flip tables and
+/// `KVM_2026_11_08` stay out of the drift check over their wall formula,
+/// with every entry still configured at or above required.
+pub const CHAOS_2026_12_23_TIMEOUT_CALIBRATIONS: [TimeoutCalibration; 5] = [
+    TimeoutCalibration {
+        test: "chaos-c/lock-granularity",
+        mode: "chaos",
+        backend: "ptrace",
+        samples: 3,
+        p90_cpu_usec: 20_937_744,
+        p90_wall_millis: 46_981,
+        required_cpu_seconds: 32,
+        required_wall_seconds: 141,
+        configured_cpu_seconds: 46,
+        configured_wall_seconds: 368,
+    },
+    TimeoutCalibration {
+        test: "c-programs/ipc-determinism",
+        mode: "chaos",
+        backend: "ptrace",
+        samples: 3,
+        p90_cpu_usec: 13_596_104,
+        p90_wall_millis: 27_705,
+        required_cpu_seconds: 21,
+        required_wall_seconds: 111,
+        configured_cpu_seconds: 46,
+        configured_wall_seconds: 368,
+    },
+    TimeoutCalibration {
+        test: "c-programs/thread-sync-determinism",
+        mode: "chaos",
+        backend: "ptrace",
+        samples: 3,
+        p90_cpu_usec: 13_380_740,
+        p90_wall_millis: 32_482,
+        required_cpu_seconds: 21,
+        required_wall_seconds: 98,
+        configured_cpu_seconds: 46,
+        configured_wall_seconds: 368,
+    },
+    TimeoutCalibration {
+        test: "determinism-stress/order-violation",
+        mode: "chaos",
+        backend: "ptrace",
+        samples: 3,
+        p90_cpu_usec: 13_455_077,
+        p90_wall_millis: 35_494,
+        required_cpu_seconds: 21,
+        required_wall_seconds: 107,
+        configured_cpu_seconds: 46,
+        configured_wall_seconds: 368,
+    },
+    TimeoutCalibration {
+        test: "determinism-stress/thread-interleaving",
+        mode: "chaos",
+        backend: "ptrace",
+        samples: 3,
+        p90_cpu_usec: 12_035_449,
+        p90_wall_millis: 28_741,
+        required_cpu_seconds: 19,
+        required_wall_seconds: 115,
+        configured_cpu_seconds: 46,
+        configured_wall_seconds: 368,
+    },
+];
+
+/// `thread-contention`, the one chaos cell the neighbor spike landed on,
+/// kept out of the formula-drift check by name rather than by table. Its
+/// required bound is ceil(1.5 x 40.593) = 61 and its configured bound is
+/// the shared 46, for the reasons above; the runner audit still holds its
+/// manifest exception equal to this entry.
+pub const CHAOS_CONTENTION_2026_12_23_TIMEOUT_CALIBRATIONS: [TimeoutCalibration; 1] =
+    [TimeoutCalibration {
+        test: "determinism-stress-c/thread-contention",
+        mode: "chaos",
+        backend: "ptrace",
+        samples: 3,
+        p90_cpu_usec: 40_593_243,
+        p90_wall_millis: 111_796,
+        required_cpu_seconds: 61,
+        required_wall_seconds: 336,
+        configured_cpu_seconds: 46,
+        configured_wall_seconds: 368,
+    }];
+
 /// The DBT verify cell of the Python random example, from its 249 passing
 /// result rows in coordinator-launched full validations of 2026-10-11 to
 /// 2026-10-25 (row-level `cpu_usage_usec` and `duration_ms`), after the
@@ -2353,6 +2520,7 @@ mod tests {
             .chain(&DBT_2026_10_25_TIMEOUT_CALIBRATIONS)
             .chain(&LITEINST_2026_09_16_TIMEOUT_CALIBRATIONS)
             .chain(&LITEINST_2026_09_17_TIMEOUT_CALIBRATIONS)
+            .chain(&CHAOS_2026_12_23_TIMEOUT_CALIBRATIONS)
             .copied()
         {
             assert!(calibration.samples > 0);

@@ -489,10 +489,14 @@ const PMU_LONE_REPLAY_ALLOWANCE: MeasuredCpuAllowance = MeasuredCpuAllowance {
 
 // hermit-run::cli
 // an_instruction_offset_record_replays_from_its_schedule_and_analyze_verifies_its_endpoints
-// with fixed seed 4 at 30,000 iterations used 33.03, 28.06 and 28.39 CPU
-// seconds in its cgroup in the validation profile at this head (the
-// d005dfbdc512 sample of 36.780064 CPU seconds was the earlier seeds 1-8
-// search variant, which did more work). Its PMU CLI node applies a CPU
+// at seed 4 and 30,000 iterations used 33.03, 28.06 and 28.39 CPU
+// seconds in its cgroup in the validation profile (the d005dfbdc512
+// sample of 36.780064 CPU seconds was an earlier seeds 1-8 search
+// variant). The case screens seeds 1-12 for one that loses an update,
+// because which seed loses follows the host toolchain that builds the
+// guest; each probe measured a median 1.264 CPU seconds, so a first hit
+// at seed 12 plus the control puts the case near 48 CPU seconds, tight
+// against this cap rather than comfortable. Its PMU CLI node applies a CPU
 // multiplier of 4, so a base allowance of 13 seconds yields an actual
 // 52-second cap: above ceil(1.5 * 33.03) = 50, below the owner's
 // 60-second maximum and below the node's ordinary scaled 88-second cap.

@@ -1317,7 +1317,7 @@
       "backend": "ptrace",
       "category": "c-programs",
       "classification": "required",
-      "cpu_timeout_seconds": 22,
+      "cpu_timeout_seconds": 46,
       "lane": "portable",
       "mode": "chaos",
       "requires": [
@@ -1331,7 +1331,7 @@
         "cpuid-faulting"
       ],
       "test": "c-programs/thread-sync-determinism",
-      "timeout_seconds": 180
+      "timeout_seconds": 368
     },
     {
       "backend": "ptrace",
@@ -1422,7 +1422,7 @@
       "backend": "ptrace",
       "category": "chaos-c",
       "classification": "required",
-      "cpu_timeout_seconds": 22,
+      "cpu_timeout_seconds": 46,
       "lane": "portable",
       "mode": "chaos",
       "requires": [
@@ -1436,7 +1436,7 @@
         "cpuid-faulting"
       ],
       "test": "chaos-c/lock-granularity",
-      "timeout_seconds": 180
+      "timeout_seconds": 368
     },
     {
       "backend": "ptrace",
@@ -1609,7 +1609,7 @@
       "backend": "ptrace",
       "category": "determinism-stress",
       "classification": "required",
-      "cpu_timeout_seconds": 22,
+      "cpu_timeout_seconds": 46,
       "lane": "portable",
       "mode": "chaos",
       "requires": [
@@ -1623,7 +1623,7 @@
         "cpuid-faulting"
       ],
       "test": "determinism-stress/thread-interleaving",
-      "timeout_seconds": 180
+      "timeout_seconds": 368
     },
     {
       "backend": "ptrace",
@@ -1764,7 +1764,7 @@
       "backend": "ptrace",
       "category": "determinism-stress-c",
       "classification": "required",
-      "cpu_timeout_seconds": 22,
+      "cpu_timeout_seconds": 46,
       "lane": "portable",
       "mode": "chaos",
       "requires": [
@@ -1778,7 +1778,7 @@
         "cpuid-faulting"
       ],
       "test": "determinism-stress-c/thread-contention",
-      "timeout_seconds": 180
+      "timeout_seconds": 368
     },
     {
       "backend": "ptrace",
@@ -6978,7 +6978,7 @@
       "backend": "ptrace",
       "category": "c-programs",
       "classification": "required",
-      "cpu_timeout_seconds": 22,
+      "cpu_timeout_seconds": 46,
       "lane": "portable",
       "mode": "chaos",
       "requires": [
@@ -6992,7 +6992,7 @@
         "cpuid-faulting"
       ],
       "test": "c-programs/ipc-determinism",
-      "timeout_seconds": 180
+      "timeout_seconds": 368
     },
     {
       "backend": "ptrace",
@@ -36351,7 +36351,7 @@
       "backend": "ptrace",
       "category": "determinism-stress",
       "classification": "required",
-      "cpu_timeout_seconds": 22,
+      "cpu_timeout_seconds": 46,
       "lane": "portable",
       "mode": "chaos",
       "requires": [
@@ -36365,7 +36365,7 @@
         "cpuid-faulting"
       ],
       "test": "determinism-stress/order-violation",
-      "timeout_seconds": 180
+      "timeout_seconds": 368
     },
     {
       "backend": "ptrace",

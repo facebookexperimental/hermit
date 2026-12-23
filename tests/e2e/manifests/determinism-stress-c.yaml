@@ -684,6 +684,12 @@ test:
           in-guest-trap: Record/replay is unsupported by in-guest LiteInst, which in-guest-trap runs with syscall site patching off
       chaos:
         ci: true
+        timeout_seconds:
+          ptrace: 368
+        cpu_timeout_seconds:
+          ptrace: 46
+        slow_reason:
+          ptrace: "The ordinary 22 CPU s was never derived for this cell (ceil(1.5 x 14.298) from one dd-partial-transfers sample; ci/manifest-plan/src/timeouts.rs CHAOS_2026_12_23_TIMEOUT_CALIBRATIONS carries the chain). A chaos cell is 32 seeds times two strict runs plus a comparison, so its cost is Hermit startups and CPU time itself inflates with concurrent invocations: exactly 16 copies of order-violation at once put every copy at 22.699-24.060 CPU s against 15.350 median at 8. Measured 2026-12-23 on the host named in docs/TESTING_ENVIRONMENTS.md (Named measurement hosts), optimized Buck bundle: 11.371 CPU s stock in one buck2 invocation with its five siblings, and 12.467/33.885/40.593 alone at a 4x multiplier, the last two under neighbor spikes at host load 106-112 with a bit-identical schedule. The spike counts as the worst regime, because the counted arm's ceil(1.5 x 24.060) = 37 is already below it: 46 is 13% over the worst case observed, a stated departure from 1.5x, which would give 61 and break the 60 ceiling; wall is the 8x backstop."
         # Six unique writer completions admit 6! epoll orders, and the initial poll can
         # observe any nonempty prefix of that order, giving exactly 6 * 6! = 4320
         # classes. The mechanically selected prefix 0..31 produced 22 classes with

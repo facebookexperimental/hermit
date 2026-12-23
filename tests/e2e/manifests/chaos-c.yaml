@@ -60,6 +60,12 @@ test:
           in-guest-trap: Record/replay is unsupported by in-guest LiteInst, which in-guest-trap runs with syscall site patching off
       chaos:
         ci: true
+        timeout_seconds:
+          ptrace: 368
+        cpu_timeout_seconds:
+          ptrace: 46
+        slow_reason:
+          ptrace: "The ordinary 22 CPU s was never derived for this cell (ceil(1.5 x 14.298) from one dd-partial-transfers sample; ci/manifest-plan/src/timeouts.rs CHAOS_2026_12_23_TIMEOUT_CALIBRATIONS carries the chain). A chaos cell is 32 seeds times two strict runs plus a comparison, so its cost is Hermit startups and CPU time itself inflates with concurrent invocations: exactly 16 copies of order-violation at once put every copy at 22.699-24.060 CPU s against 15.350 median at 8. Measured 2026-12-23 on the host named in docs/TESTING_ENVIRONMENTS.md (Named measurement hosts), optimized Buck bundle: 9.915 CPU s stock with its five siblings, and 20.938/11.546/11.370 alone at a 4x multiplier, the first under a neighbor spike. 46 is the bound shared by all six chaos cells, whose typical costs sit within a few CPU-seconds of each other; wall is the 8x backstop."
         # The contiguous prefix 0..31 is a mechanically selected sample, not a
         # list curated around outcomes. The guest has exactly two observable
         # classes: Thread2 either computes before Thread1 stores 42/43 (prints
