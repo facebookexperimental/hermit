@@ -1,3 +1,11 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
 //! Exercise the real source factories in owned Gitless and Cargo-checkout copies.
 //! This checks source authority; the Buck-stage node checks the complete build.
 
@@ -339,37 +347,52 @@ fn copied_path_source_checks(case: &Path, original: &Path, runner: &mut Runner) 
                     .as_array()
                     .unwrap()
                     .len(),
-                508,
+                1481,
             );
         }
         CompiledSourceLayout::GitlinkCheckout => {
             assert_eq!(expected["layout"], "HermitGit");
-            // The Git layout binds the reviewed catalog (the 89-entry
+            // The Git layout binds the reviewed catalog (the 90-entry
             // set the git family's checks pin for the same arm: the
-            // 88-row CONTENT_REVERIE_CATALOG plus the qualifier
+            // 89-row CONTENT_REVERIE_CATALOG plus the qualifier
             // lib.rs) and the pin proof that ran above; the gitless
-            // copy binds the full compiled closure instead.
+            // copy binds the full compiled closure instead. The
+            // catalog's newest row is reverie-syscalls/src/unsafe.rs,
+            // where that crate's production unsafe operations moved
+            // so the rest of it stays under deny(unsafe_code);
+            // reverie-syscalls/src/lib.rs declares the module, so it
+            // is compiled source and belongs in the catalog.
             assert_eq!(
                 expected["authority"]["reverie_inventory"]
                     .as_array()
                     .unwrap()
                     .len(),
-                89,
+                90,
             );
         }
         other => panic!("path-sourced family routed the original to {other:?}"),
     }
     // The path inventory is the reviewed catalog plus every
     // source-shaped file in the compiled closure, not the git arm's
-    // catalog alone: 508 entries on this tree (506 measured
-    // 2026-11-16, plus reverie-liteinst/tests/aarch64_trap_install.rs
-    // from the landed aarch64 trap-install change, plus
-    // reverie/tests/memory_map_overlaps_forwarding.rs from the
-    // landed memory-map change).
+    // catalog alone: 1481 entries on this tree. The previous pin
+    // was 508, and reconstructing both sets shows 973 additions
+    // and no removals, so this is growth someone landed rather
+    // than a scan that changed its mind. LiteInst's fold into
+    // Reverie accounts for 959 of them, because the liteinst
+    // package root now sits in the metadata graph and the scan
+    // takes every source-shaped file below a package root,
+    // nested crates and tests included. The rest are
+    // reverie-signal joining the graph (7), three reverie-process
+    // launcher-signal sources, the aarch64 trap-serve guest and
+    // its test in reverie-liteinst, reverie/tests/
+    // write_proc_mem_prefix_forwarding.rs, and the catalog's
+    // reverie-syscalls/src/unsafe.rs above. The Git arm's count
+    // panics first when the catalog grows, which is how this
+    // larger move stayed hidden behind a one-entry failure.
     let reverie_inventory = observed["authority"]["reverie_inventory"]
         .as_array()
         .unwrap();
-    assert_eq!(reverie_inventory.len(), 508);
+    assert_eq!(reverie_inventory.len(), 1481);
     let mut inventory_paths: Vec<&str> = reverie_inventory
         .iter()
         .map(|entry| entry["relative"].as_str().unwrap())
@@ -377,6 +400,14 @@ fn copied_path_source_checks(case: &Path, original: &Path, runner: &mut Runner) 
     assert!(
         inventory_paths.contains(&"reverie-liteinst/tests/aarch64_trap_install.rs"),
         "path inventory lost the aarch64 trap-install test source",
+    );
+    assert!(
+        inventory_paths.contains(&"reverie-syscalls/src/unsafe.rs"),
+        "path inventory lost the catalog's newest compiled source",
+    );
+    assert!(
+        inventory_paths.contains(&"liteinst/Cargo.toml"),
+        "path inventory lost the folded LiteInst package root",
     );
     inventory_paths.sort_unstable();
     // Digest input format, exactly: the sorted inventory relative
@@ -386,7 +417,7 @@ fn copied_path_source_checks(case: &Path, original: &Path, runner: &mut Runner) 
     // constant deliberately, like the count above.
     assert_eq!(
         crate::artifact::sha256(format!("{}\n", inventory_paths.join("\n")).as_bytes()),
-        "6e2acffb8b838dd84975886ced92f1e1147ad4633be7c89cc21d342faa6cfe7f",
+        "165fbd3ce6fff6f946dbed81621f4508c92a3976c98c3b9f1c0077598b792ff7",
     );
     assert_eq!(
         context.compiler_manifest_path()?.as_os_str(),
@@ -469,13 +500,14 @@ fn copied_source_checks(case: &Path, original: &Path, runner: &mut Runner) -> Re
         // Standalone DeclaredContent inventory, by its list
         // definition in content_reverie_inventory_for_image
         // (reverie-liteinst-artifact/src/lib.rs): every relative in
-        // the 88-row CONTENT_REVERIE_CATALOG plus the separately
+        // the 89-row CONTENT_REVERIE_CATALOG plus the separately
         // bound qualifier reverie-liteinst-artifact/src/lib.rs:
-        // 88 + 1 = 89. Detcore adds the fixed-gate row for 90; the
-        // library test pins both (89/90). Measured in the Git
-        // layout 2026-11-17: the GitlinkCheckout arm above failed
-        // left 89 vs the stale 87 pinned here and there.
-        89
+        // 89 + 1 = 90. Detcore adds the fixed-gate row for 91; the
+        // library test pins both (90/91). The row that took the
+        // catalog from 88 to 89 is reverie-syscalls/src/unsafe.rs,
+        // named in the GitlinkCheckout arm above, which failed
+        // left 90 vs the stale 89 pinned here and there.
+        90
     );
     let alias = case.join("cargo-alias");
     let private_home = case.join("cargo-home");
