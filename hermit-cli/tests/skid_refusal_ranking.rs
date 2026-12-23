@@ -256,7 +256,14 @@ fn write_blob(root: &Path, bytes: &[u8]) -> String {
 }
 
 /// An `oci-dir:` image at `root` holding the guest as `/bin/guest`, as the
-/// audited run requires.
+/// audited run requires, and an empty `/test`. The empty directory matters
+/// under validation, where `configure_guest_execution` points every run at
+/// a fresh tmpfs there (`HERMIT_E2E_EMPTY_WORKDIR`): an audited run never
+/// creates a mount target in the image's cached tree, so an image without
+/// one is refused before the guest starts. The helper can't fix that from
+/// its side, since exempting audited runs would drop the isolation the
+/// mount exists to give, so an image a configured run audits carries the
+/// directory itself.
 fn write_image(root: &Path) {
     let guest = std::fs::read(guest()).unwrap();
     let mut builder = tar::Builder::new(Vec::new());
@@ -270,6 +277,7 @@ fn write_image(root: &Path) {
     };
     add("bin/", tar::EntryType::Directory, 0o755, b"");
     add("bin/guest", tar::EntryType::Regular, 0o755, &guest);
+    add("test/", tar::EntryType::Directory, 0o755, b"");
     let layer = builder.into_inner().unwrap();
     std::fs::create_dir_all(root).unwrap();
     std::fs::write(

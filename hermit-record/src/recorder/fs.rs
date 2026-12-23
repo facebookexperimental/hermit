@@ -3065,8 +3065,15 @@ mod truncate_identity_tests {
     /// Linux's own answers keep the kernel's order and need no
     /// refusal: a negative length is `EINVAL` even for a missing
     /// name, a directory is `EISDIR`, a fifo and `/dev/null` are
-    /// `EINVAL`, a dangling link is `ENOENT`, and a file the guest
-    /// may not write is `EACCES` from the bound call itself.
+    /// `EINVAL`, a dangling link is `ENOENT`, and a read-only file
+    /// gets whatever the bound call itself gets from the kernel.
+    /// That last answer isn't pinned, because it depends on who
+    /// runs the test: DAC refuses an ordinary user with `EACCES`,
+    /// while the pinned validation root holds enough privilege
+    /// that the same truncate succeeds. Either way the recording
+    /// has to carry Linux's answer exactly, so the expectation
+    /// comes from a native probe rather than from an assumption
+    /// about the runner, and the case never skips.
     #[test]
     fn authentic_errors_are_exact_and_refuse_nothing() {
         let directory = tempfile::tempdir().unwrap();
@@ -3081,13 +3088,6 @@ mod truncate_identity_tests {
             directory.path().join("dangle"),
         )
         .unwrap();
-        let readonly = directory.path().join("ro");
-        write(&readonly, "AAAA");
-        std::fs::set_permissions(
-            &readonly,
-            std::os::unix::fs::PermissionsExt::from_mode(0o444),
-        )
-        .unwrap();
         for (path, length, expected) in [
             (directory.path().join("missing"), -1, Errno::EINVAL),
             (file.clone(), -1, Errno::EINVAL),
@@ -3096,7 +3096,6 @@ mod truncate_identity_tests {
             (fifo, 0, Errno::EINVAL),
             (PathBuf::from("/dev/null"), 0, Errno::EINVAL),
             (directory.path().join("dangle"), 0, Errno::ENOENT),
-            (readonly, 0, Errno::EACCES),
         ] {
             let mut truncate = RealTruncate::new(path.clone(), length);
             let recorded = truncate.run();
@@ -3110,6 +3109,54 @@ mod truncate_identity_tests {
             );
         }
         assert_eq!(read(&file), "AAAA", "no error case changed the file");
+
+        // The read-only file, against the kernel's own answer for
+        // this runner. The probe truncates a twin — same directory,
+        // owner and mode, made the same way — rather than the file
+        // under test, so a privileged success doesn't empty the
+        // real case first and leave the recorded call nothing to
+        // do. Dropping privilege instead isn't sound here, since
+        // credentials belong to the process and sibling tests run
+        // in it.
+        let readonly = |name: &str| {
+            let path = directory.path().join(name);
+            write(&path, "AAAA");
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o444))
+                .unwrap();
+            path
+        };
+        let twin = readonly("ro-native");
+        let native = RealTruncate::new(twin.clone(), 0).truncate_at(&twin);
+        let path = readonly("ro");
+        let acted_id = identity(&path);
+        let (expected_id, expected_contents) = match native {
+            Ok(0) => (Some(acted_id), ""),
+            Err(Errno::EACCES) => (None, "AAAA"),
+            other => panic!(
+                "native truncate of a 0o444 file answered {other:?}, \
+                 which is neither the privileged success nor DAC's EACCES"
+            ),
+        };
+        let mut truncate = RealTruncate::new(path.clone(), 0);
+        let recorded = truncate.run();
+        assert_eq!(
+            recorded.result, native,
+            "the recording carries Linux's own answer for a read-only file"
+        );
+        assert_eq!(
+            recorded.file_id, expected_id,
+            "an identity is recorded exactly when the truncate acted"
+        );
+        assert_eq!(read(&path), expected_contents);
+        assert!(
+            recorded.refusal.is_none(),
+            "an authentic answer refuses nothing: {:?}",
+            recorded.refusal
+        );
+        assert!(
+            truncate.bound_ran && !truncate.original_ran,
+            "the bound call answered, and the original never ran"
+        );
     }
 
     /// Growing a file, and the ordinary symlink case, record the

@@ -1,4 +1,10 @@
 #!/usr/bin/env bash
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 # Record a guest from a NEUTRAL CONTAINER ROOT, the recipe of the checked-in recordings made since RECORD_VERSION 0x1ba
 # (see README.md in this directory).
 #
@@ -7,8 +13,8 @@
 # user, mount and pid namespace whose root is a fresh ramfs holding only the hermit binary, the libraries it links,
 # `umount` and the guest, so the table the recording keeps is that root's: a ramfs, procfs and sysfs, and hermit's own
 # temporary files under the neutral directory /tmp/v2record. Each binary's interpreter and libraries go in at the
-# paths the binary itself names, so a Buck binary, whose loader lives under /usr/local/fbcode, runs here as a cargo
-# binary with the system loader does. (ramfs, not tmpfs: a tmpfs mounted in a user namespace prints
+# paths the binary itself names, so a Buck binary, which names its toolchain's loader rather than the system one,
+# runs here as a cargo binary with the system loader does. (ramfs, not tmpfs: a tmpfs mounted in a user namespace prints
 # the numeric uid and gid of its owner in its options, which the recording would keep.)
 #
 #   HERMIT=/path/to/hermit PROBE=/path/to/cpuid-v2-probe OUT=/path/to/an/empty/directory \
@@ -85,8 +91,8 @@ mount -t ramfs -o mode=0755 ramfs "$NEWROOT"
 cd "$NEWROOT"
 mkdir oldroot proc sys "$devdir" tmp run etc
 # The binaries, each with its interpreter and the libraries that interpreter resolves, at the paths the binary
-# names. Flattening them into lib64 assumed the system loader: a Buck binary asks for
-# /usr/local/fbcode/platform010-compat/lib/ld.so, which the root didn't hold, and its OpenSSL libraries resolve
+# names. Flattening them into lib64 assumed the system loader: a Buck binary asks for its toolchain's own ld.so,
+# in a platform-compat directory under /usr/local, which the root didn't hold, and its OpenSSL libraries resolve
 # only through that loader's own directory, so ldd on the host didn't find them either. A static binary names no
 # interpreter and goes in alone.
 # One loader list as "name path" lines, sorted: what a binary resolved, without the addresses.
