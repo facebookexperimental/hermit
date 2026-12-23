@@ -156,70 +156,155 @@ fn read_procfs_with(
     output.stdout
 }
 
-fn assert_runs_equal_while_host_mountinfo_stable<T: Eq + std::fmt::Debug>(
-    mut run: impl FnMut() -> T,
-    label: &str,
-) -> T {
-    for attempt in 1..=3 {
-        let before_first = fs::read("/proc/self/mountinfo").expect("read host mountinfo");
-        let first = run();
-        let after_first = fs::read("/proc/self/mountinfo").expect("read host mountinfo");
-        let before_second = fs::read("/proc/self/mountinfo").expect("read host mountinfo");
-        let second = run();
-        let after_second = fs::read("/proc/self/mountinfo").expect("read host mountinfo");
-        if before_first == after_first
-            && after_first == before_second
-            && before_second == after_second
-        {
-            assert_eq!(
-                first, second,
-                "{label}: product output differed while the host mount table was stable"
-            );
-            return first;
-        }
-        let host_change = [
-            ("before first", &before_first, "after first", &after_first),
-            ("after first", &after_first, "before second", &before_second),
-            (
-                "before second",
-                &before_second,
-                "after second",
-                &after_second,
-            ),
-        ]
-        .into_iter()
-        .find(|(_, left, _, right)| left != right)
-        .map(|(left_label, left, right_label, right)| {
-            format!(
-                "{left_label} versus {right_label}: {}",
-                first_mountinfo_row_difference(left, right)
-            )
-        });
-        if attempt == 3 {
-            panic!(
-                "{label}: host /proc/self/mountinfo changed around all three independent-run pairs; last observed change: {}",
-                host_change.as_deref().unwrap_or("unavailable")
-            );
-        }
+/// Run `case` in a mount namespace of its own, made recursively private
+/// before the case starts, and return `None` in the process that did that;
+/// inside, return the marker the outer half requires.
+///
+/// The cases that take this compare what two Hermit runs show the guest for
+/// mountinfo, byte for byte. Hermit's container mount table
+/// already hides every host mount outside the mounts Hermit installed, the
+/// base mountpoints and their ancestors, and mount IDs follow first
+/// observation, so an unrelated host mount couldn't reach those
+/// comparisons. What a hot host could still do between two runs is move a
+/// shown row: unmount a base or ancestor path and mount something else
+/// there, or make and remove mounts below a directory the case binds
+/// recursively, as the `/tmp` bind in `a_user_bind_changes_no_other_rows_root`
+/// copies whatever the host has below `/tmp` at that moment. Private
+/// propagation stops host mounts, unmounts and per-mount flag changes from
+/// reaching this table, which is what makes one comparison enough.
+///
+/// What it can't stop is what the kernel shares rather than propagates:
+/// detaching a mount whose dentry the host removes or renames over,
+/// renaming an ancestor directory, and remounting a shown row's
+/// superblock. For a base or ancestor row each of those needs host
+/// administration during the pair, but a job below `/tmp` that unmounts
+/// its own mount and removes the directory is ordinary cleanup on a hot
+/// host, and it detaches the copy a recursive bind made here too. That's
+/// the residual flake, and its bound is that the cleanup has to land
+/// inside one pair. These cases used to read the host's whole
+/// mountinfo around each pair instead and retry three times, which could
+/// fail any of them for a credential tmpfs the guest never sees, while no
+/// number of retries bounded the shown rows either.
+///
+/// There's no PID namespace and no fresh procfs here. The host's
+/// `/proc/self/mountinfo` already describes the caller's namespace, and a
+/// fresh procfs would need a host that admits one. `--no-namespace` keeps
+/// its meaning inside: Hermit makes no namespace of its own and the guest
+/// runs in this one's.
+fn private_mount_namespace(case: &str) -> Option<RanMarker<'_>> {
+    const INNER: &str = "HERMIT_PROCFS_PRIVATE_MOUNT_NAMESPACE_INNER";
+    if let Some(inner) = std::env::var_os(INNER) {
+        assert_eq!(
+            inner.to_str(),
+            Some(case),
+            "{INNER} names another case, so this process isn't the re-run it claims to be"
+        );
+        // The namespace really is private, rather than a slave of the
+        // host's that host mounts would keep reaching: no row carries a
+        // propagation tag. Without this a comparison could pass on a quiet
+        // host while the isolation it relies on wasn't there, and a leaked
+        // inner marker on the host's shared table fails here by name.
+        let table = fs::read_to_string("/proc/self/mountinfo").expect("read own mountinfo");
+        let tagged: Vec<&str> = table
+            .lines()
+            .filter(|line| {
+                line.split(" - ")
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .any(|field| field.starts_with("master:") || field.starts_with("shared:"))
+            })
+            .collect();
+        assert!(
+            tagged.is_empty(),
+            "this test's mounts carry propagation tags, so host mounts can reach them:\n{}",
+            tagged.join("\n")
+        );
+        return Some(RanMarker { case });
     }
-    unreachable!()
+
+    // The lock belongs here as well as inside. It's process-local, so
+    // without this a plain multi-threaded run of the binary would put the
+    // inner case's Hermit runs beside other cases' Hermit executions.
+    let _guard = hermit_run_lock();
+    let mut command = ReverieCommand::new(std::env::current_exe().expect("find test binary"));
+    command
+        .args(["--exact", case, "--nocapture"])
+        .env(INNER, case)
+        .map_root()
+        .unshare(Namespace::MOUNT)
+        .mount(Mount::new("/").rprivate());
+    let output = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build namespace test runtime")
+        .block_on(command.output())
+        .expect("launch private mount namespace");
+    assert_eq!(
+        output.status,
+        reverie::process::ExitStatus::Exited(0),
+        "{case} failed in its private mount namespace:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Libtest exits 0 when an exact filter matches nothing, so the status
+    // alone doesn't prove the inner case ran. The inner half prints this
+    // marker only when its body finishes without panicking, so a renamed
+    // case fails here rather than passing vacuously forever.
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line == format!("ran: {case}")),
+        "the inner {case} case didn't run:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    None
 }
 
-fn first_mountinfo_row_difference(left: &[u8], right: &[u8]) -> String {
-    let mut left_rows = left.split(|byte| *byte == b'\n');
-    let mut right_rows = right.split(|byte| *byte == b'\n');
-    for row_index in 0.. {
-        let left = left_rows.next();
-        let right = right_rows.next();
-        if left != right {
-            return format!(
-                "row {row_index}: {:?} -> {:?}",
-                left.map(String::from_utf8_lossy),
-                right.map(String::from_utf8_lossy)
-            );
+/// Proof that an inner case was entered and returned without panicking.
+/// Dropping it prints the marker [`private_mount_namespace`] requires,
+/// unless the case is panicking. It doesn't prove the assertions ran:
+/// `ordered_var_then_nscd_mount_keeps_the_run_nscd_hardening_mount` returns
+/// early where the host has no `/var/run/nscd`, and that pre-existing
+/// premise skip counts as run here, while no failing case can print the
+/// marker.
+struct RanMarker<'a> {
+    case: &'a str,
+}
+
+impl Drop for RanMarker<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            // On a line of its own, after libtest's `test <name> ... `.
+            println!("\nran: {}", self.case);
         }
     }
-    unreachable!("different mountinfo byte strings must have a differing row")
+}
+
+/// Run `run` twice and require the same product output, returning the
+/// first. This compares directly: it takes no host mount table around the
+/// pair and it does not retry, because retrying a non-atomic read of a
+/// changing table only waits for luck.
+///
+/// Which callers need more than that depends on what they compare. A case
+/// that compares mountinfo bytes runs inside [`private_mount_namespace`],
+/// since shown rows stay host facts and a recursive bind copies whatever
+/// the host has below its source; the residue that leaves is named there.
+/// The fdinfo cases need no namespace at all. A run clears its mount-ID
+/// assignment order and the pool numbers raw IDs in first-observation
+/// order, so the raw identity behind a value can change without the value
+/// moving, and no host mount, unmount, detach or remount between the
+/// closures can move what they compare. Deleting the guard is their whole
+/// fix, and they keep running from the runner's ordinary uid.
+fn assert_runs_equal<T: Eq + std::fmt::Debug>(mut run: impl FnMut() -> T, label: &str) -> T {
+    let first = run();
+    let second = run();
+    assert_eq!(
+        first, second,
+        "{label}: product output differed between two runs"
+    );
+    first
 }
 
 fn assert_deterministic(path: &str, validate: impl Fn(&[u8])) {
@@ -1996,6 +2081,9 @@ fn proc_rtc_tracks_custom_epoch_and_virtual_time() {
 // TODO-HUMAN-REVIEW(PR-873): Review mountinfo and UUID snapshots.
 #[test]
 fn proc_self_mountinfo_is_deterministic() {
+    let Some(_namespace) = private_mount_namespace("proc_self_mountinfo_is_deterministic") else {
+        return;
+    };
     let _guard = hermit_run_lock();
     let host_tmpdir = tempfile::tempdir().expect("host TMPDIR");
     let read = || {
@@ -2003,13 +2091,11 @@ fn proc_self_mountinfo_is_deterministic() {
             command.env("TMPDIR", host_tmpdir.path());
         })
     };
-    // Each guest starts from a copy of this process's mount table, and host
-    // mounts stay visible by design. Linux detaches a bind in every namespace
-    // when something renames over its mountpoint, as a `git config` write does
-    // to a bind-mounted `.git/config`, so a host change between runs is a
-    // changed input. Compare only batches read while the host table held
-    // still; within them every run must still match byte for byte.
-    let runs = assert_runs_equal_while_host_mountinfo_stable(
+    // Every run must match byte for byte. The private mount namespace is
+    // what lets the case ask that of one batch pair, rather than reading
+    // the host's whole table around batches and discarding the ones a
+    // mount the guest never sees moved under.
+    let runs = assert_runs_equal(
         || (0..RUNS).map(|_| read()).collect::<Vec<_>>(),
         "mountinfo changed across runs",
     );
@@ -2280,6 +2366,11 @@ fn mountinfo_device_agrees_with_stat_with_and_without_metadata_virtualization() 
 /// root, not the host source path (https://github.com/rrnewton/hermit/issues/4266).
 #[test]
 fn proc_self_mountinfo_shows_a_user_mount_over_private_tmp_at_its_target() {
+    let Some(_namespace) = private_mount_namespace(
+        "proc_self_mountinfo_shows_a_user_mount_over_private_tmp_at_its_target",
+    ) else {
+        return;
+    };
     let _guard = hermit_run_lock();
     let user_tmp = tempfile::Builder::new()
         .prefix(".tmp")
@@ -2294,7 +2385,7 @@ fn proc_self_mountinfo_shows_a_user_mount_over_private_tmp_at_its_target() {
             ));
         })
     };
-    let contents = assert_runs_equal_while_host_mountinfo_stable(
+    let contents = assert_runs_equal(
         read,
         "user mount at /tmp exposed Hermit's random staging mountpoint",
     );
@@ -2329,6 +2420,11 @@ fn proc_self_mountinfo_shows_a_user_mount_over_private_tmp_at_its_target() {
 /// source path or Hermit's staging path (https://github.com/rrnewton/hermit/issues/4266).
 #[test]
 fn proc_self_mountinfo_shows_a_user_bind_over_private_tmp_at_its_target() {
+    let Some(_namespace) = private_mount_namespace(
+        "proc_self_mountinfo_shows_a_user_bind_over_private_tmp_at_its_target",
+    ) else {
+        return;
+    };
     let _guard = hermit_run_lock();
     let user_tmp = tempfile::Builder::new()
         .prefix(".tmp")
@@ -2340,8 +2436,7 @@ fn proc_self_mountinfo_shows_a_user_bind_over_private_tmp_at_its_target() {
             command.arg(format!("--bind={}:/tmp", user_tmp.path().display()));
         })
     };
-    let first =
-        assert_runs_equal_while_host_mountinfo_stable(read, "exact /tmp bind changed across runs");
+    let first = assert_runs_equal(read, "exact /tmp bind changed across runs");
     let text = std::str::from_utf8(&first).expect("mountinfo should be UTF-8");
     let effective_tmp = text
         .lines()
@@ -2492,6 +2587,11 @@ fn mount_target_outside_tmp() -> tempfile::TempDir {
 /// directory the test makes.
 #[test]
 fn user_binds_with_different_sources_show_identical_mountinfo() {
+    let Some(_namespace) =
+        private_mount_namespace("user_binds_with_different_sources_show_identical_mountinfo")
+    else {
+        return;
+    };
     let _guard = hermit_run_lock();
     let outside = mount_target_outside_tmp();
     let outside = outside.path().display().to_string();
@@ -2529,7 +2629,7 @@ fn user_binds_with_different_sources_show_identical_mountinfo() {
                 ));
         })
     };
-    let (one, two) = assert_runs_equal_while_host_mountinfo_stable(
+    let (one, two) = assert_runs_equal(
         || (read(&first), read(&second)),
         "paired bind runs changed with the host mount table",
     );
@@ -2580,6 +2680,9 @@ fn user_binds_with_different_sources_show_identical_mountinfo() {
 /// K3a); every row the guest sees without the bind keeps its root.
 #[test]
 fn a_user_bind_changes_no_other_rows_root() {
+    let Some(_namespace) = private_mount_namespace("a_user_bind_changes_no_other_rows_root") else {
+        return;
+    };
     let _guard = hermit_run_lock();
     let target = mount_target_outside_tmp();
     let target = target.path().display().to_string();
@@ -2599,7 +2702,7 @@ fn a_user_bind_changes_no_other_rows_root() {
         }
         roots
     };
-    let (plain, bound) = assert_runs_equal_while_host_mountinfo_stable(
+    let (plain, bound) = assert_runs_equal(
         || {
             let plain = read_procfs_with("/proc/self/mountinfo", None, |_| {});
             let bound = read_procfs_with("/proc/self/mountinfo", None, |command| {
@@ -2643,6 +2746,11 @@ fn a_user_bind_changes_no_other_rows_root() {
 /// its own root, `/`, above the bind it covers.
 #[test]
 fn user_binds_show_their_targets_whatever_earlier_mounts_did() {
+    let Some(_namespace) =
+        private_mount_namespace("user_binds_show_their_targets_whatever_earlier_mounts_did")
+    else {
+        return;
+    };
     let _guard = hermit_run_lock();
     let covered = mount_target_outside_tmp();
     let copy = mount_target_outside_tmp();
@@ -2651,7 +2759,7 @@ fn user_binds_show_their_targets_whatever_earlier_mounts_did() {
     let sources = tempfile::tempdir().expect("create bind sources");
     fs::create_dir_all(sources.path().join("real")).expect("create a link target");
     std::os::unix::fs::symlink("real", sources.path().join("link")).expect("create a link");
-    let (plain, text) = assert_runs_equal_while_host_mountinfo_stable(
+    let (plain, text) = assert_runs_equal(
         || {
             let plain = read_procfs_with("/proc/self/mountinfo", None, |_| {});
             let bound = read_procfs_with("/proc/self/mountinfo", None, |command| {
@@ -2709,6 +2817,11 @@ fn user_binds_show_their_targets_whatever_earlier_mounts_did() {
 
 #[test]
 fn ordered_nested_user_mounts_preserve_linux_stacking() {
+    let Some(_namespace) =
+        private_mount_namespace("ordered_nested_user_mounts_preserve_linux_stacking")
+    else {
+        return;
+    };
     let _guard = hermit_run_lock();
     let parent_source = tempfile::tempdir().expect("create parent mount source");
     let child_source = tempfile::tempdir().expect("create child mount source");
@@ -2726,10 +2839,7 @@ fn ordered_nested_user_mounts_preserve_linux_stacking() {
                 ));
         })
     };
-    let first = assert_runs_equal_while_host_mountinfo_stable(
-        read,
-        "ordered nested mounts changed across runs",
-    );
+    let first = assert_runs_equal(read, "ordered nested mounts changed across runs");
     let text = std::str::from_utf8(&first).expect("mountinfo should be UTF-8");
     // Each mount, the covered child included, shows its target as its root,
     // not its host source (https://github.com/rrnewton/hermit/issues/4266).
@@ -2754,6 +2864,11 @@ fn ordered_nested_user_mounts_preserve_linux_stacking() {
 /// deterministic root.
 #[test]
 fn a_user_bind_into_private_tmp_keeps_its_provenance() {
+    let Some(_namespace) =
+        private_mount_namespace("a_user_bind_into_private_tmp_keeps_its_provenance")
+    else {
+        return;
+    };
     let _guard = hermit_run_lock();
     let source = tempfile::tempdir().expect("create user bind source");
     let read = || {
@@ -2764,7 +2879,7 @@ fn a_user_bind_into_private_tmp_keeps_its_provenance() {
             ));
         })
     };
-    let first = assert_runs_equal_while_host_mountinfo_stable(
+    let first = assert_runs_equal(
         read,
         "a user bind into /tmp discarded the private /tmp provenance",
     );
@@ -2779,6 +2894,11 @@ fn a_user_bind_into_private_tmp_keeps_its_provenance() {
 
 #[test]
 fn user_var_mount_does_not_shadow_the_run_nscd_alias() {
+    let Some(_namespace) =
+        private_mount_namespace("user_var_mount_does_not_shadow_the_run_nscd_alias")
+    else {
+        return;
+    };
     let _guard = hermit_run_lock();
     let user_var = tempfile::tempdir().expect("create user /var source");
     let read = || {
@@ -2789,8 +2909,7 @@ fn user_var_mount_does_not_shadow_the_run_nscd_alias() {
             ));
         })
     };
-    let first =
-        assert_runs_equal_while_host_mountinfo_stable(read, "user /var mount changed across runs");
+    let first = assert_runs_equal(read, "user /var mount changed across runs");
     let text = std::str::from_utf8(&first).expect("mountinfo should be UTF-8");
     assert!(
         text.lines()
@@ -2812,6 +2931,11 @@ fn user_var_mount_does_not_shadow_the_run_nscd_alias() {
 
 #[test]
 fn ordered_var_then_nscd_mount_keeps_the_run_nscd_hardening_mount() {
+    let Some(_namespace) =
+        private_mount_namespace("ordered_var_then_nscd_mount_keeps_the_run_nscd_hardening_mount")
+    else {
+        return;
+    };
     let _guard = hermit_run_lock();
     if !PathBuf::from("/var/run/nscd").is_dir()
         || fs::canonicalize("/var/run").ok() != fs::canonicalize("/run").ok()
@@ -2869,7 +2993,7 @@ fn ordered_var_then_nscd_mount_keeps_the_run_nscd_hardening_mount() {
         );
         output.stdout
     };
-    let first = assert_runs_equal_while_host_mountinfo_stable(
+    let first = assert_runs_equal(
         run,
         "ordered /var then /var/run/nscd mounts changed across runs",
     );
@@ -2888,6 +3012,11 @@ fn ordered_var_then_nscd_mount_keeps_the_run_nscd_hardening_mount() {
 
 #[test]
 fn user_run_mount_shadows_the_run_nscd_identity_mount() {
+    let Some(_namespace) =
+        private_mount_namespace("user_run_mount_shadows_the_run_nscd_identity_mount")
+    else {
+        return;
+    };
     let _guard = hermit_run_lock();
     let user_run = tempfile::tempdir().expect("create user /run source");
     let read = || {
@@ -2898,8 +3027,7 @@ fn user_run_mount_shadows_the_run_nscd_identity_mount() {
             ));
         })
     };
-    let first =
-        assert_runs_equal_while_host_mountinfo_stable(read, "user /run mount changed across runs");
+    let first = assert_runs_equal(read, "user /run mount changed across runs");
     let text = std::str::from_utf8(&first).expect("mountinfo should be UTF-8");
     assert!(
         text.lines()
@@ -2919,7 +3047,7 @@ fn assert_mountinfo_target_under_private_tmp_is_stable(
     target: &str,
 ) {
     let read = || read_procfs_with("/proc/self/mountinfo", None, option);
-    let first = assert_runs_equal_while_host_mountinfo_stable(
+    let first = assert_runs_equal(
         read,
         &format!("mountinfo changed across runs for user target {target}"),
     );
@@ -2941,6 +3069,11 @@ fn assert_mountinfo_target_under_private_tmp_is_stable(
 
 #[test]
 fn user_mount_under_private_tmp_has_a_stable_guest_mountpoint() {
+    let Some(_namespace) =
+        private_mount_namespace("user_mount_under_private_tmp_has_a_stable_guest_mountpoint")
+    else {
+        return;
+    };
     let _guard = hermit_run_lock();
     let option = |command: &mut Command| {
         command.arg("--mount=type=bind,source=/etc/hostname,target=/tmp/user-mount");
@@ -2950,11 +3083,16 @@ fn user_mount_under_private_tmp_has_a_stable_guest_mountpoint() {
 
 #[test]
 fn user_bind_under_private_tmp_has_a_stable_guest_mountpoint() {
+    let Some(_namespace) =
+        private_mount_namespace("user_bind_under_private_tmp_has_a_stable_guest_mountpoint")
+    else {
+        return;
+    };
     let _guard = hermit_run_lock();
     let option = |command: &mut Command| {
         command.arg("--bind=/etc/hostname:/tmp/user-bind");
     };
-    let first = assert_runs_equal_while_host_mountinfo_stable(
+    let first = assert_runs_equal(
         || read_procfs_with("/proc/self/mountinfo", None, option),
         "bind mountinfo changed across runs",
     );
@@ -2979,6 +3117,11 @@ fn user_bind_under_private_tmp_has_a_stable_guest_mountpoint() {
 /// was ignored and this test asserted the private provenance survived.)
 #[test]
 fn a_general_bind_outside_tmp_replaces_private_mount_provenance() {
+    let Some(_namespace) =
+        private_mount_namespace("a_general_bind_outside_tmp_replaces_private_mount_provenance")
+    else {
+        return;
+    };
     let _guard = hermit_run_lock();
     let user_source = tempfile::NamedTempFile::new().expect("general bind source");
     let read = || {
@@ -2990,7 +3133,7 @@ fn a_general_bind_outside_tmp_replaces_private_mount_provenance() {
             ));
         })
     };
-    let first = assert_runs_equal_while_host_mountinfo_stable(
+    let first = assert_runs_equal(
         read,
         "general outside-/tmp bind destabilized mount provenance",
     );
@@ -3075,7 +3218,7 @@ fn fdinfo_and_mountinfo_ids() -> (u64, u64, u64, u64) {
 #[test]
 fn fdinfo_mount_ids_match_mountinfo_without_aliasing() {
     let _guard = hermit_run_lock();
-    let first = assert_runs_equal_while_host_mountinfo_stable(
+    let first = assert_runs_equal(
         fdinfo_and_mountinfo_ids,
         "fdinfo/mountinfo identities changed across runs",
     );
@@ -3418,7 +3561,7 @@ fn fdinfo_mount_classes_with_stdio(guest: &PathBuf, regular_stdin_and_stderr: bo
 fn guest_pipe_socket_and_anon_fdinfo_ignore_hermit_stdio_shape() {
     let _guard = hermit_run_lock();
     let guest = compile_fdinfo_mount_classes_guest();
-    let pair = assert_runs_equal_while_host_mountinfo_stable(
+    let pair = assert_runs_equal(
         || {
             (
                 fdinfo_mount_classes_with_stdio(&guest, false),
@@ -3519,7 +3662,7 @@ fn mount_namespace_fdinfo(no_namespace: bool) -> Vec<u8> {
 fn mount_namespace_fdinfo_is_stable_with_and_without_namespace_setup() {
     let _guard = hermit_run_lock();
     for no_namespace in [false, true] {
-        assert_runs_equal_while_host_mountinfo_stable(
+        assert_runs_equal(
             || mount_namespace_fdinfo(no_namespace),
             &format!("nsfs fdinfo changed across runs when no_namespace={no_namespace}"),
         );
@@ -3528,6 +3671,11 @@ fn mount_namespace_fdinfo_is_stable_with_and_without_namespace_setup() {
 
 #[test]
 fn no_namespace_mountinfo_and_fdinfo_share_one_mount_identity_map() {
+    let Some(_namespace) =
+        private_mount_namespace("no_namespace_mountinfo_and_fdinfo_share_one_mount_identity_map")
+    else {
+        return;
+    };
     let _guard = hermit_run_lock();
     let run = || {
         let mut command = Command::new(hermit_test::hermit_binary());
@@ -3557,7 +3705,7 @@ fn no_namespace_mountinfo_and_fdinfo_share_one_mount_identity_map() {
         );
         output.stdout
     };
-    let output = assert_runs_equal_while_host_mountinfo_stable(
+    let output = assert_runs_equal(
         run,
         "no-namespace mountinfo/fdinfo identities changed across runs",
     );
@@ -3581,7 +3729,7 @@ fn no_namespace_mountinfo_and_fdinfo_share_one_mount_identity_map() {
 #[test]
 fn redirected_regular_stdin_and_stdout_fdinfo_are_stable() {
     let _guard = hermit_run_lock();
-    assert_runs_equal_while_host_mountinfo_stable(
+    assert_runs_equal(
         redirected_regular_stdio_fdinfo,
         "redirected regular stdio fdinfo changed across runs",
     );
