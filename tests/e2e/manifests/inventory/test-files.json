@@ -2386,7 +2386,7 @@
       "disposition": "guest-fixture",
       "path": "tests/c/pty_blocking_read.c",
       "runner": "hermit-cli/tests/pty_blocking_read.rs",
-      "why": "tests/c/pty_blocking_read.c is owned by hermit-cli/tests/pty_blocking_read.rs: The Rust CLI integration test compiles this one-process probe, which opens a pseudoterminal pair, writes a line to the master, and reads the slave with and without O_NONBLOCK, and requires both forms to return the buffered line under --strict on ptrace and the blocking form to verify at bitwise parity (dh-s0wj1y: the slave classified as a regular file took the deterministic fill-the-buffer read loop and waited in the kernel holding the scheduler turn); it remains a guest fixture because a generic manifest cannot run the guest's two argument forms against a native control."
+      "why": "tests/c/pty_blocking_read.c is owned by hermit-cli/tests/pty_blocking_read.rs: The Rust CLI integration test compiles this one-process probe, which opens a pseudoterminal pair, writes a line to the master, and reads the slave with and without O_NONBLOCK, and requires both forms to return the buffered line under --strict on ptrace and the blocking form to verify at bitwise parity (dh-s0wj1y: the slave classified as a regular file took the deterministic fill-the-buffer read loop and waited in the kernel holding the scheduler turn); hermit-cli/tests/record_replay.rs also runs its ptsname form under record start --verify, requiring /dev/pts/0 while the host holds ptys (dh-bfvljp); it remains a guest fixture because a generic manifest cannot run the guest's two argument forms against a native control."
     },
     {
       "disposition": "manifest-test",

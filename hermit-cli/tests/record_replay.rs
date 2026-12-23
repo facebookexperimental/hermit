@@ -784,6 +784,81 @@ fn record_replay_gives_the_guest_a_private_ipc_namespace() {
     assert!(host_queue.exists(), "the guest removed the host's queue");
 }
 
+/// A recording's guest gets its own `devpts`, as `hermit run`'s does
+/// (dh-bfvljp): the kernel numbers its pseudoterminals from 0 whatever the
+/// host holds, and its replay matches. The test holds host ptys across the
+/// recording first, which takes the host's lowest free indices, so a guest
+/// allocating from the host's instance could not print `/dev/pts/0`. The
+/// guest is `tests/c/pty_blocking_read.c` in its `ptsname` form, which opens
+/// a pair and prints the slave's name.
+#[test]
+fn record_replay_gives_the_guest_a_private_devpts() {
+    let _guard = hermit_record_lock();
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("hermit-cli should be inside the repository");
+    let build = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("failed to create the guest build directory");
+    let guest = build.path().join("pty_blocking_read");
+    let compilation = Command::new("cc")
+        .args(["-O1", "-std=c11", "-Wall", "-Wextra", "-Werror"])
+        .arg(repository.join("tests/c/pty_blocking_read.c"))
+        .arg("-o")
+        .arg(&guest)
+        .output()
+        .expect("failed to run cc for the pty guest");
+    assert!(compilation.status.success(), "{compilation:?}");
+
+    let mut held = Vec::new();
+    let mut held_numbers = Vec::new();
+    for _ in 0..8 {
+        let ptmx = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/ptmx")
+            .expect("open a host pty");
+        let mut number: libc::c_uint = 0;
+        // SAFETY: TIOCGPTN writes one unsigned int through the pointer.
+        let rc = unsafe {
+            libc::ioctl(
+                std::os::fd::AsRawFd::as_raw_fd(&ptmx),
+                libc::TIOCGPTN,
+                &mut number,
+            )
+        };
+        assert_eq!(rc, 0, "TIOCGPTN on a host pty");
+        held.push(ptmx);
+        held_numbers.push(number);
+    }
+
+    let data_dir = tempfile::tempdir().expect("failed to create Hermit recording directory");
+    let mut command = Command::new("timeout");
+    command
+        .args(["--kill-after=5s", "45s"])
+        .arg(env!("CARGO_BIN_EXE_hermit"))
+        .args(["record", "start", "--verify", "--record-timeout=30"])
+        .arg(format!("--data-dir={}", data_dir.path().display()))
+        .arg("--")
+        .arg(&guest)
+        .arg("ptsname");
+    let output = command_output(command, "record/replay in a private devpts");
+    drop(held);
+    let combined_output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("pts name /dev/pts/0\n"),
+        "the recording's guest was not numbered from 0 while the host held \
+         {held_numbers:?}:\n{combined_output}"
+    );
+    assert!(
+        combined_output.contains("Success: replay matched recording."),
+        "Hermit did not report matching replay:\n{combined_output}"
+    );
+}
+
 /// Records `script` with standard output `record_stdout`, then lets `prepare`
 /// reset host state and replays the recording with `--autopilot` and standard
 /// output `replay_stdout`, returning the replay's output.

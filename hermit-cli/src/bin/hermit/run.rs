@@ -93,10 +93,12 @@ use super::container::is_dev_shm;
 use super::container::is_in_dev_shm;
 use super::container::namespace_container;
 use super::container::private_dev_shm;
+use super::container::private_devpts;
 use super::container::private_mqueue;
 use super::container::refuse_bind_from_host_dev_shm;
 use super::container::refuse_binds_on_autofs;
 use super::container::refuse_covered_bind_source;
+use super::container::refuse_mount_below_private_devpts;
 use super::container::refuse_mount_below_private_mqueue;
 use super::container::refuse_mounts_landing_on_root;
 use super::global_opts::GlobalOpts;
@@ -192,13 +194,28 @@ fn refuse_below_private_mqueue(
     binds: &[Bind],
     is_dir: impl Fn(&Path) -> bool,
 ) -> Result<(), Error> {
-    refuse_mount_below_private_mqueue(
-        mounts
-            .iter()
-            .map(|mount| mount.get_target())
-            .chain(binds.iter().map(|bind| bind_paths(bind).1)),
-        is_dir,
-    )
+    refuse_mount_below_private_mqueue(caller_mount_targets(mounts, binds), is_dir)
+}
+
+/// [`refuse_below_private_mqueue`] for the guest's own `/dev/pts`.
+fn refuse_below_private_devpts(
+    mounts: &[MountArg],
+    binds: &[Bind],
+    is_dir: impl Fn(&Path) -> bool,
+) -> Result<(), Error> {
+    refuse_mount_below_private_devpts(caller_mount_targets(mounts, binds), is_dir)
+}
+
+/// Every `--mount` and `--bind` target, which the private-filesystem rules
+/// must see together.
+fn caller_mount_targets<'a>(
+    mounts: &'a [MountArg],
+    binds: &'a [Bind],
+) -> impl Iterator<Item = &'a Path> + Clone {
+    mounts
+        .iter()
+        .map(|mount| mount.get_target())
+        .chain(binds.iter().map(|bind| bind_paths(bind).1))
 }
 
 /// Refuse a `--mount` target before setup, by the host's paths
@@ -219,19 +236,21 @@ fn validate_mount_targets(
 }
 
 /// Refuse a non-image run's `--mount` and `--bind` targets by the host's
-/// paths, in this order: first a target the guest's own `/dev/mqueue`
-/// would cover ([`refuse_below_private_mqueue`], by `is_dir`), then a
-/// missing `--mount` target ([`validate_mount_targets`], by `exists`).
-/// The mqueue rule goes first because existence on the host says nothing
-/// about it: a target below the private `/dev/mqueue` is refused whether
-/// or not the host has that path.
+/// paths, in this order: first a target the guest's own `/dev/mqueue` or
+/// `/dev/pts` would cover ([`refuse_below_private_mqueue`],
+/// [`refuse_below_private_devpts`], by `is_dir`), then a missing `--mount`
+/// target ([`validate_mount_targets`], by `exists`). The private rules go
+/// first because existence on the host says nothing about them: a target
+/// below either private filesystem is refused whether or not the host has
+/// that path.
 fn refuse_host_mount_targets(
     mounts: &[MountArg],
     binds: &[Bind],
     exists: impl Fn(&Path) -> bool,
     is_dir: impl Fn(&Path) -> bool,
 ) -> Result<(), Error> {
-    refuse_below_private_mqueue(mounts, binds, is_dir)?;
+    refuse_below_private_mqueue(mounts, binds, &is_dir)?;
+    refuse_below_private_devpts(mounts, binds, is_dir)?;
     validate_mount_targets(mounts, exists)
 }
 
@@ -7126,6 +7145,39 @@ fn a_bind_below_dev_mqueue_is_decided_with_the_mounts() {
     );
 }
 
+/// The below-devpts refusal sees both flags together, as the mqueue one
+/// does, and it goes ahead of target existence.
+#[test]
+fn a_target_below_the_private_dev_pts_is_refused() {
+    let dev_pts = |path: &Path| path == Path::new("/dev/pts");
+    let opts = |args: &[&str]| {
+        let mut argv = vec!["hermit", "run"];
+        argv.extend(args);
+        argv.push("/bin/true");
+        run_opts_for(&argv)
+    };
+    let covered = opts(&["--bind=/srv:/dev/pts", "--bind=/srv:/dev/pts/x"]);
+    assert!(
+        refuse_below_private_devpts(&covered.mount, &covered.bind, dev_pts).is_ok(),
+        "a --bind at /dev/pts covers it for a --bind below"
+    );
+    let uncovered = opts(&["--mount=type=tmpfs,target=/dev/pts/below"]);
+    let refused =
+        refuse_host_mount_targets(&uncovered.mount, &uncovered.bind, |_: &Path| false, dev_pts)
+            .unwrap_err()
+            .to_string();
+    assert!(
+        refused.contains(
+            "cannot mount at /dev/pts/below: the guest's /dev/pts is its own devpts instance"
+        ),
+        "{refused}"
+    );
+    assert!(
+        refuse_below_private_devpts(&uncovered.mount, &uncovered.bind, |_: &Path| false).is_ok(),
+        "a host without /dev/pts gets no private one"
+    );
+}
+
 /// A general `--bind` suppresses Hermit's private `/dev/shm` and
 /// `/dev/mqueue` like a `--mount` at the same target (at, or above, via
 /// `/dev` or `/`), instead of being mounted and then covered; and a
@@ -7193,6 +7245,21 @@ fn a_general_bind_suppresses_the_private_dev_shm_and_mqueue() {
                 .count(),
             usize::from(cover.ends_with("/dev/mqueue")),
             "{cover}: the private /dev/mqueue must be suppressed: {targets:?}"
+        );
+    }
+    assert!(
+        plan_targets(&[]).contains(&PathBuf::from("/dev/pts")),
+        "baseline plan mounts the private /dev/pts"
+    );
+    for cover in ["--bind=/srv:/dev/pts", "--bind=/srv:/dev"] {
+        let targets = plan_targets(&[cover]);
+        assert_eq!(
+            targets
+                .iter()
+                .filter(|t| *t == Path::new("/dev/pts"))
+                .count(),
+            usize::from(cover.ends_with("/dev/pts")),
+            "{cover}: the private /dev/pts must be suppressed: {targets:?}"
         );
     }
     // Ordering: the replacement /dev/shm bind installs before a bind
@@ -22844,8 +22911,8 @@ impl RunOpts {
             .chain(self.bind.iter().map(|bind| bind_paths(bind).1))
     }
 
-    /// Every caller mount and bind target, for the private-mqueue
-    /// suppression and below-mqueue refusal, which must see both flags'
+    /// Every caller mount and bind target, for the private filesystems'
+    /// suppression and below-them refusals, which must see both flags'
     /// targets or a bind can be mounted and then silently covered.
     fn user_mount_targets(&self) -> Vec<&Path> {
         self.dev_shm_covering_targets().collect()
@@ -22865,7 +22932,7 @@ impl RunOpts {
     /// a backend's); the e9patch overlay (a backend's own); the private `/tmp`
     /// here only when its directory is in the host's `/dev/shm`; the private
     /// `/dev/shm`; the caller's mounts and binds below it; the private `/tmp`;
-    /// and the private `/dev/mqueue`.
+    /// and the private `/dev/mqueue` and `/dev/pts`.
     fn mounts(&self, tmpfs: &Path) -> Result<PreparedMounts, Error> {
         self.mounts_on(tmpfs, HostLayout::of_host())
     }
@@ -22907,8 +22974,9 @@ impl RunOpts {
     ///   launch again before it makes that directory, refuses any such step
     ///   beside it ([`Self::refuse_steps_into_dev_shm_after_private_tmp`]);
     ///   then no caller's step comes after it;
-    /// - the private `/tmp` otherwise and the private `/dev/mqueue`
-    ///   (`private_mqueue`) come after every caller's step.
+    /// - the private `/tmp` otherwise and the private `/dev/mqueue` and
+    ///   `/dev/pts` (`private_mqueue`, `private_devpts`) come after every
+    ///   caller's step, and a caller's target below either is refused.
     ///
     /// The limit: the container's own `/proc` (`container_proc_mount`, or
     /// `Mount::proc` under `--namespace-only`) comes first, and the check
@@ -23263,6 +23331,9 @@ impl RunOpts {
         mounts.extend(private_tmp);
         mounts.extend(
             private_mqueue(self.user_mount_targets().into_iter())?.map(PlannedMount::hermit),
+        );
+        mounts.extend(
+            private_devpts(self.user_mount_targets().into_iter())?.map(PlannedMount::hermit),
         );
 
         Ok(PreparedMounts {

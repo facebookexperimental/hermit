@@ -3584,6 +3584,53 @@ pub(super) fn private_mqueue<'a>(
     ))
 }
 
+/// Where a guest's pseudoterminals live.
+pub(super) const GUEST_DEV_PTS: &str = "/dev/pts";
+
+/// The guest's own `devpts`, a fresh instance over the host's, so the kernel
+/// numbers the guest's pseudoterminals from 0 in the guest's own order of
+/// opening them (dh-bfvljp). The host's instance instead hands out the
+/// lowest index free on the whole host, and that index reaches the guest
+/// through every channel at once: `TIOCGPTN` writes it into guest memory,
+/// where glibc's `ptsname` formats `/dev/pts/N` from it, and the slave's
+/// name, its `st_rdev`, its inode and its `/proc/self/fd` link all carry it,
+/// so a program that prints its slave's name prints host state. Image mode
+/// mounts the same fresh instance ([`image_container`]); `ptmxmode=0666`
+/// makes the instance's own `pts/ptmx` usable, and a host `/dev/ptmx` node
+/// allocates from the mount namespace's instance once one is mounted there,
+/// as a `/dev/ptmx` symlink into `pts/` does by resolution.
+///
+/// An inherited controlling terminal keeps working through its descriptor
+/// and `/dev/tty`, which this mount does not touch. Naming its slave does
+/// not: `ttyname` on a host slave answers ENODEV, because that `/dev/pts/N`
+/// is not in the guest's namespace. That is the kernel's own answer in this
+/// namespace shape, measured natively, not a Hermit invention.
+///
+/// Mounted `nosuid` and `noexec`, last in the plan with the private
+/// `/dev/mqueue`: every caller's mount installs first, so a source below
+/// the host's `/dev/pts` still names the host's terminal, and nothing is
+/// mounted into the fresh instance.
+///
+/// `None` where one of the caller's mounts at `user_targets` covers
+/// `/dev/pts` (a mount at `/dev/pts`, `/dev` or `/`; a bind of the host's
+/// `/dev/pts` keeps the host's terminals there), or where the host has no
+/// `/dev/pts`. A caller's mount below `/dev/pts`, which the private mount
+/// would cover, is refused ([`refuse_mount_below_private_devpts`]).
+pub(super) fn private_devpts<'a>(
+    user_targets: impl Iterator<Item = &'a Path> + Clone,
+) -> Result<Option<Mount>, Error> {
+    let target = Path::new(GUEST_DEV_PTS);
+    if !is_uncovered_directory(target, user_targets.clone(), Path::is_dir) {
+        return Ok(None);
+    }
+    refuse_mount_below_private_devpts(user_targets, Path::is_dir)?;
+    Ok(Some(
+        Mount::devpts(target)
+            .data("newinstance,ptmxmode=0666")
+            .flags(MountFlags::MS_NOSUID | MountFlags::MS_NOEXEC),
+    ))
+}
+
 /// Refuse a mount at one of the caller's targets `user_targets` that the
 /// guest's own `/dev/mqueue` ([`private_mqueue`]) would cover: one below
 /// `/dev/mqueue`, where the host has that directory (by `is_dir`) and no
@@ -3596,7 +3643,38 @@ pub(super) fn refuse_mount_below_private_mqueue<'a>(
     user_targets: impl Iterator<Item = &'a Path> + Clone,
     is_dir: impl Fn(&Path) -> bool,
 ) -> Result<(), Error> {
-    let target = Path::new(GUEST_DEV_MQUEUE);
+    refuse_mount_below_private(
+        Path::new(GUEST_DEV_MQUEUE),
+        "its own mqueue filesystem",
+        user_targets,
+        is_dir,
+    )
+}
+
+/// [`refuse_mount_below_private_mqueue`] for the guest's own `/dev/pts`
+/// ([`private_devpts`]), checked the same way and for the same reason: a
+/// host's `/dev/pts` holds only the host's terminals.
+pub(super) fn refuse_mount_below_private_devpts<'a>(
+    user_targets: impl Iterator<Item = &'a Path> + Clone,
+    is_dir: impl Fn(&Path) -> bool,
+) -> Result<(), Error> {
+    refuse_mount_below_private(
+        Path::new(GUEST_DEV_PTS),
+        "its own devpts instance",
+        user_targets,
+        is_dir,
+    )
+}
+
+/// Refuse a caller's target below `target`, where Hermit mounts the guest's
+/// private filesystem `description` names, unless another of the caller's
+/// mounts already covers `target` or the host has no such directory.
+fn refuse_mount_below_private<'a>(
+    target: &Path,
+    description: &str,
+    user_targets: impl Iterator<Item = &'a Path> + Clone,
+    is_dir: impl Fn(&Path) -> bool,
+) -> Result<(), Error> {
     if !is_uncovered_directory(target, user_targets.clone(), is_dir) {
         return Ok(());
     }
@@ -3606,9 +3684,12 @@ pub(super) fn refuse_mount_below_private_mqueue<'a>(
         .find(|user| canonical_mount_target(user).starts_with(&resolved))
     {
         anyhow::bail!(
-            "cannot mount at {}: the guest's /dev/mqueue is its own mqueue filesystem, which \
-             would cover it; mount at /dev/mqueue itself to replace it",
-            below.display()
+            "cannot mount at {}: the guest's {} is {}, which would cover it; mount at {} \
+             itself to replace it",
+            below.display(),
+            target.display(),
+            description,
+            target.display()
         );
     }
     Ok(())

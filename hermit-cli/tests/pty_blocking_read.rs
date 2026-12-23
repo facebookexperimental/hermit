@@ -505,15 +505,14 @@ fn pty_blocking_read_verify_master_close() {
     );
 }
 
-/// The host's pty number reaches the guest (dh-bfvljp): the slave's
-/// name is the host devpts index, so a run's output depends on which
-/// host ptys are open. This pins the leak as it stands. Between two
-/// strict runs the test holds host ptys until one has the index the
-/// first run's guest got, so the second run cannot get it, and the two
-/// names differ. When dh-bfvljp gives the guest a deterministic
-/// numbering, this assertion must flip to require equal names.
+/// The host's pty number does not reach the guest (dh-bfvljp): the
+/// guest's container mounts a fresh devpts, so the kernel numbers the
+/// guest's pseudoterminals from 0 whatever the host holds. The test
+/// holds host ptys across both strict runs first, which takes the
+/// host's lowest free indices, so a guest allocating from the host's
+/// instance could not print `/dev/pts/0` in either run.
 #[test]
-fn pty_slave_name_shows_the_host_pty_number() {
+fn pty_slave_name_ignores_the_host_pty_number() {
     fn guest_name(case: &str) -> String {
         let (guest, _) = prepared(case);
         let output = run_hermit(
@@ -537,13 +536,9 @@ fn pty_slave_name_shows_the_host_pty_number() {
             .find_map(|line| line.strip_prefix("pts name ").map(str::to_owned))
             .expect("the guest prints its slave's name")
     }
-    let first = guest_name("ptsname-first");
-    let index: u32 = first
-        .strip_prefix("/dev/pts/")
-        .and_then(|n| n.parse().ok())
-        .expect("a /dev/pts/N name");
     let mut held = Vec::new();
-    for _ in 0..256 {
+    let mut held_numbers = Vec::new();
+    for _ in 0..8 {
         let ptmx = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -560,16 +555,18 @@ fn pty_slave_name_shows_the_host_pty_number() {
         };
         assert_eq!(rc, 0, "TIOCGPTN on a host pty");
         held.push(ptmx);
-        if number == index {
-            break;
-        }
+        held_numbers.push(number);
     }
+    let first = guest_name("ptsname-first");
     let second = guest_name("ptsname-second");
     drop(held);
-    assert_ne!(
+    assert_eq!(
         first, second,
-        "the guest saw the same pty name although the host index it got first is held: if \
-         dh-bfvljp now numbers guest ptys deterministically, flip this test to require equality"
+        "the guest's pty name changed between runs while the host held {held_numbers:?}"
+    );
+    assert_eq!(
+        first, "/dev/pts/0",
+        "the guest's first pty was not numbered from 0 while the host held {held_numbers:?}"
     );
 }
 

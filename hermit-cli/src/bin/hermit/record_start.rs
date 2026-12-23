@@ -48,6 +48,7 @@ use super::container::identity_hardening_mounts;
 use super::container::is_below_dev_shm;
 use super::container::namespace_container;
 use super::container::private_dev_shm;
+use super::container::private_devpts;
 use super::container::private_mqueue;
 use super::container::refuse_bind_from_host_dev_shm;
 use super::container::refuse_binds_on_autofs;
@@ -685,7 +686,8 @@ impl StartOpts {
     /// - `backend_mounts` (e9patch's overlay of the rewritten program) come
     ///   after the caller's mounts, and precede only the steps into the
     ///   private shared-memory filesystem;
-    /// - the private `/dev/mqueue` comes last.
+    /// - the private `/dev/mqueue` and `/dev/pts` come last, and a
+    ///   caller's target below either is refused.
     ///
     /// The limit: the container's own `/proc` comes first, and the check
     /// answers a lookup below `/proc` from Hermit's own process at check time,
@@ -727,6 +729,9 @@ impl StartOpts {
         );
         plan.extend(
             private_mqueue(self.mount.iter().map(Mount::get_target))?.map(PlannedMount::hermit),
+        );
+        plan.extend(
+            private_devpts(self.mount.iter().map(Mount::get_target))?.map(PlannedMount::hermit),
         );
         Ok(plan)
     }
@@ -2031,6 +2036,14 @@ mod tests {
                 .collect();
             super::super::container::plan_agrees_with(&options.caller_mount_plan(), &installed)
                 .unwrap_or_else(|why| panic!("{flags:?}: {why}"));
+            // A recording's guest gets its own devpts, as a run's does, so a
+            // recording cannot leak the host's pty numbers either.
+            assert!(
+                installed
+                    .iter()
+                    .any(|mount| mount.get_target() == Path::new("/dev/pts")),
+                "{flags:?}: the recording's plan mounts no private /dev/pts"
+            );
         }
     }
 
