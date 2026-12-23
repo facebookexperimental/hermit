@@ -25,7 +25,16 @@ Drop records: lines "Test-Dropped: <id> -- <reason>" (commit trailers
   dumped from `git log base..head`); every other line is ignored.
   <id> is a census ID, <package>/<binary-id>/<test>, or an e2e cell,
   e2e:<test>|<backend>|<mode>|<lane>; a record with any other ID, or
-  with no reason, fails naming the record.
+  with no reason, fails naming the record. Declare the census ID in
+  the trailer. A trailer may instead spell its test the way run
+  records print it (<package>$<test> or <package>::<target>$<test>),
+  and the supply that holds every suite's base resolves that spelling
+  before the records reach a node, but only when exactly one base ID
+  shares its package, target and test. One that names nothing, or
+  names two tests because the display form dropped the target kind,
+  still arrives here and fails by name. This checker resolves nothing
+  itself: it sees one suite's base, while the records reach every
+  counted node.
 Exit: 0 pass, 1 unrecorded disappearance / unreasoned skip|omit /
   malformed drop record, 2 usage.
 """

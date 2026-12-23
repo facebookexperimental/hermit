@@ -3061,6 +3061,53 @@ pub(crate) mod tests {
         );
     }
 
+    /// Without a cache directory every admission measures, and
+    /// says so. No verdict from the first admission may stand in
+    /// for the second, even though both pass.
+    #[test]
+    fn without_a_cache_directory_every_admission_measures() {
+        let host = cache_host();
+        let xcr0 = live_xcr0();
+        let measures = std::cell::Cell::new(0usize);
+        for _ in 0..2 {
+            let warnings = std::cell::RefCell::new(Vec::new());
+            let decided = decided_probe_at(
+                None,
+                &DecidedSources {
+                    host: &|| host.clone(),
+                    facts: &|| {
+                        xstate_probe::decided_key_facts(
+                            xcr0,
+                            &xstate_probe::ProbeOptions::default(),
+                        )
+                    },
+                    facts_on: &|cpu| {
+                        xstate_probe::decided_key_facts_on(
+                            cpu,
+                            &xstate_probe::ProbeOptions::default(),
+                        )
+                    },
+                },
+                xcr0,
+                std::time::Instant::now(),
+                std::time::Duration::from_secs(30),
+                &|text| warnings.borrow_mut().push(text.to_owned()),
+                |_, _, measure_announce| {
+                    measure_announce();
+                    measures.set(measures.get() + 1);
+                    Ok(probe_report(xcr0))
+                },
+            );
+            assert_eq!(decided, Ok(probe_report(xcr0)));
+            assert_eq!(
+                warnings.borrow().as_slice(),
+                [QUALIFY_WARNING_NOT_CACHED.to_owned()],
+                "each admission says it measures again"
+            );
+        }
+        assert_eq!(measures.get(), 2, "every admission measures");
+    }
+
     /// The auto answer is pinned at first use for the process -
     /// a decided dynamic refusal included - through the production
     /// pin path: a second answer never replaces it. Undecided
