@@ -100,6 +100,7 @@ use crate::tool_local::RobustListWake;
 use crate::tool_local::ThreadState;
 use crate::types::ChildWaitExitClass;
 use crate::types::ChildWaitSelector;
+use crate::types::ChildWaitSnapshot;
 use crate::types::ChildWaitSpec;
 use crate::types::DetPid;
 use crate::types::DetTid;
@@ -6604,7 +6605,7 @@ impl<T: RunMode> Detcore<T> {
             .map(|selector| terminal_child_wait_spec(selector, dettid, call.options().bits()));
         let complete_lineage = guest.config().backend.tracks_process_children;
         let managed_spec = if let Some(spec) = spec {
-            let (_, has_child) = ready_child_wait(guest, spec).await;
+            let ChildWaitSnapshot { has_child, .. } = ready_child_wait(guest, spec).await;
             (has_child || complete_lineage).then_some(spec)
         } else {
             None
@@ -6618,7 +6619,9 @@ impl<T: RunMode> Detcore<T> {
             );
             if let Some(spec) = spec {
                 'select_child: loop {
-                    let (ready, has_child) = ready_child_wait(guest, spec).await;
+                    let ChildWaitSnapshot {
+                        ready, has_child, ..
+                    } = ready_child_wait(guest, spec).await;
                     let Some(child) = ready else {
                         break if has_child {
                             0
@@ -6695,7 +6698,9 @@ impl<T: RunMode> Detcore<T> {
                         )
                         .await?;
                     }
-                    let (ready, has_child) = ready_child_wait(guest, spec).await;
+                    let ChildWaitSnapshot {
+                        ready, has_child, ..
+                    } = ready_child_wait(guest, spec).await;
                     if let Some(child) = ready {
                         let _ = await_exact_child_physical_exit(guest, child).await;
                         let result = if serial_emulated_wait {
@@ -6719,7 +6724,9 @@ impl<T: RunMode> Detcore<T> {
                             Err(Error::Errno(Errno::ECHILD)) => {
                                 let _ = consume_child_wait(guest, child).await;
                                 if child_wait_can_retry_after_stale(spec) {
-                                    let (next_ready, _) = ready_child_wait(guest, spec).await;
+                                    let ChildWaitSnapshot {
+                                        ready: next_ready, ..
+                                    } = ready_child_wait(guest, spec).await;
                                     if stale_any_wait_must_interrupt(
                                         pending_signal.is_some(),
                                         next_ready,
@@ -7033,7 +7040,7 @@ impl<T: RunMode> Detcore<T> {
         };
         let complete_lineage = guest.config().backend.tracks_process_children;
         let managed_terminal_spec = if let Some(spec) = terminal_spec {
-            let (_, has_child) = ready_child_wait(guest, spec).await;
+            let ChildWaitSnapshot { has_child, .. } = ready_child_wait(guest, spec).await;
             (has_child || complete_lineage).then_some(spec)
         } else {
             None
@@ -7062,7 +7069,9 @@ impl<T: RunMode> Detcore<T> {
                 // number next.
                 check_retained_pidfd(guest, retained_pidfd, call).await?;
                 let selected = if let Some(spec) = terminal_spec {
-                    let (ready, has_child) = ready_child_wait(guest, spec).await;
+                    let ChildWaitSnapshot {
+                        ready, has_child, ..
+                    } = ready_child_wait(guest, spec).await;
                     if ready.is_none() && has_child {
                         // A nonsequential physical wait can already have reported
                         // a child in WNOWAIT while this snapshot still says live.
@@ -7254,10 +7263,16 @@ impl<T: RunMode> Detcore<T> {
                     )
                     .await?;
                 }
-                let (ready, has_child) = if let Some(spec) = managed_spec {
+                let ChildWaitSnapshot {
+                    ready, has_child, ..
+                } = if let Some(spec) = managed_spec {
                     ready_child_wait(guest, spec).await
                 } else {
-                    (None, true)
+                    ChildWaitSnapshot {
+                        ready: None,
+                        has_child: true,
+                        has_live_child: true,
+                    }
                 };
                 if let Some(child) = ready {
                     let _ = await_exact_child_physical_exit(guest, child).await;
@@ -7307,9 +7322,10 @@ impl<T: RunMode> Detcore<T> {
                         Err(Errno::ECHILD) => {
                             let _ = consume_child_wait(guest, child).await;
                             if managed_spec.is_some_and(child_wait_can_retry_after_stale) {
-                                let (next_ready, _) =
-                                    ready_child_wait(guest, managed_spec.expect("managed spec"))
-                                        .await;
+                                let ChildWaitSnapshot {
+                                    ready: next_ready, ..
+                                } = ready_child_wait(guest, managed_spec.expect("managed spec"))
+                                    .await;
                                 if stale_any_wait_must_interrupt(
                                     pending_signal.is_some(),
                                     next_ready,

@@ -6838,10 +6838,7 @@ impl GlobalState {
             ),
             GlobalRequest::ReadyChildWait(parent, selector) => {
                 let sched = self.lock_rpc_scheduler(false).await;
-                R::ReadyChildWait((
-                    sched.ready_child_wait(parent, selector),
-                    sched.has_child_wait_target(parent, selector),
-                ))
+                R::ReadyChildWait(sched.child_wait_snapshot(parent, selector))
             }
             GlobalRequest::ConsumeChildWait(parent, child) => R::ConsumeChildWait({
                 let mut sched = self.lock_rpc_scheduler(false).await;
@@ -9780,8 +9777,19 @@ pub enum SignalScope {
 /// `ProcessImageId`) to the shared open-file model's open file description,
 /// the image a write-served procfs `mem` file was opened by, and
 /// `ProcessImageId` and its response, the image a process runs now, which
-/// each served write compares with it; 77 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 77;
+/// each served write compares with it. 78 retypes
+/// `GlobalResponse::ReadyChildWait` from a pair to `ChildWaitSnapshot`,
+/// which types.rs defines: the ready child, whether any child matches the
+/// selector, and whether one still lives. The third fact is what a stop- or
+/// continue-only `waitid` answers from, since Linux makes a zombie eligible
+/// only through `WEXITED`, and bincode encodes it by position in every
+/// child-wait reply, on every backend that asks the scheduler for one. The
+/// same revision brings `ChildWaitSnapshot` itself into the digest (domain
+/// 19, `CHILD_WAIT_SNAPSHOT_WIRE`), as 67 brought `TaskStatFacts`, because
+/// types.rs sits outside every digested file and a later field on it would
+/// otherwise move the reply's layout with the fingerprint unchanged; 78 is
+/// current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 78;
 
 /// A pseudoterminal's reader lock, `GlobalRequest::PtyReader`'s key: the
 /// terminal every reader of it shares, as `n_tty_read`'s
@@ -11202,7 +11210,7 @@ pub enum GlobalResponse {
     RegisterPosixTimer(()),
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(PR-841): Review logical alarm query RPC.
-    ReadyChildWait((Option<DetPid>, bool)),
+    ReadyChildWait(ChildWaitSnapshot),
     ConsumeChildWait(bool),
     ProcessGroup(Option<DetPid>),
     SetProcessGroup(bool),
@@ -15310,7 +15318,7 @@ where
     resource_request(guest, resources).await
 }
 
-pub async fn ready_child_wait<G, T>(guest: &mut G, spec: ChildWaitSpec) -> (Option<DetPid>, bool)
+pub async fn ready_child_wait<G, T>(guest: &mut G, spec: ChildWaitSpec) -> ChildWaitSnapshot
 where
     G: Guest<Detcore<T>>,
     T: RunMode,

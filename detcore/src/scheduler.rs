@@ -160,6 +160,7 @@ use crate::syscalls::pi_futex::PiHandOver;
 use crate::syscalls::read_kernel_signal_state;
 use crate::types::ChildWaitExitClass;
 use crate::types::ChildWaitSelector;
+use crate::types::ChildWaitSnapshot;
 use crate::types::ChildWaitSpec;
 use crate::types::DetPid;
 use crate::types::DetTid;
@@ -17152,6 +17153,29 @@ impl Scheduler {
             .keys()
             .copied()
             .any(|child| self.child_matches_wait(parent, child, spec))
+    }
+
+    /// Whether a matching child still lives. Linux only makes a zombie
+    /// eligible through `WEXITED` (`do_wait`, kernel/exit.c), so a wait that
+    /// names stop or continue events alone finds a child exactly when this
+    /// holds: a selector holding only zombies answers ECHILD, and one
+    /// holding a live child beside a zombie has no event yet.
+    pub fn has_live_child_wait_target(&self, parent: DetPid, spec: ChildWaitSpec) -> bool {
+        self.thread_tree.process_wait.keys().copied().any(|child| {
+            self.child_matches_wait(parent, child, spec)
+                && !self.logically_exited_processes.contains(&child)
+        })
+    }
+
+    /// The three child-wait facts about one selector, read together so a
+    /// wait can't combine a ready child from one moment with a live child
+    /// from another.
+    pub fn child_wait_snapshot(&self, parent: DetPid, spec: ChildWaitSpec) -> ChildWaitSnapshot {
+        ChildWaitSnapshot {
+            ready: self.ready_child_wait(parent, spec),
+            has_child: self.has_child_wait_target(parent, spec),
+            has_live_child: self.has_live_child_wait_target(parent, spec),
+        }
     }
 
     /// Whether `process` exited and no wait has consumed it yet: a zombie.

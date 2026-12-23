@@ -51,6 +51,7 @@ use crate::scheduler::pid_namespaces::GuestPidAnswer;
 use crate::tool_global::GlobalRequest;
 use crate::tool_global::GlobalResponse;
 use crate::tool_global::ResumeStatus;
+use crate::types::ChildWaitSnapshot;
 use crate::types::DetPid;
 use crate::types::ExactChildWaitState;
 use crate::types::LogicalTime;
@@ -111,7 +112,7 @@ struct CpuClockGuest {
     probe_reports: Option<(i32, i32)>,
     /// What the scheduler answers a wait that asks for a ready child, where
     /// a test scripts it; any other such question panics.
-    ready_child: Option<(Option<DetPid>, bool)>,
+    ready_child: Option<ChildWaitSnapshot>,
     /// What the scheduler answers for the state of an exact child's exit,
     /// where a test scripts it.
     exit_state: Option<ExactChildWaitState>,
@@ -1229,7 +1230,7 @@ async fn waitid_through_a_pidfd_probes_its_process_never_its_number() {
 /// `requests` of the scheduler, the last of which is the check that failed.
 async fn wait_across_a_reuse_is_echild(
     options: i32,
-    ready_child: Option<(Option<DetPid>, bool)>,
+    ready_child: Option<ChildWaitSnapshot>,
     exit_state: Option<ExactChildWaitState>,
     checks: usize,
     probes: &[(i32, libc::pid_t, i32)],
@@ -1279,7 +1280,11 @@ async fn wait_across_a_reuse_is_echild(
 async fn waitid_through_a_pidfd_rechecks_after_the_one_shot_hand_off() {
     wait_across_a_reuse_is_echild(
         libc::WEXITED | libc::WNOHANG,
-        Some((None, true)),
+        Some(ChildWaitSnapshot {
+            ready: None,
+            has_child: true,
+            has_live_child: true,
+        }),
         None,
         1,
         &[],
@@ -1295,7 +1300,11 @@ async fn waitid_through_a_pidfd_rechecks_after_the_one_shot_hand_off() {
 async fn waitid_through_a_pidfd_rechecks_after_its_first_hand_off() {
     wait_across_a_reuse_is_echild(
         libc::WEXITED,
-        Some((None, true)),
+        Some(ChildWaitSnapshot {
+            ready: None,
+            has_child: true,
+            has_live_child: true,
+        }),
         None,
         1,
         &[],
@@ -1310,7 +1319,11 @@ async fn waitid_through_a_pidfd_rechecks_after_its_first_hand_off() {
 async fn waitid_through_a_pidfd_rechecks_before_parking() {
     wait_across_a_reuse_is_echild(
         libc::WEXITED,
-        Some((None, true)),
+        Some(ChildWaitSnapshot {
+            ready: None,
+            has_child: true,
+            has_live_child: true,
+        }),
         None,
         2,
         &[],
@@ -1331,7 +1344,11 @@ async fn waitid_through_a_pidfd_rechecks_before_parking() {
 async fn waitid_through_a_pidfd_rechecks_on_waking() {
     wait_across_a_reuse_is_echild(
         libc::WEXITED,
-        Some((None, true)),
+        Some(ChildWaitSnapshot {
+            ready: None,
+            has_child: true,
+            has_live_child: true,
+        }),
         None,
         3,
         &[],
@@ -1355,7 +1372,11 @@ async fn waitid_through_a_pidfd_rechecks_on_waking() {
 async fn waitid_through_a_pidfd_rechecks_before_binding_its_ready_child() {
     wait_across_a_reuse_is_echild(
         libc::WEXITED,
-        Some((Some(DetPid::from_raw(OTHER_PROCESS)), true)),
+        Some(ChildWaitSnapshot {
+            ready: Some(DetPid::from_raw(OTHER_PROCESS)),
+            has_child: true,
+            has_live_child: false,
+        }),
         Some(ExactChildWaitState::LogicallyExited),
         4,
         &[],
@@ -1406,7 +1427,11 @@ async fn waitid_through_a_pidfd_rechecks_before_each_poll() {
 async fn waitid_through_a_pidfd_rechecks_after_waiting_for_a_physical_exit() {
     wait_across_a_reuse_is_echild(
         libc::WEXITED | libc::WNOHANG,
-        Some((Some(DetPid::from_raw(OTHER_PROCESS)), true)),
+        Some(ChildWaitSnapshot {
+            ready: Some(DetPid::from_raw(OTHER_PROCESS)),
+            has_child: true,
+            has_live_child: false,
+        }),
         Some(ExactChildWaitState::PhysicalExitPending),
         2,
         &[],
@@ -1432,7 +1457,11 @@ async fn waitid_through_a_pidfd_rechecks_after_waiting_for_a_physical_exit() {
 async fn waitid_through_a_pidfd_rechecks_after_yielding_for_its_ready_child() {
     wait_across_a_reuse_is_echild(
         libc::WEXITED | libc::WNOHANG,
-        Some((Some(DetPid::from_raw(OTHER_PROCESS)), true)),
+        Some(ChildWaitSnapshot {
+            ready: Some(DetPid::from_raw(OTHER_PROCESS)),
+            has_child: true,
+            has_live_child: false,
+        }),
         Some(ExactChildWaitState::LogicallyExited),
         3,
         &[(
@@ -1474,7 +1503,11 @@ async fn waitid_through_a_nonblocking_pidfd_injects_wnohang_for_its_ready_child(
     // The wait hands off (`RequestResources`) once, to snapshot its pidfd's
     // flags.
     guest.blocking_wait = true;
-    guest.ready_child = Some((Some(DetPid::from_raw(OTHER_PROCESS)), true));
+    guest.ready_child = Some(ChildWaitSnapshot {
+        ready: Some(DetPid::from_raw(OTHER_PROCESS)),
+        has_child: true,
+        has_live_child: false,
+    });
     guest.exit_state = Some(ExactChildWaitState::LogicallyExited);
     guest.probe_limit = 1;
     *guest.reuse_after_questions.lock().unwrap() = Some(4);

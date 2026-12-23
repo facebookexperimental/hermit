@@ -589,6 +589,23 @@ mod tests {
         // renumbered to 77 at integration; digest recomputed over the
         // merged definitions by the revision test itself.
         (77, "7da32a852d993276", "5ee97f3678ed0832"),
+        // Retypes `GlobalResponse::ReadyChildWait` from
+        // `(Option<DetPid>, bool)` to `ChildWaitSnapshot`, adding
+        // `has_live_child`: whether any child matching the selector still
+        // lives, which a stop- or continue-only `waitid` answers from,
+        // since Linux makes a zombie eligible only through `WEXITED`
+        // (`do_wait`, kernel/exit.c). Bincode encodes the third field by
+        // position in every child-wait reply, including the in-guest
+        // runtimes' terminal waits, so a build at 77 and this one refuse
+        // each other rather than misdecode a wait. The same revision brings
+        // `ChildWaitSnapshot` into the digest (domain 19,
+        // `CHILD_WAIT_SNAPSHOT_WIRE`), as 67 brought `TaskStatFacts`: it
+        // lives in types.rs, outside every digested file, so the variant's
+        // name alone wouldn't have seen a later field. `ChildWaitSpec`,
+        // which the request carries from the same file, stays unlisted with
+        // the rest of dh-uxyyj. after(77); digest computed at this head with
+        // the revision test's own rule.
+        (78, "d69b41edb18b6546", "5ee97f3678ed0832"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
@@ -761,6 +778,15 @@ mod tests {
         "pub struct RenderedFileState {",
     ];
 
+    /// The snapshot `GlobalResponse::ReadyChildWait` carries, in types.rs
+    /// (revision 78): the ready child, whether any child matches the
+    /// selector, and whether one still lives. Every backend that waits on a
+    /// child decodes it, the in-guest runtimes included, and bincode encodes
+    /// its fields by position. Types it holds from types.rs itself (`DetPid`)
+    /// and the `ChildWaitSpec` the request carries are not listed, as with
+    /// `TASK_STAT_FACTS_WIRE` (minibeads dh-uxyyj).
+    const CHILD_WAIT_SNAPSHOT_WIRE: [&str; 1] = ["pub struct ChildWaitSnapshot {"];
+
     /// The lines of code of the item `source` declares, unindented, on the
     /// line `header`: the attributes just above it (its derives and serde
     /// attributes decide its encoding), the header, and its body through
@@ -812,7 +838,8 @@ mod tests {
     /// shared open-file model encodes, in fd.rs (`OPEN_FILE_MODEL_WIRE`),
     /// the task-stat facts in `task_stat` (`TASK_STAT_FACTS_WIRE`), the
     /// file-time types in `source` (`FILE_TIME_UPDATE_WIRE`), and the
-    /// rendered-file types in procfs/listing.rs (`RENDERED_FILE_WIRE`):
+    /// rendered-file types in procfs/listing.rs (`RENDERED_FILE_WIRE`), and
+    /// the child-wait snapshot in types.rs (`CHILD_WAIT_SNAPSHOT_WIRE`):
     /// their variants, fields, payload types, order and attributes, not
     /// their documentation.
     fn definition_digest(
@@ -852,6 +879,7 @@ mod tests {
         let task_stat_facts = wire_items(task_stat, &TASK_STAT_FACTS_WIRE);
         let file_time_update = wire_items(source, &FILE_TIME_UPDATE_WIRE);
         let rendered_file = wire_items(include_str!("procfs/listing.rs"), &RENDERED_FILE_WIRE);
+        let child_wait_snapshot = wire_items(include_str!("types.rs"), &CHILD_WAIT_SNAPSHOT_WIRE);
         let sched_answers = [
             wire_items(source, &SCHED_ANSWER_WIRE),
             wire_items(scheduler, &SCHED_VALUE_WIRE),
@@ -875,6 +903,7 @@ mod tests {
             (11, task_stat_facts.as_bytes()),
             (16, file_time_update.as_bytes()),
             (17, rendered_file.as_bytes()),
+            (19, child_wait_snapshot.as_bytes()),
         ])
     }
 

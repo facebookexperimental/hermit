@@ -2,7 +2,7 @@
 // All rights reserved.
 // Licensed under the BSD-style license found in the LICENSE file.
 
-//! Terminal waitid completion for a backend that emulates child waits
+//! Waitid completion for a backend that emulates child waits
 //! (`BackendCapabilities::emulates_child_waits`; today KVM), under Detcore's
 //! serial grant.
 //!
@@ -10,6 +10,19 @@
 //! proof. From that proof through final injection and logical consumption,
 //! nothing requests another scheduler turn. The backend owns both original output
 //! pointers, including rusage-first copy faults and the six scalar info stores.
+//!
+//! No child here can stop, so a wait naming stop or continue events never
+//! has one to report: Detcore refuses a stop signal's send by name, and the
+//! backend refuses one again (the KVM cross-process signal design). That
+//! makes Linux's no-event answer the whole of `WSTOPPED` and `WCONTINUED`
+//! on this path, and [`decide`] gives it from one scheduler snapshot. A
+//! blocking wait on one exact child parks on `WaitChild`, since admission
+//! can't return it while that child lives, and it ends in ECHILD at the
+//! child's exit. A broad selector is the exception: the scheduler admits a
+//! thread as soon as any matching child has exited, so a live child beside a
+//! zombie would return it to the run queue forever, and
+//! [`refuse_blocking_stop_or_continue`] names that case instead of inventing
+//! a poll.
 
 use super::*;
 
@@ -46,8 +59,11 @@ fn classify(call: syscalls::Waitid) -> Result<Selector, Errno> {
     if options & events == 0 || options & !allowed != 0 {
         return Err(Errno::EINVAL);
     }
-    // The supported terminal subset is narrower than Linux's valid mask.
-    if options & (libc::WSTOPPED | libc::WCONTINUED | libc::__WALL | libc::__WCLONE) != 0 {
+    // Clone-class waits stay outside this path, as they do on the physical
+    // one, until the backends register non-SIGCHLD clone children as
+    // processes. `WSTOPPED` and `WCONTINUED` are valid Linux events here:
+    // no child can produce one, which `decide` answers rather than rejects.
+    if options & (libc::__WALL | libc::__WCLONE) != 0 {
         return Err(Errno::EINVAL);
     }
     let selector = match call.which() {
@@ -127,12 +143,55 @@ enum Decision {
     Ready(DetPid),
     Complete(Result<i64, Errno>),
     Wait,
+    /// A blocking wait for stop or continue events alone over a broad
+    /// selector, with a live child to wait on. Nothing here can produce the
+    /// event, and the scheduler's child wait admits a thread as soon as any
+    /// matching child has exited, so parking would spin beside a zombie.
+    /// Linux would have ended some of these waits anyway, with EINTR on a
+    /// caught signal or ECHILD once the last matching child exited, so the
+    /// refusal does turn away waits that would have finished. An exact
+    /// selector isn't refused: it holds one child, so parking ends when that
+    /// child exits or vanishes.
+    RefuseBlocking,
 }
 
-fn decide(ready: Option<DetPid>, has_child: bool, nonblocking: bool, signaled: bool) -> Decision {
-    if let Some(child) = ready {
+/// Linux's answer to one snapshot (`do_wait` and `kernel_waitid`,
+/// kernel/exit.c). `terminal` says the caller named `WEXITED`.
+///
+/// A terminal wait takes an exited child first, whatever else arrived, then
+/// finds no child, then returns from a poll, then takes an interruption. A
+/// wait for stop or continue events alone never sees the zombie at all:
+/// Linux only makes one eligible through `WEXITED`, so the selector holds a
+/// child exactly while one still lives. That wait therefore ends in ECHILD
+/// over zombies alone, polled or blocking, answers a poll with no event
+/// while a child lives. A blocking wait on one exact child parks, because
+/// `WaitChild` admission can't return it while that child lives, and it ends
+/// in ECHILD at the child's exit or ERESTARTSYS on a caught signal, as Linux
+/// ends it. Only a broad selector is refused, since a zombie beside a live
+/// child would admit it at once and spin.
+fn decide(
+    snapshot: ChildWaitSnapshot,
+    terminal: bool,
+    exact: bool,
+    nonblocking: bool,
+    signaled: bool,
+) -> Decision {
+    if !terminal {
+        return if !snapshot.has_live_child {
+            Decision::Complete(Err(Errno::ECHILD))
+        } else if nonblocking {
+            Decision::Complete(Ok(0))
+        } else if exact && signaled {
+            Decision::Complete(Err(Errno::ERESTARTSYS))
+        } else if exact {
+            Decision::Wait
+        } else {
+            Decision::RefuseBlocking
+        };
+    }
+    if let Some(child) = snapshot.ready {
         Decision::Ready(child)
-    } else if !has_child {
+    } else if !snapshot.has_child {
         Decision::Complete(Err(Errno::ECHILD))
     } else if nonblocking {
         Decision::Complete(Ok(0))
@@ -165,6 +224,44 @@ where
     // fault overrides the saved result. NULL info and rusage are not accessed.
     let actual = guest.inject(call.with_options(0).with_rusage(None)).await;
     zero_completion(saved, actual)
+}
+
+/// The one stop- or continue-only wait this path can't serve. The caller has
+/// already taken its turn and read its snapshot, so a run that allows
+/// unsupported operations gets the refusal's errno through Linux's zeroed
+/// siginfo copy, with no second turn and no poll.
+async fn refuse_blocking_stop_or_continue<G, T>(
+    guest: &mut G,
+    call: syscalls::Waitid,
+) -> Result<i64, Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RunMode,
+{
+    let dettid = guest.thread_state().dettid;
+    let reason = concat!(
+        "a blocking wait for stop or continue events alone over a broad ",
+        "child selector: no child here can stop, and the scheduler's child ",
+        "wait admits a thread as soon as any matching child has exited, so ",
+        "parking would spin beside a zombie"
+    );
+    let panic_on_unsupported = guest.config().panic_on_unsupported_syscalls;
+    crate::syscalls::helpers::report_refusal_reason(
+        panic_on_unsupported,
+        &format!("[dtid {dettid}] Detcore refuses waitid: {reason}"),
+    );
+    let refused = crate::syscalls::helpers::refuse_unserviceable_operation_with(
+        guest,
+        panic_on_unsupported,
+        reverie::syscalls::Sysno::waitid,
+        Errno::EOPNOTSUPP,
+        Some(reason),
+    )
+    .await;
+    match refused {
+        Err(Error::Errno(errno)) => finish_without_event(guest, call, Err(errno)).await,
+        other => other,
+    }
 }
 
 fn checked_final_result(actual: Result<i64, Errno>) -> Result<Result<i64, Errno>, Error> {
@@ -226,7 +323,7 @@ where
 /// `pidfd_nonblocking`: the wait names a nonblocking pidfd and the caller did
 /// not pass `WNOHANG`, so Linux waits as with `WNOHANG` and answers `EAGAIN`
 /// where that wait would answer 0 (`kernel_waitid`, kernel/exit.c).
-async fn wait_terminal<G, T>(
+async fn wait_for_child<G, T>(
     guest: &mut G,
     call: syscalls::Waitid,
     spec: ChildWaitSpec,
@@ -238,11 +335,19 @@ where
     T: RunMode,
 {
     let nonblocking = call.options() & libc::WNOHANG != 0 || pidfd_nonblocking;
+    // A blocking terminal wait parks, and so does a stop- or continue-only
+    // wait on one exact child: admission can't return either while the child
+    // they need still lives. A broad stop- or continue-only wait takes the
+    // one ordinary turn a poll takes and answers from one snapshot, so it
+    // can't spin on a zombie the scheduler would admit it for.
+    let terminal = call.options() & libc::WEXITED != 0;
+    let exact = matches!(spec.selector, ChildWaitSelector::Exact(_));
+    let parks = !nonblocking && (terminal || exact);
     let mut request_turn = true;
     let mut pending_signal = None;
     loop {
         if request_turn {
-            let status = if nonblocking {
+            let status = if !parks {
                 resource_request(guest, rsrc.clone()).await
             } else {
                 // Retain one ordinary WaitChild request for each blocking wait,
@@ -250,18 +355,27 @@ where
                 crate::tool_global::child_wait_request(guest, spec).await
             };
             request_turn = false;
-            if !nonblocking && matches!(status, ResumeStatus::Signaled(None)) {
+            if parks && matches!(status, ResumeStatus::Signaled(None)) {
                 // The scheduler checked ready/no-child precedence before the
                 // actual caught selection. Complete that interrupted attempt
                 // before its handler; a later child event cannot undo it.
                 return finish_without_event(guest, call, Err(Errno::ERESTARTSYS)).await;
             }
-            if !nonblocking && pending_signal.is_none() {
+            if parks && pending_signal.is_none() {
                 pending_signal = signal_after_wait(guest, status).await?;
             }
         }
-        let (ready, has_child) = ready_child_wait(guest, spec).await;
-        let child = match decide(ready, has_child, nonblocking, pending_signal.is_some()) {
+        let snapshot = ready_child_wait(guest, spec).await;
+        let child = match decide(
+            snapshot,
+            terminal,
+            exact,
+            nonblocking,
+            pending_signal.is_some(),
+        ) {
+            Decision::RefuseBlocking => {
+                return refuse_blocking_stop_or_continue(guest, call).await;
+            }
             Decision::Complete(Ok(0)) if pidfd_nonblocking => {
                 return finish_without_event(guest, call, Err(Errno::EAGAIN)).await;
             }
@@ -276,8 +390,8 @@ where
         // Actual KVM does not request WaitPhysicalChild: its physical-exit
         // reporting flag is false. Keep this full-spec recheck defensive if
         // that helper gains a resource wait; no broad backend selector is used.
-        let (current, _) = ready_child_wait(guest, spec).await;
-        if current != Some(child) {
+        let current = ready_child_wait(guest, spec).await;
+        if current.ready != Some(child) {
             continue;
         }
         // A live KvmStackGuard excludes parked signal observations, including
@@ -453,7 +567,7 @@ where
     let spec = terminal_child_wait_spec(selector, dettid, call.options());
     // The backend's exact callback boundary supplies disposition exclusion. Preserve
     // the application's mask so a process alarm can interrupt a parked wait.
-    wait_terminal(guest, call, spec, rsrc, pidfd_nonblocking).await
+    wait_for_child(guest, call, spec, rsrc, pidfd_nonblocking).await
 }
 
 #[cfg(test)]
@@ -470,7 +584,7 @@ mod tests {
     use crate::types::MmId;
 
     #[test]
-    fn classifier_preserves_linux_ids_and_terminal_subset() {
+    fn classifier_preserves_linux_ids_and_supported_subset() {
         let call = syscalls::Waitid::new().with_options(libc::WEXITED);
         for id in [-1, 0] {
             assert_eq!(
@@ -495,14 +609,34 @@ mod tests {
             classify(exact.with_options(libc::WEXITED | libc::__WNOTHREAD)),
             Ok(Selector::Exact(DetPid::from_raw(7)))
         );
+        // Every event Linux names is admitted, alone and in combination.
+        // No child here can stop, so the stop and continue bits are answered
+        // from the snapshot rather than rejected as if they were invalid.
+        for good in [
+            libc::WSTOPPED,
+            libc::WCONTINUED,
+            libc::WSTOPPED | libc::WCONTINUED,
+            libc::WSTOPPED | libc::WNOHANG,
+            libc::WCONTINUED | libc::WNOHANG | libc::WNOWAIT,
+            libc::WEXITED | libc::WSTOPPED,
+            libc::WEXITED | libc::WCONTINUED,
+            libc::WEXITED | libc::WSTOPPED | libc::WCONTINUED | libc::__WNOTHREAD,
+        ] {
+            assert_eq!(
+                classify(exact.with_options(good)),
+                Ok(Selector::Exact(DetPid::from_raw(7))),
+                "options {good:#x}"
+            );
+        }
         for bad in [
             0,
             libc::WNOHANG,
             libc::WEXITED | 0x100,
-            libc::WSTOPPED,
-            libc::WEXITED | libc::WCONTINUED,
+            libc::WSTOPPED | 0x100,
             libc::WEXITED | libc::__WCLONE,
             libc::WEXITED | libc::__WALL,
+            libc::WSTOPPED | libc::__WCLONE,
+            libc::WCONTINUED | libc::__WALL,
         ] {
             assert_eq!(classify(exact.with_options(bad)), Err(Errno::EINVAL));
         }
@@ -515,12 +649,14 @@ mod tests {
         );
         assert_eq!(classify(pidfd.with_pid(-1)), Err(Errno::EINVAL));
         assert_eq!(classify(pidfd.with_options(0)), Err(Errno::EINVAL));
-        for unsupported in [libc::WSTOPPED, libc::WEXITED | libc::__WCLONE] {
-            assert_eq!(
-                classify(pidfd.with_options(unsupported)),
-                Err(Errno::EINVAL)
-            );
-        }
+        assert_eq!(
+            classify(pidfd.with_options(libc::WSTOPPED)),
+            Ok(Selector::Pidfd(7))
+        );
+        assert_eq!(
+            classify(pidfd.with_options(libc::WEXITED | libc::__WCLONE)),
+            Err(Errno::EINVAL)
+        );
     }
 
     #[test]
@@ -593,24 +729,118 @@ mod tests {
     #[test]
     fn snapshot_ready_and_no_child_both_precede_interruption() {
         let child = DetPid::from_raw(7);
+        let zombie = ChildWaitSnapshot {
+            ready: Some(child),
+            has_child: true,
+            has_live_child: false,
+        };
+        let live = ChildWaitSnapshot {
+            ready: None,
+            has_child: true,
+            has_live_child: true,
+        };
+        // A zombie beside a live sibling: the broad selector's snapshot.
+        let mixed = ChildWaitSnapshot {
+            ready: Some(child),
+            has_child: true,
+            has_live_child: true,
+        };
+        let none = ChildWaitSnapshot {
+            ready: None,
+            has_child: false,
+            has_live_child: false,
+        };
         for signaled in [false, true] {
             for nonblocking in [false, true] {
+                for snapshot in [zombie, mixed] {
+                    assert_eq!(
+                        decide(snapshot, true, false, nonblocking, signaled),
+                        Decision::Ready(child)
+                    );
+                }
                 assert_eq!(
-                    decide(Some(child), true, nonblocking, signaled),
-                    Decision::Ready(child)
-                );
-                assert_eq!(
-                    decide(None, false, nonblocking, signaled),
+                    decide(none, true, false, nonblocking, signaled),
                     Decision::Complete(Err(Errno::ECHILD))
                 );
+                // Linux makes a zombie eligible only through WEXITED, so a
+                // stop- or continue-only wait finds no child over zombies
+                // alone, exactly as it does over no child. Neither form
+                // parks, and a signal doesn't change the answer.
+                for snapshot in [zombie, none] {
+                    assert_eq!(
+                        decide(snapshot, false, false, nonblocking, signaled),
+                        Decision::Complete(Err(Errno::ECHILD))
+                    );
+                }
+                // A live child keeps that wait's poll at no event, including
+                // beside a zombie it must not reap or report.
+                for snapshot in [live, mixed] {
+                    assert_eq!(
+                        decide(snapshot, false, false, true, signaled),
+                        Decision::Complete(Ok(0))
+                    );
+                    assert_eq!(
+                        decide(snapshot, false, false, false, signaled),
+                        Decision::RefuseBlocking
+                    );
+                }
             }
         }
-        assert_eq!(decide(None, true, true, true), Decision::Complete(Ok(0)));
+        // One exact live child parks rather than refusing, and a caught
+        // signal ends that wait as Linux ends it. A zombie still comes
+        // first, so the signal can't turn ECHILD into an interruption.
+        assert_eq!(decide(live, false, true, false, false), Decision::Wait);
         assert_eq!(
-            decide(None, true, false, true),
+            decide(live, false, true, false, true),
             Decision::Complete(Err(Errno::ERESTARTSYS))
         );
-        assert_eq!(decide(None, true, false, false), Decision::Wait);
+        assert_eq!(
+            decide(zombie, false, true, false, true),
+            Decision::Complete(Err(Errno::ECHILD))
+        );
+        assert_eq!(
+            decide(live, true, false, true, true),
+            Decision::Complete(Ok(0))
+        );
+        assert_eq!(
+            decide(live, true, false, false, true),
+            Decision::Complete(Err(Errno::ERESTARTSYS))
+        );
+        assert_eq!(decide(live, true, false, false, false), Decision::Wait);
+    }
+
+    #[test]
+    fn a_live_child_beside_a_zombie_keeps_a_broad_selector_waiting() {
+        let config = Config::default();
+        let parent = DetPid::from_raw(3);
+        let zombie = DetPid::from_raw(7);
+        let live = DetPid::from_raw(9);
+        let mut scheduler = Scheduler::new(&config);
+        scheduler.thread_tree.add_child(parent, parent, true);
+        scheduler.thread_tree.set_process_group(parent, parent);
+        scheduler.thread_tree.add_child(parent, zombie, true);
+        scheduler.thread_tree.add_child(parent, live, true);
+        scheduler.logically_kill_thread(&zombie, &zombie, MmId::initial(zombie));
+
+        let spec = |selector| terminal_child_wait_spec(selector, parent, libc::WSTOPPED);
+        let any = spec(ChildWaitSelector::Any);
+        assert_eq!(scheduler.ready_child_wait(parent, any), Some(zombie));
+        assert!(scheduler.has_child_wait_target(parent, any));
+        assert!(scheduler.has_live_child_wait_target(parent, any));
+        let exact_zombie = spec(ChildWaitSelector::Exact(zombie));
+        assert!(scheduler.has_child_wait_target(parent, exact_zombie));
+        assert!(!scheduler.has_live_child_wait_target(parent, exact_zombie));
+        assert!(scheduler.has_live_child_wait_target(parent, spec(ChildWaitSelector::Exact(live))));
+        assert!(!scheduler.has_live_child_wait_target(
+            parent,
+            spec(ChildWaitSelector::Exact(DetPid::from_raw(11)))
+        ));
+
+        // Once the live child exits too, the broad selector holds only
+        // zombies, which is ECHILD without WEXITED and a reap with it.
+        scheduler.logically_kill_thread(&live, &live, MmId::initial(live));
+        assert!(scheduler.has_child_wait_target(parent, any));
+        assert!(!scheduler.has_live_child_wait_target(parent, any));
     }
 
     #[test]
@@ -1341,18 +1571,23 @@ mod tests {
                 .thread_tree
                 .set_process_group(child, DetPid::from_raw(99))
         );
-        let ready = scheduler.ready_child_wait(parent, spec);
-        let has_child = scheduler.has_child_wait_target(parent, spec);
         assert_eq!(
-            decide(ready, has_child, false, true),
+            decide(
+                scheduler.child_wait_snapshot(parent, spec),
+                true,
+                false,
+                false,
+                true
+            ),
             Decision::Complete(Err(Errno::ECHILD))
         );
         assert!(scheduler.thread_tree.set_process_group(child, parent));
         assert!(scheduler.consume_child_wait(parent, child));
         assert_eq!(
             decide(
-                scheduler.ready_child_wait(parent, spec),
-                scheduler.has_child_wait_target(parent, spec),
+                scheduler.child_wait_snapshot(parent, spec),
+                true,
+                false,
                 false,
                 true
             ),
@@ -1361,8 +1596,9 @@ mod tests {
         let any = terminal_child_wait_spec(ChildWaitSelector::Any, parent, libc::WEXITED);
         assert_eq!(
             decide(
-                scheduler.ready_child_wait(parent, any),
-                scheduler.has_child_wait_target(parent, any),
+                scheduler.child_wait_snapshot(parent, any),
+                true,
+                false,
                 false,
                 true
             ),

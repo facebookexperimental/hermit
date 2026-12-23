@@ -44,6 +44,23 @@ pub struct ChildWaitSpec {
     pub exit_class: ChildWaitExitClass,
 }
 
+/// What one scheduler snapshot holds about the children a wait selects.
+///
+/// The three facts answer different questions, so none of them follows from
+/// the others: a zombie is a child to reap through `WEXITED`, and it is also
+/// why a stop- or continue-only wait finds no child at all, while a live
+/// sibling beside that zombie keeps a broad selector waiting.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ChildWaitSnapshot {
+    /// The logically exited matching child a terminal wait would take,
+    /// chosen deterministically, when there is one.
+    pub ready: Option<DetPid>,
+    /// Whether any child matches the selector, exited or not.
+    pub has_child: bool,
+    /// Whether any matching child still lives.
+    pub has_live_child: bool,
+}
+
 /// What `timer_create`'s `sigev_notify_thread_id` names
 /// (`Scheduler::posix_timer_thread`).
 #[derive(PartialEq, Debug, Eq, Clone, Copy, Serialize, Deserialize)]
