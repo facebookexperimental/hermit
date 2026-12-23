@@ -1,3 +1,11 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
@@ -393,6 +401,333 @@ pub(crate) fn native_cdylib_from_cargo_messages(
     selected.ok_or_else(|| "current native Detcore artifact absent".into())
 }
 
+/// The stream bound for qualifying one native runtime, derived from the
+/// tables the qualifier's tools can print for that runtime.
+///
+/// The qualifier retains `readelf` evidence for the artifact, and a
+/// qualifier that dumps every symbol, relocation and dynamic table emits
+/// one line per table entry plus the names those entries carry. That is
+/// what `entries` and `name_bytes` count here, with `name_bytes`
+/// pricing every place readelf prints a name rather than each distinct
+/// string once; [`qualifier_stream_cap`] lists those places, and
+/// version names are why the distinction matters. The per-entry
+/// allowance covers the fixed columns and the newline. GNU readelf's widest fixed part measured on this
+/// artifact is 64 bytes for a symbol line and about 90 for a relocation
+/// line (2026-12-22, binutils 2.35.2, both the pinned 1.97.1 and the
+/// fbsource 1.100.0 builds), so 256 leaves room for a binutils that
+/// widens its columns without letting the bound depend on which one
+/// runs. The heading allowance covers the section titles and column
+/// headers, which the caller also counts as entries.
+///
+/// A fixed cap can't do this job, because the dump scales with the
+/// runtime rather than with anything this producer chose: the same
+/// source emitted 16,230,638 bytes under rustc 1.97.1 and 16,925,811
+/// under 1.100.0, which straddles the old 16 MiB cap, and the static
+/// symbol table alone grew by 5,029 entries between those builds.
+///
+/// This bound is derived for the qualifier's two `readelf` streams,
+/// and that's the whole of its claim. The call site applies it to the
+/// whole qualification call, where the other streams keep the room
+/// they already had: the floor there is the producer's old cap, the
+/// qualifier's objdump aggregate keeps its own 64 MiB ceiling, and the
+/// source checks run before and inside the call on a tree whose size
+/// this artifact says nothing about. A readelf stream longer than the
+/// artifact's own tables can explain isn't evidence for that artifact,
+/// and the runner stops the command and refuses it by name.
+#[cfg(any(feature = "native-exec", test))]
+pub(crate) fn qualifier_stream_bound(entries: usize, name_bytes: usize) -> Result<usize, String> {
+    const HEADING_BYTES: usize = 64 * 1024;
+    const BYTES_PER_ENTRY: usize = 256;
+    entries
+        .checked_mul(BYTES_PER_ENTRY)
+        .and_then(|lines| lines.checked_add(name_bytes))
+        .and_then(|body| body.checked_add(HEADING_BYTES))
+        .ok_or_else(|| {
+            format!(
+                "native runtime tables ({entries} entries, {name_bytes} name bytes) \
+                 overflow the qualifier stream bound"
+            )
+        })
+}
+
+/// [`qualifier_stream_bound`] for the runtime at `path`.
+///
+/// The counts cover every place `readelf` prints a name in the two
+/// streams the qualifier retains, summed across both so the result
+/// bounds either one:
+///
+/// - every section as an entry, plus its name for its heading and,
+///   for a version section, the name of the table its heading links;
+/// - the static and dynamic symbols, each with its name, and a
+///   versioned dynamic symbol with its version name too, since the
+///   suffix carries it;
+/// - the version symbols, each with its version name twice, because
+///   readelf pads that field to about twice the name before the next
+///   entry (a 601-character version takes a 1,196-byte field);
+/// - the version definitions and needs, with every auxiliary name and
+///   the file names;
+/// - every relocation, with the referenced symbol's name and, for a
+///   versioned dynamic symbol, its version name;
+/// - the dynamic entries and their provider and path strings, which
+///   are the only string tags the qualifier's loader contract admits.
+///
+/// Version names are the reason this counts places rather than
+/// distinct strings. Nothing bounds their length, and readelf repeats
+/// one on every symbol that carries it: 3,000 exports under a
+/// 601-character version emit 2,204,520 bytes of symbols and
+/// 3,595,743 bytes of version info, which an earlier version of this
+/// counter priced at 1,661,270 because it never counted a version
+/// name at all. Section names have the same shape in headings.
+///
+/// A shape this can't count exactly refuses by name instead of
+/// undercounting it: a second symbol or version table, a name outside
+/// its string table, a version index no record defines, version
+/// symbols that don't line up with the dynamic symbols, or a
+/// relocation naming an absent symbol. The qualifier's own loader
+/// checks refuse most of those before any tool runs, but this counter
+/// runs first and doesn't lean on them.
+#[cfg(any(feature = "native-exec", test))]
+pub(crate) fn qualifier_stream_cap(path: &Path) -> Result<usize, String> {
+    use std::collections::BTreeMap;
+
+    use goblin::elf::Elf;
+    use goblin::elf::section_header;
+
+    let bytes = fs::read(path).map_err(|e| {
+        format!(
+            "read native runtime to bound its qualification {}: {e}",
+            path.display()
+        )
+    })?;
+    let elf = Elf::parse(&bytes).map_err(|e| {
+        format!(
+            "parse native runtime to bound its qualification {}: {e}",
+            path.display()
+        )
+    })?;
+    let mut entries = 0usize;
+    let mut name_bytes = 0usize;
+    // Counts only ever grow, and an overflow refuses rather than
+    // wrapping into a small bound.
+    fn add(total: &mut usize, amount: usize, what: &str) -> Result<(), String> {
+        *total = total
+            .checked_add(amount)
+            .ok_or_else(|| format!("native runtime {what} overflow the qualifier stream bound"))?;
+        Ok(())
+    }
+    fn name<'a>(
+        strings: &goblin::strtab::Strtab<'a>,
+        offset: usize,
+        what: &str,
+    ) -> Result<&'a str, String> {
+        strings.get_at(offset).ok_or_else(|| {
+            format!("native runtime {what} name at {offset} isn't in its string table")
+        })
+    }
+    // One table of each kind, or the counts below wouldn't be the
+    // artifact's counts.
+    for kind in [
+        section_header::SHT_SYMTAB,
+        section_header::SHT_DYNSYM,
+        section_header::SHT_GNU_VERSYM,
+        section_header::SHT_GNU_VERDEF,
+        section_header::SHT_GNU_VERNEED,
+        section_header::SHT_DYNAMIC,
+    ] {
+        let count = elf
+            .section_headers
+            .iter()
+            .filter(|section| section.sh_type == kind)
+            .count();
+        if count > 1 {
+            return Err(format!(
+                "native runtime has {count} sections of type {kind}; \
+                 the qualifier stream bound counts one of each"
+            ));
+        }
+    }
+    for section in &elf.section_headers {
+        add(&mut entries, 1, "sections")?;
+        add(
+            &mut name_bytes,
+            name(&elf.shdr_strtab, section.sh_name, "section")?.len(),
+            "section names",
+        )?;
+        if matches!(
+            section.sh_type,
+            section_header::SHT_GNU_VERSYM
+                | section_header::SHT_GNU_VERDEF
+                | section_header::SHT_GNU_VERNEED
+        ) {
+            let linked = elf
+                .section_headers
+                .get(section.sh_link as usize)
+                .ok_or_else(|| {
+                    format!(
+                        "native runtime version section links absent section {}",
+                        section.sh_link
+                    )
+                })?;
+            add(
+                &mut name_bytes,
+                name(&elf.shdr_strtab, linked.sh_name, "linked section")?.len(),
+                "section names",
+            )?;
+        }
+    }
+    // Version names by index, from the records that define them. The
+    // records themselves are entries with their own names, which is
+    // what `--version-info` prints for them.
+    let mut versions: BTreeMap<u16, &str> = BTreeMap::new();
+    if let Some(definitions) = &elf.verdef {
+        for definition in definitions {
+            add(&mut entries, 1, "version definitions")?;
+            for (index, auxiliary) in definition.iter().enumerate() {
+                let version = name(&elf.dynstrtab, auxiliary.vda_name, "version definition")?;
+                add(&mut name_bytes, version.len(), "version names")?;
+                if index == 0 && definition.vd_ndx > 1 {
+                    versions.insert(definition.vd_ndx, version);
+                }
+            }
+        }
+    }
+    if let Some(needs) = &elf.verneed {
+        for need in needs {
+            add(&mut entries, 1, "version needs")?;
+            add(
+                &mut name_bytes,
+                name(&elf.dynstrtab, need.vn_file, "version need file")?.len(),
+                "version names",
+            )?;
+            for auxiliary in need.iter() {
+                add(&mut entries, 1, "version needs")?;
+                let version = name(&elf.dynstrtab, auxiliary.vna_name, "version need")?;
+                add(&mut name_bytes, version.len(), "version names")?;
+                versions.insert(auxiliary.vna_other & 0x7fff, version);
+            }
+        }
+    }
+    // The version each dynamic symbol carries, or none. Version
+    // symbols that don't line up with the dynamic symbols can't be
+    // priced, so they refuse here.
+    let mut symbol_versions: Vec<Option<&str>> = vec![None; elf.dynsyms.len()];
+    if let Some(version_symbols) = &elf.versym {
+        if version_symbols.len() != elf.dynsyms.len() {
+            return Err(format!(
+                "native runtime has {} version symbols for {} dynamic symbols; \
+                 the qualifier stream bound can't pair them",
+                version_symbols.len(),
+                elf.dynsyms.len()
+            ));
+        }
+        for (index, entry) in version_symbols.iter().enumerate() {
+            add(&mut entries, 1, "version symbols")?;
+            let version = match entry.version() {
+                0 | 1 => None,
+                index => Some(*versions.get(&index).ok_or_else(|| {
+                    format!("native runtime version index {index} has no defining record")
+                })?),
+            };
+            if let Some(version) = version {
+                // Twice: readelf pads the version-symbol field to about
+                // twice the name, as this function's comment measures.
+                add(&mut name_bytes, version.len() * 2, "version names")?;
+                symbol_versions[index] = Some(version);
+            }
+        }
+    }
+    for (kind, symbols, strings) in [
+        (section_header::SHT_SYMTAB, &elf.syms, &elf.strtab),
+        (section_header::SHT_DYNSYM, &elf.dynsyms, &elf.dynstrtab),
+    ] {
+        if let Some(section) = elf
+            .section_headers
+            .iter()
+            .find(|section| section.sh_type == kind)
+        {
+            let declared =
+                usize::try_from(section.sh_size.checked_div(section.sh_entsize).unwrap_or(0))
+                    .map_err(|_| "native runtime symbol count doesn't fit in memory")?;
+            if symbols.len() != declared {
+                return Err(format!(
+                    "native runtime symbol table of type {kind} declares {declared} \
+                     entries and parses as {}",
+                    symbols.len()
+                ));
+            }
+        }
+        for (index, symbol) in symbols.iter().enumerate() {
+            add(&mut entries, 1, "symbols")?;
+            add(
+                &mut name_bytes,
+                name(strings, symbol.st_name, "symbol")?.len(),
+                "symbol names",
+            )?;
+            if kind == section_header::SHT_DYNSYM {
+                if let Some(version) = symbol_versions.get(index).copied().flatten() {
+                    add(&mut name_bytes, version.len(), "version names")?;
+                }
+            }
+        }
+    }
+    for (index, relocations) in &elf.shdr_relocs {
+        let section = elf
+            .section_headers
+            .get(*index)
+            .ok_or_else(|| format!("native runtime relocation section {index} has no header"))?;
+        let linked = elf
+            .section_headers
+            .get(section.sh_link as usize)
+            .map(|section| section.sh_type);
+        let (symbols, strings) = match linked {
+            Some(section_header::SHT_SYMTAB) => (&elf.syms, &elf.strtab),
+            Some(section_header::SHT_DYNSYM) => (&elf.dynsyms, &elf.dynstrtab),
+            other => {
+                return Err(format!(
+                    "native runtime relocation section {index} links table type {other:?}; \
+                     the qualifier stream bound can't name its symbols"
+                ));
+            }
+        };
+        for relocation in relocations {
+            add(&mut entries, 1, "relocations")?;
+            if relocation.r_sym != 0 {
+                let symbol = symbols.get(relocation.r_sym).ok_or_else(|| {
+                    format!(
+                        "native runtime relocation names symbol {} of {}",
+                        relocation.r_sym,
+                        symbols.len()
+                    )
+                })?;
+                add(
+                    &mut name_bytes,
+                    name(strings, symbol.st_name, "relocated symbol")?.len(),
+                    "relocated names",
+                )?;
+                if linked == Some(section_header::SHT_DYNSYM) {
+                    if let Some(version) = symbol_versions.get(relocation.r_sym).copied().flatten()
+                    {
+                        add(&mut name_bytes, version.len(), "version names")?;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(dynamic) = &elf.dynamic {
+        add(&mut entries, dynamic.dyns.len(), "dynamic entries")?;
+        for library in elf
+            .libraries
+            .iter()
+            .chain(&elf.rpaths)
+            .chain(&elf.runpaths)
+            .chain(&elf.soname)
+        {
+            add(&mut name_bytes, library.len(), "dynamic names")?;
+        }
+    }
+    qualifier_stream_bound(entries, name_bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,6 +738,159 @@ mod tests {
         )
     });
     const MANIFEST: &str = "/git/reverie/reverie-liteinst-preload/Cargo.toml";
+
+    #[test]
+    fn qualifier_bound_follows_the_artifact_tables() {
+        // The native runtime as Sandcastle builds it, measured
+        // 2026-12-22 by running the producer's exact nested Cargo
+        // command with fbsource rustc 1.100.0: 37 sections, 69,444
+        // static and 114 dynamic symbols, 41,275 relocations and 28
+        // dynamic entries, carrying 9,263,973 bytes of names between
+        // them. `readelf --symbols --relocs --dynamic --wide` emitted
+        // 16,925,811 bytes for it, which the old 16 MiB cap refused.
+        // The bound has to admit that stream while staying a bound on
+        // it, so it may not drift into an allowance several times the
+        // dump it exists to contain. These are the symbol, relocation
+        // and dynamic counts alone; the counter adds version records,
+        // version names and section names on top, and the fixture test
+        // below runs the counter itself.
+        let measured = qualifier_stream_bound(110_898, 9_263_973).unwrap();
+        assert_eq!(measured, 37_719_397);
+        assert!(measured > 16_925_811 && measured < 3 * 16_925_811);
+        // The same source under the pinned 1.97.1 toolchain, whose
+        // smaller symbol table emitted 16,230,638 bytes, gets a
+        // smaller bound from its own tables rather than the same one.
+        let pinned = qualifier_stream_bound(105_844, 8_872_501).unwrap();
+        assert!(pinned > 16_230_638 && pinned < measured);
+        // An artifact with no tables still gets its headings, and
+        // growing either input can only grow the bound.
+        assert_eq!(qualifier_stream_bound(0, 0), Ok(64 * 1024));
+        assert!(
+            qualifier_stream_bound(1, 0).unwrap() > qualifier_stream_bound(0, 0).unwrap()
+                && qualifier_stream_bound(0, 1).unwrap() > qualifier_stream_bound(0, 0).unwrap()
+        );
+        // Counts no artifact in memory can carry refuse by name
+        // instead of wrapping into a small bound that would pass.
+        for (entries, names) in [(usize::MAX, 0), (0, usize::MAX), (usize::MAX / 256, 1)] {
+            let error = qualifier_stream_bound(entries, names).unwrap_err();
+            assert!(
+                error.contains("overflow the qualifier stream bound"),
+                "{error}"
+            );
+        }
+    }
+
+    /// The counter itself, on real ELFs whose readelf streams the test
+    /// measures rather than trusts. The versioned case is the one that
+    /// broke an earlier counter in review: nothing bounds a version
+    /// name's length, and readelf repeats it on every symbol, every
+    /// version symbol (padded to about twice the name) and every
+    /// relocation that carries it, so pricing distinct strings wasn't
+    /// enough. A long section name covers the heading side of the same
+    /// shape.
+    #[test]
+    fn qualifier_cap_bounds_real_readelf_streams() {
+        use std::process::Command;
+
+        let root = std::env::temp_dir().join(format!(
+            "hermit-qualifier-cap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let version = format!("V{}", "x".repeat(600));
+        let section = format!(".probe_{}", "s".repeat(400));
+        let mut source = format!(
+            "int probe_marker __attribute__((section(\"{section}\"), used)) = 7;\n\
+             extern int probe_absent(void);\n\
+             int (*probe_pointer)(void) = probe_absent;\n"
+        );
+        for index in 0..300 {
+            source.push_str(&format!("int probe_{index}(void) {{ return {index}; }}\n"));
+        }
+        fs::write(root.join("probe.c"), &source).unwrap();
+        fs::write(
+            root.join("probe.map"),
+            format!("{version} {{ global: probe_*; }};\n"),
+        )
+        .unwrap();
+        let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+        let mut artifacts = Vec::new();
+        for (shape, versioned) in [("plain", false), ("versioned", true)] {
+            let artifact = root.join(format!("{shape}.so"));
+            let mut command = Command::new(&cc);
+            command
+                .args(["-shared", "-fPIC", "-o"])
+                .arg(&artifact)
+                .arg(root.join("probe.c"))
+                .arg(format!("-Wl,-soname,{shape}.so"));
+            if versioned {
+                command.arg(format!(
+                    "-Wl,--version-script={}",
+                    root.join("probe.map").display()
+                ));
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{shape}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let cap = qualifier_stream_cap(&artifact).unwrap();
+            let mut largest = 0usize;
+            for args in [
+                vec!["--symbols", "--relocs", "--dynamic", "--wide"],
+                vec!["--dyn-syms", "--relocs", "--dynamic", "--wide"],
+                vec!["--version-info", "--wide"],
+            ] {
+                let readelf = Command::new("readelf")
+                    .args(&args)
+                    .arg(&artifact)
+                    .output()
+                    .unwrap();
+                assert!(readelf.status.success(), "{shape} {args:?}");
+                assert!(
+                    readelf.stdout.len() <= cap,
+                    "{shape} {args:?} emitted {} bytes past the {cap} byte bound",
+                    readelf.stdout.len()
+                );
+                largest = largest.max(readelf.stdout.len());
+            }
+            eprintln!("{shape}: bound {cap}, largest stream {largest}");
+            artifacts.push((shape, artifact, cap));
+        }
+        // The versioned artifact's own tables explain a much larger
+        // bound, which is the counter noticing the version names at all.
+        assert!(
+            artifacts[1].2 > 2 * artifacts[0].2,
+            "plain {} against versioned {}",
+            artifacts[0].2,
+            artifacts[1].2
+        );
+        // A planted version index no record defines refuses by name
+        // instead of pricing the artifact without that version.
+        let mut bytes = fs::read(&artifacts[1].1).unwrap();
+        let versym = {
+            let elf = goblin::elf::Elf::parse(&bytes).unwrap();
+            elf.section_headers
+                .iter()
+                .find(|section| section.sh_type == goblin::elf::section_header::SHT_GNU_VERSYM)
+                .map(|section| section.sh_offset as usize)
+                .unwrap()
+        };
+        bytes[versym + 2..versym + 4].copy_from_slice(&99u16.to_le_bytes());
+        let planted = root.join("planted.so");
+        fs::write(&planted, bytes).unwrap();
+        let error = qualifier_stream_cap(&planted).unwrap_err();
+        assert!(
+            error.contains("version index 99 has no defining record"),
+            "{error}"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn reverie_layout_selection_requires_one_agreeing_shape() {
@@ -1071,6 +1559,12 @@ pub(crate) mod native {
     use super::*;
 
     const GATE: u64 = 0x5000_0000_0000;
+    /// The bound for this producer's own commands: Cargo metadata and
+    /// build messages, then the compiler and linker for the bootstrap
+    /// and runner. Qualifying the runtime takes a bound derived from
+    /// the runtime instead (see `qualifier_stream_cap`), because the
+    /// evidence the qualifier retains scales with the artifact it
+    /// judges rather than with anything this producer chose.
     const STREAM_CAP: usize = 16 * 1024 * 1024;
     fn text(path: &Path) -> String {
         path.to_str()
@@ -1454,12 +1948,27 @@ pub(crate) mod native {
             .with_current_build(build_command, &runtime_path, &nested)
             .unwrap_or_else(|error| panic!("actual native compiler evidence refused: {error}"));
         sources.verify_unchanged(&mut runner).unwrap();
+        // The qualifier's readelf evidence scales with the runtime it
+        // judges, so the runtime sizes the bound for it (see
+        // `qualifier_stream_cap`, whose derivation covers those two
+        // streams and no others). The runner carries one bound at a
+        // time, so this call's other streams share it without being
+        // derived from it: the floor keeps them at least STREAM_CAP,
+        // the qualifier's objdump aggregate keeps its own 64 MiB
+        // ceiling, and the source checks inside the call judge a tree
+        // this artifact doesn't size. This producer's own commands keep
+        // STREAM_CAP, which is why the bound goes back afterwards.
+        runner.max_stream_bytes = STREAM_CAP.max(
+            qualifier_stream_cap(&runtime_path)
+                .unwrap_or_else(|e| panic!("native runtime qualification refused: {e}")),
+        );
         let qualification = qualifier::qualify_detcore_native_entry_with_sources(
             &runtime_path,
             &mut runner,
             &sources,
         )
         .unwrap_or_else(|e| panic!("actual native runtime entry refused: {e}"));
+        runner.max_stream_bytes = STREAM_CAP;
         let destination = stage_root.join(format!("native-bundle-{}-{stamp}", std::process::id()));
         fs::create_dir(&destination).unwrap();
         let cc = env::var("CC").unwrap_or_else(|_| "cc".into());
