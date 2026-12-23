@@ -2,6 +2,7 @@
 load("@fbcode_macros//build_defs:export_files.bzl", "buck_export_file")
 load("@fbcode_macros//build_defs:native_rules.bzl", "buck_filegroup")
 load("@fbsource//tools/build_defs:rust_binary.bzl", "rust_binary")
+load("@fbsource//tools/build_defs:rust_unittest.bzl", "rust_unittest")
 
 HERMIT_X86_64_V2_RUSTC_FLAGS = select({
     "DEFAULT": [],
@@ -51,4 +52,29 @@ buck_filegroup(
         "**/Cargo.toml",
     ]),
     visibility = ["//hermetic_infra/hermit/fb-only/contract_checks:"],
+)
+
+rust_unittest(
+    name = "cli-test",
+    srcs = ["tests/cli.rs"],
+    autocargo = {"ignore_rule": True},
+    compile_env = {
+        "CARGO_BIN_EXE_hermit-verify": "$(location :hermit-verify)",
+        "CARGO_MANIFEST_DIR": "fbcode/hermetic_infra/hermit/hermit-verify",
+    },
+    crate = "cli",
+    crate_root = "tests/cli.rs",
+    labels = ["buck2_run_from_project_root"],
+    resources = [":hermit-verify", "//hermetic_infra/hermit/hermit-cli:hermit-test-fixtures"],
+    run_env = {
+        "CARGO_BIN_EXE_hermit-verify": "$(location :hermit-verify)",
+        "HERMIT_TEST_RESOURCES": "$(location //hermetic_infra/hermit/hermit-cli:hermit-test-fixtures)",
+    },
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
+    target_compatible_with = ["ovr_config//cpu:x86_64"],
+    deps = [
+        "fbsource//third-party/rust:serde_json",
+        "fbsource//third-party/rust:tempfile",
+        "//hermetic_infra/hermit/detcore-model:detcore-model",
+    ],
 )

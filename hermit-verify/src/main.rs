@@ -16,6 +16,7 @@ mod cli_wrapper;
 mod common;
 mod run;
 mod schedule_trace;
+mod skid;
 mod trace_replay;
 mod use_case;
 

@@ -13,7 +13,16 @@ use std::process::Output;
 const PASSING_SCHEDULE: &str = "flaky_cas_sequence_schedules-passing.json";
 const FAILING_SCHEDULE: &str = "flaky_cas_sequence_schedules-failing.json";
 
+fn hermit_verify_bin() -> PathBuf {
+    std::env::var_os("CARGO_BIN_EXE_hermit-verify")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_hermit-verify")))
+}
+
 fn schedule(name: &str) -> PathBuf {
+    if let Some(dir) = std::env::var_os("HERMIT_TEST_RESOURCES") {
+        return PathBuf::from(dir).join("test-resources").join(name);
+    }
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("hermit-verify should be inside the repository")
@@ -22,7 +31,7 @@ fn schedule(name: &str) -> PathBuf {
 }
 
 fn hermit_verify(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_hermit-verify"))
+    Command::new(hermit_verify_bin())
         .args(args)
         .output()
         .unwrap_or_else(|error| panic!("failed to run hermit-verify with {args:?}: {error}"))
@@ -44,7 +53,7 @@ fn help_lists_verification_and_trace_commands() {
     assert_success(&output, "hermit-verify --help");
     let help = String::from_utf8(output.stdout).expect("help should be UTF-8");
 
-    assert!(help.contains("Usage: hermit-verify [OPTIONS] <COMMAND>"));
+    assert!(help.contains("[OPTIONS] <COMMAND>"));
     for command in [
         "run",
         "trace-replay",
@@ -60,7 +69,7 @@ fn help_lists_verification_and_trace_commands() {
 fn schedule_diff_reports_stable_trace_distances() {
     let passing = schedule(PASSING_SCHEDULE);
     let failing = schedule(FAILING_SCHEDULE);
-    let output = Command::new(env!("CARGO_BIN_EXE_hermit-verify"))
+    let output = Command::new(hermit_verify_bin())
         .args(["sched-trace", "diff"])
         .arg(passing)
         .arg(failing)
@@ -85,7 +94,7 @@ fn schedule_diff_reports_stable_trace_distances() {
 #[test]
 fn schedule_inspect_reports_context_switches_per_thread() {
     let passing = schedule(PASSING_SCHEDULE);
-    let output = Command::new(env!("CARGO_BIN_EXE_hermit-verify"))
+    let output = Command::new(hermit_verify_bin())
         .args(["sched-trace", "inspect"])
         .arg(passing)
         .output()
@@ -111,7 +120,7 @@ fn schedule_inspect_reports_context_switches_per_thread() {
 #[test]
 fn schedule_print_filters_thread_and_strips_times() {
     let passing = schedule(PASSING_SCHEDULE);
-    let output = Command::new(env!("CARGO_BIN_EXE_hermit-verify"))
+    let output = Command::new(hermit_verify_bin())
         .args([
             "sched-trace",
             "print",
@@ -174,7 +183,7 @@ fn chaos_stress_with_args(outcomes: &str, extra_args: &[&str]) -> (Output, u32) 
     let hermit = directory.path().join("hermit");
     std::fs::write(&hermit, SCRIPTED_HERMIT).unwrap();
     std::fs::set_permissions(&hermit, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_hermit-verify"))
+    let output = Command::new(hermit_verify_bin())
         .arg("--hermit-bin")
         .arg(&hermit)
         .args(["chaos-stress", "--max-iterations-count", "5"])
@@ -329,4 +338,76 @@ fn interpolate_refuses_an_undecodable_stream_record_by_its_header() {
         "{stderr}"
     );
     assert!(!stderr.contains("version-2 stream"), "{stderr}");
+}
+
+/// The run use case against a scripted Hermit, with the skid record file a
+/// counting harness gives it when `record` is set.
+fn run_use_case_with(outcomes: &str, record: bool) -> (Output, u32, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().expect("failed to create a directory");
+    let hermit = directory.path().join("hermit");
+    std::fs::write(
+        &hermit,
+        SCRIPTED_HERMIT.replace(
+            "dir=$(dirname \"$0\")",
+            "case $* in *log-diff*) exit 0;; esac\ndir=$(dirname \"$0\")",
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hermit, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let record_path = directory.path().join("retries");
+    std::fs::write(&record_path, "").unwrap();
+    let mut command = Command::new(hermit_verify_bin());
+    command
+        .arg("--hermit-bin")
+        .arg(&hermit)
+        .args(["run", "--run-count", "1", "/bin/true"])
+        .env("OUTCOMES", outcomes)
+        .env_remove("HERMIT_SKID_RETRY_FILE");
+    if record {
+        command.env("HERMIT_SKID_RETRY_FILE", &record_path);
+    }
+    let output = command.output().expect("failed to run hermit-verify run");
+    let runs = std::fs::read_to_string(directory.path().join("runs"))
+        .map_or(0, |runs| runs.trim().parse().expect("run count"));
+    let retries = std::fs::read_to_string(&record_path).unwrap();
+    (output, runs, retries)
+}
+
+#[test]
+fn the_run_use_case_retries_a_skid_only_for_a_counting_harness() {
+    let (output, runs, retries) = run_use_case_with("skid pass", true);
+    assert_success(&output, "hermit-verify run with a skid then a pass");
+    assert_eq!(runs, 2);
+    assert_eq!(retries.lines().count(), 1, "{retries}");
+    assert!(
+        retries.contains("SKID-RETRY hermit-verify: attempt 1"),
+        "{retries}"
+    );
+
+    // Without the record file the caller owns the retry, as replay_modes
+    // does, so the refusal reaches it exactly as it always did.
+    let (output, runs, _) = run_use_case_with("skid pass", false);
+    assert!(!output.status.success());
+    assert_eq!(runs, 1);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("HERMIT_POLICY_REFUSAL"), "{stdout}");
+}
+
+#[test]
+fn the_run_use_case_exhausts_the_skid_budget_by_name() {
+    let (output, runs, retries) = run_use_case_with("skid skid skid skid skid pass", true);
+    assert!(!output.status.success());
+    assert_eq!(runs, 5);
+    assert_eq!(retries.lines().count(), 4, "{retries}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("SKID-INFRA"), "{stderr}");
+}
+
+#[test]
+fn the_run_use_case_keeps_a_non_skid_failure() {
+    let (output, runs, retries) = run_use_case_with("internal pass", true);
+    assert!(!output.status.success());
+    assert_eq!(runs, 1);
+    assert!(retries.is_empty(), "{retries}");
 }

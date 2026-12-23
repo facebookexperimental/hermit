@@ -9,7 +9,6 @@
 use std::io::BufRead as _;
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::process::ExitStatus;
 use std::process::Stdio;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI32;
@@ -18,44 +17,15 @@ use std::time::Instant;
 
 use clap::Parser;
 use colored::Colorize;
-use detcore_model::HERMIT_GUEST_DEADLOCK_EXIT;
-use detcore_model::HERMIT_MODEL_DEADLOCK_LINE;
-use detcore_model::HERMIT_POLICY_REFUSAL_EXIT;
 use rand::RngExt as _;
 
 use crate::CommonOpts;
 use crate::cli_wrapper::display_cmd;
 use crate::cli_wrapper::*;
-
-/// Attempts at one iteration while Hermit refuses its runs for PMU skid
-/// overshoot.
-const SKID_ATTEMPTS: u32 = detcore_model::SKID_RETRY_MAX_ATTEMPTS;
-
-/// The prefix of the line Hermit prints when it refuses a run for PMU skid
-/// overshoot (`classify_failure` in hermit-cli/src/bin/hermit/main.rs).
-const SKID_OVERSHOOT_REFUSAL_PREFIX: &str =
-    "HERMIT_POLICY_REFUSAL class=policy-refusal cause=skid-overshoot count=";
-
-/// Hermit's own outcomes that no guest produced, each the exit status from the
-/// allocation table in hermit-cli/src/lib.rs with the stderr marker that tells
-/// it apart from a guest choosing the same status. A run that ends in one of
-/// these says nothing certain about the guest. That includes a deadlock under
-/// Hermit's model: no wake Detcore models can reach the guest, which is a
-/// native hang only when that model is complete for the program. It includes
-/// a `--virtual-timeout` stop too (`class=virtual-timeout`, the status of
-/// `--timeout`'s `class=run-timeout`): the bound is Hermit's, the guest had
-/// not finished, and a gap in the model (a missed wake turned into a spin-poll)
-/// can be what ran the clock past it, so it ends the search as a deadlock does
-/// instead of counting as the guest failing under that schedule.
-const HERMIT_OUTCOMES: [(i32, &str); 7] = [
-    (HERMIT_GUEST_DEADLOCK_EXIT, HERMIT_MODEL_DEADLOCK_LINE),
-    (HERMIT_POLICY_REFUSAL_EXIT, "HERMIT_POLICY_REFUSAL "),
-    (123, "HERMIT_LOG_CAP "),
-    (124, "HERMIT_RUN_TIMEOUT class=run-timeout"),
-    (124, "HERMIT_RUN_TIMEOUT class=virtual-timeout "),
-    (124, "HERMIT_RUN_TIMEOUT_FALLBACK"),
-    (125, "HERMIT_INTERNAL_FAILURE "),
-];
+use crate::skid::RunOutcome;
+use crate::skid::SKID_ATTEMPTS;
+use crate::skid::classify;
+use crate::skid::record_retry;
 
 /// Verification utility for replaying preemptions under hermit
 /// This utility runs a guest program under "hermit run" and records schedules and preemptions. On the second run those recorded schedules are replayed via "hermit run" subcommand
@@ -80,71 +50,6 @@ pub struct ChaosStressOpts {
     /// Arguments for a guest program
     #[clap(value_name = "ARGS")]
     args: Vec<String>,
-}
-
-/// What one chaos run showed about the guest.
-#[derive(Debug, PartialEq, Eq)]
-enum RunOutcome {
-    /// The guest exited 0.
-    Passed,
-    /// The guest exited nonzero or died of a signal.
-    Failed,
-    /// Hermit refused the run for PMU skid overshoot, which measures the
-    /// host's interrupt latency rather than the guest
-    /// (<https://github.com/rrnewton/hermit/issues/1845>). The refusal line.
-    SkidRefused(String),
-}
-
-/// Classify one finished `hermit run` by its exit status and stderr. Only the
-/// guest's own outcome counts: a skid refusal is returned for a retry, and any
-/// other outcome of Hermit's own ([`HERMIT_OUTCOMES`]) is an error, because
-/// counting it as the guest failing would report a race nobody found
-/// (<https://github.com/rrnewton/hermit/issues/4490>).
-///
-/// Hermit raises a guest's fatal signal on itself, so a signal death is the
-/// guest failing.
-fn classify(status: ExitStatus, stderr: &str) -> anyhow::Result<RunOutcome> {
-    let Some(code) = status.code() else {
-        return Ok(RunOutcome::Failed);
-    };
-    let marker = |line: &str| {
-        HERMIT_OUTCOMES
-            .iter()
-            .any(|(status, prefix)| *status == code && line.starts_with(prefix))
-    };
-    let hermit_lines: Vec<&str> = stderr
-        .lines()
-        .map(str::trim_end)
-        .filter(|line| marker(line))
-        .collect();
-    match hermit_lines.as_slice() {
-        [] if code == 0 => Ok(RunOutcome::Passed),
-        [] => Ok(RunOutcome::Failed),
-        [refusal] if is_skid_refusal(refusal, stderr) => {
-            Ok(RunOutcome::SkidRefused(refusal.to_string()))
-        }
-        lines => anyhow::bail!(
-            "Hermit itself ended the run with status {code}, so it says nothing about the guest:\n{}",
-            lines.join("\n")
-        ),
-    }
-}
-
-/// Whether REFUSAL is the typed skid-overshoot refusal: a positive count, and
-/// Hermit's `HERMIT_SKID_OVERSHOOT` report of the late interrupt beside it
-/// with no panic.
-fn is_skid_refusal(refusal: &str, stderr: &str) -> bool {
-    let counted = refusal
-        .strip_prefix(SKID_OVERSHOOT_REFUSAL_PREFIX)
-        .is_some_and(|count| {
-            count.bytes().all(|byte| byte.is_ascii_digit())
-                && count.parse::<u64>().is_ok_and(|count| count > 0)
-        });
-    counted
-        && stderr
-            .lines()
-            .any(|line| line.starts_with("HERMIT_SKID_OVERSHOOT "))
-        && !stderr.contains("panicked at")
 }
 
 impl ChaosStressOpts {
@@ -225,7 +130,9 @@ impl ChaosStressOpts {
         let outcome = loop {
             match self.run_hermit(common_args, i)? {
                 (RunOutcome::SkidRefused(refusal), seed) if attempt < SKID_ATTEMPTS => {
-                    eprintln!("[run #{i} seed={seed}] SKID-RETRY attempt {attempt}: {refusal}");
+                    record_retry(&format!(
+                        "[run #{i} seed={seed}] SKID-RETRY attempt {attempt}: {refusal}"
+                    ))?;
                     skid_retries += 1;
                     attempt += 1;
                 }
@@ -409,6 +316,7 @@ fn ordered_verdict(
 #[cfg(test)]
 mod tests {
     use std::os::unix::process::ExitStatusExt as _;
+    use std::process::ExitStatus;
 
     use super::*;
 
