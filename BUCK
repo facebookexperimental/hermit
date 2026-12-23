@@ -681,6 +681,45 @@ buck_filegroup(
     visibility = ["//hermetic_infra/hermit/fb-only/contract_checks:"],
 )
 
+# The changelog as scripts/changelog.rs sees it: the released file and
+# every unreleased entry, at their paths, for the contract check in
+# fb-only/contract_checks. The glob is the point, since a diff that adds
+# an entry changes this target's inputs and so gets its entry checked
+# without anyone listing the file here.
+#
+# Buck's `**` won't match a path component that starts with a dot, and the
+# check's invariant covers everything in the directory, so a plain
+# `changelog.d/**` would let a hidden file land here and fail only after
+# export, where the lint reads the real directory. The generated patterns
+# name the hidden components explicitly, up to eight of them in one path,
+# which is far past anything the flat directory the check reads can hold
+# honestly. A path with more than eight hidden components is one shape
+# this snapshot still won't materialize, and a symlink is the other limit
+# worth naming: the filegroup dereferences it, as a planted run showed, so
+# this gate judges the entry's content while the exported lint, reading
+# the real directory, refuses the link itself.
+buck_filegroup(
+    name = "changelog-repository",
+    srcs = {
+        "CHANGELOG.md": "CHANGELOG.md",
+    }
+    | {
+        src: src
+        for src in glob(
+            ["changelog.d/**"]
+            + [
+                pattern
+                for hidden in range(1, 9)
+                for pattern in (
+                    "changelog.d/**" + "/.*/**" * hidden,
+                    "changelog.d/**" + "/.*/**" * (hidden - 1) + "/.*",
+                )
+            ],
+        )
+    },
+    visibility = ["//hermetic_infra/hermit/fb-only/contract_checks:"],
+)
+
 # The root package's Rust sources and Cargo manifests, and the files
 # ci/rustfmt-exclusions.txt names as pinning its entries' sha256, at their
 # paths, for the pinned-rustfmt contract test

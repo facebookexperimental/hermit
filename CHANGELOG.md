@@ -1,144 +1,17 @@
 # Hermit
 
-Notable changes for users. Versions 0.5.0, 0.5.2, 0.5.5, 0.5.6, 0.5.7 and
-0.5.8 describe releases; 0.5.1 and 0.5.3 describe selected development
-snapshots, and 0.5.4 is a package-version alignment. The 0.5.2 release
-branches from 0.5.0.
+Notable changes for users, newest first, with the sections below as the
+version list. Versions 0.5.1 and 0.5.3 describe selected development
+snapshots rather than releases, and 0.5.4 is a package-version alignment.
+The 0.5.2 release branches from 0.5.0.
 
 ## Unreleased
 
-- Images from the local podman store no longer keep files the image
-  deleted, and `hermit run --image` takes `--entrypoint`. The store
-  materializer looked only for a tar layer's `.wh.` markers, while
-  overlay storage writes a same-name character device 0:0 for a
-  deletion and marks an opaque directory with an extended attribute,
-  so deleted files came back — loudly where a later layer re-added the
-  path and met the device node, quietly otherwise. The merge now runs
-  inside podman's user namespace, honours whiteouts and opaque
-  directories, settles every destination the copy creates so a lower
-  layer's symlink or FIFO can't aim a later layer's file outside the
-  tree or hang it, clears a partial tree an interrupted run left, and
-  refuses a layer it can't read whole; store cache keys name the
-  merge, so trees built the old way are rebuilt rather than reused. `--entrypoint` follows podman's flag for the shapes that
-  mean something: an empty value or `[]` clears the image's
-  `Entrypoint`, a plain value is one program, a JSON array is a
-  program with arguments, and touching it resets the image's `Cmd`.
-  A value podman would misparse, such as malformed JSON, is refused by
-  name instead.
-
-- An absolute `clock_nanosleep` under record on a clock with no
-  host-clock deadline now returns at once when that clock has
-  reached the deadline, as Linux does. Record used to refuse
-  every such sleep before reading any clock, including the
-  passed CPU-clock deadline guests use precisely because a
-  waiting one isn't available. One recorded read of the clock
-  itself decides, so replay serves the same reading, and a
-  deadline that would have to wait keeps its named refusal.
-  Clocks Linux gives no sleep, and ids with no clock, get
-  Linux's own errno instead of ending the run.
-
-- A recorded pathname `truncate` now stays bound to the file it
-  acted on. The recorder used to truncate the name and then
-  resolve the name again, so a file replaced -- or a symlink
-  retargeted -- between the two could make replay truncate a
-  different file's backing, and a failed probe crashed the
-  recording. The recorder resolves the name once into a held
-  descriptor and truncates through that descriptor, pinning the
-  same object from the tracer when the guest's table is full.
-  When it can't bind the call, the guest's own `truncate` still
-  runs exactly as Linux would run it, and a success marks the
-  recording as one replay refuses instead of guessing. Replay's
-  descriptor-table exit accounting also belongs to one replay
-  now, so overlapping replays in a process no longer charge
-  each other for an anomaly.
-
-- `hermit analyze` and `hermit bisect` admit `--cpu-profile` as
-  `hermit run` does, once for the invocation, and every trial presents
-  that CPU. Auto used to reach each trial's launch unresolved, where
-  only the program's declarations decided it, so on a host that
-  qualifies analyze replayed an x86-64-v3 recording as x86-64-v2 and
-  the strict checkpoint refused a guest that had taken different libc
-  branches. A named x86-64-v3 now runs in trials where the host
-  qualifies, and is refused by the host checks where it does not.
-  Host CPUID still cannot reach a trial, because no preemption record
-  binds the host's CPUID state.
-- The pinned Rust toolchain moves to stable 1.100.0, the release the
-  internal build already uses, and the hermetic validation image is
-  rebuilt and repinned with it from two clean isolated Nix stores that
-  agreed byte for byte. The five composed mini images didn't change.
-- Staging the LiteInst runtime no longer refuses valid work just because
-  the host is busy. Its source resolution and constructor qualification each
-  had an absolute 60-second wall deadline, so neighbours could spend the
-  whole deadline before a command such as `objdump` was even spawned. Both
-  phases now share one budget for the CPU the producer itself uses, checked
-  at every command and again after qualification and verification, since in
-  the gitless layout nothing spawns after the proof and most of its CPU sits
-  in that tail. A generous wall backstop stays to stop a child that hangs,
-  sized for an eightfold slowdown; it can't interrupt qualification code
-  that never returns, and a slower host can still refuse a late command in
-  the Git layout. Where the build environment can't account CPU, the build
-  says so and runs under the backstop alone.
-- `/proc/locks`: a guest whose list is longer than a page gets the list as
-  of one moment. The kernel prints the file a page per `read` and restarts
-  its walk at every `read`, so a lock the host took or released between two
-  reads could make a row appear twice or go missing, at moments the host
-  chose, and the guest's list could differ between two runs. Detcore now
-  reads such a list again from offset 0 until two passes show the guest the
-  same rows, none of them twice (the locks of other processes, which it
-  drops from the file, may change as they like), and refuses the read by
-  name (exit 122, or `EOPNOTSUPP` with `--allow-unsupported-syscalls`) when
-  eight passes never do, when it cannot tell which rows of a pass are the
-  guest's, or when the descriptor cannot seek back to offset 0 to read the
-  file again (every later read through that open file description is then
-  refused too). A list that one read returns is read once, as before; a pass
-  of one read that follows another pass is checked for a row shown twice, as
-  any later pass is. A recording keeps every read and every rewind of every
-  pass, so a replay takes the same passes and ends where the recording did.
-  Two passes that both skip the same row still agree, since a skipped row
-  leaves nothing to see; and a list that itself shows one of the guest's rows
-  twice, over several reads, is refused.
-- `hermit run --kernel-release=RELEASE` presents a kernel with that
-  release instead of Hermit's fixed 5.2.0. `uname`, `/proc/version`,
-  `/proc/sys/kernel/osrelease` and `/proc/cmdline` all name it, while the
-  version string's date stays at the epoch. A release longer than the 64
-  bytes `uname` holds is refused rather than truncated. The option runs
-  on the ptrace backend only; `--namespace-only`, the other backends and
-  `hermit record` do not take it, and replaying a preemption record under
-  another release is not refused yet.
-- `hermit run --chaos-passover-bound=N` sets how many chaos slice ends
-  may pass a runnable thread over before the thread that keeps winning
-  moves behind it (default 2, the bound Hermit shipped before this
-  option; the longer bound a thread that has not yet run gets under
-  short slices scales with it).
-  Race hunting may need a larger bound: at the default some races are
-  effectively unfindable, so the help and user guide give the measured
-  detection rates and recommend 8 or 16 there.
-  - Recordings made before this change are refused: the recording version
-    moves from 0x1aa to 0x1ba, and a replay requires an exact match
-    (`Version mismatch`, exit 122, before any guest runs). Record again with
-    this build; an older Hermit refuses a recording this build made.
-- Record and replay no longer panic on ioctl requests Hermit's decoder did not
-  model (https://github.com/facebookexperimental/hermit/issues/546). Recording
-  a successful call to one of 40 common terminal or socket requests, such as
-  `FIOASYNC`, `TCGETA` or `FIOGETOWN`, crashed the recorder, and replaying a
-  failed one crashed the replayer; they now record and replay as Linux
-  answered them.
-  - Under `hermit record` and `hermit replay`, `ioctl(TIOCGPTPEER)`, which
-    glibc's `openpty()` issues, stops the run by name with exit 122 and
-    `HERMIT_POLICY_REFUSAL class=policy-refusal`
-    (https://github.com/facebookexperimental/hermit/issues/555). `hermit run`
-    is unchanged.
-  - A successful `TIOCLINUX` during recording marks the recording as one
-    replay must refuse, and says so at the end of the recording. Replaying it
-    refuses before the guest starts. A recording without that mark refuses at
-    the event. Both exit 122. Its failures record and replay exactly.
-  - Replaying any recording marked as not replayable now exits 122 with the
-    policy class, where it exited with an ordinary error before.
-  - The recording version moves, so recordings made before this change are
-    refused by name, and older Hermit binaries refuse recordings made after it
-    by name instead of crashing.
-  - Library callers: `hermit_replay::spawn_tracer` refuses a configuration
-    that is not a replay configuration, before the guest starts.
+The next release's entries are the files in `changelog.d/`, one file per
+change, so concurrent changes never edit the same file. Don't add entries
+here; `changelog.d/README.md` says how to write one, and
+`scripts/changelog.rs assemble VERSION` moves them into a release section
+below at release time.
 
 ## 0.5.8
 

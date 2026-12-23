@@ -96,6 +96,9 @@ Use Hermit's own logs and comparison tools before reading source:
 - Reproduce a bug with the smallest test or guest first; add a regression test
   at the lowest useful layer.
 - Guest-visible behavior is valid Linux behavior or a clean refusal.
+- A user-visible change carries its changelog entry as its own file in
+  `changelog.d/`, never as an edit to `CHANGELOG.md`, which holds released
+  versions only (`changelog.d/README.md`).
 - Keep fixes local to the relevant Detcore subsystem; keep unrelated changes and
   generated artifacts out of the patch.
 - Preserve determinism: no host wall time, uncontrolled randomness,

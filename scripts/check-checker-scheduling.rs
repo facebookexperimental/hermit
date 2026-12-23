@@ -127,6 +127,7 @@ fn is_checker_path(path: &str) -> bool {
 const CHECKER_PATHS: &[&str] = &[
     "ci/hermetic/check-image-provenance.rs",
     "scripts/bisect-probe.rs",
+    "scripts/changelog.rs",
     "scripts/docs-pages-contract.rs",
 ];
 
@@ -1524,6 +1525,11 @@ fn self_test() {
     assert!(
         is_checker_path("ci/hermetic/check-image-provenance.rs"),
         "the nested hermetic image-provenance gate must stay in the checker population"
+    );
+    assert!(
+        is_checker_path("scripts/changelog.rs"),
+        "the changelog check is run only by `make lint-checks` here; without this \
+         line its target could drop out of the list with nothing going red"
     );
     assert!(
         is_checker_path("scripts/docs-pages-contract.rs"),

@@ -63,6 +63,14 @@ buck_export_file(
     ]
 ]
 
+# The changelog check: the rust-script fb-only/contract_checks builds
+# unchanged and runs over the declared CHANGELOG.md + changelog.d/
+# snapshot.
+buck_export_file(
+    name = "changelog.rs",
+    visibility = ["//hermetic_infra/hermit/fb-only/contract_checks:"],
+)
+
 # scripts/lib sources the e2e test harness (ci/manifest-plan) includes by #[path].
 [
     buck_export_file(
