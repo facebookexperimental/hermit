@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 """Prepare only by default; run mode belongs inside existing run-host.py.
 One serial host-library build, exact Cargo JSON rlib selection, tiny diagnostic.
 Actual fresh source-owned static archive and ONE owned diagnostic link; no image loading, guest or qualification.
@@ -89,7 +95,9 @@ def host_checker_dependencies(records, lock, cargo_home, target):
                     manifest.parent.name == name + '-' + package['version'] and
                     manifest.name == 'Cargo.toml' and manifest.resolve() == manifest and
                     manifest.is_file() and row.get('executable') is None and
-                    len(outputs) == 1 and outputs[0].name == 'build-script-build' and
+                    # Cargo 1.100 writes the build script as build_script_build in
+                    # its unit directory; through 1.99 it was build-script-build.
+                    len(outputs) == 1 and outputs[0].name in ('build-script-build', 'build_script_build') and
                     outputs[0].is_relative_to(Path(target) / 'debug/build') and
                     outputs[0].resolve() == outputs[0] and outputs[0].is_file())
         # Cargo also emits the package's build script. Select the library by
@@ -117,6 +125,28 @@ def host_checker_dependencies(records, lock, cargo_home, target):
              'HOST checker dependency outputs differ: ' + name)
         selected[name] = row
     return selected
+
+
+def dependency_directories(records, target):
+    """Every directory Cargo reported a host artifact in, for rustc's -L.
+
+    Cargo through 1.99 wrote every unit into one shared debug/deps, so one
+    search reached every transitive rlib. Cargo 1.100 has no deps directory:
+    each unit gets debug/build/<package>/<hash>/out, and a selected library
+    is also hardlinked to debug/ itself. The records already name every
+    artifact this build produced, so their directories are the search set,
+    and no layout is guessed. Each one must sit inside the sole target/debug
+    and resolve to itself, as the single deps directory had to.
+    """
+    directories = sorted({Path(name).parent for row in records
+                          if row.get('reason') == 'compiler-artifact'
+                          for name in row.get('filenames', [])})
+    need(bool(directories) and all(
+        q.is_absolute() and q.is_dir() and q.resolve() == q and
+        q.is_relative_to(Path(target) / 'debug')
+        for q in directories),
+        'actual host dependency directories absent/indirect/outside target/debug')
+    return directories
 
 
 def cancellation(pending, error):
@@ -962,9 +992,9 @@ def main():
         need(not binary.parent.exists(), 'fresh helper output directory required')
         need(binary.parent.resolve() == binary.parent, 'helper output redirects through symlink')
         binary.parent.mkdir(parents=True)
-        deps = Path(c['target']) / 'debug/deps'
-        need(deps.is_dir() and deps.resolve() == deps, 'actual host dependency directory absent/indirect')
-        command('compile-driver', [c['host-rustc'], '--edition=2021', '--crate-name', 'static_source_diagnostic', str(D / 'main.rs'), '--extern', 'reverie_liteinst_artifact=' + str(rlib), '--extern', 'serde_json=' + str(serde_rlib), '-L', 'dependency=' + str(deps), '-o', str(binary)], c['R'], host=True)
+        searches = [q for q in dependency_directories(records, c['target'])
+                    for q in ('-L', 'dependency=' + str(q))]
+        command('compile-driver', [c['host-rustc'], '--edition=2021', '--crate-name', 'static_source_diagnostic', str(D / 'main.rs'), '--extern', 'reverie_liteinst_artifact=' + str(rlib), '--extern', 'serde_json=' + str(serde_rlib)] + searches + ['-o', str(binary)], c['R'], host=True)
         result['driver_binary'] = {'path': str(binary), 'sha256': sha(binary)}
         paths = c['link_paths']
         argv = [str(binary), c['H'], c['H_head'], c['runtime_R_pin'], c['cargo'], c['rustc'], c['target'],

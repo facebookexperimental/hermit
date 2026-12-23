@@ -5,9 +5,9 @@
     "sha256": "a099044a9e324a95e9951d398123c223ff9f1e2259aaf5d76bcfa0a1379e1c0b"
   },
   {
-    "bytes": 26279,
+    "bytes": 27581,
     "path": "archive/prepare.py",
-    "sha256": "97d12180e7db83ceedef98bbb6b3066f633a28dcc1ecac5928fcc66dcccf222b"
+    "sha256": "9115b3e9760068434383cb44061fe450e3dd83934941ef379c695804a3b2d867"
   },
   {
     "bytes": 16545,
@@ -70,9 +70,9 @@
     "sha256": "6c1687b14bbb982acad2be7f3b4863b25d551d8c8ba0430cb552622a300ee009"
   },
   {
-    "bytes": 92951,
+    "bytes": 94442,
     "path": "prepare.py",
-    "sha256": "eb257c57f1213f2ee4919698ec4786b1ff0f24f6f725e60e687f21f6d0eedc45"
+    "sha256": "562c0c89127385a77fcbdc0a25ea483c71016def7265e0aefd58fda8243b0ad4"
   },
   {
     "bytes": 34384,
@@ -87,7 +87,7 @@
   {
     "bytes": 28022,
     "path": "section/prepare.py",
-    "sha256": "bd2cf6d01c135eda68595afb8658bacedeba10416bd70f81384fa2320cdbcce9"
+    "sha256": "ae43c8192464bb3b73458918bec8e8359b7f2e93c292bb675aab0c8c42fbb9e9"
   },
   {
     "bytes": 4716,
@@ -120,9 +120,9 @@
     "sha256": "fcd155e8b11115eaa5ae58a499045f042048caf3df147246790c264cacd66126"
   },
   {
-    "bytes": 23404,
+    "bytes": 26606,
     "path": "test_inventory_identity.py",
-    "sha256": "030879215a9b1a502fb21e9d9caaf56cffdb05505f1d01d21e63d7882ba6c045"
+    "sha256": "b3766318903ffe65379d1fdced1b922591a2fae8e6ee39cbb2a33675716964e6"
   },
   {
     "bytes": 38940,

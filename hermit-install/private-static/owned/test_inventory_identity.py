@@ -1,3 +1,9 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 """Prepared data-only controls of the actual corrected AST predicate; unrun."""
 import ast,unittest
 import copy
@@ -52,7 +58,8 @@ class HostCheckerProfiles(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         raw = SOURCE.read_bytes()
-        names = {'need', 'host_checker_profile', 'host_checker_dependencies'}
+        names = {'need', 'host_checker_profile', 'host_checker_dependencies',
+                 'dependency_directories'}
         helpers = [node for node in ast.parse(raw).body
                    if isinstance(node, ast.FunctionDef) and node.name in names]
         if len(helpers) != len(names) or {node.name for node in helpers} != names:
@@ -62,6 +69,7 @@ class HostCheckerProfiles(unittest.TestCase):
              namespace)
         cls.check_profile = staticmethod(namespace['host_checker_profile'])
         cls.check_dependencies = staticmethod(namespace['host_checker_dependencies'])
+        cls.directories = staticmethod(namespace['dependency_directories'])
 
     @staticmethod
     def profile(opt_level='2', debuginfo=2):
@@ -236,6 +244,56 @@ class HostCheckerProfiles(unittest.TestCase):
                     with self.assertRaisesRegex(
                             RuntimeError, '^selected HOST checker library is not opt2/debug2$'):
                         self.check(records)
+
+    def test_dependency_directories_come_from_cargos_own_records(self):
+        # Through 1.99 every unit shared debug/deps, with the build script in
+        # debug/build; that pair is the whole search set.
+        self.assertEqual(
+            self.directories(self.records, self.target),
+            [self.target / 'debug/build/serde_json-0123456789abcdef',
+             self.target / 'debug/deps'])
+        # Cargo 1.100 has no deps directory. Each unit gets
+        # debug/build/<package>/<hash>/out, the selected library is uplifted
+        # to debug/ itself, and the build script is build_script_build.
+        records = copy.deepcopy(self.records)
+        for row in records:
+            if row['reason'] != 'compiler-artifact':
+                continue
+            name = row['target']['name']
+            if name == 'build-script-build':
+                output = self.write_file(
+                    self.target / 'debug/build/serde_json/0123456789abcdef/out/build_script_build')
+                row['filenames'] = [str(output)]
+            else:
+                unit = self.target / f'debug/build/{name}/0123456789abcdef/out'
+                row['filenames'] = [str(self.write_file(unit / Path(q).name))
+                                    for q in row['filenames']]
+        selected = self.check(records)
+        self.assertEqual(set(selected), set(self.DEPENDENCIES))
+        directories = self.directories(records, self.target)
+        self.assertIn(self.target / 'debug/build/serde_json/0123456789abcdef/out',
+                      directories)
+        self.assertNotIn(self.target / 'debug/deps', directories)
+        # A directory outside the sole target/debug, or one Cargo reported
+        # nothing in, is refused rather than searched.
+        outside = copy.deepcopy(records)
+        self.artifact(outside, 'sha2')['filenames'] = [
+            str(self.write_file(self.root / 'elsewhere/libsha2.rlib'))]
+        with self.assertRaisesRegex(RuntimeError, 'outside target/debug'):
+            self.directories(outside, self.target)
+        with self.assertRaisesRegex(RuntimeError, 'outside target/debug'):
+            self.directories([{'reason': 'build-finished', 'success': True}], self.target)
+        # An indirect directory is refused too, even when it points inside
+        # the target, and one bad directory doesn't get filtered out of a
+        # good set.
+        indirect = copy.deepcopy(records)
+        link = self.target / 'debug/build/sha2/linked'
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(self.target / 'debug/build/sha2/0123456789abcdef/out',
+                        target_is_directory=True)
+        self.artifact(indirect, 'sha2')['filenames'] = [str(link / 'libsha2-unit.rlib')]
+        with self.assertRaisesRegex(RuntimeError, 'indirect'):
+            self.directories(indirect, self.target)
 
     def test_locked_dependencies_cannot_be_missing_duplicated_or_from_another_source(self):
         for name in self.DEPENDENCIES:
