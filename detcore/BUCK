@@ -261,6 +261,7 @@ rust_unittest(
 gated_test(
     name = "tests_parallelism-gated",
     env = test_run_env,
+    pmu_probe = "//hermetic_infra/hermit/fb-only/gated_tests:pmu_probe",
     test = "//hermetic_infra/hermit/detcore:tests_parallelism",
 )
 
@@ -313,6 +314,7 @@ gated_test(
     # tod_clock_getres_2 fails on RE workers (measured 2026-10-28, re-cpuid RE pass); keep local pending investigation.
     allow_cpuid_re = False,
     env = test_run_env,
+    pmu_probe = "//hermetic_infra/hermit/fb-only/gated_tests:pmu_probe",
     test = "//hermetic_infra/hermit/detcore:tests_time",
 )
 
