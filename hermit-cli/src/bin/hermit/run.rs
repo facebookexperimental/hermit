@@ -7277,6 +7277,25 @@ fn a_general_bind_suppresses_the_private_dev_shm_and_mqueue() {
 }
 
 #[test]
+fn exact_file_bind_maps_program_to_its_source() {
+    let tmp = tempfile::tempdir().unwrap();
+    let prog = tmp.path().join("prog");
+    fs::write(&prog, b"fixture").unwrap();
+    let mut permissions = fs::metadata(&prog).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&prog, permissions).unwrap();
+
+    let bind_arg = format!("--bind={}:/tmp/prog:ro", prog.display());
+    let ro = run_opts_for(&["hermit", "run", &bind_arg, "/tmp/prog"]);
+    // Path equality ignores a trailing slash, so compare the raw strings.
+    let GuestPathMapping::Mapped(host) = ro.mapped_host_program(Path::new("/tmp/prog")) else {
+        panic!("bound program is not mapped");
+    };
+    assert_eq!(host.as_os_str(), prog.as_os_str());
+    fs::metadata(&host).unwrap();
+}
+
+#[test]
 fn mapped_guest_path_is_resolved_before_host_validation() {
     let tmp = tempfile::tempdir().unwrap();
     let tool = tmp.path().join("tool");
@@ -14522,9 +14541,11 @@ fn validate_executable(
 }
 
 fn mapped_path(path: &Path, source: &Path, target: &Path) -> Option<PathBuf> {
-    path.strip_prefix(target)
-        .ok()
-        .map(|suffix| source.join(suffix))
+    let suffix = path.strip_prefix(target).ok()?;
+    if suffix.as_os_str().is_empty() {
+        return Some(source.to_path_buf());
+    }
+    Some(source.join(suffix))
 }
 
 fn normalize_guest_path(path: &Path) -> Result<PathBuf, Error> {
@@ -19538,9 +19559,11 @@ impl RunOpts {
         }
         for mount in self.mount.iter().rev() {
             let target = mount.get_target();
-            if let Ok(suffix) = program.strip_prefix(target) {
+            if program.starts_with(target) {
                 return match mount.get_source() {
-                    Some(source) => GuestPathMapping::Mapped(source.join(suffix)),
+                    Some(source) => {
+                        GuestPathMapping::Mapped(mapped_path(program, source, target).unwrap())
+                    }
                     None => GuestPathMapping::Hidden,
                 };
             }
