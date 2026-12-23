@@ -124,8 +124,11 @@ impl OciOpts {
     }
 
     /// Refuse pending runtime integration before host probes or image access.
+    /// The embedded run always runs from an image, so the real-root refusal
+    /// comes first here too, as it does in `OciRunOpts::main`.
     pub(crate) fn refuse_unready_exec_stop(&self) -> Result<(), Error> {
         if let OciSubcommand::Run(opts) = &self.command {
+            opts.run.refuse_real_root_no_userns_for_image_launch(true)?;
             opts.run.refuse_unready_exec_stop()?;
         }
         Ok(())
@@ -326,10 +329,15 @@ fn report(store: &PodmanStore, image: &ResolvedImage) -> Result<(), Error> {
 
 impl OciRunOpts {
     fn main(&mut self, global: &GlobalOpts) -> Result<ExitStatus, Error> {
-        self.run.refuse_unready_exec_stop()?;
-        // Every `hermit oci run` runs from an image, so this is refused
-        // before the store is opened or the reference resolved.
+        // Every `hermit oci run` runs from an image, so both of these are
+        // refused before the store is opened or the reference resolved:
+        // `--pull` would otherwise download an image for a run Hermit was
+        // always going to refuse, and without it host store state would
+        // decide which error the user sees. The real-root refusal also
+        // precedes exec-stop admission, as it does on every `run` path.
+        self.run.refuse_real_root_no_userns_for_image_launch(true)?;
         self.run.refuse_exclusive_rewrite_for_image_launch(true)?;
+        self.run.refuse_unready_exec_stop()?;
         // `hermit oci run` takes its image as a positional; the inherited
         // `--image` flag would be a second, unresolved way to say the same
         // thing. Reject the ambiguity rather than silently picking one.
@@ -531,6 +539,50 @@ mod tests {
                 .contains("a guest run from an OCI image (--image, hermit oci run)"),
             "{error:#}"
         );
+    }
+
+    /// `hermit oci run --pull --real-root-no-userns` is refused before
+    /// the store opens, so it never downloads an image for a run Hermit
+    /// was always going to refuse. The test holds no cache root, so
+    /// reaching podman would panic in the test seam.
+    #[test]
+    fn oci_run_pull_refuses_real_root_before_the_store() {
+        use clap::CommandFactory;
+        for pull in [true, false] {
+            let mut argv = vec!["hermit", "oci", "run"];
+            if pull {
+                argv.push("--pull");
+            }
+            argv.extend([
+                "example.invalid/image:tag",
+                "--real-root-no-userns",
+                "--epoch=2000-12-31T23:59:59Z",
+                "--",
+                "/nonexistent-oci-guest",
+            ]);
+            let matches = crate::app::Args::command()
+                .try_get_matches_from(argv)
+                .unwrap();
+            let args = crate::app::args_from_matches_with_clock(&matches, || {
+                panic!("an explicit epoch must not sample the host clock")
+            })
+            .unwrap();
+            let crate::app::Subcommand::Oci(oci) = args.command else {
+                panic!("expected oci subcommand");
+            };
+            let OciSubcommand::Run(mut options) = oci.command else {
+                panic!("expected embedded run subcommand");
+            };
+            assert_eq!(options.pull, pull);
+            let error = options.main(&args.global).unwrap_err();
+            assert!(
+                format!("{error:#}").contains(
+                    "an image run (--image, hermit oci run) is incompatible with \
+                     --real-root-no-userns"
+                ),
+                "pull={pull}: {error:#}"
+            );
+        }
     }
 
     #[test]
