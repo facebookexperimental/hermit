@@ -338,6 +338,40 @@ static int is_uptime(const char* text, size_t length) {
   return fields == 2;
 }
 
+/* One field of an uptime reading at *at*, in centiseconds, or -1 when it
+ * isn't a field a clock could print. A reading with more digits than a
+ * centisecond count can hold fails here rather than overflowing. */
+static long long uptime_field(const char* text, size_t length, size_t* at) {
+  long long value = 0;
+  size_t i = *at;
+  int digits = 0;
+  while (i < length && text[i] >= '0' && text[i] <= '9') {
+    if (++digits > 15) {
+      return -1;
+    }
+    value = value * 10 + (text[i++] - '0');
+  }
+  if (digits == 0 || i + 2 >= length || text[i] != '.') {
+    return -1;
+  }
+  *at = i + 3;
+  return value * 100 + (text[i + 1] - '0') * 10 + (text[i + 2] - '0');
+}
+
+/* Both fields of an uptime reading, in centiseconds, or -1 in either. */
+static void uptime_fields(const char* text, size_t length, long long fields[2]) {
+  fields[0] = fields[1] = -1;
+  if (!is_uptime(text, length)) {
+    return;
+  }
+  size_t at = 0;
+  fields[0] = uptime_field(text, length, &at);
+  if (fields[0] >= 0 && at < length && text[at] == ' ') {
+    at++;
+    fields[1] = uptime_field(text, length, &at);
+  }
+}
+
 /* Whether the line at `*at` is `prefix` and then decimal numbers, each after
  * one space, at least `minimum` and, unless `maximum` is 0, at most `maximum`
  * of them, as show_stat prints its lines. Moves `*at` past it. */
@@ -1461,14 +1495,41 @@ static int check_directory_alias(const char* spelling, int flags, const char* na
           spelling, name, (int)(length > 0 ? length : 0), aliased);
     close(fd);
     if (alias_bytes && kind != UUID && length > 0) {
-      int same = before_length == length && memcmp(before, aliased, length) == 0;
-      if (!same) {
+      int same;
+      long long bracket[6] = {-1, -1, -1, -1, -1, -1};
+      if (kind == UPTIME) {
+        /* Virtual time moves by several centiseconds between two adjacent
+         * reads of /proc/uptime, because --max-timeslice=disabled
+         * scales syscall costs by 500, with no branch counting at all, so no two
+         * readings need agree. What the alias must
+         * show is the same clock: its reading lies between the canonical
+         * readings taken just before and just after it. */
+        long long first[2], middle[2], last[2];
+        uptime_fields(before, before_length > 0 ? (size_t)before_length : 0, first);
         char* after = rest_buffer;
         ssize_t after_length = read_whole(canonical, after);
-        same = after_length == length && memcmp(after, aliased, length) == 0;
+        uptime_fields(aliased, (size_t)length, middle);
+        uptime_fields(after, after_length > 0 ? (size_t)after_length : 0, last);
+        /* Idle time doesn't move with the clock here, since Detcore renders
+         * it as a constant, so the alias must match its neighbours exactly
+         * there. Only the first field gets the bracket. */
+        same = first[0] >= 0 && first[0] <= middle[0] && middle[0] <= last[0] &&
+               first[1] >= 0 && middle[1] == first[1] && middle[1] == last[1];
+        bracket[0] = first[0]; bracket[1] = first[1]; bracket[2] = middle[0];
+        bracket[3] = middle[1]; bracket[4] = last[0]; bracket[5] = last[1];
+      } else {
+        same = before_length == length && memcmp(before, aliased, length) == 0;
+        if (!same) {
+          char* after = rest_buffer;
+          ssize_t after_length = read_whole(canonical, after);
+          same = after_length == length && memcmp(after, aliased, length) == 0;
+        }
       }
-      CHECK(same, "openat(%s, \"%s\") read other bytes than %s: %.*s", spelling, name,
-            canonical, (int)length, aliased);
+      CHECK(same,
+            "openat(%s, \"%s\") read other bytes than %s: %.*s "
+            "(uptime centiseconds %lld/%lld, %lld/%lld, %lld/%lld)",
+            spelling, name, canonical, (int)length, aliased, bracket[0], bracket[1],
+            bracket[2], bracket[3], bracket[4], bracket[5]);
     }
   }
   return directory;
@@ -1481,9 +1542,10 @@ static int check_directory_alias(const char* spelling, int flags, const char* na
  * there. So it has the identity and the contents of /proc/<name>, on every
  * backend. With --alias-bytes, where Detcore renders the file as a function
  * of virtual time, the bytes are also those an open of /proc/<name> reads
- * just before or just after it (at most one tick of the file's clock can
- * pass between three adjacent reads); natively the host's files change
- * between reads. A UUID is new at every open, so only its form is
+ * just before or just after it, except for /proc/uptime, whose clock moves
+ * several centiseconds between adjacent reads and whose alias reading must
+ * instead lie between the two canonical ones; natively the host's files
+ * change between reads. A UUID is new at every open, so only its form is
  * compared. O_PATH|O_NOFOLLOW opens a link itself, but not where a trailing
  * slash follows it: /proc/self/fd/N/ so opened is the directory too. */
 static void check_directory_aliases(const char* name, enum kind kind) {

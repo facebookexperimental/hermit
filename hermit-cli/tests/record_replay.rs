@@ -3696,36 +3696,65 @@ int main(int argc, char** argv) {
 const PATH_SIDE_EFFECT_MARKER: &str =
     "path side effect: the next call's recorded result is rewritten\n";
 
-/// Records [`PATH_SIDE_EFFECT_SOURCE`] in `mode` and replays it. With
-/// `rewrite`, the recorded result of the call right after the marker's write
-/// is changed to that value first. Returns the replay's output.
+/// Records [`PATH_SIDE_EFFECT_SOURCE`] in `mode` and replays it under the
+/// rr-like default. With `rewrite`, the recorded result of the call right
+/// after the marker's write is changed to that value first.
 fn replay_path_side_effect(mode: &str, rewrite: Option<i64>) -> Output {
+    replay_path_side_effect_policy(mode, rewrite, false)
+}
+
+/// The same recording replayed with `--write-output-files`, for the modes
+/// whose divergence needs a regular file the guest created to be live in
+/// the replay root. Default replay never materializes that file, answers
+/// `flock` from the recording outright, and holds a placeholder where
+/// `lseek` would look, so there's nothing there for the divergence check
+/// to catch and the guest-visible replay is correct, as
+/// `default_replay_answers_a_renamed_flock_from_the_recording` pins.
+/// `flock_exclusion.rs` already pins the same split for its own case. Every
+/// other mode keeps its default coverage.
+fn replay_output_file_side_effect(mode: &str) -> Output {
+    replay_path_side_effect_policy(mode, None, true)
+}
+
+fn replay_path_side_effect_policy(
+    mode: &str,
+    rewrite: Option<i64>,
+    write_output_files: bool,
+) -> Output {
     let outside = tempfile::tempdir().expect("create the directory the replay root lacks");
     let extra = if rewrite.is_some() {
         OsStr::new(PATH_SIDE_EFFECT_MARKER)
     } else {
         outside.path().as_os_str()
     };
-    replay_path_side_effect_with(mode, extra, rewrite)
+    replay_path_side_effect_with(mode, extra, rewrite, write_output_files)
 }
 
 /// [`replay_path_side_effect`] with the guest's EXTRA argument given.
-fn replay_path_side_effect_with(mode: &str, extra: &OsStr, rewrite: Option<i64>) -> Output {
-    let (output, _data) = replay_path_side_effect_in(mode, extra, |recording| {
-        if let Some(value) = rewrite {
-            rewrite_recorded_result_after_marker(recording, value);
-        }
-    });
+fn replay_path_side_effect_with(
+    mode: &str,
+    extra: &OsStr,
+    rewrite: Option<i64>,
+    write_output_files: bool,
+) -> Output {
+    let (output, _data) =
+        replay_path_side_effect_in(mode, extra, write_output_files, |recording| {
+            if let Some(value) = rewrite {
+                rewrite_recorded_result_after_marker(recording, value);
+            }
+        });
     output
 }
 
 /// Records [`PATH_SIDE_EFFECT_SOURCE`] in `mode` with EXTRA `extra`, hands
-/// the recording's directory to `rewrite`, and replays it. Returns the
-/// replay's output and the data directory that holds the recording, which
-/// stays until the caller drops it.
+/// the recording's directory to `rewrite`, and replays it, with
+/// `--write-output-files` when `write_output_files`. Returns the replay's
+/// output and the data directory that holds the recording, which stays
+/// until the caller drops it.
 fn replay_path_side_effect_in(
     mode: &str,
     extra: &OsStr,
+    write_output_files: bool,
     rewrite: impl FnOnce(&Path),
 ) -> (Output, tempfile::TempDir) {
     let build = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
@@ -3769,6 +3798,9 @@ fn replay_path_side_effect_in(
         .arg(env!("CARGO_BIN_EXE_hermit"))
         .args(["--log=off", "replay", "--autopilot"])
         .arg(format!("--data-dir={}", data.path().display()));
+    if write_output_files {
+        replay.arg("--write-output-files");
+    }
     let rendered = format!("{replay:?}");
     (hermit_test::hermit_output(&rendered, &mut replay), data)
 }
@@ -3992,7 +4024,7 @@ fn a_named_path_divergence_leaves_no_replay_root_in_the_recording() {
     let _guard = hermit_record_lock();
     let outside = tempfile::tempdir().expect("create the directory the replay root lacks");
     let (output, data) =
-        replay_path_side_effect_in("removal-error", outside.path().as_os_str(), |_| {});
+        replay_path_side_effect_in("removal-error", outside.path().as_os_str(), true, |_| {});
     assert_named_replay_divergence(&output, "Rmdir(", &["observed=failed with", "ENOTEMPTY"]);
     assert_divergence_class_line(&output);
     assert_no_replay_root_left(data.path());
@@ -4007,6 +4039,7 @@ fn a_named_accept4_divergence_leaves_no_replay_root_in_the_recording() {
     let (output, data) = replay_path_side_effect_in(
         "accept-addrlen",
         OsStr::new(PATH_SIDE_EFFECT_MARKER),
+        false,
         rewrite_recorded_accept_after_marker,
     );
     assert_named_replay_divergence(
@@ -4037,7 +4070,7 @@ fn assert_divergence_class_line(output: &Output) {
 #[test]
 fn replay_names_a_path_removal_it_cannot_reproduce() {
     let _guard = hermit_record_lock();
-    let output = replay_path_side_effect("removal-error", None);
+    let output = replay_output_file_side_effect("removal-error");
     assert_named_replay_divergence(
         &output,
         "Rmdir(",
@@ -4050,7 +4083,7 @@ fn replay_names_a_path_removal_it_cannot_reproduce() {
 #[test]
 fn replay_names_a_path_mutation_it_cannot_reproduce() {
     let _guard = hermit_record_lock();
-    let output = replay_path_side_effect("mutation-error", None);
+    let output = replay_output_file_side_effect("mutation-error");
     assert_named_replay_divergence(
         &output,
         "Symlink(",
@@ -4090,10 +4123,12 @@ fn replay_names_a_path_mutation_whose_result_differs() {
 #[test]
 fn replay_names_a_chown_whose_result_differs() {
     let _guard = hermit_record_lock();
-    let (output, _data) =
-        replay_path_side_effect_in("chown-value", OsStr::new(PATH_SIDE_EFFECT_MARKER), |rec| {
-            rewrite_first_success_after_marker(rec, 7)
-        });
+    let (output, _data) = replay_path_side_effect_in(
+        "chown-value",
+        OsStr::new(PATH_SIDE_EFFECT_MARKER),
+        false,
+        |rec| rewrite_first_success_after_marker(rec, 7),
+    );
     assert_named_replay_divergence(
         &output,
         "Chown(",
@@ -4110,6 +4145,7 @@ fn replay_names_a_utimensat_whose_result_differs() {
     let (output, _data) = replay_path_side_effect_in(
         "utimensat-value",
         OsStr::new(PATH_SIDE_EFFECT_MARKER),
+        false,
         |rec| rewrite_first_success_after_marker(rec, 7),
     );
     assert_named_replay_divergence(
@@ -4124,7 +4160,7 @@ fn replay_names_a_utimensat_whose_result_differs() {
 #[test]
 fn replay_names_a_mkdir_it_cannot_reproduce() {
     let _guard = hermit_record_lock();
-    let output = replay_path_side_effect("mkdir-error", None);
+    let output = replay_output_file_side_effect("mkdir-error");
     assert_named_replay_divergence(
         &output,
         "Mkdir(",
@@ -4137,7 +4173,7 @@ fn replay_names_a_mkdir_it_cannot_reproduce() {
 #[test]
 fn replay_names_a_mkdirat_it_cannot_reproduce() {
     let _guard = hermit_record_lock();
-    let output = replay_path_side_effect("mkdirat-error", None);
+    let output = replay_output_file_side_effect("mkdirat-error");
     assert_named_replay_divergence(
         &output,
         "Mkdirat(",
@@ -4151,7 +4187,7 @@ fn replay_names_a_mkdirat_it_cannot_reproduce() {
 #[test]
 fn replay_names_an_existing_directory_it_cannot_rebuild() {
     let _guard = hermit_record_lock();
-    let output = replay_path_side_effect("mkdir-existing-error", None);
+    let output = replay_output_file_side_effect("mkdir-existing-error");
     assert_named_replay_divergence(
         &output,
         "Mkdir(",
@@ -4196,7 +4232,7 @@ fn replay_names_a_mkdirat_whose_result_differs() {
 #[test]
 fn replay_names_an_xattr_change_it_cannot_reproduce() {
     let _guard = hermit_record_lock();
-    let output = replay_path_side_effect("xattr-error", None);
+    let output = replay_output_file_side_effect("xattr-error");
     assert_named_replay_divergence(
         &output,
         "Setxattr(",
@@ -4209,7 +4245,7 @@ fn replay_names_an_xattr_change_it_cannot_reproduce() {
 #[test]
 fn replay_names_a_working_directory_it_cannot_rebuild() {
     let _guard = hermit_record_lock();
-    let output = replay_path_side_effect("chdir-error", None);
+    let output = replay_output_file_side_effect("chdir-error");
     assert_named_replay_divergence(
         &output,
         "Chdir(",
@@ -4266,7 +4302,7 @@ fn replay_names_a_working_directory_it_cannot_enter() {
 #[test]
 fn replay_names_a_flock_it_cannot_reproduce() {
     let _guard = hermit_record_lock();
-    let output = replay_path_side_effect("flock-error", None);
+    let output = replay_output_file_side_effect("flock-error");
     assert_named_replay_divergence(
         &output,
         "Flock(",
@@ -4278,13 +4314,50 @@ fn replay_names_a_flock_it_cannot_reproduce() {
     );
 }
 
+/// The same recordings under the rr-like default, where replay writes no
+/// output files. The guest created and locked a file, renamed it out of
+/// the root, then locked the name again; it also made a directory where a
+/// file had been. Default replay materializes neither file, so it answers
+/// `flock` from the recording and finds no name in the way of `mkdir`, and
+/// the guest sees exactly what it saw while recording.
+///
+/// This is the other half of the tests around it, not a weaker version of
+/// them. Those keep every assertion under `--write-output-files`, where a
+/// live file exists for the divergence check to catch. This one would turn
+/// red if default replay started writing output files, or if it refused a
+/// recording it can serve from the log.
+#[test]
+fn default_replay_answers_a_renamed_flock_from_the_recording() {
+    let _guard = hermit_record_lock();
+    for mode in ["flock-error", "mkdir-error"] {
+        let outside = tempfile::tempdir().expect("create the directory the replay root lacks");
+        let (output, _data) =
+            replay_path_side_effect_in(mode, outside.path().as_os_str(), false, |_| {});
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{mode}: default replay serves this recording from the log:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).ends_with(&format!("{mode}: recorded\n")),
+            "{mode}: the guest didn't see its recorded run: {output:?}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).contains("HERMIT_REPLAY_DESYNC"),
+            "{mode}: default replay named a divergence the guest can't observe:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 /// A replayed `lseek` that returns another offset than the recording did,
 /// because the replay root holds a shorter file, is a named replay
 /// divergence.
 #[test]
 fn replay_names_a_descriptor_position_whose_result_differs() {
     let _guard = hermit_record_lock();
-    let output = replay_path_side_effect("lseek-offset", None);
+    let output = replay_output_file_side_effect("lseek-offset");
     assert_named_replay_divergence(
         &output,
         "Lseek(",
@@ -4297,7 +4370,7 @@ fn replay_names_a_descriptor_position_whose_result_differs() {
 #[test]
 fn replay_names_a_descriptor_position_it_cannot_reproduce() {
     let _guard = hermit_record_lock();
-    let output = replay_path_side_effect("lseek-error", None);
+    let output = replay_output_file_side_effect("lseek-error");
     assert_named_replay_divergence(
         &output,
         "Lseek(",
@@ -4462,7 +4535,7 @@ fn replay_names_an_epoll_wait_it_cannot_reproduce() {
         let counter = unsafe { std::os::fd::OwnedFd::from_raw_fd(counter) };
         send_descriptor(&stream, counter.as_raw_fd());
     });
-    let output = replay_path_side_effect_with("epoll-external", path.as_os_str(), None);
+    let output = replay_path_side_effect_with("epoll-external", path.as_os_str(), None, false);
     // The recording connected (a recording that never connected fails inside
     // replay_path_side_effect_with, before this line), so the sender has
     // accepted and its listener is closed: this connection fails, which is

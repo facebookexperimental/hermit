@@ -1101,6 +1101,45 @@ impl TimedEvents {
         Some((time_ns, evt))
     }
 
+    /// The drain's pop: as above, except a periodic non-host timer forwards
+    /// arithmetically to its first grid point past `current_time`, as Linux's
+    /// `hrtimer_forward` does. The ordinary pop rearms one interval out, so
+    /// draining it would spin one iteration per missed period under the
+    /// scheduler lock, and forever at the end of time. Each timer therefore
+    /// pops at most once here, and one with no grid point past the current
+    /// time is removed rather than reinserted due.
+    pub fn pop_if_before_skipping_host_and_sigchld_forwarding_periodic(
+        &mut self,
+        current_time: LogicalTime,
+    ) -> Option<(LogicalTime, TimedEvent)> {
+        let (time_ns, evt) = self.pop_if_before_skipping_host_and_sigchld(current_time)?;
+        if let TimedEvent::SignalEvt(id, _, _) = evt
+            && let Some(state) = self.signal_timers.get(&id)
+            && state.host_deadline.is_none()
+            && state.interval != LogicalTime::ZERO
+        {
+            let interval = state.interval;
+            let rearmed = state.deadline;
+            if let Some(set) = self.map.get_mut(&rearmed) {
+                set.remove(&evt);
+                if set.is_empty() {
+                    self.map.remove(&rearmed);
+                }
+            }
+            let next = grid_after(time_ns, interval, current_time);
+            if next <= current_time {
+                self.signal_timers.remove(&id);
+            } else {
+                self.signal_timers
+                    .get_mut(&id)
+                    .expect("armed timer")
+                    .deadline = next;
+                self.map.entry(next).or_default().insert(evt);
+            }
+        }
+        Some((time_ns, evt))
+    }
+
     /// The earliest child-exit or finite thread event, if any: under
     /// host-clock record and replay, step2d jumps and deadlock-avoidance
     /// pops target these only. Host-clock timers pop on the host clock

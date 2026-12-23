@@ -5608,12 +5608,18 @@ pub async fn do_a_turn_blocking(
                             state.step2_process_time_skips(&global_time);
                             refreshed_time_skips = true;
                         }
+                        if state.virtual_clock_ends_run() {
+                            return Err(SkipTurn);
+                        }
                         if !timed_event_processed {
                             state.promised_wake_requeued = None;
                             timed_event_processed = state.step2b_process_timed(&global_time);
                             if state.took_a_requeued_promised_wake() {
                                 return Err(SkipTurn);
                             }
+                        }
+                        if state.virtual_clock_ends_run() {
+                            return Err(SkipTurn);
                         }
                         // Idempotent and spends no event budget, so it runs on
                         // every refresh.
@@ -5648,12 +5654,18 @@ pub async fn do_a_turn_blocking(
                                 state.step2_process_time_skips(&global_time);
                                 refreshed_time_skips = true;
                             }
+                            if state.virtual_clock_ends_run() {
+                                return Err(SkipTurn);
+                            }
                             if !timed_event_processed {
                                 state.promised_wake_requeued = None;
                                 timed_event_processed = state.step2b_process_timed(&global_time);
                                 if state.took_a_requeued_promised_wake() {
                                     return Err(SkipTurn);
                                 }
+                            }
+                            if state.virtual_clock_ends_run() {
+                                return Err(SkipTurn);
                             }
                             state.step2b_restore_due_pollers();
                             state.upgrade_pollers_on_time();
@@ -12006,6 +12018,43 @@ impl Scheduler {
         self.watch_filed_host_wait(dettid, kind, wait.sequence);
     }
 
+    /// Move global time to the later of now and `floor`, and committed time
+    /// to the later of itself and `floor`, for every step 2 advance a turn
+    /// can follow in the same pass. A floor isn't a duration, so guest work
+    /// that reached global time since step 1's snapshot can't subtract from
+    /// it, and work past the floor stays global-only for the next snapshot.
+    /// Moving committed time here honours what `bump_global_time` does with
+    /// its snapshot: the virtual-timeout bound is noted at the new time, and
+    /// inactive alarms reconcile while every thread is still parked.
+    /// Time skips use it only on the host clock. A virtual run's jump keeps
+    /// the pass structure controlled maintenance relies on, where the retry
+    /// ends in a skip and committed time catches up at the next snapshot;
+    /// changing that is a redesign with old-recording compatibility
+    /// attached, not part of this repair. The residue is real: a finished
+    /// background call beside an idle poller can still be readmitted in a
+    /// virtual jump's pass and commit at the old time.
+    fn advance_clock_to_floor(&mut self, global_time: &Mutex<GlobalTime>, floor: LogicalTime) {
+        let (global, elapsed) = {
+            let mut gtime = global_time.lock().unwrap();
+            let now = gtime.as_nanos();
+            if floor > now {
+                gtime.add_extra_time(floor.duration_since(now));
+            }
+            (gtime.as_nanos(), gtime.elapsed_nanos())
+        };
+        if floor <= self.committed_time {
+            return;
+        }
+        self.committed_time = floor;
+        self.note_virtual_timeout(elapsed.and_then(|elapsed| {
+            elapsed
+                .as_nanos()
+                .checked_sub((global - self.committed_time).as_nanos())
+                .map(LogicalTime::from_nanos)
+        }));
+        self.reconcile_inactive_alarms(self.committed_time);
+    }
+
     /// End host-clock wait `wait` of `dettid`, in record at the pass whose
     /// host-clock read found it due, in replay at the logged point: virtual
     /// time becomes the later of now and the wait's virtual deadline, as the
@@ -12023,13 +12072,7 @@ impl Scheduler {
         if !self.host_wait_is_current(dettid, &wait) {
             self.refuse_stale_host_wait(dettid, &wait, "at its expiry");
         }
-        {
-            let mut gtime = global_time.lock().unwrap();
-            let now = gtime.as_nanos();
-            if wait.virtual_deadline > now {
-                gtime.add_extra_time(wait.virtual_deadline.duration_since(now));
-            }
-        }
+        self.advance_clock_to_floor(global_time, wait.virtual_deadline);
         self.host_wait_stalled_since = None;
         self.expiries_seen += 1;
         if wait.kind == ExpiryKind::Sleep {
@@ -13449,6 +13492,9 @@ impl Scheduler {
             return Err(SkipTurn);
         }
         self.step2_process_time_skips(global_time);
+        if self.virtual_clock_ends_run() {
+            return Err(SkipTurn);
+        }
         // No thread runs until the replayed thread wakes: committed time
         // catches up in the next pass's step 1 (a replay with callback
         // checkpoints holds only once the wake is due), and each pass then
@@ -13463,6 +13509,9 @@ impl Scheduler {
         if self.took_a_requeued_promised_wake() {
             return Err(SkipTurn);
         }
+        if self.virtual_clock_ends_run() {
+            return Err(SkipTurn);
+        }
         let held_for_replayed_wake =
             held_for_replayed_wake || self.replay_holds_for_recorded_pops();
         if !held_for_replayed_wake {
@@ -13475,6 +13524,7 @@ impl Scheduler {
         // ends here too, after the same backend-failure and control-barrier
         // checks as any other.
         if self.backend_failed()
+            || self.virtual_clock_ends_run()
             || self.control_barrier()
             || !self.blocked.signaled_background.is_empty()
             || held_for_replayed_wake
@@ -13699,17 +13749,26 @@ impl Scheduler {
         let Some(target) = timer.into_iter().chain(poll_deadline).min() else {
             return;
         };
-        let mut gt = global_time.lock().unwrap();
+        let gt = global_time.lock().unwrap();
         let now = gt.as_nanos();
-        if target <= now {
+        let host_clock = self.host_clock_record || self.host_clock_replay;
+        if target <= now && (!host_clock || target <= self.committed_time) {
             return;
         }
         info!(
             "[scheduler] Nothing else can run ({:?}); skipping global time ahead to {}.",
             pending.reason, target
         );
-        gt.add_extra_time(target.duration_since(now));
         drop(gt);
+        if host_clock {
+            self.advance_clock_to_floor(global_time, target);
+        } else {
+            let mut gt = global_time.lock().unwrap();
+            let now = gt.as_nanos();
+            if target > now {
+                gt.add_extra_time(target.duration_since(now));
+            }
+        }
         let event = self.recording_position();
         if let Some(writer) = &mut self.preemption_writer {
             writer.insert_time_skip(TimeSkip {
@@ -13852,9 +13911,12 @@ impl Scheduler {
     /// (`drive_recorded_time_skips`).
     fn make_recorded_time_skip(&mut self, global_time: &Arc<Mutex<GlobalTime>>, skip: TimeSkip) {
         let known = self.earliest_known_deadline();
-        let mut gt = global_time.lock().unwrap();
+        let gt = global_time.lock().unwrap();
         let now = gt.as_nanos();
-        if skip.target <= now || skip.target.is_indefinite() {
+        let host_clock = self.host_clock_record || self.host_clock_replay;
+        if skip.target.is_indefinite()
+            || (skip.target <= now && (!host_clock || skip.target <= self.committed_time))
+        {
             drop(gt);
             self.time_skip_desync(
                 skip,
@@ -13866,8 +13928,16 @@ impl Scheduler {
             "[scheduler] Replaying a recorded jump ({:?}); skipping global time ahead to {}.",
             skip.reason, skip.target
         );
-        gt.add_extra_time(skip.target.duration_since(now));
         drop(gt);
+        if host_clock {
+            self.advance_clock_to_floor(global_time, skip.target);
+        } else {
+            let mut gt = global_time.lock().unwrap();
+            let now = gt.as_nanos();
+            if skip.target > now {
+                gt.add_extra_time(skip.target.duration_since(now));
+            }
+        }
         // This run records the jump where its own stream stands: a realized
         // schedule that differs from the replayed one before the jump still
         // indexes it against its own events.
@@ -15037,8 +15107,24 @@ impl Scheduler {
     /// due, in canonical order. Record logs each pop at its (turn, wakes,
     /// rejoins) point and pass number; replay applies the logged lines.
     /// Returns whether anything popped.
+    ///
+    /// A pop that advances the clock commits its own floor in this pass
+    /// (`advance_clock_to_floor`). Step 1's snapshot predates that advance,
+    /// so leaving committed time behind made the next commit depend on
+    /// whether an empty pass happened to follow. Record usually spins one,
+    /// because the kernel hasn't posted the interrupted call's
+    /// continuation yet, while replay's log-served call is already
+    /// finished and step2c readmits it in the expiry pass itself. A masked
+    /// `ppoll` records no sleeping mask, so the release barrier doesn't
+    /// force the empty pass that hid this for unmasked calls, and replay
+    /// committed that turn about 99.5 ms behind its recording. Every virtual
+    /// event the advance makes due pops here too, as they would across
+    /// however many empty passes record spun, so none changes sides of the
+    /// turn.
     fn step2b_process_host_clock(&mut self, global_time: &Arc<Mutex<GlobalTime>>) -> bool {
         self.begin_expiry_pass();
+        let committed_before = self.committed_time;
+        let expiry_pass;
         let mut popped = false;
         if self.host_clock_record {
             let host_now = host_monotonic_ns();
@@ -15047,7 +15133,7 @@ impl Scheduler {
             // pre-pop state, and its mark is written first: a pop can
             // unpark a waiter, so deciding after the pops would miss the
             // pass whose only due expiry's waiter takes EINTR first.
-            let expiry_pass = self.host_expiry_due(host_now);
+            expiry_pass = self.host_expiry_due(host_now);
             if expiry_pass {
                 self.write_expiry_pass_mark();
             }
@@ -15075,7 +15161,7 @@ impl Scheduler {
         } else {
             debug_assert!(self.host_clock_replay);
             // The pass is an expiry pass exactly when its mark is next.
-            let expiry_pass = self.consume_expiry_pass_mark();
+            expiry_pass = self.consume_expiry_pass_mark();
             if expiry_pass {
                 // Group 2 as in record: other virtual-only events by the
                 // one-pop rule, never a committed SIGCHLD.
@@ -15137,6 +15223,21 @@ impl Scheduler {
                 } else {
                     popped |= self.apply_logged_expiries(global_time);
                 }
+            }
+        }
+        if expiry_pass && self.committed_time > committed_before {
+            while !self.virtual_clock_ends_run() && self.promised_wake_requeued.is_none() {
+                let Some((time_ns, evt)) = self
+                    .blocked
+                    .timed_waiters
+                    .pop_if_before_skipping_host_and_sigchld_forwarding_periodic(
+                        self.committed_time,
+                    )
+                else {
+                    break;
+                };
+                self.dispatch_virtual_pop(global_time, time_ns, evt);
+                popped = true;
             }
         }
         popped
@@ -15223,13 +15324,7 @@ impl Scheduler {
     /// virtual twin, and count the pop: every group-3 pop does this,
     /// waits, timers and pollers alike.
     fn note_host_expiry(&mut self, global_time: &Mutex<GlobalTime>, virtual_deadline: LogicalTime) {
-        {
-            let mut gtime = global_time.lock().unwrap();
-            let now = gtime.as_nanos();
-            if virtual_deadline > now {
-                gtime.add_extra_time(virtual_deadline.duration_since(now));
-            }
-        }
+        self.advance_clock_to_floor(global_time, virtual_deadline);
         self.host_wait_stalled_since = None;
         self.expiries_seen += 1;
     }
@@ -15342,11 +15437,8 @@ impl Scheduler {
                                 self.turn
                             ));
                         }
-                        global_time
-                            .lock()
-                            .unwrap()
-                            .add_extra_time(time_ns.duration_since(now));
                     }
+                    self.advance_clock_to_floor(global_time, time_ns);
                     self.dispatch_virtual_pop(global_time, time_ns, evt);
                     self.log_sigchld_pop(child);
                     popped = true;
@@ -15590,13 +15682,7 @@ impl Scheduler {
                     self.line_desync(next, "names a child with no SIGCHLD committed");
                     return applied;
                 };
-                {
-                    let mut gtime = global_time.lock().unwrap();
-                    let now = gtime.as_nanos();
-                    if time_ns > now {
-                        gtime.add_extra_time(time_ns.duration_since(now));
-                    }
-                }
+                self.advance_clock_to_floor(global_time, time_ns);
                 self.dispatch_virtual_pop(global_time, time_ns, evt);
                 self.expiry_replay.as_mut().expect("checked").pop_front();
                 applied = true;
@@ -66073,6 +66159,262 @@ mod test {
             assert_eq!(scheduler.rejoin_refusal, None, "{case}");
             assert!(scheduler.expiry_refusal.is_none(), "{case}");
         }
+    }
+
+    /// A host expiry moves committed time in the pass that pops it, whether
+    /// or not an empty pass follows. A masked `ppoll`, `pselect6` or
+    /// `epoll_pwait` interrupted by a 100 ms alarm is where this showed:
+    /// record spins a pass while the kernel posts the call's continuation,
+    /// so step 1 snapshots the advanced clock before anything commits,
+    /// where replay's log-served call is already finished and step2c
+    /// readmits it in the expiry pass itself. The sleeping mask of such a
+    /// call is unknown, so no release barrier forces that empty pass, and
+    /// replay committed the continuation turn about 99.5 ms behind its
+    /// recording while every later commit agreed again.
+    ///
+    /// The finished call is the case the sweep caught. The unfinished one
+    /// beside it says the fix doesn't depend on readmission, and record
+    /// runs both because a guest that posts its continuation fast enough
+    /// reaches the same state there. The lag case starts global time ahead
+    /// of committed time, as the unlocked gap between step 1 and step 2 or a
+    /// time skip earlier in the pass can leave it. The expiry is a floor at
+    /// its virtual twin, so that lag can't subtract from it: a delta of
+    /// global time across the pop committed the twin minus the lag, which
+    /// this case caught at 90 ms for a 100 ms deadline. A virtual sleeper
+    /// the advance makes due pops in the same pass too.
+    #[test]
+    fn a_host_expiry_moves_committed_time_in_its_own_pass() {
+        let sleeper = DetTid::from_raw(5);
+        let call = ExternalOpId::new(DetTid::from_raw(21), 9);
+        for replay in [false, true] {
+            for finished in [true, false] {
+                for lag_ms in [0, 10] {
+                    let case =
+                        format!("replay {replay}, call finished {finished}, lag {lag_ms} ms");
+                    let dir = tempfile::tempdir().unwrap();
+                    let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+                    let start = global_time.lock().unwrap().as_nanos();
+                    let deadline = start + LogicalTime::from_nanos(100_000_000);
+                    let lag = LogicalTime::from_nanos(lag_ms * 1_000_000);
+                    global_time
+                        .lock()
+                        .unwrap()
+                        .add_extra_time(std::time::Duration::from_nanos(lag.as_nanos()));
+                    let mut scheduler = if replay {
+                        host_clock_replayer(
+                            &[mark(12, 0, 0, 0), expiry(12, 0, 0, 0, sleeper, 1)],
+                            &[Rejoin {
+                                turn: 12,
+                                wakes: 0,
+                                calls: vec![(call.tid, call.sequence)],
+                                popped: None,
+                            }],
+                        )
+                    } else {
+                        let mut scheduler = host_clock_recorder(dir.path());
+                        scheduler.rejoin_writer = Some(RejoinWriter::create(dir.path()).unwrap());
+                        scheduler
+                    };
+                    background(&mut scheduler, call, finished);
+                    queue_worker(&mut scheduler, sleeper);
+                    assert!(scheduler.run_queue.remove_tid(sleeper));
+                    park_host_sleep(&mut scheduler, sleeper, deadline, 0);
+                    let due = DetTid::from_raw(7);
+                    queue_worker(&mut scheduler, due);
+                    assert!(scheduler.run_queue.remove_tid(due));
+                    scheduler
+                        .blocked
+                        .timed_waiters
+                        .insert(start + LogicalTime::from_nanos(40_000_000), due);
+                    let second_due = DetTid::from_raw(8);
+                    queue_worker(&mut scheduler, second_due);
+                    assert!(scheduler.run_queue.remove_tid(second_due));
+                    scheduler
+                        .blocked
+                        .timed_waiters
+                        .insert(start + LogicalTime::from_nanos(60_000_000), second_due);
+                    scheduler.turn = 12;
+                    scheduler.committed_time = start;
+
+                    let _ = scheduler.step2_process_blocked(&global_time);
+
+                    assert_eq!(
+                        scheduler.committed_time, deadline,
+                        "{case}: the expiry commits at its virtual twin"
+                    );
+                    assert_eq!(global_time.lock().unwrap().as_nanos(), deadline, "{case}");
+                    assert!(scheduler.run_queue.contains_tid(sleeper), "{case}");
+                    assert!(
+                        scheduler.run_queue.contains_tid(due),
+                        "{case}: the virtual sleeper the advance made due pops here"
+                    );
+                    assert!(
+                        scheduler.run_queue.contains_tid(second_due),
+                        "{case}: and the second one, however many passes record spun"
+                    );
+                    assert_eq!(
+                        scheduler.run_queue.contains_tid(call.tid),
+                        finished,
+                        "{case}: step2c readmits a finished call in this same pass"
+                    );
+                    assert_eq!(scheduler.rejoin_refusal, None, "{case}");
+                    assert!(scheduler.expiry_refusal.is_none(), "{case}");
+                }
+            }
+        }
+        // An expiry that crosses --virtual-timeout ends the pass before
+        // step2c can readmit anything, as the next step 1 would have.
+        let dir = tempfile::tempdir().unwrap();
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        let start = global_time.lock().unwrap().as_nanos();
+        let deadline = start + LogicalTime::from_nanos(100_000_000);
+        let mut scheduler = host_clock_recorder(dir.path());
+        scheduler.rejoin_writer = Some(RejoinWriter::create(dir.path()).unwrap());
+        scheduler.virtual_timeout = Some(50_000_000);
+        scheduler.thread_tree.add_child(sleeper, sleeper, true);
+        background(&mut scheduler, call, true);
+        queue_worker(&mut scheduler, sleeper);
+        assert!(scheduler.run_queue.remove_tid(sleeper));
+        park_host_sleep(&mut scheduler, sleeper, deadline, 0);
+        let due = DetTid::from_raw(7);
+        queue_worker(&mut scheduler, due);
+        assert!(scheduler.run_queue.remove_tid(due));
+        scheduler
+            .blocked
+            .timed_waiters
+            .insert(start + LogicalTime::from_nanos(60_000_000), due);
+        scheduler.turn = 12;
+        scheduler.committed_time = start;
+        assert!(scheduler.step2_process_blocked(&global_time).is_err());
+        assert!(
+            !scheduler.run_queue.contains_tid(due),
+            "no wake past the bound"
+        );
+        assert!(scheduler.virtual_clock_ends_run());
+        assert!(!scheduler.run_queue.contains_tid(call.tid));
+        // An expiry pass that doesn't move committed time keeps the one-pop
+        // rule: group 2 takes one virtual event and the drain takes none.
+        let dir = tempfile::tempdir().unwrap();
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        let start = global_time.lock().unwrap().as_nanos();
+        let mut scheduler = host_clock_recorder(dir.path());
+        queue_worker(&mut scheduler, sleeper);
+        assert!(scheduler.run_queue.remove_tid(sleeper));
+        park_host_sleep(&mut scheduler, sleeper, start, 0);
+        for raw in [7, 8] {
+            let due = DetTid::from_raw(raw);
+            queue_worker(&mut scheduler, due);
+            assert!(scheduler.run_queue.remove_tid(due));
+            scheduler.blocked.timed_waiters.insert(start, due);
+        }
+        scheduler.turn = 12;
+        scheduler.committed_time = start;
+        assert!(scheduler.step2b_process_timed(&global_time));
+        assert_eq!(scheduler.committed_time, start);
+        assert_eq!(
+            [7, 8]
+                .iter()
+                .filter(|raw| scheduler.run_queue.contains_tid(DetTid::from_raw(**raw)))
+                .count(),
+            1,
+            "one virtual pop when nothing advanced"
+        );
+    }
+
+    /// A child-exit SIGCHLD whose time global time has already passed, but
+    /// committed time hasn't, commits that time in record and replay alike.
+    /// Guest work in the unlocked gap between step 1 and step 2 leaves
+    /// exactly that lag, with no race needed to build it.
+    #[test]
+    fn a_sigchld_under_lag_commits_the_same_time_in_record_and_replay() {
+        let sleeper = DetTid::from_raw(5);
+        let parent = DetPid::from_raw(100);
+        let creator = DetTid::from_raw(101);
+        let child = DetPid::from_raw(200);
+        for replay in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+            let start = global_time.lock().unwrap().as_nanos();
+            let sigchld_at = start + LogicalTime::from_nanos(5_000_000);
+            global_time
+                .lock()
+                .unwrap()
+                .add_extra_time(std::time::Duration::from_nanos(10_000_000));
+            let mut scheduler = if replay {
+                host_clock_replayer(
+                    &[
+                        mark(9, 0, 0, 0),
+                        sigchld(9, 0, 0, 0, child),
+                        expiry(9, 0, 0, 0, sleeper, 1),
+                    ],
+                    &[],
+                )
+            } else {
+                host_clock_recorder(dir.path())
+            };
+            queue_worker(&mut scheduler, sleeper);
+            assert!(scheduler.run_queue.remove_tid(sleeper));
+            let host_deadline = host_monotonic_ns().saturating_sub(1);
+            park_host_sleep(&mut scheduler, sleeper, start, host_deadline);
+            scheduler
+                .blocked
+                .timed_waiters
+                .insert_child_exit(sigchld_at, child, parent, creator);
+            scheduler
+                .blocked
+                .timed_waiters
+                .note_child_exit_commit(child, host_deadline.saturating_sub(100));
+            scheduler.turn = 9;
+            scheduler.committed_time = start;
+            assert!(
+                scheduler.step2b_process_timed(&global_time),
+                "replay {replay}"
+            );
+            assert_eq!(
+                scheduler.committed_time, sigchld_at,
+                "replay {replay}: the SIGCHLD commits its own time"
+            );
+        }
+    }
+
+    /// A tiny periodic CPU-clock timer beside a long host expiry pops once
+    /// in the drain and forwards past the expiry, as Linux coalesces missed
+    /// periods. Rearming one interval at a time would spin a hundred
+    /// thousand iterations here under the scheduler lock, and forever at
+    /// the end of time.
+    #[test]
+    fn the_drain_forwards_a_periodic_cpu_timer_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler = host_clock_recorder(dir.path());
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        let start = global_time.lock().unwrap().as_nanos();
+        let deadline = start + LogicalTime::from_nanos(100_000_000);
+        let sleeper = DetTid::from_raw(5);
+        queue_worker(&mut scheduler, sleeper);
+        assert!(scheduler.run_queue.remove_tid(sleeper));
+        park_host_sleep(&mut scheduler, sleeper, deadline, 0);
+        scheduler.blocked.timed_waiters.insert_posix_timer(
+            start + LogicalTime::from_nanos(1_000),
+            DetPid::from_raw(100),
+            timed_waiters::SignalTarget::Process(DetTid::from_raw(100)),
+            7,
+            Signal::SIGUSR1.into(),
+            LogicalTime::from_nanos(1_000),
+            None,
+            0,
+        );
+        scheduler.turn = 12;
+        scheduler.committed_time = start;
+        assert!(scheduler.step2b_process_timed(&global_time));
+        let timers: Vec<_> = scheduler
+            .blocked
+            .timed_waiters
+            .iter()
+            .filter(|(_, evt)| matches!(evt, TimedEvent::SignalEvt(_, _, _)))
+            .map(|(time, _)| time)
+            .collect();
+        assert_eq!(timers.len(), 1, "one timer stands, forwarded");
+        assert!(timers[0] > deadline, "strictly past the expiry: {timers:?}");
     }
 
     // STALE HOST-WAIT ENTRIES
