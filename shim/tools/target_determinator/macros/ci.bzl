@@ -47,4 +47,8 @@ ci = struct(
     continuous_only = _continuous_only,
     selective_coverage = _lbl,
     remove = _remove,
+    # ci.map wraps a label for every platform the target determinator
+    # maps; shared BUCK files use ci.labels(ci.map(ci.skip_test())),
+    # so the shim needs it even though every label is a no-op here.
+    map = _lbl,
 )
