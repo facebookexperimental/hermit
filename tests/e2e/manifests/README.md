@@ -306,7 +306,15 @@ instead of refusing the first. The cell passes only when the canonical report
 matches, the report's guest status is exactly the declared one, and Hermit's own
 process status reports it: the same exit code, or for a signal either death by
 that signal or exit status 128 plus the signal number. Any other ending,
-including a successful one, fails. The key is rejected outside `verify` mode.
+including a successful one, fails. The key is rejected outside `verify` and
+`replay` modes. A replay recipe may declare its own, restating record mode's
+answer (success included), and only a replay recipe may add `also`, the
+further dispositions a recording of a racing guest may legitimately hold:
+recording leaves time real, so the host clock decides which named outcome a
+recording contains, while bitwise parity, exact output equality and Hermit
+reporting that same disposition still decide the cell. A verify cell keeps
+one exact answer, because run mode's schedule is Hermit's to make
+deterministic.
 
 A verify cell may also name the exact bytes its guest prints on stdout, per
 enabled backend, with `expected_stdout`:

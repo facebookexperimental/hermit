@@ -11201,15 +11201,20 @@ fn matched_attempts_end_as_declared(row: &CellResult) -> bool {
             .iter()
             .position(|arg| arg == "--")
             .map_or(&attempt.argv[..], |separator| &attempt.argv[..separator]);
-        let names_declaration = |code: Option<i32>, signal: Option<i32>| {
-            code == declared.code && signal == declared.signal
-        };
         invocation_admits_declared_guest_exit(&row.mode, hermit_args)
-            && declared.hermit_status_matches(attempt.status, attempt.signal)
-            && names_declaration(report.guest_exit_code, report.guest_signal)
+            && declared
+                .check(
+                    report.guest_exit_code,
+                    report.guest_signal,
+                    attempt.status,
+                    attempt.signal,
+                )
+                .is_ok()
             && report.compared_outputs.as_ref().is_some_and(|outputs| {
-                names_declaration(outputs.left.exit_code, outputs.left.signal)
-                    && names_declaration(outputs.right.exit_code, outputs.right.signal)
+                (outputs.left.exit_code, outputs.left.signal)
+                    == (report.guest_exit_code, report.guest_signal)
+                    && (outputs.right.exit_code, outputs.right.signal)
+                        == (report.guest_exit_code, report.guest_signal)
             })
     })
 }
@@ -16052,6 +16057,7 @@ fn matched_pass_row(
         declared.map(|code| hermit_manifest_plan::runner::ExpectedGuestExit {
             code: Some(code),
             signal: None,
+            also: Vec::new(),
             reason: "pressure-test self-test declaration".into(),
         });
     let mut attempt = fixture_attempt("PASS", status);
@@ -29277,6 +29283,7 @@ mod pressure_sample_tests {
         let declare = |code: Option<i32>, signal: Option<i32>| ExpectedGuestExit {
             code,
             signal,
+            also: Vec::new(),
             reason: "the fixture guest fails on purpose".into(),
         };
         let code_23 = declare(Some(23), None);
@@ -29485,6 +29492,7 @@ mod pressure_sample_tests {
         let declare = |code: Option<i32>, signal: Option<i32>, reason: &str| ExpectedGuestExit {
             code,
             signal,
+            also: Vec::new(),
             reason: reason.into(),
         };
         let mut exits_0 = comparison_attempt("verify", 0);
@@ -29663,6 +29671,7 @@ mod pressure_sample_tests {
             row.expected_guest_exit = Some(ExpectedGuestExit {
                 code: declared.0,
                 signal: declared.1,
+                also: Vec::new(),
                 reason: "the fixture guest exits as declared".into(),
             });
             // Ten retained repetitions, read back through the real reader.
@@ -29948,6 +29957,7 @@ mod pressure_sample_tests {
             row.expected_guest_exit = Some(ExpectedGuestExit {
                 code: Some(23),
                 signal: None,
+                also: Vec::new(),
                 reason: "the fixture guest exits as declared".into(),
             });
             // Each retained invocation is valid evidence on its own and the
@@ -30292,6 +30302,7 @@ mod pressure_sample_tests {
                 row.expected_guest_exit = Some(ExpectedGuestExit {
                     code: Some(23),
                     signal: None,
+                    also: Vec::new(),
                     reason: "the fixture guest exits as declared".into(),
                 });
                 row.run_id = run_id;

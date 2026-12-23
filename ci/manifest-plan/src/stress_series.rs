@@ -1,3 +1,11 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
 //! Shared serialized type for `stress-series` rows.
 //!
 //! Hermit owns the artifact consumed by the compatibility scorecard. The
@@ -18,6 +26,7 @@ pub use crate::host_capability::HostCapabilities;
 pub use crate::host_capability::HostCapability;
 use crate::runner::ExpectedGuestExit;
 use crate::runner::FailureClass;
+use crate::runner::GuestDisposition;
 use crate::runner::ObservedResult;
 use crate::runner::parse_expected_output_failure_reason;
 use crate::runner::validate_result_expected_guest_exit;
@@ -442,6 +451,10 @@ pub struct SeriesFirstDifference {
 pub struct SeriesDeclaredGuestExit {
     pub code: Option<i32>,
     pub signal: Option<i32>,
+    /// Further dispositions a replay recording may hold; empty, and absent
+    /// on the wire, for every single-disposition declaration.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<GuestDisposition>,
     pub reason: String,
     pub evidence_sha256: String,
     pub attempts: Vec<SeriesDeclaredGuestExitAttempt>,
@@ -1236,6 +1249,7 @@ impl SeriesRow {
         let expected = ExpectedGuestExit {
             code: declared.code,
             signal: declared.signal,
+            also: declared.also.clone(),
             reason: declared.reason.clone(),
         };
         validate_result_expected_guest_exit("declared_guest_exit", mode, Some(&expected))?;
@@ -1321,10 +1335,15 @@ impl SeriesRow {
                     return Err(format!(
                         "declared_guest_exit attempt {} passed without Hermit reporting the declared {}",
                         attempt.index,
-                        match (declared.code, declared.signal) {
-                            (Some(code), _) => format!("exit code {code}"),
-                            (_, signal) => format!("signal {}", signal.unwrap_or_default()),
-                        }
+                        expected
+                            .dispositions()
+                            .iter()
+                            .map(|d| match (d.code, d.signal) {
+                                (Some(code), _) => format!("exit code {code}"),
+                                (_, signal) => format!("signal {}", signal.unwrap_or_default()),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" or ")
                     ));
                 }
                 declared_passes += 1;
@@ -1382,6 +1401,7 @@ impl SeriesRow {
             .map(|declared| ExpectedGuestExit {
                 code: declared.code,
                 signal: declared.signal,
+                also: declared.also.clone(),
                 reason: declared.reason.clone(),
             });
         let mut indices = std::collections::BTreeSet::new();
@@ -1825,6 +1845,7 @@ impl SeriesRow {
                             let expected = ExpectedGuestExit {
                                 code: declared.code,
                                 signal: declared.signal,
+                                also: declared.also.clone(),
                                 reason: declared.reason.clone(),
                             };
                             validate_result_expected_guest_exit(
@@ -2214,6 +2235,7 @@ mod tests {
         fixture.series.declared_guest_exit = Some(SeriesDeclaredGuestExit {
             code,
             signal,
+            also: Vec::new(),
             reason: "the fixture guest fails on purpose".into(),
             evidence_sha256: "b".repeat(64),
             attempts: vec![SeriesDeclaredGuestExitAttempt {

@@ -6864,6 +6864,7 @@ sys.exit({'skid':122,'unmarked':122,'rejected':122,'crashed':122,'matched':0,'di
                         Some(hermit_manifest_plan::runner::ExpectedGuestExit {
                             code: Some(7),
                             signal: None,
+                            also: Vec::new(),
                             reason: "an imported row's own declaration".into(),
                         });
                     let sevens = serde_json::to_string(&sevens).unwrap();

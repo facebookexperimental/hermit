@@ -4725,6 +4725,11 @@ test:
           native: This migration inventories strict verification; it does not assert native nondeterminism
       replay:
         ci: true
+        expected_guest_exit:
+          code: 0
+          also:
+            - code: 1
+          reason: Recording leaves time real (RECORD_REPLAY_VIRTUALIZES_TIME is false), so both one-second sleeps run on the host clock and which thread the host wakes first decides the recording. CI history holds both answers routinely, several revisions doing both, because the scheduler's backoff only sometimes overshoots the roughly one-millisecond gap between the host deadlines and puts both sleeps in one expiry pass. Main writes shared_var last in one recording and the child does in the other, which are exits 0 and 1 and nothing else this guest can return, so the replay cell checks that either recording replays exactly with bitwise parity and equal output. Run mode jumps virtual time to the child's earlier deadline instead, which is why the verify cell keeps its one exact answer.
         backends_enabled: [ptrace]
         backends_disabled:
           dbt: Record/replay is unsupported by DBT
@@ -4801,6 +4806,11 @@ test:
           native: This migration inventories strict verification; it does not assert native nondeterminism
       replay:
         ci: true
+        expected_guest_exit:
+          code: 0
+          also:
+            - signal: 11
+          reason: Recording leaves time real (RECORD_REPLAY_VIRTUALIZES_TIME is false), so both one-second sleeps run on the host clock and which thread the host wakes first decides the recording. CI history holds both answers routinely, several revisions doing both, because the scheduler's backoff only sometimes overshoots the roughly one-millisecond gap between the host deadlines and puts both sleeps in one expiry pass. Main writes through the pointer first in one recording, which exits 0, and the child clears it first in the other, which dies with SIGSEGV, so the replay cell checks that either recording replays exactly with bitwise parity and equal output. Run mode jumps virtual time to the child's earlier deadline instead, which is why the verify cell keeps signal 11 alone.
         backends_enabled: [ptrace]
         backends_disabled:
           dbt: Record/replay is unsupported by DBT

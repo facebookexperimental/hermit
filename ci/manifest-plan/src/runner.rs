@@ -1004,30 +1004,21 @@ pub enum Comparator {
     Stripped,
 }
 
-/// The one guest disposition a verify cell requires: nonzero there, while
-/// a replay recipe may instead restate success where record mode answers
-/// a different disposition from run mode.
-///
-/// Hermit's default `--verify` policy rejects a first run that does not exit
-/// 0, so a guest that fails on purpose never reaches a comparison. Naming the
-/// exact status here runs the cell with `--verify-allow=failure` and then
-/// requires the report's guest disposition AND Hermit's own process status to
-/// match it, so a different code, a different signal, or a success all fail.
-///
-/// Hermit reports a guest's signal death either by dying from the same signal
-/// or, where it cannot re-raise it, by exiting `128 + signo`; both are the
-/// same disposition, and the report's `guest_signal` pins which signal it was.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+/// One exact way a guest may end: an exit status, or a signal death.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct ExpectedGuestExit {
+pub struct GuestDisposition {
     pub code: Option<i32>,
     pub signal: Option<i32>,
-    pub reason: String,
 }
 
-impl ExpectedGuestExit {
-    /// Whether Hermit's own process status reports this guest disposition.
-    pub fn hermit_status_matches(&self, code: Option<i32>, signal: Option<i32>) -> bool {
+impl GuestDisposition {
+    /// Whether Hermit's own process status reports this disposition.
+    /// Hermit reports a guest's signal death either by dying from the same
+    /// signal or, where it cannot re-raise it, by exiting `128 + signo`;
+    /// both are the same disposition, and the report's `guest_signal` pins
+    /// which signal it was.
+    pub fn hermit_reports(&self, code: Option<i32>, signal: Option<i32>) -> bool {
         match (self.code, self.signal) {
             (Some(expected), None) => code == Some(expected) && signal.is_none(),
             (None, Some(expected)) => {
@@ -1045,9 +1036,81 @@ impl ExpectedGuestExit {
             _ => "an invalid expectation".into(),
         }
     }
+}
 
-    /// Check the completed comparison's guest disposition and Hermit's status.
-    fn check(
+/// The guest dispositions a comparison cell admits: one exact nonzero
+/// disposition for a verify cell, while a replay recipe may instead name
+/// the small set a recording of a racing guest may legitimately hold.
+///
+/// Hermit's default `--verify` policy rejects a first run that does not exit
+/// 0, so a guest that fails on purpose never reaches a comparison. Naming
+/// the exact status here runs the cell with `--verify-allow=failure` and
+/// then requires the report's guest disposition AND Hermit's own process
+/// status to match it, so a different code, a different signal, or a
+/// success all fail.
+///
+/// Recording is different in kind, not in degree. It leaves time real, so
+/// a guest whose threads race on the host clock records whichever of its
+/// named outcomes the host produced, and replaying that recording exactly
+/// is the whole claim. A replay recipe may therefore add `also`, the
+/// further dispositions that race allows, including success. The set
+/// admits nothing else: canonical admission, bitwise parity and exact
+/// output equality run unchanged before this check, both compared outputs
+/// must show the one disposition the recording held, and Hermit must
+/// report that same one. A verify cell may never carry `also`, because
+/// run mode's schedule is Hermit's to make deterministic.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedGuestExit {
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+    /// Further dispositions a replay recording may hold. Empty for every
+    /// verify declaration and for a replay recipe with one answer, so
+    /// existing rows keep their exact wire shape.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<GuestDisposition>,
+    pub reason: String,
+}
+
+impl ExpectedGuestExit {
+    /// Every disposition this declaration admits, the named one first.
+    pub fn dispositions(&self) -> Vec<GuestDisposition> {
+        let mut all = vec![GuestDisposition {
+            code: self.code,
+            signal: self.signal,
+        }];
+        all.extend(self.also.iter().copied());
+        all
+    }
+
+    /// The admitted disposition a guest ended with, if any.
+    pub fn admitted(&self, code: Option<i32>, signal: Option<i32>) -> Option<GuestDisposition> {
+        self.dispositions()
+            .into_iter()
+            .find(|disposition| disposition.code == code && disposition.signal == signal)
+    }
+
+    /// Whether Hermit's own process status reports any admitted
+    /// disposition. Readers that also hold the guest's disposition must use
+    /// [`Self::check`] instead, which requires the same one.
+    pub fn hermit_status_matches(&self, code: Option<i32>, signal: Option<i32>) -> bool {
+        self.dispositions()
+            .iter()
+            .any(|disposition| disposition.hermit_reports(code, signal))
+    }
+
+    fn describe(&self) -> String {
+        self.dispositions()
+            .iter()
+            .map(GuestDisposition::describe)
+            .collect::<Vec<_>>()
+            .join(" or ")
+    }
+
+    /// Check the completed comparison's guest disposition and Hermit's
+    /// status: the guest ended with one admitted disposition, and Hermit
+    /// reports that same one.
+    pub fn check(
         &self,
         guest_exit_code: Option<i32>,
         guest_signal: Option<i32>,
@@ -1060,13 +1123,13 @@ impl ExpectedGuestExit {
             (None, None) => "no guest disposition".into(),
             (Some(code), Some(signal)) => format!("exit code {code} and signal {signal}"),
         };
-        if guest_exit_code != self.code || guest_signal != self.signal {
+        let Some(admitted) = self.admitted(guest_exit_code, guest_signal) else {
             return Err(format!(
                 "guest ended with {observed}, but the manifest expects {}",
                 self.describe()
             ));
-        }
-        if !self.hermit_status_matches(hermit_code, hermit_signal) {
+        };
+        if !admitted.hermit_reports(hermit_code, hermit_signal) {
             let hermit = match (hermit_code, hermit_signal) {
                 (Some(code), _) => format!("exited with status {code}"),
                 (None, Some(signal)) => format!("was killed by signal {signal}"),
@@ -1074,7 +1137,7 @@ impl ExpectedGuestExit {
             };
             return Err(format!(
                 "guest ended with {observed}, but hermit {hermit}, which does not report {}",
-                self.describe()
+                admitted.describe()
             ));
         }
         Ok(())
@@ -1686,26 +1749,45 @@ pub fn validate_expected_guest_exit(
             "{id}: expected_guest_exit is supported only by verify and replay modes"
         ));
     }
-    match (expected.code, expected.signal) {
-        // A replay declaration restates record mode's disposition, which
-        // may be the success a verify declaration cannot name.
-        (Some(code), None) if mode == "replay" && (0..=255).contains(&code) => {}
-        (Some(code), None) if (1..=255).contains(&code) => {}
-        (Some(code), None) => {
-            return Err(format!(
-                "{id}: {mode} expected_guest_exit.code must be an exit status in {}..=255, not {code}",
-                if mode == "replay" { 0 } else { 1 }
-            ));
+    // A set is replay's alone. Recording holds whichever named outcome a
+    // real host clock produced, while run mode's schedule is Hermit's to
+    // make deterministic, so a verify cell keeps one exact answer.
+    if mode != "replay" && !expected.also.is_empty() {
+        return Err(format!(
+            "{id}: {mode} expected_guest_exit.also is supported only by a replay recipe; a verify cell names one exact disposition"
+        ));
+    }
+    let dispositions = expected.dispositions();
+    for disposition in &dispositions {
+        match (disposition.code, disposition.signal) {
+            // A replay declaration restates record mode's disposition,
+            // which may be the success a verify declaration cannot name.
+            (Some(code), None) if mode == "replay" && (0..=255).contains(&code) => {}
+            (Some(code), None) if (1..=255).contains(&code) => {}
+            (Some(code), None) => {
+                return Err(format!(
+                    "{id}: {mode} expected_guest_exit.code must be an exit status in {}..=255, not {code}",
+                    if mode == "replay" { 0 } else { 1 }
+                ));
+            }
+            (None, Some(signal)) if (1..=64).contains(&signal) => {}
+            (None, Some(signal)) => {
+                return Err(format!(
+                    "{id}: {mode} expected_guest_exit.signal must be a signal number in 1..=64, not {signal}"
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "{id}: {mode} expected_guest_exit must name exactly one of code or signal"
+                ));
+            }
         }
-        (None, Some(signal)) if (1..=64).contains(&signal) => {}
-        (None, Some(signal)) => {
+    }
+    for (index, disposition) in dispositions.iter().enumerate() {
+        if dispositions[..index].contains(disposition) {
             return Err(format!(
-                "{id}: {mode} expected_guest_exit.signal must be a signal number in 1..=64, not {signal}"
-            ));
-        }
-        _ => {
-            return Err(format!(
-                "{id}: {mode} expected_guest_exit must name exactly one of code or signal"
+                "{id}: {mode} expected_guest_exit names {} twice; a set holds each disposition once",
+                disposition.describe()
             ));
         }
     }
@@ -25665,6 +25747,7 @@ backends_disabled:
             .expected_guest_exit = Some(ExpectedGuestExit {
             code: Some(7),
             signal: None,
+            also: Vec::new(),
             reason: "the fixture guest fails on purpose".into(),
         });
         let expecting_spec = build_spec(
@@ -31811,6 +31894,7 @@ exit "$(cat "$PWD/exit-status")"
         ExpectedGuestExit {
             code,
             signal,
+            also: Vec::new(),
             reason: "the fixture guest fails on purpose".into(),
         }
     }
@@ -32073,6 +32157,114 @@ exit "$(cat "$PWD/exit-status")"
                 "verification did not compare canonical non-vacuous INFO evidence: strictness=stripped compare_logs=true record_envelope=all_records_v1 messages=1/1"
             )
         );
+    }
+
+    /// A replay set admits exactly the outcomes its race allows. Recording
+    /// a guest whose threads race on the host clock holds one of them, so
+    /// each named disposition passes a matched canonical comparison, while
+    /// a third outcome, a divergence, outputs that mix the two, and a
+    /// Hermit status reporting the other one all fail.
+    #[test]
+    fn a_replay_set_passes_each_named_outcome_and_nothing_else() {
+        let set = || {
+            let mut expected = expected_exit(Some(0), None);
+            expected.also = vec![GuestDisposition {
+                code: Some(1),
+                signal: None,
+            }];
+            expected
+        };
+        for code in [0, 1] {
+            let result =
+                attempt_with_expected_exit(set(), Some(code), None, &format!("exit {code}"));
+            assert_eq!(result.outcome, "PASS", "code {code}: {:?}", result.reason);
+        }
+        // Success or SIGSEGV, the other racing guest's set.
+        let mut crash = expected_exit(Some(0), None);
+        crash.also = vec![GuestDisposition {
+            code: None,
+            signal: Some(11),
+        }];
+        let result = attempt_with_expected_exit(crash.clone(), None, Some(11), "exit 139");
+        assert_eq!(result.outcome, "PASS", "{:?}", result.reason);
+        let result = attempt_with_expected_exit(crash, Some(0), None, "exit 0");
+        assert_eq!(result.outcome, "PASS", "{:?}", result.reason);
+
+        // A third outcome isn't in the set, however clean the parity.
+        let third = attempt_with_expected_exit(set(), Some(2), None, "exit 2");
+        assert_eq!(third.outcome, "FAIL");
+        assert_eq!(
+            third.reason.as_deref(),
+            Some(
+                "guest ended with exit code 2, but the manifest expects exit code 0 or exit code 1"
+            )
+        );
+        let signalled = attempt_with_expected_exit(set(), None, Some(11), "exit 139");
+        assert_eq!(signalled.outcome, "FAIL", "{:?}", signalled.reason);
+
+        // Hermit must report the disposition the recording held, not merely
+        // another member of the set.
+        let mixed = attempt_with_expected_exit(set(), Some(0), None, "exit 1");
+        assert_eq!(mixed.outcome, "FAIL");
+        assert_eq!(
+            mixed.reason.as_deref(),
+            Some(
+                "guest ended with exit code 0, but hermit exited with status 1, which does not report exit code 0"
+            )
+        );
+
+        // Canonical admission runs first: a divergence carrying a named
+        // outcome still fails as a divergence.
+        let mut diverged = expected_exit_report(Some(1), None);
+        diverged.verified = false;
+        diverged.bitwise_parity = false;
+        diverged.verdict = Verdict::Diverged;
+        diverged.first_divergent_scheduler_turn = Some(4);
+        diverged.first_divergent_virtual_nanoseconds = Some(7);
+        diverged.first_divergent_record = Some(9);
+        diverged.first_divergent_syscall = Some(2);
+        diverged.first_divergent_left_message = Some("left".into());
+        diverged.first_divergent_right_message = Some("right".into());
+        let result = attempt_with_expected_exit_report(set(), diverged, "exit 1", 5);
+        assert_eq!(result.outcome, "FAIL", "{:?}", result.reason);
+        assert_eq!(
+            result.reason.as_deref(),
+            Some(
+                "canonical verification did not match: verified=false verdict=diverged bitwise_parity=false"
+            )
+        );
+
+        // Exact output equality is unchanged: outputs naming different
+        // members of the set don't match each other.
+        let mut split = expected_exit_report(Some(0), None);
+        split.compared_outputs.as_mut().unwrap().right.exit_code = Some(1);
+        let result = attempt_with_expected_exit_report(set(), split, "exit 0", 5);
+        assert_ne!(result.outcome, "PASS", "{:?}", result.reason);
+
+        // The set is replay's alone, each member is one exact disposition,
+        // and no member repeats.
+        validate_expected_guest_exit("fixture/test", "replay", Some(&set())).unwrap();
+        let refused =
+            validate_expected_guest_exit("fixture/test", "verify", Some(&set())).unwrap_err();
+        assert!(refused.contains("only by a replay recipe"), "{refused}");
+        let mut repeated = set();
+        repeated.also[0].code = Some(0);
+        assert!(
+            validate_expected_guest_exit("fixture/test", "replay", Some(&repeated))
+                .unwrap_err()
+                .contains("twice")
+        );
+        let mut both = set();
+        both.also[0].signal = Some(11);
+        assert!(validate_expected_guest_exit("fixture/test", "replay", Some(&both)).is_err());
+        let mut out_of_range = set();
+        out_of_range.also[0].code = Some(256);
+        assert!(
+            validate_expected_guest_exit("fixture/test", "replay", Some(&out_of_range)).is_err()
+        );
+        // A single declaration keeps its historical wire shape.
+        let wire = serde_json::to_string(&expected_exit(Some(7), None)).unwrap();
+        assert!(!wire.contains("also"), "{wire}");
     }
 
     /// Run a real verify cell through `run_cell` against a fake Hermit that

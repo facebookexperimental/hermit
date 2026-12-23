@@ -1,3 +1,11 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
 //! Compatibility-corpus sections of E2E manifest documents.
 //!
 //! A corpus is one lane's settings written once and a list of `(label, argv)`
@@ -237,7 +245,18 @@ struct CorpusRowPolicy {
 struct CorpusExpectedGuestExit {
     code: Option<i32>,
     signal: Option<i32>,
+    /// Further dispositions a replay recording may hold, as the runner's
+    /// `ExpectedGuestExit.also`; refused on a verify declaration.
+    #[serde(default)]
+    also: Vec<CorpusGuestDisposition>,
     reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpusGuestDisposition {
+    code: Option<i32>,
+    signal: Option<i32>,
 }
 
 impl CorpusExpectedGuestExit {
@@ -253,16 +272,34 @@ impl CorpusExpectedGuestExit {
             &format!("row `{label}` {field} reason"),
             &self.reason,
         )?;
-        let valid = match (self.code, self.signal) {
-            (Some(code), None) => (if allow_success { 0..=255 } else { 1..=255 }).contains(&code),
-            (None, Some(signal)) => (1..=64).contains(&signal),
-            _ => false,
-        };
-        if !valid {
+        if !allow_success && !self.also.is_empty() {
             return Err(format!(
-                "{bucket}: corpus row `{label}` {field} must name exactly one of an exit status in {}..=255 or a signal in 1..=64",
-                if allow_success { 0 } else { 1 }
+                "{bucket}: corpus row `{label}` {field} also is supported only by a replay recipe"
             ));
+        }
+        let mut seen = Vec::new();
+        for (code, signal) in std::iter::once((self.code, self.signal))
+            .chain(self.also.iter().map(|d| (d.code, d.signal)))
+        {
+            let valid = match (code, signal) {
+                (Some(code), None) => {
+                    (if allow_success { 0..=255 } else { 1..=255 }).contains(&code)
+                }
+                (None, Some(signal)) => (1..=64).contains(&signal),
+                _ => false,
+            };
+            if !valid {
+                return Err(format!(
+                    "{bucket}: corpus row `{label}` {field} must name exactly one of an exit status in {}..=255 or a signal in 1..=64",
+                    if allow_success { 0 } else { 1 }
+                ));
+            }
+            if seen.contains(&(code, signal)) {
+                return Err(format!(
+                    "{bucket}: corpus row `{label}` {field} names one disposition twice"
+                ));
+            }
+            seen.push((code, signal));
         }
         Ok(())
     }
@@ -274,6 +311,26 @@ impl CorpusExpectedGuestExit {
         }
         if let Some(signal) = self.signal {
             fields.push(("signal", Value::from(signal)));
+        }
+        if !self.also.is_empty() {
+            fields.push((
+                "also",
+                Value::Sequence(
+                    self.also
+                        .iter()
+                        .map(|d| {
+                            let mut entry = Vec::new();
+                            if let Some(code) = d.code {
+                                entry.push(("code", Value::from(code)));
+                            }
+                            if let Some(signal) = d.signal {
+                                entry.push(("signal", Value::from(signal)));
+                            }
+                            mapping(entry)
+                        })
+                        .collect(),
+                ),
+            ));
         }
         fields.push(("reason", string(&self.reason)));
         mapping(fields)

@@ -2331,11 +2331,8 @@ impl ResultRow {
         // hash. Undeclared rows keep their historical identity.
         if let Some(declared) = &self.expected_guest_exit {
             validate_result_expected_guest_exit("result row", &self.mode, Some(declared))?;
-            evidence["expected_guest_exit"] = serde_json::json!({
-                "code": declared.code,
-                "reason": declared.reason,
-                "signal": declared.signal,
-            });
+            evidence["expected_guest_exit"] = serde_json::to_value(declared)
+                .map_err(|error| format!("cannot encode expected guest exit: {error}"))?;
         }
         let encoded = serde_json::to_vec(&evidence)
             .map_err(|error| format!("cannot encode result evidence: {error}"))?;
@@ -5558,6 +5555,7 @@ fn declared_guest_exit_matches(
         (Some(expected), Some(series)) => {
             expected.code == series.code
                 && expected.signal == series.signal
+                && expected.also == series.also
                 && expected.reason == series.reason
                 && series.evidence_sha256 == evidence_identity
                 && declared_guest_exit_attempts(row)
@@ -5614,21 +5612,17 @@ fn declared_failure_matches(
     let (Some(status), Some(signal)) = (disposition("status"), disposition("signal")) else {
         return false;
     };
-    let hermit_matches = match (declared.code, declared.signal) {
-        (Some(code), None) => status == Some(code) && signal.is_none(),
-        (None, Some(declared_signal)) => {
-            (status.is_none() && signal == Some(declared_signal))
-                || (status == declared_signal.checked_add(128) && signal.is_none())
-        }
-        _ => false,
-    };
-    let names_declaration =
-        |code: Option<i32>, signal: Option<i32>| code == declared.code && signal == declared.signal;
-    hermit_matches
-        && names_declaration(report.guest_exit_code, report.guest_signal)
+    // The guest ended with one admitted disposition and Hermit reports that
+    // same one; both compared outputs must name it too, so a row cannot mix
+    // two outcomes a replay set admits.
+    declared
+        .check(report.guest_exit_code, report.guest_signal, status, signal)
+        .is_ok()
         && report.compared_outputs.as_ref().is_some_and(|outputs| {
-            names_declaration(outputs.left.exit_code, outputs.left.signal)
-                && names_declaration(outputs.right.exit_code, outputs.right.signal)
+            (outputs.left.exit_code, outputs.left.signal)
+                == (report.guest_exit_code, report.guest_signal)
+                && (outputs.right.exit_code, outputs.right.signal)
+                    == (report.guest_exit_code, report.guest_signal)
         })
 }
 
@@ -39497,6 +39491,7 @@ mod post_verdict_transaction_tests {
         let declared = |code, signal| ExpectedGuestExit {
             code,
             signal,
+            also: Vec::new(),
             reason: "the fixture guest fails on purpose".into(),
         };
         let attempt = |status: Option<i32>, signal: Option<i32>, argv: &[&str]| serde_json::json!({"argv": argv, "status": status, "signal": signal});
@@ -39599,6 +39594,45 @@ mod post_verdict_transaction_tests {
             ),
             "a replay that ended with another code was accepted"
         );
+        // A replay set credits each named outcome from a recording that
+        // holds it whole, and nothing else: a third outcome, Hermit
+        // reporting the other member, and outputs mixing the two all fail.
+        let mut set = declared(Some(0), None);
+        set.also = vec![hermit_manifest_plan::runner::GuestDisposition {
+            code: Some(1),
+            signal: None,
+        }];
+        for code in [0, 1] {
+            assert!(
+                declared_failure_matches(
+                    "replay",
+                    &set,
+                    &attempt(Some(code), None, REPLAY),
+                    &report(Some(code), None)
+                ),
+                "a recording holding exit {code} was refused"
+            );
+        }
+        let mut split = report(Some(0), None);
+        split.compared_outputs.as_mut().unwrap().right.exit_code = Some(1);
+        for (label, attempt, report) in [
+            (
+                "third outcome",
+                attempt(Some(2), None, REPLAY),
+                report(Some(2), None),
+            ),
+            (
+                "Hermit reports the other member",
+                attempt(Some(1), None, REPLAY),
+                report(Some(0), None),
+            ),
+            ("outputs mix the set", attempt(Some(0), None, REPLAY), split),
+        ] {
+            assert!(
+                !declared_failure_matches("replay", &set, &attempt, &report),
+                "{label} was credited"
+            );
+        }
         let mut one_output = report(Some(3), None);
         one_output
             .compared_outputs
@@ -42670,6 +42704,7 @@ mod evidence_identity_tests {
         row.expected_guest_exit = Some(ExpectedGuestExit {
             code,
             signal,
+            also: Vec::new(),
             reason: reason.into(),
         });
         row
@@ -42754,6 +42789,7 @@ mod evidence_identity_tests {
         let audit = |code, signal, reason: &str, digest: &str| SeriesDeclaredGuestExit {
             code,
             signal,
+            also: Vec::new(),
             reason: reason.into(),
             evidence_sha256: digest.into(),
             attempts: projected.clone(),
@@ -42800,6 +42836,7 @@ mod evidence_identity_tests {
         let genuine = SeriesDeclaredGuestExit {
             code: Some(7),
             signal: None,
+            also: Vec::new(),
             reason: reason.into(),
             evidence_sha256: identity.clone(),
             attempts: declared_guest_exit_attempts(&row).unwrap(),
