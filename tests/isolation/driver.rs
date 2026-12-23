@@ -1996,6 +1996,82 @@ pub fn integration_artifacts(
     )))
 }
 
+/// The deferred fdinfo phase, judged on its own beside the required report.
+///
+/// A finished phase matches. The one shortfall that is a no-result is the
+/// refusal the probe was deferred for, named exactly: the run ended at the
+/// policy refusal's status with Detcore saying another task's lock lines
+/// aren't served, after the required report and an announced read. Every
+/// other ending -- a different refusal, another status, no required report,
+/// a trailer that disagrees with the reads -- is a mismatch, so a ledger row
+/// for the tail can't absorb a different break.
+fn fdinfo_tail_assertion(
+    guest: &Result<Observation, String>,
+    stderr: &[u8],
+    cli_exit: &Result<(i128, i128), String>,
+) -> Assertion {
+    const REFUSAL: &str = "procfs sanitize refused fdinfo: lock lines are not served";
+    let name = "guest.fdinfo_tail".to_owned();
+    let guest = match guest {
+        Ok(guest) => guest,
+        Err(error) => {
+            return Assertion {
+                name,
+                verdict: Verdict::Mismatch,
+                detail: format!("no guest report to judge the fdinfo tail of: {error}"),
+            };
+        }
+    };
+    match guest.fdinfo_tail() {
+        Ok(Ok(reads)) => Assertion {
+            name,
+            verdict: Verdict::Match,
+            detail: format!("the deferred fdinfo phase finished, {reads} reads"),
+        },
+        Ok(Err(last)) => {
+            // Anchored to Hermit's terminal lines in order, not found
+            // anywhere in a log: the refusal Hermit itself printed, then
+            // the policy refusal class. They needn't be adjacent, since a
+            // recording's DETLOG line and its backtrace land between them,
+            // but a log line naming the same reason before a different
+            // ending isn't this refusal, and neither is the class first.
+            let lines: Vec<_> = stderr.split(|byte| *byte == b'\n').collect();
+            let reason = lines
+                .iter()
+                .position(|line| *line == format!("hermit: {REFUSAL}").as_bytes());
+            let class = lines
+                .iter()
+                .position(|line| *line == b"HERMIT_POLICY_REFUSAL class=policy-refusal");
+            let refused = matches!(cli_exit, Ok((122, 0)))
+                && matches!((reason, class), (Some(reason), Some(class)) if reason < class);
+            if refused {
+                Assertion {
+                    name,
+                    verdict: Verdict::NoResult,
+                    detail: format!(
+                        "named refusal: {REFUSAL}, at the announced read {last}; \
+                         Detcore can't vouch for another task's locks through its ledger"
+                    ),
+                }
+            } else {
+                Assertion {
+                    name,
+                    verdict: Verdict::Mismatch,
+                    detail: format!(
+                        "the fdinfo phase didn't finish, last announced read {last}, \
+                         CLI exit {cli_exit:?}, without the named lock-line refusal"
+                    ),
+                }
+            }
+        }
+        Err(error) => Assertion {
+            name,
+            verdict: Verdict::Mismatch,
+            detail: error,
+        },
+    }
+}
+
 impl Prepared {
     pub fn with_command_bindings(mut self, bindings: CommandBindings) -> Result<Self, String> {
         self.command_bindings = bindings;
@@ -2504,10 +2580,17 @@ impl Prepared {
             .as_ref()
             .map_err(Clone::clone)
             .and_then(Observation::cli_exit);
+        let stderr = fs::read(directory.join("stderr")).unwrap_or_default();
+        let tail = fdinfo_tail_assertion(&guest, &stderr, &cli_exit);
+        // The policy refusal that ends the fdinfo tail is the CLI's expected
+        // status where the tail assertion named it exactly, and no other
+        // nonzero status is.
+        let refused_tail = tail.verdict == Verdict::NoResult;
+        assertions.push(tail);
         assertions.push(match cli_exit {
             Ok((code, signal)) => Assertion {
                 name: "execution.cli_exit".to_owned(),
-                verdict: if code == 0 && signal == 0 {
+                verdict: if (code == 0 || (code == 122 && refused_tail)) && signal == 0 {
                     Verdict::Match
                 } else {
                     Verdict::Mismatch
@@ -3308,6 +3391,201 @@ mod executor_controls {
         assert!(
             descriptor_registry_shape(&descriptor_input_records(changed.as_bytes()).unwrap())
                 .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod fdinfo_tail_tests {
+    use super::Observation;
+    use super::Verdict;
+    use super::fdinfo_tail_assertion;
+
+    const REFUSED: &[u8] = b"hermit: procfs sanitize refused fdinfo: lock lines are not served\nHERMIT_POLICY_REFUSAL class=policy-refusal\n";
+    /// A required report that statted two of init's descriptors, which are
+    /// therefore the deferred phase's obligations.
+    const REQUIRED: &str = "SCHEMA backend-isolation-v1\nSTAT pid1/5 rc=0\nSTAT pid1/7 rc=0\nREQUIRED_COMPLETE backend-isolation-v1\n";
+
+    fn verdict(report: &str, stderr: &[u8], cli_exit: (i128, i128)) -> Verdict {
+        let guest = Observation::parse(report.as_bytes());
+        fdinfo_tail_assertion(&guest, stderr, &Ok(cli_exit)).verdict
+    }
+
+    /// The one shortfall that is a no-result, and the finished phases that
+    /// match: every obligation read, and no obligation at all, which is
+    /// what KVM's own /proc leaves.
+    #[test]
+    fn the_named_refusal_and_finished_phases() {
+        assert_eq!(
+            verdict(
+                &format!("{REQUIRED}FDINFO_READ pid1/5\nFILE pid1/5 rc=1\nFDINFO_READ pid1/7\n"),
+                REFUSED,
+                (122, 0)
+            ),
+            Verdict::NoResult
+        );
+        // A recording's real shape: its DETLOG result line and the
+        // backtrace inside it land between Hermit's two terminal lines, so
+        // order carries the anchor and adjacency would cost twelve cells.
+        assert_eq!(
+            verdict(
+                &format!("{REQUIRED}FDINFO_READ pid1/5\nFILE pid1/5 rc=1\nFDINFO_READ pid1/7\n"),
+                b"ERROR detcore::syscalls::helpers: procfs sanitize refused fdinfo: lock lines are not served\nhermit: procfs sanitize refused fdinfo: lock lines are not served\nINFO detcore: DETLOG [syscall] finish syscall #989: read(3) = Err(Tool(procfs sanitize refused fdinfo: lock lines are not served\n  29: <hermit::ptrace_completion::EraseResult>\nERROR detcore::scheduler: backend failure\nHERMIT_POLICY_REFUSAL class=policy-refusal\nError: Hermit refused the run\n",
+                (122, 0)
+            ),
+            Verdict::NoResult,
+            "a recording's refusal, with its log between the terminal lines"
+        );
+        assert_eq!(
+            verdict(
+                &format!(
+                    "{REQUIRED}FDINFO_READ pid1/5\nFILE pid1/5 rc=1\nFDINFO_READ pid1/7\nFILE pid1/7 rc=1\nCOMPLETE backend-isolation-v1 reads=2\n"
+                ),
+                b"",
+                (0, 0)
+            ),
+            Verdict::Match
+        );
+        assert_eq!(
+            verdict(
+                "SCHEMA backend-isolation-v1\nSTAT pid1/cwd rc=-1\nREQUIRED_COMPLETE backend-isolation-v1\nCOMPLETE backend-isolation-v1 reads=0\n",
+                b"",
+                (0, 0)
+            ),
+            Verdict::Match,
+            "no other-task descriptor, so nothing was deferred"
+        );
+    }
+
+    /// Every planted case the gate used to absorb, each now a mismatch so a
+    /// ledger row for the tail can't take it.
+    #[test]
+    fn planted_shortfalls_are_mismatches() {
+        let stopped =
+            format!("{REQUIRED}FDINFO_READ pid1/5\nFILE pid1/5 rc=1\nFDINFO_READ pid1/7\n");
+        let cases: [(&str, String, &[u8], (i128, i128)); 18] = [
+            (
+                "a different refusal",
+                stopped.clone(),
+                b"hermit: procfs sanitize refused fdinfo: no fd identity\nHERMIT_POLICY_REFUSAL class=policy-refusal\n",
+                (122, 0),
+            ),
+            ("the lock refusal at status 1", stopped.clone(), REFUSED, (1, 0)),
+            (
+                "the lock refusal with a signal",
+                stopped.clone(),
+                REFUSED,
+                (122, 9),
+            ),
+            (
+                "no announced read",
+                REQUIRED.to_owned(),
+                REFUSED,
+                (122, 0),
+            ),
+            (
+                "an earlier FILE missing",
+                format!("{REQUIRED}FDINFO_READ pid1/5\nFDINFO_READ pid1/7\n"),
+                REFUSED,
+                (122, 0),
+            ),
+            (
+                "the last read produced a FILE",
+                format!("{stopped}FILE pid1/7 rc=1\n"),
+                REFUSED,
+                (122, 0),
+            ),
+            (
+                "the lock string in a log before another ending",
+                stopped.clone(),
+                b"ERROR detcore: procfs sanitize refused fdinfo: lock lines are not served\nhermit: something else\nHERMIT_POLICY_REFUSAL class=policy-refusal\n",
+                (122, 0),
+            ),
+            (
+                "no required report",
+                "SCHEMA backend-isolation-v1\nSTAT pid1/7 rc=0\nFDINFO_READ pid1/7\n".to_owned(),
+                REFUSED,
+                (122, 0),
+            ),
+            (
+                "a skipped phase claiming no reads",
+                format!("{REQUIRED}COMPLETE backend-isolation-v1 reads=0\n"),
+                b"",
+                (0, 0),
+            ),
+            (
+                "a phase that read one of two",
+                format!(
+                    "{REQUIRED}FDINFO_READ pid1/5\nFILE pid1/5 rc=1\nCOMPLETE backend-isolation-v1 reads=1\n"
+                ),
+                b"",
+                (0, 0),
+            ),
+            (
+                "a trailer count that disagrees",
+                format!(
+                    "{REQUIRED}FDINFO_READ pid1/5\nFILE pid1/5 rc=1\nFDINFO_READ pid1/7\nFILE pid1/7 rc=1\nCOMPLETE backend-isolation-v1 reads=3\n"
+                ),
+                b"",
+                (0, 0),
+            ),
+            (
+                "a duplicate trailer",
+                format!(
+                    "{REQUIRED}FDINFO_READ pid1/5\nFILE pid1/5 rc=1\nFDINFO_READ pid1/7\nFILE pid1/7 rc=1\nCOMPLETE backend-isolation-v1 reads=2\nCOMPLETE backend-isolation-v1 reads=2\n"
+                ),
+                b"",
+                (0, 0),
+            ),
+            (
+                "the first announcement skipped",
+                format!("{REQUIRED}FDINFO_READ pid1/7\n"),
+                REFUSED,
+                (122, 0),
+            ),
+            (
+                "announcements out of order",
+                format!("{REQUIRED}FDINFO_READ pid1/7\nFILE pid1/7 rc=1\nFDINFO_READ pid1/5\n"),
+                REFUSED,
+                (122, 0),
+            ),
+            (
+                "two FILE records for the last read",
+                format!("{stopped}FILE pid1/7 rc=1\nFILE pid1/7 rc=1\n"),
+                REFUSED,
+                (122, 0),
+            ),
+            (
+                "a FILE for an unannounced descriptor",
+                format!("{REQUIRED}FDINFO_READ pid1/5\nFILE pid1/7 rc=1\n"),
+                REFUSED,
+                (122, 0),
+            ),
+            (
+                "the refusal lines out of order",
+                stopped.clone(),
+                b"HERMIT_POLICY_REFUSAL class=policy-refusal\nhermit: procfs sanitize refused fdinfo: lock lines are not served\n",
+                (122, 0),
+            ),
+            (
+                "a duplicate announced tag",
+                format!("{REQUIRED}FDINFO_READ pid1/5\nFILE pid1/5 rc=1\nFDINFO_READ pid1/5\n"),
+                REFUSED,
+                (122, 0),
+            ),
+        ];
+        for (name, report, stderr, cli_exit) in cases {
+            assert_eq!(
+                verdict(&report, stderr, cli_exit),
+                Verdict::Mismatch,
+                "{name}"
+            );
+        }
+        assert_eq!(verdict("", REFUSED, (122, 0)), Verdict::Mismatch, "empty");
+        assert_eq!(
+            verdict("not a report", REFUSED, (122, 0)),
+            Verdict::Mismatch,
+            "unparseable"
         );
     }
 }

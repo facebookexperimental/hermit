@@ -122,6 +122,7 @@ use super::verify::announce_verification_outcome;
 use super::verify::compare_two_runs;
 use super::verify::default_failed_verify_log_retention;
 use super::verify::emit_compared_guest_output;
+use super::verify::emit_refused_guest_output;
 use super::verify::publish_run_failure;
 use super::verify::retain_logs_after_verification_error;
 use super::verify::retain_verification_error;
@@ -25431,14 +25432,27 @@ impl RunOpts {
             hermit::forward_in_guest_detlogs_to(sender);
             detcore::detlog::set_forwarded_source(receiver, log.record_sink());
         });
-        let result = hermit::run_with_output_backend_timeout_and_skid_overshoots(
-            command,
-            config,
-            self.summary,
-            &self.summary_json,
-            self.runtime_backend(),
-            None,
-        );
+        // A captured ptrace run returns a fail-closed refusal as a typed
+        // error, as record does, rather than ending the tracer where it
+        // stands. The tracer owns the process tree's cleanup either way, and
+        // the typed failure is what still carries the bytes the guest wrote
+        // before the refusal, which `emit_refused_guest_output` forwards.
+        // Other backends keep the shutdown, since nobody has measured their
+        // cleanup on the typed path.
+        let mut config = config;
+        if matches!(self.runtime_backend(), Backend::Ptrace) {
+            config.exit_on_unsupported_syscall = config.panic_on_unsupported_syscalls;
+            config.shutdown_on_unsupported_syscall = false;
+        }
+        let result =
+            emit_refused_guest_output(hermit::run_with_output_backend_timeout_and_skid_overshoots(
+                command,
+                config,
+                self.summary,
+                &self.summary_json,
+                self.runtime_backend(),
+                None,
+            ));
         if forwarding.is_some() {
             // Records sent after the guest's last request, then close the socket.
             detcore::detlog::clear_forwarded_source();

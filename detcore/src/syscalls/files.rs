@@ -3233,12 +3233,13 @@ pub(crate) fn may_write_process_memory(flags: OFlag, descriptor: Option<(&Path, 
 /// process's fdinfo read by a thread with a table of its own, and a file
 /// bound to nothing are not: there the descriptor shown is another table's,
 /// or one Detcore cannot establish, which the reader's descriptor of the same
-/// number says nothing about. Such a fdinfo gets no lock-line account, and is
-/// read as before the lock ledger, through the reader's descriptor of the same
-/// number: where the kernel's bytes reach the sanitizer, its lock lines are
-/// refused by name (`sanitize_fdinfo_checked`); where that descriptor is a
-/// file Detcore renders or a placeholder, its rendering answers instead, lock
-/// lines included; where the reader has none, the read fails with EBADF
+/// number says nothing about. Such a fdinfo gets no lock-line account, so
+/// its lock lines are refused by name (`sanitize_fdinfo_checked`), and its
+/// identity comes from the file the kernel's bytes describe
+/// (`Detcore::other_task_fdinfo_identity`) rather than from the reader's
+/// table. It used to come from there, which let a rendering of the reader's
+/// answer for another task's file, lock lines included, and failed the read
+/// with EBADF where the reader held no such descriptor
 /// (https://github.com/facebookexperimental/hermit/issues/544).
 fn fdinfo_names_callers_table(
     table: Option<crate::procfs::FdinfoTable>,
@@ -3255,6 +3256,23 @@ fn fdinfo_names_callers_table(
         }
         _ => false,
     }
+}
+
+/// The descriptor link beside the fdinfo `link` names, for descriptor
+/// `target_fd`: `/proc/<task>/fd/<n>` for `/proc/<task>/fdinfo/<n>`, in
+/// whatever numbers the kernel wrote the link. `None` where the link isn't
+/// a fdinfo at all, or names another descriptor, since the sibling would
+/// then describe a file the bytes don't.
+fn descriptor_link_beside_fdinfo(link: &Path, target_fd: RawFd) -> Option<PathBuf> {
+    let name = link.file_name()?.to_str()?;
+    if name.parse::<RawFd>().ok()? != target_fd {
+        return None;
+    }
+    let fdinfo = link.parent()?;
+    if fdinfo.file_name()? != "fdinfo" {
+        return None;
+    }
+    Some(fdinfo.parent()?.join("fd").join(name))
 }
 
 /// Where the task an open's spelling names came from, as
@@ -10181,8 +10199,8 @@ impl<T: RunMode> Detcore<T> {
                 // namespace (`Detcore::procfs_caller_ids`), as above. Only a
                 // fdinfo bound to the reader's own table has its lock lines
                 // served, and only with sequentialized threads
-                // (`fdinfo_locks` at the read); any other is read as before
-                // the lock ledger (`fdinfo_names_callers_table` says how).
+                // (`fdinfo_locks` at the read); any other's lock lines are
+                // refused by name (`fdinfo_names_callers_table` says how).
                 if procfs
                     .as_ref()
                     .is_some_and(|file| file.fdinfo_owner().is_some())
@@ -13137,15 +13155,26 @@ impl<T: RunMode> Detcore<T> {
             self.procfs_caller_ids(guest),
             holds_process_table,
         );
+        // A read trusts that binding only with sequentialized threads, as
+        // the open's own comment says: a dup2 race in a relaxed run could
+        // leave a caller's binding on another task's fdinfo, and answering
+        // from the reader's rendering would hide that file. Such a read
+        // takes the kernel-bytes path instead, which identifies the file
+        // the open descriptor actually names.
+        let trusted_own_table = names_callers_table && guest.config().sequentialize_threads;
         // The kernel's fdinfo for a procfs file Detcore renders describes the
         // memfd standing in for it. Linux's names the file: Detcore's cursor,
         // the guest's procfs mount and the file's inode. The cursor is the one
-        // processes sharing the open file share.
-        if let Some(target_fd) = target_fd {
+        // processes sharing the open file share. Only where the descriptor is
+        // the reader's own, though: a rendering or a placeholder in the
+        // reader's slot of that number says nothing about another task's
+        // descriptor, and answering from it hid that task's file, its lock
+        // lines included.
+        if let Some(target_fd) = target_fd.filter(|_| trusted_own_table) {
             self.adopt_rendered_procfs_position(guest, target_fd)
                 .await?;
         }
-        let rendered_target = match target_fd {
+        let rendered_target = match target_fd.filter(|_| trusted_own_table) {
             Some(target_fd) => guest
                 .thread_state()
                 .with_detfd(target_fd, |detfd| {
@@ -13166,7 +13195,7 @@ impl<T: RunMode> Detcore<T> {
         // guest's procfs mount and the directory's inode
         // (`descriptor_directory`).
         // Boxed, so that this call's future holds its answer alone.
-        let placeholder = match target_fd {
+        let placeholder = match target_fd.filter(|_| trusted_own_table) {
             Some(target_fd) if rendered_target.is_none() => {
                 Box::pin(self.placeholder_fdinfo(guest, target_fd)).await?
             }
@@ -13184,31 +13213,57 @@ impl<T: RunMode> Detcore<T> {
             (None, Some((placeholder, _))) => placeholder,
             (None, None) => contents,
         };
-        let fdinfo_identity = if let Some(target_fd) = target_fd {
-            let (cached_stat, logical_flags, open_file_id, fd_type, resource) =
-                guest.thread_state().with_detfd(target_fd, |detfd| {
-                    (
-                        detfd.stat(),
-                        detfd.status_flags(),
-                        detfd.open_file_id(),
-                        detfd.ty(),
-                        detfd.resource(),
-                    )
-                })?;
-            let stat = match cached_stat {
-                Some(stat) => stat,
-                None => DetStat::from(self.inject_fstat(guest, target_fd).await?),
-            };
-            // Boxed, so that this call's future holds its answer alone.
-            let virtual_inode = Box::pin(self.fdinfo_inode(
-                guest,
-                target_fd,
-                &stat,
-                resource,
-                rendered_target.map(|(path, _)| path),
-                placeholder_inode,
-            ))
-            .await;
+        // Whose file the bytes describe decides where their identity comes
+        // from. The reader's own descriptor has Detcore's model of it, with
+        // its logical flags and open file; any other table's, or one Detcore
+        // couldn't bind, is identified from the file itself
+        // (`Self::other_task_fdinfo_identity`), and a file Detcore can't
+        // establish there leaves no identity, which the sanitizer refuses by
+        // name. The mount below is the bytes' either way.
+        let identified = match target_fd {
+            Some(target_fd) if trusted_own_table => {
+                let (cached_stat, logical_flags, open_file_id, fd_type, resource) =
+                    guest.thread_state().with_detfd(target_fd, |detfd| {
+                        (
+                            detfd.stat(),
+                            detfd.status_flags(),
+                            detfd.open_file_id(),
+                            detfd.ty(),
+                            detfd.resource(),
+                        )
+                    })?;
+                let stat = match cached_stat {
+                    Some(stat) => stat,
+                    None => DetStat::from(self.inject_fstat(guest, target_fd).await?),
+                };
+                // Boxed, so that this call's future holds its answer alone.
+                let virtual_inode = Box::pin(self.fdinfo_inode(
+                    guest,
+                    target_fd,
+                    &stat,
+                    resource,
+                    rendered_target.map(|(path, _)| path),
+                    placeholder_inode,
+                ))
+                .await;
+                Some((
+                    virtual_inode,
+                    logical_flags,
+                    open_file_id.deterministic_socket_cookie(),
+                    Some(fd_type),
+                ))
+            }
+            Some(target_fd) => {
+                // Boxed, so that this call's future holds its answer alone.
+                Box::pin(self.other_task_fdinfo_identity(guest, call.fd(), target_fd, &contents))
+                    .await
+                    .map(|(inode, flags, open_file)| (inode, flags, open_file, None))
+            }
+            None => None,
+        };
+        let fdinfo_identity = if let Some((virtual_inode, logical_flags, open_file, fd_type)) =
+            identified
+        {
             let raw_mount_id =
                 detcore_model::procfs::parse_fdinfo_mount_id(&contents).ok_or_else(|| {
                     Error::Tool(anyhow::anyhow!(
@@ -13281,7 +13336,7 @@ impl<T: RunMode> Detcore<T> {
                 // point it is rendered into guest-visible fdinfo text.
                 virtual_inode.as_raw(),
                 logical_flags,
-                open_file_id.deterministic_socket_cookie(),
+                open_file,
                 virtual_mount_id,
             ))
         } else {
@@ -13294,8 +13349,8 @@ impl<T: RunMode> Detcore<T> {
         // (`Self::render_own_fdinfo`). Boxed, so that this call's future
         // holds its answer alone. Only for a fdinfo of one of the reader's
         // own descriptors, as its open bound it (`fdinfo_names_callers_table`
-        // above). Any other fdinfo gets no account and is read as before the
-        // lock ledger (`fdinfo_names_callers_table` says how).
+        // above). Any other fdinfo gets no account, so its lock lines are
+        // refused by name (`fdinfo_names_callers_table` says how).
         //
         // ⚠️ ONLY WITH SEQUENTIALIZED THREADS. The binding was read from the
         // open's spelling, before the kernel's open, and confirmed from the
@@ -13732,26 +13787,34 @@ impl<T: RunMode> Detcore<T> {
         Ok(())
     }
 
-    /// Refuse an operation on a procfs file by the name `reason`: strict mode
-    /// stops the run with the named policy refusal; where the run allows
-    /// unsupported operations, the operation fails with `EIO` after printing
+    /// Refuse an operation on a procfs file by the name `reason`, through the
+    /// unsupported-operation policy as [`Self::refuse_procfs_read`] does:
+    /// strict mode stops the run with the named policy refusal, in whichever
+    /// of that policy's spellings the run chose, and where the run allows
+    /// unsupported operations the operation fails with `EIO` after printing
     /// the same named message. The error to return.
+    ///
+    /// Ending the tracer here instead, whatever the run chose, cost a
+    /// captured run the bytes its guest had already written: a recording and
+    /// a `--verify` run take the typed spelling precisely so the tracer can
+    /// clean the process tree up and hand those bytes back, and a hard exit
+    /// inside the callback left nothing to hand back.
     async fn refuse_procfs_operation<G: Guest<Self>>(
         &self,
         guest: &mut G,
         reason: String,
     ) -> Error {
-        if self.cfg.panic_on_unsupported_syscalls {
-            crate::syscalls::helpers::report_refusal_reason(true, &reason);
-            crate::tool_global::report_policy_refusal(guest, reason).await;
-            crate::tool_global::unrecoverable_shutdown(
-                guest,
-                detcore_model::HERMIT_POLICY_REFUSAL_EXIT,
-            )
-            .await;
+        crate::syscalls::helpers::report_refusal_reason(
+            self.cfg.panic_on_unsupported_syscalls,
+            &reason,
+        );
+        match self
+            .refuse_unserviceable_operation_because(guest, Sysno::read, Errno::EIO, &reason)
+            .await
+        {
+            Ok(_) => Errno::EIO.into(),
+            Err(error) => error,
         }
-        crate::syscalls::helpers::report_refusal_reason(false, &reason);
-        Errno::EIO.into()
     }
 
     /// The inode number a descriptor's fdinfo shows for descriptor
@@ -13796,6 +13859,131 @@ impl<T: RunMode> Detcore<T> {
                     .await
                     .0
                 }
+            }
+        }
+    }
+
+    /// The identity of a kernel fdinfo whose descriptor table isn't the
+    /// reader's own, or that Detcore couldn't bind to a table: the file the
+    /// kernel's bytes describe, never the reader's descriptor of the same
+    /// number.
+    ///
+    /// The bytes alone don't name that file for the inode pool, since they
+    /// carry an inode and a mount but no device, and a number minted from
+    /// them alone would be stable while still disagreeing with `stat`. So
+    /// Detcore asks the kernel about the sibling descriptor link instead.
+    /// The open fdinfo's own link names the task and descriptor the kernel
+    /// resolved, whatever spelling reached it, and a `stat` of the `fd/<n>`
+    /// beside it follows that link to the file itself. Both calls go through
+    /// the recording where there is one, as an open's link and classifying
+    /// `fstat` do, so replay identifies the file from the recording rather
+    /// than from the placeholder in its slot.
+    ///
+    /// The stat has to name the inode the bytes carry. Without that check a
+    /// descriptor closed and reused between the capture and the stat, which
+    /// unsequentialized threads allow, could lend its identity to the earlier
+    /// file's bytes. Anything short of that -- no link, a link naming another
+    /// descriptor, a stat that fails or disagrees, bytes Detcore can't parse
+    /// -- answers `None`, and the sanitizer refuses the read by name rather
+    /// than guessing.
+    ///
+    /// The flags are the kernel's, since Detcore keeps no logical flags for
+    /// another task's table, so a status flag Detcore set privately on a
+    /// guest descriptor can show here where the owner's own fdinfo hides it.
+    /// An eventfd's id is the file's virtual inode, which is stable for the
+    /// file and distinct from every other, where the owner's own fdinfo shows
+    /// its open file's cookie.
+    async fn other_task_fdinfo_identity<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        fdinfo_fd: RawFd,
+        target_fd: RawFd,
+        contents: &[u8],
+    ) -> Option<(DetInode, i32, u64)> {
+        let described = detcore_model::procfs::parse_fdinfo(contents).ok()?;
+        let link = if self.cfg.recordreplay_modes {
+            self.recorded_open_path(guest, fdinfo_fd).await.ok()??
+        } else {
+            Self::descriptor_kernel_link(guest, fdinfo_fd).await?
+        };
+        let sibling = descriptor_link_beside_fdinfo(&link, target_fd)?;
+        let stat = self.stat_through_recording(guest, &sibling).await?;
+        if stat.st_ino != described.ino {
+            return None;
+        }
+        let stat = DetStat::from(stat);
+        let inode = determinize_inode_observing_mtime(
+            guest,
+            stat.raw_inode(),
+            None,
+            ObservedMtime::Unobserved,
+            InodeSighting::Descriptor,
+        )
+        .await
+        .0;
+        Some((inode, described.flags as i32, inode.as_raw()))
+    }
+
+    /// `fstatat(AT_FDCWD, path, 0)` through the recording, as
+    /// [`Self::recorded_fstat`] takes a descriptor's: recorded under record,
+    /// served from the recording under replay, injected otherwise. The path
+    /// and the buffer go in the guest stack scratch together, or in a
+    /// transient private page where the scratch can't hold them, since
+    /// neither placement may consume an event the other run doesn't.
+    /// `None` where no buffer could be prepared or the call failed.
+    async fn stat_through_recording<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        path: &Path,
+    ) -> Option<libc::stat> {
+        const PATH_CAPACITY: usize = 256;
+        let bytes = path.as_os_str().as_encoded_bytes();
+        if bytes.len() >= PATH_CAPACITY {
+            return None;
+        }
+        let name = rendered_procfs::c_string::<PATH_CAPACITY>(bytes);
+        let call = |name: usize, statptr: StatPtr<'_>| {
+            crate::arch::fstatat_syscall(
+                syscalls::Fstatat::new()
+                    .with_dirfd(libc::AT_FDCWD)
+                    .with_path(PathPtr::from_ptr(name as *const libc::c_char))
+                    .with_stat(Some(statptr))
+                    .with_flags(AtFlags::empty()),
+            )
+        };
+        let mut stack = guest.stack().await;
+        let staged = stack.push(name);
+        let statptr: StatPtr = StatPtr(stack.reserve());
+        match stack.commit() {
+            Ok(guard) => {
+                let copied = Self::inject_stat_into(
+                    guest,
+                    call(staged.as_raw(), statptr),
+                    statptr,
+                    Some(self),
+                )
+                .await
+                .ok();
+                drop(guard);
+                copied
+            }
+            Err(_) => {
+                let length = PATH_CAPACITY + std::mem::size_of::<libc::stat>();
+                let page = procfs_levels::map_transient(guest, length).await?;
+                let statptr: StatPtr = StatPtr(AddrMut::from_raw(page.as_raw() + PATH_CAPACITY)?);
+                let copied = match guest.memory().write_exact(page, &name) {
+                    Ok(()) => Self::inject_stat_into(
+                        guest,
+                        call(page.as_raw(), statptr),
+                        statptr,
+                        Some(self),
+                    )
+                    .await
+                    .ok(),
+                    Err(_) => None,
+                };
+                procfs_levels::unmap_transient(guest, page, length).await;
+                copied
             }
         }
     }

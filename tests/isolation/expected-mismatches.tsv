@@ -52,39 +52,40 @@ ptrace,dbt,sabre,liteinst,in-guest-trap,kvm,e9patch	host:stdin-tty:host-network	
 ptrace,dbt,sabre,liteinst,in-guest-trap,kvm,e9patch	host:stdout-closed:host-network	uncollected	https://github.com/rrnewton/hermit/issues/4469	--strict refuses --network=host and --no-namespace, and record takes no --no-namespace
 ptrace,dbt,sabre,liteinst,in-guest-trap,kvm,e9patch	host:tmp-explicit:host-network	uncollected	https://github.com/rrnewton/hermit/issues/4469	--strict refuses --network=host and --no-namespace, and record takes no --no-namespace
 ptrace,dbt,sabre,liteinst,in-guest-trap,kvm,e9patch	host:verify-normal:host-network	uncollected	https://github.com/rrnewton/hermit/issues/4469	--strict refuses --network=host and --no-namespace, and record takes no --no-namespace
-ptrace,dbt,sabre,liteinst,in-guest-trap,e9patch	host:verify-normal:private	uncollected	https://github.com/rrnewton/hermit/issues/4471	the probe prints raw host identities, so the two verify runs differ
+dbt,sabre,liteinst,in-guest-trap,e9patch	host:verify-normal:private	uncollected	https://github.com/rrnewton/hermit/issues/4471	the probe prints raw host identities, so the two verify runs differ
 ptrace,dbt,sabre,liteinst,in-guest-trap,kvm,e9patch	host:verify-raw:host-network	uncollected	https://github.com/rrnewton/hermit/issues/4469	--strict refuses --network=host and --no-namespace, and record takes no --no-namespace
-ptrace,dbt,sabre,liteinst,in-guest-trap,kvm,e9patch	host:verify-raw:private	uncollected	https://github.com/rrnewton/hermit/issues/4471	the probe prints raw host identities, so the two verify runs differ
+dbt,sabre,liteinst,in-guest-trap,kvm,e9patch	host:verify-raw:private	uncollected	https://github.com/rrnewton/hermit/issues/4471	the probe prints raw host identities, so the two verify runs differ
 ptrace,dbt,sabre,liteinst,in-guest-trap,kvm,e9patch	pinned:*:*	uncollected	https://github.com/rrnewton/hermit/issues/4468	the driver implements no pinned-root cell
 ptrace,dbt,sabre,liteinst,in-guest-trap,kvm,e9patch	coverage.required_path	no_result	https://github.com/rrnewton/hermit/issues/4466	the driver emits these evidence rows as no_result by construction
-ptrace,dbt,sabre,liteinst,in-guest-trap,kvm,e9patch	descriptors.capability.FD_OPENAT.self/N	no_result	https://github.com/rrnewton/hermit/issues/4464	the probe's descriptor inventory gets EBADF
+ptrace,dbt,sabre,liteinst,in-guest-trap,kvm,e9patch	descriptors.capability.FD_OPENAT.self/N	no_result	https://github.com/rrnewton/hermit/issues/4464	the probe's descriptor inventory is incomplete: the lock-line refusal ends the deferred fdinfo phase on ptrace, and other backends refuse or hide the observation
 kvm	descriptors.inherited_objects	no_result	https://github.com/rrnewton/hermit/issues/4282	KVM's own /proc refuses the observation
-ptrace,dbt,sabre,liteinst,in-guest-trap,e9patch	descriptors.inherited_objects	no_result	https://github.com/rrnewton/hermit/issues/4464	the probe's descriptor inventory gets EBADF
+ptrace,dbt,sabre,liteinst,in-guest-trap,e9patch	descriptors.inherited_objects	no_result	https://github.com/rrnewton/hermit/issues/4464	the probe's descriptor inventory is incomplete: the lock-line refusal ends the deferred fdinfo phase on ptrace, and other backends refuse or hide the observation
 kvm	descriptors.original_objects.FD_PROC_OBJECT.pidN/N	no_result	https://github.com/rrnewton/hermit/issues/4282	KVM's own /proc refuses the observation
 kvm	descriptors.original_objects.FD_PROC_OBJECT.pidN_task/N/N	no_result	https://github.com/rrnewton/hermit/issues/4282	KVM's own /proc refuses the observation
 kvm	descriptors.pidN.complete	no_result	https://github.com/rrnewton/hermit/issues/4282	KVM's own /proc refuses the observation
-ptrace,dbt,sabre,liteinst,in-guest-trap,e9patch	descriptors.pidN.complete	no_result	https://github.com/rrnewton/hermit/issues/4464	the probe's descriptor inventory gets EBADF
+ptrace,dbt,sabre,liteinst,in-guest-trap,e9patch	descriptors.pidN.complete	no_result	https://github.com/rrnewton/hermit/issues/4464	the probe's descriptor inventory is incomplete: the lock-line refusal ends the deferred fdinfo phase on ptrace, and other backends refuse or hide the observation
 kvm	descriptors.pidN.cwd_alias	no_result	https://github.com/rrnewton/hermit/issues/4282	KVM's own /proc refuses the observation
 ptrace,dbt,sabre,liteinst,in-guest-trap,e9patch	descriptors.pidN.cwd_alias	mismatch	https://github.com/rrnewton/hermit/issues/4463	/proc/1/cwd is the launcher's working directory
-ptrace,dbt,sabre,liteinst,in-guest-trap,e9patch	descriptors.pidN.fdN.complete	no_result	https://github.com/rrnewton/hermit/issues/4464	the probe's descriptor inventory gets EBADF
+ptrace,dbt,sabre,liteinst,in-guest-trap,e9patch	descriptors.pidN.fdN.complete	no_result	https://github.com/rrnewton/hermit/issues/4464	the probe's descriptor inventory is incomplete: the lock-line refusal ends the deferred fdinfo phase on ptrace, and other backends refuse or hide the observation
 kvm	descriptors.pidN.root_alias	no_result	https://github.com/rrnewton/hermit/issues/4282	KVM's own /proc refuses the observation
 kvm	descriptors.pidN_task/N.complete	no_result	https://github.com/rrnewton/hermit/issues/4282	KVM's own /proc refuses the observation
-ptrace,dbt,sabre,liteinst,in-guest-trap,e9patch	descriptors.pidN_task/N.complete	no_result	https://github.com/rrnewton/hermit/issues/4464	the probe's descriptor inventory gets EBADF
+ptrace,dbt,sabre,liteinst,in-guest-trap,e9patch	descriptors.pidN_task/N.complete	no_result	https://github.com/rrnewton/hermit/issues/4464	the probe's descriptor inventory is incomplete: the lock-line refusal ends the deferred fdinfo phase on ptrace, and other backends refuse or hide the observation
 kvm	descriptors.pidN_task/N.cwd_alias	no_result	https://github.com/rrnewton/hermit/issues/4282	KVM's own /proc refuses the observation
 ptrace,dbt,sabre,liteinst,in-guest-trap,e9patch	descriptors.pidN_task/N.cwd_alias	mismatch	https://github.com/rrnewton/hermit/issues/4463	/proc/1/cwd is the launcher's working directory
-ptrace,dbt,sabre,liteinst,in-guest-trap,e9patch	descriptors.pidN_task/N.fdN.complete	no_result	https://github.com/rrnewton/hermit/issues/4464	the probe's descriptor inventory gets EBADF
+ptrace,dbt,sabre,liteinst,in-guest-trap,e9patch	descriptors.pidN_task/N.fdN.complete	no_result	https://github.com/rrnewton/hermit/issues/4464	the probe's descriptor inventory is incomplete: the lock-line refusal ends the deferred fdinfo phase on ptrace, and other backends refuse or hide the observation
 kvm	descriptors.pidN_task/N.root_alias	no_result	https://github.com/rrnewton/hermit/issues/4282	KVM's own /proc refuses the observation
 kvm	descriptors.proc_and_direct_capabilities	no_result	https://github.com/rrnewton/hermit/issues/4282	KVM's own /proc refuses the observation
-ptrace,dbt,sabre,liteinst,in-guest-trap,e9patch	descriptors.proc_and_direct_capabilities	no_result	https://github.com/rrnewton/hermit/issues/4464	the probe's descriptor inventory gets EBADF
-sabre	descriptors.self.complete	no_result	https://github.com/rrnewton/hermit/issues/4464	the probe's descriptor inventory gets EBADF
+ptrace,dbt,sabre,liteinst,in-guest-trap,e9patch	descriptors.proc_and_direct_capabilities	no_result	https://github.com/rrnewton/hermit/issues/4464	the probe's descriptor inventory is incomplete: the lock-line refusal ends the deferred fdinfo phase on ptrace, and other backends refuse or hide the observation
+sabre	descriptors.self.complete	no_result	https://github.com/rrnewton/hermit/issues/4464	the probe's descriptor inventory is incomplete: the lock-line refusal ends the deferred fdinfo phase on ptrace, and other backends refuse or hide the observation
 kvm	descriptors.self.cwd_alias	no_result	https://github.com/rrnewton/hermit/issues/4282	KVM's own /proc refuses the observation
-sabre	descriptors.self.fdN.complete	no_result	https://github.com/rrnewton/hermit/issues/4464	the probe's descriptor inventory gets EBADF
+sabre	descriptors.self.fdN.complete	no_result	https://github.com/rrnewton/hermit/issues/4464	the probe's descriptor inventory is incomplete: the lock-line refusal ends the deferred fdinfo phase on ptrace, and other backends refuse or hide the observation
 kvm	descriptors.self.root_alias	no_result	https://github.com/rrnewton/hermit/issues/4282	KVM's own /proc refuses the observation
 ptrace,e9patch	filesystem.cgroup.empty	mismatch	https://github.com/rrnewton/hermit/issues/4388	the cgroup mount is writable, unmasked and, with host networking, not empty
 ptrace,dbt,sabre,liteinst,in-guest-trap,kvm,e9patch	filesystem.cgroup.readonly	mismatch	https://github.com/rrnewton/hermit/issues/4388	the cgroup mount is writable, unmasked and, with host networking, not empty
 ptrace,dbt,sabre,liteinst,in-guest-trap,kvm,e9patch	filesystem.cgroup.tmpfs_mask	mismatch	https://github.com/rrnewton/hermit/issues/4388	the cgroup mount is writable, unmasked and, with host networking, not empty
 ptrace,dbt,sabre,liteinst,in-guest-trap,kvm,e9patch	filesystem.shm.empty	match,mismatch	https://github.com/rrnewton/hermit/issues/4274	the host's /dev/shm is visible; it matches only where the host's /dev/shm is empty
 ptrace,dbt,sabre,liteinst,in-guest-trap,kvm,e9patch	filesystem.sys.readonly	mismatch	https://github.com/rrnewton/hermit/issues/4460	/sys is not mounted read-only
+ptrace,liteinst,in-guest-trap	guest.fdinfo_tail	no_result	https://github.com/facebookexperimental/hermit/issues/544	init holds a lock the ledger can't vouch for, so Detcore refuses that fdinfo by name after the required report
 kvm	hostname.kernel	no_result	https://github.com/rrnewton/hermit/issues/4282	KVM's own /proc refuses the observation
 kvm	namespace.cgroup.host_separation	no_result	https://github.com/rrnewton/hermit/issues/4282	KVM's own /proc refuses the observation
 ptrace,dbt,sabre,liteinst,in-guest-trap,e9patch	namespace.cgroup.host_separation	mismatch	https://github.com/rrnewton/hermit/issues/4378	the container makes no cgroup namespace
@@ -137,3 +138,13 @@ ptrace,dbt,sabre,liteinst,in-guest-trap,kvm,e9patch	sentinel.ipc.reachability	no
 kvm	verification.physical_phases	no_result	https://github.com/rrnewton/hermit/issues/4466	the driver emits these evidence rows as no_result by construction
 kvm	view.net_dev.complete	no_result	https://github.com/rrnewton/hermit/issues/4282	KVM's own /proc refuses the observation
 kvm	view.net_route.complete	no_result	https://github.com/rrnewton/hermit/issues/4282	KVM's own /proc refuses the observation
+ptrace	verification.comparison_policy@host:verify-raw:private	no_result	https://github.com/rrnewton/hermit/issues/4471	the required report collects now that a refused verify forwards it, but the lock-line refusal ends the run before any comparison
+ptrace	verification.parity@host:verify-raw:private	no_result	https://github.com/rrnewton/hermit/issues/4471	the required report collects now that a refused verify forwards it, but the lock-line refusal ends the run before any comparison
+ptrace	verification.physical_phases@host:verify-raw:private	no_result	https://github.com/rrnewton/hermit/issues/4471	the required report collects now that a refused verify forwards it, but the lock-line refusal ends the run before any comparison
+ptrace	verification.comparison_policy@host:verify-normal:private	no_result	https://github.com/rrnewton/hermit/issues/4471	the required report collects now that a refused verify forwards it, but the lock-line refusal ends the run before any comparison
+ptrace	verification.parity@host:verify-normal:private	no_result	https://github.com/rrnewton/hermit/issues/4471	the required report collects now that a refused verify forwards it, but the lock-line refusal ends the run before any comparison
+ptrace	verification.physical_phases@host:verify-normal:private	no_result	https://github.com/rrnewton/hermit/issues/4471	the required report collects now that a refused verify forwards it, but the lock-line refusal ends the run before any comparison
+ptrace	verification.comparison_policy@host:record-verify:private	no_result	https://github.com/rrnewton/hermit/issues/4471	the required report collects now that a refused verify forwards it, but the lock-line refusal ends the recording before any comparison
+ptrace	verification.parity@host:record-verify:private	no_result	https://github.com/rrnewton/hermit/issues/4471	the required report collects now that a refused verify forwards it, but the lock-line refusal ends the recording before any comparison
+ptrace	verification.comparison_policy@host:record-verify:host-network	no_result	https://github.com/rrnewton/hermit/issues/4471	the required report collects now that a refused verify forwards it, but the lock-line refusal ends the recording before any comparison
+ptrace	verification.parity@host:record-verify:host-network	no_result	https://github.com/rrnewton/hermit/issues/4471	the required report collects now that a refused verify forwards it, but the lock-line refusal ends the recording before any comparison

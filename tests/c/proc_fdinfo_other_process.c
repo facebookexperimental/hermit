@@ -693,6 +693,13 @@ int main(int argc, char **argv) {
   snprintf(b, sizeof b, "%s/b", argv[1]);
   const char *mode = argv[2];
   if (strcmp(mode, "posix") == 0) return other_process(LOCK_POSIX, READER_FILE, a, b);
+  if (strcmp(mode, "posix-after-output") == 0) {
+    /* Flushed before the read Hermit refuses, so a refused --verify has
+     * guest output of its own to forward. */
+    printf("before the refusal\n");
+    fflush(stdout);
+    return other_process(LOCK_POSIX, READER_FILE, a, b);
+  }
   if (strcmp(mode, "flock") == 0) return other_process(LOCK_FLOCK, READER_FILE, a, b);
   if (strcmp(mode, "unlocked") == 0) return other_process(LOCK_NONE, READER_FILE, a, b);
   if (strcmp(mode, "non-dumpable") == 0) {

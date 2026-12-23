@@ -142,6 +142,19 @@ impl HermitPtraceFailure {
     pub(crate) fn kind(&self) -> FailureKind {
         crate::error::classify_ptrace_primary(self.failure.primary())
     }
+    /// What the guest wrote before a fail-closed policy refused its run,
+    /// where the operation captured output: the stdout and stderr the
+    /// tracer drained up to the refusal. `None` for every other failure,
+    /// whose captured bytes aren't a guest's finished word on anything, and
+    /// for an operation that captured none.
+    pub fn policy_refusal_output(&self) -> Option<(&[u8], &[u8])> {
+        if self.kind() != FailureKind::PolicyRefusal {
+            return None;
+        }
+        self.failure
+            .captured_prefix()
+            .map(|prefix| (prefix.stdout(), prefix.stderr()))
+    }
 }
 impl fmt::Debug for HermitPtraceFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

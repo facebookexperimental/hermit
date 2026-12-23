@@ -1285,6 +1285,48 @@ fn emit_compared_guest_output_to(
     Ok(())
 }
 
+/// Forward what a guest wrote before a fail-closed policy refused its run,
+/// keeping the refusal itself as the error. A refused `--verify` therefore
+/// shows the guest's output exactly as an unverified run would, while its
+/// exit status stays the policy refusal's and its verify report stays a
+/// no-result: nothing about the output makes the run a success, and no
+/// comparison is claimed for it.
+///
+/// This has to happen where the run was captured, inside its container,
+/// because the typed failure carrying the captured bytes doesn't cross back
+/// to the parent. A write that fails is reported and doesn't replace the
+/// refusal, which is the run's own outcome.
+pub(crate) fn emit_refused_guest_output<T>(result: Result<T, Error>) -> Result<T, Error> {
+    if let Err(error) = &result
+        && let Some((stdout, stderr)) = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<hermit::HermitPtraceFailure>())
+            .and_then(|failure| failure.policy_refusal_output())
+    {
+        use std::io::Write;
+        // A guest stderr without its own newline mustn't run into the
+        // refusal class line Hermit prints after this, which parsers anchor
+        // on whole lines.
+        let terminator: &[u8] = if stderr.is_empty() || stderr.ends_with(b"\n") {
+            b""
+        } else {
+            b"\n"
+        };
+        if let Err(write) = std::io::stdout()
+            .write_all(stdout)
+            .and_then(|()| std::io::stdout().flush())
+            .and_then(|()| std::io::stderr().write_all(stderr))
+            .and_then(|()| std::io::stderr().write_all(terminator))
+            .and_then(|()| std::io::stderr().flush())
+        {
+            crate::app::tracing::diagnostic_eprintln!(
+                "hermit: could not write the guest output from before the refusal: {write}"
+            );
+        }
+    }
+    result
+}
+
 /// Execute one real verification run and replace the pending stamp only when
 /// the container classifier established an unexpected child exit. Neither a
 /// returned guest Output nor an unclassified error is that observation.

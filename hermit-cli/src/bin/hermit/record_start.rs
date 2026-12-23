@@ -68,6 +68,7 @@ use super::verify::SecondRun;
 use super::verify::announce_verification_outcome;
 use super::verify::compare_two_runs;
 use super::verify::emit_compared_guest_output;
+use super::verify::emit_refused_guest_output;
 use super::verify::setup_double_run;
 use super::verify::validate_log_level;
 use super::verify::write_pending_verification_json;
@@ -1175,22 +1176,24 @@ impl StartOpts {
                     identity.record_plan()?;
                     let command = options.guest_command()?;
                     let mountinfo = identity.mount_provenance()?;
-                    hermit::SchedulerEndedRun::output_of(match record_timeout {
-                        Some(timeout) => with_recording_deadline(timeout, || {
-                            hermit::record_with_output_with_mountinfo(
+                    emit_refused_guest_output(hermit::SchedulerEndedRun::output_of(
+                        match record_timeout {
+                            Some(timeout) => with_recording_deadline(timeout, || {
+                                hermit::record_with_output_with_mountinfo(
+                                    command,
+                                    data.path(),
+                                    mountinfo,
+                                    record_options,
+                                )
+                            }),
+                            None => hermit::record_with_output_with_mountinfo(
                                 command,
                                 data.path(),
                                 mountinfo,
                                 record_options,
-                            )
-                        }),
-                        None => hermit::record_with_output_with_mountinfo(
-                            command,
-                            data.path(),
-                            mountinfo,
-                            record_options,
-                        ),
-                    })
+                            ),
+                        },
+                    ))
                 },
             )?;
         let (recording, recording_outcome) = recording;
@@ -1208,9 +1211,8 @@ impl StartOpts {
             None,
             move |(data, _, _, _)| {
                 let _guard = replay_global.init_tracing();
-                hermit::SchedulerEndedRun::output_of(hermit::replay_with_output_and_mounts(
-                    data.path(),
-                    &mounts,
+                emit_refused_guest_output(hermit::SchedulerEndedRun::output_of(
+                    hermit::replay_with_output_and_mounts(data.path(), &mounts),
                 ))
             },
         )?;

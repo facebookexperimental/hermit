@@ -563,6 +563,135 @@ impl Observation {
         }
         Ok((exit.number("code")?, exit.number("signal")?))
     }
+    /// The deferred fdinfo phase's own evidence, judged against the
+    /// obligations the report itself records. The probe stats every
+    /// descriptor it defers, so the other-task `STAT` tags are the phase's
+    /// obligations: a finished phase announced exactly those, once each,
+    /// with one `FILE` apiece and a single trailer whose count agrees. Zero
+    /// reads is therefore a match only where the report shows no other-task
+    /// descriptor at all, as KVM's own `/proc` leaves it, and a probe that
+    /// stopped deferring reads it had statted is a mismatch rather than a
+    /// quiet green.
+    ///
+    /// An unfinished phase answers the last read it announced only where
+    /// that shape is exactly a run stopped inside it: the required report
+    /// is present, at least one read was announced, every earlier read
+    /// produced its `FILE`, the last produced none, and no announced tag
+    /// repeats or names a descriptor the probe didn't stat. Anything else
+    /// is an error the caller reports as a mismatch, so the one named
+    /// refusal can't absorb it.
+    pub fn fdinfo_tail(&self) -> Result<Result<usize, String>, String> {
+        self.one("SCHEMA", "backend-isolation-v1")?;
+        self.one("REQUIRED_COMPLETE", "backend-isolation-v1")?;
+        let descriptor = |tag: &str| {
+            let numeric = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+            match tag.split('/').collect::<Vec<_>>().as_slice() {
+                ["pid1", fd] => numeric(fd),
+                ["pid1_task", task, fd] => numeric(task) && numeric(fd),
+                _ => false,
+            }
+        };
+        // In report order, which is deferral order: the probe stats, links
+        // and then defers each descriptor in one call.
+        let obligations: Vec<_> = self
+            .records
+            .iter()
+            .filter(|record| record.kind == "STAT" && descriptor(&record.tag))
+            .map(|record| record.tag.clone())
+            .collect();
+        if obligations
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            != obligations.len()
+        {
+            return Err("a descriptor was statted twice".to_owned());
+        }
+        let announced: Vec<_> = self
+            .records
+            .iter()
+            .filter(|record| record.kind == "FDINFO_READ")
+            .map(|record| record.tag.clone())
+            .collect();
+        // The announcements are exactly the first obligations, in order. A
+        // phase that skipped its first reads and then met the refusal isn't
+        // the named shortfall, and neither is one that reordered them, read
+        // a descriptor it never statted, or announced one twice.
+        if obligations.get(..announced.len()) != Some(announced.as_slice()) {
+            return Err(format!(
+                "the fdinfo phase announced {announced:?}, not a prefix of the {} descriptors the probe statted",
+                obligations.len()
+            ));
+        }
+        let files = |tag: &str| {
+            self.records
+                .iter()
+                .filter(|record| record.kind == "FILE" && record.tag == tag)
+                .count()
+        };
+        // No FILE for a descriptor the phase hadn't reached either.
+        if let Some(tag) = obligations[announced.len()..]
+            .iter()
+            .find(|tag| files(tag) != 0)
+        {
+            return Err(format!(
+                "descriptor {tag} produced a FILE without an announced read"
+            ));
+        }
+        let trailers: Vec<_> = self
+            .records
+            .iter()
+            .filter(|record| record.kind == "COMPLETE" && record.tag == "backend-isolation-v1")
+            .collect();
+        let complete = match trailers.as_slice() {
+            [] => None,
+            [one] => Some(*one),
+            _ => return Err("ambiguous COMPLETE backend-isolation-v1".to_owned()),
+        };
+        let Some(complete) = complete else {
+            let Some((last, earlier)) = announced.split_last() else {
+                return Err("the fdinfo phase didn't finish and announced no read".to_owned());
+            };
+            for tag in earlier {
+                if files(tag) != 1 {
+                    return Err(format!(
+                        "fdinfo read {tag} produced {} FILE records",
+                        files(tag)
+                    ));
+                }
+            }
+            if files(last) != 0 {
+                return Err(format!(
+                    "the fdinfo phase didn't finish, but its last announced read {last} produced {} FILE records",
+                    files(last)
+                ));
+            }
+            return Ok(Err(last.clone()));
+        };
+        if announced.len() != obligations.len() {
+            return Err(format!(
+                "the fdinfo phase announced {} of the {} descriptors the probe statted",
+                announced.len(),
+                obligations.len()
+            ));
+        }
+        let reads = complete.number("reads")?;
+        if reads != announced.len() as i128 {
+            return Err(format!(
+                "COMPLETE claims {reads} fdinfo reads, {} announced",
+                announced.len()
+            ));
+        }
+        for tag in &announced {
+            if files(tag) != 1 {
+                return Err(format!(
+                    "fdinfo read {tag} produced {} FILE records",
+                    files(tag)
+                ));
+            }
+        }
+        Ok(Ok(announced.len()))
+    }
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         let text = std::str::from_utf8(bytes).map_err(|_| "report is not UTF-8 ASCII")?;
         if !text.ends_with('\n') {
@@ -885,14 +1014,19 @@ pub fn check_isolation_with_descriptor_requirements(
             ))
         })(),
     );
+    // The required report, not the whole one: the probe reads another
+    // task's fdinfo in a phase of its own after REQUIRED_COMPLETE, since a
+    // backend may refuse such a read by name and end the run there. A cell
+    // without the required report still collects nothing, and the driver
+    // judges the fdinfo tail on its own, by the refusal's name.
     assertion(
         &mut rows,
         "guest.complete",
         (|| {
             let guest = guest.as_ref().map_err(Clone::clone)?;
             guest.one("SCHEMA", "backend-isolation-v1")?;
-            guest.one("COMPLETE", "backend-isolation-v1")?;
-            Ok((true, "complete typed guest report".to_owned()))
+            guest.one("REQUIRED_COMPLETE", "backend-isolation-v1")?;
+            Ok((true, "complete required typed guest report".to_owned()))
         })(),
     );
     assertion(

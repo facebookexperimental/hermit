@@ -89564,11 +89564,11 @@ static PROC_FDINFO_OTHER_PROCESS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 /// other process made itself non-dumpable, the kernel's EACCES at the open.
 ///
 /// On ptrace Detcore serves a fdinfo's lock lines only where the open bound
-/// it to the reader's own descriptor table. Every other fdinfo is read as
-/// before the lock ledger, through the reader's descriptor of the same
-/// number:
-/// - where the kernel's bytes reach the sanitizer, another task's lock lines
-///   are refused by name ("lock lines are not served", exit 122), never
+/// it to the reader's own descriptor table. Every other fdinfo keeps the
+/// kernel's bytes, with the identity of the file they describe rather than
+/// of the reader's descriptor of the same number:
+/// - another task's lock lines are refused by name ("lock lines are not
+///   served", exit 122), never
 ///   answered from the reader's own descriptor: another process's fdinfo, one
 ///   reached through a parent's `/proc/self` directory descriptor (which Linux
 ///   pinned to the parent at its open), through a descriptor link to it
@@ -89577,15 +89577,19 @@ static PROC_FDINFO_OTHER_PROCESS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 ///   fork, the process's `/proc/self/fdinfo/7` read by a thread made
 ///   without `CLONE_FILES`, which shows the leader's table, and another
 ///   process's moved with `dup2` over the reader's own bound fdinfo
-///   descriptor before the read (the binding moves with the open file);
-/// - where the reader's descriptor of that number is a file Detcore renders
-///   or a placeholder for a /proc directory, its rendering replaces the file,
-///   the other task's lock lines included, at exit 0; where the reader has no
-///   such descriptor, the read fails with EBADF, which the guest prints. Those
-///   four cases are pinned
-///   here to that answer, which is base's and not Linux's
-///   (https://github.com/facebookexperimental/hermit/issues/544): this change
-///   neither causes nor fixes it, and the change that does replaces them.
+///   descriptor before the read (the binding moves with the open file). The
+///   reader's slot of that number doesn't decide any of it. A file Detcore
+///   renders there (`rendered-collision`, and `inherited-directory-rendered`
+///   through a parent's directory), a placeholder for a /proc directory
+///   (`placeholder-collision`), and no descriptor at all
+///   (`no-reader-descriptor`) all meet the same named refusal, where each
+///   used to answer for the other task's file or fail with EBADF
+///   (https://github.com/facebookexperimental/hermit/issues/544);
+/// - where the other task holds no lock, the file reads as natively, its
+///   `ino:` agreeing with `stat` of b: another process's, a parent's through
+///   its `/proc/self` directory with the child's slot a file of its own or
+///   one Hermit renders, one reached through an ordinary symbolic link called
+///   `self`, and one below a descriptor link to a parent's fdinfo directory.
 ///
 /// Where the kernel itself refuses the open (a non-dumpable target), its
 /// EACCES reaches the guest as natively. The reader's own fdinfo opened
@@ -89594,12 +89598,6 @@ static PROC_FDINFO_OTHER_PROCESS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 /// its parent's `/proc/self`, or as `/proc/self/fd/D/self/fdinfo/7` where D
 /// holds `/proc`, is the reader's, bound at that open, and served byte for
 /// byte as natively.
-///
-/// The guest's five lock-free other-task cases (unlocked,
-/// inherited-directory-unlocked, inherited-directory-unlocked-rendered,
-/// symlink-named-self, descriptor-link-directory) are not run here: there the
-/// reader's descriptor answers with the wrong identity and no lock line to
-/// refuse, the same issue.
 #[test]
 fn another_process_fdinfo_lock_lines_are_refused_on_ptrace() {
     let guest = futex_c_guest(
@@ -89609,24 +89607,18 @@ fn another_process_fdinfo_lock_lines_are_refused_on_ptrace() {
     .to_str()
     .expect("guest path should be UTF-8");
     /// What ptrace answers: the read refused by this name (exit 122, nothing
-    /// of the file shown), the native transcript itself, or base's answer
-    /// for issue 544, which is not Linux's: this exact transcript and exit.
+    /// of the file shown), or the native transcript itself.
     #[derive(Clone, Copy, Debug)]
     enum Ptrace {
         Refused(&'static str),
         AsNative,
-        Issue544 { shown: &'static str, exit: i32 },
     }
     use Ptrace::*;
     const LOCK_LINES: &str = "procfs sanitize refused fdinfo: lock lines are not served";
     let child_posix = "child's fd 7: ino=INO\nchild's fd 7: POSIX WRITE owner=CHILD inode=INO\n";
     let inherited_posix =
         "inherited fdinfo: ino=INO\ninherited fdinfo: POSIX WRITE owner=PARENT inode=INO\n";
-    // Issue 544's answers: the reader's rendering (OTHER-INODE, no lock
-    // line), and the read's EBADF where the reader has no fd 7, which the
-    // guest prints.
-    let child_rendering = "child's fd 7: ino=OTHER-INODE\n";
-    let cases: [(&str, &str, Ptrace); 19] = [
+    let cases: [(&str, &str, Ptrace); 24] = [
         ("posix", child_posix, Refused(LOCK_LINES)),
         (
             "flock",
@@ -89636,32 +89628,18 @@ fn another_process_fdinfo_lock_lines_are_refused_on_ptrace() {
         // The kernel's own refusal of the open, as natively.
         ("non-dumpable", "child's fd 7: open EACCES\n", AsNative),
         // The parent's own fd 7 is a file Hermit renders, a placeholder it
-        // holds for a /proc directory, or none: as before the lock ledger,
-        // the first two answer with the parent's rendering and the third's
-        // read fails with EBADF (issue 544).
+        // holds for a /proc directory, or none. None of those answers for
+        // the child's file any more, so each meets the lock lines' named
+        // refusal (issue 544).
+        ("rendered-collision", child_posix, Refused(LOCK_LINES)),
+        ("placeholder-collision", child_posix, Refused(LOCK_LINES)),
+        ("no-reader-descriptor", child_posix, Refused(LOCK_LINES)),
+        // The same child without a lock: its file, as natively.
         (
-            "rendered-collision",
-            child_posix,
-            Issue544 {
-                shown: child_rendering,
-                exit: 0,
-            },
-        ),
-        (
-            "placeholder-collision",
-            child_posix,
-            Issue544 {
-                shown: child_rendering,
-                exit: 0,
-            },
-        ),
-        (
-            "no-reader-descriptor",
-            child_posix,
-            Issue544 {
-                shown: "child's fd 7: read EBADF\n",
-                exit: 0,
-            },
+            "unlocked",
+            "child's fd 7: ino=INO
+",
+            AsNative,
         ),
         ("inherited-posix", inherited_posix, Refused(LOCK_LINES)),
         (
@@ -89670,16 +89648,37 @@ fn another_process_fdinfo_lock_lines_are_refused_on_ptrace() {
             Refused(LOCK_LINES),
         ),
         // Through the parent's /proc/self directory descriptor, the child's
-        // fd 7 a file of its own or one Hermit renders (issue 544 for the
-        // latter, as above).
+        // fd 7 a file of its own or one Hermit renders. The rendering no
+        // longer answers for the parent's file either (issue 544).
         ("inherited-directory", inherited_posix, Refused(LOCK_LINES)),
         (
             "inherited-directory-rendered",
             inherited_posix,
-            Issue544 {
-                shown: "inherited fdinfo: ino=OTHER-INODE\n",
-                exit: 0,
-            },
+            Refused(LOCK_LINES),
+        ),
+        // Those two without the parent's lock, then a parent's fdinfo
+        // reached through links a lexical reading skips: an ordinary
+        // symbolic link called `self`, and a descriptor link to the
+        // parent's fdinfo directory. Each reads b, as natively.
+        (
+            "inherited-directory-unlocked",
+            "inherited fdinfo: ino=INO\n",
+            AsNative,
+        ),
+        (
+            "inherited-directory-unlocked-rendered",
+            "inherited fdinfo: ino=INO\n",
+            AsNative,
+        ),
+        (
+            "symlink-named-self",
+            "child's cwd/self/../../fdinfo/7: ino=INO\n",
+            AsNative,
+        ),
+        (
+            "descriptor-link-directory",
+            "child's /proc/self/fd/D/7: ino=INO\n",
+            AsNative,
         ),
         (
             "private-thread",
@@ -89794,18 +89793,6 @@ fn another_process_fdinfo_lock_lines_are_refused_on_ptrace() {
             AsNative => {
                 assert!(run.status.success(), "{case}: {}", stderr(&run));
                 assert_eq!(shown, linux, "{case}");
-            }
-            Issue544 {
-                shown: expected,
-                exit,
-            } => {
-                assert_eq!(run.status.code(), Some(exit), "{case}: {}", stderr(&run));
-                assert_eq!(shown, expected, "{case}: issue 544's answer");
-                assert!(
-                    !stderr(&run).contains("procfs sanitize refused fdinfo"),
-                    "{case}: answered, not refused: {}",
-                    stderr(&run)
-                );
             }
         }
     }
@@ -89972,7 +89959,10 @@ fn another_task_fdinfo_lock_lines_stay_refused_when_a_dup2_moves_the_directory()
 /// recording's canonical number while `stat` shows the host's, so the guest
 /// marks both OTHER-INODE: this test does not compare raw inode numbers. It
 /// pins that the lock line is served (POSIX WRITE, owner SELF), that the
-/// replay matches, and, for another process's fdinfo (`posix`), that the
+/// replay matches, and that another process's lock-free fdinfo
+/// (`unlocked`) records and replays alike too, identified from the
+/// recording rather than from the placeholder in replay's slot. For another
+/// process's locked fdinfo (`posix`) it pins that the
 /// recording refuses its lock lines by name (exit 122). Record mode has no
 /// `--allow-unsupported-syscalls` (it panics on unsupported calls), so the
 /// refusal ends the recording and leaves nothing to replay: a binding kept
@@ -90026,6 +90016,25 @@ fn own_fdinfo_lock_lines_record_and_replay_alike() {
             "{case}: the recording's bytes"
         );
     }
+    // Another process's lock-free fdinfo: the recording identifies the
+    // child's file through its descriptor link, and the replay serves that
+    // same identity from the recording. Reading the reader's slot instead
+    // gave each run its own number, which is what broke the isolation
+    // matrix's record-verify cells.
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let directory_arg = directory.path().to_str().expect("directory path is UTF-8");
+    let args = ["record", "--verify", "--", guest, directory_arg, "unlocked"];
+    let recorded = hermit(&args);
+    assert_success(&recorded, &args);
+    assert!(
+        stderr(&recorded).contains("Success: replay matched recording."),
+        "unlocked: replay must match the recording: {recorded:?}"
+    );
+    assert_eq!(
+        stdout(&recorded),
+        "child's fd 7: ino=OTHER-INODE\n",
+        "unlocked: the recording's canonical number, as above"
+    );
     // Another process's fdinfo: the recording refuses its lock lines by name,
     // and the refusal ends the recording, so no replay runs.
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
@@ -90054,6 +90063,78 @@ fn own_fdinfo_lock_lines_record_and_replay_alike() {
         "",
         "posix: nothing of the other process's file is shown"
     );
+
+    // A refused verify forwards what the guest printed before the refusal,
+    // and nothing about that output makes it a success: the status stays
+    // the policy refusal's, the refusal is named, and no comparison is
+    // claimed. Both verify paths, since each captures output its own way.
+    for (label, args) in [
+        (
+            "record",
+            vec![
+                "record",
+                "--verify",
+                &format!("--verify-json={directory_arg}/refused-record.json"),
+                "--",
+                guest,
+                directory_arg,
+                "posix-after-output",
+            ],
+        ),
+        (
+            "run",
+            vec![
+                "run",
+                "--verify",
+                &format!("--verify-json={directory_arg}/refused-run.json"),
+                "--strict",
+                "--proc=standard",
+                "--epoch=2026-01-01T00:00:00Z",
+                "--base-env=minimal",
+                "--",
+                guest,
+                directory_arg,
+                "posix-after-output",
+            ],
+        ),
+    ] {
+        let refused = hermit(&args);
+        // EXIT-CLASS: hermit (the fdinfo sanitizer's policy refusal)
+        assert_eq!(
+            refused.status.code(),
+            Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT),
+            "{label} --verify: {}",
+            stderr(&refused)
+        );
+        assert_eq!(
+            stdout(&refused),
+            "before the refusal\n",
+            "{label} --verify: the guest's own output, and nothing of the other file"
+        );
+        assert!(
+            stderr(&refused).contains("procfs sanitize refused fdinfo: lock lines are not served"),
+            "{label} --verify: refused by name: {}",
+            stderr(&refused)
+        );
+        assert!(
+            !stderr(&refused).contains("Success:"),
+            "{label} --verify: a refused verify can't be read as success: {}",
+            stderr(&refused)
+        );
+        // The report a consumer actually reads, not only the terminal.
+        let report = std::fs::read_to_string(format!("{directory_arg}/refused-{label}.json"))
+            .unwrap_or_else(|error| panic!("{label} --verify report: {error}"));
+        for expected in [
+            "\"verified\":false",
+            "\"verdict\":\"no_result\"",
+            "\"comparison\":null",
+        ] {
+            assert!(
+                report.contains(expected),
+                "{label} --verify report: {report}"
+            );
+        }
+    }
 }
 
 static PROC_ID_MAP_DIRECTORY_SWAP_GUEST: OnceLock<PathBuf> = OnceLock::new();
