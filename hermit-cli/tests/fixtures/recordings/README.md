@@ -113,7 +113,7 @@ combined chain took 0x1bb, because its open events carry a file identity
 this stream doesn't have, so replay now refuses this recording by its
 version (`a_genuine_0x1ba_recording_is_refused_by_its_version`) and it
 stays exactly as it was made. The current-version tests run on the
-0x1bd recording below instead. It was
+0x1be recording below instead. It was
 recorded from a neutral container root by `record-neutral-root.sh` in
 this directory. A recording made on a host keeps that host's mount table;
 the script runs `hermit record start` in a throwaway user, mount and pid
@@ -194,7 +194,7 @@ Only its top-level `exe` is omitted; nothing else here has been edited,
 relabeled or trimmed. The probe printed the seven FIXED lines and exited
 1, the copy exited 0, its 608 bytes of stdout match the 0x1bb
 recording's exactly, and a fresh copy's autopilot replay also exited 1
-with byte-identical output. It was the current-version fixture until 0x1bd below. All four neutral recordings are required by name in the host-environment and
+with byte-identical output. It was the current-version fixture until 0x1bd below. All four neutral recordings then were required by name in the host-environment and
 neutral-root checks.
 
 `1f300d73334a4be093482789696778f5/` is that same guest recorded again at
@@ -210,6 +210,21 @@ exactly. The 0x1bc recording above now stays as a genuine refusal
 (`a_genuine_0x1bc_recording_is_refused_by_its_version`), because a sleep its
 virtual twin completed holds no clock read for the remainder this replayer
 reads.
+
+`abeeb234c5914010924faee9a835f99c/` is that same guest recorded again at
+RECORD_VERSION 0x1be on 2026-12-23, with this recipe through the bounded
+wrapper, from master `85f6aadd9e1c` with the 0x1be change itself (binary
+sha256
+`141cf1a982dd62a8e4d72ed26014e0b290fea9cb59db20a335cfda97fa8a4511`). Only its
+top-level `exe` is omitted; nothing else here has been edited, relabeled or
+trimmed. The probe printed the seven FIXED lines and exited 1, the copy
+exited 0, and its 608 bytes of stdout match the 0x1bd recording's exactly.
+That recording now stays as a genuine refusal
+(`a_genuine_0x1bd_recording_is_refused_by_its_version`), because an open that
+confirms a fdinfo table, or a task a `self` or `thread-self` selector
+named, now records one more read, of `/proc/thread-self`.
+All five neutral recordings are required by name in the host-environment and
+neutral-root checks.
 
 When RECORD_VERSION moves, replay refuses the current recording by its
 version: record it again with the script in that change, and update its ID in

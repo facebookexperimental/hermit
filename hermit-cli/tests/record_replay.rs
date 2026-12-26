@@ -230,6 +230,24 @@ fn public_record_uses_the_completed_command_namespace_and_stdio() {
     );
     assert!(captured.contains("mounted-content\n"));
     assert_eq!(section_contents(&captured, "STDIN"), "");
+    // The selector files, in this namespace and in a nested one, where the
+    // child is pid 1 while the procfs it reaches numbers it otherwise. The
+    // guest prints relationships rather than bytes, because pids aren't
+    // virtualized; a stat bound to the wrong task, or reclassified by its
+    // link alone where the recording and the replay disagree about the
+    // binding, flips a line or diverges before this.
+    assert_eq!(
+        section_contents(&captured, "NESTED_STAT"),
+        "own stat names me: yes\n\
+         own start is set: yes\n\
+         nested child is pid 1: yes\n\
+         nested stat names me: yes\n\
+         nested stat has no parent: yes\n\
+         nested thread stat names me: yes\n\
+         nested files agree on the start: yes\n\
+         nested start is no earlier than the parent's: yes\n\
+         nested status names me: yes\n"
+    );
     assert!(!captured.contains("unmounted-content"));
     // On a line of its own, after libtest's `test <name> ... `.
     println!("\nran: {CASE}");
@@ -9163,7 +9181,7 @@ fn shared_mapping_replay_refuses_metadata_retagged_as_0x199() {
     let mut metadata: serde_json::Value =
         serde_json::from_slice(&fs::read(&metadata_path).expect("read metadata"))
             .expect("parse metadata");
-    assert_eq!(metadata["version"], 0x1bd, "RECORD_VERSION moved");
+    assert_eq!(metadata["version"], 0x1be, "RECORD_VERSION moved");
     metadata["version"] = serde_json::json!(0x199);
     // Drop the current recorder's CPU profile fields, so the era check does not fire first.
     if let Some(document) = metadata.as_object_mut() {

@@ -59,6 +59,7 @@ use crate::procfs::DeviceNodeAttribute;
 use crate::procfs::MountInfoSnapshot;
 use crate::procfs::ProcfsFile;
 use crate::procfs::ProcfsSnapshotContext;
+use crate::procfs::RecordingCaller;
 use crate::procfs::device_node_attribute;
 use crate::procfs::is_absent_cpu_entry;
 use crate::procfs::is_absent_device_attribute;
@@ -10007,9 +10008,49 @@ impl<T: RunMode> Detcore<T> {
                     let opener = self.selector_opener(guest, dirfd_selector_task).await?;
                     selector_task_opener = Some(opener);
                     let in_guest_numbers = Self::procfs_link_in_guest_numbers(guest, &link).await;
-                    let confirmed = procfs.as_ref().is_some_and(|file| {
-                        file.selector_link_confirms(in_guest_numbers.as_deref(), opener)
-                    });
+                    // A recorded link spells the recording's pid, which a
+                    // replay outside a fresh PID namespace did not draw, so
+                    // the expectation moves to the recording's numbers and
+                    // the comparison does not (`Self::recorded_caller`).
+                    let confirmed = if self.cfg.recordreplay_modes {
+                        // No usable probe answer -- none at all, or one whose
+                        // leader topology disagrees -- refuses the open by
+                        // name, in both runs alike, exactly as no descriptor
+                        // link does above: demoting the file to
+                        // its link alone would drop the bound opener quietly,
+                        // where the same missing fact beside it stops the run.
+                        let Some(recording) = self.recorded_caller(guest).await? else {
+                            guest.thread_state().remove_fd(fd);
+                            let _ = self
+                                .record_or_replay(guest, syscalls::Close::new().with_fd(fd))
+                                .await;
+                            resource_release_all(guest).await;
+                            let reason = format!(
+                                "Detcore cannot confirm that the open of {} returned the file \
+                                 its `self` or `thread-self` names: /proc/thread-self did not \
+                                 answer with the calling task, so the recorded link has no \
+                                 numbers to be read in",
+                                procfs_spelling.display()
+                            );
+                            return Err(Self::scratch_failure(
+                                guest,
+                                reverie::syscalls::Sysno::openat,
+                                reason,
+                            )
+                            .await);
+                        };
+                        procfs.as_ref().is_some_and(|file| {
+                            file.selector_link_confirms_in_recording_numbers(
+                                in_guest_numbers.as_deref(),
+                                opener,
+                                &recording,
+                            )
+                        })
+                    } else {
+                        procfs.as_ref().is_some_and(|file| {
+                            file.selector_link_confirms(in_guest_numbers.as_deref(), opener)
+                        })
+                    };
                     if !confirmed {
                         procfs = if crate::procfs::SelectorTask::governing(&link).is_some() {
                             None
@@ -10257,7 +10298,17 @@ impl<T: RunMode> Detcore<T> {
                     // recording read for this open, above: replay's slot may
                     // hold a stand-in eventfd, whose live link names no
                     // fdinfo, so a live read would unbind there what the
-                    // recording served.
+                    // recording served. That link spells the recording's
+                    // pid, though, and the binding carries this run's, so
+                    // comparing them as they stand unbinds in replay just
+                    // the same wherever Hermit did not give the guest a fresh
+                    // PID namespace, as a library recording does not. The
+                    // expectation therefore moves to the recording's numbers
+                    // (`Self::recorded_caller`) and the comparison does not.
+                    // The probe runs only where a link was read, below the
+                    // same `/proc/thread-self`, so a root with no procfs, a
+                    // descriptor kept across a `chroot`, or an inherited
+                    // directory unbinds here exactly as it did before.
                     if procfs
                         .as_ref()
                         .is_some_and(|file| file.fdinfo_table().is_some())
@@ -10267,10 +10318,27 @@ impl<T: RunMode> Detcore<T> {
                         } else {
                             Self::descriptor_kernel_link(guest, fd).await
                         };
-                        procfs
-                            .as_mut()
-                            .expect("a classified procfs file disappeared")
-                            .confirm_fdinfo_table(opened.as_deref());
+                        if self.cfg.recordreplay_modes {
+                            let expected = match &opened {
+                                Some(_) => {
+                                    let table =
+                                        procfs.as_ref().and_then(|file| file.fdinfo_table());
+                                    self.recorded_caller(guest).await?.and_then(|recording| {
+                                        table.and_then(|table| recording.fdinfo_table(table))
+                                    })
+                                }
+                                None => None,
+                            };
+                            procfs
+                                .as_mut()
+                                .expect("a classified procfs file disappeared")
+                                .confirm_fdinfo_table_against(opened.as_deref(), expected);
+                        } else {
+                            procfs
+                                .as_mut()
+                                .expect("a classified procfs file disappeared")
+                                .confirm_fdinfo_table(opened.as_deref());
+                        }
                     }
                 }
                 // A process's `uid_map` or `gid_map` shows the map for the
@@ -12359,11 +12427,68 @@ impl<T: RunMode> Detcore<T> {
         guest: &mut G,
         fd: RawFd,
     ) -> Result<Option<Vec<u8>>, Errno> {
+        self.recorded_procfs_link(guest, format!("/proc/thread-self/fd/{fd}").as_bytes())
+            .await
+    }
+
+    /// The caller in this run's numbers and the recording's, by reading
+    /// `/proc/thread-self` through the recording: recording reads the
+    /// kernel's link, which spells `<pid>/task/<tid>`, and replay gets the
+    /// recording's bytes back where the recorded descriptor link it is
+    /// about to check also came from. Both runs decide from those bytes
+    /// alone, because they're in the numbers the link uses: the procfs
+    /// mount numbers a nested PID namespace's child by Detcore's identity
+    /// on ptrace, where an injected `getpid` answers 1, so checking the
+    /// probe against a live call would refuse that child's own `stat` in
+    /// recording and confirm it in replay. `None` where the probe did not
+    /// answer with that shape, as a directory-shaped `thread-self` in a
+    /// caller-built root answers EINVAL, and `None` likewise where the
+    /// answer's leader topology disagrees with the caller's
+    /// (`RecordingCaller::new`). The open treats either as no expectation
+    /// at all, in both runs alike, since the bytes or the errno were
+    /// recorded. A scratch failure recorded nothing, so it ends the run by
+    /// name instead, as `Self::received_descriptor_fstat` does.
+    ///
+    /// The answer needn't be this task's identity in Detcore's numbers,
+    /// and recording doesn't refuse it where it isn't. An ordinary library
+    /// recording can run in a PID namespace over an inherited outer `/proc`,
+    /// where the probe and the descriptor link both spell the outer
+    /// namespace's numbers and the translation confirms them cleanly; a
+    /// guest that chrooted into a crafted root can spell the probe however
+    /// it likes, including to match its own numbers, as the descriptor link
+    /// beside it always has. Both runs therefore run the same parse and
+    /// translation on the same recorded bytes, with leader topology as the
+    /// one check (`RecordingCaller::new`).
+    async fn recorded_caller<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+    ) -> Result<Option<RecordingCaller>, Error> {
+        let bytes = match self.recorded_procfs_link(guest, b"/proc/thread-self").await {
+            Ok(bytes) => bytes,
+            Err(errno) => {
+                return Err(Error::Tool(anyhow::anyhow!(
+                    "cannot confirm a procfs open under record and replay: no buffer for the /proc/thread-self link ({errno})"
+                )));
+            }
+        };
+        let caller = (
+            self.own_detpid(guest).as_raw(),
+            guest.thread_state().dettid.as_raw(),
+        );
+        let recorded = bytes.and_then(|bytes| RecordingCaller::parse_thread_self(&bytes));
+        Ok(recorded.and_then(|recorded| RecordingCaller::new(caller, recorded)))
+    }
+
+    /// The bytes of a short `/proc` link through the recording, placed as
+    /// [`Self::recorded_descriptor_link`] describes.
+    async fn recorded_procfs_link<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        name: &[u8],
+    ) -> Result<Option<Vec<u8>>, Errno> {
         const LINK_CAPACITY: usize = 32;
         const TARGET_CAPACITY: usize = 256;
-        let link_name = rendered_procfs::c_string::<LINK_CAPACITY>(
-            format!("/proc/thread-self/fd/{fd}").as_bytes(),
-        );
+        let link_name = rendered_procfs::c_string::<LINK_CAPACITY>(name);
         let mut stack = guest.stack().await;
         let link = stack.push(link_name);
         let target = stack.reserve::<[u8; TARGET_CAPACITY]>();
@@ -12377,9 +12502,8 @@ impl<T: RunMode> Detcore<T> {
             }
             Err(_) => {
                 info!(
-                    "Guest stack scratch cannot hold the link of fd {}; using a transient page \
-                     instead.",
-                    fd
+                    "Guest stack scratch cannot hold a procfs link; using a transient page \
+                     instead."
                 );
                 let len = LINK_CAPACITY + TARGET_CAPACITY;
                 let mapped = guest

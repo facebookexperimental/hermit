@@ -3858,6 +3858,33 @@ impl ProcfsFile {
         opened: Option<&Path>,
         selector: OpenerTask,
     ) -> bool {
+        self.selector_link_confirms_against(opened, selector, |process, thread| {
+            Some((process, thread))
+        })
+    }
+
+    /// [`Self::selector_link_confirms`] where the link came from a
+    /// recording, whose kernel numbered the caller otherwise than this run
+    /// does: the task the selector named is put in the recording's numbers
+    /// ([`RecordingCaller`]) before the comparison, and the comparison
+    /// itself does not move.
+    pub(crate) fn selector_link_confirms_in_recording_numbers(
+        &self,
+        opened: Option<&Path>,
+        selector: OpenerTask,
+        recording: &RecordingCaller,
+    ) -> bool {
+        self.selector_link_confirms_against(opened, selector, |process, thread| {
+            recording.task(process, thread)
+        })
+    }
+
+    fn selector_link_confirms_against(
+        &self,
+        opened: Option<&Path>,
+        selector: OpenerTask,
+        expected: impl FnOnce(i32, Option<i32>) -> Option<(i32, Option<i32>)>,
+    ) -> bool {
         let (filename, thread) = match self.kind {
             ProcfsKind::Stat => ("stat", None),
             ProcfsKind::TimerSlack(None) => ("timerslack_ns", None),
@@ -3865,10 +3892,10 @@ impl ProcfsFile {
             ProcfsKind::ThreadStatus => ("status", Some(selector.thread.as_raw())),
             _ => return false,
         };
-        let expected = BoundTask {
-            process: selector.process.as_raw(),
-            thread,
+        let Some((process, thread)) = expected(selector.process.as_raw(), thread) else {
+            return false;
         };
+        let expected = BoundTask { process, thread };
         opened
             .and_then(normalize_observed_path)
             .and_then(|link| ProcfsTask::parse(link.to_str()?, filename)?.bound())
@@ -4735,6 +4762,21 @@ impl ProcfsFile {
     /// or none, unbinds: the read's lock lines are then refused by name
     /// (`sanitize_fdinfo_checked`).
     pub(crate) fn confirm_fdinfo_table(&mut self, opened: Option<&Path>) {
+        self.confirm_fdinfo_table_against(opened, self.fdinfo_table);
+    }
+
+    /// [`Self::confirm_fdinfo_table`] where the binding is expected in
+    /// other numbers than this run's, as a recorded link needs
+    /// ([`RecordingCaller`]), or where no expectation could be had at all:
+    /// `expected` of `None` confirms nothing, so a bound table is unbound
+    /// in recording and replay alike rather than compared against numbers
+    /// the link was never written in. The binding kept stays in this run's
+    /// numbers.
+    pub(crate) fn confirm_fdinfo_table_against(
+        &mut self,
+        opened: Option<&Path>,
+        expected: Option<FdinfoTable>,
+    ) {
         let opened = opened.and_then(Path::to_str);
         let named = opened
             .and_then(parse_fdinfo_owner)
@@ -4756,7 +4798,9 @@ impl ProcfsFile {
                 | FdinfoOwner::Thread { process: None, .. } => None,
             });
         let same_descriptor = opened.and_then(parse_fdinfo_target) == self.target_fd;
-        if self.fdinfo_table.is_some() && (named != self.fdinfo_table || !same_descriptor) {
+        if self.fdinfo_table.is_some()
+            && (expected.is_none() || named != expected || !same_descriptor)
+        {
             self.fdinfo_table = None;
         }
     }
@@ -4866,6 +4910,86 @@ pub(crate) fn is_process_mem_path(path: &Path) -> bool {
     normalize_observed_path(path)
         .and_then(|path| path.to_str().map(|text| is_process_file_path(text, "mem")))
         .unwrap_or(false)
+}
+
+/// The caller of an open in two numberings: this run's, which is what
+/// bindings hold, and the recording's, which is what a recorded descriptor
+/// link spells.
+///
+/// Ptrace does not virtualize pids, so a binding taken at an open carries
+/// the host pid of the run that took it, while the link the recording read
+/// for the same open carries the recording's pid. The CLI container gives
+/// every run a fresh PID namespace with the same baseline and never shows
+/// the difference; a library recording, whose guests draw pids from the
+/// caller's namespace, does. Comparing the two by number unbinds in replay
+/// a table recording served, so Detcore reads `/proc/thread-self` through
+/// the recording (`Detcore::recorded_caller`) and puts the expectation in
+/// the recording's numbers here.
+///
+/// Only the tasks the probe names move: the caller's process, the caller's
+/// thread, and the leader's thread, since a leader's tid is its pid. A task
+/// it doesn't name gets no expectation at all, in recording as much as in
+/// replay, because an expectation built from two runs' numbers can equal a
+/// real task of the recording where the numbers cross: a sibling whose
+/// replay tid is the recording caller's pid would otherwise be expected as
+/// the recording's leader, which is exactly what a directory swap puts in
+/// front of the check. A sibling thread's table, opened by a thread that
+/// isn't that sibling, therefore stays unconfirmed in both runs, and its
+/// lock lines are refused by name rather than served in one run and
+/// diverged on in the other (minibeads dh-8b4hxd).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RecordingCaller {
+    caller: (i32, i32),
+    recorded: (i32, i32),
+}
+
+impl RecordingCaller {
+    /// `None` where leader topology disagrees, which Linux procfs holds
+    /// across every PID namespace: a crafted probe that makes a thread its
+    /// own leader, or the reverse, would otherwise let two tasks share an
+    /// expectation. Both runs read it from the same recorded bytes.
+    pub(crate) fn new(caller: (i32, i32), recorded: (i32, i32)) -> Option<Self> {
+        ((recorded.0 == recorded.1) == (caller.0 == caller.1)).then_some(Self { caller, recorded })
+    }
+
+    /// The numbers a `/proc/thread-self` link spells, `<pid>/task/<tid>`,
+    /// where it spells that and nothing else.
+    pub(crate) fn parse_thread_self(link: &[u8]) -> Option<(i32, i32)> {
+        fn canonical(text: &str) -> Option<i32> {
+            (!text.is_empty()
+                && !text.starts_with('0')
+                && text.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| text.parse().ok())
+            .flatten()
+        }
+        let mut parts = std::str::from_utf8(link).ok()?.split('/');
+        let pid = canonical(parts.next()?)?;
+        if parts.next()? != "task" {
+            return None;
+        }
+        let tid = canonical(parts.next()?)?;
+        parts.next().is_none().then_some((pid, tid))
+    }
+
+    fn task(&self, process: i32, thread: Option<i32>) -> Option<(i32, Option<i32>)> {
+        if process != self.caller.0 {
+            return None;
+        }
+        let thread = match thread {
+            None => None,
+            Some(thread) if thread == self.caller.1 => Some(self.recorded.1),
+            Some(thread) if thread == self.caller.0 => Some(self.recorded.0),
+            Some(_) => return None,
+        };
+        Some((self.recorded.0, thread))
+    }
+
+    /// A bound fdinfo table in the recording's numbers, where the probe
+    /// names its task at all.
+    pub(crate) fn fdinfo_table(&self, table: FdinfoTable) -> Option<FdinfoTable> {
+        self.task(table.process, table.thread)
+            .map(|(process, thread)| FdinfoTable { process, thread })
+    }
 }
 
 /// Whose descriptor table a `/proc/.../fdinfo/<fd>` path names, as its
@@ -13254,6 +13378,291 @@ THPeligible:    0\n"
         file.bind_fdinfo_table(None);
         file.confirm_fdinfo_table(Some(Path::new("/proc/5/fdinfo/7")));
         assert_eq!(file.fdinfo_table(), None);
+    }
+
+    /// A recorded link spells the recording's pid, so a replay that drew
+    /// another pid confirms its own table only with the expectation put in
+    /// the recording's numbers ([`RecordingCaller`]): the caller is pid 10
+    /// here, thread 11, and was pid 7, thread 8, when the recording was
+    /// made. Only that case moves. Another task's recorded link, as after a
+    /// `dup2` over the directory descriptor, another descriptor, a
+    /// selector, no link, and no expectation at all, as where the probe did
+    /// not answer, still unbind, and a sibling thread's table gets no
+    /// expectation, since no recording numbers here name the sibling.
+    /// The selector check for `stat` and its kin takes the same
+    /// translation and refuses the same shapes.
+    #[test]
+    fn a_recorded_link_confirms_in_the_recordings_numbers_and_refuses_the_rest() {
+        assert_eq!(
+            RecordingCaller::parse_thread_self(b"7/task/8"),
+            Some((7, 8))
+        );
+        for other in [
+            &b"7"[..],
+            b"self/task/8",
+            b"7/task/8/fd",
+            b"0/task/8",
+            b"/proc/7/task/8",
+            b"7\xff/task/8",
+            b"+7/task/8",
+            b"007/task/8",
+            b"7/task/08",
+        ] {
+            assert_eq!(RecordingCaller::parse_thread_self(other), None, "{other:?}");
+        }
+        let recording = RecordingCaller::new((10, 11), (7, 8)).unwrap();
+        let process = FdinfoTable {
+            process: 10,
+            thread: None,
+        };
+        let thread = FdinfoTable {
+            process: 10,
+            thread: Some(11),
+        };
+        for (spelling, opener, link, kept) in [
+            (
+                "/proc/self/fdinfo/7",
+                (10, 11),
+                Some("/proc/7/fdinfo/7"),
+                Some(process),
+            ),
+            (
+                "/proc/thread-self/fdinfo/7",
+                (10, 11),
+                Some("/proc/7/task/8/fdinfo/7"),
+                Some(thread),
+            ),
+            // The leader's table, opened by a thread of the process.
+            (
+                "/proc/self/task/10/fdinfo/7",
+                (10, 11),
+                Some("/proc/7/task/7/fdinfo/7"),
+                Some(FdinfoTable {
+                    process: 10,
+                    thread: Some(10),
+                }),
+            ),
+            // Another task of the recording, another descriptor, a
+            // selector, and no link.
+            (
+                "/proc/self/fdinfo/7",
+                (10, 11),
+                Some("/proc/6/fdinfo/7"),
+                None,
+            ),
+            (
+                "/proc/self/fdinfo/7",
+                (10, 11),
+                Some("/proc/7/fdinfo/8"),
+                None,
+            ),
+            (
+                "/proc/self/fdinfo/7",
+                (10, 11),
+                Some("/proc/self/fdinfo/7"),
+                None,
+            ),
+            ("/proc/self/fdinfo/7", (10, 11), None, None),
+            // This run's own numbers name nobody of the recording here.
+            (
+                "/proc/self/fdinfo/7",
+                (10, 11),
+                Some("/proc/10/fdinfo/7"),
+                None,
+            ),
+            // A sibling thread's table does not move.
+            (
+                "/proc/self/task/12/fdinfo/7",
+                (10, 11),
+                Some("/proc/7/task/9/fdinfo/7"),
+                None,
+            ),
+        ] {
+            let mut file = ProcfsFile::from_path(Path::new(spelling)).unwrap();
+            file.bind_fdinfo_table(Some(opener));
+            let expected = file
+                .fdinfo_table()
+                .and_then(|table| recording.fdinfo_table(table));
+            file.confirm_fdinfo_table_against(link.map(Path::new), expected);
+            assert_eq!(file.fdinfo_table(), kept, "{spelling} opened as {link:?}");
+        }
+        // No expectation, as where the probe did not answer, unbinds even
+        // the recording's own link, in both runs alike.
+        let mut file = ProcfsFile::from_path(Path::new("/proc/self/fdinfo/7")).unwrap();
+        file.bind_fdinfo_table(Some((10, 11)));
+        file.confirm_fdinfo_table_against(Some(Path::new("/proc/7/fdinfo/7")), None);
+        assert_eq!(file.fdinfo_table(), None);
+
+        let opener = OpenerTask {
+            process: DetTid::from_raw(10),
+            thread: DetTid::from_raw(11),
+            pid: 10,
+            tid: 11,
+            ppid: 1,
+        };
+        let confirms = |spelling: &str, link: Option<&str>| {
+            ProcfsFile::from_path(Path::new(spelling))
+                .unwrap()
+                .selector_link_confirms_in_recording_numbers(
+                    link.map(Path::new),
+                    opener,
+                    &recording,
+                )
+        };
+        for (spelling, link) in [
+            ("/proc/self/stat", "/proc/7/stat"),
+            ("/proc/self/timerslack_ns", "/proc/7/timerslack_ns"),
+            ("/proc/thread-self/stat", "/proc/7/task/8/stat"),
+            ("/proc/thread-self/status", "/proc/7/task/8/status"),
+        ] {
+            assert!(confirms(spelling, Some(link)), "{spelling} by {link}");
+            assert!(!confirms(spelling, None), "no link confirms {spelling}");
+        }
+        for (spelling, link) in [
+            ("/proc/self/stat", "/proc/6/stat"),
+            ("/proc/self/stat", "/proc/10/stat"),
+            ("/proc/self/stat", "/proc/self/stat"),
+            ("/proc/self/stat", "/proc/7/status"),
+            ("/proc/self/stat", "/proc/7/task/7/stat"),
+            ("/proc/thread-self/stat", "/proc/7/stat"),
+            ("/proc/thread-self/stat", "/proc/6/task/8/stat"),
+            ("/proc/thread-self/stat", "/proc/7/task/9/stat"),
+            ("/proc/thread-self/stat", "/proc/thread-self/stat"),
+        ] {
+            assert!(!confirms(spelling, Some(link)), "{spelling} by {link}");
+        }
+    }
+
+    /// The same check where the two runs' numbers cross, which is where a
+    /// translation that moved only the process named a real task of the
+    /// recording. The caller is pid 10, thread 11 here and was pid 12,
+    /// thread 13 when the recording was made, so this run's sibling thread
+    /// 12 carries the recording caller's pid and its thread 13 the recorded
+    /// caller's tid. A sibling's table confirms against neither the
+    /// recording's leader nor its caller, whatever a directory swap put in
+    /// front of it, and the same holds in recording, where the caller and
+    /// the recording agree and the sibling still isn't named. Another
+    /// process that drew the recording caller's pid gets no expectation
+    /// either, and neither does a selector directory a sibling opened.
+    #[test]
+    fn a_task_the_probe_does_not_name_confirms_nothing_where_the_numbers_cross() {
+        // Neon's spellings too: a sibling at the recorded caller's tid or
+        // pid, and another process at its pid.
+        {
+            let recording = RecordingCaller::new((10, 11), (7, 8)).unwrap();
+            for table in [
+                FdinfoTable {
+                    process: 10,
+                    thread: Some(8),
+                },
+                FdinfoTable {
+                    process: 10,
+                    thread: Some(7),
+                },
+                FdinfoTable {
+                    process: 7,
+                    thread: None,
+                },
+            ] {
+                assert_eq!(recording.fdinfo_table(table), None, "{table:?}");
+            }
+        }
+        // An inherited outer /proc: Detcore numbers the caller 7, the mount
+        // spells 48123, and both a descriptor link and a selector link in
+        // the mount's numbers confirm cleanly, while another outer task's
+        // link doesn't. Topology that disagrees gets nothing, in either
+        // direction.
+        let outer = RecordingCaller::new((7, 7), (48123, 48123)).unwrap();
+        let mut file = ProcfsFile::from_path(Path::new("/proc/self/fdinfo/7")).unwrap();
+        file.bind_fdinfo_table(Some((7, 7)));
+        let expected = file
+            .fdinfo_table()
+            .and_then(|table| outer.fdinfo_table(table));
+        file.confirm_fdinfo_table_against(Some(Path::new("/proc/48123/fdinfo/7")), expected);
+        assert_eq!(
+            file.fdinfo_table(),
+            Some(FdinfoTable {
+                process: 7,
+                thread: None
+            })
+        );
+        let outer_opener = OpenerTask {
+            process: DetTid::from_raw(7),
+            thread: DetTid::from_raw(7),
+            pid: 7,
+            tid: 7,
+            ppid: 1,
+        };
+        assert!(
+            ProcfsFile::from_path(Path::new("/proc/self/stat"))
+                .unwrap()
+                .selector_link_confirms_in_recording_numbers(
+                    Some(Path::new("/proc/48123/stat")),
+                    outer_opener,
+                    &outer,
+                )
+        );
+        assert!(
+            !ProcfsFile::from_path(Path::new("/proc/self/stat"))
+                .unwrap()
+                .selector_link_confirms_in_recording_numbers(
+                    Some(Path::new("/proc/48124/stat")),
+                    outer_opener,
+                    &outer,
+                )
+        );
+        assert_eq!(RecordingCaller::new((10, 11), (7, 7)), None);
+        assert_eq!(RecordingCaller::new((7, 7), (10, 11)), None);
+        for (caller, recorded) in [((10, 11), (12, 13)), ((12, 13), (12, 13))] {
+            let recording = RecordingCaller::new(caller, recorded).unwrap();
+            let unbound = |spelling: &str, link: &str| {
+                let mut file = ProcfsFile::from_path(Path::new(spelling)).unwrap();
+                file.bind_fdinfo_table(Some(caller));
+                let expected = file
+                    .fdinfo_table()
+                    .and_then(|table| recording.fdinfo_table(table));
+                file.confirm_fdinfo_table_against(Some(Path::new(link)), expected);
+                file.fdinfo_table()
+            };
+            // This run's sibling 12 and 13, against the recording's leader
+            // and caller; another process at the recording caller's pid.
+            if caller.0 == 12 {
+                // In recording the sibling is 14, and it still isn't named.
+                assert_eq!(
+                    unbound("/proc/self/task/14/fdinfo/7", "/proc/12/task/14/fdinfo/7"),
+                    None
+                );
+            } else {
+                assert_eq!(
+                    unbound("/proc/self/task/12/fdinfo/7", "/proc/12/task/12/fdinfo/7"),
+                    None
+                );
+                assert_eq!(
+                    unbound("/proc/self/task/13/fdinfo/7", "/proc/12/task/13/fdinfo/7"),
+                    None
+                );
+            }
+            if caller.0 != 12 {
+                assert_eq!(unbound("/proc/12/fdinfo/7", "/proc/12/fdinfo/7"), None);
+            }
+            let sibling = OpenerTask {
+                process: DetTid::from_raw(caller.0),
+                thread: DetTid::from_raw(if caller.0 == 12 { 14 } else { 12 }),
+                pid: caller.0,
+                tid: if caller.0 == 12 { 14 } else { 12 },
+                ppid: 1,
+            };
+            assert!(
+                !ProcfsFile::from_path(Path::new("/proc/thread-self/stat"))
+                    .unwrap()
+                    .selector_link_confirms_in_recording_numbers(
+                        Some(Path::new("/proc/12/task/12/stat")),
+                        sibling,
+                        &recording,
+                    ),
+                "a sibling's directory confirms nothing"
+            );
+        }
     }
 
     #[test]

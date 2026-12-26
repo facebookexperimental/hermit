@@ -1182,7 +1182,18 @@ impl RecordVersion {
 // takes the recorded read that tells a past deadline from a signal
 // that beat it. The exact-match gate refuses the older recording by
 // its version instead.
-pub(crate) const RECORD_VERSION: RecordVersion = RecordVersion(0x1bd);
+// 0x1bd -> 0x1be: an open that confirms a fdinfo table, or a task a
+// `self` or `thread-self` selector named, against the descriptor's
+// recorded link now also reads `/proc/thread-self` through the
+// recording, so the expectation can be put in the recording's numbers
+// (`Detcore::recorded_caller`). Ptrace does not virtualize pids, and a
+// library recording's replay draws another pid from the caller's
+// namespace than the recording did, so comparing the recorded link
+// against this run's binding unbound in replay what recording served.
+// A 0x1bd stream holds no such read, and this replayer would consume
+// the next thread event for it and desynchronize. The exact-match gate
+// refuses the older recording by its version instead.
+pub(crate) const RECORD_VERSION: RecordVersion = RecordVersion(0x1be);
 
 /// The last recording version whose `x86-64-v2` (named or absent)
 /// means the pre-psABI legacy table.
@@ -1211,7 +1222,7 @@ pub(crate) const LAST_PRE_PSABI_RECORD_VERSION: RecordVersion = RecordVersion(0x
 /// the version exists to prevent.
 ///
 /// RAISE THIS IN THE SAME COMMIT THAT RAISES RECORD_VERSION.
-const HIGHEST_SHIPPED_RECORD_VERSION: u32 = 0x1bd;
+const HIGHEST_SHIPPED_RECORD_VERSION: u32 = 0x1be;
 
 const _: () = assert!(
     RECORD_VERSION.0 >= HIGHEST_SHIPPED_RECORD_VERSION,
@@ -2007,6 +2018,16 @@ mod tests {
         // event for that read. The gate refuses it by its version, as the
         // held-sleep-signal epoch above does.
         assert!(!RECORD_VERSION.compatible_with(&RecordVersion(0x1bc)));
+        assert!(RECORD_VERSION.compatible_with(&RECORD_VERSION));
+    }
+
+    #[test]
+    fn pre_recorded_caller_recordings_are_refused_by_the_version_gate() {
+        // A 0x1bd recording whose guest opened its own fdinfo, or a file
+        // its `self` selector named, holds no read of `/proc/thread-self`
+        // beside the descriptor link that open confirmed against: this
+        // replayer would consume the next thread event for that read.
+        assert!(!RECORD_VERSION.compatible_with(&RecordVersion(0x1bd)));
         assert!(RECORD_VERSION.compatible_with(&RECORD_VERSION));
     }
 
