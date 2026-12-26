@@ -7647,10 +7647,15 @@ impl InheritedTerminalRun {
 /// inside the guest's poll.
 #[derive(Debug, PartialEq, Eq)]
 enum PollState {
-    /// In its `poll(NULL, 0, INHERITED_POLL_MS)`: a poll of no descriptors,
-    /// the only one these guest modes make. Hermit waits it out with
+    /// In its poll of the controlling terminal for `INHERITED_POLL_MS`: one
+    /// descriptor at a real array, the only poll these guest modes make, and
+    /// the harness reads it only after the guest's READY line, from the exact
+    /// process its exec record named. Hermit waits the call out with
     /// nonblocking polls of the same call, so the call's number and its two
-    /// descriptor arguments are the guest's own while it waits.
+    /// descriptor arguments are the guest's own while it waits. A poll of no
+    /// descriptors would be the wrong wait here, because nothing a host can
+    /// change is in it and a lone guest's scheduler jumps virtual time
+    /// straight to its deadline.
     InPoll,
     /// Running, or stopped outside a system call: no answer yet.
     Undecided,
@@ -7700,7 +7705,9 @@ fn guest_poll_state(pid: libc::pid_t) -> PollState {
     let (descriptors, count) = (hex(fields.next()), hex(fields.next()));
     match number.parse::<libc::c_long>() {
         Ok(call)
-            if GUEST_POLL_CALLS.contains(&call) && descriptors == Some(0) && count == Some(0) =>
+            if GUEST_POLL_CALLS.contains(&call)
+                && descriptors.is_some_and(|descriptors| descriptors != 0)
+                && count == Some(1) =>
         {
             PollState::InPoll
         }
@@ -8172,12 +8179,12 @@ fn resize_foreground_terminal(master: &fs::File, pid: libc::pid_t) -> Option<Str
 /// controlling terminal (the guest's `poll hupinherit` mode). A shell leads a
 /// new session whose controlling terminal is a pseudoterminal and starts
 /// Hermit, which the guest inherits the session and the terminal from; the
-/// guest neither opens the terminal nor issues TIOCSCTTY, and none of its
-/// standard descriptors is a terminal. The guest catches SIGHUP and polls no
-/// descriptors for 10 s; once this process sees it waiting in that poll, it
-/// sends it SIGHUP, and it must then see the guest still in the poll, so the
-/// signal came while the poll waited (`guest_poll_state`). Natively the poll
-/// returns EINTR then. Under Hermit that instant is
+/// guest doesn't open the slave to gain the terminal or issue TIOCSCTTY,
+/// and none of its standard descriptors is a terminal. It catches SIGHUP
+/// and polls that terminal for 10 s; once this process sees it waiting in
+/// that poll, it sends it SIGHUP, and it must then see the guest still in
+/// the poll, so the signal came while the poll waited (`guest_poll_state`).
+/// Natively the poll returns EINTR then. Under Hermit that instant is
 /// set by the host, and no traced call gives Detcore a turn in which to record
 /// it, so Hermit records SIGHUP and SIGCONT as host-timed for the whole
 /// container before the guest's first instruction whenever the launch may pass
@@ -8218,7 +8225,7 @@ fn ptrace_an_inherited_terminal_keeps_a_poll_to_its_deadline_through_sighup_in_a
 
 /// A resize of an inherited controlling terminal while the guest polls (the
 /// guest's `poll winchinherit` mode), with the terminal set up as in the
-/// SIGHUP cells above. The guest catches SIGWINCH and polls no descriptors for
+/// SIGHUP cells above. The guest catches SIGWINCH and polls that terminal for
 /// 10 s; once this process sees it waiting in that poll, it checks that the
 /// guest's process group is the terminal's foreground process group and sets
 /// a new window size on the terminal's master, and Linux sends SIGWINCH to

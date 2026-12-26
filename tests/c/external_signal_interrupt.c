@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
  */
@@ -1007,12 +1008,13 @@ static int hangup_main(const char *call, int by_ioctl, const char *role) {
 /* The `poll hupinherit` and `poll winchinherit` modes. Hermit starts this
  * guest in a session that already has a controlling terminal: the test
  * harness makes a pseudoterminal's slave the controlling terminal of a new
- * session before it starts Hermit, so the guest neither opens the terminal nor
- * issues TIOCSCTTY, and none of its standard descriptors is a terminal. The
- * guest catches `signal` (SIGHUP for `hupinherit`, SIGWINCH for
+ * session before it starts Hermit, so the guest doesn't open the slave to
+ * gain the terminal or issue TIOCSCTTY, and none of its standard descriptors
+ * is a terminal. The guest catches `signal` (SIGHUP for `hupinherit`,
+ * SIGWINCH for
  * `winchinherit`), prints `CTTY 1` when it can open /dev/tty (Linux opens it
  * only for a process with a controlling terminal; O_NOCTTY keeps the open from
- * acquiring one) and `CTTY 0` otherwise, prints READY and polls no descriptors
+ * acquiring one) and `CTTY 0` otherwise, prints READY and polls that terminal
  * for INHERITED_POLL_MS. The harness then, from outside the container, sends
  * this guest SIGHUP, as a terminal hangup would at a moment the host chooses,
  * or sets a new window size on the terminal's master, as a user's resize
@@ -1020,9 +1022,16 @@ static int hangup_main(const char *call, int by_ioctl, const char *role) {
  * which holds this guest. On Linux the poll returns EINTR at that instant;
  * under Hermit that instant is the host's. So the poll must keep its deadline:
  * it returns 0 after its full timeout and the handler runs once afterwards.
- * The timeout is long because Hermit's virtual clock can run several times
- * faster than the host's, and the signal must arrive while the poll still
- * waits. Prints `RESULT call=poll role=<mode>` and the fields of the
+ * The descriptor is what gives the signal a moment to arrive in. A poll of
+ * no descriptors waits on nothing a host can change, so a lone guest's
+ * scheduler jumps virtual time straight to its deadline, and ten virtual
+ * seconds span well under a host millisecond; a terminal the guest opened by
+ * name stays host-changeable, so Hermit probes it at scheduler turns
+ * instead. Nobody writes to the terminal, so it never becomes ready, and a
+ * return of 0 still says no descriptor was ready. The
+ * timeout is long because Hermit's virtual clock can run several times faster
+ * than the host's, and the signal must arrive while the poll still waits.
+ * Prints `RESULT call=poll role=<mode>` and the fields of the
  * parent-death modes. */
 #define INHERITED_POLL_MS 10000
 static int inherited_terminal_main(const char *call, int signal, const char *role) {
@@ -1030,12 +1039,12 @@ static int inherited_terminal_main(const char *call, int signal, const char *rol
   set_handler(signal, on_pdeath);
   int tty = open("/dev/tty", O_RDONLY | O_NOCTTY | O_CLOEXEC);
   say(tty >= 0 ? "CTTY 1\n" : "CTTY 0\n");
-  if (tty >= 0) close(tty);
   say("READY\n");
   struct timespec start, end;
   clock_gettime(CLOCK_MONOTONIC, &start);
   errno = 0;
-  int ret = poll(NULL, 0, INHERITED_POLL_MS);
+  struct pollfd pfd = {.fd = tty, .events = POLLIN};
+  int ret = poll(tty >= 0 ? &pfd : NULL, tty >= 0 ? 1 : 0, INHERITED_POLL_MS);
   int err = errno;
   clock_gettime(CLOCK_MONOTONIC, &end);
   for (int naps = 0; pdeath_handled == 0 && naps < PDEATH_HANDLER_NAPS; naps++) sleep_ms(1);
