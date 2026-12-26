@@ -1,0 +1,2 @@
+- The compatibility pressure test's `--pinned-root` batch runs accept `--results` under the checkout you launched them from, including the default `ignored/compat-envelope/...` directory. A batch still executes in its generated checkout, and the retained results now cross into the pinned root at `/results`, so requalification and cell censuses no longer need to guess the generated checkout's name.
+  - Results outside the launching checkout still refuse by name, and a pinned command is never emitted unwrapped.

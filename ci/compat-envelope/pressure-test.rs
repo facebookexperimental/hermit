@@ -3839,6 +3839,11 @@ struct RunMetadata {
     /// plain-rename publication exemption; a marked run is held strict.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     durable_publication: bool,
+    /// True for runs planned after pinned results crossed at `/results`.
+    /// A retained pinned run without it keeps the vintage wrapper form; a
+    /// marked run is held to the current form and forwarded results.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pinned_results_mount: bool,
     #[serde(default)]
     run_id: String,
     hermit_sha: String,
@@ -4859,7 +4864,7 @@ fn run() -> Result<(), String> {
                 let reruns = final_status_missing_repetitions(&results, retained)?;
                 archive_resume_attempt(&results, &reruns)?;
             }
-            let (metadata, mut dag) = match write_plan(&root, &results, &output, selection) {
+            let (metadata, mut dag) = match write_plan(&root, &root, &results, &output, selection) {
                 Ok(planned) => planned,
                 Err(error) => {
                     if let Some(snapshot) = &retained_snapshot {
@@ -4997,7 +5002,7 @@ fn run() -> Result<(), String> {
                     archive_resume_attempt(&results, &reruns)?;
                 }
                 let (metadata, mut dag) =
-                    match write_plan(execution_root, &results, &output, &selection) {
+                    match write_plan(&root, execution_root, &results, &output, &selection) {
                         Ok(planned) => planned,
                         Err(error) => {
                             if let Some(snapshot) = &retained_snapshot {
@@ -8828,23 +8833,76 @@ fn runs_in_pinned_root(step: &Step) -> bool {
     step.cmd.contains(PINNED_ROOT_LAUNCHER)
 }
 
-/// Wrap one generated prepare/cell command in the pinned root. Every
-/// generated path lives under the results directory, so a pinned plan
-/// requires `--results` under the checkout: host checkout paths then map
-/// to `/src` inside the container by one prefix translation, and the
-/// run's shared pinned-out directory supplies the container target the
-/// pinned producers populated. Anything else refuses by name; a pinned
-/// command is never emitted unwrapped.
-fn pinned_wrap_cmd(root: &Path, results: &Path, cmd: String) -> Result<String, String> {
+/// Wrap one generated prepare/cell command in the pinned root. The
+/// execution checkout owns `/src` and the build, while the caller checkout
+/// (`source`) owns retained results: a batch run executes in a generated
+/// checkout a caller can't name in advance, and its cleanup deletes that
+/// tree, so results can't live there by contract. Results must sit strictly
+/// under the caller checkout, and they cross into the container at
+/// `/results` through the launcher's own `E2E_RESULT_ROOT` mount, which
+/// every wrapped step forwards in its environment. Anything else refuses
+/// by name; a pinned command is never emitted unwrapped.
+/// One spelling for a retained results directory: components rebuilt
+/// without a trailing slash, doubled slash, or dot component, keeping any
+/// traversal so admission can refuse it by name. The planner normalizes
+/// once, which is what keeps `plan` and `run` agreeing on `--results
+/// ignored/run/`.
+fn normalized_results(results: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for part in results.components() {
+        if !matches!(part, std::path::Component::CurDir) {
+            normalized.push(part.as_os_str());
+        }
+    }
+    normalized
+}
+
+fn pinned_results_env(results: &Path) -> BTreeMap<String, String> {
+    BTreeMap::from([(
+        "E2E_RESULT_ROOT".into(),
+        results.to_string_lossy().into_owned(),
+    )])
+}
+
+fn pinned_wrap_cmd(
+    root: &Path,
+    source: &Path,
+    results: &Path,
+    cmd: String,
+) -> Result<String, String> {
+    let results = &normalized_results(results);
     let root_text = root.to_string_lossy();
-    if !results.starts_with(root) {
+    let source_text = source.to_string_lossy();
+    if results.to_string_lossy().contains('\'')
+        || root_text.contains('\'')
+        || source_text.contains('\'')
+    {
         return Err(format!(
-            "--pinned-root requires --results under the checkout ({root_text}), got {}; refusing to plan a host run under a pinned name",
+            "--pinned-root cannot quote a checkout or --results path containing a single quote ({}); rename the directory",
             results.display()
         ));
     }
-    let translated = cmd.replace(&format!("{root_text}/"), "/src/");
-    if translated.contains(root_text.as_ref()) {
+    let under_source = results.strip_prefix(source).is_ok_and(|rest| {
+        !rest.as_os_str().is_empty()
+            && rest
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+    });
+    if !under_source {
+        return Err(format!(
+            "--pinned-root requires --results under the checkout ({source_text}), got {}; refusing to plan a host run under a pinned name",
+            results.display()
+        ));
+    }
+    // Results first, since an execution checkout can sit under the source
+    // and a caller may still name results inside it. The exact directory
+    // appears shell-quoted (E2E_RESULT_ROOT=...), everything else under it.
+    let results_text = results.to_string_lossy();
+    let translated = cmd
+        .replace(&format!("{results_text}/"), "/results/")
+        .replace(&shell_quote(&results_text), "'/results'")
+        .replace(&format!("{root_text}/"), "/src/");
+    if translated.contains(root_text.as_ref()) || translated.contains(source_text.as_ref()) {
         return Err(
             "--pinned-root generated a command naming the host checkout outside a /src path; refusing to plan it".into(),
         );
@@ -8857,14 +8915,15 @@ fn pinned_wrap_cmd(root: &Path, results: &Path, cmd: String) -> Result<String, S
     // DAGRUN_ARTIFACT_READY_DIR host-side; requesting them through
     // --env makes the launcher mount and translate them (an unset name
     // is skipped), without which the step's structured results are
-    // refused even when the cell itself passed. HERMIT_E2E_EMPTY_WORKDIR
-    // must cross too: step.env sets /test for the launcher process, and
-    // without forwarding the harness runs the non-isolated workdir
-    // shape canonical validation refuses to promote from. Builders and
-    // cells share the split cargo home the canonical pinned producers
-    // use, seeded once by setup.pinned_root_fetch.
+    // refused even when the cell itself passed. E2E_RESULT_ROOT crosses
+    // the same way and mounts the retained results at /results.
+    // HERMIT_E2E_EMPTY_WORKDIR must cross too: step.env sets /test for
+    // the launcher process, and without forwarding the harness runs the
+    // non-isolated workdir shape canonical validation refuses to promote
+    // from. Builders and cells share the split cargo home the canonical
+    // pinned producers use, seeded once by setup.pinned_root_fetch.
     Ok(format!(
-        "{PINNED_ROOT_LAUNCHER} --src . --out {out} --src-rw --cargo-home ignored/hermetic/split/cargo --env DAGRUN_TEST_COUNTS_PATH --env DAGRUN_ARTIFACT_READY_DIR --env HERMIT_E2E_EMPTY_WORKDIR -- bash -c {inner}",
+        "{PINNED_ROOT_LAUNCHER} --src . --out {out} --src-rw --cargo-home ignored/hermetic/split/cargo --env E2E_RESULT_ROOT --env DAGRUN_TEST_COUNTS_PATH --env DAGRUN_ARTIFACT_READY_DIR --env HERMIT_E2E_EMPTY_WORKDIR -- bash -c {inner}",
         out = shell_quote(&out.to_string_lossy()),
         inner = shell_quote(&translated),
     ))
@@ -8954,6 +9013,13 @@ fn pinned_inner_cmd(cmd: &str) -> Option<String> {
 /// else. Substring presence is not enough (the manifest side brackets
 /// pinned commands exactly, and so does this audit).
 fn pinned_wrapper_exact(cmd: &str) -> bool {
+    pinned_wrapper_exact_form(cmd, false)
+}
+
+/// The retained audit also accepts the form pinned runs carried before
+/// results crossed at `/results`, so summarizing an old run doesn't refuse
+/// solely for its vintage. Newly generated DAGs keep the strict form.
+fn pinned_wrapper_exact_form(cmd: &str, allow_legacy: bool) -> bool {
     let Some(rest) = cmd.strip_prefix(&format!("{PINNED_ROOT_LAUNCHER} --src . --out '")) else {
         return false;
     };
@@ -8963,11 +9029,16 @@ fn pinned_wrapper_exact(cmd: &str) -> bool {
     if !out.ends_with("/ignored/hermetic/split") {
         return false;
     }
-    let Some(inner) = rest.strip_prefix(
-        " --src-rw --cargo-home ignored/hermetic/split/cargo \
+    let current = " --src-rw --cargo-home ignored/hermetic/split/cargo \
+--env E2E_RESULT_ROOT --env DAGRUN_TEST_COUNTS_PATH \
+--env DAGRUN_ARTIFACT_READY_DIR --env HERMIT_E2E_EMPTY_WORKDIR -- bash -c ";
+    let legacy = " --src-rw --cargo-home ignored/hermetic/split/cargo \
 --env DAGRUN_TEST_COUNTS_PATH --env DAGRUN_ARTIFACT_READY_DIR \
---env HERMIT_E2E_EMPTY_WORKDIR -- bash -c ",
-    ) else {
+--env HERMIT_E2E_EMPTY_WORKDIR -- bash -c ";
+    let Some(inner) = rest
+        .strip_prefix(current)
+        .or_else(|| allow_legacy.then(|| rest.strip_prefix(legacy)).flatten())
+    else {
         return false;
     };
     inner.starts_with('\'') && inner.ends_with('\'') && pinned_inner_cmd(cmd).is_some()
@@ -8976,26 +9047,76 @@ fn pinned_wrapper_exact(cmd: &str) -> bool {
 /// Bracket `pinned_wrap_cmd` itself: the exact emitted form, the
 /// forwarded environment, and both fail-closed refusals.
 fn pinned_wrap_self_test() -> Result<(), String> {
-    let root = Path::new("/checkout");
-    let results = root.join("ignored").join("run");
+    // Distinct roots, as a batch run has them: the generated execution
+    // checkout sits under the caller, and retained results sit under the
+    // caller beside it. A single-root fixture can't see the refusal this
+    // brackets.
+    let source = Path::new("/checkout");
+    let root = Path::new("/checkout/ignored/pressure-fresh-abc");
+    let results = source.join("ignored").join("compat-envelope").join("run");
     let wrapped = pinned_wrap_cmd(
         root,
+        source,
         &results,
-        "run --results /checkout/ignored/run/cells/x/results.jsonl".into(),
+        "env E2E_RESULT_ROOT='/checkout/ignored/compat-envelope/run' run --results /checkout/ignored/compat-envelope/run/cells/x/results.jsonl --bin /checkout/ignored/pressure-fresh-abc/target/ci/hermit".into(),
     )?;
     if !pinned_wrapper_exact(&wrapped)
+        || !wrapped.contains("--env E2E_RESULT_ROOT")
         || !wrapped.contains("--env HERMIT_E2E_EMPTY_WORKDIR")
         || !wrapped.contains("--env DAGRUN_TEST_COUNTS")
         || !wrapped.contains("--cargo-home ignored/hermetic/split/cargo")
+        || !wrapped.contains("/checkout/ignored/pressure-fresh-abc/ignored/hermetic/split")
     {
         return Err(format!("pinned wrap lost its exact form: {wrapped}"));
     }
     if pinned_inner_cmd(&wrapped).as_deref()
-        != Some("run --results /src/ignored/run/cells/x/results.jsonl")
+        != Some(
+            "env E2E_RESULT_ROOT='/results' run --results /results/cells/x/results.jsonl --bin /src/target/ci/hermit",
+        )
     {
         return Err(format!(
             "pinned wrap mistranslated its inner command: {wrapped}"
         ));
+    }
+    // Results inside the generated checkout still work: they sit under
+    // the caller too, which is what lets a scheduler keep naming the
+    // reusable tree until its targets all carry this fix.
+    let nested = root.join("ignored").join("run");
+    let nested_wrapped = pinned_wrap_cmd(
+        root,
+        source,
+        &nested,
+        "run --results /checkout/ignored/pressure-fresh-abc/ignored/run/cells/x/results.jsonl"
+            .into(),
+    )?;
+    if pinned_inner_cmd(&nested_wrapped).as_deref()
+        != Some("run --results /results/cells/x/results.jsonl")
+    {
+        return Err(format!(
+            "pinned wrap mistranslated nested results: {nested_wrapped}"
+        ));
+    }
+    // Ordinary spellings of the same directory plan the same command.
+    for spelling in [
+        "/checkout/ignored/compat-envelope/run/",
+        "/checkout//ignored/./compat-envelope/run",
+    ] {
+        let spelled = pinned_wrap_cmd(
+            root,
+            source,
+            Path::new(spelling),
+            "run --results /checkout/ignored/compat-envelope/run/cells/x/results.jsonl".into(),
+        )?;
+        if pinned_inner_cmd(&spelled).as_deref()
+            != Some("run --results /results/cells/x/results.jsonl")
+        {
+            return Err(format!("pinned wrap mistranslated {spelling}: {spelled}"));
+        }
+    }
+    // The retained audit accepts the vintage form; generation doesn't.
+    let legacy = wrapped.replace("--env E2E_RESULT_ROOT ", "");
+    if pinned_wrapper_exact(&legacy) || !pinned_wrapper_exact_form(&legacy, true) {
+        return Err("pinned wrapper audit lost its retained-only legacy form".into());
     }
     for (label, bad_results, bad_cmd, needle) in [
         (
@@ -9005,13 +9126,43 @@ fn pinned_wrap_self_test() -> Result<(), String> {
             "requires --results under the checkout",
         ),
         (
+            "sibling prefix",
+            Path::new("/checkout-other/run"),
+            "true".to_string(),
+            "requires --results under the checkout",
+        ),
+        (
+            "the checkout itself",
+            source,
+            "true".to_string(),
+            "requires --results under the checkout",
+        ),
+        (
+            "traversal",
+            Path::new("/checkout/ignored/../../elsewhere"),
+            "true".to_string(),
+            "requires --results under the checkout",
+        ),
+        (
+            "single quote in results",
+            Path::new("/checkout/ignored/o'brien"),
+            "true".to_string(),
+            "rename the directory",
+        ),
+        (
             "residual host path",
             results.as_path(),
             "cat /checkout".to_string(),
             "outside a /src path",
         ),
+        (
+            "residual execution path",
+            results.as_path(),
+            "cat /checkout/ignored/pressure-fresh-abc".to_string(),
+            "outside a /src path",
+        ),
     ] {
-        match pinned_wrap_cmd(root, bad_results, bad_cmd) {
+        match pinned_wrap_cmd(root, source, bad_results, bad_cmd) {
             Err(error) if error.contains(needle) => {}
             other => {
                 return Err(format!("pinned wrap accepted {label}: {other:?}"));
@@ -9025,13 +9176,17 @@ fn pinned_wrap_self_test() -> Result<(), String> {
 /// copied manifest gate carries its build-marker shell around the
 /// wrapped command, unlike generated prepare/cell steps).
 fn pinned_wrapper_exact_segment(cmd: &str) -> bool {
+    pinned_wrapper_exact_segment_form(cmd, false)
+}
+
+fn pinned_wrapper_exact_segment_form(cmd: &str, allow_legacy: bool) -> bool {
     let Some(start) = cmd.find(PINNED_ROOT_LAUNCHER) else {
         return false;
     };
     let tail = &cmd[start..];
     tail.char_indices()
         .filter(|(_, ch)| *ch == '\'')
-        .any(|(index, _)| pinned_wrapper_exact(&tail[..=index]))
+        .any(|(index, _)| pinned_wrapper_exact_form(&tail[..=index], allow_legacy))
 }
 
 fn base_cell_slug(cell: &CellId) -> String {
@@ -9063,13 +9218,20 @@ fn cell_evidence_run_id(
 }
 
 fn write_plan(
-    root: &Path,
+    source: &Path,
+    execution: &Path,
     results: &Path,
     output: &Path,
     selection: &CellSelection,
 ) -> Result<(RunMetadata, DagConfig), String> {
-    let checked_scorecard = check_scorecard(root)?;
-    write_plan_after_scorecard_check(&checked_scorecard, results, output, selection)
+    let checked_scorecard = check_scorecard(execution)?;
+    write_plan_after_scorecard_check_with_source(
+        &checked_scorecard,
+        source,
+        results,
+        output,
+        selection,
+    )
 }
 
 fn write_plan_after_scorecard_check(
@@ -9078,7 +9240,28 @@ fn write_plan_after_scorecard_check(
     output: &Path,
     selection: &CellSelection,
 ) -> Result<(RunMetadata, DagConfig), String> {
+    write_plan_after_scorecard_check_with_source(
+        checked_scorecard,
+        checked_scorecard.root,
+        results,
+        output,
+        selection,
+    )
+}
+
+/// Plan from the checked execution checkout, with retained results owned
+/// by `source`, the caller checkout. The two coincide for a dry plan and
+/// an exact cell; a batch run generates its execution checkout under the
+/// source, which is exactly where they part.
+fn write_plan_after_scorecard_check_with_source(
+    checked_scorecard: &CheckedScorecard<'_>,
+    source: &Path,
+    results: &Path,
+    output: &Path,
+    selection: &CellSelection,
+) -> Result<(RunMetadata, DagConfig), String> {
     let root = checked_scorecard.root;
+    let results = &normalized_results(results);
     // One epoch for the whole series, recorded with it, so the ptrace and
     // candidate runs compared by the parity post-pass, each a separate harness
     // process, give their guests one clock. An inherited HERMIT_EPOCH is kept
@@ -9249,7 +9432,8 @@ fn write_plan_after_scorecard_check(
                 {
                     step.deps.push("build.rust_scripts_in_pinned_root".into());
                 }
-                pinned_wrap_cmd(root, results, step.cmd.clone())?
+                step.env.extend(pinned_results_env(results));
+                pinned_wrap_cmd(root, source, results, step.cmd.clone())?
             } else {
                 step.cmd.clone()
             };
@@ -9360,7 +9544,7 @@ fn write_plan_after_scorecard_check(
             incomplete = INCOMPLETE_ATTEMPT_STATUS,
         );
         let cmd = if selection.pinned_root {
-            pinned_wrap_cmd(root, results, cmd)?
+            pinned_wrap_cmd(root, source, results, cmd)?
         } else {
             cmd
         };
@@ -9396,7 +9580,11 @@ fn write_plan_after_scorecard_check(
             result_manifests: None,
             labels: Vec::new(),
             deps: preparation_deps,
-            env: BTreeMap::new(),
+            env: if selection.pinned_root {
+                pinned_results_env(results)
+            } else {
+                BTreeMap::new()
+            },
             // `None` preserves the existing GLOBAL eager-exit behaviour, which is what
             // this graph had before the runner learned about fail-fast families.
             // Scoping the pressure graph into families is a separate decision.
@@ -9564,7 +9752,7 @@ fn write_plan_after_scorecard_check(
                 preparation_guard = preparation_guard,
             );
             let cmd = if selection.pinned_root {
-                pinned_wrap_cmd(root, results, cmd)?
+                pinned_wrap_cmd(root, source, results, cmd)?
             } else {
                 cmd
             };
@@ -9643,10 +9831,16 @@ fn write_plan_after_scorecard_check(
                 // guest workdir contract as canonical validation. Otherwise a
                 // pressure pass can promote a backend that the full run must
                 // refuse before guest execution.
-                env: BTreeMap::from([(
-                    HERMETIC_TEST_WORKDIR_ENV.into(),
-                    HERMETIC_TEST_WORKDIR.into(),
-                )]),
+                env: {
+                    let mut env = BTreeMap::from([(
+                        HERMETIC_TEST_WORKDIR_ENV.into(),
+                        HERMETIC_TEST_WORKDIR.into(),
+                    )]);
+                    if selection.pinned_root {
+                        env.extend(pinned_results_env(results));
+                    }
+                    env
+                },
                 // `None` preserves the existing GLOBAL eager-exit behaviour, which is what
                 // this graph had before the runner learned about fail-fast families.
                 // Scoping the pressure graph into families is a separate decision.
@@ -9792,24 +9986,26 @@ fn write_plan_after_scorecard_check(
         )
     })?;
     let expected_runs = cells.len().saturating_mul(selection.run_count());
-    audit_dag(
+    audit_dag_with_results(
         &dag,
         expected_runs,
         run_timeout_seconds,
         &cell_timeouts,
         selection.pinned_root,
+        results,
     )?;
     let mut dag_text = dag_to_json(&dag);
     dag_text.push('\n');
     let reparsed = dag_from_json(&dag_text)
         .map_err(|e| format!("generated pressure DAG does not parse: {e}"))?;
     assert_plan_round_trip(&dag, &reparsed)?;
-    audit_dag(
+    audit_dag_with_results(
         &reparsed,
         expected_runs,
         run_timeout_seconds,
         &cell_timeouts,
         selection.pinned_root,
+        results,
     )?;
     let retained_output = results.join("dag.json");
     write_file_durable(&retained_output, dag_text.as_bytes())?;
@@ -9831,6 +10027,7 @@ fn write_plan_after_scorecard_check(
     let metadata = RunMetadata {
         schema: RUN_SCHEMA,
         durable_publication: true,
+        pinned_results_mount: true,
         run_id: results
             .file_name()
             .and_then(|name| name.to_str())
@@ -9903,6 +10100,31 @@ fn audit_dag(
         expected_cell_timeouts,
         false,
         expect_pinned,
+        false,
+        None,
+    )
+}
+
+/// The generated audit with the retained results it must see forwarded,
+/// by value rather than by name. Production planning always takes this
+/// route; the bare form covers fixtures that name no results.
+fn audit_dag_with_results(
+    dag: &DagConfig,
+    expected_cells: usize,
+    run_timeout: i64,
+    expected_cell_timeouts: &BTreeMap<String, i64>,
+    expect_pinned: bool,
+    results: &Path,
+) -> Result<(), String> {
+    audit_dag_impl(
+        dag,
+        expected_cells,
+        run_timeout,
+        expected_cell_timeouts,
+        false,
+        expect_pinned,
+        false,
+        Some(results),
     )
 }
 
@@ -9912,6 +10134,12 @@ fn audit_dag(
 /// format) retained DAG is audited strict, exactly like a new plan.
 fn legacy_publication_exempt(metadata: &RunMetadata) -> bool {
     !metadata.durable_publication
+}
+
+/// The same vintage gate for the pinned wrapper: only a run planned
+/// before results crossed at `/results` keeps the old form.
+fn legacy_pinned_exempt(metadata: &RunMetadata) -> bool {
+    !metadata.pinned_results_mount
 }
 
 /// Audit a retained DAG read back for summarize. Old campaigns generated
@@ -9926,6 +10154,29 @@ fn audit_dag_retained(
     allow_plain_rename: bool,
     expect_pinned: bool,
 ) -> Result<(), String> {
+    audit_dag_retained_with_results(
+        dag,
+        expected_cells,
+        run_timeout,
+        expected_cell_timeouts,
+        allow_plain_rename,
+        true,
+        expect_pinned,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn audit_dag_retained_with_results(
+    dag: &DagConfig,
+    expected_cells: usize,
+    run_timeout: i64,
+    expected_cell_timeouts: &BTreeMap<String, i64>,
+    allow_plain_rename: bool,
+    allow_legacy_pinned: bool,
+    expect_pinned: bool,
+    results: Option<&Path>,
+) -> Result<(), String> {
     audit_dag_impl(
         dag,
         expected_cells,
@@ -9933,6 +10184,8 @@ fn audit_dag_retained(
         expected_cell_timeouts,
         allow_plain_rename,
         expect_pinned,
+        allow_legacy_pinned,
+        results,
     )
 }
 
@@ -9967,6 +10220,8 @@ fn audit_dag_impl(
     expected_cell_timeouts: &BTreeMap<String, i64>,
     allow_plain_rename: bool,
     expect_pinned: bool,
+    allow_legacy_pinned: bool,
+    results: Option<&Path>,
 ) -> Result<(), String> {
     let mut tags = BTreeSet::new();
     let mut deps = Vec::new();
@@ -10010,16 +10265,34 @@ fn audit_dag_impl(
         // the launcher form. An unwrapped step would execute on the
         // host and summarize under pinned metadata.
         if expect_pinned {
-            if matches!(step.group.as_str(), "prepare" | "cell") && !pinned_wrapper_exact(&step.cmd)
+            if matches!(step.group.as_str(), "prepare" | "cell")
+                && !pinned_wrapper_exact_form(&step.cmd, allow_legacy_pinned)
             {
                 return Err(format!(
                     "{tag} is not wrapped in the exact pinned form in a pinned run"
                 ));
             }
-            if tag == "gate.manifest" && !pinned_wrapper_exact_segment(&step.cmd) {
+            if tag == "gate.manifest"
+                && !pinned_wrapper_exact_segment_form(&step.cmd, allow_legacy_pinned)
+            {
                 return Err(format!(
                     "{tag} is not wrapped in the exact pinned form in a pinned run"
                 ));
+            }
+            if !allow_legacy_pinned
+                && (matches!(step.group.as_str(), "prepare" | "cell") || tag == "gate.manifest")
+            {
+                let forwarded = step.env.get("E2E_RESULT_ROOT").map(String::as_str);
+                let expected = results.map(|path| path.to_string_lossy().into_owned());
+                if forwarded.is_none()
+                    || expected
+                        .as_deref()
+                        .is_some_and(|path| forwarded != Some(path))
+                {
+                    return Err(format!(
+                        "{tag} does not forward its retained results into the pinned root: {forwarded:?} against {expected:?}"
+                    ));
+                }
             }
             if step.group == "compatprep" && !runs_in_pinned_root(step) {
                 return Err(format!(
@@ -10051,7 +10324,7 @@ fn audit_dag_impl(
             }
             let cmd_owned;
             let cmd: &str = if step.cmd.starts_with(PINNED_ROOT_LAUNCHER) {
-                if !pinned_wrapper_exact(&step.cmd) {
+                if !pinned_wrapper_exact_form(&step.cmd, allow_legacy_pinned) {
                     return Err(format!("{tag} lost its pinned-root wrapper form"));
                 }
                 cmd_owned = pinned_inner_cmd(&step.cmd)
@@ -10795,13 +11068,15 @@ fn validate_run_contract_with_resume(
     } else {
         expected_cell_timeouts
     };
-    audit_dag_retained(
+    audit_dag_retained_with_results(
         &dag,
         expected_jobs.len(),
         metadata.run_timeout_seconds,
         &dag_cell_timeouts,
         legacy_publication_exempt(metadata),
+        legacy_pinned_exempt(metadata),
         metadata.pinned_root,
+        Some(&normalized_results(results)),
     )?;
     let dag_cells: BTreeSet<_> = dag
         .steps
@@ -17588,20 +17863,40 @@ fn validate_run_state_plan_check(
 /// End-to-end pinned plan shape: a fixture-reading compat cell planned
 /// with pinned_root=true copies the pinned fixture twin (never the host
 /// node), wraps every preparation/cell (and the manifest gate) in the
-/// exact pinned form, and waits for the whole pinned closure. Results
-/// must live under the checkout for the /src translation, so the plan
-/// directory is a scratch under the checkout's ignored/, removed after.
+/// exact pinned form, and waits for the whole pinned closure. The plan
+/// runs twice: with the roots coinciding, as a dry plan has them, and
+/// with a generated execution checkout under a caller whose retained
+/// results sit beside it, as a batch run has them. The second shape is
+/// the one a single-root fixture couldn't see refuse.
 fn pinned_plan_self_test(root: &Path) -> Result<(), String> {
-    let plan = root
+    let scratch = root
         .join("ignored")
         .join(format!("pressure-self-test-pinned-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&plan);
-    let result = pinned_plan_self_test_at(root, &plan);
-    let _ = fs::remove_dir_all(&plan);
+    let _ = fs::remove_dir_all(&scratch);
+    let result = (|| {
+        pinned_plan_self_test_at(root, root, &scratch.join("run"))?;
+        // A symlink stands in for the generated clone: planning reads
+        // the same manifests and commit through it, while every path
+        // the planner derives carries the generated spelling.
+        let source = scratch.join("source");
+        let execution = source.join("ignored").join("pressure-fresh-self-test");
+        fs::create_dir_all(execution.parent().expect("execution has a parent"))
+            .map_err(|e| format!("cannot create {}: {e}", source.display()))?;
+        std::os::unix::fs::symlink(root, &execution)
+            .map_err(|e| format!("cannot link {}: {e}", execution.display()))?;
+        // Spelled with a trailing slash, as a caller ordinarily might:
+        // plan and run have to agree on it.
+        pinned_plan_self_test_at(
+            &execution,
+            &source,
+            &PathBuf::from(format!("{}/ignored/compat-envelope/run/", source.display())),
+        )
+    })();
+    let _ = fs::remove_dir_all(&scratch);
     result
 }
 
-fn pinned_plan_self_test_at(root: &Path, plan: &Path) -> Result<(), String> {
+fn pinned_plan_self_test_at(root: &Path, source: &Path, plan: &Path) -> Result<(), String> {
     let checked = CheckedScorecard {
         root,
         enforce_host_capabilities: false,
@@ -17625,8 +17920,13 @@ fn pinned_plan_self_test_at(root: &Path, plan: &Path) -> Result<(), String> {
         pinned_root: true,
         ..CellSelection::default()
     };
-    let (metadata, dag) =
-        write_plan_after_scorecard_check(&checked, plan, &plan.join("dag.json"), &selection)?;
+    let (metadata, dag) = write_plan_after_scorecard_check_with_source(
+        &checked,
+        source,
+        plan,
+        &plan.join("dag.json"),
+        &selection,
+    )?;
     if !metadata.pinned_root {
         return Err("pinned plan did not record pinned_root in run.json".into());
     }
@@ -17666,6 +17966,27 @@ fn pinned_plan_self_test_at(root: &Path, plan: &Path) -> Result<(), String> {
             return Err(format!(
                 "pinned compat plan cell {tag} lost its hermetic workdir environment"
             ));
+        }
+        if (matches!(step.group.as_str(), "prepare" | "cell") || tag == "gate.manifest")
+            && step.env.get("E2E_RESULT_ROOT").map(String::as_str)
+                != Some(normalized_results(plan).to_string_lossy().as_ref())
+        {
+            return Err(format!(
+                "pinned compat plan {tag} does not forward its retained results: {:?}",
+                step.env
+            ));
+        }
+        if matches!(step.group.as_str(), "prepare" | "cell") {
+            let inner = pinned_inner_cmd(&step.cmd)
+                .ok_or_else(|| format!("pinned compat plan {tag} lost its inner command"))?;
+            if !inner.contains("/results/")
+                || inner.contains(source.to_string_lossy().as_ref())
+                || inner.contains(root.to_string_lossy().as_ref())
+            {
+                return Err(format!(
+                    "pinned compat plan {tag} names host results inside the container: {inner}"
+                ));
+            }
         }
     }
     if !dag
@@ -21396,15 +21717,77 @@ fn self_test(root: &Path) -> Result<(), String> {
     let mut pinned_fixture = fixture.clone();
     pinned_fixture.steps[0].cmd = pinned_wrap_cmd(
         Path::new("/fixture-root"),
+        Path::new("/fixture-root"),
         Path::new("/fixture-root/ignored/run"),
         exact_cell_command.to_string(),
     )?;
+    pinned_fixture.steps[0]
+        .env
+        .extend(pinned_results_env(Path::new("/fixture-root/ignored/run")));
     pinned_fixture.steps[0].env.insert(
         HERMETIC_TEST_WORKDIR_ENV.into(),
         HERMETIC_TEST_WORKDIR.into(),
     );
-    audit_dag(&pinned_fixture, 1, 100, &fixture_timeouts, true)
-        .map_err(|e| format!("positive pinned generated-DAG bracket failed: {e}"))?;
+    audit_dag_with_results(
+        &pinned_fixture,
+        1,
+        100,
+        &fixture_timeouts,
+        true,
+        Path::new("/fixture-root/ignored/run"),
+    )
+    .map_err(|e| format!("positive pinned generated-DAG bracket failed: {e}"))?;
+    let mut pinned_wrong_results = pinned_fixture.clone();
+    pinned_wrong_results.steps[0].env.insert(
+        "E2E_RESULT_ROOT".into(),
+        "/fixture-root/ignored/other".into(),
+    );
+    match audit_dag_with_results(
+        &pinned_wrong_results,
+        1,
+        100,
+        &fixture_timeouts,
+        true,
+        Path::new("/fixture-root/ignored/run"),
+    ) {
+        Err(error) if error.contains("does not forward its retained results") => {}
+        other => {
+            return Err(format!(
+                "pinned audit accepted the wrong results directory: {other:?}"
+            ));
+        }
+    }
+    // The vintage wrapper audits only for an unmarked retained run.
+    let mut legacy_pinned = pinned_fixture.clone();
+    legacy_pinned.steps[0].cmd = legacy_pinned.steps[0]
+        .cmd
+        .replace("--env E2E_RESULT_ROOT ", "");
+    legacy_pinned.steps[0].env.remove("E2E_RESULT_ROOT");
+    audit_dag_retained_with_results(
+        &legacy_pinned,
+        1,
+        100,
+        &fixture_timeouts,
+        false,
+        true,
+        true,
+        Some(Path::new("/fixture-root/ignored/run")),
+    )
+    .map_err(|e| format!("unmarked retained pinned DAG must audit: {e}"))?;
+    if audit_dag_retained_with_results(
+        &legacy_pinned,
+        1,
+        100,
+        &fixture_timeouts,
+        false,
+        false,
+        true,
+        Some(Path::new("/fixture-root/ignored/run")),
+    )
+    .is_ok()
+    {
+        return Err("marked retained pinned DAG kept the vintage exemption".into());
+    }
     let mut pinned_no_workdir = pinned_fixture.clone();
     pinned_no_workdir.steps[0]
         .env
@@ -24318,6 +24701,7 @@ fn self_test(root: &Path) -> Result<(), String> {
     let sample_metadata = RunMetadata {
         schema: RUN_SCHEMA,
         durable_publication: true,
+        pinned_results_mount: true,
         run_id: "sample-run".into(),
         hermit_sha: "abc".into(),
         detcore_tree: "def".into(),
