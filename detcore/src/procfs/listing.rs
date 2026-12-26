@@ -166,6 +166,14 @@ pub struct ProcfsTaskAnswer {
     /// Facts registered for that mm, never the requesting reader's.
     #[serde(default)]
     pub runtime_private_memory: Option<reverie::RuntimePrivateMemory>,
+    /// The described task's process, by its leader's number
+    /// (`Scheduler::registered_process` of the thread below `task/`, else
+    /// of the top-level number): a thread's top-level number is the
+    /// thread, so access facts belong to this. It answers whether or
+    /// not `exists`, and it's `None` only where the table holds no task
+    /// on that number.
+    #[serde(default)]
+    pub leader: Option<i32>,
 }
 
 impl ProcfsTaskAnswer {

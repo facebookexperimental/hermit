@@ -1733,9 +1733,9 @@ pub(super) fn asks_to_write_comm(procfs: &ProcfsFile, flags: OFlag) -> bool {
 pub(super) enum AuxvAccess {
     /// The open's answer, as the kernel beneath gave it.
     Answer(Result<(), Errno>),
-    /// The kernel beneath serves no `/proc` here: `CAP_SYS_PTRACE` in the
-    /// caller's own effective set decides.
-    CallerCapability,
+    /// The kernel beneath serves no `/proc` here: Detcore's model of
+    /// Linux's check decides (`Detcore::modeled_ptrace_read_answer`).
+    Modeled,
 }
 
 /// What decides another process's open of a rendered `/proc/<pid>/auxv`
@@ -1747,7 +1747,7 @@ pub(super) enum AuxvAccess {
 /// - It is refused while `serves` opens: the kernel beneath serves this
 ///   caller's `/proc` and applied Linux's whole rule; its errno is the answer.
 /// - `serves` is refused with EACCES, the provider's backstop for every
-///   `/proc` file (KVM): the caller's `CAP_SYS_PTRACE` decides.
+///   `/proc` file (KVM): Detcore's model of Linux's check decides.
 /// - Any other errno of `serves` (EMFILE, ENFILE, ENOMEM, ...): the open's
 ///   answer, as Linux's own open would fail with it.
 pub(super) fn auxv_access_answer(
@@ -1757,7 +1757,7 @@ pub(super) fn auxv_access_answer(
     match (target, serves) {
         (Ok(()), _) => AuxvAccess::Answer(Ok(())),
         (Err(refused), Ok(())) => AuxvAccess::Answer(Err(refused)),
-        (Err(_), Err(Errno::EACCES)) => AuxvAccess::CallerCapability,
+        (Err(_), Err(Errno::EACCES)) => AuxvAccess::Modeled,
         (Err(_), Err(errno)) => AuxvAccess::Answer(Err(errno)),
     }
 }
@@ -1796,9 +1796,9 @@ pub(super) enum IoAccess {
     /// The kernel beneath refused it: the read is EACCES.
     Refused,
     /// The kernel beneath serves no `/proc` link but the reader's own here
-    /// (KVM's provider): `CAP_SYS_PTRACE` in the reader's own effective set
-    /// decides.
-    CallerCapability,
+    /// (KVM's provider): Detcore's model of Linux's check decides
+    /// (`Detcore::modeled_ptrace_read_answer`).
+    Modeled,
     /// No `/proc` under the reader's root (a `chroot` to a tree without
     /// one): the kernel beneath is asked without a path
     /// ([`io_access_by_real_credentials`]).
@@ -1828,8 +1828,8 @@ pub(super) enum IoAccess {
 /// - `target` is EACCES and `serves` succeeds (or is ENOENT): the kernel
 ///   beneath serves the reader's `/proc` and refused: EACCES.
 /// - `serves` is EACCES, the provider's backstop for every other `/proc`
-///   link (KVM): the kernel beneath cannot be asked, and the reader's
-///   `CAP_SYS_PTRACE` decides.
+///   link (KVM): the kernel beneath cannot be asked, and Detcore's model
+///   of Linux's check decides.
 /// - Both are ENOENT: no `/proc` under the reader's root (a `chroot` to a
 ///   tree without one), where Linux still reads a descriptor the reader
 ///   holds, as its check does not depend on the reader's root: the kernel
@@ -1843,9 +1843,7 @@ pub(super) fn io_access_answer(
     match (target, serves) {
         (Ok(()), _) | (Err(Errno::ENOENT), Some(Ok(()))) => IoAccess::Allowed,
         (Err(Errno::EACCES), Some(Ok(()) | Err(Errno::ENOENT))) => IoAccess::Refused,
-        (Err(Errno::EACCES | Errno::ENOENT), Some(Err(Errno::EACCES))) => {
-            IoAccess::CallerCapability
-        }
+        (Err(Errno::EACCES | Errno::ENOENT), Some(Err(Errno::EACCES))) => IoAccess::Modeled,
         (Err(Errno::ENOENT), Some(Err(Errno::ENOENT))) => IoAccess::NoProcfs,
         (Err(Errno::EACCES | Errno::ENOENT), Some(Err(errno))) => IoAccess::Undecided(errno),
         (Err(errno), _) => IoAccess::Undecided(errno),
@@ -2079,8 +2077,57 @@ pub(super) fn pidfd_ioctl_access(answer: Result<i64, Errno>) -> PidfdAccess {
     }
 }
 
-/// Which file a refusal by the reader's own capabilities is for
-/// ([`Detcore::caller_capability_answer`]), each warned about once.
+/// Linux's `ptrace_may_access(task, PTRACE_MODE_READ_FSCREDS)` for a
+/// caller in another thread group, as Detcore models it where no kernel
+/// beneath can be asked (`Detcore::modeled_ptrace_read_answer`):
+/// `__ptrace_may_access` (kernel/ptrace.c in 6.17) and then commoncap's
+/// layer (`cap_ptrace_access_check`, security/commoncap.c:164-186), over
+/// the credentials Detcore's guests hold.
+///
+/// - The caller's filesystem IDs match the task's, or it holds
+///   `CAP_SYS_PTRACE` in the task's credential namespace. Every guest
+///   holds the fixed virtual-root IDs, so the IDs match exactly where
+///   `same_user_namespace`; `caller_capable` is that authority, the
+///   namespace-owner shortcut included.
+/// - The task is dumpable, or the caller is capable as above. An
+///   exited task keeps the dumpability its exit saved, and only
+///   `CAP_SYS_PTRACE` in the host's initial user namespace overrides
+///   it (`task_still_dumpable`, kernel/ptrace.c:275-287 in 7.1). No
+///   guest holds a capability there, since every guest is root in its
+///   own namespace, so an exited task that wasn't dumpable is refused
+///   whoever asks.
+/// - Commoncap: the task's permitted set is within the caller's effective
+///   set — FSCREDS reads the effective set where REALCREDS reads the
+///   permitted one — or the caller is capable. Across user namespaces the
+///   subset comparison means nothing, since the sets are held in different
+///   namespaces, so only the authority allows it, as the `pidfd_getfd`
+///   decision restricts its REALCREDS subset rule the same way.
+///
+/// A dumpable task alone never grants access, and neither does a covered
+/// permitted set on a task that is not dumpable.
+struct ModeledAccess {
+    same_user_namespace: bool,
+    target_dumpable: bool,
+    target_exited: bool,
+    caller_capable: bool,
+    caller_effective: u64,
+    target_permitted: u64,
+}
+
+fn modeled_fscreds_access_allowed(access: ModeledAccess) -> bool {
+    if access.target_exited && !access.target_dumpable {
+        return false;
+    }
+    let subset_allowed = access.caller_capable
+        || (access.same_user_namespace && access.target_permitted & !access.caller_effective == 0);
+    (access.same_user_namespace || access.caller_capable)
+        && (access.target_dumpable || access.caller_capable)
+        && subset_allowed
+}
+
+/// Which file Detcore's model of the access check is for
+/// ([`Detcore::modeled_ptrace_read_answer`]), so a set that cannot be read
+/// names it.
 #[derive(Clone, Copy, Debug)]
 enum CapabilityRefusal {
     /// Another process's `/proc/<pid>/auxv`, at its open.
@@ -2091,18 +2138,6 @@ enum CapabilityRefusal {
     /// 2b slice 2b-3).
     Environ,
 }
-
-/// Whether the run has warned that the reader's own capabilities refused
-/// another process's `auxv` (`AUXV`), `io` (`IO`) or `environ` (`ENVIRON`)
-/// where Linux might allow it: once each per tool process, which is once per
-/// run where the kernel beneath serves no `/proc` (KVM's tool runs in
-/// Hermit's process).
-static CAPABILITY_REFUSAL_WARNED_AUXV: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-static CAPABILITY_REFUSAL_WARNED_IO: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-static CAPABILITY_REFUSAL_WARNED_ENVIRON: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the run has warned that another process's `cmdline` or `environ`
 /// was served from the strings its image's `execve` passed rather than from
@@ -2686,7 +2721,7 @@ impl<T: RunMode> Detcore<T> {
     /// without a descriptor ([`Self::io_read_allowed`]: the kernel beneath,
     /// through the reader's `/proc` where it serves it and by the task's
     /// number where the reader's root has none; on KVM, whose provider serves
-    /// no other task's link, the reader's own `CAP_SYS_PTRACE`). Bytes a
+    /// no other task's link, Detcore's model of the check). Bytes a
     /// `show` already buffered are read on without asking again, as Linux
     /// reads on from its buffer.
     ///
@@ -2718,11 +2753,11 @@ impl<T: RunMode> Detcore<T> {
         }
         if file.is_process_io()
             && let Some(task) = file.bound_task()
-            && self.own_detpid(guest) != detcore_model::pid::DetPid::from_raw(task.process)
+            && !self.names_own_process(guest, task).await
         {
             // Boxed: the probe's injected calls would otherwise grow every
             // read's future, which some backends poll on a small stack.
-            Box::pin(Self::io_read_allowed(guest, task)).await??;
+            Box::pin(self.io_read_allowed(guest, task)).await??;
         }
         Ok(())
     }
@@ -3545,12 +3580,8 @@ impl<T: RunMode> Detcore<T> {
             && let Some(task) = procfs.bound_task()
             && !self.names_own_process(guest, task).await
         {
-            Box::pin(Self::ptrace_read_allowed_for(
-                guest,
-                task,
-                CapabilityRefusal::Environ,
-            ))
-            .await??;
+            Box::pin(self.ptrace_read_allowed_for(guest, task, CapabilityRefusal::Environ))
+                .await??;
         }
         // ... and pins the process's memory map (`__mem_open`), which an exec
         // replaces: pin the image whose strings Detcore recorded for the
@@ -3669,7 +3700,7 @@ impl<T: RunMode> Detcore<T> {
         // The caller's own thread group needs no permission
         // (`__ptrace_may_access`'s `same_thread_group`).
         if self.own_detpid(guest) != entry.process {
-            Self::ptrace_read_allowed(guest, task).await??;
+            self.ptrace_read_allowed(guest, task).await??;
         }
         Ok(entry.bytes)
     }
@@ -3691,10 +3722,11 @@ impl<T: RunMode> Detcore<T> {
     /// backend switch: a refused probe is followed by the caller's open of
     /// its own `/proc/thread-self/stat` (mode 0444, which no credential or
     /// dumpability refuses). Where that is refused with EACCES too (KVM's
-    /// provider refuses every `/proc` file with EACCES, its backstop), the
-    /// answer is `CAP_SYS_PTRACE` in the caller's own effective set
-    /// (`capget`), else EACCES: KVM's named difference from Linux, which also
-    /// asks about the target's dumpability and capabilities. Any other errno
+    /// provider refuses every `/proc` file with EACCES, its backstop),
+    /// Detcore's model of Linux's check decides instead
+    /// ([`Self::modeled_ptrace_read_answer`]): the dumpability and user
+    /// namespace it records for both processes, and both tasks' capability
+    /// sets, which the provider's foreign `capget` now answers. Any other errno
     /// from either probe (EMFILE, ENFILE, ENOMEM, ...) is the open's answer,
     /// as Linux's own open would fail with it ([`auxv_access_answer`]).
     ///
@@ -3714,10 +3746,12 @@ impl<T: RunMode> Detcore<T> {
     // TODO-HUMAN-REVIEW(#4213): Review the access check of another process's
     // open of its rendered /proc/<pid>/auxv by the kernel beneath's answer.
     pub(crate) async fn ptrace_read_allowed<G: Guest<Self>>(
+        &self,
         guest: &mut G,
         task: crate::procfs::BoundTask,
     ) -> Result<Result<(), Errno>, Error> {
-        Self::ptrace_read_allowed_for(guest, task, CapabilityRefusal::Auxv).await
+        self.ptrace_read_allowed_for(guest, task, CapabilityRefusal::Auxv)
+            .await
     }
 
     /// [`Self::ptrace_read_allowed`] for the open of another process's
@@ -3726,15 +3760,17 @@ impl<T: RunMode> Detcore<T> {
     /// both call `__mem_open`, fs/proc/base.c:1001-1004 and 1080-1083 in
     /// 6.17, with `PTRACE_MODE_READ`, to which `proc_mem_open` adds FSCREDS,
     /// :845), so the kernel's answer to an open of the task's `auxv` is the
-    /// answer for its `environ` too. `refusal` names the file in the warning
-    /// where the caller's own capability decides.
+    /// answer for its `environ` too. `refusal` names the file where
+    /// Detcore's model decides and a capability set cannot be read.
     async fn ptrace_read_allowed_for<G: Guest<Self>>(
+        &self,
         guest: &mut G,
         task: crate::procfs::BoundTask,
         refusal: CapabilityRefusal,
     ) -> Result<Result<(), Errno>, Error> {
         let named = task.thread.unwrap_or(task.process);
-        let target = match Self::kernel_procfs_number(guest, named).await {
+        let kernel = Self::kernel_procfs_number(guest, named).await;
+        let target = match kernel {
             Some(kernel) => Self::probe(guest, format!("/proc/{kernel}/auxv").as_bytes()).await?,
             None => Err(Errno::ESRCH),
         };
@@ -3744,7 +3780,15 @@ impl<T: RunMode> Detcore<T> {
         let serves = Self::probe(guest, b"/proc/thread-self/stat").await?;
         match auxv_access_answer(target, serves) {
             AuxvAccess::Answer(answer) => Ok(answer),
-            AuxvAccess::CallerCapability => Self::caller_capability_answer(guest, refusal).await,
+            AuxvAccess::Modeled => match kernel {
+                Some(kernel) => {
+                    self.modeled_ptrace_read_answer(guest, task, kernel, refusal)
+                        .await
+                }
+                // No kernel number names the task, and the guest's own
+                // number must never stand in for one in a kernel call.
+                None => Ok(Err(Errno::ESRCH)),
+            },
         }
     }
 
@@ -3764,10 +3808,9 @@ impl<T: RunMode> Detcore<T> {
     /// namespaces, dumpability) with nothing else, so a full descriptor table
     /// or a task that exited and is not reaped reads as Linux reads it. Where
     /// KVM's provider refuses every other `/proc` link with EACCES,
-    /// `CAP_SYS_PTRACE` in the reader's own effective set decides
-    /// ([`Self::caller_capability_answer`]): KVM's named difference, which
-    /// never allows a read Linux refuses (every guest process shares one user
-    /// namespace, where that capability passes every part of Linux's rule).
+    /// Detcore's model of Linux's check decides instead
+    /// ([`Self::modeled_ptrace_read_answer`]), from the facts it records
+    /// for both processes and both tasks' capability sets.
     ///
     /// Linux's check does not depend on the reader's root. Once the reader
     /// has changed its root (`ThreadState::changed_root`), what `/proc`
@@ -3790,6 +3833,7 @@ impl<T: RunMode> Detcore<T> {
     // TODO-HUMAN-REVIEW(#4213): Review the read-time access check of another
     // thread group's rendered /proc/<pid>/io by a readlink of its cwd.
     pub(crate) async fn io_read_allowed<G: Guest<Self>>(
+        &self,
         guest: &mut G,
         task: crate::procfs::BoundTask,
     ) -> Result<Result<(), Errno>, Error> {
@@ -3814,8 +3858,9 @@ impl<T: RunMode> Detcore<T> {
         match io_access_answer(target, serves) {
             IoAccess::Allowed => Ok(Ok(())),
             IoAccess::Refused => Ok(Err(Errno::EACCES)),
-            IoAccess::CallerCapability => {
-                Self::caller_capability_answer(guest, CapabilityRefusal::Io).await
+            IoAccess::Modeled => {
+                self.modeled_ptrace_read_answer(guest, task, kernel, CapabilityRefusal::Io)
+                    .await
             }
             IoAccess::NoProcfs => Box::pin(Self::io_read_allowed_by_number(guest, named)).await,
             IoAccess::Undecided(errno) => Err(Self::scratch_failure(
@@ -4157,59 +4202,108 @@ impl<T: RunMode> Detcore<T> {
         }))
     }
 
-    /// `CAP_SYS_PTRACE` in the caller's own effective set (`capget`), which
-    /// decides `refusal`'s file where the kernel beneath serves no `/proc`:
-    /// `Ok(Ok(()))` with it, `Ok(Err(EACCES))` without it. A refusal is
-    /// named once per tool process at Hermit's default level (WARN): Linux
-    /// also allows a reader with the task's credentials, a dumpable task and
-    /// the task's permitted capabilities. `Err` where the capabilities
-    /// cannot be read, after the failure policy.
-    async fn caller_capability_answer<G: Guest<Self>>(
+    /// Linux's `ptrace_may_access(task, PTRACE_MODE_READ_FSCREDS)` where
+    /// the kernel beneath serves no `/proc` to ask (KVM's provider), for
+    /// `refusal`'s file of `task`, in another thread group, which the
+    /// kernel numbers `kernel`: Detcore's model of the check
+    /// ([`modeled_fscreds_access_allowed`]), from the dumpability and user
+    /// namespace it records for both processes
+    /// (`tool_global::task_access_facts_or_initial`, the facts the
+    /// `pidfd_getfd` decision reads) and both tasks' capability sets, read
+    /// back with injected `capget`s. The provider answers a foreign
+    /// `capget` from the target task's published sets, a zombie's included,
+    /// so nothing here needs a path or a descriptor.
+    ///
+    /// The model reads the credentials the way the `pidfd_getfd` decision
+    /// does: every guest holds the fixed virtual-root set, so the caller's
+    /// filesystem IDs match the task's exactly inside one user namespace,
+    /// while capability sets are real, since `capset` is passthrough and a
+    /// guest that dropped capabilities is seen as it is. A setuid exec,
+    /// which Linux makes nondumpable, is not modeled, as it is not for
+    /// `pidfd_getfd`. Dumpability is shared by address space, so a
+    /// `CLONE_VM` partner's change reaches the creator, and an exited
+    /// task keeps the dumpability its exit saved, which no guest
+    /// capability overrides ([`modeled_fscreds_access_allowed`]).
+    ///
+    /// `Ok(Err(ESRCH))` where the task's `capget` finds no such task.
+    /// `Err` where either set cannot be read, after the failure policy:
+    /// never an EACCES Linux might not give.
+    async fn modeled_ptrace_read_answer<G: Guest<Self>>(
+        &self,
         guest: &mut G,
+        task: crate::procfs::BoundTask,
+        kernel: i32,
         refusal: CapabilityRefusal,
     ) -> Result<Result<(), Errno>, Error> {
-        let (file, sysno, warned) = match refusal {
-            CapabilityRefusal::Auxv => (
-                "auxv",
-                reverie::syscalls::Sysno::openat,
-                &CAPABILITY_REFUSAL_WARNED_AUXV,
-            ),
-            CapabilityRefusal::Io => (
-                "io",
-                reverie::syscalls::Sysno::read,
-                &CAPABILITY_REFUSAL_WARNED_IO,
-            ),
-            CapabilityRefusal::Environ => (
-                "environ",
-                reverie::syscalls::Sysno::openat,
-                &CAPABILITY_REFUSAL_WARNED_ENVIRON,
-            ),
+        let (file, sysno) = match refusal {
+            CapabilityRefusal::Auxv => ("auxv", reverie::syscalls::Sysno::openat),
+            CapabilityRefusal::Io => ("io", reverie::syscalls::Sysno::read),
+            CapabilityRefusal::Environ => ("environ", reverie::syscalls::Sysno::openat),
         };
-        match Self::inject_capget(guest, CapabilitySet::Effective).await? {
-            Some(effective) if effective & (1 << CAP_SYS_PTRACE) != 0 => Ok(Ok(())),
-            Some(_) => {
-                if !warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    warn!(
-                        "[detcore] another process's /proc/<pid>/{file} is refused with EACCES \
-                         because the caller has no CAP_SYS_PTRACE: the kernel beneath serves no \
-                         /proc here, so the caller's own capability decides, where Linux's \
-                         ptrace_may_access also allows a caller with the target's credentials, \
-                         a dumpable target and its permitted capabilities (named once per run)"
-                    );
-                }
-                Ok(Err(Errno::EACCES))
-            }
-            None => Err(Self::scratch_failure(
-                guest,
-                sysno,
-                format!(
-                    "the caller's capabilities, which decide another process's \
-                     /proc/<pid>/{file} where the kernel beneath serves no /proc, could not be \
-                     read"
-                ),
+        let unreadable = |whose: &str| {
+            format!(
+                "{whose} capabilities, which decide another process's /proc/<pid>/{file} \
+                 where the kernel beneath serves no /proc, could not be read"
             )
-            .await),
-        }
+        };
+        let caller = match Self::inject_capget_of(guest, 0).await? {
+            Some(Ok(sets)) => sets,
+            Some(Err(_)) | None => {
+                return Err(Self::scratch_failure(guest, sysno, unreadable("the caller's")).await);
+            }
+        };
+        let target = match Self::inject_capget_of(guest, kernel).await? {
+            Some(Ok(sets)) => sets,
+            Some(Err(Errno::ESRCH)) => return Ok(Err(Errno::ESRCH)),
+            Some(Err(_)) | None => {
+                return Err(Self::scratch_failure(guest, sysno, unreadable("the task's")).await);
+            }
+        };
+        // The leader, resolved once: `task.process` is the thread at
+        // `/proc/<tid>`, whose own number no facts are recorded under,
+        // while dumpability and the namespace belong to its process.
+        // Whether the described task has no memory map is the process
+        // table's answer for that task, so a live thread of a process
+        // whose leader exited doesn't count as exited.
+        let table = crate::tool_global::procfs_task(guest, task).await;
+        let Some(leader) = table.leader else {
+            return Ok(Err(Errno::ESRCH));
+        };
+        let without_mm = table.without_mm;
+        let caller_facts = crate::tool_global::task_access_facts_or_initial(self.own_detpid(guest));
+        let target_facts = crate::tool_global::task_access_facts_or_initial(
+            detcore_model::pid::DetPid::from_raw(leader),
+        );
+        // A capability bit is authority in the target's user namespace
+        // where the caller's credentials live in that namespace or an
+        // ancestor of it, and the namespace-owner shortcut needs no bit:
+        // the shared predicate the `pidfd_getfd` decision uses.
+        let caller_capable = crate::tool_global::pidfd_namespace_authority(
+            caller_facts.user_namespace,
+            target_facts.user_namespace,
+            caller.effective & (1 << CAP_SYS_PTRACE) != 0,
+        );
+        Ok(
+            if modeled_fscreds_access_allowed(ModeledAccess {
+                same_user_namespace: caller_facts.user_namespace == target_facts.user_namespace,
+                target_dumpable: if without_mm {
+                    crate::tool_global::saved_task_dumpability(
+                        detcore_model::pid::DetPid::from_raw(task.thread.unwrap_or(task.process)),
+                    )
+                    .unwrap_or(target_facts.dumpable)
+                } else {
+                    target_facts.dumpable
+                },
+                target_exited: without_mm,
+                caller_capable,
+                caller_effective: caller.effective,
+                target_permitted: target.permitted,
+            }) {
+                Ok(())
+            } else {
+                Err(Errno::EACCES)
+            },
+        )
     }
 
     /// [`Self::kernel_procfs_readlink_answer`], with the failure policy
@@ -5322,7 +5416,7 @@ impl<T: RunMode> Detcore<T> {
         let permitted = own
             || file.is_task_comm()
             || file.is_task_status()
-            || Self::io_read_allowed(guest, task).await?.is_ok();
+            || self.io_read_allowed(guest, task).await?.is_ok();
         // Only a `stat` shows the start (field 22): a `comm` or a `status`
         // shows none, so a start beyond field 22's range refuses the `stat`
         // alone (`EOVERFLOW`, [`Self::stat_start_ticks`]).
@@ -9228,6 +9322,7 @@ mod tests {
                     thread_incarnation: None,
                     mm: Some(opener),
                     runtime_private_memory: None,
+                    leader: None,
                 };
                 let task = crate::procfs::BoundTask {
                     process: guest.pid().as_raw(),
@@ -9444,6 +9539,7 @@ mod tests {
             thread_incarnation: None,
             mm: None,
             runtime_private_memory: None,
+            leader: None,
         };
         for (fail_closed, incarnation, expected) in [
             (true, procfs_inode::MAX_INCARNATION, "bound"),
@@ -10744,12 +10840,12 @@ mod tests {
     /// What decides another process's open of a rendered `auxv`: the
     /// target's probe opens (allowed); it is refused while the caller's own
     /// `/proc/thread-self/stat` opens (the kernel beneath decided: its errno);
-    /// that is refused with EACCES too (no `/proc` beneath: the caller's
-    /// `CAP_SYS_PTRACE` decides); any other errno is the open's answer.
+    /// that is refused with EACCES too (no `/proc` beneath: Detcore's model
+    /// of the check decides); any other errno is the open's answer.
     #[test]
     fn another_process_opens_auxv_as_the_kernel_beneath_answers() {
         use AuxvAccess::Answer;
-        use AuxvAccess::CallerCapability;
+        use AuxvAccess::Modeled;
         for serves in [Ok(()), Err(Errno::EACCES), Err(Errno::EMFILE)] {
             assert_eq!(auxv_access_answer(Ok(()), serves), Answer(Ok(())));
         }
@@ -10761,7 +10857,7 @@ mod tests {
         }
         assert_eq!(
             auxv_access_answer(Err(Errno::EACCES), Err(Errno::EACCES)),
-            CallerCapability
+            Modeled
         );
         for operational in [Errno::EMFILE, Errno::ENFILE, Errno::ENOMEM] {
             assert_eq!(
@@ -10775,13 +10871,63 @@ mod tests {
         }
     }
 
+    /// Detcore's model of `ptrace_may_access(PTRACE_MODE_READ_FSCREDS)`
+    /// (`modeled_fscreds_access_allowed`): in one user namespace a dumpable
+    /// task whose permitted set the caller's effective set covers is
+    /// allowed without `CAP_SYS_PTRACE`, a task that is not dumpable or
+    /// that permits more is refused, and a capable caller passes every
+    /// part; across namespaces only that authority allows it, however the
+    /// sets compare.
+    #[test]
+    fn the_modeled_fscreds_check_follows_linux() {
+        let all = (1_u64 << 41) - 1;
+        let without_ptrace = all & !(1 << 19);
+        for (same, dumpable, exited, capable, effective, permitted, allowed) in [
+            (
+                true,
+                true,
+                false,
+                false,
+                without_ptrace,
+                without_ptrace,
+                true,
+            ),
+            (true, true, false, false, without_ptrace, 0, true),
+            (true, true, false, false, without_ptrace, all, false),
+            (true, false, false, false, without_ptrace, 0, false),
+            (true, false, false, true, all, all, true),
+            (true, true, false, true, all, all, true),
+            (false, true, false, false, all, 0, false),
+            (false, true, false, true, 0, all, true),
+            (false, false, false, true, 0, all, true),
+            // Exited: dumpable still reads, and no guest capability
+            // overrides a saved non-dumpability.
+            (true, true, true, true, all, all, true),
+            (true, false, true, true, all, all, false),
+            (false, false, true, true, all, all, false),
+        ] {
+            assert_eq!(
+                modeled_fscreds_access_allowed(ModeledAccess {
+                    same_user_namespace: same,
+                    target_dumpable: dumpable,
+                    target_exited: exited,
+                    caller_capable: capable,
+                    caller_effective: effective,
+                    target_permitted: permitted,
+                }),
+                allowed,
+                "same {same}, dumpable {dumpable}, exited {exited}, capable {capable}"
+            );
+        }
+    }
+
     /// What decides another thread group's read of a rendered `io`, from the
     /// reader's readlinks of the task's `cwd` and of its own: the task's
     /// reads, allowed; it is ENOENT while the reader's own reads (a task with
     /// no `fs`, exited and not reaped: the access check passed), allowed; it
     /// is EACCES while the reader's own reads, refused; the reader's own is
-    /// EACCES (no `/proc` provider beneath), the reader's `CAP_SYS_PTRACE`
-    /// decides; both are ENOENT (no `/proc` under the reader's root), the
+    /// EACCES (no `/proc` provider beneath), Detcore's model decides; both
+    /// are ENOENT (no `/proc` under the reader's root), the
     /// kernel beneath is asked without a path (Codex review, round 3: the
     /// reader's capability decided there too, refusing reads Linux allows);
     /// any other errno, and a failed probe of the task with no second probe,
@@ -10792,7 +10938,7 @@ mod tests {
     #[test]
     fn another_thread_groups_io_is_decided_by_a_readlink_of_its_cwd() {
         use IoAccess::Allowed;
-        use IoAccess::CallerCapability;
+        use IoAccess::Modeled;
         use IoAccess::NoProcfs;
         use IoAccess::Refused;
         use IoAccess::Undecided;
@@ -10806,7 +10952,7 @@ mod tests {
         for target in [Errno::EACCES, Errno::ENOENT] {
             assert_eq!(
                 io_access_answer(Err(target), Some(Err(Errno::EACCES))),
-                CallerCapability
+                Modeled
             );
             assert_eq!(io_access_answer(Err(target), None), Undecided(target));
         }

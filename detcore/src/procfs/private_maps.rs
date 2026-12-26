@@ -445,6 +445,7 @@ mod tests {
                     }],
                 },
             )),
+            leader: None,
         }
     }
 

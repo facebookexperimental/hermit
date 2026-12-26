@@ -6593,6 +6593,7 @@ impl<T: RunMode> Tool for Detcore<T> {
                         DetPid::from_raw(dettid.as_raw()),
                         DetPid::from_raw(parent_process.as_raw()),
                         clone_flags.contains(CloneFlags::CLONE_NEWUSER),
+                        clone_flags.contains(CloneFlags::CLONE_VM),
                     );
                 }
                 // A thread is of its creator's process. A new process leads a

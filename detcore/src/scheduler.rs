@@ -7843,6 +7843,9 @@ impl Scheduler {
         // (a nonleader `exit` leaves its group alive; an `exit_group`
         // commits the leader's own exit as part of the group exit).
         if self.thread_tree.thread_to_leader.get(&dettid) == Some(&dettid) {
+            // Only a leader saves its dumpability: a thread's save is
+            // dead state that could outlive it on a reused number, and
+            // the map would grow with every thread id.
             crate::tool_global::record_pidfd_exit(DetPid::from_raw(dettid.as_raw()));
         }
         self.release_pi_futexes_of(dettid);

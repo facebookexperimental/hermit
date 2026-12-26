@@ -791,10 +791,12 @@ top. Where LinuxEmu does not know what maps a page (in an image it loaded from
 bytes), it leaves out that page and every line that touches it and marks the
 list incomplete, a named difference of the KVM provider
 (<https://github.com/rrnewton/reverie/issues/1211>). Once LinuxEmu loses track
-of the stack window (an `mprotect(2)` across a hole in it, which it refuses
-whole, or a change a `vfork` partner made), its map lists nothing, and the file
-is again LinuxEmu's one invented `[stack]` line over the whole window, in the
-process and the children it forks, until it executes another program. On KVM
+of the stack window (an `mprotect(2)` it refuses by name where Linux changes
+the mapping, or a change a `vfork` partner made), its map lists nothing, and
+Detcore refuses the rendered file's read by name, in the process and the
+children it forks, until it executes another program. An `mprotect(2)`
+across a hole loses nothing: LinuxEmu applies the part before the hole, as
+Linux does. On KVM
 only `self` and the pid spelling open: `thread-self` and `task/<tid>` fail with
 EACCES, as before this rendering, as LinuxEmu's synthetic path table has no
 entry for them, and so do `/proc/self/../self/maps` and `open("/proc/self",

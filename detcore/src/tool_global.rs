@@ -501,6 +501,7 @@ impl InodePool {
             thread_incarnation: thread.map(|thread| self.incarnation(thread.as_raw())),
             mm: None,
             runtime_private_memory: None,
+            leader: None,
         }
     }
 
@@ -4103,6 +4104,10 @@ pub(crate) fn deregister_table_in_process(tid: DetTid) {
 struct PidfdPidState {
     incarnation: u64,
     current_exited: bool,
+    /// The dumpability this task's exit saved (`task_still_dumpable`
+    /// in 7.1), where it exited: a live thread that later changes the
+    /// shared map doesn't move it.
+    saved_dumpable: Option<bool>,
 }
 
 static PIDFD_PID_STATES: OnceLock<Mutex<BTreeMap<DetPid, PidfdPidState>>> = OnceLock::new();
@@ -4130,12 +4135,40 @@ pub(crate) fn pidfd_incarnation_of(target: DetPid) -> u64 {
 /// incarnation answer `ESRCH` from then on, whatever the scheduler
 /// later consumes or the numeric pid later names.
 pub(crate) fn record_pidfd_exit(target: DetPid) {
+    // A doomed process runs no more guest code, so its leader's saved
+    // dumpability is the map's now, where its own exit didn't save one.
+    save_task_dumpability(target, target);
     pidfd_pid_states()
         .lock()
         .unwrap()
         .entry(target)
         .or_default()
         .current_exited = true;
+}
+
+/// Save task `task`'s dumpability at its exit, from its process
+/// `leader`'s facts then: Linux 7.1 keeps that value on the task
+/// (`task_still_dumpable`), so a live thread setting
+/// `PR_SET_DUMPABLE(1)` after a nondumpable leader exits doesn't make
+/// the leader's files readable. The first save stands, since a task
+/// exits once.
+pub(crate) fn save_task_dumpability(task: DetPid, leader: DetPid) {
+    let dumpable = task_access_facts_or_initial(leader).dumpable;
+    let mut states = pidfd_pid_states().lock().unwrap();
+    states
+        .entry(task)
+        .or_default()
+        .saved_dumpable
+        .get_or_insert(dumpable);
+}
+
+/// The dumpability task `task`'s exit saved, where it exited.
+pub(crate) fn saved_task_dumpability(task: DetPid) -> Option<bool> {
+    pidfd_pid_states()
+        .lock()
+        .unwrap()
+        .get(&task)
+        .and_then(|state| state.saved_dumpable)
 }
 
 /// Whether the incarnation `incarnation` of `target` — the one a pidfd
@@ -4167,11 +4200,13 @@ pub(crate) fn note_pidfd_pid_registered(target: DetPid) {
     // thread id the run ever registers (keyed per-pid, bounded by the
     // pid space only through recorded exits).
     let mut states = pidfd_pid_states().lock().unwrap();
-    if let Some(state) = states.get_mut(&target)
-        && state.current_exited
-    {
-        state.incarnation += 1;
-        state.current_exited = false;
+    if let Some(state) = states.get_mut(&target) {
+        // A save never outlives its task, exited or not.
+        state.saved_dumpable = None;
+        if state.current_exited {
+            state.incarnation += 1;
+            state.current_exited = false;
+        }
     }
 }
 
@@ -4186,6 +4221,7 @@ pub(crate) fn note_pidfd_pid_registered(target: DetPid) {
 pub(crate) fn forget_pidfd_exit_for_exec_transfer(target: DetPid) {
     if let Some(state) = pidfd_pid_states().lock().unwrap().get_mut(&target) {
         state.current_exited = false;
+        state.saved_dumpable = None;
     }
 }
 
@@ -4198,9 +4234,10 @@ fn note_pidfd_table_registered(target: DetPid) {
         .lock()
         .unwrap()
         .entry(target)
-        .or_insert(TaskAccessFacts {
+        .or_insert_with(|| TaskAccessFacts {
             dumpable: true,
             user_namespace: INITIAL_USER_NAMESPACE,
+            mm: fresh_mm(),
         });
 }
 
@@ -4315,6 +4352,18 @@ pub(crate) fn pidfd_namespace_authority(
 pub(crate) struct TaskAccessFacts {
     pub(crate) dumpable: bool,
     pub(crate) user_namespace: u64,
+    /// Which address space the process runs in: dumpability lives on
+    /// the `mm` in Linux, so processes that share one (`CLONE_VM`, a
+    /// vfork child included) share this token, and a dumpability
+    /// change reaches every sharer. An exec gives the process a fresh
+    /// one.
+    pub(crate) mm: u64,
+}
+
+static NEXT_MM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn fresh_mm() -> u64 {
+    NEXT_MM.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
 }
 
 static TASK_ACCESS_FACTS: OnceLock<Mutex<BTreeMap<DetPid, TaskAccessFacts>>> = OnceLock::new();
@@ -4334,23 +4383,52 @@ pub(crate) fn task_access_facts(process: DetPid) -> Option<TaskAccessFacts> {
         .copied()
 }
 
+/// The access facts of process `process`, with the initial default where
+/// none were recorded. That default is exact, not an assumption: a clone
+/// stamps every child's facts (`note_task_clone_access_facts`), every
+/// successful `PR_SET_DUMPABLE` and exec records the process's own, and a
+/// table registration inserts the same default, so a process with no entry
+/// is the initial one before any of those, dumpable in the initial user
+/// namespace. The read is pure, and its default `mm` token is 0, which
+/// no recording path hands out: inserting here would let a procfs read
+/// mint facts the `pidfd_getfd` decision trusts, and its refusal by
+/// name for a process nothing recorded would stop firing. Only the
+/// recording paths insert.
+pub(crate) fn task_access_facts_or_initial(process: DetPid) -> TaskAccessFacts {
+    task_access_facts(process).unwrap_or(TaskAccessFacts {
+        dumpable: true,
+        user_namespace: INITIAL_USER_NAMESPACE,
+        mm: 0,
+    })
+}
+
+/// The facts a recording path starts from, inserting the initial
+/// default with a real address-space token where nothing recorded any:
+/// the token has to persist, since a `CLONE_VM` child shares it and a
+/// later dumpability change has to find every sharer.
+fn recorded_task_access_facts(process: DetPid) -> TaskAccessFacts {
+    *task_access_facts_map()
+        .lock()
+        .unwrap()
+        .entry(process)
+        .or_insert_with(|| TaskAccessFacts {
+            dumpable: true,
+            user_namespace: INITIAL_USER_NAMESPACE,
+            mm: fresh_mm(),
+        })
+}
+
 /// Record process `process`'s dumpability as `PR_SET_DUMPABLE` set it
-/// (`SUID_DUMP_USER` is exactly the value `1`).
+/// (`SUID_DUMP_USER` is exactly the value `1`). Dumpability lives on
+/// the address space, so every process sharing it (`CLONE_VM`, a
+/// vfork child included) takes the new value with it.
 pub(crate) fn set_task_dumpable(process: DetPid, dumpable: bool) {
-    // Read the retained namespace token BEFORE taking the facts lock:
-    // `task_access_facts` locks the same non-reentrant mutex, so calling
-    // it while the insert's receiver guard is held deadlocks the handler
-    // on every successful `PR_SET_DUMPABLE`.
-    let user_namespace = task_access_facts(process)
-        .map(|facts| facts.user_namespace)
-        .unwrap_or(INITIAL_USER_NAMESPACE);
-    task_access_facts_map().lock().unwrap().insert(
-        process,
-        TaskAccessFacts {
-            dumpable,
-            user_namespace,
-        },
-    );
+    let facts = recorded_task_access_facts(process);
+    for sharer in task_access_facts_map().lock().unwrap().values_mut() {
+        if sharer.mm == facts.mm {
+            sharer.dumpable = dumpable;
+        }
+    }
 }
 
 // AUTONOMOUS-BOT-IMPLEMENTED
@@ -4362,24 +4440,34 @@ pub(crate) fn set_task_dumpable(process: DetPid, dumpable: bool) {
 /// setuid exec, which Linux makes nondumpable, is not modeled; that
 /// residual is named in the change description.
 pub(crate) fn reset_task_dumpable_for_exec(process: DetPid) {
-    set_task_dumpable(process, true);
+    // An exec is a new address space, which no partner shares.
+    let facts = recorded_task_access_facts(process);
+    task_access_facts_map().lock().unwrap().insert(
+        process,
+        TaskAccessFacts {
+            dumpable: true,
+            mm: fresh_mm(),
+            ..facts
+        },
+    );
 }
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(D133876930): clone-time access-facts inheritance.
 /// Stamp child process `child` with creator `parent`'s access facts at
-/// clone: dumpability is inherited across `fork`; the user namespace
-/// is the parent's unless the clone created a new one
-/// (`CLONE_NEWUSER`), which gets a fresh token.
+/// clone: dumpability is inherited across `fork`, and stays shared
+/// where the clone shares the address space (`shares_address_space`,
+/// `CLONE_VM`); the user namespace is the parent's unless the clone
+/// created a new one (`CLONE_NEWUSER`), which gets a fresh token.
 pub(crate) fn note_task_clone_access_facts(
     child: DetPid,
     parent: DetPid,
     new_user_namespace: bool,
+    shares_address_space: bool,
 ) {
-    let parent_facts = task_access_facts(parent).unwrap_or(TaskAccessFacts {
-        dumpable: true,
-        user_namespace: INITIAL_USER_NAMESPACE,
-    });
+    // A recording path: the parent's address-space token has to
+    // persist, or a CLONE_VM child's shared token names nothing.
+    let parent_facts = recorded_task_access_facts(parent);
     let user_namespace = if new_user_namespace {
         let token = NEXT_USER_NAMESPACE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         userns_parents()
@@ -4395,6 +4483,11 @@ pub(crate) fn note_task_clone_access_facts(
         TaskAccessFacts {
             dumpable: parent_facts.dumpable,
             user_namespace,
+            mm: if shares_address_space {
+                parent_facts.mm
+            } else {
+                fresh_mm()
+            },
         },
     );
 }
@@ -7240,6 +7333,9 @@ impl GlobalState {
                     .lock()
                     .unwrap()
                     .procfs_task_answer(named, thread, existence);
+                answer.leader = scheduler
+                    .registered_process(thread.unwrap_or(named))
+                    .map(|leader| leader.as_raw());
                 if existence.0 && !existence.1 {
                     answer.mm = scheduler.thread_mm(thread.unwrap_or(named));
                     answer.runtime_private_memory = answer
@@ -33065,8 +33161,8 @@ mod foreign_capture_tests {
         forget_pidfd_state_for_test(root);
         forget_pidfd_state_for_test(child);
         forget_pidfd_state_for_test(grandchild);
-        note_task_clone_access_facts(child, root, true);
-        note_task_clone_access_facts(grandchild, child, true);
+        note_task_clone_access_facts(child, root, true, false);
+        note_task_clone_access_facts(grandchild, child, true, false);
         let child_ns = task_access_facts(child)
             .expect("child facts recorded")
             .user_namespace;
@@ -33189,6 +33285,27 @@ mod foreign_capture_tests {
         forget_pidfd_state_for_test(process);
     }
 
+    /// A saved dumpability never outlives its task on a reused
+    /// number, whether or not an exit was recorded for it: registration
+    /// clears the save, so the new leader's own exit saves its own
+    /// value instead of keeping a dead task's.
+    #[test]
+    fn a_reused_number_keeps_no_saved_dumpability() {
+        let target = DetPid::from_raw(930_810);
+        let leader = DetPid::from_raw(930_811);
+        forget_pidfd_state_for_test(target);
+        forget_pidfd_state_for_test(leader);
+        set_task_dumpable(leader, false);
+        save_task_dumpability(target, leader);
+        assert_eq!(saved_task_dumpability(target), Some(false));
+        note_pidfd_pid_registered(target);
+        assert_eq!(saved_task_dumpability(target), None);
+        save_task_dumpability(target, target);
+        assert_eq!(saved_task_dumpability(target), Some(true));
+        forget_pidfd_state_for_test(target);
+        forget_pidfd_state_for_test(leader);
+    }
+
     /// Ancestor user namespaces cover descendant targets; descendant
     /// namespaces never cover their ancestors (`cap_capable`,
     /// security/commoncap.c v6.17:68-103).
@@ -33200,8 +33317,8 @@ mod foreign_capture_tests {
         forget_pidfd_state_for_test(root);
         forget_pidfd_state_for_test(child);
         forget_pidfd_state_for_test(grandchild);
-        note_task_clone_access_facts(child, root, true);
-        note_task_clone_access_facts(grandchild, child, true);
+        note_task_clone_access_facts(child, root, true, false);
+        note_task_clone_access_facts(grandchild, child, true, false);
         let child_ns = task_access_facts(child)
             .expect("child facts recorded")
             .user_namespace;
@@ -33269,7 +33386,7 @@ mod foreign_capture_tests {
         let child = DetPid::from_raw(930_472);
         forget_pidfd_state_for_test(root);
         forget_pidfd_state_for_test(child);
-        note_task_clone_access_facts(child, root, true);
+        note_task_clone_access_facts(child, root, true, false);
         let child_ns = task_access_facts(child)
             .expect("child facts recorded")
             .user_namespace;
@@ -33296,7 +33413,7 @@ mod foreign_capture_tests {
         let child = DetPid::from_raw(930_482);
         forget_pidfd_state_for_test(root);
         forget_pidfd_state_for_test(child);
-        note_task_clone_access_facts(child, root, true);
+        note_task_clone_access_facts(child, root, true, false);
         let child_ns = task_access_facts(child)
             .expect("child facts recorded")
             .user_namespace;

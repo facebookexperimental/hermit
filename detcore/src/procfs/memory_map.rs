@@ -23,10 +23,9 @@
 //! the KVM provider (<https://github.com/rrnewton/reverie/issues/1211>).
 //! Nothing here infers from a missing line that no mapping is there, and an
 //! incomplete list that lists nothing is no answer: KVM's, once LinuxEmu has
-//! lost track of the stack window (an `mprotect(2)` across a hole in it, which
-//! LinuxEmu refuses whole where Linux changes the part before the hole, or a
-//! change a `vfork` partner made). The file is then read as it was before
-//! this rendering.
+//! lost track of the stack window (an `mprotect(2)` it refuses by name where
+//! Linux changes the mapping, or a change a `vfork` partner made). Where
+//! Detcore renders the file, that read is then refused by name.
 //!
 //! One line the kernel prints is left out, and only here: `[uprobes]`, the
 //! page the kernel adds to a process the first time a uprobe fires in it
@@ -398,6 +397,7 @@ mod tests {
             thread_incarnation: None,
             mm,
             runtime_private_memory: None,
+            leader: None,
         }
     }
 

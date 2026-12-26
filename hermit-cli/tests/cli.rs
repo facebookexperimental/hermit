@@ -11685,12 +11685,6 @@ fn run_kvm_the_virtual_cpus_are_listed_by_every_spelling() {
 /// stack grows.
 const KVM_STACK_WINDOW_START: &str = "7fffff800000";
 
-/// The steps of `main_stack_maps.c` after which KVM's memory map lists
-/// nothing, as LinuxEmu has lost track of the stack window: an `mprotect`
-/// across a hole, which LinuxEmu refuses whole where Linux changes the pages
-/// before the hole.
-const KVM_UNKNOWN_WINDOW_STEPS: [&str; 1] = ["hole"];
-
 /// Why KVM refuses the vfork child of `main_stack_maps.c`'s step "vfork",
 /// which leaves the page it made read-only: KVM runs a vfork child on a copy
 /// of its parent's memory, and the copy carries contents back to the parent,
@@ -11699,13 +11693,6 @@ const KVM_VFORK_MAPPING_REFUSAL: &str = "unsupported KVM vfork child operation v
     write-back: the vfork child left a mapping changed (by mmap, munmap, mprotect or mremap) \
     when its window ended, which on Linux would be its parent's too, and a copy carries back \
     contents, not mappings";
-
-/// What such a step prints on KVM: the file as it was before Detcore
-/// rendered it, LinuxEmu's one invented line over the whole stack window, and
-/// glibc's answer from it, 8 MiB.
-const KVM_INVENTED_STEP: &str = "\
-    7fffff800000-7ffffffff000 rw-p 00000000 00:00 0 [stack]\n\
-    stack 0 7ffffffff000 800000 800000\n";
 
 /// `tests/c/main_stack_maps.c`'s guest.
 fn main_stack_maps_guest() -> &'static Path {
@@ -11973,14 +11960,14 @@ fn without_the_lowest_starts(output: &str) -> (String, Vec<String>) {
 /// it put below the answer.
 ///
 /// Every line and answer must be the native run's, at bitwise parity, but
-/// for three things on KVM. The lowest stack-area line starts where
+/// for two things on KVM. The lowest stack-area line starts where
 /// LinuxEmu's window does, as it maps the whole window at once
 /// (`KVM_STACK_WINDOW_START`), a named difference
-/// (<https://github.com/rrnewton/reverie/issues/1211>). After the `mprotect`
-/// across the hole, LinuxEmu has lost track of the window, and its memory map
-/// lists nothing: the file is then what it was before Detcore rendered it,
-/// LinuxEmu's invented line (`KVM_INVENTED_STEP`), and never an empty file, in
-/// which glibc would find no stack (ENOENT). And the `vfork` step does not
+/// (<https://github.com/rrnewton/reverie/issues/1211>). The `mprotect`
+/// across the hole is compared like every other step: LinuxEmu applies the
+/// pages before the hole and then fails with ENOMEM, as Linux does, where
+/// it once refused the call whole and lost track of the window, so the
+/// rendered file's read was refused by name. And the `vfork` step does not
 /// run there: KVM runs a vfork child on a copy of its parent's memory, which
 /// carries contents back to the parent but not mapping changes, so it refuses
 /// by name the child that leaves the page it made read-only
@@ -12152,30 +12139,13 @@ fn read_the_main_stack_from_maps_as_on_linux(backend: &str) {
             stdout.contains("step orphaned\n") && !stdout.contains("step vfork"),
             "{stdout}"
         );
-        // The steps after which LinuxEmu's window is unknown read its
-        // invented line; every other step is compared with the native run's.
-        let (hermit_steps, native_steps) = (step_sections(&hermit), step_sections(&native));
-        assert_eq!(hermit_steps.len(), native_steps.len(), "{hermit}");
-        let (mut hermit_known, mut native_known) = (String::new(), String::new());
-        for (hermit_step, native_step) in hermit_steps.iter().zip(&native_steps) {
-            let name = hermit_step
-                .lines()
-                .next()
-                .and_then(|line| line.strip_prefix("step "))
-                .unwrap_or_default();
-            if KVM_UNKNOWN_WINDOW_STEPS.contains(&name) {
-                assert_eq!(
-                    hermit_step,
-                    &format!("step {name}\n{KVM_INVENTED_STEP}"),
-                    "{hermit}"
-                );
-                assert_ne!(hermit_step, native_step, "{native}");
-            } else {
-                hermit_known.push_str(hermit_step);
-                native_known.push_str(native_step);
-            }
-        }
-        for (hermit, native) in [(&hermit_known, &native_known), (&rust_hermit, &rust_native)] {
+        // Every step is compared with the native run's, the hole included.
+        assert_eq!(
+            step_sections(&hermit).len(),
+            step_sections(&native).len(),
+            "{hermit}"
+        );
+        for (hermit, native) in [(&hermit, &native), (&rust_hermit, &rust_native)] {
             let (hermit, hermit_starts) = without_the_lowest_starts(hermit);
             let (native, native_starts) = without_the_lowest_starts(native);
             assert_eq!(hermit, native);
@@ -15217,26 +15187,16 @@ fn detcore_renders_process_cgroup_on_every_backend() {
 const AUXV_FROM_THE_KERNEL: &str = "dbt, sabre, liteinst, in-guest-trap";
 
 /// The lines of `detcore_renders_process_auxv_on_every_backend` that differ
-/// on KVM, as Linux prints them and as KVM does. KVM's provider refuses
-/// every `/proc` file (EACCES), so the kernel beneath cannot decide another
-/// process's open there, and Detcore's fallback asks only for the caller's
-/// own CAP_SYS_PTRACE, where Linux allows two of these opens without it. The
-/// provider also cannot create a `clone(CLONE_NEWUSER)` child or a
-/// `CLONE_VM` process, and refuses both by name, which ends a strict run, so
-/// the guest is told not to attempt them there (`--no-sharing-clones`).
-const KVM_KNOWN_DIFFERENCES: [(&str, &str); 4] = [
-    (
-        "access: without CAP_SYS_PTRACE, dumpable: dumpable 1, creator opened, helper without \
-         CAP_SYS_PTRACE opened, own opened\n",
-        "access: without CAP_SYS_PTRACE, dumpable: dumpable 1, creator opened, helper without \
-         CAP_SYS_PTRACE EACCES, own opened\n",
-    ),
-    (
-        "access: without CAP_SYS_PTRACE in its bounding set, then exec: dumpable 1, creator \
-         opened, helper without CAP_SYS_PTRACE opened, own opened\n",
-        "access: without CAP_SYS_PTRACE in its bounding set, then exec: dumpable 1, creator \
-         opened, helper without CAP_SYS_PTRACE EACCES, own opened\n",
-    ),
+/// on KVM, as Linux prints them and as KVM does. The access lines aren't
+/// among them any more: KVM's provider refuses every `/proc` file (EACCES),
+/// but Detcore now models Linux's `ptrace_may_access` there, from the facts
+/// it records and both tasks' capability sets, so a helper without
+/// `CAP_SYS_PTRACE` opens a dumpable target whose permitted set it covers,
+/// as Linux allows it. The provider still cannot create a
+/// `clone(CLONE_NEWUSER)` child or a `CLONE_VM` process, and refuses both
+/// by name, which ends a strict run, so the guest is told not to attempt
+/// them there (`--no-sharing-clones`).
+const KVM_KNOWN_DIFFERENCES: [(&str, &str); 2] = [
     (
         "userns: the creator opens its CLONE_NEWUSER child's file (opened), and so does a helper \
          without CAP_SYS_PTRACE (opened); the child is refused its creator's (EACCES) and opens \
@@ -15323,19 +15283,6 @@ fn a_recording_from_before_rendered_io_and_arch_status_is_refused_by_version() {
     );
 }
 
-/// The one line of `rendered_io_and_diskstats --io-access` KVM answers
-/// otherwise: its provider refuses every `/proc` file, so the kernel beneath
-/// cannot decide another process's `io` there, and the fallback asks only for
-/// the reader's own `CAP_SYS_PTRACE`, refusing a dumpable target whose
-/// permitted capabilities the reader's effective ones cover, which Linux
-/// allows (the same named difference as `KVM_KNOWN_DIFFERENCES` for `auxv`).
-const IO_ACCESS_KVM_KNOWN_DIFFERENCES: [(&str, &str); 1] = [(
-    "io access: without CAP_SYS_PTRACE, dumpable, a target without CAP_SYS_PTRACE permitted: \
-     open opened, read read\n",
-    "io access: without CAP_SYS_PTRACE, dumpable, a target without CAP_SYS_PTRACE permitted: \
-     open opened, read EACCES\n",
-)];
-
 /// The `--verify-strict` report of `args` (a `run` that writes it to
 /// `report`) is at bitwise parity, over nonzero and equal INFO counts.
 fn assert_bitwise_report(backend: &str, report: &Path) {
@@ -15367,8 +15314,10 @@ fn assert_bitwise_report(backend: &str, report: &Path) {
 /// it; an open of the task's `auxv`, which Detcore's check used before, is
 /// refused once the task's memory is gone: Claude review, round 2). It prints
 /// the same lines natively, as root in a user namespace (Hermit's guests are
-/// root in theirs), and on every backend, at bitwise parity; KVM differs in
-/// the line `IO_ACCESS_KVM_KNOWN_DIFFERENCES` names.
+/// root in theirs), and on every backend, at bitwise parity. KVM used to
+/// differ in the dumpable-target line, where its fallback asked only for
+/// the reader's own `CAP_SYS_PTRACE`; Detcore's model of the check now
+/// answers it as Linux does.
 #[test]
 fn a_tasks_io_asks_ptrace_may_access_at_every_show_on_every_backend() {
     let test = "a_tasks_io_asks_ptrace_may_access_at_every_show_on_every_backend";
@@ -15395,10 +15344,18 @@ fn a_tasks_io_asks_ptrace_may_access_at_every_show_on_every_backend() {
          its pread EACCES\n",
         "io access: without CAP_SYS_PTRACE, dumpable again, a target with CAP_SYS_PTRACE \
          permitted: open opened, read EACCES\n",
-        IO_ACCESS_KVM_KNOWN_DIFFERENCES[0].0,
+        "io access: without CAP_SYS_PTRACE, dumpable, a target without CAP_SYS_PTRACE permitted: \
+         open opened, read read\n",
         "io access: an exited target not yet reaped, through a descriptor opened while it ran: \
          read read, a rewind returns 0 then a read read, a seek to 5 returns 5 (no error), pread \
          read\n",
+        "io access: with CAP_SYS_PTRACE, an exited target that wasn't dumpable: read EACCES\n",
+        "io access: a nondumpable target's thread, without CAP_SYS_PTRACE: /proc/<tid>/io \
+         EACCES, /proc/<pid>/task/<tid>/io EACCES; with it, the live thread read\n",
+        "io access: the leader a zombie, its thread live: with CAP_SYS_PTRACE /proc/<tid>/io \
+         read, /proc/<pid>/task/<tid>/io read; without it EACCES, EACCES\n",
+        "io access: the thread made the map dumpable again, with CAP_SYS_PTRACE: the zombie \
+         leader's pre-opened io EACCES\n",
     ] {
         assert!(expected.contains(line), "native lacks {line:?}: {expected}");
     }
@@ -15425,18 +15382,12 @@ fn a_tasks_io_asks_ptrace_may_access_at_every_show_on_every_backend() {
         let output = hermit(&args);
         assert_success(&output, &args);
         assert_bitwise_report(backend, &report);
-        let mut want = expected.clone();
+        assert_eq!(stdout(&output), expected, "{backend} differs from Linux");
         if backend == "kvm" {
-            for (linux, kvm) in IO_ACCESS_KVM_KNOWN_DIFFERENCES {
-                eprintln!("{test}: kvm: KNOWN DIFFERENCE: {kvm:?} where Linux gives {linux:?}");
-                want = want.replace(linux, kvm);
-            }
-        }
-        assert_eq!(stdout(&output), want, "{backend} differs from Linux");
-        if backend == "kvm" {
-            // The refusal by the reader's own capabilities is named once, at
-            // Hermit's default level (Claude review, round 2), in a run
-            // without --verify, whose runs' warnings go to their logs.
+            // No refusal is named any more, since the model gives Linux's
+            // answer rather than a difference to warn about: a run without
+            // --verify, whose warnings reach its output, prints the same
+            // lines and no such warning.
             let plain = [
                 "--backend",
                 backend,
@@ -15451,7 +15402,7 @@ fn a_tasks_io_asks_ptrace_may_access_at_every_show_on_every_backend() {
             ];
             let output = hermit(&plain);
             assert_success(&output, &plain);
-            assert_eq!(stdout(&output), want, "kvm without --verify");
+            assert_eq!(stdout(&output), expected, "kvm without --verify");
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert_eq!(
                 stderr
@@ -15460,8 +15411,8 @@ fn a_tasks_io_asks_ptrace_may_access_at_every_show_on_every_backend() {
                          caller has no CAP_SYS_PTRACE"
                     )
                     .count(),
-                1,
-                "kvm names its refusal once: {stderr}"
+                0,
+                "kvm warns of no access difference: {stderr}"
             );
         }
     }
@@ -16629,9 +16580,9 @@ fn a_guest_memfd_with_a_stand_in_name_stays_a_memfd_outside_the_proc_level_on_ev
 /// `CAP_SYS_PTRACE`), a `CLONE_NEWUSER` child and its creator, and a
 /// `CLONE_VM` child that makes the shared map not dumpable. Each reaches
 /// bitwise parity; ptrace and e9patch print the same lines, and KVM differs
-/// in the lines `KVM_KNOWN_DIFFERENCES` names (its provider refuses every
-/// `/proc` file, so the caller's own CAP_SYS_PTRACE decides there, and it
-/// refuses `clone(CLONE_NEWUSER)` and a `CLONE_VM` process).
+/// in the lines `KVM_KNOWN_DIFFERENCES` names (it refuses
+/// `clone(CLONE_NEWUSER)` and a `CLONE_VM` process; the access lines are
+/// Linux's, which Detcore's model of the check decides there).
 /// The guest checks the same relations natively first.
 ///
 /// DBT, SaBRe, LiteInst and in-guest-trap report no initial stack pointer, so
@@ -16709,12 +16660,14 @@ fn detcore_renders_process_auxv_on_every_backend() {
          EACCES, own opened\n",
         "access: dumpable again: dumpable 1, creator opened, helper without CAP_SYS_PTRACE \
          EACCES, own opened\n",
-        KVM_KNOWN_DIFFERENCES[0].0,
+        "access: without CAP_SYS_PTRACE, dumpable: dumpable 1, creator opened, helper without \
+         CAP_SYS_PTRACE opened, own opened\n",
         "access: without CAP_SYS_PTRACE, not dumpable: dumpable 0, creator opened, helper \
          without CAP_SYS_PTRACE EACCES, own opened\n",
+        "access: without CAP_SYS_PTRACE in its bounding set, then exec: dumpable 1, creator \
+         opened, helper without CAP_SYS_PTRACE opened, own opened\n",
+        KVM_KNOWN_DIFFERENCES[0].0,
         KVM_KNOWN_DIFFERENCES[1].0,
-        KVM_KNOWN_DIFFERENCES[2].0,
-        KVM_KNOWN_DIFFERENCES[3].0,
         "exec: a descriptor opened before exec reads the old image's vector, also after a \
          rewind; the new image reads its own, another\n",
     ] {
@@ -16725,12 +16678,10 @@ fn detcore_renders_process_auxv_on_every_backend() {
     }
     for (backend, output) in &outputs[1..] {
         if *backend == "kvm" {
-            // KVM's provider refuses every /proc file, so the kernel beneath
-            // cannot decide another process's open there, and the fallback
-            // asks only for the caller's own CAP_SYS_PTRACE, refusing two
-            // opens Linux allows without it; and the provider refuses
-            // clone(CLONE_NEWUSER) and a CLONE_VM process by name, so the
-            // guest does not attempt them.
+            // KVM's provider refuses clone(CLONE_NEWUSER) and a CLONE_VM
+            // process by name, so the guest does not attempt them. The
+            // access lines need no replacement: Detcore's model of
+            // ptrace_may_access answers them as Linux does.
             let mut expected = first.clone();
             for (linux, kvm) in KVM_KNOWN_DIFFERENCES {
                 eprintln!("{test}: kvm: KNOWN DIFFERENCE: {kvm:?} where Linux gives {linux:?}");
@@ -92594,7 +92545,9 @@ fn the_callers_own_proc_directories_answer_as_linux() {
 /// guest's read-listed mode). Since Reverie #1319 the backend's memory
 /// map is complete and `smaps_rollup` is listed (and native Linux lists
 /// it too), and `smaps` renders each mapping's flags from it
-/// (`MappingFact::vm_flags`).
+/// (`MappingFact::vm_flags`); since package K slice K10 `maps` is listed
+/// and rendered from the same map, and the read-listed mode holds it to a
+/// read that doesn't refuse, in both directories.
 /// Then the guest's other modes ([`OWN_DIRECTORY_MODES`]): the open of
 /// `/proc/self` itself (`O_PATH|O_NOFOLLOW`), by its plain spelling and
 /// through `..`, which opens the link on Linux and for which this backend has
@@ -92624,6 +92577,7 @@ fn run_kvm_the_callers_own_proc_directories_answer_as_linux() {
         "cmdline/r",
         "stat/r",
         "statm/r",
+        "maps/r",
         "mounts/r",
         "mountinfo/r",
         "smaps/r",

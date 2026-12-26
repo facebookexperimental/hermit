@@ -411,6 +411,29 @@ static void raise_effective(int capability) {
   }
 }
 
+/* The threaded target's second thread: reports its tid, then waits
+ * with its process until the reader is done. */
+static int io_access_ready[2];
+static int io_access_release[2];
+static void* io_access_thread(void* unused) {
+  (void)unused;
+  int tid = (int)syscall(SYS_gettid);
+  if (write(io_access_ready[1], &tid, sizeof(tid)) != (ssize_t)sizeof(tid)) {
+    _exit(5);
+  }
+  char byte;
+  while (read(io_access_release[0], &byte, 1) == 1 && byte == 'd') {
+    if (prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) != 0) {
+      _exit(4);
+    }
+    if (write(io_access_ready[1], "d", 1) != 1) {
+      _exit(5);
+    }
+  }
+  _exit(0);
+  return NULL;
+}
+
 static void io_access(void) {
   if (pipe(to_target) != 0 || pipe(from_target) != 0) {
     die("pipe: %s", strerror(errno));
@@ -542,6 +565,198 @@ static void io_access(void) {
   if (waitpid(target, &status, 0) != target || !WIFEXITED(status) ||
       WEXITSTATUS(status) != 0) {
     die("the target failed (status %#x)", status);
+  }
+
+  /* A target that exits while it isn't dumpable: Linux 7.1 keeps the
+   * dumpability its exit saved (task_still_dumpable), and only
+   * CAP_SYS_PTRACE in the initial user namespace overrides it, which a
+   * guest root in its own namespace doesn't hold. The reader has the
+   * capability in its effective set throughout. */
+  if (pipe(to_target) != 0 || pipe(from_target) != 0) {
+    die("pipe: %s", strerror(errno));
+  }
+  target = fork();
+  if (target < 0) {
+    die("fork: %s", strerror(errno));
+  }
+  if (target == 0) {
+    target_main();
+  }
+  close(to_target[0]);
+  close(from_target[1]);
+  snprintf(path, sizeof(path), "/proc/%d/io", (int)target);
+  int saved = open(path, O_RDONLY | O_CLOEXEC);
+  if (saved < 0) {
+    die("open %s: %s", path, strerror(errno));
+  }
+  tell_target('n');
+  await_target_exit(target);
+  say("io access: with CAP_SYS_PTRACE, an exited target that wasn't dumpable: read %s",
+      read_answer(saved, 4096));
+  close(saved);
+  if (waitpid(target, &status, 0) != target || !WIFEXITED(status) ||
+      WEXITSTATUS(status) != 0) {
+    die("the second target failed (status %#x)", status);
+  }
+
+  /* A nondumpable target with a second thread, through both of the
+   * thread's spellings: /proc/<tid>, whose top-level number is the
+   * thread, and /proc/<pid>/task/<tid>. The target drops
+   * CAP_SYS_PTRACE from permitted and effective first, so commoncap's
+   * subset rule passes and only dumpability decides. Dumpability
+   * belongs to the process, so neither spelling leaks it, and the
+   * live thread reads with the capability. */
+  int* ready = io_access_ready;
+  if (pipe(ready) != 0 || pipe(to_target) != 0 || pipe(io_access_release) != 0) {
+    die("pipe: %s", strerror(errno));
+  }
+  target = fork();
+  if (target < 0) {
+    die("fork: %s", strerror(errno));
+  }
+  if (target == 0) {
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) {
+      _exit(4);
+    }
+    {
+      struct __user_cap_header_struct h = {_LINUX_CAPABILITY_VERSION_3, 0};
+      struct __user_cap_data_struct d[2];
+      memset(d, 0, sizeof(d));
+      if (syscall(SYS_capget, &h, d) != 0) {
+        _exit(6);
+      }
+      d[CAP_SYS_PTRACE / 32].effective &= ~(1u << (CAP_SYS_PTRACE % 32));
+      d[CAP_SYS_PTRACE / 32].permitted &= ~(1u << (CAP_SYS_PTRACE % 32));
+      if (syscall(SYS_capset, &h, d) != 0) {
+        _exit(7);
+      }
+    }
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, io_access_thread, NULL) != 0) {
+      _exit(8);
+    }
+    char byte;
+    if (read(to_target[0], &byte, 1) != 1) {
+      _exit(3);
+    }
+    /* The leader exits while its thread lives, on the reader's word. */
+    if (byte == 'z') {
+      syscall(SYS_exit, 0);
+    }
+    _exit(0);
+  }
+  close(ready[1]);
+  close(to_target[0]);
+  int thread_tid = 0;
+  if (read(ready[0], &thread_tid, sizeof(thread_tid)) != (ssize_t)sizeof(thread_tid)) {
+    die("read the thread's tid: %s", strerror(errno));
+  }
+  char top[64], below[64];
+  snprintf(top, sizeof(top), "/proc/%d/io", thread_tid);
+  snprintf(below, sizeof(below), "/proc/%d/task/%d/io", (int)target, thread_tid);
+  drop_effective(CAP_SYS_PTRACE);
+  const char* answers[3];
+  for (int i = 0; i < 2; i++) {
+    int descriptor = open(i == 0 ? top : below, O_RDONLY | O_CLOEXEC);
+    answers[i] = descriptor >= 0 ? read_answer(descriptor, 4096) : "not opened";
+    if (descriptor >= 0) {
+      close(descriptor);
+    }
+  }
+  raise_effective(CAP_SYS_PTRACE);
+  int descriptor = open(below, O_RDONLY | O_CLOEXEC);
+  answers[2] = descriptor >= 0 ? read_answer(descriptor, 4096) : "not opened";
+  if (descriptor >= 0) {
+    close(descriptor);
+  }
+  say("io access: a nondumpable target's thread, without CAP_SYS_PTRACE: /proc/<tid>/io %s, "
+      "/proc/<pid>/task/<tid>/io %s; with it, the live thread %s",
+      answers[0], answers[1], answers[2]);
+  /* The leader exits while the thread lives. The thread still has a
+   * memory map, so with the capability it reads through both
+   * spellings, and without it dumpability alone refuses. */
+  char leader_path[64];
+  snprintf(leader_path, sizeof(leader_path), "/proc/%d/io", (int)target);
+  int leader_io = open(leader_path, O_RDONLY | O_CLOEXEC);
+  if (leader_io < 0) {
+    die("open %s: %s", leader_path, strerror(errno));
+  }
+  if (write(to_target[1], "z", 1) != 1) {
+    die("write to the threaded target: %s", strerror(errno));
+  }
+  int saw_zombie = 0;
+  struct timespec deadline;
+  clock_gettime(CLOCK_MONOTONIC, &deadline);
+  deadline.tv_sec += 10;
+  for (;;) {
+    char stat_path[64], text[512];
+    snprintf(stat_path, sizeof(stat_path), "/proc/%d/stat", (int)target);
+    int stat_fd = open(stat_path, O_RDONLY | O_CLOEXEC);
+    ssize_t length = stat_fd >= 0 ? read(stat_fd, text, sizeof(text) - 1) : -1;
+    if (stat_fd >= 0) {
+      close(stat_fd);
+    }
+    if (length > 0) {
+      text[length] = 0;
+      char* close_paren = strrchr(text, ')');
+      if (close_paren && close_paren[1] == ' ' && close_paren[2] == 'Z') {
+        saw_zombie = 1;
+        break;
+      }
+    }
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (now.tv_sec > deadline.tv_sec ||
+        (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) {
+      break;
+    }
+    sched_yield();
+  }
+  if (!saw_zombie) {
+    die("the leader never showed Z in /proc/%d/stat", (int)target);
+  }
+  const char* zombie[4];
+  for (int round = 0; round < 2; round++) {
+    if (round == 1) {
+      drop_effective(CAP_SYS_PTRACE);
+    }
+    for (int i = 0; i < 2; i++) {
+      int descriptor2 = open(i == 0 ? top : below, O_RDONLY | O_CLOEXEC);
+      zombie[round * 2 + i] =
+          descriptor2 >= 0 ? read_answer(descriptor2, 4096) : "not opened";
+      if (descriptor2 >= 0) {
+        close(descriptor2);
+      }
+    }
+  }
+  raise_effective(CAP_SYS_PTRACE);
+  say("io access: the leader a zombie, its thread live: with CAP_SYS_PTRACE /proc/<tid>/io %s, "
+      "/proc/<pid>/task/<tid>/io %s; without it %s, %s",
+      zombie[0], zombie[1], zombie[2], zombie[3]);
+  /* The live thread makes the shared map dumpable again. Linux 7.1
+   * saved the leader's dumpability at its exit, so a capable reader
+   * holding the leader's io from before still gets EACCES. */
+  if (write(io_access_release[1], "d", 1) != 1) {
+    die("tell the thread: %s", strerror(errno));
+  }
+  char ack;
+  if (read(ready[0], &ack, 1) != 1) {
+    die("the thread didn't answer: %s", strerror(errno));
+  }
+  say("io access: the thread made the map dumpable again, with CAP_SYS_PTRACE: the zombie "
+      "leader's pre-opened io %s",
+      read_answer(leader_io, 4096));
+  close(leader_io);
+  if (write(io_access_release[1], "q", 1) != 1) {
+    die("release the thread: %s", strerror(errno));
+  }
+  close(ready[0]);
+  close(to_target[1]);
+  close(io_access_release[0]);
+  close(io_access_release[1]);
+  if (waitpid(target, &status, 0) != target || !WIFEXITED(status) ||
+      WEXITSTATUS(status) != 0) {
+    die("the threaded target failed (status %#x)", status);
   }
 }
 

@@ -30429,6 +30429,13 @@ mod inject_fstat_scratch {
         /// The effective set an injected capget reports (the permitted set is
         /// every capability).
         capget_effective: u64,
+        /// The permitted set an injected capget of another task reports,
+        /// where a test scripts one; every capability otherwise.
+        capget_foreign_permitted: Option<u64>,
+        /// What the process table says of an access check's task, where a
+        /// test scripts it: its leader's number and whether the described
+        /// task has no memory map. The named task itself, live, otherwise.
+        access_task: Option<(Option<i32>, bool)>,
         /// A page of its own for the stack scratch, in place of the arena.
         scratch_page: Option<usize>,
         /// A failing commit's partial write, and whether it then makes the
@@ -30552,6 +30559,8 @@ mod inject_fstat_scratch {
                 answers_time: false,
                 reopened_id: None,
                 capget_effective: (1 << 41) - 1,
+                capget_foreign_permitted: None,
+                access_task: None,
                 scratch_page: None,
                 commit_partial: false,
                 protect_page_on_commit_failure: false,
@@ -30705,6 +30714,33 @@ mod inject_fstat_scratch {
             if let GlobalRequest::Sigalrm(control) = &message.2 {
                 self.sigalrm_controls.lock().unwrap().push(*control);
                 return (None, GlobalResponse::Sigalrm(false));
+            }
+            if let GlobalRequest::TaskStatFacts(named, _) = &message.2 {
+                let process = match self.access_task {
+                    Some((leader, _)) => leader,
+                    None => Some(named.as_raw()),
+                };
+                return (
+                    None,
+                    GlobalResponse::TaskStatFacts(crate::procfs::task_stat::TaskStatFacts {
+                        process,
+                        ..Default::default()
+                    }),
+                );
+            }
+            if let GlobalRequest::ProcfsTask(named, _) = &message.2 {
+                return (
+                    None,
+                    GlobalResponse::ProcfsTask(crate::procfs::listing::ProcfsTaskAnswer {
+                        exists: true,
+                        without_mm: self.access_task.is_some_and(|(_, without)| without),
+                        leader: match self.access_task {
+                            Some((leader, _)) => leader,
+                            None => Some(named.as_raw()),
+                        },
+                        ..Default::default()
+                    }),
+                );
             }
             if let GlobalRequest::CreateChildThread(..) = &message.2 {
                 return (None, GlobalResponse::CreateChildThread(None));
@@ -31051,15 +31087,27 @@ mod inject_fstat_scratch {
                     i64::from(fd)
                 }
                 Syscall::Capget(call) => {
-                    // Every capability, in the effective and permitted sets.
+                    // The scripted effective set, and every capability
+                    // permitted but for another task's scripted set. The
+                    // header's pid (its second word) names the task, 0 for
+                    // the caller.
                     let data = call.data().expect("capget without data").as_raw();
+                    let header = call.header().expect("capget without a header").as_raw();
+                    let mut pid = [0_u8; 4];
+                    self.memory()
+                        .read_exact(Addr::<u8>::from_raw(header + 4).unwrap(), &mut pid)
+                        .unwrap();
                     let effective = self.capget_effective;
+                    let permitted = match self.capget_foreign_permitted {
+                        Some(permitted) if i32::from_ne_bytes(pid) != 0 => permitted,
+                        _ => (1 << 41) - 1,
+                    };
                     let words: [u32; 6] = [
                         effective as u32,
-                        u32::MAX,
+                        permitted as u32,
                         0,
                         (effective >> 32) as u32,
-                        0x1ff,
+                        (permitted >> 32) as u32,
                         0,
                     ];
                     let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
@@ -34232,6 +34280,7 @@ mod inject_fstat_scratch {
                 thread_incarnation: None,
                 mm: Some(opener),
                 runtime_private_memory: None,
+                leader: None,
             },
             opener,
         )
@@ -34415,6 +34464,7 @@ mod inject_fstat_scratch {
                     thread_incarnation: None,
                     mm: Some(opener),
                     runtime_private_memory: None,
+                    leader: None,
                 },
                 opener,
             )
@@ -34495,8 +34545,9 @@ mod inject_fstat_scratch {
     /// - the target's probe opens: allowed, one probe;
     /// - it is refused while the caller's `/proc/thread-self/stat` opens: the
     ///   refusal's errno;
-    /// - both are refused with EACCES (the provider's backstop): the caller's
-    ///   CAP_SYS_PTRACE decides, with and without it;
+    /// - both are refused with EACCES (the provider's backstop): Detcore's
+    ///   model decides, which a caller holding CAP_SYS_PTRACE passes and
+    ///   one without it fails while the task permits every capability;
     /// - both fail with EMFILE (a full descriptor table): EMFILE, never the
     ///   fallback's EACCES;
     /// - an open Reverie reports did not run (ERESTARTSYS) is retried.
@@ -34545,10 +34596,10 @@ mod inject_fstat_scratch {
                 false,
             ),
         ] {
-            let (_tool, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(true);
+            let (tool, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(true);
             guest.open_errors.extend(errors.clone());
             guest.capget_effective = effective;
-            let result = Detcore::ptrace_read_allowed(&mut guest, TARGET).await;
+            let result = tool.ptrace_read_allowed(&mut guest, TARGET).await;
             assert_eq!(result.unwrap(), answer, "{errors:?}");
             assert_eq!(paths(&guest), probes, "{errors:?}");
             assert_eq!(
@@ -34561,6 +34612,228 @@ mod inject_fstat_scratch {
                 guest.take_scratch_page().iter().all(|byte| *byte == 0xa5),
                 "{errors:?}: the scratch is left modified"
             );
+        }
+    }
+
+    /// Where the kernel beneath serves no `/proc`, Detcore's model of
+    /// Linux's check decides another process's `auxv`, through the real
+    /// `ptrace_read_allowed`: a dumpable task whose permitted set the
+    /// caller's effective set covers opens without `CAP_SYS_PTRACE`, as
+    /// Linux allows it; the same task not dumpable, or permitting a
+    /// capability the caller lacks, is EACCES; and `CAP_SYS_PTRACE` in the
+    /// caller's effective set passes every part. The processes are ones no
+    /// parallel test records facts for, and their entries go at the end.
+    #[tokio::test]
+    async fn the_modeled_auxv_access_check_answers_as_linux() {
+        let caller = DetPid::from_raw(930_770);
+        let target = DetPid::from_raw(930_771);
+        let task = crate::procfs::BoundTask {
+            process: target.as_raw(),
+            thread: None,
+        };
+        crate::tool_global::forget_pidfd_state_for_test(caller);
+        crate::tool_global::forget_pidfd_state_for_test(target);
+        crate::tool_global::note_task_clone_access_facts(target, caller, false, false);
+        let all = (1_u64 << 41) - 1;
+        let without_ptrace = all & !(1 << 19);
+        for (dumpable, effective, permitted, answer) in [
+            (true, without_ptrace, without_ptrace, Ok(())),
+            (true, without_ptrace, all, Err(Errno::EACCES)),
+            (false, without_ptrace, without_ptrace, Err(Errno::EACCES)),
+            (false, all, all, Ok(())),
+        ] {
+            crate::tool_global::set_task_dumpable(target, dumpable);
+            let (tool, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(true);
+            guest.thread.detpid = Some(caller);
+            guest.open_errors.extend([Errno::EACCES, Errno::EACCES]);
+            guest.capget_effective = effective;
+            guest.capget_foreign_permitted = Some(permitted);
+            let result = tool.ptrace_read_allowed(&mut guest, task).await;
+            assert_eq!(
+                result.unwrap(),
+                answer,
+                "dumpable {dumpable}, effective {effective:#x}, permitted {permitted:#x}"
+            );
+            assert_eq!(
+                guest
+                    .injected
+                    .iter()
+                    .filter(|sysno| **sysno == Sysno::capget)
+                    .count(),
+                2,
+                "both tasks' sets are read"
+            );
+            assert!(guest.take_scratch_page().iter().all(|byte| *byte == 0xa5));
+        }
+        crate::tool_global::forget_pidfd_state_for_test(caller);
+        crate::tool_global::forget_pidfd_state_for_test(target);
+    }
+
+    /// Dumpability lives on the address space, so a `CLONE_VM` partner
+    /// that makes the shared map not dumpable refuses the creator's
+    /// `auxv` too, where the model decides: through the real
+    /// `ptrace_read_allowed`, with the partner's change recorded as
+    /// `PR_SET_DUMPABLE` records it. A forked child doesn't share it.
+    #[tokio::test]
+    async fn a_shared_address_space_shares_its_dumpability() {
+        let caller = DetPid::from_raw(930_780);
+        let creator = DetPid::from_raw(930_781);
+        let partner = DetPid::from_raw(930_782);
+        let forked = DetPid::from_raw(930_783);
+        for process in [caller, creator, partner, forked] {
+            crate::tool_global::forget_pidfd_state_for_test(process);
+        }
+        crate::tool_global::note_task_clone_access_facts(creator, caller, false, false);
+        crate::tool_global::note_task_clone_access_facts(partner, creator, false, true);
+        crate::tool_global::note_task_clone_access_facts(forked, creator, false, false);
+        crate::tool_global::set_task_dumpable(partner, false);
+        assert!(
+            !crate::tool_global::task_access_facts(creator)
+                .unwrap()
+                .dumpable
+        );
+        assert!(
+            crate::tool_global::task_access_facts(forked)
+                .unwrap()
+                .dumpable
+        );
+        let (tool, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(true);
+        guest.thread.detpid = Some(caller);
+        guest.open_errors.extend([Errno::EACCES, Errno::EACCES]);
+        guest.capget_effective = ((1_u64 << 41) - 1) & !(1 << 19);
+        guest.capget_foreign_permitted = Some(0);
+        let task = crate::procfs::BoundTask {
+            process: creator.as_raw(),
+            thread: None,
+        };
+        assert_eq!(
+            tool.ptrace_read_allowed(&mut guest, task).await.unwrap(),
+            Err(Errno::EACCES)
+        );
+        // An exec is a new address space: the partner's later change
+        // doesn't reach it.
+        crate::tool_global::reset_task_dumpable_for_exec(creator);
+        crate::tool_global::set_task_dumpable(partner, false);
+        assert!(
+            crate::tool_global::task_access_facts(creator)
+                .unwrap()
+                .dumpable
+        );
+        for process in [caller, creator, partner, forked] {
+            crate::tool_global::forget_pidfd_state_for_test(process);
+        }
+    }
+
+    /// A nondumpable multithreaded target is refused through both of
+    /// its thread's spellings, where the model decides: `/proc/<tid>`,
+    /// whose top-level number is the thread and has no facts of its own,
+    /// and `/proc/<pid>/task/<tid>`. The same thread live, with the
+    /// capability, reads through the second spelling, since whether it
+    /// has a memory map is its own answer and not its leader's exit.
+    /// A pure read of the facts mints none, so the strict decision's
+    /// refusal still has something to fire on.
+    #[tokio::test]
+    async fn a_threads_spellings_ask_about_its_process() {
+        let caller = DetPid::from_raw(930_790);
+        let leader = DetPid::from_raw(930_791);
+        let thread = 930_792;
+        for process in [caller, leader] {
+            crate::tool_global::forget_pidfd_state_for_test(process);
+        }
+        crate::tool_global::note_task_clone_access_facts(leader, caller, false, false);
+        crate::tool_global::set_task_dumpable(leader, false);
+        let all = (1_u64 << 41) - 1;
+        for (task, effective, without_mm, answer) in [
+            (
+                crate::procfs::BoundTask {
+                    process: thread,
+                    thread: None,
+                },
+                all & !(1 << 19),
+                false,
+                Err(Errno::EACCES),
+            ),
+            (
+                crate::procfs::BoundTask {
+                    process: leader.as_raw(),
+                    thread: Some(thread),
+                },
+                all & !(1 << 19),
+                false,
+                Err(Errno::EACCES),
+            ),
+            (
+                crate::procfs::BoundTask {
+                    process: leader.as_raw(),
+                    thread: Some(thread),
+                },
+                all,
+                false,
+                Ok(()),
+            ),
+            (
+                crate::procfs::BoundTask {
+                    process: leader.as_raw(),
+                    thread: Some(thread),
+                },
+                all,
+                true,
+                Err(Errno::EACCES),
+            ),
+        ] {
+            let (tool, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(true);
+            guest.thread.detpid = Some(caller);
+            guest.open_errors.extend([Errno::EACCES, Errno::EACCES]);
+            guest.capget_effective = effective;
+            guest.capget_foreign_permitted = Some(0);
+            guest.access_task = Some((Some(leader.as_raw()), without_mm));
+            assert_eq!(
+                tool.ptrace_read_allowed(&mut guest, task).await.unwrap(),
+                answer,
+                "{task:?}"
+            );
+        }
+        let unrecorded = DetPid::from_raw(930_793);
+        crate::tool_global::forget_pidfd_state_for_test(unrecorded);
+        assert!(crate::tool_global::task_access_facts_or_initial(unrecorded).dumpable);
+        assert!(crate::tool_global::task_access_facts(unrecorded).is_none());
+        for process in [caller, leader] {
+            crate::tool_global::forget_pidfd_state_for_test(process);
+        }
+    }
+
+    /// An exited task keeps the dumpability its exit saved: the leader
+    /// exits nondumpable, its live partner makes the shared map
+    /// dumpable again, and a capable reader still gets EACCES for the
+    /// leader where the model decides.
+    #[tokio::test]
+    async fn an_exited_task_keeps_its_saved_dumpability() {
+        let caller = DetPid::from_raw(930_800);
+        let leader = DetPid::from_raw(930_801);
+        let partner = DetPid::from_raw(930_802);
+        for process in [caller, leader, partner] {
+            crate::tool_global::forget_pidfd_state_for_test(process);
+        }
+        crate::tool_global::note_task_clone_access_facts(leader, caller, false, false);
+        crate::tool_global::note_task_clone_access_facts(partner, leader, false, true);
+        crate::tool_global::set_task_dumpable(leader, false);
+        crate::tool_global::save_task_dumpability(leader, leader);
+        crate::tool_global::set_task_dumpable(partner, true);
+        let (tool, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(true);
+        guest.thread.detpid = Some(caller);
+        guest.open_errors.extend([Errno::EACCES, Errno::EACCES]);
+        guest.capget_foreign_permitted = Some(0);
+        guest.access_task = Some((Some(leader.as_raw()), true));
+        let task = crate::procfs::BoundTask {
+            process: leader.as_raw(),
+            thread: None,
+        };
+        assert_eq!(
+            tool.ptrace_read_allowed(&mut guest, task).await.unwrap(),
+            Err(Errno::EACCES)
+        );
+        for process in [caller, leader, partner] {
+            crate::tool_global::forget_pidfd_state_for_test(process);
         }
     }
 
@@ -34577,17 +34850,17 @@ mod inject_fstat_scratch {
     #[tokio::test]
     async fn guest_stack_scratch_failures_go_to_the_failure_policy() {
         // A commit that fails, put back.
-        let (_tool, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(false);
+        let (tool, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(false);
         guest.commit_partial = true;
-        let result = Detcore::ptrace_read_allowed(&mut guest, TARGET).await;
+        let result = tool.ptrace_read_allowed(&mut guest, TARGET).await;
         assert_eq!(policy_errno(result.unwrap_err()), Errno::EOPNOTSUPP);
         assert!(guest.injected.is_empty());
         assert!(guest.take_scratch_page().iter().all(|byte| *byte == 0xa5));
         // A partial write that cannot be put back.
-        let (_tool, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(false);
+        let (tool, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(false);
         guest.commit_partial = true;
         guest.protect_page_on_commit_failure = true;
-        let result = Detcore::ptrace_read_allowed(&mut guest, TARGET).await;
+        let result = tool.ptrace_read_allowed(&mut guest, TARGET).await;
         assert_eq!(policy_errno(result.unwrap_err()), Errno::EOPNOTSUPP);
         assert!(guest.injected.is_empty());
         guest.take_scratch_page();
@@ -34600,9 +34873,9 @@ mod inject_fstat_scratch {
         guest.take_scratch_page();
         // A probe whose scratch cannot be put back: its descriptor is still
         // closed.
-        let (_tool, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(true);
+        let (tool, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(true);
         guest.protect_page_on = Some(Sysno::openat);
-        let result = Detcore::ptrace_read_allowed(&mut guest, TARGET).await;
+        let result = tool.ptrace_read_allowed(&mut guest, TARGET).await;
         assert_eq!(policy_errno(result.unwrap_err()), Errno::EOPNOTSUPP);
         assert_eq!(guest.closed, guest.opened_fds);
         guest.take_scratch_page();
@@ -34627,9 +34900,9 @@ mod inject_fstat_scratch {
     /// policy's, never a silent leak.
     #[tokio::test]
     async fn the_auxv_access_probe_closes_its_descriptor_as_linux_close_allows() {
-        let (_tool, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(true);
+        let (tool, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(true);
         guest.close_errors.push_back(Errno::ERESTARTSYS);
-        let result = Detcore::ptrace_read_allowed(&mut guest, TARGET).await;
+        let result = tool.ptrace_read_allowed(&mut guest, TARGET).await;
         assert_eq!(result.unwrap(), Ok(()));
         let [fd] = guest.opened_fds[..] else { panic!() };
         assert_eq!(
@@ -34640,9 +34913,9 @@ mod inject_fstat_scratch {
         assert_eq!(guest.closed, [fd]);
         guest.take_scratch_page();
         for (errno, failed) in [(Errno::EINTR, false), (Errno::EBADF, true)] {
-            let (_tool, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(true);
+            let (tool, mut guest) = ScriptedGuest::<crate::SeededMode>::with_scratch_page(true);
             guest.close_errors.push_back(errno);
-            let result = Detcore::ptrace_read_allowed(&mut guest, TARGET).await;
+            let result = tool.ptrace_read_allowed(&mut guest, TARGET).await;
             let [fd] = guest.opened_fds[..] else { panic!() };
             assert_eq!(guest.close_attempts, [fd], "{errno} is not retried");
             match result {

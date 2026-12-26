@@ -647,8 +647,10 @@ static void access_case(const char* name, int drop, int dumpable, int exec, char
     unsigned long long effective = effective_capabilities();
     answers[1] = open_answer(path, expected, exec ? (size_t)exec_length : stack_auxv_length);
     /* Whether this kernel reports another process's capabilities, which
-     * the open's check needs: Linux does; KVM's provider answers capget for
-     * the caller only (ESRCH), and Detcore then refuses the open. */
+     * the open's check needs: Linux does, and so does KVM's provider now,
+     * from the target task's published sets, so Detcore's model of the
+     * check has what Linux's answer turns on. A kernel that won't report
+     * them leaves the helper refused. */
     struct __user_cap_header_struct header = {_LINUX_CAPABILITY_VERSION_3, target};
     struct __user_cap_data_struct data[2];
     answers[2] = syscall(SYS_capget, &header, data) == 0;
