@@ -10524,9 +10524,7 @@ fn futex_wake_yields_parses_round_trips_and_is_refused_where_inert() {
 /// ptrace.
 #[test]
 fn work_span_report_is_refused_where_there_are_no_turns() {
-    // Its image paths reach Hermit's cache and podman: keep both in this test's own folder.
-    let isolated_home = tempfile::tempdir().expect("an isolated cache root and podman home");
-    let _isolated = crate::app::image_source::test_seam::cache_root_at(isolated_home.path());
+    // No cache root: this image-specific refusal must not reach podman.
     let mut accepted = run_opts_for(&["hermit", "run", "--work-span-report=/var/ws.json", "prog"]);
     accepted.validate_args_with_perf_support(true).unwrap();
     for (argv, expected) in [
@@ -13936,6 +13934,223 @@ fn real_root_image_refusal_precedes_every_store_path() {
     assert_refused("raw launch", result.unwrap_err());
 }
 
+/// The image-specific refusals beyond `--real-root-no-userns`, whose
+/// own case above already covers every store path, come before
+/// the image is identified, at each entry that would otherwise reach it first:
+/// argument validation, the auto CPU profile (`main` admits it before
+/// validation, and it materializes the rootfs to read the guest), and
+/// the dispatch that can hand the run to the `--dap-listen` supervisor,
+/// which binds a listener and reads the image's configuration through
+/// `guest_command`. That is the whole claim. A generic refusal that
+/// validation decides later, such as `--pid-base` with
+/// `--no-sequentialize-threads`, can still pull and materialize an
+/// image first, and so can an output-visibility check in `main`; those
+/// are a separate slice, not covered here.
+///
+/// This test holds no cache root on purpose, so the podman seam's panic
+/// (`podman_store::isolate_for_test`) is the oracle for the store
+/// reference: any case that reaches the store fails here by name
+/// instead of passing quietly in a temporary home, as its
+/// cache-holding siblings did. A local `oci-dir:` image never reaches
+/// podman, so the recheck case at the end is pinned by its message
+/// rather than by that panic.
+#[test]
+fn image_specific_refusals_come_before_the_store() {
+    let image = "--image=busybox@sha256:deadbeef";
+    // Through `main` itself, because the dispatch is only worth pinning
+    // if `main` really routes a DAP supervisor through it. Clap refuses
+    // a typed `--image` beside `--dap-listen`, so this is the shape
+    // `hermit oci run` creates instead: it resolves its positional
+    // image, calls `set_image`, and hands the run to `RunOpts::main`.
+    // `oci run` refuses these options itself before it opens the store,
+    // which leaves the dispatch as the door an in-process caller, or a
+    // future entry that sets an image, would walk through. Without the
+    // refusal there, the supervisor binds its port and probes podman
+    // for the image's configuration, and the seam panics.
+    let args = crate::app::Args::try_parse_from([
+        "hermit",
+        "run",
+        "--work-span-report=/var/ws.json",
+        "--dap-listen=127.0.0.1:0",
+        "/bin/sh",
+    ])
+    .unwrap();
+    let crate::app::Subcommand::Run(mut options) = args.command else {
+        unreachable!()
+    };
+    options.set_image("busybox@sha256:deadbeef".to_owned());
+    let message = format!("{:#}", options.main(&args.global).unwrap_err());
+    assert!(
+        message.contains("--image replaces its root"),
+        "DAP supervisor through main: {message}"
+    );
+    for (argv, named) in [
+        (
+            vec!["hermit", "run", image, "--no-namespace", "/bin/sh"],
+            "incompatible with --no-namespace",
+        ),
+        (
+            vec!["hermit", "--backend=liteinst", "run", image, "/bin/sh"],
+            "supports the ptrace and kvm backends",
+        ),
+        (
+            vec!["hermit", "run", image, "--namespace-only", "/bin/sh"],
+            "cannot be combined with --namespace-only",
+        ),
+        (
+            vec![
+                "hermit",
+                "run",
+                image,
+                "--work-span-report=/var/ws.json",
+                "/bin/sh",
+            ],
+            "--image replaces its root",
+        ),
+        (
+            vec!["hermit", "run", image, "--rewrite-exclusives", "/bin/sh"],
+            "a guest run from an OCI image",
+        ),
+        (
+            vec![
+                "hermit",
+                "run",
+                image,
+                "--mount=type=volume,target=/data",
+                "/bin/sh",
+            ],
+            "type=volume is not supported",
+        ),
+        (
+            vec!["hermit", "run", image, "--bind=/srv:/proc/x", "/bin/sh"],
+            "--bind target /proc/x is inside /proc",
+        ),
+    ] {
+        let mut validated = run_opts_for(&argv);
+        let message = format!(
+            "{:#}",
+            validated.validate_args_with_perf_support(true).unwrap_err()
+        );
+        assert!(message.contains(named), "{argv:?} validation: {message}");
+        // The default profile is auto, so admission resolves the image
+        // program before validation ever runs in `main`.
+        let mut admitted = run_opts_for(&argv);
+        assert_eq!(
+            admitted.det_opts.det_config.cpu_profile,
+            detcore_model::cpu_profile::CpuProfile::Auto
+        );
+        let message = format!("{:#}", admitted.admit_cpu_profile().unwrap_err());
+        assert!(message.contains(named), "{argv:?} admission: {message}");
+        // The dispatch `main` runs before either of those. A listener
+        // is set on the parsed options for the reason given above:
+        // clap won't type one beside `--image`, but an image set after
+        // parsing reaches the supervisor all the same. The global
+        // backend is passed back in as `main` passes it, since the
+        // dispatch installs it and an unqualified backend is one of
+        // the seven.
+        let mut dispatched = run_opts_for(&argv);
+        dispatched.dap_listen = Some("127.0.0.1:0".to_owned());
+        let backend = dispatched.backend;
+        let message = format!(
+            "{:#}",
+            dispatched
+                .dispatch_before_validation(backend, None)
+                .unwrap_err()
+        );
+        assert!(message.contains(named), "{argv:?} dispatch: {message}");
+    }
+    // Resolving the program once doesn't settle the options. Analyze
+    // validates a trial, adds its workspace bind, and validates again
+    // (`runopts_add_binds`), so a bind added after the first validation
+    // has to meet the same refusals even though
+    // `image_program_resolved` is already set. The image here is a
+    // local `oci-dir:`, which the first validation legitimately reads
+    // without podman or a cache root.
+    let tmp = tempfile::TempDir::new().unwrap();
+    let local = tmp.path().join("image");
+    write_entrypoint_oci_dir(&local, "/bin/guest");
+    let local = format!("--image=oci-dir:{}", local.display());
+    let mut resolved = run_opts_for(&["hermit", "run", local.as_str(), "/bin/guest"]);
+    resolved.validate_args_with_perf_support(true).unwrap();
+    assert!(resolved.image_program_resolved);
+    resolved.bind.push("/srv:/proc/x".parse().unwrap());
+    let message = format!(
+        "{:#}",
+        resolved.validate_args_with_perf_support(true).unwrap_err()
+    );
+    assert!(
+        message.contains("--bind target /proc/x is inside /proc"),
+        "a bind added after resolution: {message}"
+    );
+}
+
+/// Exec-stop admission is a store door of its own: its domain check
+/// reads the image config through the guest command, and callers
+/// reach it from epoch capture, the outer entry, validation and the
+/// launch. The real-root case alone doesn't close it, because an
+/// exec-stop run names the in-guest-trap backend, which is itself an
+/// option an image cannot run. No cache root is held, so a build with
+/// the exec-stop launcher panics in the podman seam if admission
+/// probes the store first; a build without it returns the exec-stop
+/// refusal instead. Either way the image refusal has to be the one
+/// that's named, at admission and through validation alike.
+#[test]
+fn exec_stop_admission_refuses_image_options_before_the_store() {
+    for (argv, named) in [
+        (
+            vec![
+                "hermit",
+                "--backend=in-guest-trap",
+                "run",
+                "--in-guest-exec-stop",
+                "--image=busybox@sha256:deadbeef",
+                "--",
+                "/bin/sh",
+            ],
+            "supports the ptrace and kvm backends",
+        ),
+        // A second member of the list, so the case pins the list at
+        // this door rather than a backend check that happens to sit
+        // here: `--no-namespace` is refused ahead of the backend.
+        (
+            vec![
+                "hermit",
+                "--backend=in-guest-trap",
+                "run",
+                "--in-guest-exec-stop",
+                "--image=busybox@sha256:deadbeef",
+                "--no-namespace",
+                "--",
+                "/bin/sh",
+            ],
+            "incompatible with --no-namespace",
+        ),
+    ] {
+        let options = run_opts_for(&argv);
+        assert!(options.in_guest_exec_stop);
+        // Availability is explicit data, as the mapped precheck
+        // passes it, so no installed package decides whether the
+        // domain check would run.
+        let message = format!(
+            "{:#}",
+            options
+                .refuse_unready_exec_stop_with_availability(true)
+                .unwrap_err()
+        );
+        assert!(message.contains(named), "{argv:?} admission: {message}");
+        let message = format!("{:#}", options.clone().validate_args().unwrap_err());
+        assert!(message.contains(named), "{argv:?} validation: {message}");
+        let result = options.launch_in_container(
+            (),
+            "exec-stop image test",
+            None,
+            |_, _, _| -> Result<(), Error> { panic!("a refused image run reached container work") },
+        );
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(message.contains(named), "{argv:?} raw launch: {message}");
+    }
+}
+
 #[test]
 fn ptrace_backend_keeps_uts_assumption_with_namespaces() {
     // The default (ptrace) backend does launch through Reverie's `Container`,
@@ -14047,9 +14262,7 @@ fn entrypoint_without_an_image_is_refused_by_name() {
 
 #[test]
 fn image_conflicts_with_no_namespace_with_explanatory_error() {
-    // Its image paths reach Hermit's cache and podman: keep both in this test's own folder.
-    let isolated_home = tempfile::tempdir().expect("an isolated cache root and podman home");
-    let _isolated = crate::app::image_source::test_seam::cache_root_at(isolated_home.path());
+    // No cache root: this image-specific refusal must not reach podman.
     // The clap layer no longer lists `image` in `--no-namespace`'s
     // conflicts_with set, so parsing succeeds; the conflict is reported at
     // validation time with a message that explains *why* they are incompatible.
@@ -15782,6 +15995,80 @@ impl RunOpts {
             .expect("guest program resolved by validate_args")
     }
 
+    /// Refuse the seven image-specific options an image run cannot
+    /// honour, before the image is identified: `--real-root-no-userns`
+    /// first, then the exclusive rewrite, `--no-namespace`, an
+    /// unqualified backend, `--namespace-only`, `--work-span-report`,
+    /// and the shape of image mounts and binds. Real-root leads in the
+    /// one list every entry calls, so which static error a user sees
+    /// doesn't depend on the entry point; that case reached master
+    /// first on its own (D140783063), and this list absorbs its
+    /// pre-checks rather than refusing it twice beside them.
+    /// Identifying a store reference probes podman
+    /// (`canonical_image_ref`, then the config probe below), and the
+    /// auto CPU profile then materializes the rootfs to read the
+    /// guest, so none of these seven should reach any of that. On a
+    /// host without a store the refusal, not the store, is the answer.
+    ///
+    /// The program has more than one entry, so this one list is called
+    /// from each that can reach an image, rather than sitting at a
+    /// single choke point: `dispatch_before_validation`, before a
+    /// `--dap-listen` supervisor can bind a listener and read the
+    /// image's configuration; `resolve_image_default_program`, which
+    /// validation and CPU admission both reach; the top of
+    /// `validate_args`, for in-process callers that bypass the outer
+    /// entry; exec-stop admission, whose domain check reads the image
+    /// config through the guest command and which epoch capture, the
+    /// outer entry, `run` and the launch itself all reach; and
+    /// `hermit oci run`, at its outer entry and again in `main` once
+    /// the global backend is settled, before it opens the store.
+    ///
+    /// This isn't a promise about refused runs in general. Validation
+    /// decides plenty of generic refusals from the options alone after
+    /// resolution, such as `--pid-base` with
+    /// `--no-sequentialize-threads`, and those can still pull and
+    /// materialize an image first. Output-visibility checks later in
+    /// `main` have the same shape. Hoisting all of validation above
+    /// resolution would move timer probes, config lowering and replay
+    /// inputs with it, so that stays a separate slice.
+    ///
+    /// `from_image` is the caller's word where `--image` does not say so
+    /// yet: `hermit oci run` takes its image as a positional argument
+    /// and resolves it to an id later, so it refuses here before the
+    /// store is opened, as it already did for the exclusive rewrite.
+    pub(crate) fn refuse_options_an_image_cannot_run(&self, from_image: bool) -> Result<(), Error> {
+        if !from_image {
+            return Ok(());
+        }
+        self.refuse_real_root_no_userns_for_image_launch(true)?;
+        self.refuse_exclusive_rewrite_for_image_launch(true)?;
+        if self.no_namespace {
+            anyhow::bail!(
+                "--image chroots the guest into a materialized OCI rootfs, which requires mount \
+                 and PID namespaces; it is incompatible with --no-namespace"
+            );
+        }
+        let backend = self.selected_backend();
+        if !matches!(backend, Backend::Ptrace | Backend::Kvm) {
+            anyhow::bail!(
+                "--image supports the ptrace and kvm backends; backend `{}` has separate \
+                 launcher/runtime-file requirements that have not been qualified inside the OCI rootfs",
+                backend.as_str()
+            );
+        }
+        if self.namespace_only {
+            anyhow::bail!("--image cannot be combined with --namespace-only");
+        }
+        if let Some(report) = &self.det_opts.det_config.work_span_report {
+            anyhow::bail!(
+                "--work-span-report={} is written from inside the run container, and \
+                 --image replaces its root, so the report would be lost",
+                report.display()
+            );
+        }
+        validate_image_mounts(&self.mount, &self.bind)
+    }
+
     /// Apply OCI Entrypoint/Cmd semantics when `--image` is set.
     ///
     /// With an explicit program, the image Entrypoint (if any) is prepended and
@@ -15791,14 +16078,18 @@ impl RunOpts {
     /// image this refuses that flag and otherwise only enforces that a
     /// program was given, as clap did when PROGRAM was required.
     fn resolve_image_default_program(&mut self) -> Result<(), Error> {
-        // The refusal needs only the parsed options, and resolving an
+        // The list needs only the parsed options, and resolving an
         // image consults the local podman store (canonicalizing the
-        // reference below, then reading the config). A run the refusal
+        // reference below, then reading the config). A run the list
         // stops must not touch the store first, and an image that
-        // declares no Entrypoint or Cmd must not mask the refusal with
+        // declares no Entrypoint or Cmd must not mask a refusal with
         // its own error. This is the one path validation and the auto
-        // CPU profile share, so neither can reach the store ahead of it.
-        self.refuse_real_root_no_userns_in_an_image()?;
+        // CPU profile share, so neither can reach the store ahead of
+        // it. It also runs before the early return, not only before
+        // the store: a caller that resolved the program and then
+        // changed an option (CPU admission, then validation) meets
+        // the same refusals again.
+        self.refuse_options_an_image_cannot_run(self.image.is_some())?;
         if self.image_program_resolved {
             return Ok(());
         }
@@ -16182,21 +16473,29 @@ impl RunOpts {
     /// `main`'s prelude: what it settles before it can dispatch anywhere, and
     /// where it dispatches. The `--dap-listen` supervisor never reaches
     /// `validate_args`, so the global backend, the `--strace-only` lowering,
-    /// the exec-stop admission, and the `--gdbserver` a DAP listener implies
-    /// (set before validation, so every `--gdbserver` refusal applies) are all
-    /// settled before the choice is made. `inner` is the value of
-    /// `DAP_LISTEN_INNER_ENV`, which marks the run a supervisor started.
+    /// the image-specific refusals, the exec-stop admission, and the
+    /// `--gdbserver` a DAP listener implies (set before validation, so every
+    /// `--gdbserver` refusal applies) are all settled before the choice is
+    /// made. `inner` is the value of `DAP_LISTEN_INNER_ENV`, which marks the
+    /// run a supervisor started.
     fn dispatch_before_validation(
         &mut self,
         backend: Option<Backend>,
         inner: Option<std::ffi::OsString>,
     ) -> Result<RunDispatch, Error> {
         self.set_backend(backend);
-        // Before the mapped-input precheck below and before the
-        // `--dap-listen` supervisor this dispatch can return, which
-        // binds a listener and then reads the image's configuration.
-        self.refuse_real_root_no_userns_in_an_image()?;
         self.lower_strace_only();
+        // Once the backend is installed, since an unqualified one is
+        // among the seven, and before the choice below: the supervisor
+        // it can pick binds a listener and then reads the image's
+        // configuration through `guest_program` and `guest_command`,
+        // which probes podman to key the config cache. Clap refuses a
+        // typed `--image` beside `--dap-listen`, but `hermit oci run`
+        // sets its resolved image after parsing and comes in through
+        // `main`, and an in-process caller can do the same. Running
+        // the whole list here is what lets `main` drop the exclusive
+        // rewrite it used to refuse on its own before dispatching.
+        self.refuse_options_an_image_cannot_run(self.image.is_some())?;
         self.refuse_virtual_timeout_with_debugger()?;
         self.prepare_mapped_verification_inputs()?;
         // Record the startup claim early, before the refusals below: the
@@ -16555,25 +16854,15 @@ impl RunOpts {
         }
     }
 
-    /// The image case of [`Self::refuse_real_root_no_userns_outside_ptrace_route`],
-    /// for every path that would otherwise consult the image store first.
-    /// A run this stops must not touch the store at all: image resolution
-    /// probes podman to canonicalize a reference, exec-stop admission reads
-    /// the image config through the guest command, the `--dap-listen`
-    /// supervisor reads it after binding its listener, and `hermit oci run
-    /// --pull` would download an image for a run Hermit was always going to
-    /// refuse. The refusal needs only the parsed options, so host store
-    /// state also can't decide which error the user sees.
-    pub(crate) fn refuse_real_root_no_userns_in_an_image(&self) -> Result<(), Error> {
-        self.refuse_real_root_no_userns_for_image_launch(self.image.is_some())
-    }
-
-    /// [`Self::refuse_real_root_no_userns_in_an_image`] where the caller
-    /// knows the guest runs from an image before `--image` says so:
-    /// `hermit oci run` takes its image as a positional argument and
-    /// resolves it to an id later, so its refusal must not wait for that.
-    /// The image check comes first in the refusal, so the backend not
-    /// being settled yet doesn't matter.
+    /// The image case of
+    /// [`Self::refuse_real_root_no_userns_outside_ptrace_route`], where
+    /// the caller knows the guest runs from an image before `--image`
+    /// says so: `hermit oci run` takes its image as a positional
+    /// argument and resolves it to an id later, so its refusal must
+    /// not wait for that. `refuse_options_an_image_cannot_run` calls
+    /// this first for every entry, so no path consults the image store
+    /// ahead of it. The image check comes first in the refusal, so the
+    /// backend not being settled yet doesn't matter.
     pub(crate) fn refuse_real_root_no_userns_for_image_launch(
         &self,
         from_image: bool,
@@ -16592,7 +16881,7 @@ impl RunOpts {
     /// the probe does not cover, so accepting the flag there would either
     /// change the container without the named refusal or silently not take
     /// effect. The image case runs ahead of everything that consults the
-    /// store (see [`Self::refuse_real_root_no_userns_in_an_image`]), and
+    /// store (see [`Self::refuse_options_an_image_cannot_run`]), and
     /// validation calls the whole refusal for the runs that name no image;
     /// `launch_in_container` calls it again so in-process callers that
     /// bypass validation meet the same invariant before container work.
@@ -17229,13 +17518,16 @@ impl RunOpts {
         package_available: bool,
     ) -> Result<(), Error> {
         // Exec-stop admission reads the image config through the guest
-        // command, and callers reach it from epoch capture, the outer
-        // entry, dispatch, validation, `run` and the launch itself.
-        // Refusing here dominates every one of those probes by
-        // construction, and a caller that folds the result into a bool
-        // (epoch capture) still leaves the named refusal to the next
-        // entry, which lands here first again.
-        self.refuse_real_root_no_userns_in_an_image()?;
+        // command (`exec_stop_common_domain`), and callers reach it
+        // from epoch capture, the outer entry, dispatch, validation,
+        // `run` and the launch itself. An exec-stop run also names the
+        // in-guest-trap backend, which is itself one of the options an
+        // image cannot run, so this door needs the whole list rather
+        // than the real-root case alone. Refusing here dominates every
+        // one of those probes by construction, and a caller that folds
+        // the result into a bool (epoch capture) still leaves the named
+        // refusal to the next entry, which lands here first again.
+        self.refuse_options_an_image_cannot_run(self.image.is_some())?;
         #[cfg(not(all(feature = "exec-stop-launcher", feature = "liteinst")))]
         let _ = package_available;
         if self.in_guest_exec_stop {
@@ -17471,14 +17763,11 @@ impl RunOpts {
         // another dispatcher before discovering that no execution exists.
         #[cfg(all(feature = "native-exec-input-admission", not(feature = "native-exec")))]
         self.refuse_uncompiled_native_exec(global.backend.unwrap_or_default())?;
-        // Before the dispatch below, which can serve a debug adapter: that
-        // path binds a listener and reads the image's configuration, and
-        // neither refusal needs either. The real-root refusal comes
-        // first, as it does in validation and image resolution, so which
-        // static error a user sees doesn't depend on the entry point.
-        self.refuse_real_root_no_userns_in_an_image()?;
-        self.refuse_exclusive_rewrite_in_an_image()?;
         // Admission must see the actual global backend before any launch.
+        // The dispatch also refuses the image-specific options once that
+        // backend is installed, before it can serve a debug adapter:
+        // that path binds a listener and reads the image's
+        // configuration, and the refusal needs neither.
         match self
             .dispatch_before_validation(global.backend, std::env::var_os(DAP_LISTEN_INNER_ENV))?
         {
@@ -18133,8 +18422,10 @@ impl RunOpts {
     pub fn validate_args(&mut self) -> Result<(), Error> {
         // First, ahead of the exec-stop admission below: analyze trials
         // and other in-process callers reach validation without the outer
-        // entry, and that admission reads the image config.
-        self.refuse_real_root_no_userns_in_an_image()?;
+        // entry, and that admission reads the image config through the
+        // guest command. The whole list runs here, not only the
+        // real-root case resolution used to share with the CPU profile.
+        self.refuse_options_an_image_cannot_run(self.image.is_some())?;
         #[cfg(all(feature = "native-exec-input-admission", not(feature = "native-exec")))]
         self.refuse_uncompiled_native_exec(self.selected_backend())?;
         self.refuse_virtual_timeout_with_debugger()?;
@@ -18209,8 +18500,8 @@ impl RunOpts {
         // probe) reaches it here.
         self.refuse_strict_with_host_time()?;
         self.refuse_strict_with_external_futex_mode()?;
-        // Before the image is resolved, which this refusal does not need.
-        self.refuse_exclusive_rewrite_in_an_image()?;
+        // Resolution itself refuses the options an image cannot run
+        // before it identifies the image, on every call.
         self.resolve_image_default_program()?;
         self.refuse_virtual_timeout_with_debugger()?;
         self.refuse_unready_exec_stop()?;
@@ -18255,12 +18546,8 @@ impl RunOpts {
                 backend.as_str()
             );
         }
-        if self.image.is_some() && self.no_namespace {
-            anyhow::bail!(
-                "--image chroots the guest into a materialized OCI rootfs, which requires mount \
-                 and PID namespaces; it is incompatible with --no-namespace"
-            );
-        }
+        // The image cases were refused at resolution; this is the rest
+        // of the real-root scope (backend, namespace modes, adapters).
         self.refuse_real_root_no_userns_outside_ptrace_route()?;
         if self.pid_base.is_some() && self.runtime_backend() != Backend::Ptrace {
             anyhow::bail!(
@@ -18275,23 +18562,12 @@ impl RunOpts {
                  tasks are created in, and so their IDs, is the host's"
             );
         }
-        if self.image.is_some() && !matches!(backend, Backend::Ptrace | Backend::Kvm) {
-            anyhow::bail!(
-                "--image supports the ptrace and kvm backends; backend `{}` has separate \
-                 launcher/runtime-file requirements that have not been qualified inside the OCI rootfs",
-                backend.as_str()
-            );
-        }
-
         if self.backend_engagement_json.is_some() && !matches!(backend, Backend::Ptrace) {
             anyhow::bail!(
                 "--backend-engagement-json is not available for backend `{}`; SaBRe publishes \
                  HERMIT_SABRE_PATH_EVIDENCE, and liteinst/KVM expose no engagement value",
                 backend.as_str()
             );
-        }
-        if self.image.is_some() && self.namespace_only {
-            anyhow::bail!("--image cannot be combined with --namespace-only");
         }
         // `--tmp` is absolute from here on, once: the root check walks the
         // staging root from `/`, while a relative path would be resolved from
@@ -18318,9 +18594,8 @@ impl RunOpts {
         // directory (`Self::tmpfs`). Then a private `/tmp` kept in the host's
         // shared-memory directory is refused beside any step into the private
         // one (`Self::refuse_steps_into_dev_shm_after_private_tmp`).
-        if self.image.is_some() {
-            validate_image_mounts(&self.mount, &self.bind)?;
-        } else {
+        // An image run's mounts were checked by shape at resolution.
+        if self.image.is_none() {
             if let Some(plan) = self.caller_mount_plan(self.tmp.as_deref()) {
                 self.judge_mount_plan(plan)?;
             } else if let Some(plan) = self.caller_mount_plan_without_staged_steps()? {
@@ -18539,12 +18814,7 @@ impl RunOpts {
                      cannot be combined with --no-sequentialize-threads"
                 );
             }
-            if self.image.is_some() {
-                anyhow::bail!(
-                    "--work-span-report={report} is written from inside the run container, and \
-                     --image replaces its root, so the report would be lost"
-                );
-            }
+            // An image run was refused at resolution, before the store.
             if !matches!(backend, Backend::Ptrace) {
                 anyhow::bail!(
                     "--work-span-report weighs turns by the guest CPU time the ptrace backend's \

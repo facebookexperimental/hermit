@@ -124,11 +124,14 @@ impl OciOpts {
     }
 
     /// Refuse pending runtime integration before host probes or image access.
-    /// The embedded run always runs from an image, so the real-root refusal
-    /// comes first here too, as it does in `OciRunOpts::main`.
+    /// The embedded run always runs from an image, so the options an
+    /// image cannot run come first here too, as they do in
+    /// `OciRunOpts::main`. The global backend isn't installed yet at
+    /// this outer entry, so an unqualified one is caught when `main`
+    /// runs the same list with the backend settled.
     pub(crate) fn refuse_unready_exec_stop(&self) -> Result<(), Error> {
         if let OciSubcommand::Run(opts) = &self.command {
-            opts.run.refuse_real_root_no_userns_for_image_launch(true)?;
+            opts.run.refuse_options_an_image_cannot_run(true)?;
             opts.run.refuse_unready_exec_stop()?;
         }
         Ok(())
@@ -329,14 +332,19 @@ fn report(store: &PodmanStore, image: &ResolvedImage) -> Result<(), Error> {
 
 impl OciRunOpts {
     fn main(&mut self, global: &GlobalOpts) -> Result<ExitStatus, Error> {
-        // Every `hermit oci run` runs from an image, so both of these are
-        // refused before the store is opened or the reference resolved:
-        // `--pull` would otherwise download an image for a run Hermit was
-        // always going to refuse, and without it host store state would
-        // decide which error the user sees. The real-root refusal also
-        // precedes exec-stop admission, as it does on every `run` path.
-        self.run.refuse_real_root_no_userns_for_image_launch(true)?;
-        self.run.refuse_exclusive_rewrite_for_image_launch(true)?;
+        // Every `hermit oci run` runs from an image, so the
+        // image-specific options an image cannot run are refused
+        // before the store is opened or the reference resolved:
+        // `--pull` would otherwise download an image for a run Hermit
+        // was always going to refuse, and without it host store state
+        // would decide which error the user sees. The list refuses
+        // `--real-root-no-userns` first and precedes exec-stop
+        // admission, as it does on every `run` path. Generic refusals
+        // that validation decides later aren't covered here. The
+        // backend is a global option `RunOpts::main` would install
+        // only later, so it's installed before the list can judge it.
+        self.run.set_backend(global.backend);
+        self.run.refuse_options_an_image_cannot_run(true)?;
         self.run.refuse_unready_exec_stop()?;
         // `hermit oci run` takes its image as a positional; the inherited
         // `--image` flag would be a second, unresolved way to say the same
@@ -505,40 +513,53 @@ mod tests {
         }
     }
 
-    /// `hermit oci run --rewrite-exclusives` is refused by name before any
-    /// image store is needed, so the refusal holds on a host without one.
+    /// `hermit oci run` refuses the image-specific options an image
+    /// cannot run by name before any image store is needed, so the
+    /// refusal holds on a host without one and a `--pull` doesn't
+    /// download for one of those runs. A generic refusal that
+    /// validation decides later can still pull first; that slice isn't
+    /// covered here. No cache root is held, so reaching podman would
+    /// panic in the seam.
     #[test]
     fn oci_run_refuses_the_exclusive_rewrite_before_resolving_the_image() {
         use clap::CommandFactory;
-        let argv = [
-            "hermit",
-            "oci",
-            "run",
-            "--rewrite-exclusives",
-            "example.invalid/image:tag",
-            "--epoch=2000-12-31T23:59:59Z",
-            "--",
-            "/nonexistent-oci-guest",
-        ];
-        let matches = crate::app::Args::command()
-            .try_get_matches_from(argv)
+        for (mut argv, named) in [
+            (
+                vec!["hermit", "oci", "run", "--rewrite-exclusives"],
+                "a guest run from an OCI image (--image, hermit oci run)",
+            ),
+            // The backend is a global option, so `oci run` has to
+            // install it before it can refuse an unqualified one.
+            // Dropping that `set_backend` would leave the ptrace
+            // default in place, and this case would open the store and
+            // panic in the seam instead of refusing by name.
+            (
+                vec!["hermit", "--backend=liteinst", "oci", "run", "--pull"],
+                "supports the ptrace and kvm backends",
+            ),
+        ] {
+            argv.extend([
+                "example.invalid/image:tag",
+                "--epoch=2000-12-31T23:59:59Z",
+                "--",
+                "/nonexistent-oci-guest",
+            ]);
+            let matches = crate::app::Args::command()
+                .try_get_matches_from(&argv)
+                .unwrap();
+            let args = crate::app::args_from_matches_with_clock(&matches, || {
+                panic!("an explicit epoch must not sample the host clock")
+            })
             .unwrap();
-        let args = crate::app::args_from_matches_with_clock(&matches, || {
-            panic!("an explicit epoch must not sample the host clock")
-        })
-        .unwrap();
-        let crate::app::Subcommand::Oci(oci) = args.command else {
-            panic!("expected oci subcommand");
-        };
-        let OciSubcommand::Run(mut options) = oci.command else {
-            panic!("expected embedded run subcommand");
-        };
-        let error = options.main(&args.global).unwrap_err();
-        assert!(
-            format!("{error:#}")
-                .contains("a guest run from an OCI image (--image, hermit oci run)"),
-            "{error:#}"
-        );
+            let crate::app::Subcommand::Oci(oci) = args.command else {
+                panic!("expected oci subcommand");
+            };
+            let OciSubcommand::Run(mut options) = oci.command else {
+                panic!("expected embedded run subcommand");
+            };
+            let error = options.main(&args.global).unwrap_err();
+            assert!(format!("{error:#}").contains(named), "{argv:?}: {error:#}");
+        }
     }
 
     /// `hermit oci run --pull --real-root-no-userns` is refused before
