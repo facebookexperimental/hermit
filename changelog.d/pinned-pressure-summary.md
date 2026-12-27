@@ -1,0 +1,2 @@
+- The compatibility pressure test now judges a pinned-root cell that recorded its artifacts under the container's `/results` mount, instead of refusing the row as outside the host results and counting its retained pass as missing. Summaries written before the mount existed keep reading under their old `/src` spelling.
+  - A cell with no result row still refuses as missing, and a mounted path that escapes the retained run still refuses by name.

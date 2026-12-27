@@ -189,6 +189,11 @@ const PINNED_REQUIRED_BUILD_TAGS: [&str; 12] = [
     "build.e2e_artifact",
 ];
 const PINNED_ROOT_LAUNCHER: &str = "./ci/hermetic/run-in-pinned-root.sh";
+/// Where a pinned run's retained results cross into the container.
+/// `pinned_wrap_cmd` translates host results to this mount, and
+/// `result_artifact_dir` translates the spelling a cell records there
+/// back onto the retained tree; one constant keeps the two in step.
+const PINNED_RESULTS_MOUNT: &str = "/results";
 /// The one Hermit binary every generated exact cell runs.
 const EXACT_CELL_HERMIT_BIN: &str = "HERMIT_BIN=\"$PWD/target/ci/hermit\"";
 /// Exact ptrace/KVM cells need neither the third-party backends nor the E2E
@@ -8899,8 +8904,14 @@ fn pinned_wrap_cmd(
     // appears shell-quoted (E2E_RESULT_ROOT=...), everything else under it.
     let results_text = results.to_string_lossy();
     let translated = cmd
-        .replace(&format!("{results_text}/"), "/results/")
-        .replace(&shell_quote(&results_text), "'/results'")
+        .replace(
+            &format!("{results_text}/"),
+            &format!("{PINNED_RESULTS_MOUNT}/"),
+        )
+        .replace(
+            &shell_quote(&results_text),
+            &format!("'{PINNED_RESULTS_MOUNT}'"),
+        )
         .replace(&format!("{root_text}/"), "/src/");
     if translated.contains(root_text.as_ref()) || translated.contains(source_text.as_ref()) {
         return Err(
@@ -13326,10 +13337,20 @@ fn repeated_summary_line(
 fn result_artifact_dir(results: &Path, row: &CellResult) -> Result<PathBuf, String> {
     let retained_root = results.join("runs").join(&row.run_id);
     // A pinned-root cell records its artifact directory in container
-    // coordinates (/src/.../runs/<run-id>/...). Map it onto the retained
-    // host root by its runs/<run-id> tail; the component checks below
-    // still refuse any tail that escapes the retained root.
-    let path = if row.artifact_dir.starts_with("/src/") {
+    // coordinates. Current runs mount the retained results themselves
+    // at PINNED_RESULTS_MOUNT, so /results/runs/<run-id>/... maps onto
+    // the retained tree by that exact prefix; runs retained before the
+    // mount existed spelled it under /src, wherever their results sat
+    // in the checkout, and map by their runs/<run-id> tail. The
+    // component checks below still refuse any tail that escapes the
+    // retained root, and any other spelling must already be the host
+    // path itself.
+    let path = if let Some(rest) = row
+        .artifact_dir
+        .strip_prefix(&format!("{PINNED_RESULTS_MOUNT}/"))
+    {
+        results.join(rest)
+    } else if row.artifact_dir.starts_with("/src/") {
         let needle = format!("/runs/{}/", row.run_id);
         match row.artifact_dir.find(&needle) {
             Some(index) => retained_root.join(&row.artifact_dir[index + needle.len()..]),
@@ -25105,6 +25126,45 @@ fn self_test(root: &Path) -> Result<(), String> {
     if result_artifact_dir(&scratch, &pinned_row).is_ok() {
         return Err("pinned artifact directory escaping the retained root was accepted".into());
     }
+    // Current pinned rows spell the same directory under the results
+    // mount itself. Only that exact prefix maps: an escaping tail, a
+    // foreign run and a mount that merely contains runs/<run-id>
+    // somewhere inside it all refuse.
+    pinned_row.artifact_dir = format!(
+        "{PINNED_RESULTS_MOUNT}/runs/{}/cell-attempt-2",
+        pinned_row.run_id
+    );
+    if result_artifact_dir(&scratch, &pinned_row)?.as_path()
+        != scratch
+            .join("runs")
+            .join(&pinned_row.run_id)
+            .join("cell-attempt-2")
+            .as_path()
+    {
+        return Err("mounted artifact directory did not map onto the retained root".into());
+    }
+    for escaping in [
+        format!(
+            "{PINNED_RESULTS_MOUNT}/runs/{}/../escape",
+            pinned_row.run_id
+        ),
+        format!("{PINNED_RESULTS_MOUNT}/runs/other-run/cell"),
+        format!(
+            "{PINNED_RESULTS_MOUNT}/elsewhere/runs/{}/cell",
+            pinned_row.run_id
+        ),
+        format!(
+            "{PINNED_RESULTS_MOUNT}-other/runs/{}/cell",
+            pinned_row.run_id
+        ),
+    ] {
+        pinned_row.artifact_dir = escaping.clone();
+        if result_artifact_dir(&scratch, &pinned_row).is_ok() {
+            return Err(format!(
+                "mounted artifact directory {escaping} outside the retained root was accepted"
+            ));
+        }
+    }
     if read_current_result_rows(&appended_results)?.len() != 2 {
         return Err("the existing current retry history lost strict admission".into());
     }
@@ -29567,6 +29627,172 @@ mod pressure_sample_tests {
                 assert_eq!(cell[key], value, "{case}: {key} in {cell}");
             }
             assert_eq!(cell["qualifying_passes"], json!(0), "{case}: {cell}");
+        }
+    }
+
+    /// A pinned cell records its artifact directory under the container's
+    /// `/results` mount, while its verify report and golden log sit under
+    /// the retained host results. Summarize must map that spelling onto
+    /// the retained tree and credit the pass it finds there, rather than
+    /// refusing the row as outside the host path and counting a retained
+    /// PASS as missing. The same fixture without its result row is a
+    /// genuinely missing cell, and summarize still refuses it.
+    #[test]
+    fn summarize_credits_a_pinned_pass_recorded_under_the_results_mount() {
+        let root = Path::new(file!())
+            .canonicalize()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let checked = check_scorecard(&root).unwrap();
+        let population = CellSelection {
+            green: true,
+            backend: Some("ptrace".into()),
+            repetitions: Some(1),
+            ..CellSelection::default()
+        };
+        let available = pressure_cells(&root, &population).unwrap();
+        let selected = available
+            .selected
+            .iter()
+            .find(|cell| cell.id.mode == "verify" && cell.id.backend == "ptrace")
+            .expect("fixture needs one selected green ptrace verify cell");
+        let results = env::temp_dir().join(format!(
+            "hermit-pressure-results-mount-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&results).unwrap();
+        let _cleanup = SelfTestDirectory::new(results.clone());
+        let selection = CellSelection {
+            test: Some(selected.id.test.clone()),
+            mode: Some("verify".into()),
+            backend: Some("ptrace".into()),
+            repetitions: Some(1),
+            run_id_prefix: Some("results-mount".into()),
+            run_timeout_seconds: Some(PRESSURE_RUN_TIMEOUT_SECONDS),
+            green: true,
+            ..CellSelection::default()
+        };
+        let (mut metadata, _) = write_plan_after_scorecard_check(
+            &checked,
+            &results,
+            &results.join("dag.json"),
+            &selection,
+        )
+        .unwrap();
+        metadata.source_tree_dirty = false;
+        fs::write(
+            results.join("run.json"),
+            serde_json::to_vec(&metadata).unwrap(),
+        )
+        .unwrap();
+        let slug = cell_run_slug(&selected.id, Some(1));
+        let run_id = cell_evidence_run_id(&selected.id, Some(1), metadata.run_id_prefix.as_deref());
+        let cell_dir = results.join("cells").join(&slug);
+        fs::create_dir_all(&cell_dir).unwrap();
+        fs::write(cell_dir.join("harness-status"), "0\n").unwrap();
+        let artifact = results.join("runs").join(&run_id).join("attempt-1");
+        let logs = artifact.join("verify-logs/verify-1");
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(logs.join("run1_log_fixture.log"), "INFO first\n").unwrap();
+        let mut completed = comparison_attempt("verify", 0);
+        completed.shell_command =
+            literal_shell_command(&completed.cwd, &completed.env, &completed.argv);
+        fs::write(
+            verification_report_path(&artifact),
+            completed.verification_report.as_ref().unwrap(),
+        )
+        .unwrap();
+        let evidence = BTreeMap::from([(
+            format!("cell.{slug}"),
+            RunnerEvidence {
+                seen: true,
+                ok: true,
+                ..RunnerEvidence::default()
+            },
+        )]);
+        let mut row = history_row("verify", "PASS", 1, vec![completed.clone()]);
+        row.run_id = run_id.clone();
+        row.run_index = Some(1);
+        row.hermit_sha = metadata.hermit_sha.clone();
+        row.test = selected.id.test.clone();
+        row.category = selected.id.category.clone();
+        row.lane = selected.id.lane.clone();
+        row.classification = if selected.is_applicable() {
+            "required"
+        } else {
+            "disabled"
+        }
+        .into();
+        row.argv = completed.argv.clone();
+        row.guest_argv = completed.guest_argv.clone();
+        row.env = completed.env.clone();
+        row.cwd = completed.cwd.clone();
+        row.shell_command = completed.shell_command.clone();
+        row.timeout_seconds = 57;
+        row.execution_cpu_timeout_seconds = Some(22);
+        row.execution_wall_timeout_seconds = Some(57);
+        // The retained shape: the harness ran with the results mounted at
+        // /results, so that's the only spelling its row can carry.
+        row.artifact_dir = format!("/results/runs/{run_id}/attempt-1");
+        let path = cell_dir.join("results.jsonl");
+        fs::write(&path, format!("{}\n", serde_json::to_string(&row).unwrap())).unwrap();
+        let outcome = summarize(&root, &results, false, Some(&evidence), true);
+        let summary: JsonValue =
+            serde_json::from_slice(&fs::read(results.join("summary.json")).unwrap()).unwrap();
+        assert!(
+            outcome.is_ok(),
+            "pinned /results pass refused: {outcome:?} {}",
+            summary["repeated_cells"][0]
+        );
+        assert_eq!(summary["rows"][0]["result_row_valid"], json!(true));
+        assert_eq!(summary["rows"][0]["result"], json!("pass"));
+        assert_eq!(summary["rows"][0]["evidence_errors"], json!([]));
+        assert!(!summary["rows"][0]["invocation"].is_null());
+        for (key, value) in [
+            ("passes", json!(1)),
+            ("clean_passes", json!(1)),
+            ("observed_repetitions", json!(1)),
+            ("missing_repetitions", json!(0)),
+            ("verdict", json!("CLEAN")),
+        ] {
+            assert_eq!(
+                summary["repeated_cells"][0][key], value,
+                "{key} in {}",
+                summary["repeated_cells"][0]
+            );
+        }
+        // Without the result row the cell really is missing, and the
+        // summary says so instead of crediting the retained artifacts.
+        fs::remove_file(&path).unwrap();
+        let missing = summarize(&root, &results, false, Some(&evidence), true);
+        let summary: JsonValue =
+            serde_json::from_slice(&fs::read(results.join("summary.json")).unwrap()).unwrap();
+        assert!(
+            missing.is_err(),
+            "a missing cell summarized clean: {}",
+            summary["repeated_cells"][0]
+        );
+        for (key, value) in [
+            ("passes", json!(0)),
+            ("observed_repetitions", json!(0)),
+            ("missing_repetitions", json!(1)),
+            ("verdict", json!("INCOMPLETE")),
+        ] {
+            assert_eq!(
+                summary["repeated_cells"][0][key], value,
+                "missing: {key} in {}",
+                summary["repeated_cells"][0]
+            );
         }
     }
 
