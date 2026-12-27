@@ -485,8 +485,18 @@ fn waitid_code_is_termination(code: libc::c_int) -> bool {
     matches!(code, libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED)
 }
 
+/// Extra blocking-wait scratch, reserved only when the frame the wait
+/// already has holds no slot the guest's outputs don't cover. With it the
+/// waitid frame is 304 bytes against at most 272 of outputs, and the
+/// wait4 frame 176 against 148, which leaves an eight-byte slot however
+/// the outputs are placed. An ordinary wait, whose outputs alias nothing,
+/// keeps the frame it always had.
+const MASK_RESTORE_SCRATCH: usize = 128;
+
 // Stack::reserve panics on overflow. All the waitid allocations are whole
-// words. The blocking form also pushes two signal masks and an action.
+// words. The blocking form also pushes two signal masks and an action;
+// the mask-restore scratch is checked where it's reserved, since only
+// an aliasing output needs it.
 fn waitid_fits(stack: &impl Stack, blocking: bool) -> bool {
     let masks = if blocking {
         2 * size_of::<KernelSigset>() + size_of::<KernelSigaction>()
@@ -496,7 +506,82 @@ fn waitid_fits(stack: &impl Stack, blocking: bool) -> bool {
     stack.capacity().saturating_sub(stack.size()) >= masks + size_of::<GuestSiginfo>()
 }
 
+/// An eight-byte slot inside `scratch` that overlaps no guest output
+/// span, or `None` when the outputs cover the frame. The blocking waits
+/// reserve enough scratch that a slot always exists
+/// (`MASK_RESTORE_SCRATCH`); the search itself makes no such assumption.
+fn mask_restore_slot(scratch: (usize, usize), outputs: &[(usize, usize)]) -> Option<usize> {
+    let (start, end) = scratch;
+    (start..=end.saturating_sub(size_of::<KernelSigset>())).find(|&at| {
+        end - start >= size_of::<KernelSigset>()
+            && outputs.iter().all(|&(output, length)| {
+                length == 0
+                    || at + size_of::<KernelSigset>() <= output
+                    || at >= output.saturating_add(length)
+            })
+    })
+}
+
+/// The whole committed scratch frame, whichever way this backend's
+/// scratch grows.
+fn scratch_range(spans: &[(usize, usize)]) -> (usize, usize) {
+    (
+        spans.iter().map(|&(at, _)| at).min().expect("a frame"),
+        spans
+            .iter()
+            .map(|&(at, length)| at + length)
+            .max()
+            .expect("a frame"),
+    )
+}
+
+/// The spans a waitid's guest outputs occupy: the whole `siginfo_t`,
+/// whose padding and tail Linux leaves alone, and the whole `rusage`,
+/// which an error leaves alone. A null output is an empty span.
+fn waitid_output_spans(call: syscalls::Waitid) -> [(usize, usize); 2] {
+    [
+        call.info()
+            .map_or((0, 0), |info| (info.as_raw(), size_of::<GuestSiginfo>())),
+        call.rusage().map_or((0, 0), |rusage| {
+            (rusage.as_raw(), size_of::<libc::rusage>())
+        }),
+    ]
+}
+
+/// Extend `scratch` with the restore reservation when no slot in it is
+/// free, or answer `None` when the stack hasn't room for that either.
+/// The frame's addresses are known before commit, so an ordinary wait
+/// pays nothing for a guarantee only aliasing outputs need.
+fn scratch_with_restore_slot(
+    stack: &mut impl Stack,
+    scratch: (usize, usize),
+    outputs: &[(usize, usize)],
+) -> Option<(usize, usize)> {
+    if mask_restore_slot(scratch, outputs).is_some() {
+        return Some(scratch);
+    }
+    if stack.capacity().saturating_sub(stack.size()) < MASK_RESTORE_SCRATCH {
+        return None;
+    }
+    let extra = stack.reserve::<[u64; MASK_RESTORE_SCRATCH / 8]>();
+    Some(scratch_range(&[
+        (scratch.0, scratch.1 - scratch.0),
+        (extra.as_raw(), MASK_RESTORE_SCRATCH),
+    ]))
+}
+
+fn wait4_output_spans(call: syscalls::Wait4) -> [(usize, usize); 2] {
+    [
+        call.wstatus()
+            .map_or((0, 0), |status| (status.as_raw(), size_of::<libc::c_int>())),
+        call.rusage().map_or((0, 0), |rusage| {
+            (rusage.as_raw(), size_of::<libc::rusage>())
+        }),
+    ]
+}
+
 const WAITID_SCRATCH: &str = "waitid needs writable scratch space to observe child events";
+const WAIT4_SCRATCH: &str = "wait4 needs writable scratch below the guest stack";
 const WAITID_UNORDERED_POLL: &str =
     "waitid cannot confirm consumption for a null WNOHANG poll without sequential child tracking";
 
@@ -509,7 +594,9 @@ fn waitid_probe(call: syscalls::Waitid, info: AddrMut<GuestSiginfo>) -> syscalls
 
 /// Linux kernel/exit.c, SYSCALL_DEFINE5(waitid): six put_user stores in
 /// order. Leave the union padding and all bytes after si_status alone.
-/// The ptrace tool's write_value checks a split scalar before storing.
+/// `MemoryAccess::write_value` lands each word whole or not at all on
+/// the Tool memories that enter this path, so the stores before a fault
+/// stay and the faulting word does not change.
 fn copy_waitid_info(
     memory: &mut impl MemoryAccess,
     call: syscalls::Waitid,
@@ -538,6 +625,53 @@ fn copy_waitid_info(
         memory.write_value(address, &word)?;
     }
     Ok(())
+}
+
+/// An error Linux's waitid itself answers. `sys_waitid` stores the six
+/// zeroed fields on its way out whatever the error is, so a faulting
+/// `infop` wins over the selector error, the stores before the fault
+/// stay, and a null `infop` copies nothing. Rusage is not touched.
+///
+/// The typed refusals for a wait Hermit cannot service at all do not
+/// come through here, and that is a decision rather than an omission:
+/// Linux never answered a wait with no scratch, an unordered poll, or
+/// a nested namespace Hermit cannot translate, so there is no copyout
+/// to mirror, and a faulting output must not turn the refusal into a
+/// kernel-looking EFAULT. A descriptor Detcore cannot classify is the
+/// other way, because the emulated path copies out for its matching
+/// refusal and the backends should not disagree about the buffer.
+fn waitid_error(memory: &mut impl MemoryAccess, call: syscalls::Waitid, errno: Errno) -> Error {
+    match copy_waitid_info(memory, call, &GuestSiginfo::zeroed()) {
+        Ok(()) => errno.into(),
+        Err(fault) => fault.into(),
+    }
+}
+
+/// Linux's `kernel_waitid_prepare` (kernel/exit.c), in its order: the
+/// options before the selector, so a bad option bit answers EINVAL even
+/// where the pid names no child, and then a selector Linux does not
+/// have, or an id its selector excludes. Running this at entry is also
+/// what keeps an unknown selector from reaching a kernel probe, whose
+/// scratch output would have hidden the guest's copyout.
+fn validate_waitid_arguments(call: syscalls::Waitid) -> Result<(), Errno> {
+    let event_options = libc::WEXITED | libc::WSTOPPED | libc::WCONTINUED;
+    let allowed_options = event_options
+        | libc::WNOHANG
+        | libc::WNOWAIT
+        | libc::__WNOTHREAD
+        | libc::__WALL
+        | libc::__WCLONE;
+    if call.options() & event_options == 0 || call.options() & !allowed_options != 0 {
+        return Err(Errno::EINVAL);
+    }
+    match call.which() {
+        which if which == libc::P_ALL as i32 => Ok(()),
+        which if which == libc::P_PID as i32 && call.pid() > 0 => Ok(()),
+        which if which == libc::P_PGID as i32 && call.pid() >= 0 => Ok(()),
+        // Linux refuses a negative descriptor before it looks one up.
+        which if which == libc::P_PIDFD as i32 && call.pid() >= 0 => Ok(()),
+        _ => Err(Errno::EINVAL),
+    }
 }
 
 /// `child` is the task `info_value.pid()` names (`Detcore::task_of_guest_pid`).
@@ -601,8 +735,15 @@ fn exact_wait_poll_decision(
     }
 }
 
-fn stale_any_wait_must_interrupt(signaled: bool, next_ready: Option<DetPid>) -> bool {
-    signaled && next_ready.is_none()
+/// A pending signal interrupts a stale wait only while a child remains.
+/// When the stale child was the last one, Linux answers ECHILD, and the
+/// callers break with it before asking this.
+fn stale_any_wait_must_interrupt(
+    signaled: bool,
+    next_ready: Option<DetPid>,
+    still_has_child: bool,
+) -> bool {
+    still_has_child && signaled && next_ready.is_none()
 }
 
 fn terminal_child_wait_spec(
@@ -2221,16 +2362,36 @@ where
     Ok(guest_mask)
 }
 
+/// Put the guest's own mask back after a managed wait, from the value
+/// Detcore held outside guest memory. The scratch word the kernel wrote
+/// that value into at entry cannot be read again here: the guest picks
+/// its output pointers, and an `infop` aimed at the scratch frame has
+/// the result copyout zero the saved mask, after which restoring from
+/// that address unblocks every signal the guest had blocked. The value
+/// goes back through a scratch slot no output overlaps
+/// (`mask_restore_slot`), so the restore can neither read the result as
+/// a mask nor overwrite it, on the fault paths as much as the others.
+/// `scratch` is the whole committed frame, whose contents the wait no
+/// longer needs, and `outputs` the spans the guest's results occupy.
 pub(super) async fn restore_signals_after_disposition<G, T>(
     guest: &mut G,
-    old_mask_addr: AddrMut<'_, KernelSigset>,
+    saved_mask: KernelSigset,
+    scratch: (usize, usize),
+    outputs: &[(usize, usize)],
 ) -> Result<(), Error>
 where
     G: Guest<Detcore<T>>,
     T: RunMode,
 {
     if !reads_mask_in_place(guest.config()) {
-        let old_mask: Addr<'_, KernelSigset> = old_mask_addr.into();
+        let slot = mask_restore_slot(scratch, outputs).ok_or_else(|| {
+            Error::Tool(anyhow::anyhow!(
+                "no scratch slot is free of the guest outputs for the signal mask"
+            ))
+        })?;
+        let slot = AddrMut::<KernelSigset>::from_raw(slot).ok_or(Errno::EFAULT)?;
+        guest.memory().write_value(slot, &saved_mask)?;
+        let old_mask: Addr<'_, KernelSigset> = slot.into();
         let restore_signals = syscalls::RtSigprocmask::new()
             .with_how(libc::SIG_SETMASK)
             .with_set(Some(old_mask.cast()))
@@ -2276,8 +2437,37 @@ where
     if disposition == WaitSignalDisposition::Interrupt {
         return Err(Errno::EINTR.into());
     }
-
+    // The tail injection never returns, so the restore after the loop
+    // can't clear the saved mask. Clear it here, or the scheduler keeps
+    // reading a mask from a wait that already ended.
+    if scheduler_reads_saved_guest_mask(guest.config()) {
+        crate::tool_global::set_saved_guest_sigmask(guest, None).await;
+    }
     guest.tail_inject(call).await
+}
+
+/// A genuinely interrupted waitid, completed before its handler runs.
+/// Linux's wrapper attempts the six zero stores before the signal return
+/// decision (`sys_waitid`, kernel/exit.c, as the emulated path's
+/// `finish_without_event` mirrors), so a handler reads zeros rather
+/// than the caller's stale bytes, a restarting handler reads them
+/// before the re-entry, and a faulting output answers EFAULT instead
+/// of restarting or interrupting. Only a wait the scheduler or a
+/// kernel probe has actually resolved reaches this: a probe a signal
+/// stopped before it ran is retried, never treated as an interruption,
+/// because it has not shown whether a child was ready. Wait4 keeps its
+/// own path, since Linux copies nothing out for its errors.
+async fn interrupted_waitid_result<G, T>(
+    guest: &mut G,
+    call: syscalls::Waitid,
+    disposition: WaitSignalDisposition,
+) -> Result<i64, Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RunMode,
+{
+    copy_waitid_info(&mut guest.memory(), call, &GuestSiginfo::zeroed())?;
+    interrupted_child_wait_result(guest, call, disposition).await
 }
 
 fn snapshot_process_group(pid: Pid) -> Result<libc::pid_t, Errno> {
@@ -2385,8 +2575,7 @@ where
     // reserve scratch so a consuming wait can take effect before either
     // guest output can fault, and that address must not stand in for
     // this zeroing. A null infop copies nothing.
-    copy_waitid_info(&mut guest.memory(), call, &GuestSiginfo::zeroed())?;
-    Err(Errno::ECHILD.into())
+    Err(waitid_error(&mut guest.memory(), call, Errno::ECHILD))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6673,10 +6862,43 @@ impl<T: RunMode> Detcore<T> {
                 // rt_sigpending. Read that mask without changing it instead.
                 let blocked_mask = blocked_signal_mask();
                 let mut stack = guest.stack().await;
+                // Reserve panics on overflow, and an outer frame can leave
+                // less than this wait needs.
+                if stack.capacity().saturating_sub(stack.size())
+                    < 2 * size_of::<KernelSigset>() + size_of::<KernelSigaction>()
+                {
+                    drop(stack);
+                    return self
+                        .refuse_wait(guest, syscalls::Sysno::wait4, WAIT4_SCRATCH)
+                        .await;
+                }
                 let blocked_mask_addr = stack.push(blocked_mask);
                 let old_mask_addr = stack.reserve::<KernelSigset>();
                 let action_addr = stack.reserve::<KernelSigaction>();
-                let _mask_guard = stack.commit()?;
+                // Wait4 copies nothing out for its errors, but the kernel
+                // writes its status and rusage where the guest says, so
+                // its mask restore needs the same free slot waitid's does.
+                let scratch = scratch_range(&[
+                    (blocked_mask_addr.as_raw(), size_of::<KernelSigset>()),
+                    (old_mask_addr.as_raw(), size_of::<KernelSigset>()),
+                    (action_addr.as_raw(), size_of::<KernelSigaction>()),
+                ]);
+                let Some(scratch) =
+                    scratch_with_restore_slot(&mut stack, scratch, &wait4_output_spans(call))
+                else {
+                    drop(stack);
+                    return self
+                        .refuse_wait(guest, syscalls::Sysno::wait4, WAIT4_SCRATCH)
+                        .await;
+                };
+                // This one a guest can reach with valid pointers, from a
+                // small stack near its guard page, so it refuses as itself
+                // rather than wearing the commit's EFAULT.
+                let Ok(_mask_guard) = stack.commit() else {
+                    return self
+                        .refuse_wait(guest, syscalls::Sysno::wait4, WAIT4_SCRATCH)
+                        .await;
+                };
                 let guest_signal_mask =
                     block_signals_for_disposition(guest, blocked_mask_addr, old_mask_addr).await?;
                 let inspect_signal_action = guest
@@ -6689,14 +6911,18 @@ impl<T: RunMode> Detcore<T> {
                 let result: Result<i64, Error> = loop {
                     let status = wait_for_child_lifecycle(guest, spec).await;
                     if pending_signal.is_none() {
-                        pending_signal = wait_signal_disposition(
+                        pending_signal = match wait_signal_disposition(
                             guest,
                             status,
                             &guest_signal_mask,
                             action_addr,
                             inspect_signal_action,
                         )
-                        .await?;
+                        .await
+                        {
+                            Ok(disposition) => disposition,
+                            Err(error) => break Err(error),
+                        };
                     }
                     let ChildWaitSnapshot {
                         ready, has_child, ..
@@ -6724,12 +6950,24 @@ impl<T: RunMode> Detcore<T> {
                             Err(Error::Errno(Errno::ECHILD)) => {
                                 let _ = consume_child_wait(guest, child).await;
                                 if child_wait_can_retry_after_stale(spec) {
+                                    // A terminal wait takes the snapshot's
+                                    // `has_child`: `has_live_child` answers
+                                    // stop- or continue-only waits, where a
+                                    // zombie isn't eligible at all.
                                     let ChildWaitSnapshot {
-                                        ready: next_ready, ..
+                                        ready: next_ready,
+                                        has_child: still_has_child,
+                                        ..
                                     } = ready_child_wait(guest, spec).await;
+                                    // No child left beats a pending signal,
+                                    // as it does everywhere else in the loop.
+                                    if !still_has_child {
+                                        break Err(Errno::ECHILD.into());
+                                    }
                                     if stale_any_wait_must_interrupt(
                                         pending_signal.is_some(),
                                         next_ready,
+                                        still_has_child,
                                     ) {
                                         break interrupted_child_wait_result(
                                             guest,
@@ -6771,7 +7009,13 @@ impl<T: RunMode> Detcore<T> {
                     }
                 };
 
-                restore_signals_after_disposition(guest, old_mask_addr).await?;
+                restore_signals_after_disposition(
+                    guest,
+                    guest_signal_mask,
+                    scratch,
+                    &wait4_output_spans(call),
+                )
+                .await?;
                 result?
             }
         } else {
@@ -6826,9 +7070,13 @@ impl<T: RunMode> Detcore<T> {
         Ok(value)
     }
 
-    async fn refuse_waitid<G: Guest<Self>>(
+    /// A wait Hermit cannot service, refused as itself. A tool-internal
+    /// limit must not reach the guest wearing a kernel errno for valid
+    /// pointers, so both waits share this rather than inventing one.
+    async fn refuse_wait<G: Guest<Self>>(
         &self,
         guest: &mut G,
+        sysno: syscalls::Sysno,
         reason: &str,
     ) -> Result<i64, Error> {
         crate::syscalls::helpers::report_refusal_reason(
@@ -6836,15 +7084,19 @@ impl<T: RunMode> Detcore<T> {
             reason,
         );
         if !self.cfg.panic_on_unsupported_syscalls {
-            crate::tool_global::report_unsupported_syscall(guest, syscalls::Sysno::waitid).await;
+            crate::tool_global::report_unsupported_syscall(guest, sysno).await;
         }
-        self.refuse_unserviceable_operation_because(
-            guest,
-            syscalls::Sysno::waitid,
-            Errno::EOPNOTSUPP,
-            reason,
-        )
-        .await
+        self.refuse_unserviceable_operation_because(guest, sysno, Errno::EOPNOTSUPP, reason)
+            .await
+    }
+
+    async fn refuse_waitid<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        reason: &str,
+    ) -> Result<i64, Error> {
+        self.refuse_wait(guest, syscalls::Sysno::waitid, reason)
+            .await
     }
 
     // AUTONOMOUS-BOT-IMPLEMENTED
@@ -6874,6 +7126,11 @@ impl<T: RunMode> Detcore<T> {
             }
             return emulated_waitid::handle(guest, call).await;
         }
+        // Linux's own entry answers come first, with their copyout, before
+        // any translation Hermit may refuse or any child it may not find.
+        if let Err(errno) = validate_waitid_arguments(call) {
+            return Err(waitid_error(&mut guest.memory(), call, errno));
+        }
         // A nested caller names its children by its own namespace's pids
         // (https://github.com/rrnewton/hermit/issues/4090); its process-group
         // ids are not translated yet.
@@ -6887,13 +7144,12 @@ impl<T: RunMode> Detcore<T> {
                 )
                 .await);
         }
-        if call.which() == libc::P_PID as i32 && call.pid() <= 0 {
-            return Err(Errno::EINVAL.into());
-        }
         let named_child = if nested && call.which() == libc::P_PID as i32 {
             match crate::tool_global::guest_pid(guest, call.pid()).await {
                 GuestPidAnswer::Task { task, .. } => task,
-                GuestPidAnswer::NoSuchPid => return Err(Errno::ECHILD.into()),
+                GuestPidAnswer::NoSuchPid => {
+                    return Err(waitid_error(&mut guest.memory(), call, Errno::ECHILD));
+                }
                 GuestPidAnswer::Untranslatable(reason) => {
                     return Err(self
                         .refuse_nested_pid(guest, reverie::syscalls::Sysno::waitid, &reason)
@@ -6908,17 +7164,6 @@ impl<T: RunMode> Detcore<T> {
         rsrc.insert(ResourceID::InternalIOPolling, Permission::W);
         rsrc.fyi("waitid");
 
-        let event_options = libc::WEXITED | libc::WSTOPPED | libc::WCONTINUED;
-        let allowed_options = event_options
-            | libc::WNOHANG
-            | libc::WNOWAIT
-            | libc::__WNOTHREAD
-            | libc::__WALL
-            | libc::__WCLONE;
-        if call.options() & event_options == 0 || call.options() & !allowed_options != 0 {
-            return Err(Errno::EINVAL.into());
-        }
-
         // Keep clone-class waits on the legacy path until ptrace and KVM both
         // register non-SIGCHLD clone children as processes rather than threads.
         let terminal_events_only = call.options() & libc::WEXITED != 0
@@ -6928,7 +7173,12 @@ impl<T: RunMode> Detcore<T> {
         // The parked nonterminal path still uses kernel polling. Preserve its
         // P_PGID(0) entry snapshot until backend lifecycle events replace it.
         if !terminal_events_only && call.which() == libc::P_PGID as i32 && call.pid() == 0 {
-            call = call.with_pid(snapshot_process_group(guest.pid())?);
+            call = call.with_pid(match snapshot_process_group(guest.pid()) {
+                Ok(group) => group,
+                // A guest-visible errno on a wait Linux would have
+                // answered, so it carries the zeroed fields too.
+                Err(errno) => return Err(waitid_error(&mut guest.memory(), call, errno)),
+            });
         }
 
         // Resolve a pidfd descriptor to the process it names at entry and
@@ -6945,11 +7195,6 @@ impl<T: RunMode> Detcore<T> {
         let mut retained_pidfd: Option<(DetPid, u32)> = None;
         let mut pidfd_retained_nonblocking = false;
         if call.which() == libc::P_PIDFD as i32 {
-            // Linux refuses a negative id before it looks up any descriptor
-            // (`kernel_waitid_prepare`, kernel/exit.c).
-            if call.pid() < 0 {
-                return Err(Errno::EINVAL.into());
-            }
             match guest.thread_state().with_detfd(call.pid(), |detfd| {
                 retained_pidfd_wait(
                     detfd.ty(),
@@ -6966,7 +7211,9 @@ impl<T: RunMode> Detcore<T> {
                     retained_pidfd = Some((target, incarnation));
                     pidfd_retained_nonblocking = nonblocking;
                 }
-                Ok(RetainedPidfdWait::NotPidfd) => return Err(Errno::EBADF.into()),
+                Ok(RetainedPidfdWait::NotPidfd) => {
+                    return Err(waitid_error(&mut guest.memory(), call, Errno::EBADF));
+                }
                 Ok(RetainedPidfdWait::Unknown(_)) | Err(_) => {}
             }
         }
@@ -6992,7 +7239,16 @@ impl<T: RunMode> Detcore<T> {
                 if retained_pidfd_target.is_some() {
                     pidfd_retained_nonblocking
                 } else {
-                    guest_fd_status_flags(guest.pid(), call.pid())? & libc::O_NONBLOCK != 0
+                    match guest_fd_status_flags(guest.pid(), call.pid()) {
+                        Ok(flags) => flags & libc::O_NONBLOCK != 0,
+                        // The host's fdinfo is weaker evidence than a
+                        // kernel selector answer, and a closed number is
+                        // the case it decides: Linux answers EBADF with
+                        // the zeroed fields.
+                        Err(errno) => {
+                            return Err(waitid_error(&mut guest.memory(), call, errno));
+                        }
+                    }
                 }
             } else {
                 false
@@ -7004,8 +7260,20 @@ impl<T: RunMode> Detcore<T> {
         {
             // Polling a numeric pidfd cannot preserve Linux's held file
             // reference if another thread closes and reuses the descriptor.
-            // Reject the blocking form until Detcore can retain that identity.
-            return Err(Errno::EOPNOTSUPP.into());
+            // Reject the blocking form until Detcore can retain that
+            // identity, through the same typed refusal the emulated path
+            // uses: strict mode stops the run, and only a guest that opted
+            // into unsupported syscalls gets EOPNOTSUPP, with the copyout.
+            return match self
+                .refuse_waitid(
+                    guest,
+                    "waitid cannot retain a blocking descriptor it cannot classify",
+                )
+                .await
+            {
+                Err(Error::Errno(errno)) => Err(waitid_error(&mut guest.memory(), call, errno)),
+                other => other,
+            };
         }
         let mut consumed = None;
 
@@ -7083,17 +7351,17 @@ impl<T: RunMode> Detcore<T> {
                         {
                             return self.refuse_waitid(guest, WAITID_UNORDERED_POLL).await;
                         }
-                        copy_waitid_info(&mut guest.memory(), call, &GuestSiginfo::zeroed())?;
                         if pidfd_nonblocking {
                             // An O_NONBLOCK pidfd whose wait did not ask for
                             // WNOHANG answers EAGAIN, not the WNOHANG zero
                             // (kernel_waitid, kernel/exit.c).
-                            return Err(Errno::EAGAIN.into());
+                            return Err(waitid_error(&mut guest.memory(), call, Errno::EAGAIN));
                         }
+                        copy_waitid_info(&mut guest.memory(), call, &GuestSiginfo::zeroed())?;
                         return Ok(0);
                     }
                     if ready.is_none() && complete_lineage {
-                        return Err(Errno::ECHILD.into());
+                        return Err(waitid_error(&mut guest.memory(), call, Errno::ECHILD));
                     }
                     ready
                 } else {
@@ -7150,9 +7418,15 @@ impl<T: RunMode> Detcore<T> {
                             if terminal_spec.is_some_and(child_wait_can_retry_after_stale) {
                                 continue 'select_child;
                             }
-                            return Err(Errno::ECHILD.into());
+                            return Err(waitid_error(&mut guest.memory(), call, Errno::ECHILD));
                         }
-                        Err(errno) => return Err(errno.into()),
+                        // The probe ran into scratch, so Linux's answer
+                        // still owes the guest its own zeroed fields.
+                        // `inject_with_retry` has already rerun a probe a
+                        // signal stopped before it ran.
+                        Err(errno) => {
+                            return Err(waitid_error(&mut guest.memory(), call, errno));
+                        }
                     };
                     let info_value = GuestSiginfo::read(&guest.memory(), info)?;
                     let child_pid = info_value.pid();
@@ -7166,8 +7440,7 @@ impl<T: RunMode> Detcore<T> {
                         // An O_NONBLOCK pidfd whose wait did not ask for
                         // WNOHANG answers EAGAIN, not the WNOHANG zero, with
                         // the info zeroed (kernel_waitid, kernel/exit.c).
-                        copy_waitid_info(&mut guest.memory(), call, &GuestSiginfo::zeroed())?;
-                        return Err(Errno::EAGAIN.into());
+                        return Err(waitid_error(&mut guest.memory(), call, Errno::EAGAIN));
                     }
                     let child = self
                         .task_of_guest_pid(guest, reverie::syscalls::Sysno::waitid, child_pid)
@@ -7200,6 +7473,22 @@ impl<T: RunMode> Detcore<T> {
             let old_mask_addr = stack.reserve::<KernelSigset>();
             let action_addr = stack.reserve::<KernelSigaction>();
             let info = stack.reserve::<GuestSiginfo>();
+            // The whole frame, whichever way this backend's scratch grows.
+            // Its contents are the wait's own until the result is decided,
+            // and the mask restore then picks a slot the guest's outputs
+            // do not cover.
+            let scratch = scratch_range(&[
+                (blocked_mask_addr.as_raw(), size_of::<KernelSigset>()),
+                (old_mask_addr.as_raw(), size_of::<KernelSigset>()),
+                (action_addr.as_raw(), size_of::<KernelSigaction>()),
+                (info.as_raw(), size_of::<GuestSiginfo>()),
+            ]);
+            let Some(scratch) =
+                scratch_with_restore_slot(&mut stack, scratch, &waitid_output_spans(call))
+            else {
+                drop(stack);
+                return self.refuse_waitid(guest, WAITID_SCRATCH).await;
+            };
             let Ok(_mask_guard) = stack.commit() else {
                 return self.refuse_waitid(guest, WAITID_SCRATCH).await;
             };
@@ -7254,14 +7543,21 @@ impl<T: RunMode> Detcore<T> {
                     break Err(error);
                 }
                 if pending_signal.is_none() {
-                    pending_signal = wait_signal_disposition(
+                    // A failure here breaks like every other one, so the
+                    // guest's mask is restored below rather than left as
+                    // Detcore's private one.
+                    pending_signal = match wait_signal_disposition(
                         guest,
                         status,
                         &guest_signal_mask,
                         action_addr,
                         inspect_signal_action,
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(disposition) => disposition,
+                        Err(error) => break Err(error),
+                    };
                 }
                 let ChildWaitSnapshot {
                     ready, has_child, ..
@@ -7322,15 +7618,29 @@ impl<T: RunMode> Detcore<T> {
                         Err(Errno::ECHILD) => {
                             let _ = consume_child_wait(guest, child).await;
                             if managed_spec.is_some_and(child_wait_can_retry_after_stale) {
+                                // `managed_spec` is the managed terminal
+                                // spec, so ECHILD follows `has_child` here
+                                // too, as it does in `emulated_waitid`'s
+                                // terminal decision.
                                 let ChildWaitSnapshot {
-                                    ready: next_ready, ..
+                                    ready: next_ready,
+                                    has_child: still_has_child,
+                                    ..
                                 } = ready_child_wait(guest, managed_spec.expect("managed spec"))
                                     .await;
+                                if !still_has_child {
+                                    break Err(waitid_error(
+                                        &mut guest.memory(),
+                                        call,
+                                        Errno::ECHILD,
+                                    ));
+                                }
                                 if stale_any_wait_must_interrupt(
                                     pending_signal.is_some(),
                                     next_ready,
+                                    still_has_child,
                                 ) {
-                                    break interrupted_child_wait_result(
+                                    break interrupted_waitid_result(
                                         guest,
                                         call,
                                         pending_signal.expect("signal checked above"),
@@ -7339,13 +7649,15 @@ impl<T: RunMode> Detcore<T> {
                                 }
                                 continue;
                             }
-                            break Err(Errno::ECHILD.into());
+                            break Err(waitid_error(&mut guest.memory(), call, Errno::ECHILD));
                         }
-                        Err(errno) => break Err(errno.into()),
+                        Err(errno) => {
+                            break Err(waitid_error(&mut guest.memory(), call, errno));
+                        }
                     }
                 }
                 if managed_spec.is_some() && !has_child {
-                    break Err(Errno::ECHILD.into());
+                    break Err(waitid_error(&mut guest.memory(), call, Errno::ECHILD));
                 }
                 // Through a retained pidfd, every poll names its process by
                 // number: the pid lookup below and the probe.
@@ -7367,7 +7679,14 @@ impl<T: RunMode> Detcore<T> {
                 if let Err(error) = GuestSiginfo::write_zeroed(&mut guest.memory(), info) {
                     break Err(error.into());
                 }
-                let result = guest.inject(poll_call).await;
+                // The probe is WNOHANG, so the kernel cannot interrupt
+                // it: an ERESTARTSYS here can only mean a signal stopped
+                // the injection before the probe ran, which shows nothing
+                // about whether a child was ready. Rerunning it, as the
+                // other probes do, is what resolves child-ready against
+                // the pending signal; the unexecuted probe authorizes
+                // neither an interruption nor a copyout.
+                let result = guest.inject_with_retry(poll_call).await;
                 match result {
                     Ok(value) => {
                         let info_value = match GuestSiginfo::read(&guest.memory(), info) {
@@ -7404,7 +7723,7 @@ impl<T: RunMode> Detcore<T> {
                                 );
                             }
                             ExactWaitPollDecision::Interrupted => {
-                                break interrupted_child_wait_result(
+                                break interrupted_waitid_result(
                                     guest,
                                     call,
                                     pending_signal.expect("signal checked above"),
@@ -7428,14 +7747,19 @@ impl<T: RunMode> Detcore<T> {
                         );
                         record_retry_event(guest, poll_call).await;
                     }
-                    Err(Errno::ERESTARTSYS) if pending_signal.is_some() => {
-                        break Err(Errno::EINTR.into());
+                    Err(errno) => {
+                        break Err(waitid_error(&mut guest.memory(), call, errno));
                     }
-                    Err(errno) => break Err(errno.into()),
                 }
             };
 
-            restore_signals_after_disposition(guest, old_mask_addr).await?;
+            restore_signals_after_disposition(
+                guest,
+                guest_signal_mask,
+                scratch,
+                &waitid_output_spans(call),
+            )
+            .await?;
             if let Some(child) = consumed {
                 let _ = consume_child_wait(guest, child).await;
             }
@@ -10479,14 +10803,18 @@ mod tests {
         let next_child = DetPid::from_raw(200);
 
         assert!(
-            !stale_any_wait_must_interrupt(true, Some(next_child)),
+            !stale_any_wait_must_interrupt(true, Some(next_child), true),
             "another ready child must retain child-ready precedence"
         );
         assert!(
-            stale_any_wait_must_interrupt(true, None),
+            stale_any_wait_must_interrupt(true, None, true),
             "a pending signal must interrupt before the wait parks again"
         );
-        assert!(!stale_any_wait_must_interrupt(false, None));
+        assert!(!stale_any_wait_must_interrupt(false, None, true));
+        assert!(
+            !stale_any_wait_must_interrupt(true, None, false),
+            "the last child already reaped answers ECHILD, not an interrupt"
+        );
     }
 
     #[test]
@@ -13469,14 +13797,211 @@ mod disposition_mask_tests {
                 guest.mask, mask_during,
                 "gate={gate}: the mask while the wait runs"
             );
-            restore_signals_after_disposition(&mut guest, old_addr)
-                .await
-                .unwrap();
+            restore_signals_after_disposition(
+                &mut guest,
+                read,
+                (old_addr.as_raw(), old_addr.as_raw() + 8),
+                &[],
+            )
+            .await
+            .unwrap();
             assert_eq!(*guest.calls.lock().unwrap(), calls_after, "gate={gate}");
             assert_eq!(
                 guest.mask, GUEST_MASK,
                 "gate={gate}: the mask after the wait"
             );
         }
+    }
+
+    /// The guest aims `infop` at the scratch word holding its saved mask,
+    /// so the result copyout zeroes that word. The restore still puts the
+    /// guest's own mask back, and it leaves the result and the rusage
+    /// exactly as the copyout left them. The fault form is the same
+    /// frame with only the stores before the fault present.
+    #[tokio::test]
+    async fn a_result_over_the_saved_mask_does_not_unblock_the_guest() {
+        for faulted in [false, true] {
+            let mut guest = mask_guest(false);
+            let mut scratch = vec![0xa5u8; 304];
+            let base = scratch.as_mut_ptr() as usize;
+            let blocked = blocked_signal_mask();
+            scratch[..8].copy_from_slice(&blocked.to_ne_bytes());
+            let blocked_addr = Addr::<KernelSigset>::from_raw(base).unwrap();
+            let old_addr = AddrMut::<KernelSigset>::from_raw(base + 8).unwrap();
+            let saved = block_signals_for_disposition(&mut guest, blocked_addr, old_addr)
+                .await
+                .unwrap();
+            assert_eq!(saved, GUEST_MASK);
+            // infop at the saved mask, rusage right behind it. The six
+            // stores land, or only the first two do before a fault.
+            let info = base;
+            let rusage = base + 128;
+            for (index, offset) in [0usize, 4, 8, 16, 20, 24].into_iter().enumerate() {
+                if faulted && index >= 2 {
+                    break;
+                }
+                scratch[offset..offset + 4].fill(0);
+            }
+            let after_copyout = scratch.clone();
+            restore_signals_after_disposition(
+                &mut guest,
+                saved,
+                (base, base + scratch.len()),
+                &[(info, 128), (rusage, 144)],
+            )
+            .await
+            .unwrap();
+            assert_eq!(guest.mask, GUEST_MASK, "faulted={faulted}");
+            assert_eq!(
+                &scratch[..272],
+                &after_copyout[..272],
+                "faulted={faulted}: the outputs are untouched"
+            );
+        }
+    }
+
+    /// However the two outputs sit over the frame, a slot stays free.
+    #[test]
+    fn the_restore_scratch_always_leaves_a_slot() {
+        for (frame, outputs) in [(304usize, [128usize, 144]), (176, [4, 144])] {
+            for first in 0..=frame {
+                for second in 0..=frame {
+                    let spans = [
+                        (10_000 + first.saturating_sub(outputs[0]), outputs[0]),
+                        (10_000 + second.saturating_sub(outputs[1]), outputs[1]),
+                    ];
+                    // Placements that start inside the frame matter most;
+                    // the shifted forms above also cover partial overlaps.
+                    let slot =
+                        mask_restore_slot((10_000, 10_000 + frame), &spans).expect("a free slot");
+                    assert!(slot >= 10_000 && slot + 8 <= 10_000 + frame);
+                    for (at, length) in spans {
+                        assert!(slot + 8 <= at || slot >= at + length, "{slot} {spans:?}");
+                    }
+                }
+                for second in 0..=frame {
+                    let spans = [(10_000 + first, outputs[0]), (10_000 + second, outputs[1])];
+                    assert!(
+                        mask_restore_slot((10_000, 10_000 + frame), &spans).is_some(),
+                        "frame={frame} spans={spans:?}"
+                    );
+                }
+            }
+        }
+        // Mixed placements too: one output starting before the frame,
+        // the other well inside it.
+        for first in (0..=304).step_by(7) {
+            for second in (0..=304).step_by(11) {
+                let spans = [(10_000 - 128 + first, 128), (10_000 + second, 144)];
+                assert!(
+                    mask_restore_slot((10_000, 10_304), &spans).is_some(),
+                    "{spans:?}"
+                );
+            }
+        }
+        assert_eq!(mask_restore_slot((0, 7), &[]), None);
+        assert_eq!(mask_restore_slot((100, 108), &[(100, 8)]), None);
+    }
+
+    /// Linux's entry order: options before the selector, so bad options
+    /// win over a pid that names no child, and each selector excludes
+    /// exactly the ids Linux excludes.
+    #[test]
+    fn waitid_entry_validation_follows_linux() {
+        let call = |which: i32, pid: i32, options: i32| {
+            syscalls::Waitid::new()
+                .with_which(which)
+                .with_pid(pid)
+                .with_options(options)
+        };
+        for (which, pid, options, expected) in [
+            (libc::P_PID as i32, 999_999, 0, Err(Errno::EINVAL)),
+            (libc::P_PID as i32, 0, 0, Err(Errno::EINVAL)),
+            (999, 0, 0, Err(Errno::EINVAL)),
+            (999, 123, libc::WEXITED, Err(Errno::EINVAL)),
+            (libc::P_PID as i32, 0, libc::WEXITED, Err(Errno::EINVAL)),
+            (libc::P_PID as i32, 1, libc::WEXITED, Ok(())),
+            (libc::P_PGID as i32, -5, libc::WEXITED, Err(Errno::EINVAL)),
+            (libc::P_PGID as i32, 0, libc::WEXITED, Ok(())),
+            (libc::P_PIDFD as i32, -1, libc::WEXITED, Err(Errno::EINVAL)),
+            (libc::P_PIDFD as i32, 0, libc::WEXITED, Ok(())),
+            (libc::P_ALL as i32, -5, libc::WEXITED, Ok(())),
+            (
+                libc::P_ALL as i32,
+                0,
+                libc::WEXITED | 0x1000,
+                Err(Errno::EINVAL),
+            ),
+            (libc::P_ALL as i32, 0, libc::WNOHANG, Err(Errno::EINVAL)),
+            (libc::P_ALL as i32, 0, libc::WSTOPPED, Ok(())),
+        ] {
+            assert_eq!(
+                validate_waitid_arguments(call(which, pid, options)),
+                expected,
+                "which={which} pid={pid} options={options}"
+            );
+        }
+    }
+
+    /// The frame level is the closest a test can drive: a guest can't
+    /// consume tool scratch, so this proves the reservation answers
+    /// `None` exactly where both waits now refuse as themselves, rather
+    /// than proving the guest-visible errno.
+    #[test]
+    fn a_frame_without_room_refuses_rather_than_panicking() {
+        struct FakeGuard;
+        impl Drop for FakeGuard {
+            fn drop(&mut self) {}
+        }
+        struct FakeStack {
+            size: usize,
+            capacity: usize,
+        }
+        impl Stack for FakeStack {
+            type StackGuard = FakeGuard;
+            fn size(&self) -> usize {
+                self.size
+            }
+            fn capacity(&self) -> usize {
+                self.capacity
+            }
+            fn push<'s, T>(&mut self, _value: T) -> Addr<'s, T> {
+                self.reserve::<T>().into()
+            }
+            fn reserve<'s, T>(&mut self) -> AddrMut<'s, T> {
+                let at = 10_000 + self.size;
+                self.size += size_of::<T>();
+                assert!(self.size <= self.capacity, "reserve must not overflow");
+                AddrMut::from_raw(at).unwrap()
+            }
+            fn commit(self) -> Result<FakeGuard, Errno> {
+                Ok(FakeGuard)
+            }
+        }
+        // Outputs covering a 48-byte wait4 frame, with no room to extend.
+        let mut stack = FakeStack {
+            size: 48,
+            capacity: 48,
+        };
+        assert_eq!(
+            scratch_with_restore_slot(&mut stack, (10_000, 10_048), &[(10_000, 144)]),
+            None
+        );
+        // The same frame with room grows, and an ordinary frame doesn't.
+        let mut stack = FakeStack {
+            size: 48,
+            capacity: 896,
+        };
+        let grown =
+            scratch_with_restore_slot(&mut stack, (10_000, 10_048), &[(10_000, 144)]).unwrap();
+        assert!(mask_restore_slot(grown, &[(10_000, 144)]).is_some());
+        let mut stack = FakeStack {
+            size: 48,
+            capacity: 48,
+        };
+        assert_eq!(
+            scratch_with_restore_slot(&mut stack, (10_000, 10_048), &[(20_000, 144)]),
+            Some((10_000, 10_048))
+        );
     }
 }

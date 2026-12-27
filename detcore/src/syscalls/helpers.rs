@@ -1334,7 +1334,16 @@ impl<T: RunMode> Detcore<T> {
             }
             None if gated => result,
             None => {
-                restore_signals_after_disposition(guest, old_mask_addr).await?;
+                // A write has no guest output for the restore to avoid,
+                // and the saved value still goes back from Detcore rather
+                // than from the scratch word.
+                restore_signals_after_disposition(
+                    guest,
+                    guest_signal_mask,
+                    (old_mask_addr.as_raw(), old_mask_addr.as_raw() + 8),
+                    &[],
+                )
+                .await?;
                 result
             }
         }

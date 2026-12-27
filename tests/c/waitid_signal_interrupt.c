@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -990,6 +991,346 @@ static int live_sibling_thread_signal(void) {
   return 0;
 }
 
+/*
+ * Linux's waitid wrapper attempts six zero stores before it returns an
+ * error or decides what a signal does to the call. A handler therefore
+ * reads zeros rather than the caller's stale bytes, a restarting handler
+ * reads them before the re-entry, and a faulting output answers EFAULT
+ * instead of restarting. The output may also sit on memory the
+ * instrumentation itself uses, which must not cost the guest its signal
+ * mask, and a writable mapping past the end of its file must fault
+ * without clearing the last accessible byte.
+ */
+static unsigned char copyout_buffer[128];
+static volatile sig_atomic_t copyout_saw[8];
+static volatile sig_atomic_t copyout_calls;
+static volatile sig_atomic_t copyout_release = -1;
+
+static void on_copyout_signal(int signum) {
+  (void)signum;
+  copyout_calls++;
+  static const int offsets[] = {0, 4, 8, 16, 20, 24};
+  for (int i = 0; i < 6; i++) {
+    int word;
+    memcpy(&word, copyout_buffer + offsets[i], 4);
+    copyout_saw[i] = word;
+  }
+  copyout_saw[6] = copyout_buffer[12];
+  copyout_saw[7] = copyout_buffer[127];
+  if (copyout_release >= 0) {
+    char byte = 1;
+    ssize_t written = write(copyout_release, &byte, 1);
+    (void)written;
+    copyout_release = -1;
+  }
+}
+
+static int signal_is_blocked_now(int signum) {
+  sigset_t mask;
+  sigprocmask(SIG_BLOCK, NULL, &mask);
+  return sigismember(&mask, signum) == 1;
+}
+
+static pid_t copyout_gated_child(int* release) {
+  int gate[2];
+  if (pipe(gate) != 0) {
+    return -1;
+  }
+  pid_t child = fork();
+  if (child == 0) {
+    close(gate[1]);
+    char byte;
+    if (read(gate[0], &byte, 1) != 1) {
+      _exit(1);
+    }
+    _exit(42);
+  }
+  close(gate[0]);
+  *release = gate[1];
+  return child;
+}
+
+static int waitid_copyout_mask(void) {
+  long page = sysconf(_SC_PAGESIZE);
+  sigset_t blocked;
+  sigemptyset(&blocked);
+  sigaddset(&blocked, SIGUSR1);
+  sigprocmask(SIG_BLOCK, &blocked, NULL);
+  /*
+   * infop at RSP-144, where a ptrace scratch frame keeps the saved mask
+   * for an ordinary raw syscall. No children, so the blocking wait
+   * answers ECHILD at once; the copyout zeroes that word, and the guest
+   * must still have SIGUSR1 blocked afterwards.
+   */
+  long result = -ECHILD;
+  unsigned char fields[32];
+  memset(fields, 0xa5, sizeof(fields));
+#if defined(__x86_64__)
+  /* The sentinel goes in inside the same block, so no call can clobber
+   * the frame between filling it and the syscall, and every word has
+   * something to lose. */
+  __asm__ volatile(
+      "lea -144(%%rsp), %%rdi\n\t"
+      "mov $32, %%rcx\n\t"
+      "mov $0xa5, %%al\n\t"
+      "rep stosb\n\t"
+      "lea -144(%%rsp), %%rdx\n\t"
+      "movl $247, %%eax\n\t" /* SYS_waitid on x86_64 */
+      "xorl %%edi, %%edi\n\t" /* P_ALL */
+      "xorl %%esi, %%esi\n\t"
+      "movl $4, %%r10d\n\t" /* WEXITED */
+      "xorl %%r8d, %%r8d\n\t"
+      "syscall\n\t"
+      : "=a"(result)
+      :
+      : "rcx", "r11", "rdi", "rsi", "rdx", "r10", "r8", "memory");
+  unsigned char* destination = fields;
+  size_t length = sizeof(fields);
+  __asm__ volatile(
+      "lea -144(%%rsp), %%rsi\n\t"
+      "rep movsb\n\t"
+      : "+D"(destination), "+c"(length)
+      :
+      : "rsi", "memory");
+#else
+  /* The aliasing frame is an x86_64 stack layout. Elsewhere the fault
+   * case below still runs, and the unit test covers the slot search. */
+  memset(fields, 0, sizeof(fields));
+#endif
+  static const int offsets[] = {0, 4, 8, 16, 20, 24};
+  int zeroed = 1;
+  for (int i = 0; i < 6; i++) {
+    zeroed &= *(int*)(fields + offsets[i]) == 0;
+  }
+  printf(
+      "waitid-copyout-mask-alias errno=%ld blocked=%d zeroed=%d\n", -result,
+      signal_is_blocked_now(SIGUSR1), zeroed);
+  if (result != -ECHILD || !signal_is_blocked_now(SIGUSR1) || !zeroed) {
+    return 2;
+  }
+  /* The fault path restores the mask too. */
+  char* none =
+      mmap(NULL, page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  errno = 0;
+  long faulted = syscall(SYS_waitid, P_ALL, 0, none, WEXITED, NULL);
+  printf(
+      "waitid-copyout-mask-efault rc=%ld errno=%d blocked=%d\n", faulted, errno,
+      signal_is_blocked_now(SIGUSR1));
+  if (faulted != -1 || errno != EFAULT || !signal_is_blocked_now(SIGUSR1)) {
+    return 3;
+  }
+  munmap(none, page);
+  sigprocmask(SIG_UNBLOCK, &blocked, NULL);
+  return 0;
+}
+
+static int waitid_copyout_signals(void) {
+  long page = sysconf(_SC_PAGESIZE);
+  /* 0: EINTR. 1: SA_RESTART, handler releases the child. 2: EFAULT. */
+  for (int trial = 0; trial < 3; trial++) {
+    int release;
+    pid_t child = copyout_gated_child(&release);
+    if (child < 0) {
+      return 1;
+    }
+    memset(copyout_buffer, 0xa5, sizeof(copyout_buffer));
+    copyout_calls = 0;
+    for (int i = 0; i < 8; i++) {
+      copyout_saw[i] = 12345;
+    }
+    copyout_release = trial == 1 ? release : -1;
+    struct sigaction action;
+    memset(&action, 0, sizeof action);
+    action.sa_handler = on_copyout_signal;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = trial == 0 ? 0 : SA_RESTART;
+    sigaction(SIGALRM, &action, NULL);
+    unsigned char* infop = copyout_buffer;
+    char* mapping = NULL;
+    if (trial == 2) {
+      mapping = mmap(
+          NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
+          -1, 0);
+      memset(mapping, 0xa5, page);
+      mprotect(mapping + page, page, PROT_NONE);
+      infop = (unsigned char*)mapping + page - 2;
+    }
+    alarm(1);
+    errno = 0;
+    long result = syscall(SYS_waitid, P_PID, child, infop, WEXITED, NULL);
+    int error = errno;
+    alarm(0);
+    printf(
+        "waitid-copyout-signal trial=%d rc=%ld errno=%d calls=%d saw-zero=%d padding=%d tail=%d pid-match=%d status=%d split=%02x\n",
+        trial, result, error, (int)copyout_calls,
+        !copyout_saw[0] && !copyout_saw[1] && !copyout_saw[2] &&
+            !copyout_saw[3] && !copyout_saw[4] && !copyout_saw[5],
+        (int)copyout_saw[6], (int)copyout_saw[7],
+        *(int*)(copyout_buffer + 16) == child, *(int*)(copyout_buffer + 24),
+        infop[0]);
+    int correct =
+        trial == 0
+        ? result == -1 && error == EINTR && copyout_calls == 1 &&
+            !copyout_saw[0] && !copyout_saw[3] && !copyout_saw[5] &&
+            copyout_saw[6] == 0xa5 && copyout_saw[7] == 0xa5
+        : trial == 1
+        ? result == 0 && copyout_calls == 1 && !copyout_saw[0] &&
+            !copyout_saw[3] && *(int*)(copyout_buffer + 16) == child &&
+            *(int*)(copyout_buffer + 24) == 42
+        : result == -1 && error == EFAULT && copyout_calls == 1 &&
+            infop[0] == 0xa5 && infop[1] == 0xa5;
+    if (!correct) {
+      return 10 + trial;
+    }
+    if (trial != 1) {
+      char byte = 1;
+      if (write(release, &byte, 1) != 1 || waitpid(child, NULL, 0) != child) {
+        return 20;
+      }
+    }
+    close(release);
+    if (mapping) {
+      munmap(mapping, 2 * page);
+    }
+  }
+  return 0;
+}
+
+static int waitid_copyout_end_of_file(void) {
+  long page = sysconf(_SC_PAGESIZE);
+  for (int shared = 0; shared < 2; shared++) {
+    int fd = memfd_create("waitid-copyout", 0);
+    if (fd < 0 || ftruncate(fd, page) != 0) {
+      return 1;
+    }
+    char* mapping = mmap(
+        NULL, 2 * page, PROT_READ | PROT_WRITE,
+        shared ? MAP_SHARED : MAP_PRIVATE, fd, 0);
+    if (mapping == MAP_FAILED) {
+      return 1;
+    }
+    memset(mapping, 0xa5, page);
+    errno = 0;
+    long result = syscall(
+        SYS_waitid, 3 /* P_PIDFD */, -1, mapping + page - 1, WEXITED | WNOHANG,
+        NULL);
+    int error = errno;
+    int bad = result != -1 || error != EFAULT ||
+        (unsigned char)mapping[page - 1] != 0xa5;
+    /* The first word fits, so it lands; the split second word does not. */
+    errno = 0;
+    result = syscall(
+        SYS_waitid, 3, -1, mapping + page - 5, WEXITED | WNOHANG, NULL);
+    bad |= result != -1 || errno != EFAULT || mapping[page - 5] != 0 ||
+        (unsigned char)mapping[page - 1] != 0xa5;
+    printf("waitid-copyout-eof shared=%d errno=%d last=%02x\n", shared, error,
+           (unsigned char)mapping[page - 1]);
+    munmap(mapping, 2 * page);
+    close(fd);
+    if (bad) {
+      return 30 + shared;
+    }
+  }
+  return 0;
+}
+
+static int copyout_pidfd;
+static int copyout_gate;
+static int copyout_ready;
+
+static void* copyout_closer(void* unused) {
+  (void)unused;
+  /* The waiter writes this byte immediately before it waits, so this
+   * thread can't run ahead of the wait itself. There's nothing better to
+   * synchronize on: a thread Hermit has parked in a child wait sits in a
+   * ptrace stop after rt_sigprocmask rather than in the kernel's do_wait,
+   * so /proc would never name SYS_waitid here. The sleep then does what
+   * it does in live_sibling_signal, since virtual time doesn't advance
+   * across it until the waiter parks, and natively it only has to cover
+   * the gap between that byte and the syscall. */
+  char ready = 0;
+  ssize_t seen = read(copyout_ready, &ready, 1);
+  (void)seen;
+  close(copyout_ready);
+  const struct timespec delay = {.tv_sec = 0, .tv_nsec = 50 * 1000 * 1000};
+  nanosleep(&delay, NULL);
+  close(copyout_pidfd);
+  int pair[2];
+  if (pipe(pair) == 0) {
+    dup2(pair[0], copyout_pidfd);
+    /* The pipe may have taken the freed number itself, in which case
+     * pair[0] is the reused descriptor and has to stay open. */
+    if (pair[0] != copyout_pidfd) {
+      close(pair[0]);
+    }
+    if (pair[1] != copyout_pidfd) {
+      close(pair[1]);
+    }
+  }
+  char byte = 1;
+  ssize_t written = write(copyout_gate, &byte, 1);
+  (void)written;
+  return NULL;
+}
+
+/*
+ * A sibling closes the pidfd and reuses its number for a pipe while the
+ * blocking wait is parked. Linux held the process at entry, so the wait
+ * still reports the original child.
+ */
+static int waitid_copyout_reuse(void) {
+  int release;
+  pid_t child = copyout_gated_child(&release);
+  copyout_pidfd = (int)syscall(SYS_pidfd_open, child, 0);
+  copyout_gate = release;
+  int ready[2];
+  if (child < 0 || copyout_pidfd < 0 || pipe(ready) != 0) {
+    return 1;
+  }
+  copyout_ready = ready[0];
+  pthread_t closer;
+  if (pthread_create(&closer, NULL, copyout_closer, NULL) != 0) {
+    close(ready[0]);
+    close(ready[1]);
+    return 1;
+  }
+  unsigned char info[128];
+  memset(info, 0xa5, sizeof(info));
+  char byte = 1;
+  ssize_t written = write(ready[1], &byte, 1);
+  (void)written;
+  close(ready[1]);
+  errno = 0;
+  long result =
+      syscall(SYS_waitid, 3 /* P_PIDFD */, copyout_pidfd, info, WEXITED, NULL);
+  int error = errno;
+  pthread_join(closer, NULL);
+  printf(
+      "waitid-copyout-reuse rc=%ld errno=%d pid-match=%d status=%d padding=%02x\n",
+      result, error, *(int*)(info + 16) == child, *(int*)(info + 24), info[12]);
+  close(release);
+  close(copyout_pidfd);
+  return result == 0 && *(int*)(info + 16) == child &&
+          *(int*)(info + 24) == 42 && info[12] == 0xa5
+      ? 0
+      : 40;
+}
+
+static int waitid_copyout(void) {
+  int result = waitid_copyout_mask();
+  if (result == 0) {
+    result = waitid_copyout_signals();
+  }
+  if (result == 0) {
+    result = waitid_copyout_end_of_file();
+  }
+  if (result == 0) {
+    result = waitid_copyout_reuse();
+  }
+  printf("waitid-copyout-done\n");
+  return result;
+}
+
 /* Keep the run alive: read one byte from the FIFO at `fifo`. The caller holds
  * the FIFO open for reading and writing and never writes it, so the open does
  * not wait and the read waits in the kernel until the run is killed. Reaching
@@ -1088,9 +1429,12 @@ int main(int argc, char** argv) {
       strcmp(argv[1], "--wait4-live-sibling-signal-blocked") == 0) {
     return live_sibling_signal(3);
   }
+  if (argc == 2 && strcmp(argv[1], "--waitid-copyout") == 0) {
+    return waitid_copyout();
+  }
   fprintf(
       stderr,
-      "usage: %s [--child-ready-wins|--signal-restart|--wait4-signal-interrupt|--wait4-child-ready-wins|--wait4-signal-restart|--signal-restart-handler|--wait4-signal-restart-handler|--signal-restart-then-interrupt|--wait4-signal-restart-then-interrupt|--signal-restart-context|--wait4-signal-restart-context|--signal-restart-target|--wait4-signal-restart-target|--waitid-default-disposition SIGNAL|--wait4-default-disposition SIGNAL|--waitid-wcontinued-signal-interrupt|--waitid-wstopped-signal-interrupt|--waitid-wcontinued-signal-context|--waitid-wstopped-signal-context|--live-sibling-signal|--live-sibling-signal-restart|--live-sibling-signal-blocked|--live-sibling-thread-signal|--wait4-live-sibling-signal-blocked]\n",
+      "usage: %s [--child-ready-wins|--signal-restart|--wait4-signal-interrupt|--wait4-child-ready-wins|--wait4-signal-restart|--signal-restart-handler|--wait4-signal-restart-handler|--signal-restart-then-interrupt|--wait4-signal-restart-then-interrupt|--signal-restart-context|--wait4-signal-restart-context|--signal-restart-target|--wait4-signal-restart-target|--waitid-default-disposition SIGNAL|--wait4-default-disposition SIGNAL|--waitid-wcontinued-signal-interrupt|--waitid-wstopped-signal-interrupt|--waitid-wcontinued-signal-context|--waitid-wstopped-signal-context|--live-sibling-signal|--live-sibling-signal-restart|--live-sibling-signal-blocked|--live-sibling-thread-signal|--wait4-live-sibling-signal-blocked|--waitid-copyout]\n",
       argv[0]);
   return 64;
 }

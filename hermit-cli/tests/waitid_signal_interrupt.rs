@@ -1142,3 +1142,38 @@ fn waitid_live_sibling_thread_signal_interrupts_without_spinning() {
         run.stdout,
     );
 }
+
+/// Linux attempts the six zero stores before the signal decision, so
+/// the handler reads zeros with and without SA_RESTART, a faulting
+/// output answers EFAULT instead of restarting, an output aimed at the
+/// scratch frame does not cost the guest its mask, a writable mapping
+/// past the end of its file faults cleanly, and a pidfd closed and
+/// reused during the wait still reports the original child.
+#[test]
+fn waitid_copyout_precedes_the_handler_and_preserves_the_mask() {
+    let run = run_bounded(&["--waitid-copyout"], true, None);
+    assert!(
+        run.status.success(),
+        "hermit exited with {}\nguest stdout:\n{}\nhermit stderr:\n{}",
+        run.status,
+        run.stdout,
+        run.stderr,
+    );
+    for expected in [
+        "waitid-copyout-mask-alias errno=10 blocked=1 zeroed=1",
+        "waitid-copyout-mask-efault rc=-1 errno=14 blocked=1",
+        "waitid-copyout-signal trial=0 rc=-1 errno=4 calls=1 saw-zero=1",
+        "waitid-copyout-signal trial=1 rc=0 errno=0 calls=1 saw-zero=1",
+        "waitid-copyout-signal trial=2 rc=-1 errno=14 calls=1",
+        "waitid-copyout-eof shared=0 errno=14 last=a5",
+        "waitid-copyout-eof shared=1 errno=14 last=a5",
+        "waitid-copyout-reuse rc=0 errno=0 pid-match=1 status=42",
+        "waitid-copyout-done",
+    ] {
+        assert!(
+            run.stdout.contains(expected),
+            "missing {expected}\nguest stdout:\n{}",
+            run.stdout
+        );
+    }
+}

@@ -1283,7 +1283,12 @@ fn waitid_polls_until_child_exit_and_supports_wnohang() {
                     std::ptr::null_mut::<libc::rusage>(),
                 )
             },
-            0
+            -1,
+            "no event option is EINVAL, with the six zeroed fields stored"
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EINVAL)
         );
         assert_eq!(
             unsafe {
@@ -1317,7 +1322,8 @@ fn waitid_polls_until_child_exit_and_supports_wnohang() {
         );
         assert_eq!(
             std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::EINVAL)
+            Some(libc::EFAULT),
+            "a faulting infop faults; it isn't an argument error"
         );
 
         let mut pgrp_info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -1399,11 +1405,8 @@ fn waitid_polls_until_child_exit_and_supports_wnohang() {
                     std::ptr::null_mut::<libc::rusage>(),
                 )
             },
-            -1
-        );
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::EFAULT)
+            0,
+            "a null infop copies nothing and keeps the no-event answer"
         );
 
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
