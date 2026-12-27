@@ -728,18 +728,27 @@ jobs:
         # Fail closed before anything is deployed. A new latest build with no
         # green cells, or with fewer than half the served build's green cells,
         # refuses here; so does a never-published build whose newest
-        # measurement is missing or older than the served page's. Pages then
-        # keeps the served build. The summary is gzip bytes, so it is read
-        # with the plain raw media type: gh's sanitizer for `+json`
-        # responses fails on them (run 46726179598).
+        # measurement is missing or older than the served page's, or whose
+        # cells are not exactly cells.json at the Hermit commit its build.json
+        # names, on this checkout's line at or after the builder pin's and the
+        # served build's commits. Pages then keeps the served build. The
+        # summary is gzip bytes, so it is read with the plain raw media type:
+        # gh's sanitizer for `+json` responses fails on them (run
+        # 46726179598). build.json is read the same way so its bytes reach the
+        # digest check unchanged, from the same gh-pages commit as the summary
+        # and the served registry.
         served_summary="$scratch/served-site-summary.json.gz"
         gh api -H 'Accept: application/vnd.github.raw' \
           "repos/${{ github.repository }}/contents/compatibility/latest/data/site-summary.json.gz?ref=$pages_sha" \
           > "$served_summary"
+        served_build="$scratch/served-build.json"
+        gh api -H 'Accept: application/vnd.github.raw' \
+          "repos/${{ github.repository }}/contents/compatibility/latest/build.json?ref=$pages_sha" \
+          > "$served_build"
         latest_identity=$(jq -er '.latest_identity' "$pins")
         python3 .github/scripts/publish-compatibility-site.py check-publishable \
           "$pins" "$previous" "target/doc/compatibility/$latest_identity" "$served_summary" \
-          .github/compatibility-site-builder.json
+          "$served_build" .github/compatibility-site-builder.json .
 
         python3 .github/scripts/publish-compatibility-site.py \
           finalize "$pins" target/doc/compatibility "$releases" \

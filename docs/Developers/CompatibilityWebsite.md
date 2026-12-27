@@ -45,15 +45,19 @@ but cannot read that other private repository. A repository administrator must:
 3. Confirm the exact commits in `.github/compatibility-site-builder.json` are
    available in their named repositories. The parent commit's recorded Hermit
    gitlink must equal `hermit_commit`. Update these pins together when a reviewed
-   builder or presentation change is delivered. In the same change, set
-   `applicable_cell_count` to the applicable population at `hermit_commit`: the
-   cells of `ci/compat-envelope/cells.json` whose status is green or red, for
-   example `git show <hermit_commit>:ci/compat-envelope/cells.json | jq '[.cells[]
-   | select(.status == "green" or .status == "red")] | length'`. The publication
-   gate refuses a new build whose site summary serves a different number of
-   applicable cells (`never_run_by_policy` false), which is the page's headline
-   denominator, and refuses a pin without a positive count. Restoring an
-   already-published build is not judged by this count.
+   builder or presentation change is delivered. The pin declares no cell count.
+   For a never-published build, the publication gate derives the population
+   from `ci/compat-envelope/cells.json` at the Hermit commit the build's own
+   `build.json` names (`provenance.hermit_commit`). Every cell must match by
+   identity (lane, category, test, mode and backend), and a cell is applicable,
+   with `never_run_by_policy` false, exactly when its status is green or red.
+   That commit must also be on the dispatched branch's history, at or after
+   this pin's `hermit_commit` and at or after the commit of the build the site
+   serves. So the pin is a reviewed floor: no build older than it may publish.
+   A manual rebuild builds exactly this pin, so once the site serves a build
+   from a later Hermit commit, the rebuild is refused until the pin moves past
+   that commit. Restoring an already-published build isn't judged by these
+   rules.
 4. Run the manual fresh rebuild below and inspect its actual result and public
    byte verification. Then set the Actions repository variable
    `COMPATIBILITY_NIGHTLY_ENABLED` to `true` to enable the daily schedule. Leave

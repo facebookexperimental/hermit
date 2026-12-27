@@ -100,8 +100,13 @@ class HostedAdapterTests(unittest.TestCase):
             ("parent_repository", "foreign/source"),
             ("extra", True),
             ("schema", 1),
-            ("schema", 3),
+            ("schema", 2),
+            ("schema", 4),
             ("retention", None),
+            # Schema 3 declares no population: the gate derives it from
+            # cells.json at each new build's own hermit_commit, so the old
+            # schema-2 count is an unknown key now.
+            ("applicable_cell_count", 4282),
         ):
             wrong = dict(self.config)
             wrong[key] = value
@@ -115,24 +120,11 @@ class HostedAdapterTests(unittest.TestCase):
             ValueError
         ):
             ADAPTER.configuration(path)
-        # The pin declares the applicable population every new build must
-        # serve; a pin without it, or with a count that is not a positive
-        # integer, is refused before a rebuild, with the publisher's reason.
-        uncounted = dict(self.config)
-        del uncounted["applicable_cell_count"]
-        path.write_text(json.dumps(uncounted))
-        with self.subTest(key="applicable_cell_count", value="missing"), self.assertRaises(
-            ValueError
-        ):
+        # The old shape as a whole, schema 2 with its count, is refused too.
+        old = dict(self.config, schema=2, applicable_cell_count=4282)
+        path.write_text(json.dumps(old))
+        with self.subTest(shape="schema 2"), self.assertRaises(ValueError):
             ADAPTER.configuration(path)
-        for value in (0, -1, True, "4282"):
-            wrong = dict(self.config)
-            wrong["applicable_cell_count"] = value
-            path.write_text(json.dumps(wrong))
-            with self.subTest(applicable_cell_count=value), self.assertRaisesRegex(
-                ValueError, "applicable_cell_count is missing or not a positive integer"
-            ):
-                ADAPTER.configuration(path)
         for key, value in (
             ("budget_bytes", 0),
             ("budget_bytes", "1000000000"),
@@ -522,9 +514,9 @@ class HostedAdapterTests(unittest.TestCase):
 
         def run(args, **kw):
             calls.append(args)
-            # The served summary read returns bytes; every other call returns
-            # nothing, as before.
-            return b"served summary bytes" if args[:2] == ["gh", "api"] else None
+            # The served summary and build.json reads return bytes; every
+            # other call returns nothing, as before.
+            return b"served bytes" if args[:2] == ["gh", "api"] else None
 
         with (
             patch.object(
@@ -578,14 +570,21 @@ class HostedAdapterTests(unittest.TestCase):
                  f"{captured}:scorecard/parity.json"],
                 # The fetched commit is kept for the next run's cached fetch.
                 ["git", "-C", ledger, "update-ref", "refs/cache/published", captured],
-                # The gate's served summary is read from the registry's
-                # gh-pages commit before the build starts.
+                # The gate's served summary and build.json are read from the
+                # registry's gh-pages commit before the build starts.
                 [
                     "gh",
                     "api",
                     "-H",
                     "Accept: application/vnd.github.raw",
                     f"repos/{ADAPTER.DEPLOY_REPOSITORY}/contents/compatibility/latest/data/site-summary.json.gz?ref={'c' * 40}",
+                ],
+                [
+                    "gh",
+                    "api",
+                    "-H",
+                    "Accept: application/vnd.github.raw",
+                    f"repos/{ADAPTER.DEPLOY_REPOSITORY}/contents/compatibility/latest/build.json?ref={'c' * 40}",
                 ],
             ],
         )
@@ -616,13 +615,43 @@ class HostedAdapterTests(unittest.TestCase):
         self.assertEqual(summary, scratch / "served-site-summary.json.gz")
         self.assertEqual(summary.read_bytes(), body)
 
-    def test_an_unreadable_served_summary_refuses_before_the_build(self):
+    def test_the_served_build_is_read_as_raw_bytes(self):
+        # The gate hashes these bytes against the served registry's pin, so
+        # they take the same plain raw media type as the summary: no
+        # sanitizer between GitHub and the digest.
+        pages = "c" * 40
+        scratch = self.root / "scratch"
+        scratch.mkdir()
+        body = b'{"provenance":{"hermit_commit":"' + b"a" * 40 + b'"}}\n'
+        with patch.object(ADAPTER, "run", return_value=body) as request:
+            build = ADAPTER.served_site_build(scratch, pages)
+        request.assert_called_once_with(
+            [
+                "gh",
+                "api",
+                "-H",
+                "Accept: application/vnd.github.raw",
+                f"repos/{ADAPTER.DEPLOY_REPOSITORY}/contents/compatibility/latest/build.json?ref={pages}",
+            ],
+            timeout=300,
+        )
+        self.assertEqual(build, scratch / "served-build.json")
+        self.assertEqual(build.read_bytes(), body)
+
+    def test_an_unreadable_served_summary_or_build_refuses_before_the_build(self):
+        for unreadable in ("site-summary.json.gz", "build.json"):
+            with self.subTest(unreadable=unreadable):
+                self.refuses_before_the_build(unreadable)
+
+    def refuses_before_the_build(self, unreadable):
         captured, history = "a" * 40, "b" * 40
         builder = SimpleNamespace(build=lambda *a, **kw: self.fail("build started"))
 
         def run(args, **kw):
             if args[:2] == ["gh", "api"]:
-                raise subprocess.CalledProcessError(1, args)
+                if args[-1].split("?")[0].endswith(unreadable):
+                    raise subprocess.CalledProcessError(1, args)
+                return b"served bytes"
             return None
 
         def module(name, path):
@@ -651,7 +680,7 @@ class HostedAdapterTests(unittest.TestCase):
         ):
             ADAPTER.rebuild(
                 self.root,
-                self.root / "scratch",
+                self.root / f"scratch-{unreadable}",
                 receipt,
                 ledger_commit=captured,
                 validation_history_commit=history,
@@ -693,13 +722,13 @@ class HostedAdapterTests(unittest.TestCase):
             if "check-publishable" in args:
                 raise subprocess.CalledProcessError(1, args)
             if args[:2] == ["gh", "api"]:
-                return b"served summary bytes"
+                return b"served bytes"
             return b""
 
         def module(name, path):
             return builder if path.name == "build_and_serve.py" else archive
 
-        # The gate reads the applicable_cell_count of the builder config the
+        # The gate reads the floor (hermit_commit) of the builder config the
         # rebuild itself uses: the checked-in pin by default, or the pin the
         # workflow saved from the DISPATCHED commit, never the checkout's own.
         dispatched = self.root / "dispatched-builder.json"
@@ -755,22 +784,29 @@ class HostedAdapterTests(unittest.TestCase):
                 registry = gate[3]
                 self.assertEqual(Path(registry).parent, scratch)
                 self.assertTrue(Path(registry).name.startswith("registry-"))
+                # The repository is the adapter's own checkout (the
+                # dispatched full-history workspace), not the builder parent.
                 self.assertEqual(
                     gate[4:],
                     [
                         self.root / "previous",
                         website.path,
                         scratch / "served-site-summary.json.gz",
+                        scratch / "served-build.json",
                         declared,
+                        ADAPTER.ROOT,
                     ],
                 )
-                # The served summary is read from the gh-pages commit the registry came from.
-                summary_reads = [call for call in calls if call[:2] == ["gh", "api"]]
-                self.assertEqual(len(summary_reads), 1)
-                self.assertTrue(
-                    summary_reads[0][-1].endswith(
-                        f"/contents/compatibility/latest/data/site-summary.json.gz?ref={pages}"
-                    )
+                self.assertNotEqual(ADAPTER.ROOT, self.root)
+                # Both served inputs are read from the gh-pages commit the
+                # registry came from.
+                served_reads = [call[-1] for call in calls if call[:2] == ["gh", "api"]]
+                self.assertEqual(
+                    served_reads,
+                    [
+                        f"repos/{ADAPTER.DEPLOY_REPOSITORY}/contents/compatibility/latest/data/site-summary.json.gz?ref={pages}",
+                        f"repos/{ADAPTER.DEPLOY_REPOSITORY}/contents/compatibility/latest/build.json?ref={pages}",
+                    ],
                 )
 
     def test_ledger_fetch_is_shallow_and_deepens_only_to_the_parity_summary(self):

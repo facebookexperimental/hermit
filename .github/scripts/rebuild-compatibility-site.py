@@ -153,10 +153,9 @@ def configuration(path=CONFIG):
             "parent_repository",
             "parent_commit",
             "hermit_commit",
-            "applicable_cell_count",
             "retention",
         }
-        or value["schema"] != 2
+        or value["schema"] != 3
         or value["parent_repository"] != "rrnewton/dev-hermit"
         or any(
             not isinstance(value[key], str)
@@ -475,6 +474,30 @@ def served_site_summary(scratch, pages):
     return summary
 
 
+def served_site_build(scratch, pages):
+    """The build.json compatibility/latest/ serves at gh-pages commit `pages`.
+
+    The gate proves these bytes are the served registry's latest build before
+    reading the Hermit commit they record, so they are read with the same
+    plain raw media type as the summary: no sanitizer may touch them.
+    22,126,454 bytes on 2026-12-27.
+    """
+    build = scratch / "served-build.json"
+    build.write_bytes(
+        run(
+            [
+                "gh",
+                "api",
+                "-H",
+                "Accept: application/vnd.github.raw",
+                f"repos/{DEPLOY_REPOSITORY}/contents/compatibility/latest/build.json?ref={pages}",
+            ],
+            timeout=300,
+        )
+    )
+    return build
+
+
 def updated_registry(previous, pin):
     result = json.loads(json.dumps(previous))
     if result["release_repository"] != REPOSITORY:
@@ -688,10 +711,12 @@ def rebuild(
         parent / "ci-hub/compatibility-website/nightly_publication.py",
     )
     prior, previous_file, pages = published_registry(scratch)
-    # Both served inputs of the publication gate come from the same gh-pages
-    # commit, and both are read before the build: a read that fails refuses
-    # in seconds, not after hours of building (run 46726179598).
+    # The served inputs of the publication gate come from the same gh-pages
+    # commit as the served registry, and all are read before the build: a
+    # read that fails refuses in seconds, not after hours of building (run
+    # 46726179598).
     served_summary = served_site_summary(scratch, pages)
+    served_build = served_site_build(scratch, pages)
     website = builder.build(
         scratch / "builds",
         series_ref=ledger_commit,
@@ -741,7 +766,14 @@ def rebuild(
         )
         # The publication gate refuses before a release exists, so a broken
         # build is neither released nor deployed (docs.yml runs the same gate
-        # again before it deploys any registry, fresh or handed off).
+        # again before it deploys any registry, fresh or handed off). Its
+        # repository is ROOT, this adapter's own checkout: the workflow runs
+        # it from the dispatched commit's full-history workspace, whose HEAD
+        # is the line the build's Hermit commit must be on. The builder parent
+        # and the _pin_source worktree stand at the pin; judging ancestry
+        # there would compare the pin with itself. A rebuild builds the pin's
+        # hermit_commit, so once the site serves a later commit the gate
+        # refuses it until the pin moves past that commit.
         gate = run(
             [
                 sys.executable,
@@ -751,7 +783,9 @@ def rebuild(
                 previous_file,
                 website.path,
                 served_summary,
+                served_build,
                 config_path if config_path is not None else CONFIG,
+                ROOT,
             ]
         )
         print(gate.decode().strip(), file=sys.stderr, flush=True)

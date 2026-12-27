@@ -8,6 +8,7 @@
 
 import copy
 import gzip
+import hashlib
 import json
 import os
 import shutil
@@ -496,27 +497,54 @@ class RetentionTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(b"requires one builder-config path", result.stderr)
 
-    def test_check_retention_also_requires_the_applicable_cell_count(self):
+    def test_check_retention_also_requires_the_source_floor(self):
         # The rebuild asks check-retention before an expensive rebuild, so a pin
-        # that declares no applicable population is refused there, not after.
-        declared = json.loads(BUILDER.read_bytes())["applicable_cell_count"]
+        # with no reviewed floor, or in the old shape that declared a count, is
+        # refused there, not after.
+        checked_in = json.loads(BUILDER.read_bytes())
+        floor = checked_in["hermit_commit"]
         result = self.helper("check-retention", BUILDER)
         self.assertIn(
-            f"builder config applicable_cell_count is {declared}".encode(), result.stdout
+            f"builder config hermit_commit {floor} is the reviewed floor".encode(),
+            result.stdout,
         )
-        for case, value in (("missing", None), ("zero", 0), ("bool", True), ("text", "4282")):
-            config = {"retention": self.retention}
-            if value is not None:
-                config["applicable_cell_count"] = value
+        for case, change, message in (
+            (
+                "schema 2 declaring a count",
+                {"schema": 2, "applicable_cell_count": 4282},
+                b"builder config schema is 2, not 3",
+            ),
+            ("no schema", {"schema": None}, b"builder config schema is None, not 3"),
+            (
+                "no floor",
+                {"hermit_commit": None},
+                b"hermit_commit is not a full lowercase",
+            ),
+            (
+                "abbreviated",
+                {"hermit_commit": floor[:12]},
+                b"hermit_commit is not a full",
+            ),
+            (
+                "uppercase",
+                {"hermit_commit": floor.upper()},
+                b"hermit_commit is not a full",
+            ),
+            ("a ref name", {"hermit_commit": "main"}, b"hermit_commit is not a full"),
+        ):
+            config = dict(checked_in, retention=self.retention)
+            for key, value in change.items():
+                if value is None:
+                    config.pop(key)
+                else:
+                    config[key] = value
             with self.subTest(case=case):
                 result = self.helper(
                     "check-retention", self.config(text=json.dumps(config)), check=False
                 )
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn(
-                    b"applicable_cell_count is missing or not a positive integer",
-                    result.stderr,
-                )
+                self.assertIn(message, result.stderr)
+                self.assertNotIn(b"Traceback", result.stderr)
 
     def test_not_before_is_inclusive_to_the_second(self):
         retention = dict(self.retention, budget_bytes=10**12)
@@ -750,22 +778,102 @@ class RetentionTests(unittest.TestCase):
         self.assertIn(f"retained tree {'5' * 64} disagrees".encode(), result.stderr)
 
 
-class PublicationGateTests(unittest.TestCase):
-    """check-publishable keeps the served page when a new latest is broken."""
+CATALOGUE = "ci/compat-envelope/cells.json"
+SUMMARY = Path("data/site-summary.json.gz")
+
+
+def git(root, *args):
+    """Run git in a fixture repository and return its stripped output."""
+    result = subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+            *map(str, args),
+        ],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    )
+    return result.stdout.decode().strip()
+
+
+def cell_identity(name):
+    """A cell's identity under hermit's key: lane, category, test, mode, backend."""
+    return {
+        "lane": "portable",
+        "category": "fixture",
+        "test": f"fixture/{name}",
+        "mode": "verify",
+        "backend": "ptrace",
+    }
+
+
+def catalogue_of(cells):
+    """The cells.json cells a summary's cells imply: same identities, each
+    green when applicable and not-applicable otherwise."""
+    return [
+        {
+            **{field: cell[field] for field in cell_identity("x")},
+            "status": "not-applicable" if cell["never_run_by_policy"] else "green",
+        }
+        for cell in cells
+    ]
+
+
+def sha256_of(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class Line:
+    """A full-history fixture repository on branch main; commit() adds a
+    first-parent commit holding the given cells.json cells."""
+
+    def __init__(self, root):
+        self.root = root
+        root.mkdir(parents=True)
+        git(root, "init", "-q", "-b", "main")
+
+    def commit(self, cells, message="catalogue"):
+        path = self.root / CATALOGUE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"schema": 9, "cells": cells}))
+        git(self.root, "add", CATALOGUE)
+        git(self.root, "commit", "-q", "--allow-empty", "-m", message)
+        return git(self.root, "rev-parse", "HEAD")
+
+
+class GateFixture:
+    """Registries, summaries and builder configs for check-publishable."""
 
     # The served and planted builds of 2026-11-21: b1d671880e71 served 2,509
     # green and 679 red cells; c938603380d1 replaced it with 0 and 0.
     SERVED, BROKEN, NEW = "b" * 64, "c" * 64, "d" * 64
 
     def setUp(self):
+        # Every repository these tests make is named explicitly; inherited
+        # repository-location variables would redirect it (see
+        # NightlyRegistryTests.setUp).
+        scrubbed = mock.patch.dict(os.environ)
+        scrubbed.start()
+        self.addCleanup(scrubbed.stop)
+        for name in REPOSITORY_LOCATION_VARIABLES:
+            os.environ.pop(name, None)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         baseline = json.loads(PINS.read_bytes())
         self.template = copy.deepcopy(baseline["releases"][-1])
-        # The applicable population each summary() tree serves, which check()
-        # declares in its builder config unless a test names another count.
-        self.applicable = {}
+        # The cells.json cells each summary() tree implies, which check()
+        # commits at the candidate's Hermit commit unless a test names others.
+        self.catalogues = {}
+        self.runs = 0
 
     def pin(self, identity, green, red):
         pin = copy.deepcopy(self.template)
@@ -786,50 +894,62 @@ class PublicationGateTests(unittest.TestCase):
             "releases": sorted(pins, key=lambda pin: pin["identity"]),
         }
 
-    def summary(self, name, passes, red, when, never=3, not_applicable=0):
-        applicable = {"never_run_by_policy": False}
-        cells = (
-            [{"latest_result": "pass", "latest_result_time": when, **applicable}] * passes
-            + [
-                {"latest_result": "product_failure", "latest_result_time": when, **applicable}
-            ]
-            * red
-            + [{"latest_result": None, "latest_result_time": None, **applicable}] * never
-            + [
-                {
-                    "latest_result": None,
-                    "latest_result_time": None,
-                    "never_run_by_policy": True,
-                }
-            ]
-            * not_applicable
-        )
-        path = self.root / name / "data" / "site-summary.json.gz"
-        path.parent.mkdir(parents=True)
+    def write_summary(self, name, cells):
+        path = self.root / name / SUMMARY
+        path.parent.mkdir(parents=True, exist_ok=True)
         with gzip.open(path, "wb") as stream:
             stream.write(json.dumps({"cells": cells}).encode())
-        self.applicable[self.root / name] = passes + red + never
         return path
 
-    def builder_config(self, name, applicable_cell_count):
-        """The checked-in builder config with its applicable_cell_count replaced
-        (None removes it)."""
+    def summary_cells(self, passes, red, when, never=3, not_applicable=0):
+        rows = (
+            [("pass", when, False)] * passes
+            + [("product_failure", when, False)] * red
+            + [(None, None, False)] * never
+            + [(None, None, True)] * not_applicable
+        )
+        return [
+            {
+                **cell_identity(f"t{index}"),
+                "latest_result": result,
+                "latest_result_time": recorded,
+                "never_run_by_policy": policy,
+            }
+            for index, (result, recorded, policy) in enumerate(rows)
+        ]
+
+    def summary(self, name, passes, red, when, never=3, not_applicable=0):
+        cells = self.summary_cells(passes, red, when, never, not_applicable)
+        self.catalogues[self.root / name] = catalogue_of(cells)
+        return self.write_summary(name, cells)
+
+    def builder_config(self, path, hermit_commit, **changes):
+        """The checked-in builder config with its floor (hermit_commit)
+        replaced and any other keys changed (None removes a key)."""
         config = json.loads(BUILDER.read_bytes())
-        config.pop("applicable_cell_count", None)
-        if applicable_cell_count is not None:
-            config["applicable_cell_count"] = applicable_cell_count
-        path = self.root / name
+        for key, value in {"hermit_commit": hermit_commit, **changes}.items():
+            if value is None:
+                config.pop(key, None)
+            else:
+                config[key] = value
         path.write_text(json.dumps(config))
         return path
 
-    def check(self, proposed, published, tree, served, applicable=None, config=None):
+    def gate(
+        self,
+        proposed,
+        published,
+        tree,
+        served_summary,
+        served_build,
+        config,
+        repository,
+    ):
+        self.runs += 1
         files = []
-        for name, value in (("proposed.json", proposed), ("published.json", published)):
-            files.append(self.root / name)
+        for name, value in (("proposed", proposed), ("published", published)):
+            files.append(self.root / f"{name}-{self.runs}.json")
             files[-1].write_text(json.dumps(value))
-        if config is None:
-            declared = applicable if applicable is not None else self.applicable.get(tree, 1)
-            config = self.builder_config("builder.json", declared)
         return subprocess.run(
             [
                 sys.executable,
@@ -837,11 +957,62 @@ class PublicationGateTests(unittest.TestCase):
                 "check-publishable",
                 *map(str, files),
                 str(tree),
-                str(served),
+                str(served_summary),
+                str(served_build),
                 str(config),
+                str(repository),
             ],
             capture_output=True,
             text=True,
+        )
+
+    @staticmethod
+    def bound(registry, digests):
+        """A copy of registry whose pins record the given build_sha256s."""
+        registry = copy.deepcopy(registry)
+        for pin in registry["releases"]:
+            if pin["identity"] in digests:
+                pin["build_sha256"] = digests[pin["identity"]]
+        return registry
+
+
+class PublicationGateTests(GateFixture, unittest.TestCase):
+    """check-publishable keeps the served page when a new latest is broken."""
+
+    def check(self, proposed, published, tree, served, catalogue=None, config=None):
+        """check-publishable on a fresh line, builder pin -> served build ->
+        candidate -> dispatched tip, every commit holding the tree's implied
+        catalogue (or `catalogue`). Each pin records the digest of the
+        build.json written for it, so these tests judge their own rule."""
+        self.runs += 1
+        base = self.root / f"check-{self.runs}"
+        cells = catalogue if catalogue is not None else self.catalogues.get(tree, [])
+        line = Line(base / "repository")
+        floor = line.commit(cells, "builder pin")
+        served_commit = line.commit(cells, "served build")
+        candidate_commit = line.commit(cells, "candidate build")
+        line.commit(cells, "dispatched tip")
+        served_build = base / "served-build.json"
+        served_build.write_text(
+            json.dumps({"provenance": {"hermit_commit": served_commit}})
+        )
+        digests = {published["latest_identity"]: sha256_of(served_build)}
+        if tree.is_dir():
+            build = tree / "build.json"
+            build.write_text(
+                json.dumps({"provenance": {"hermit_commit": candidate_commit}})
+            )
+            digests.setdefault(proposed["latest_identity"], sha256_of(build))
+        if config is None:
+            config = self.builder_config(base / "builder.json", floor)
+        return self.gate(
+            self.bound(proposed, digests),
+            self.bound(published, digests),
+            tree,
+            served,
+            served_build,
+            config,
+            line.root,
         )
 
     def served_page(self, green=2509, red=679, when="2026-11-17T03:10:19Z"):
@@ -1062,39 +1233,13 @@ class PublicationGateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"latest stays {self.SERVED}", result.stdout)
 
-    # The reviewed builder config declares the applicable population, the cells
-    # of hermit's cells.json at its hermit_commit whose status is green or red;
-    # a new build's site summary must serve exactly that many cells whose
-    # never_run_by_policy is false. Here 2,509 + 679 + 3 = 3,191.
+    # A new build serves exactly the cells of cells.json at the Hermit commit
+    # its build.json names; the builder config declares no count.
+    # CatalogueGateTests plants each way to break that. Here 2,509 + 679 + 3 =
+    # 3,191 applicable cells beside 40 not-applicable ones.
     APPLICABLE = 2509 + 679 + 3
 
-    def test_a_new_build_serving_another_applicable_count_is_refused(self):
-        # A build that drops applicable cells from the page (as reduce.py's
-        # omissions did: 2,758 of 4,282 on 2026-12-01) or adds some is refused
-        # by name, and the served page stays.
-        served, published, served_summary = self.served_page()
-        new = self.pin(self.NEW, 2509, 679)
-        self.summary("new", 2509, 679, "2026-12-01T09:30:00Z", not_applicable=40)
-        for declared in (self.APPLICABLE + 1, self.APPLICABLE - 1):
-            with self.subTest(declared=declared):
-                result = self.check(
-                    self.registry(self.NEW, [served, new]),
-                    published,
-                    self.root / "new",
-                    served_summary,
-                    applicable=declared,
-                )
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(
-                    f"candidate latest build {self.NEW} serves {self.APPLICABLE} "
-                    "applicable cells (never_run_by_policy false), but the builder "
-                    f"config declares applicable_cell_count {declared}",
-                    result.stderr,
-                )
-                self.assertIn(f"keeping the served latest build {self.SERVED}", result.stderr)
-
-    def test_a_new_build_serving_the_declared_applicable_count_passes(self):
-        # Cells whose never_run_by_policy is true are outside the population.
+    def test_a_new_build_serving_exactly_its_catalogue_reports_the_derived_count(self):
         served, published, served_summary = self.served_page()
         new = self.pin(self.NEW, 2509, 679)
         self.summary("new", 2509, 679, "2026-12-01T09:30:00Z", not_applicable=40)
@@ -1103,28 +1248,31 @@ class PublicationGateTests(unittest.TestCase):
             published,
             self.root / "new",
             served_summary,
-            applicable=self.APPLICABLE,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(
-            f"{self.APPLICABLE} applicable cells, the builder config's "
-            "applicable_cell_count",
+            f"{self.APPLICABLE} applicable cells of {self.APPLICABLE + 40}, exactly "
+            f"{CATALOGUE} at hermit ",
             result.stdout,
         )
 
-    def test_a_builder_config_without_a_positive_applicable_cell_count_is_refused(self):
+    def test_a_builder_config_without_a_reviewed_floor_is_refused(self):
         served, published, served_summary = self.served_page()
         new = self.pin(self.NEW, 2509, 679)
         self.summary("new", 2509, 679, "2026-12-01T09:30:00Z")
         proposed = self.registry(self.NEW, [served, new])
-        for case, value in (
-            ("missing", None),
-            ("zero", 0),
-            ("negative", -1),
-            ("bool", True),
-            ("text", str(self.APPLICABLE)),
+        floor = "a" * 40
+        for case, hermit_commit, changes, message in (
+            (
+                "schema 2 declaring a count",
+                floor,
+                {"schema": 2, "applicable_cell_count": self.APPLICABLE},
+                "builder config schema is 2, not 3",
+            ),
+            ("no floor", None, {}, "hermit_commit is not a full lowercase commit"),
+            ("abbreviated", floor[:12], {}, "hermit_commit is not a full lowercase"),
         ):
-            config = self.builder_config(f"builder-{case}.json", value)
+            config = self.builder_config(self.root / f"builder-{case}.json", hermit_commit, **changes)
             # Refused before judging: an unchanged latest needs a valid pin too.
             for name, registry in (("new", proposed), ("unchanged", published)):
                 with self.subTest(case=case, latest=name):
@@ -1132,41 +1280,28 @@ class PublicationGateTests(unittest.TestCase):
                         registry, published, self.root / "new", served_summary, config=config
                     )
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertIn(
-                        "applicable_cell_count is missing or not a positive integer",
-                        result.stderr,
-                    )
+                    self.assertIn(message, result.stderr)
                     self.assertNotIn("Traceback", result.stderr)
 
     def test_a_candidate_cell_without_a_boolean_never_run_by_policy_is_refused(self):
         served, published, served_summary = self.served_page()
         new = self.pin(self.NEW, 2509, 679)
         tree = self.root / "new"
-        path = tree / "data" / "site-summary.json.gz"
-        path.parent.mkdir(parents=True)
-        when = "2026-12-01T09:30:00Z"
-        cells = [
-            {"latest_result": "pass", "latest_result_time": when, "never_run_by_policy": False}
-        ] * 2509 + [
-            {
-                "latest_result": "product_failure",
-                "latest_result_time": when,
-                "never_run_by_policy": False,
-            }
-        ] * 679
+        cells = self.summary_cells(2509, 679, "2026-12-01T09:30:00Z", never=0)
+        odd_identity = cell_identity("odd")
+        catalogue = catalogue_of(cells) + [dict(odd_identity, status="green")]
         for case, flag in (("absent", None), ("text", "false")):
             with self.subTest(case=case):
-                odd = {"latest_result": None, "latest_result_time": None}
+                odd = dict(odd_identity, latest_result=None, latest_result_time=None)
                 if flag is not None:
                     odd["never_run_by_policy"] = flag
-                with gzip.open(path, "wb") as stream:
-                    stream.write(json.dumps({"cells": cells + [odd]}).encode())
+                self.write_summary("new", cells + [odd])
                 result = self.check(
                     self.registry(self.NEW, [served, new]),
                     published,
                     tree,
                     served_summary,
-                    applicable=2509 + 679 + 1,
+                    catalogue=catalogue,
                 )
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(
@@ -1175,23 +1310,62 @@ class PublicationGateTests(unittest.TestCase):
                     result.stderr,
                 )
 
-    def test_a_restore_is_not_judged_by_the_applicable_count(self):
+    def test_a_restore_is_not_judged_by_the_catalogue(self):
         # Restoring an already-published build (a rollback) keeps the restore
-        # rules: its applicable population is a fixed historical fact.
+        # rules: its population and commit are fixed historical facts, so it
+        # needs no repository and no served build.json at all.
         served = self.pin(self.SERVED, 2509, 679)
         older = self.pin(self.NEW, 2509, 679)
         published = self.registry(self.SERVED, [served, older])
         served_summary = self.summary("served", 2509, 679, "2026-11-17T03:10:19Z")
         self.summary("older", 2509, 679, "2026-11-01T00:00:00Z")
-        result = self.check(
+        result = self.gate(
             self.registry(self.NEW, [served, older]),
             published,
             self.root / "older",
             served_summary,
-            applicable=self.APPLICABLE + 1093,
+            self.root / "no-served-build.json",
+            self.builder_config(self.root / "builder.json", "a" * 40),
+            self.root / "no-repository",
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"restoring published build {self.NEW}", result.stdout)
+
+    def test_an_unchanged_latest_needs_no_repository_or_served_build(self):
+        served, published, served_summary = self.served_page()
+        result = self.gate(
+            published,
+            published,
+            self.root / "absent",
+            served_summary,
+            self.root / "no-served-build.json",
+            self.builder_config(self.root / "builder.json", "a" * 40),
+            self.root / "no-repository",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"latest stays {self.SERVED}", result.stdout)
+
+    def test_a_stale_five_argument_caller_is_refused_by_name(self):
+        served, published, served_summary = self.served_page()
+        files = []
+        for name in ("proposed", "published"):
+            files.append(self.root / f"{name}.json")
+            files[-1].write_text(json.dumps(published))
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(HELPER),
+                "check-publishable",
+                *map(str, files),
+                str(self.root / "absent"),
+                str(served_summary),
+                str(BUILDER),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("served latest build.json, builder config, and repository root", result.stderr)
 
     def test_docs_workflow_runs_the_gate_before_finalize(self):
         workflow = (ROOT / ".github/workflows/docs.yml").read_text()
@@ -1200,9 +1374,506 @@ class PublicationGateTests(unittest.TestCase):
         extract = workflow.index("publish-compatibility-site.py extract")
         self.assertLess(extract, gate)
         self.assertLess(gate, finalize)
-        # The gate reads the reviewed builder config's applicable_cell_count.
-        builder = workflow.index(".github/compatibility-site-builder.json", gate)
-        self.assertLess(builder, finalize)
+        # The served summary and build.json are read from the gh-pages commit
+        # the served registry came from, before the gate.
+        for path in ("latest/data/site-summary.json.gz", "latest/build.json"):
+            read = workflow.index(f"contents/compatibility/{path}?ref=$pages_sha")
+            self.assertLess(extract, read)
+            self.assertLess(read, gate)
+        # The gate gets the served build.json, the reviewed builder config and
+        # this full-history checkout, the dispatched line.
+        self.assertIn(
+            '"$served_build" .github/compatibility-site-builder.json .\n',
+            workflow[gate:finalize],
+        )
+
+
+class CatalogueGateTests(GateFixture, unittest.TestCase):
+    """A never-published build serves exactly cells.json at the Hermit commit
+    its verified build.json names, and that commit lies on the dispatched line
+    at or after the builder pin's hermit_commit and the served build's commit.
+    Each plant below is refused for its own named reason."""
+
+    WHEN = "2026-12-01T09:30:00Z"
+
+    def setUp(self):
+        super().setUp()
+        # 3 passing, 1 red and 2 never-run applicable cells, 2 not applicable.
+        self.summary("new", 3, 1, self.WHEN, never=2, not_applicable=2)
+        self.summary("served", 3, 1, "2026-11-17T03:10:19Z", never=2, not_applicable=2)
+        self.cells = self.catalogues[self.root / "new"]
+        self.served_summary = self.root / "served" / SUMMARY
+        self.line = Line(self.root / "repository")
+        self.floor = self.line.commit(self.cells, "builder pin")
+        self.served_commit = self.line.commit(self.cells, "served build")
+        self.commit = self.line.commit(self.cells, "candidate build")
+        self.tip = self.line.commit(self.cells, "dispatched tip")
+        git(self.line.root, "checkout", "-q", "-b", "side", self.served_commit)
+        self.side = self.line.commit(self.cells, "never merged")
+        git(self.line.root, "checkout", "-q", "main")
+
+    @staticmethod
+    def build(record):
+        return (
+            {"provenance": {"hermit_commit": record}}
+            if isinstance(record, str)
+            else record
+        )
+
+    def judge(
+        self,
+        commit=None,
+        served=None,
+        floor=None,
+        repository=None,
+        tree=None,
+        bind_candidate=True,
+        bind_served=True,
+    ):
+        """Gate a new build naming `commit` (a hermit_commit, or a whole
+        build.json object) against a served build naming `served`."""
+        tree = tree or self.root / "new"
+        build = tree / "build.json"
+        build.write_text(
+            json.dumps(self.build(self.commit if commit is None else commit))
+        )
+        served_build = self.root / "served-build.json"
+        served_build.write_text(
+            json.dumps(self.build(self.served_commit if served is None else served))
+        )
+        digests = {}
+        if bind_candidate:
+            digests[self.NEW] = sha256_of(build)
+        if bind_served:
+            digests[self.SERVED] = sha256_of(served_build)
+        served_pin, new_pin = self.pin(self.SERVED, 3, 1), self.pin(self.NEW, 3, 1)
+        return self.gate(
+            self.bound(self.registry(self.NEW, [served_pin, new_pin]), digests),
+            self.bound(self.registry(self.SERVED, [served_pin]), digests),
+            tree,
+            self.served_summary,
+            served_build,
+            self.builder_config(self.root / "builder.json", floor or self.floor),
+            repository or self.line.root,
+        )
+
+    def assertRefused(self, result, *messages):
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        for message in messages:
+            self.assertIn(message, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def extend(self, cells, message="later commit"):
+        """Commit cells on main after the tip; returns the new commit."""
+        return self.line.commit(cells, message)
+
+    # Clean cases.
+
+    def test_a_build_of_its_own_catalogue_passes_and_names_what_it_derived(self):
+        result = self.judge()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(
+            f"6 applicable cells of 8, exactly {CATALOGUE} at hermit {self.commit}, "
+            f"on the dispatched line {self.tip} at or after the builder pin's {self.floor}; "
+            f"at or after the served build's hermit {self.served_commit}",
+            result.stdout,
+        )
+
+    def test_equality_counts_at_the_floor_the_served_build_and_the_tip(self):
+        for case, commit, served in (
+            ("floor", self.floor, self.floor),
+            ("served", self.served_commit, self.served_commit),
+            ("tip", self.tip, self.served_commit),
+        ):
+            with self.subTest(case=case):
+                result = self.judge(commit, served)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_smaller_population_than_the_served_build_passes(self):
+        # Cells do get removed: the gate holds a build to its own catalogue
+        # and invents no ratchet on the count.
+        cells = self.summary_cells(3, 1, self.WHEN, never=1, not_applicable=1)
+        self.write_summary("new", cells)
+        smaller = self.extend(catalogue_of(cells), "remove two cells")
+        result = self.judge(smaller)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(
+            f"5 applicable cells of 6, exactly {CATALOGUE} at hermit {smaller}",
+            result.stdout,
+        )
+
+    # The population, by identity.
+
+    def test_omitting_adding_or_swapping_a_cell_is_refused_even_at_an_equal_count(self):
+        cells = self.summary_cells(3, 1, self.WHEN, never=2, not_applicable=2)
+        never_run = cells[5]
+        extra = dict(never_run, **cell_identity("extra"))
+        flipped = [dict(cell) for cell in cells]
+        flipped[5]["never_run_by_policy"] = True
+        flipped[6]["never_run_by_policy"] = False
+        for case, served_cells, message in (
+            (
+                "omitted",
+                cells[:5] + cells[6:],
+                f"1 missing from the page ({'/'.join(cell_identity('t5').values())})",
+            ),
+            (
+                "added",
+                cells + [extra],
+                f"1 not in cells.json ({'/'.join(cell_identity('extra').values())})",
+            ),
+            ("swapped", cells[:5] + [extra] + cells[6:], "1 missing from the page"),
+            ("flipped pair", flipped, "2 applicable on one side only"),
+        ):
+            with self.subTest(case=case):
+                self.write_summary("new", served_cells)
+                result = self.judge()
+                self.assertRefused(
+                    result,
+                    f"serves cells that differ from {CATALOGUE} at hermit {self.commit}",
+                    message,
+                    f"keeping the served latest build {self.SERVED}",
+                )
+                if case == "swapped":
+                    self.assertIn("1 not in cells.json", result.stderr)
+
+    def test_a_build_claiming_a_newer_commit_than_the_catalogue_it_served_is_refused(
+        self,
+    ):
+        # The wrong-generation case in its real shape: the next commit adds a
+        # cell, and a build names that commit while serving this catalogue.
+        newer = self.extend(
+            self.cells + [dict(cell_identity("new-cell"), status="red")]
+        )
+        result = self.judge(newer)
+        self.assertRefused(
+            result,
+            f"differ from {CATALOGUE} at hermit {newer}: 1 missing from the page",
+        )
+
+    # Ancestry.
+
+    def test_a_build_below_the_floor_is_refused(self):
+        result = self.judge(self.floor, self.floor, floor=self.commit)
+        self.assertRefused(
+            result,
+            f"names hermit {self.floor}, which is not at or after the builder pin's "
+            f"reviewed hermit_commit {self.commit}",
+        )
+
+    def test_a_build_below_the_served_build_is_refused_naming_the_pin_bump(self):
+        # A manual rebuild builds exactly the pin: once the site serves a later
+        # commit, the refusal says the pin has to move first.
+        result = self.judge(self.floor)
+        self.assertRefused(
+            result,
+            f"names hermit {self.floor}, which is not at or after the served "
+            f"build's hermit {self.served_commit}",
+            f"builds the builder pin's hermit_commit ({self.floor}), so bump the "
+            "pin's parent_commit and hermit_commit together past it first",
+            f"keeping the served latest build {self.SERVED}",
+        )
+
+    def test_a_build_off_the_dispatched_line_is_refused(self):
+        # The side commit's cells.json says whatever its author wanted; it is
+        # never read, because the commit is not on the line.
+        tampered = self.summary_cells(3, 1, self.WHEN, never=2, not_applicable=2)
+        del tampered[5]
+        self.write_summary("new", tampered)
+        git(self.line.root, "checkout", "-q", "side")
+        side = self.line.commit(catalogue_of(tampered), "tampered catalogue")
+        git(self.line.root, "checkout", "-q", "main")
+        for commit in (self.side, side):
+            with self.subTest(commit=commit):
+                result = self.judge(commit)
+                self.assertRefused(
+                    result,
+                    f"names hermit {commit}, which is not on the dispatched line {self.tip}",
+                )
+
+    def test_a_commit_the_repository_does_not_hold_is_refused(self):
+        result = self.judge("f" * 40)
+        self.assertRefused(
+            result,
+            f"names hermit {'f' * 40}, which is not a commit in the dispatched repository",
+        )
+
+    def test_a_builder_pin_off_the_dispatched_line_is_broken_not_stale(self):
+        for floor in (self.side, "a" * 40):
+            with self.subTest(floor=floor):
+                result = self.judge(floor=floor)
+                self.assertRefused(
+                    result,
+                    f"the builder pin's hermit_commit {floor} is not on the dispatched line {self.tip}",
+                    "the pin is broken, not stale",
+                )
+
+    # Ancestry spoofing.
+
+    def test_a_hermit_commit_that_is_not_a_full_commit_name_is_refused(self):
+        for case, record in (
+            ("a ref name", "HEAD"),
+            ("a branch name", "main"),
+            ("abbreviated", self.commit[:12]),
+            ("uppercase", self.commit.upper()),
+            ("a revision expression", self.tip + "~1"),
+            ("missing", {"provenance": {}}),
+            ("no provenance", {}),
+            ("not a string", {"provenance": {"hermit_commit": 7}}),
+        ):
+            with self.subTest(case=case):
+                result = self.judge(record)
+                self.assertRefused(
+                    result, "records no full lowercase provenance hermit_commit"
+                )
+
+    def test_a_tag_object_is_not_a_commit(self):
+        git(self.line.root, "tag", "-a", "-m", "release", "fixture-tag", self.commit)
+        tag = git(self.line.root, "rev-parse", "fixture-tag")
+        self.assertNotEqual(tag, self.commit)
+        result = self.judge(tag)
+        self.assertRefused(
+            result,
+            f"names hermit {tag}, which is not a commit in the dispatched repository",
+        )
+
+    def test_a_replace_ref_cannot_put_a_side_commit_on_the_line(self):
+        # With replace refs honoured, the tip would list the side commit as a
+        # parent and the side commit would read as on the line.
+        parent = git(self.line.root, "rev-parse", "HEAD^")
+        git(self.line.root, "replace", "--graft", self.tip, parent, self.side)
+        honoured = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", self.side, self.tip],
+            cwd=self.line.root,
+        )
+        self.assertEqual(honoured.returncode, 0, "the plant must forge ancestry")
+        result = self.judge(self.side)
+        self.assertRefused(
+            result, f"names hermit {self.side}, which is not on the dispatched line"
+        )
+
+    def test_a_graft_file_is_refused(self):
+        grafts = (
+            Path(git(self.line.root, "rev-parse", "--absolute-git-dir"))
+            / "info"
+            / "grafts"
+        )
+        grafts.parent.mkdir(exist_ok=True)
+        grafts.write_text(f"{self.tip} {self.side}\n")
+        # Replace refs being off doesn't stop a graft file: plain git now reads
+        # the side commit as the tip's parent.
+        forged = subprocess.run(
+            [
+                "git",
+                "--no-replace-objects",
+                "merge-base",
+                "--is-ancestor",
+                self.side,
+                self.tip,
+            ],
+            cwd=self.line.root,
+        )
+        self.assertEqual(forged.returncode, 0, "the plant must forge ancestry")
+        result = self.judge(self.side)
+        self.assertRefused(result, "catalogue repository has a commit graft file")
+
+    # Tampering with the candidate's inputs.
+
+    def test_cells_json_is_read_from_the_commit_not_the_working_tree_or_the_candidate(
+        self,
+    ):
+        # The summary drops a never-run cell; a working-tree cells.json and a
+        # cells.json shipped inside the candidate tree both agree with it.
+        # Only the committed cells.json at the build's commit counts.
+        tampered = self.summary_cells(3, 1, self.WHEN, never=2, not_applicable=2)
+        del tampered[5]
+        self.write_summary("new", tampered)
+        payload = json.dumps({"schema": 9, "cells": catalogue_of(tampered)})
+        (self.line.root / CATALOGUE).write_text(payload)
+        shipped = self.root / "new" / CATALOGUE
+        shipped.parent.mkdir(parents=True)
+        shipped.write_text(payload)
+        self.assertTrue(git(self.line.root, "status", "--porcelain"))
+        result = self.judge(self.tip)
+        self.assertRefused(
+            result,
+            f"differ from {CATALOGUE} at hermit {self.tip}: 1 missing from the page",
+        )
+
+    def test_a_build_json_that_is_not_the_pinned_bytes_is_refused(self):
+        result = self.judge(bind_candidate=False)
+        self.assertRefused(
+            result, f"candidate latest build.json disagrees with its pin {self.NEW}"
+        )
+        result = self.judge(bind_served=False)
+        self.assertRefused(
+            result, f"served latest build.json disagrees with its pin {self.SERVED}"
+        )
+
+    def test_an_unreadable_served_build_json_is_refused_by_name(self):
+        result = self.judge()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (self.root / "served-build.json").unlink()
+        served_pin, new_pin = self.pin(self.SERVED, 3, 1), self.pin(self.NEW, 3, 1)
+        digests = {self.NEW: sha256_of(self.root / "new" / "build.json")}
+        result = self.gate(
+            self.bound(self.registry(self.NEW, [served_pin, new_pin]), digests),
+            self.registry(self.SERVED, [served_pin]),
+            self.root / "new",
+            self.served_summary,
+            self.root / "served-build.json",
+            self.builder_config(self.root / "builder.json", self.floor),
+            self.line.root,
+        )
+        self.assertRefused(result, "cannot read the served latest build.json")
+
+    # Rollback of the served build.
+
+    def test_a_served_build_without_a_commit_on_the_line_leaves_the_floor_in_charge(
+        self,
+    ):
+        # A rollback to a build from before this line, or from another branch,
+        # or one that recorded no commit, can't order a new build; the result
+        # says the floor alone bounded it, and the floor still refuses.
+        for case, served, said in (
+            (
+                "pre-line",
+                "a" * 40,
+                f"the served build's hermit {'a' * 40} is not on the dispatched line",
+            ),
+            (
+                "another branch",
+                self.side,
+                f"the served build's hermit {self.side} is not on the dispatched line",
+            ),
+            (
+                "no commit",
+                {"provenance": {}},
+                f"the served build {self.SERVED} records no hermit_commit",
+            ),
+            (
+                "no provenance",
+                {},
+                f"the served build {self.SERVED} records no hermit_commit",
+            ),
+        ):
+            with self.subTest(case=case):
+                result = self.judge(self.floor, served)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(
+                    said + ", so the builder pin's floor alone bounds the catalogue",
+                    result.stdout,
+                )
+                result = self.judge(self.floor, served, floor=self.commit)
+                self.assertRefused(
+                    result, "not at or after the builder pin's reviewed hermit_commit"
+                )
+
+    def test_a_rollback_before_the_line_then_an_honest_build_terminates(self):
+        # 1. Restore an older published build: judged by green cells only, so
+        #    it needs neither a repository nor a served build.json.
+        served = self.pin(self.SERVED, 3, 1)
+        older = self.pin(self.BROKEN, 3, 1)
+        restore = self.gate(
+            self.registry(self.BROKEN, [served, older]),
+            self.registry(self.SERVED, [served, older]),
+            self.root / "new",
+            self.served_summary,
+            self.root / "no-served-build.json",
+            self.builder_config(self.root / "builder.json", self.floor),
+            self.root / "no-repository",
+        )
+        self.assertEqual(restore.returncode, 0, restore.stderr)
+        self.assertIn(f"restoring published build {self.BROKEN}", restore.stdout)
+        # 2. The restored build predates the line; the next honest build passes.
+        result = self.judge(self.commit, "a" * 40)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    # The repository and the catalogue.
+
+    def test_a_shallow_or_enclosed_repository_is_refused(self):
+        shallow = self.root / "shallow"
+        subprocess.run(
+            [
+                "git",
+                "clone",
+                "-q",
+                "--depth",
+                "1",
+                self.line.root.as_uri(),
+                str(shallow),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        result = self.judge(repository=shallow)
+        self.assertRefused(
+            result, "full git history is required to judge a new build's Hermit commit"
+        )
+        enclosed = self.line.root / "untracked"
+        enclosed.mkdir()
+        result = self.judge(repository=enclosed)
+        self.assertRefused(
+            result, "catalogue repository root is not the repository top level"
+        )
+        result = self.judge(repository=self.root / "no-repository")
+        self.assertRefused(result, "full git history is required")
+
+    def test_a_catalogue_the_publisher_cannot_read_is_refused_by_name(self):
+        duplicated = self.cells + [dict(self.cells[0])]
+        unknown = [dict(self.cells[0], status="flaky")] + self.cells[1:]
+        unnamed = [
+            {k: v for k, v in self.cells[0].items() if k != "lane"}
+        ] + self.cells[1:]
+        for case, cells, message in (
+            (
+                "unknown status",
+                unknown,
+                "has status 'flaky', which this publisher reads as neither",
+            ),
+            (
+                "duplicate identity",
+                duplicated,
+                f"lists cell {'/'.join(cell_identity('t0').values())} twice",
+            ),
+            ("no lane", unnamed, "cell 0 has no lane"),
+        ):
+            with self.subTest(case=case):
+                commit = self.extend(cells, case)
+                self.assertRefused(
+                    self.judge(commit), f"{CATALOGUE} at hermit {commit}", message
+                )
+        path = self.line.root / CATALOGUE
+        path.write_text("{")
+        git(self.line.root, "commit", "-qam", "unparseable")
+        commit = git(self.line.root, "rev-parse", "HEAD")
+        self.assertRefused(
+            self.judge(commit), f"cannot parse {CATALOGUE} at hermit {commit}"
+        )
+        git(self.line.root, "rm", "-q", CATALOGUE)
+        git(self.line.root, "commit", "-qm", "no catalogue")
+        commit = git(self.line.root, "rev-parse", "HEAD")
+        self.assertRefused(
+            self.judge(commit), f"cannot read {CATALOGUE} at hermit {commit}"
+        )
+
+    def test_a_summary_the_publisher_cannot_read_by_identity_is_refused_by_name(self):
+        cells = self.summary_cells(3, 1, self.WHEN, never=2, not_applicable=2)
+        for case, served_cells, message in (
+            (
+                "duplicate identity",
+                cells + [dict(cells[4])],
+                "the candidate site summary lists cell",
+            ),
+            (
+                "no backend",
+                [{k: v for k, v in cells[0].items() if k != "backend"}] + cells[1:],
+                "the candidate site summary cell 0 has no backend",
+            ),
+        ):
+            with self.subTest(case=case):
+                self.write_summary("new", served_cells)
+                self.assertRefused(self.judge(), message)
 
 
 if __name__ == "__main__":
