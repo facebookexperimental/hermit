@@ -7940,12 +7940,16 @@ test:
         ci: true
         backends_enabled:
           - ptrace
+          - liteinst
+          - in-guest-trap
+        hermit_args:
+          liteinst: [--max-timeslice=disabled]
+          in-guest-trap: [--max-timeslice=disabled]
+        hermit_args_reason: In-guest LiteInst refuses a preemption timer, so these cells run with the maximum timeslice disabled; each passed 10 of 10 first attempts in the 2026-12-25 pressure campaign and again at Hermit f46ca0e180d3 with Reverie 6978e7aa6ac5
         backends_disabled:
           kvm: 'KVM cannot serve this guest yet: its executor refuses the guest''s grantpt ioctl (TIOCGPTN answers ENOTTY under the KVM backend), as hermit-cli/tests/pty_blocking_read.rs records for the same pair setup'
           sabre: 'Not yet run for this guest: this change qualified it on ptrace only (2026-12-08), and SaBRe forwards descriptors on its own path, so a sabre run must qualify this cell before it is enabled'
           dbt: 'Not yet run for this guest: this change qualified it on ptrace only (2026-12-08), and DBT discovers an unknown descriptor by its device number on its own path, so a dbt run must qualify this cell before it is enabled'
-          liteinst: 'Not yet run for this guest: this change qualified it on ptrace only (2026-12-08), and in-guest LiteInst discovers and registers descriptors through its own model, so a liteinst run must qualify this cell before it is enabled'
-          in-guest-trap: 'Not yet run for this guest: this change qualified it on ptrace only (2026-12-08), and in-guest LiteInst discovers and registers descriptors through its own model, so an in-guest-trap run must qualify this cell before it is enabled'
       naked:
         ci: false
         ci_disabled_reason: This migration inventories strict verification; it does not assert native nondeterminism

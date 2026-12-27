@@ -1041,6 +1041,8 @@ c-programs/ptrace-traceme-eperm verify in-guest-trap
 c-programs/ptrace-traceme-eperm verify kvm
 c-programs/ptrace-traceme-eperm verify liteinst
 c-programs/ptrace-traceme-eperm verify ptrace
+c-programs/pty-gptpeer verify in-guest-trap
+c-programs/pty-gptpeer verify liteinst
 c-programs/pty-gptpeer verify ptrace
 c-programs/pty-nr-count replay ptrace
 c-programs/pty-nr-count verify dbt
@@ -1909,7 +1911,9 @@ compat/fgrep verify kvm
 compat/fgrep verify ptrace
 compat/file replay ptrace
 compat/file verify dbt
+compat/file verify in-guest-trap
 compat/file verify kvm
+compat/file verify liteinst
 compat/file verify ptrace
 compat/find replay ptrace
 compat/find verify dbt
@@ -2284,7 +2288,9 @@ compat/pwd verify liteinst
 compat/pwd verify ptrace
 compat/python3 replay ptrace
 compat/python3 verify dbt
+compat/python3 verify in-guest-trap
 compat/python3 verify kvm
+compat/python3 verify liteinst
 compat/python3 verify ptrace
 compat/ranlib replay ptrace
 compat/ranlib verify dbt

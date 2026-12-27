@@ -135,8 +135,12 @@ corpus:
   # sabre-compat-only rows (df-direct, lua-direct and perl-direct) too. Each
   # row left off names the failure class of its first run in the second
   # survey; the 27 sabre-compat-only rows that survey did not run keep the
-  # first survey's result. python3 stays off by coordinator ruling (its
-  # `disabled` entries say why).
+  # first survey's result. A December pressure campaign then retested every
+  # applicable unselected verify cell inside ptrace's 616 on both backends,
+  # and `file` and `python3` joined these rows after passing 10 of 10 first
+  # attempts each, again at Hermit f46ca0e180d3 with Reverie 6978e7aa6ac5.
+  # October doesn't qualify either row: `file` refused exec there, and
+  # python3 stayed off by ruling until December re-measured it.
   additional:
     - backend: liteinst
       hermit_args: [--max-timeslice=disabled]
@@ -144,17 +148,20 @@ corpus:
         In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption
         timer, so these cells run with the maximum timeslice disabled. The
         previously selected cells passed 10 of 10 verify runs that way on
-        2026-10-08 (https://github.com/rrnewton/hermit/issues/3745). The
+        2026-10-08 (https://github.com/rrnewton/hermit/issues/3745), while
+        file and python3 passed 10 of 10 first attempts in the December
+        pressure campaign, again at Hermit f46ca0e180d3 with Reverie
+        6978e7aa6ac5. The
         mpstat-softirqs and pidstat-disk cells additionally select the existing
         in-guest SIGALRM handler path with site patching off through row_env
         below (https://github.com/rrnewton/hermit/issues/3520)
       rows:
         [
           arch, b2sum, base32, base64, basename, bash, bracket, cal, cat, cksum,
-          curl, date, df-direct, dirname, du, echo, expr, findmnt, free, getopt,
+          curl, date, df-direct, dirname, du, echo, expr, file, findmnt, free, getopt,
           groups, head, hostname, id, kill, ls, lsirq, lsmod,
           lua-direct, md5sum, mpstat-softirqs, nproc, numactl-hardware, numastat, numfmt,
-          openssl, perl-direct, pidstat-disk, pinky, pr, printf, ps, pwd, readlink, realpath,
+          openssl, perl-direct, pidstat-disk, pinky, pr, printf, ps, pwd, python3, readlink, realpath,
           sha1sum, sha224sum, sha256sum, sha384sum, sha512sum, sleep, stat, sum,
           sysctl-random-uuid, test, "true", uname, uptime, users, vmstat,
           vmstat-disk, wc, wc-lines, whoami
@@ -253,11 +260,6 @@ corpus:
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared): a
           guest process exited without deregistering from the in-guest runtime
           (determinism loss) (https://github.com/rrnewton/hermit/issues/3745)
-        python3: >-
-          Kept off by coordinator ruling: in-guest-trap diverged in 1 of 10
-          runs before the in-guest start-up heap-layout fix; the second local
-          survey of 2026-10-08, at the fixed tree 81f3e50d, passed 10 of 10 on
-          both backends (https://github.com/rrnewton/hermit/issues/3745)
         git: >-
           Its first verify run on liteinst failed in the second local survey
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
@@ -479,11 +481,6 @@ corpus:
           execve of a further program image returned EOPNOTSUPP (exec refused)
           (https://github.com/rrnewton/hermit/issues/3745)
         find: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
-        file: >-
           Its first verify run on liteinst failed in the second local survey
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
           execve of a further program image returned EOPNOTSUPP (exec refused)
@@ -822,16 +819,19 @@ corpus:
       hermit_args: [--max-timeslice=disabled]
       hermit_args_reason: >-
         In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption
-        timer, so these cells run with the maximum timeslice disabled; each
-        passed 10 of 10 verify runs that way in a local survey on 2026-10-08
-        (https://github.com/rrnewton/hermit/issues/3745)
+        timer, so these cells run with the maximum timeslice disabled. The
+        previously selected cells passed 10 of 10 verify runs that way in a
+        local survey on 2026-10-08
+        (https://github.com/rrnewton/hermit/issues/3745), while file and
+        python3 passed 10 of 10 first attempts in the December pressure
+        campaign, again at Hermit f46ca0e180d3 with Reverie 6978e7aa6ac5
       rows:
         [
           arch, b2sum, base32, base64, basename, bash, bracket, cal, cat, cksum,
-          curl, date, df-direct, dirname, du, echo, expr, findmnt, free, getopt,
+          curl, date, df-direct, dirname, du, echo, expr, file, findmnt, free, getopt,
           groups, head, hostname, id, kill, ls, lsirq, lsmod,
           lua-direct, md5sum, nproc, numactl-hardware, numastat, numfmt,
-          openssl, perl-direct, pinky, pr, printf, ps, pwd, readlink, realpath,
+          openssl, perl-direct, pinky, pr, printf, ps, pwd, python3, readlink, realpath,
           sha1sum, sha224sum, sha256sum, sha384sum, sha512sum, sleep, stat, sum,
           sysctl-random-uuid, test, "true", uname, uptime, users, vmstat,
           vmstat-disk, wc, wc-lines, whoami
@@ -920,11 +920,6 @@ corpus:
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
           prepared): Hermit refused the run because no guest process reported
           LiteInst statistics (https://github.com/rrnewton/hermit/issues/3745)
-        python3: >-
-          Kept off by coordinator ruling: in-guest-trap diverged in 1 of 10
-          runs before the in-guest start-up heap-layout fix; the second local
-          survey of 2026-10-08, at the fixed tree 81f3e50d, passed 10 of 10 on
-          both backends (https://github.com/rrnewton/hermit/issues/3745)
         git: >-
           Its first verify run on in-guest-trap failed in the second local
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
@@ -1146,11 +1141,6 @@ corpus:
           prepared): execve of a further program image returned EOPNOTSUPP
           (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
         find: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        file: >-
           Its first verify run on in-guest-trap failed in the second local
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
           prepared): execve of a further program image returned EOPNOTSUPP

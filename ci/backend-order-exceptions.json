@@ -150,13 +150,6 @@
       "reason": "The SaBRe verify cell is required by the sabre-compat-only run type (tests/e2e/manifests/compat.yaml, `focused`). The in-guest-trap verify cell is disabled: its first run in the second local survey of 2026-10-08 (release Hermit 81f3e50d) was refused because no guest process reported LiteInst statistics (https://github.com/rrnewton/hermit/issues/3745)."
     },
     {
-      "test": "compat/python3",
-      "mode": "verify",
-      "backend": "sabre",
-      "prerequisite": "in-guest-trap",
-      "reason": "The SaBRe verify cell is required by the sabre-compat-only run type (tests/e2e/manifests/compat.yaml, `focused`). The in-guest-trap verify cell is kept off by coordinator ruling: it diverged in 1 of 10 runs before the in-guest start-up heap-layout fix, and the second local survey of 2026-10-08, at the fixed tree 81f3e50d, passed 10 of 10 (https://github.com/rrnewton/hermit/issues/3745)."
-    },
-    {
       "test": "compat/ruby",
       "mode": "verify",
       "backend": "sabre",
