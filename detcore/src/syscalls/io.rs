@@ -3715,14 +3715,51 @@ impl<T: RunMode> Detcore<T> {
             }
             record_retry_event(guest, probe).await;
         };
+        // One decision for every signal ending above, taken from the guest
+        // state rather than from how the ending happened to arrive: a held
+        // stop, a probe the kernel ended itself, and a signal the turn's
+        // check found pending can all carry the same pending set, and host
+        // timing chose among them (`masked_delivery_refusal`). Reading
+        // `/proc` here injects nothing, so a kernel-ended probe's pending
+        // mask restore stays undisturbed. A refusal the wait already made
+        // for this state takes the same named reason, so the message does
+        // not depend on the route either; a ready descriptor and a timeout
+        // pass through, and the ordinary polling turn pays no read.
+        let signal_ending = matches!(&result, Err(Error::Errno(errno))
+            if crate::syscalls::helpers::probe_was_interrupted_by_signal(*errno))
+            || matches!(&result, Err(Error::Tool(error))
+                if error
+                    .downcast_ref::<crate::syscalls::helpers::HeldSignalRefusal>()
+                    .is_some());
+        let result = if signal_ending {
+            // The read already says the right thing when it fails: a thread
+            // that's gone restarts, and a live one whose state can't be read
+            // ends the run rather than let this check guess.
+            match crate::syscalls::read_guest_group_wait_signal_state(guest) {
+                Ok(state) => signals.masked_delivery_refusal(&state).map_or(result, Err),
+                Err(error) => Err(error),
+            }
+        } else {
+            result
+        };
+        // A masked delivery ended the call for a signal, and under
+        // --allow-unsupported-syscalls its handler is about to run, so the
+        // publication ends the way an interrupted call's does.
+        let masked_delivery = matches!(&result, Err(Error::Tool(error))
+        if error
+            .downcast_ref::<crate::syscalls::helpers::HeldSignalRefusal>()
+            .is_some_and(|refusal| {
+                refusal.loss == crate::syscalls::helpers::HeldSignalLoss::MaskedDelivery
+            }));
         finish_wait_mask(
             guest,
-            matches!(
-                result,
-                Err(Error::Errno(
-                    reverie::syscalls::Errno::ERESTARTNOHAND | reverie::syscalls::Errno::EINTR
-                ))
-            ),
+            masked_delivery
+                || matches!(
+                    result,
+                    Err(Error::Errno(
+                        reverie::syscalls::Errno::ERESTARTNOHAND | reverie::syscalls::Errno::EINTR
+                    ))
+                ),
             &mut published,
         )
         .await;
@@ -3829,8 +3866,9 @@ impl<T: RunMode> Detcore<T> {
         guest: &mut G,
         probe: syscalls::Ppoll,
         mask: usize,
+        deadline: Option<LogicalTime>,
     ) -> Result<i64, Error> {
-        self.wait_on_masked_ppoll_probe(guest, probe, mask, None, None)
+        self.wait_on_masked_ppoll_probe(guest, probe, mask, None, deadline)
             .await
     }
 

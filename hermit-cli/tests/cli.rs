@@ -30819,7 +30819,7 @@ enum TargetExpectation {
     Diverges(KnownDivergence),
     /// The backend refuses the run before any line: Detcore chooses Linux's
     /// receiver, and ending that receiver's wait is a recorded unsupported
-    /// case (a masked `ppoll` that cannot keep a held signal). Judged by the
+    /// case (a masked `ppoll` that cannot keep a pending blocked signal). Judged by the
     /// refusal itself, never by a substitute line.
     Refuses,
 }
@@ -31584,8 +31584,9 @@ fn two_children_after_a_slice_burning_handler_return_choose_the_creator() {
 }
 
 /// `mode` on ptrace refuses: Detcore chooses Linux's receiver (the creator
-/// in its masked `ppoll`), and ending that wait cannot keep the held
-/// private copy, a recorded unsupported case. The refusal, with no
+/// in its masked `ppoll`), and Hermit cannot promise the kernel delivers
+/// it under the temporary mask while the private copy is pending, a
+/// recorded unsupported case. The refusal, with no
 /// receiver line, is the outcome; a completed run — Linux's line or a
 /// sibling's — fails here, so a wrong receiver cannot hide behind it.
 fn assert_ptrace_refuses(mode: &str) {
@@ -31618,8 +31619,7 @@ fn assert_ptrace_refuses(mode: &str) {
         "{mode}: ptrace refused without the policy marker: {stderr}"
     );
     assert!(
-        stderr.contains("the ppoll wait cannot keep a held signal")
-            && stderr.contains("the pending SIGUSR2"),
+        stderr.contains("the ppoll wait cannot keep the pending SIGUSR2 under its temporary mask"),
         "{mode}: ptrace refused for an unrecorded reason: {stderr}"
     );
 }

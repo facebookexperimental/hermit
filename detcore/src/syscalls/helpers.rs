@@ -7985,7 +7985,9 @@ fn ignored_signal_shield_mask(state: &KernelSignalState) -> Option<KernelSigset>
 /// (`refuse_unserviceable_operation_with`): a fail-closed run, which ordinary
 /// `hermit run` is, ends with the policy's exit, and a run started with
 /// `--allow-unsupported-syscalls` gets `ERESTARTNOINTR`, the transparent
-/// restart that such a wait returned before (round-10 High 1 on
+/// restart that such a wait returned before, unless a signal already ended
+/// the call (`HeldSignalLoss::MaskedDelivery`), which keeps Linux's own
+/// `ERESTARTNOHAND` (round-10 High 1 on
 /// https://github.com/rrnewton/hermit/pull/3361). The message names the call,
 /// the signals and that pull request. Callers pass the wait's result after the
 /// wait has put the guest's mask back. Every other result passes through.
@@ -8020,14 +8022,18 @@ where
         // as the refusal of a nonleader exec does.
         let _ = writeln!(crate::util::RetryingStderr, "{refusal}");
     }
-    refuse_unserviceable_operation_with(
-        guest,
-        panic_on_unsupported_syscalls,
-        sysno,
-        Errno::ERESTARTNOINTR,
-        None,
-    )
-    .await
+    // A masked delivery already ended the call for a signal, and Linux's
+    // ppoll never restarts after a handler, even with SA_RESTART. The
+    // transparent restart the other losses get would hang an infinite wait
+    // and turn a finite one's EINTR into a timeout, so the opt-in keeps
+    // Linux's own errno and only gives up the mask guarantee.
+    let fallback = if refusal.loss == HeldSignalLoss::MaskedDelivery {
+        Errno::ERESTARTNOHAND
+    } else {
+        Errno::ERESTARTNOINTR
+    };
+    refuse_unserviceable_operation_with(guest, panic_on_unsupported_syscalls, sysno, fallback, None)
+        .await
 }
 
 /// Signal handling for one blocking wait whose interruption is decided from the
@@ -8245,6 +8251,30 @@ pub(crate) struct KernelSignalWait {
     /// against it whether it ends the wait; `restore` still puts back the
     /// guest's own mask (https://github.com/rrnewton/hermit/issues/3991).
     wait_mask: Option<KernelSigset>,
+    /// The guest's own mask, from the first state this wait read before an
+    /// injection, while no probe had run yet. A masked ppoll never blocks
+    /// signals itself, so `saved_mask` stays `None` there, and after a probe
+    /// the kernel itself ended `/proc` reports the temporary mask instead;
+    /// this is what `masked_delivery_refusal` compares that mask against.
+    /// Siblings cannot change this thread's mask, and the thread is stopped
+    /// in the call, so it cannot move during the wait.
+    own_mask: Option<KernelSigset>,
+    /// Signals a probe the kernel ended took off a queue after the call had
+    /// already returned its restart errno. Between syscall stops the ending
+    /// signal stays pending in `/proc`, but a probe the backend has to
+    /// single-step -- a guest with its own seccomp filter, or a filtered
+    /// tracer -- meets the signal delivery on the way out, so the backend
+    /// holds that signal and `/proc` no longer shows it. This stays separate
+    /// from `held`, which is what stopped a probe before the kernel
+    /// installed the mask: a post-probe hold reached the backend under the
+    /// temporary mask, so `masked_delivery_refusal` judges it beside the
+    /// pending set rather than as a reason to distrust the ending.
+    kernel_ended_held: KernelSigset,
+    /// A kernel-ended probe ran on a backend that can't name its hold, so the
+    /// wait can't prove what that probe took off a queue. No live backend
+    /// reaches this, and it fails closed rather than approve an ending it
+    /// couldn't examine.
+    kernel_ended_hold_unknown: bool,
 }
 
 /// A signal that stopped one of a wait's injections and that the backend holds
@@ -8297,6 +8327,17 @@ pub(crate) enum HeldSignalLoss {
     /// back and so must run whatever is pending, and the backend dropped a held
     /// signal whose loss matters, or one that could not be identified, for it.
     Restoration,
+    /// A signal both the guest's own mask and the wait's temporary mask admit
+    /// ended a masked wait while a signal the temporary mask blocks was
+    /// pending or held. Linux delivers the interrupting signal under the
+    /// temporary mask, with the blocked one still pending; Hermit cannot
+    /// promise that, because the interrupting signal may stop a probe before
+    /// the kernel installs the temporary mask and then be delivered from the
+    /// backend's slot under the guest's own mask, where the blocked signal
+    /// can nest inside its handler. Which of those a run takes is set by host
+    /// timing, so the wait refuses from the guest state alone, at every
+    /// signal ending (`KernelSignalWait::masked_delivery_refusal`).
+    MaskedDelivery,
 }
 
 /// A wait that ends because going on, or restarting the call, would lose a
@@ -8379,12 +8420,26 @@ impl std::fmt::Display for HeldSignalRefusal {
                 "unsupported: the {wait} wait cannot keep {held}: {replacing} stopped the \
                  injection that puts the guest's signal mask back and replaced it"
             )?,
+            HeldSignalLoss::MaskedDelivery => write!(
+                f,
+                "unsupported: the {wait} wait cannot keep the pending {replacing} \
+                 under its temporary mask: Hermit cannot promise the kernel delivers \
+                 the ending signal under that mask"
+            )?,
         }
-        write!(
-            f,
-            " (scope reduction of https://github.com/rrnewton/hermit/pull/3361; rerun with \
-             --allow-unsupported-syscalls to restart the call instead)"
-        )
+        if self.loss == HeldSignalLoss::MaskedDelivery {
+            write!(
+                f,
+                " (scope reduction of https://github.com/rrnewton/hermit/pull/3361; rerun \
+                 with --allow-unsupported-syscalls to end the call without that guarantee)"
+            )
+        } else {
+            write!(
+                f,
+                " (scope reduction of https://github.com/rrnewton/hermit/pull/3361; rerun \
+                 with --allow-unsupported-syscalls to restart the call instead)"
+            )
+        }
     }
 }
 
@@ -8432,6 +8487,9 @@ impl KernelSignalWait {
             committed: 0,
             private: 0,
             wait_mask: None,
+            own_mask: None,
+            kernel_ended_held: 0,
+            kernel_ended_hold_unknown: false,
         }
     }
 
@@ -8888,6 +8946,87 @@ impl KernelSignalWait {
         }
     }
 
+    /// Accounts for a hold the backend took during one injection that no stop
+    /// reported, given the kernel's state `before` it. A probe the backend
+    /// couldn't run between syscall stops meets a signal's delivery after the
+    /// call has already returned, whatever it returned: the kernel dequeued
+    /// that signal, so `/proc` no longer shows it and nothing else in the wait
+    /// would ever see it. Left unaccounted, a kernel-ended probe would look
+    /// like an ending the kernel owned outright, and a would-block probe
+    /// would leave the wait running to its deadline, or forever, with the
+    /// interrupting signal in the backend's slot.
+    ///
+    /// `kernel_ended` keeps the two holds apart. A signal taken while the
+    /// temporary mask still had its restore pending reached the backend under
+    /// that mask, so it joins `kernel_ended_held`; any other outcome had the
+    /// guest's own mask back by then, so the signal joins `held`, where the
+    /// turn's check counts it as pending. A new hold that replaced one whose
+    /// loss matters refuses, as a stop that replaced it would.
+    ///
+    /// The replacement check runs before the outcome split, because the
+    /// backend's single slot has already overwritten whatever it held by the
+    /// time this sees a new generation. A proven backend notification isn't a
+    /// guest signal, but it still took that slot, so it clears a harmless
+    /// record rather than leave the wait naming a signal nobody holds.
+    ///
+    /// Only ptrace and e9patch declare
+    /// `supports_blocked_wait_signal_interruption` today, and e9patch runs
+    /// under the ptrace tracer, whose `injection_held_signal` answers `Held`
+    /// or `None`. The capability doesn't promise hold tracking, though, and a
+    /// planned backend would inherit `Unknown`, so a kernel-ended probe on
+    /// one fails closed instead of approving an ending it couldn't examine.
+    /// Bits that merely departed `/proc` wouldn't prove a hold in any case.
+    fn account_for_changed_hold(
+        &mut self,
+        before: &KernelSignalState,
+        held_before: reverie::InjectionHeldSignal,
+        held_after: reverie::InjectionHeldSignal,
+        kernel_ended: bool,
+    ) -> Result<(), Error> {
+        let held = match held_after {
+            reverie::InjectionHeldSignal::None => return Ok(()),
+            reverie::InjectionHeldSignal::Unknown => {
+                if kernel_ended {
+                    self.kernel_ended_hold_unknown = true;
+                }
+                return Ok(());
+            }
+            reverie::InjectionHeldSignal::Held(held) => held,
+        };
+        if matches!(held_before, reverie::InjectionHeldSignal::Held(previous)
+            if previous.generation() == held.generation())
+        {
+            return Ok(());
+        }
+        if self.holds_precious() {
+            return Err(self.refusal(Some(held.number()), HeldSignalLoss::Replaced));
+        }
+        if held.backend_own() {
+            self.held = None;
+            self.held_unidentified = false;
+            return Ok(());
+        }
+        if kernel_ended {
+            self.kernel_ended_held |= kernel_sigset_bit(held.number());
+            return Ok(());
+        }
+        let bit = kernel_sigset_bit(held.number());
+        let default_ignored = [libc::SIGCONT, libc::SIGURG, libc::SIGWINCH]
+            .into_iter()
+            .fold(0, |set, signal| set | kernel_sigset_bit(signal));
+        self.held_unidentified = false;
+        self.held = Some(HeldSignal {
+            signal: held.number(),
+            queue: None,
+            kind: if (before.ignored | (default_ignored & !before.caught)) & bit != 0 {
+                HeldKind::Harmless
+            } else {
+                HeldKind::Precious
+            },
+        });
+        Ok(())
+    }
+
     /// `inject_absorbing`, taking `first`, if any, as the state read before the
     /// first injection. For `first_probe`, a signal that would end the wait does
     /// not end it, and one that stops the injection is held
@@ -8915,6 +9054,9 @@ impl KernelSignalWait {
                 Some(state) => state,
                 None => crate::syscalls::read_guest_group_wait_signal_state(guest)?,
             };
+            if self.own_mask.is_none() && self.saved_mask.is_none() {
+                self.own_mask = Some(before.blocked);
+            }
             let ends_wait = self.could_interrupt(&before) & !self.held_until_return;
             if !first_probe && before.pending & ends_wait != 0 {
                 return Err(self.restart_errno.into());
@@ -8949,10 +9091,13 @@ impl KernelSignalWait {
             let held_before = guest.injection_held_signal();
             let result = guest.inject(call).await;
             self.note_hold_generation(guest);
+            let held_after = guest.injection_held_signal();
             let Err(errno) = result else {
+                self.account_for_changed_hold(&before, held_before, held_after, false)?;
                 return Ok(result);
             };
             if !probe_was_interrupted_by_signal(errno) {
+                self.account_for_changed_hold(&before, held_before, held_after, false)?;
                 return Ok(result);
             }
             let after = crate::syscalls::read_guest_group_wait_signal_state(guest)?;
@@ -8970,6 +9115,7 @@ impl KernelSignalWait {
                 && errno == Errno::ERESTARTNOHAND
                 && after.blocked != before.blocked
             {
+                self.account_for_changed_hold(&before, held_before, held_after, true)?;
                 return Ok(result);
             }
             let identified =
@@ -9192,6 +9338,68 @@ impl KernelSignalWait {
         self.could_interrupt(before) & !self.held_until_return & kernel_sigset_bit(signal) != 0
     }
 
+    /// The refusal for a masked wait that a signal is ending, given the
+    /// kernel's `state` at that ending, or `None` where Hermit can keep what
+    /// Linux gives (`HeldSignalLoss::MaskedDelivery`).
+    ///
+    /// Linux installs the temporary mask for the whole call, so a signal it
+    /// blocks stays pending through the interrupting signal's handler. A
+    /// probed wait only has that mask inside each probe. Between probes the
+    /// kernel holds the guest's own mask, and an interrupting signal both
+    /// masks admit can stop a probe before the kernel installs the temporary
+    /// one; the backend then holds it and delivers it under the guest's own
+    /// mask, where the blocked signal is admitted and can nest inside the
+    /// handler. The same guest state can also reach the kernel ending the
+    /// probe itself, correctly, or a stop the wait cannot identify, which
+    /// already refused. Host timing chose among those, so a recorded refusal
+    /// for this state sometimes completed with Linux's line and the wrong
+    /// handler mask. This decides from the state alone instead, and the
+    /// caller asks it at every signal ending of the wait.
+    ///
+    /// The condition stays narrow. Nothing is refused unless a signal the
+    /// temporary mask blocks, the guest's own mask admits, and whose delivery
+    /// matters is pending or held, so an empty temporary mask and one that
+    /// only narrows the guest's own never refuse here. A signal only the
+    /// temporary mask lets in cannot stop a probe, and an ignored one is
+    /// discarded on resume, so an ending the kernel provably owned stays
+    /// safe. A fatal signal beside a blocked caught one does lose to the
+    /// refusal, even though both routes end in death: telling that apart
+    /// from a fatal signal beside a caught one only the temporary mask
+    /// admits needs more than this state, and the scope reduction is the
+    /// honest answer for now. A ready descriptor and a timeout never reach
+    /// here, because no signal ended the wait, while every restart that
+    /// resumes the guest does, `ERESTARTNOINTR` included.
+    pub(crate) fn masked_delivery_refusal(&self, state: &KernelSignalState) -> Option<Error> {
+        let wait_mask = self.wait_mask?;
+        let own_mask = self.saved_mask.or(self.own_mask)?;
+        let held = self.held.map_or(0, |held| kernel_sigset_bit(held.signal));
+        let blocked = (state.pending | held) & wait_mask & state.interrupting(own_mask);
+        if blocked == 0 {
+            return None;
+        }
+        // Only an ending this wait can prove the kernel owned is safe: the
+        // kernel left the temporary mask installed with its restore pending,
+        // the backend holds nothing and nothing went unidentified, and no
+        // signal both masks admit, whose delivery matters, is pending. That
+        // last clause is what keeps the decision off host timing, since the
+        // same pending set could have stopped the probe and been held. An
+        // ignored signal the kernel ended the probe for passes, because
+        // Linux discards it and restarts the call with the blocked signal
+        // still pending, and so does a signal only the temporary mask lets
+        // in. Every other ending resumes the guest, or delivers a held
+        // signal, under its own mask while the blocked signal is admitted.
+        if state.blocked == wait_mask
+            && held == 0
+            && !self.held_unidentified
+            && !self.kernel_ended_hold_unknown
+            && (state.pending | self.kernel_ended_held) & state.interrupting(wait_mask) & !own_mask
+                == 0
+        {
+            return None;
+        }
+        let at_risk = blocked.trailing_zeros() as i32 + 1;
+        Some(self.refusal(Some(at_risk), HeldSignalLoss::MaskedDelivery))
+    }
     /// Block every blockable signal for the rest of the wait, and keep blocked the
     /// signals the guest blocks itself, which the blockable set leaves out (the C
     /// library's reserved signals). `scratch` is a guest cell for the mask when
@@ -12355,6 +12563,42 @@ pub(crate) mod kernel_signal_wait_failures {
         StoppedBy(i32),
     }
 
+    /// What one scripted masked `ppoll` probe does. The shield, the entry
+    /// stop and the kernel's own signal test all live below Detcore, so a case
+    /// names the route it wants instead of growing a second model of them.
+    enum PpollOutcome {
+        /// A descriptor is ready.
+        Ready,
+        /// Nothing is ready. `arrives` becomes pending once the probe has
+        /// run, which is the window between a probe and the turn's check.
+        WouldBlock { arrives: KernelSigset },
+        /// The kernel ended the probe for a pending signal its temporary mask
+        /// lets in, and left that mask installed with the restore pending.
+        KernelEnded,
+        /// The same, on a probe the backend had to single-step: the kernel
+        /// dequeued `signal` for delivery after the call returned, so the
+        /// backend holds it and `/proc` no longer shows it.
+        KernelEndedHolding(i32),
+        /// Nothing was ready when the kernel tested for a pending signal, and
+        /// `signal` landed after that test: the single-stepped probe met its
+        /// delivery on the way out, with the guest's own mask back, so the
+        /// backend holds it and the probe still returns 0.
+        WouldBlockHolding(i32),
+        /// A descriptor was ready, and the probe took `signal` on the way out.
+        ReadyHolding(i32),
+        /// The call failed for a reason that isn't a signal, and the probe
+        /// took `signal` on the way out.
+        ErrorHolding(Errno, i32),
+        /// `signal` stopped the probe before the kernel installed the mask,
+        /// so the backend holds it. `co_departed` left a queue in the same
+        /// injection, as a taken timer notification or a discarded step trap
+        /// does, which is what withholds identification of the stop.
+        Stopped {
+            signal: i32,
+            co_departed: KernelSigset,
+        },
+    }
+
     /// The kernel's view of the guest thread, shared by the scripted `/proc`
     /// read and the scripted guest.
     #[derive(Default)]
@@ -12429,6 +12673,13 @@ pub(crate) mod kernel_signal_wait_failures {
         setter: VecDeque<Option<MaskChangeRefused>>,
         /// Every mask `Guest::set_blocked_signals` was asked to set, in order.
         set_calls: Vec<KernelSigset>,
+        /// Outcomes for the next masked `ppoll` probes, one per probe. A case
+        /// that scripts none keeps the proof script's probes.
+        ppoll_outcomes: VecDeque<PpollOutcome>,
+        /// How many `/proc` reads have run, and the failure the read after a
+        /// named count returns, so a case can fail one particular read.
+        reads: usize,
+        read_failure_after: Option<(usize, Errno)>,
         /// The scheduler's answer to `HostTimedAndPrivateSigchld`: the
         /// host-timed signals, then the recorded private `SIGCHLD`. `None`
         /// panics, as every other request does.
@@ -13308,9 +13559,16 @@ pub(crate) mod kernel_signal_wait_failures {
         let kernel = kernel.clone();
         signal_state_read_seam::install(move |_, _| {
             let mut kernel = kernel.lock().unwrap();
+            kernel.reads += 1;
             let read = match kernel
                 .gone
                 .then_some(Errno::ESRCH)
+                .or_else(|| {
+                    kernel
+                        .read_failure_after
+                        .filter(|(after, _)| kernel.reads > *after)
+                        .map(|(_, errno)| errno)
+                })
                 .or_else(|| kernel.read_failures.pop_front())
             {
                 Some(errno) => Err(errno),
@@ -13376,6 +13634,14 @@ pub(crate) mod kernel_signal_wait_failures {
                                     ResumeStatus::Signaled(Some(vec![signal]))
                                 }),
                             ),
+                        );
+                    }
+                    GlobalRequest::GlobalTimeLowerBound => {
+                        return (
+                            None,
+                            GlobalResponse::GlobalTimeLowerBound(LogicalTime::from_nanos(
+                                1_000_000_000,
+                            )),
                         );
                     }
                     GlobalRequest::ReleasePort(_) => {
@@ -13574,6 +13840,59 @@ pub(crate) mod kernel_signal_wait_failures {
         }
         async fn inject<S: SyscallInfo>(&mut self, syscall: S) -> Result<i64, Errno> {
             let (number, args) = syscall.into_parts();
+            if let Syscall::Ppoll(call) = Syscall::from_raw(number, args)
+                && !self.kernel.lock().unwrap().ppoll_outcomes.is_empty()
+            {
+                let outcome = self
+                    .kernel
+                    .lock()
+                    .unwrap()
+                    .ppoll_outcomes
+                    .pop_front()
+                    .unwrap();
+                let mut kernel = self.kernel.lock().unwrap();
+                return match outcome {
+                    PpollOutcome::Ready => Ok(1),
+                    PpollOutcome::WouldBlock { arrives } => {
+                        kernel.pending |= arrives;
+                        Ok(0)
+                    }
+                    PpollOutcome::WouldBlockHolding(signal) => {
+                        kernel.pending &= !kernel_sigset_bit(signal);
+                        kernel.hold(signal);
+                        Ok(0)
+                    }
+                    PpollOutcome::ReadyHolding(signal) => {
+                        kernel.pending &= !kernel_sigset_bit(signal);
+                        kernel.hold(signal);
+                        Ok(1)
+                    }
+                    PpollOutcome::ErrorHolding(errno, signal) => {
+                        kernel.pending &= !kernel_sigset_bit(signal);
+                        kernel.hold(signal);
+                        Err(errno)
+                    }
+                    PpollOutcome::KernelEnded | PpollOutcome::KernelEndedHolding(_) => {
+                        let mask = call.sigmask().expect("a masked probe carries its mask");
+                        kernel.blocked =
+                            LocalMemory::new().read_value(mask.cast::<KernelSigset>())?;
+                        if let PpollOutcome::KernelEndedHolding(signal) = outcome {
+                            kernel.pending &= !kernel_sigset_bit(signal);
+                            kernel.hold(signal);
+                        }
+                        Err(Errno::ERESTARTNOHAND)
+                    }
+                    PpollOutcome::Stopped {
+                        signal,
+                        co_departed,
+                    } => {
+                        kernel.pending &= !(kernel_sigset_bit(signal) | co_departed);
+                        kernel.taken.push(signal);
+                        kernel.hold(signal);
+                        Err(Errno::ERESTARTSYS)
+                    }
+                };
+            }
             if let Some(script) = &self.proof_script {
                 match Syscall::from_raw(number, args) {
                     #[cfg(target_arch = "x86_64")]
@@ -13968,6 +14287,7 @@ pub(crate) mod kernel_signal_wait_failures {
                     .with_sigmask(Addr::from_raw(&mask as *const _ as usize))
                     .with_sigsetsize(KERNEL_SIGSET_SIZE),
                 &mask as *const _ as usize,
+                None,
             )
             .await
         } else if kernel_wait {
@@ -16199,6 +16519,384 @@ pub(crate) mod kernel_signal_wait_failures {
             (stop.signal, stop.queue),
             (libc::SIGWINCH, Some(SignalQueue::Thread))
         );
+    }
+
+    /// A masked ppoll whose temporary mask blocks a pending private signal
+    /// refuses at every ending that resumes the guest, however that ending
+    /// arrived, and keeps every ending the kernel provably owned. Each case
+    /// drives `wait_on_masked_ppoll_probe` through the fake kernel, so the
+    /// caller's signal-ending set, its own-mask capture, its re-read and its
+    /// pass-through for a ready descriptor and a timeout all run; deleting
+    /// the check in `io.rs` turns this red.
+    ///
+    /// The guest state at the centre is one state -- a child's `SIGCHLD`,
+    /// admitted by both masks, beside a private `SIGUSR2` only the temporary
+    /// mask blocks -- and host timing used to choose among a held stop this
+    /// wait could identify (which completed, with the `SIGUSR2` handler
+    /// nested inside the `SIGCHLD` handler), one it couldn't (which refused),
+    /// and the kernel ending the probe itself.
+    #[tokio::test]
+    async fn a_masked_ppoll_keeps_a_blocked_signal_only_where_the_kernel_owned_the_ending() {
+        use std::os::fd::AsRawFd;
+
+        let chld = kernel_sigset_bit(libc::SIGCHLD);
+        let usr2 = kernel_sigset_bit(libc::SIGUSR2);
+        let winch = kernel_sigset_bit(libc::SIGWINCH);
+        let trap = kernel_sigset_bit(libc::SIGTRAP);
+        let stkflt = kernel_sigset_bit(reverie::PERF_EVENT_SIGNAL as i32);
+        let usr1 = kernel_sigset_bit(libc::SIGUSR1);
+        let timed = Some(LogicalTime::from_nanos(2_000_000_000));
+
+        struct Case {
+            name: &'static str,
+            own: KernelSigset,
+            temporary: KernelSigset,
+            pending: KernelSigset,
+            caught: KernelSigset,
+            deadline: Option<LogicalTime>,
+            permissive: bool,
+            read_failure_after: Option<(usize, Errno)>,
+            backend_own: KernelSigset,
+            reports_held: bool,
+            outcomes: Vec<PpollOutcome>,
+            refused: bool,
+            errno: Option<Errno>,
+            value: Option<i64>,
+        }
+        let base = |name| Case {
+            name,
+            own: 0,
+            temporary: usr2,
+            pending: chld | usr2,
+            caught: chld | usr2,
+            deadline: timed,
+            permissive: false,
+            read_failure_after: None,
+            backend_own: 0,
+            reports_held: true,
+            outcomes: Vec::new(),
+            refused: true,
+            errno: None,
+            value: None,
+        };
+        let stopped = |signal, co_departed| PpollOutcome::Stopped {
+            signal,
+            co_departed,
+        };
+        let cases = vec![
+            Case {
+                outcomes: vec![stopped(libc::SIGCHLD, 0)],
+                ..base("identified held stop")
+            },
+            Case {
+                pending: chld | usr2 | trap,
+                outcomes: vec![stopped(libc::SIGCHLD, trap)],
+                ..base("unidentified stop, a second signal left a queue")
+            },
+            Case {
+                outcomes: vec![PpollOutcome::KernelEnded],
+                ..base("kernel-ended probe, both masks admit the SIGCHLD")
+            },
+            Case {
+                pending: usr2,
+                outcomes: vec![PpollOutcome::WouldBlock { arrives: chld }],
+                ..base("SIGCHLD arrived between the probe and the turn's check")
+            },
+            Case {
+                outcomes: vec![PpollOutcome::Ready],
+                refused: false,
+                value: Some(1),
+                ..base("ready descriptor beside the same pending set")
+            },
+            Case {
+                pending: usr2,
+                deadline: Some(LogicalTime::from_nanos(500_000_000)),
+                outcomes: vec![PpollOutcome::WouldBlock { arrives: 0 }],
+                refused: false,
+                value: Some(0),
+                ..base("timeout with the blocked signal pending")
+            },
+            Case {
+                pending: usr2 | stkflt,
+                caught: usr2 | stkflt,
+                deadline: None,
+                outcomes: vec![stopped(reverie::PERF_EVENT_SIGNAL as i32, 0)],
+                ..base("infinite wait, a guest-sent timer number restarts it")
+            },
+            Case {
+                own: winch,
+                pending: winch | usr2,
+                caught: usr2,
+                outcomes: vec![PpollOutcome::KernelEnded],
+                refused: false,
+                errno: Some(Errno::ERESTARTNOHAND),
+                ..base("ignored signal the kernel ended the probe for")
+            },
+            Case {
+                own: chld,
+                outcomes: vec![PpollOutcome::KernelEnded],
+                refused: false,
+                errno: Some(Errno::ERESTARTNOHAND),
+                ..base("signal only the temporary mask lets in")
+            },
+            Case {
+                own: chld,
+                pending: usr2 | winch,
+                caught: chld | usr2,
+                outcomes: vec![
+                    stopped(libc::SIGWINCH, 0),
+                    PpollOutcome::WouldBlock { arrives: chld },
+                ],
+                ..base("held harmless signal, then a late own-blocked SIGCHLD")
+            },
+            Case {
+                temporary: 0,
+                pending: chld,
+                permissive: true,
+                outcomes: vec![PpollOutcome::KernelEnded],
+                refused: false,
+                errno: Some(Errno::ERESTARTNOINTR),
+                ..base("empty temporary mask keeps the older refusal and its restart")
+            },
+            Case {
+                permissive: true,
+                outcomes: vec![stopped(libc::SIGCHLD, 0)],
+                refused: false,
+                errno: Some(Errno::ERESTARTNOHAND),
+                ..base("opt-in ends the call, because ppoll never restarts")
+            },
+            Case {
+                outcomes: vec![PpollOutcome::KernelEndedHolding(libc::SIGCHLD)],
+                ..base("single-stepped probe, the backend holds the ending SIGCHLD")
+            },
+            Case {
+                own: chld,
+                outcomes: vec![PpollOutcome::KernelEndedHolding(libc::SIGCHLD)],
+                refused: false,
+                errno: Some(Errno::ERESTARTNOHAND),
+                ..base("single-stepped probe, only the temporary mask lets it in")
+            },
+            Case {
+                own: winch,
+                pending: winch | usr2,
+                caught: usr2,
+                outcomes: vec![PpollOutcome::KernelEndedHolding(libc::SIGWINCH)],
+                refused: false,
+                errno: Some(Errno::ERESTARTNOHAND),
+                ..base("single-stepped probe, the backend holds an ignored signal")
+            },
+            Case {
+                pending: usr2,
+                deadline: Some(LogicalTime::from_nanos(500_000_000)),
+                outcomes: vec![PpollOutcome::WouldBlockHolding(libc::SIGCHLD)],
+                ..base("would-block probe took the SIGCHLD, deadline already passed")
+            },
+            Case {
+                pending: usr2,
+                deadline: None,
+                outcomes: vec![PpollOutcome::WouldBlockHolding(libc::SIGCHLD)],
+                ..base("infinite wait, would-block probe took the SIGCHLD")
+            },
+            Case {
+                pending: chld | usr2 | trap,
+                permissive: true,
+                outcomes: vec![stopped(libc::SIGCHLD, trap)],
+                refused: false,
+                errno: Some(Errno::ERESTARTNOHAND),
+                ..base("opt-in names the masked delivery, not the older refusal")
+            },
+            // Nothing is temporary-blocked in the replacement cases, so the
+            // masked decision can't mask a lost precious hold.
+            Case {
+                own: chld,
+                temporary: 0,
+                pending: usr1 | chld,
+                caught: usr1 | chld,
+                outcomes: vec![
+                    stopped(libc::SIGUSR1, 0),
+                    PpollOutcome::KernelEndedHolding(libc::SIGCHLD),
+                ],
+                ..base("kernel-ended probe replaced a precious hold, empty mask")
+            },
+            Case {
+                own: chld,
+                temporary: 0,
+                pending: usr1 | chld,
+                caught: usr1 | chld,
+                permissive: true,
+                outcomes: vec![
+                    stopped(libc::SIGUSR1, 0),
+                    PpollOutcome::KernelEndedHolding(libc::SIGCHLD),
+                ],
+                refused: false,
+                errno: Some(Errno::ERESTARTNOINTR),
+                ..base("opt-in restarts a replacement, which isn't a masked delivery")
+            },
+            Case {
+                own: chld,
+                temporary: 0,
+                pending: usr1 | chld,
+                caught: usr1 | chld,
+                outcomes: vec![
+                    stopped(libc::SIGUSR1, 0),
+                    PpollOutcome::ReadyHolding(libc::SIGCHLD),
+                ],
+                ..base("ready probe replaced a precious hold, empty mask")
+            },
+            Case {
+                own: chld,
+                temporary: 0,
+                pending: usr1 | chld,
+                caught: usr1 | chld,
+                outcomes: vec![
+                    stopped(libc::SIGUSR1, 0),
+                    PpollOutcome::ErrorHolding(Errno::EBADF, libc::SIGCHLD),
+                ],
+                ..base("error probe replaced a precious hold, empty mask")
+            },
+            Case {
+                own: chld,
+                temporary: 0,
+                pending: usr1,
+                caught: usr1,
+                backend_own: stkflt,
+                outcomes: vec![
+                    stopped(libc::SIGUSR1, 0),
+                    PpollOutcome::WouldBlockHolding(reverie::PERF_EVENT_SIGNAL as i32),
+                ],
+                ..base("backend notification replaced a precious hold")
+            },
+            Case {
+                temporary: 0,
+                pending: chld,
+                caught: chld,
+                outcomes: vec![PpollOutcome::ReadyHolding(libc::SIGCHLD)],
+                refused: false,
+                value: Some(1),
+                ..base("ready probe took a signal, nothing was held")
+            },
+            Case {
+                temporary: 0,
+                pending: chld,
+                caught: chld,
+                outcomes: vec![PpollOutcome::ErrorHolding(Errno::EBADF, libc::SIGCHLD)],
+                refused: false,
+                errno: Some(Errno::EBADF),
+                ..base("error probe took a signal, nothing was held")
+            },
+            // The unknown flag is the only clause that can refuse either of
+            // these: the first took the ending signal off every queue, and
+            // the second differs from the lets-in case above in reports_held
+            // alone.
+            Case {
+                reports_held: false,
+                outcomes: vec![PpollOutcome::KernelEndedHolding(libc::SIGCHLD)],
+                ..base("kernel-ended probe took a signal no backend record names")
+            },
+            Case {
+                own: chld,
+                reports_held: false,
+                outcomes: vec![PpollOutcome::KernelEnded],
+                ..base("lets-in ending on a backend that can't name its hold")
+            },
+            Case {
+                own: chld,
+                temporary: 0,
+                pending: winch | chld,
+                caught: chld,
+                backend_own: stkflt,
+                outcomes: vec![
+                    stopped(libc::SIGWINCH, 0),
+                    PpollOutcome::WouldBlockHolding(reverie::PERF_EVENT_SIGNAL as i32),
+                    PpollOutcome::ReadyHolding(libc::SIGCHLD),
+                ],
+                refused: false,
+                value: Some(1),
+                ..base("backend notification clears a harmless hold")
+            },
+            Case {
+                read_failure_after: Some((3, Errno::EIO)),
+                outcomes: vec![stopped(libc::SIGCHLD, 0)],
+                ..base("unreadable state at the ending fails closed")
+            },
+        ];
+
+        for case in cases {
+            // A live thread, so an unreadable state isn't read as a thread
+            // that's gone.
+            let (mut guest, kernel) = WaitGuest::live(case.own);
+            guest.config.sequentialize_threads = true;
+            guest.config.backend.kernel_signal_targets_are_predictable = false;
+            guest.config.panic_on_unsupported_syscalls = !case.permissive;
+            guest.config.exit_on_unsupported_syscall = true;
+            guest.config.shutdown_on_unsupported_syscall = false;
+            guest.thread.dettid = DetTid::from_raw(guest.tid.as_raw());
+            guest.thread.detpid = Some(DetPid::from_raw(guest.pid.as_raw()));
+            guest.proof_script = Some(Arc::new(Mutex::new(ProofScript::default())));
+            let _proc = scripted_proc(&kernel);
+            {
+                let mut kernel = kernel.lock().unwrap();
+                kernel.pending = case.pending;
+                kernel.shared = case.pending & chld;
+                kernel.caught = case.caught;
+                kernel.reports_held = case.reports_held;
+                kernel.backend_own = case.backend_own;
+                kernel.read_failure_after = case.read_failure_after;
+                kernel.ppoll_outcomes = case.outcomes.into();
+            }
+            let (reader, _writer) = nix::unistd::pipe2(nix::fcntl::OFlag::O_NONBLOCK).unwrap();
+            let fd = reader.as_raw_fd();
+            guest
+                .thread
+                .add_fd(fd, nix::fcntl::OFlag::O_RDONLY, FdType::Pipe, None)
+                .unwrap();
+            guest
+                .thread
+                .with_detfd(fd, |entry| entry.set_physically_nonblocking())
+                .unwrap();
+            let mut operands = [libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            }];
+            let zero_timeout = reverie::syscalls::Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let tool = Detcore {
+                detpid: guest.thread.detpid.unwrap(),
+                cfg: guest.config.clone(),
+                record_or_replay: crate::record_or_replay::NoopTool,
+            };
+            let result = tool
+                .masked_ppoll_probe_for_test(
+                    &mut guest,
+                    syscalls::Ppoll::new()
+                        .with_fds(AddrMut::from_raw(operands.as_mut_ptr() as usize))
+                        .with_nfds(1)
+                        .with_timeout(AddrMut::from_raw(&zero_timeout as *const _ as usize))
+                        .with_sigmask(Addr::from_raw(&case.temporary as *const _ as usize))
+                        .with_sigsetsize(KERNEL_SIGSET_SIZE),
+                    &case.temporary as *const _ as usize,
+                    case.deadline,
+                )
+                .await;
+            if case.refused {
+                assert!(
+                    matches!(&result, Err(Error::Tool(_))),
+                    "{}: expected a named refusal, got {result:?}",
+                    case.name
+                );
+            } else if let Some(errno) = case.errno {
+                assert!(
+                    matches!(&result, Err(Error::Errno(actual)) if *actual == errno),
+                    "{}: expected {errno:?}, got {result:?}",
+                    case.name
+                );
+            } else {
+                assert_eq!(result.unwrap(), case.value.unwrap(), "{}", case.name);
+            }
+        }
     }
 
     /// A hold an injection outside the wait left in the slot is adopted, so a
