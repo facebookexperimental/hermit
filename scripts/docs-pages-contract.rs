@@ -1,16 +1,20 @@
 #!/usr/bin/env -S rust-script --force
-/*
- * Copyright (c) Meta Platforms, Inc. and affiliates.
- * All rights reserved.
- *
- * This source code is licensed under the BSD-style license found in the
- * LICENSE file in the root directory of this source tree.
- */
+//! Copyright (c) Meta Platforms, Inc. and affiliates.
+//! All rights reserved.
+//!
+//! This source code is licensed under the BSD-style license found in the
+//! LICENSE file in the root directory of this source tree.
+//!
 //! Guard the GitHub Pages compatibility-site publication contract.
 //!
 //! This checker owns orchestration facts. The Python publisher owns registry,
 //! archive, tree, and append-only-history semantics and is exercised as a
 //! black box here; those rules must not be reimplemented in this file.
+//!
+//! ```cargo
+//! [dependencies]
+//! serde_yaml = "0.9"
+//! ```
 
 #[path = "lib/rust_script_prelude.rs"]
 mod rust_script_prelude;
@@ -288,6 +292,131 @@ fn require_phase_timing(errors: &mut Vec<String>, workflow: &str) {
     }
 }
 
+/// The schedule must never ask for a self-hosted runner. On 2026-12-27 no
+/// registered runner carried `docs-rebuild`, so each scheduled run sat
+/// pending with no jobs and held the `hermit-docs-pages` concurrency group
+/// against the nightly's registry dispatch.
+///
+/// The workflow is parsed and each fact stays bound to its owner: job to
+/// runner, timeout and condition, and step to its whole condition and
+/// working directory, plus the rebuild input's default. Counting lines
+/// wasn't enough, because a folded condition's context, a condition moved
+/// to another step, swapped runners and a quoted extra job all kept the
+/// same lines. The hour bounds execution only; GitHub-hosted queueing
+/// isn't ours to bound.
+const EXPECTED_JOBS: &str = r#"input rebuild_compatibility default=false
+job build runs-on=${{ (inputs.rebuild_compatibility) && fromJSON('["self-hosted", "gate", "docs-rebuild"]') || 'ubuntu-latest' }} timeout=${{ inputs.rebuild_compatibility && 480 || 60 }} if=(github.repository == 'facebookexperimental/hermit' || github.repository == 'rrnewton/hermit') && (github.event_name == 'schedule' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (github.event_name != 'schedule' || vars.COMPATIBILITY_NIGHTLY_ENABLED == 'true')
+step 0 Guard — refuse untrusted actor on self-hosted runner if=${{ inputs.rebuild_compatibility }} working-directory=-
+step 1 Keep a self-hosted run off the host's shared state if=runner.environment == 'self-hosted' working-directory=-
+step 2 actions/checkout@v4 if=- working-directory=-
+step 3 Guard — verify commit authors before running code if=${{ inputs.rebuild_compatibility }} working-directory=-
+step 4 Save the dispatched builder pin if=inputs.rebuild_compatibility working-directory=-
+step 5 Check out the reviewed Hermit source pin if=inputs.rebuild_compatibility working-directory=-
+step 6 Initialize dagrun submodule if=- working-directory=-
+step 7 Initialize the Reverie submodule if=- working-directory=-
+step 8 Check nightly source access and pins if=inputs.rebuild_compatibility working-directory=-
+step 9 Check out reviewed website builder if=inputs.rebuild_compatibility working-directory=-
+step 10 Capture current canonical validation history if=inputs.rebuild_compatibility working-directory=-
+step 11 Dependencies if=runner.environment == 'github-hosted' working-directory=-
+step 12 Restore the published cell ledger from an earlier run if=inputs.rebuild_compatibility working-directory=-
+step 13 Prepare only the builder's public source dependencies if=inputs.rebuild_compatibility working-directory=-
+step 14 Restore the website builder's Rust build outputs if=runner.environment == 'github-hosted' && (inputs.rebuild_compatibility) working-directory=-
+step 15 Install rust-script if=inputs.rebuild_compatibility working-directory=-
+step 16 Add swap for the compatibility rebuild if=runner.environment == 'github-hosted' && (inputs.rebuild_compatibility) working-directory=-
+step 17 Rebuild from the current published cell ledger if=inputs.rebuild_compatibility working-directory=-
+step 18 Prepare the published cell ledger for the next run if=always() && (inputs.rebuild_compatibility) && steps.website-ledger-cache.outputs.cache-hit != 'true' working-directory=-
+step 19 Save the published cell ledger for the next run if=always() && steps.website-ledger-keep.outputs.ready == 'true' working-directory=-
+step 20 Save the website builder's Rust build outputs if=runner.environment == 'github-hosted' && (inputs.rebuild_compatibility) && steps.website-rebuild.outcome == 'success' && steps.website-rust-cache.outputs.cache-hit != 'true' working-directory=-
+step 21 Record swap use by the compatibility rebuild if=always() && (inputs.rebuild_compatibility) working-directory=-
+step 22 Build documentation if=- working-directory=${{ (inputs.rebuild_compatibility) && '_pin_source' || '.' }}
+step 23 Build documentation without the lint gate if=steps.rustdoc.outcome == 'failure' working-directory=${{ (inputs.rebuild_compatibility) && '_pin_source' || '.' }}
+step 24 Add Hermetic Infra landing page if=- working-directory=-
+step 25 Add reviewed compatibility website if=github.event_name == 'schedule' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch) working-directory=-
+step 26 Upload the built site for the consistency check and deploy if=github.event_name == 'schedule' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch) working-directory=-
+step 27 Upload the site tools for the consistency and deploy jobs if=- working-directory=-
+step 28 Upload the deployment receipt for the deploy job if=always() && (inputs.rebuild_compatibility) working-directory=-
+step 29 Retain exact website source and deployment receipt if=always() && (inputs.rebuild_compatibility) working-directory=-
+step 30 Remove the self-hosted run's scratch directory if=always() && runner.environment == 'self-hosted' && env.COMPATIBILITY_SCRATCH_PARENT != '' working-directory=-
+job site-data-consistency runs-on=ubuntu-latest timeout=10 if=-
+step 0 actions/download-artifact@v4 if=- working-directory=-
+step 1 actions/download-artifact@v4 if=- working-directory=-
+step 2 build.json vs summary consistency if=- working-directory=-
+job deploy runs-on=ubuntu-latest timeout=30 if=(github.repository == 'facebookexperimental/hermit' || github.repository == 'rrnewton/hermit') && (github.event_name == 'schedule' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+step 0 Refuse to deploy where Pages cannot serve it if=- working-directory=-
+step 1 actions/download-artifact@v4 if=- working-directory=-
+step 2 actions/download-artifact@v4 if=- working-directory=-
+step 3 Deploy to GitHub Pages if=- working-directory=-
+step 4 actions/download-artifact@v4 if=inputs.rebuild_compatibility working-directory=-
+step 5 Verify the rebuilt website at ordinary public URLs if=inputs.rebuild_compatibility working-directory=-
+step 6 Retain the verified deployment receipt if=always() && (inputs.rebuild_compatibility) working-directory=-
+step 7 Fail on the documentation lint after deployment if=needs.build.outputs.rustdoc_outcome == 'failure' working-directory=-"#;
+
+fn yaml_text(value: Option<&serde_yaml::Value>) -> String {
+    match value {
+        None | Some(serde_yaml::Value::Null) => "-".into(),
+        Some(serde_yaml::Value::String(text)) => text.clone(),
+        Some(serde_yaml::Value::Bool(flag)) => flag.to_string(),
+        Some(serde_yaml::Value::Number(number)) => number.to_string(),
+        Some(serde_yaml::Value::Sequence(items)) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(|item| yaml_text(Some(item)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Some(other) => format!("{other:?}"),
+    }
+}
+
+fn require_registry_only_schedule(errors: &mut Vec<String>, workflow: &str) {
+    let parsed: serde_yaml::Value = match serde_yaml::from_str(workflow) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            errors.push(format!("workflow must parse as YAML: {error}"));
+            return;
+        }
+    };
+    let mut lines = vec![format!(
+        "input rebuild_compatibility default={}",
+        yaml_text(
+            parsed["on"]["workflow_dispatch"]["inputs"]["rebuild_compatibility"].get("default")
+        )
+    )];
+    let Some(jobs) = parsed["jobs"].as_mapping() else {
+        errors.push("workflow must declare jobs".into());
+        return;
+    };
+    for (name, job) in jobs {
+        lines.push(format!(
+            "job {} runs-on={} timeout={} if={}",
+            yaml_text(Some(name)),
+            yaml_text(job.get("runs-on")),
+            yaml_text(job.get("timeout-minutes")),
+            yaml_text(job.get("if"))
+        ));
+        for (index, step) in job["steps"]
+            .as_sequence()
+            .map_or(&[][..], |s| s)
+            .iter()
+            .enumerate()
+        {
+            lines.push(format!(
+                "step {index} {} if={} working-directory={}",
+                yaml_text(step.get("name").or_else(|| step.get("uses"))),
+                yaml_text(step.get("if")),
+                yaml_text(step.get("working-directory"))
+            ));
+        }
+    }
+    let actual = lines.join("\n");
+    if actual != EXPECTED_JOBS {
+        errors.push(format!(
+            "schedule must not rebuild the compatibility site: jobs differ from the pinned map:\n{actual}"
+        ));
+    }
+}
+
 fn validate_contract(workflow: &str, landing: &str) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
     match (
@@ -354,6 +483,7 @@ fn validate_contract(workflow: &str, landing: &str) -> Result<(), Vec<String>> {
         (Err(error), _) | (_, Err(error)) => errors.push(error),
     }
     require_phase_timing(&mut errors, workflow);
+    require_registry_only_schedule(&mut errors, workflow);
     let step = match named_step(workflow, PUBLICATION_STEP) {
         Ok(step) => step,
         Err(error) => return Err(vec![error]),
@@ -1414,5 +1544,34 @@ with tempfile.TemporaryDirectory(prefix="docs-pages-black-box-", dir="/tmp") as 
         let landing = "<a\n href=\"compatibility/latest/\"\n title=\"Compatibility results\" >See current results</a>";
         validate_contract(&workflow, landing)
             .expect("scorecard copy and presentation must not affect the alias contract");
+    }
+    #[test]
+    fn schedule_cannot_sit_pending_on_a_missing_runner() {
+        let (workflow, landing) = actual();
+        let step = "      id: website-rebuild\n      if: inputs.rebuild_compatibility\n";
+        for changed in [
+            // The incident, same line and negated spellings alike.
+            workflow.replacen("(inputs.rebuild_compatibility) && fromJSON", "(github.event_name == 'schedule' || inputs.rebuild_compatibility) && fromJSON", 1),
+            workflow.replacen("(inputs.rebuild_compatibility) && fromJSON", "(github.event_name != 'workflow_dispatch' || inputs.rebuild_compatibility) && fromJSON", 1),
+            // Folded, schedule-only, deleted and always() rebuild conditions.
+            workflow.replacen(step, "      id: website-rebuild\n      if: >-\n        github.event_name == 'schedule' ||\n        inputs.rebuild_compatibility\n", 1),
+            workflow.replacen(step, "      id: website-rebuild\n      if: github.event_name == 'schedule'\n", 1),
+            workflow.replacen(step, "      id: website-rebuild\n", 1),
+            workflow.replacen(step, "      id: website-rebuild\n      if: always()\n", 1),
+            // The other jobs can't move onto a self-hosted runner either.
+            workflow.replacen("    runs-on: ubuntu-latest\n    timeout-minutes: 30", "    runs-on: [self-hosted, gate, docs-deploy]\n    timeout-minutes: 30", 1),
+            workflow.replacen("timeout-minutes: ${{ inputs.rebuild_compatibility && 480 || 60 }}", "timeout-minutes: 480", 1),
+            // A folded condition's context, which line counting missed.
+            workflow.replacen("        runner.environment == 'github-hosted' &&\n        (inputs.rebuild_compatibility)\n      uses: actions/cache/restore@v4\n", "        github.event_name == 'schedule' ||\n        (inputs.rebuild_compatibility)\n      uses: actions/cache/restore@v4\n", 1),
+            // The same condition line, moved to another step.
+            workflow.replacen(step, "      id: website-rebuild\n", 1).replacen("    - name: Initialize dagrun submodule\n", "    - name: Initialize dagrun submodule\n      if: inputs.rebuild_compatibility\n", 1),
+            // Runners swapped between jobs, and a dispatch that omits the input.
+            workflow.replacen("    runs-on: ${{ (inputs.rebuild_compatibility) && fromJSON('[\"self-hosted\", \"gate\", \"docs-rebuild\"]') || 'ubuntu-latest' }}\n", "    runs-on: PLACEHOLDER\n", 1).replacen("    runs-on: ubuntu-latest\n    timeout-minutes: 30\n", "    runs-on: ${{ (inputs.rebuild_compatibility) && fromJSON('[\"self-hosted\", \"gate\", \"docs-rebuild\"]') || 'ubuntu-latest' }}\n    timeout-minutes: 30\n", 1).replacen("    runs-on: PLACEHOLDER\n", "    runs-on: ubuntu-latest\n", 1),
+            workflow.replacen("        type: boolean\n        default: false\n", "        type: boolean\n        default: true\n", 1),
+            format!("{workflow}\n  extra:\n    'runs-on': [self-hosted, gate]\n    steps:\n      - run: echo hi\n"),
+        ] {
+            assert_ne!(changed, workflow, "mutation did not apply");
+            assert_rejected(&changed, &landing, "schedule must not rebuild");
+        }
     }
 }
