@@ -106,7 +106,7 @@ pub(crate) const WALL_CEILING_EXCEPTIONS: &[(&str, &str)] = &[
     ),
     (
         "e2e.manifest_chaos_c",
-        "the cell retry window (scripts/validate.rs require_manifest_selection_headroom: two attempts of the largest resolved cell wall at CPU 1.25x/wall 1.5x plus grace) exceeds 600 s since cell walls derive as max(declared, min(8x CPU, 600))",
+        "the cell retry window (scripts/validate.rs require_manifest_selection_headroom: two attempts of the largest resolved cell wall at CPU 1.25x/wall 1.5x plus grace) needs 1413 s since chaos-c/lock-granularity chaos/ptrace carries a measured 46 CPU-second budget (CHAOS_2026_12_23_TIMEOUT_CALIBRATIONS): at the representative multipliers its wall resolves to 696 s and 2 x (696 + 10) = 1412, so the wall is 1450, the same bucket e2e.manifest_c_programs carries, although that node's recorded reason here is its 707-second passing wall rather than the retry window its wall also happens to satisfy. Its _on_host twin copies the wall and has no entry of its own, since UNMEASURED_FAMILIES covers the hosted twins. The 720 s it held before could not fit even the 756 s the same arithmetic asks for at 1x, and the cell caps themselves don't move. Its CPU bound rises from 90 to 190 with it, because a wall may be at most eight times the CPU bound and two legitimate attempts of the chaos cell alone can spend 92 CPU seconds before the node's other cells run; the node measured 15.0 CPU seconds in the 2026-12-27 post-land validation, so the cell caps stay the binding limits.",
     ),
     (
         "e2e.manifest_compat",
@@ -130,11 +130,11 @@ pub(crate) const WALL_CEILING_EXCEPTIONS: &[(&str, &str)] = &[
     ),
     (
         "e2e.manifest_determinism_stress_c",
-        "the cell retry window (scripts/validate.rs require_manifest_selection_headroom: two attempts of the largest resolved cell wall at CPU 1.25x/wall 1.5x plus grace) exceeds 600 s since cell walls derive as max(declared, min(8x CPU, 600))",
+        "the cell retry window (scripts/validate.rs require_manifest_selection_headroom: two attempts of the largest resolved cell wall at CPU 1.25x/wall 1.5x plus grace) needs 1413 s since determinism-stress-c/thread-contention chaos/ptrace carries a measured 46 CPU-second budget (CHAOS_CONTENTION_2026_12_23_TIMEOUT_CALIBRATIONS, the table kept apart because its spike sample puts it below its required bound): at the representative multipliers its wall resolves to 696 s and 2 x (696 + 10) = 1412, so the wall is 1450, the same bucket e2e.manifest_c_programs carries, although that node's recorded reason here is its 707-second passing wall rather than the retry window its wall also happens to satisfy. Its _on_host twin copies the wall and has no entry of its own, since UNMEASURED_FAMILIES covers the hosted twins. The 720 s it held before could not fit even the 756 s the same arithmetic asks for at 1x, and the cell caps themselves don't move.",
     ),
     (
         "e2e.manifest_determinism_stress",
-        "the cell retry window (scripts/validate.rs require_manifest_selection_headroom: two attempts of the largest resolved cell wall at CPU 1.25x/wall 1.5x plus grace) exceeds 600 s since cell walls derive as max(declared, min(8x CPU, 600))",
+        "the cell retry window (scripts/validate.rs require_manifest_selection_headroom: two attempts of the largest resolved cell wall at CPU 1.25x/wall 1.5x plus grace) needs 1413 s since determinism-stress/thread-interleaving chaos/ptrace carries a measured 46 CPU-second budget (CHAOS_2026_12_23_TIMEOUT_CALIBRATIONS): at the representative multipliers its wall resolves to 696 s and 2 x (696 + 10) = 1412, so the wall is 1450, the same bucket e2e.manifest_c_programs carries, although that node's recorded reason here is its 707-second passing wall rather than the retry window its wall also happens to satisfy. Its _on_host twin copies the wall and has no entry of its own, since UNMEASURED_FAMILIES covers the hosted twins. The 720 s it held before could not fit even the 756 s the same arithmetic asks for at 1x, and the cell caps themselves don't move.",
     ),
     (
         "e2e.manifest_shared_futex_c",

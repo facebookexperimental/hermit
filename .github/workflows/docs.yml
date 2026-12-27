@@ -21,7 +21,8 @@ on:
   # used to rebuild the compatibility site itself on a self-hosted
   # docs-rebuild runner that no longer exists, so each scheduled run sat
   # pending with no jobs and held the hermit-docs-pages concurrency group
-  # against the nightly's registry dispatch. The devbig449 nightly builds
+  # against the nightly's registry dispatch. A nightly on the host recorded
+  # in docs/TESTING_ENVIRONMENTS.md under "Named measurement hosts" builds
   # the site now (about 80 GB peak, over two hours) and dispatches this
   # workflow with a registry asset; the site depends on that nightly, and
   # this schedule no longer pretends otherwise.

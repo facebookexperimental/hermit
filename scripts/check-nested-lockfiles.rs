@@ -477,6 +477,23 @@ mod tests {
             "#!/usr/bin/env -S rust-script --force\nfn main() {}\n",
         )
         .expect("write tracked rust-script fixture");
+        // The producer also prepares the submodule rust-scripts named in
+        // ci/rust-script-submodule-entrypoints.txt, beside this checkout's own
+        // tracked entrypoints. The fixture names its own small one rather than
+        // copying the real list, whose entrypoint the fixture doesn't hold and
+        // the producer rightly refuses by name.
+        fs::create_dir_all(root.join("reverie/scripts")).expect("create submodule fixture");
+        fs::write(
+            root.join("reverie/scripts/fixture.rs"),
+            "#!/usr/bin/env -S rust-script --force\nfn main() {}\n",
+        )
+        .expect("write submodule rust-script fixture");
+        fs::write(
+            root.join("ci/rust-script-submodule-entrypoints.txt"),
+            "# Fixture submodule entrypoints, as the producer reads them.\n\
+             reverie/scripts/fixture.rs\n",
+        )
+        .expect("write submodule entrypoints fixture");
 
         write_executable(
             &root.join("ci/hermetic/assert-no-network.sh"),
@@ -580,7 +597,10 @@ case $command_name in
         ;;
     metadata)
         printf 'generated-metadata\n' >>"${FIXTURE_JOURNAL:?}"
-        printf '{"packages":[{}]}\n'
+        for package_manifest in "${manifest%/*}"/*/Cargo.toml; do
+            jq -n --arg manifest "$package_manifest" \
+                '{manifest_path: $manifest, targets: [{kind: ["bin"], name: "fixture"}]}'
+        done | jq -s '{packages: .}'
         ;;
     generate-lockfile)
         [[ $manifest == */hermit-rust-script-packages.*/Cargo.toml ]]
@@ -754,8 +774,8 @@ case $command_name in
     metadata)
         for package_manifest in "${manifest%/*}"/*/Cargo.toml; do
             jq -n --arg manifest "$package_manifest" \
-                '{packages: [{manifest_path: $manifest, targets: [{kind: ["bin"], name: "fixture"}]}]}'
-        done
+                '{manifest_path: $manifest, targets: [{kind: ["bin"], name: "fixture"}]}'
+        done | jq -s '{packages: .}'
         ;;
     clippy|build) exit 0 ;;
     test)
@@ -840,8 +860,8 @@ case $command_name in
     metadata)
         for package_manifest in "${manifest%/*}"/*/Cargo.toml; do
             jq -n --arg manifest "$package_manifest" \
-                '{packages: [{manifest_path: $manifest, targets: [{kind: ["bin"], name: "fixture"}]}]}'
-        done
+                '{manifest_path: $manifest, targets: [{kind: ["bin"], name: "fixture"}]}'
+        done | jq -s '{packages: .}'
         ;;
     clippy)
         [[ -n $manifest ]] || exit 0

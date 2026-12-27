@@ -147,10 +147,10 @@ check-skill-discovery: ## Verify Claude and stock Codex discover the same produc
 	./scripts/check-skill-discovery.rs
 
 unsafe-census: verify-submodules ## Hold unsafe code to scripts/unsafe-baseline.txt, as CI's check.unsafe_census does
-	./reverie/scripts/unsafe-census.rs --root . --landing-var HERMIT_LANDING_BRANCH check --base auto
-	./reverie/scripts/unsafe-census.rs --root . compare-cargo-metadata
+	./reverie/scripts/unsafe-census.rs --root . --exclude-dir ignored --landing-var HERMIT_LANDING_BRANCH check --base auto
+	./reverie/scripts/unsafe-census.rs --root . --exclude-dir ignored compare-cargo-metadata
 	cargo fetch --locked
-	./reverie/scripts/unsafe-census.rs --root . compare-dep-info --skip-workspace 'liteinst-runtime-build=its build script builds and qualifies the LiteInst runtime in a nested cargo build (it needs HERMIT_LITEINST_STAGE and HERMIT_LITEINST_REVERIE_PIN and writes the staged runtime), which scripts/stage-liteinst-runtime.sh does for validation'
+	./reverie/scripts/unsafe-census.rs --root . --exclude-dir ignored compare-dep-info --skip-workspace 'liteinst-runtime-build=its build script builds and qualifies the LiteInst runtime in a nested build of its own (it needs HERMIT_LITEINST_STAGE and HERMIT_LITEINST_REVERIE_PIN and writes the staged runtime), which scripts/stage-liteinst-runtime.sh does for validation'
 
 # `make lint` mirrors the lint portion of canonical local validation, so a
 # developer can reproduce every lint failure locally before pushing. Cheap checks run first for
