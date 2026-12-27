@@ -412,8 +412,10 @@ Additional backend-wide limits:
   ptrace-only cross-product. It exercises getrandom in its observation guest,
   but provides no SaBRe flag-matrix coverage; adding a bounded SaBRe slice is a
   separate qualification batch.
-- SaBRe supports deterministic `run` and the narrow SaBRe `strace` command;
-  record/replay and chaos scheduling are unsupported.
+- SaBRe supports deterministic `run`, and that's the whole of its scope:
+  the scope check admits exactly `run`, so record/replay and chaos
+  scheduling are unsupported. Tracing a guest without determinizing it is
+  `hermit run --strace-only`, which isn't a SaBRe command.
 - `race.sh` is excluded. SaBRe does not serialize arbitrary guest instructions
   between callbacks, so a callback-only result would not prove schedule parity.
 - CPUID and RDTSCP are not fully intercepted. The clock-determinism cell remains

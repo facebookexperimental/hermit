@@ -4330,12 +4330,11 @@ mod tests {
 
     /// The scope PREDICATE and the scope MESSAGE must name the same set.
     ///
-    /// They drifted apart: the predicate admitted `Strace | Run` while the text
-    /// said "only ... strace", so a working path was documented as unsupported.
-    /// Both directions are asserted, because either half alone is satisfiable by
-    /// a wrong fix -- narrowing the predicate to strace would pass a
-    /// message-only test, and leaving the message alone would pass a
-    /// predicate-only test.
+    /// They drifted apart once, when the predicate admitted more than the text
+    /// named, so a working path was documented as unsupported. Both directions
+    /// are asserted, because either half alone is satisfiable by a wrong fix:
+    /// narrowing the predicate would pass a message-only test, and leaving the
+    /// message alone would pass a predicate-only test.
     #[test]
     fn sabre_scope_admits_exactly_run() {
         let args = application_args(
@@ -4373,7 +4372,7 @@ mod tests {
             .expect("shared log-diff does not launch a physical backend");
 
         // NEGATIVE: unsupported guest commands must still refuse; the guard
-        // cannot admit everything and pass only the run/strace positives.
+        // cannot admit everything and pass only the run positive.
         for command in [
             vec![
                 "hermit",

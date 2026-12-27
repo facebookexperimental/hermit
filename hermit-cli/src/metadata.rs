@@ -48,7 +48,7 @@ impl RecordVersion {
         // 0x1a1 one, was made under the vfork child priority that
         // 0x1aa replaces, so it would replay with another schedule.
         // It was also made by a scheduler whose grants could arm a
-        // call from a mask its turn could not read, which 0x1ab
+        // call from a mask its turn could not read, which 0x1b0
         // replaces; the window stays closed.
         self == other
     }
@@ -1075,9 +1075,8 @@ impl RecordVersion {
 // guest's advertised capability sets are unchanged: no capability is
 // withheld in any profile this change defines.
 // 0x1af -> 0x1b0 (0x1ab on its own base, a placeholder there;
-// renumbered over 0x1ab to 0x1af at integration, leaving 0x1b2
-// through 0x1b9 for the chains still to join below the reserved
-// 0x1ba): a background call whose sleeping
+// renumbered to 0x1b0 at integration, below the reserved 0x1ba): a
+// background call whose sleeping
 // mask its turn could not read (a masked pselect6, ppoll or
 // epoll_pwait under record and replay) is no longer armed for a
 // scheduler signal from the thread's own mask at its grant; it

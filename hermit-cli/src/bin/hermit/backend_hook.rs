@@ -220,7 +220,7 @@ pub trait BackendAdapter {
     }
 
     /// Static admission over parsed flags only, for run/verify admission
-    /// only (record, strace and offline comparison never call it). Called after the stale
+    /// only (record and offline comparison never call it). Called after the stale
     /// engagement-record clear and before any runtime probe, program
     /// resolution or stdin reservation. Must be a pure function of the
     /// view: no runtime probing, no resource creation.

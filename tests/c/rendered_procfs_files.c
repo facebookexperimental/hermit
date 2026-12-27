@@ -2592,8 +2592,11 @@ int main(int argc, char** argv) {
   print_contents("/proc/sys/kernel/pty/nr");
   print_contents("/proc/stat");
   print_contents("/proc/cpuinfo");
-  /* The start of /proc/stat, whose first read takes its snapshot, in the
-   * same second as the read above; the rest is read after exec. */
+  /* The start of /proc/stat, whose first read takes its snapshot; the rest
+   * is read after exec and a sleep. It need not fall in the same virtual
+   * second as the read above, since a cpuinfo read between them can cross
+   * one, so the test checks that the parts render one instant rather than
+   * that they match the earlier read. */
   int stat_fd = open("/proc/stat", O_RDONLY);
   char stat_head[STAT_HEAD + 1] = {0};
   if (stat_fd < 0 || read(stat_fd, stat_head, STAT_HEAD) != STAT_HEAD ||

@@ -14461,6 +14461,100 @@ fn check_forged_cpuinfo_placeholder(backend: &str) {
     );
 }
 
+/// `/proc/stat` as Detcore renders it for the epoch the rendered-procfs
+/// tests pin (2026-01-01, less the default 120 s uptime offset), at the
+/// instant `ticks` names: one CPU, which spent the whole uptime in its
+/// first column, a count per interrupt number below 16, and the ten
+/// softirqs, every other count 0.
+fn proc_stat_rendering(ticks: u64) -> String {
+    format!(
+        "cpu  {ticks} 0 0 0 0 0 0 0 0 0\ncpu0 {ticks} 0 0 0 0 0 0 0 0 0\nintr 0{}\nctxt 0\n\
+         btime 1767225480\nprocesses 0\nprocs_running 0\nprocs_blocked 0\nsoftirq 0{}",
+        " 0".repeat(16),
+        " 0".repeat(10),
+    )
+}
+
+/// The ticks a continued `/proc/stat` read renders, or why it isn't one
+/// snapshot. The read's aggregate line must be at or past `earlier`, an
+/// earlier read's ticks, and a whole number of seconds, and the whole
+/// rendering must match that one instant. The last part is what catches a
+/// torn snapshot: a snapshot retaken after the guest's sleep would keep
+/// the head the first read returned and put cpu0 at least 100 ticks past
+/// it, so it can't render any single instant.
+fn proc_stat_snapshot(stat: &str, earlier: u64) -> Result<u64, String> {
+    let ticks = stat
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("cpu  "))
+        .and_then(|line| line.strip_suffix(" 0 0 0 0 0 0 0 0 0"))
+        .and_then(|ticks| ticks.parse::<u64>().ok())
+        .ok_or_else(|| format!("no aggregate CPU line: {stat}"))?;
+    if ticks < earlier {
+        return Err(format!(
+            "the continued read renders {ticks}, before the earlier read's {earlier}: {stat}"
+        ));
+    }
+    if ticks % 100 != 0 {
+        return Err(format!(
+            "the continued read renders {ticks}, which isn't a whole number of seconds: {stat}"
+        ));
+    }
+    if stat != proc_stat_rendering(ticks) {
+        return Err(format!(
+            "the continued read doesn't render one instant, so its snapshot is torn: {stat}"
+        ));
+    }
+    Ok(ticks)
+}
+
+/// The `/proc/stat` snapshot check refuses the torn case it exists for,
+/// not only accepts the whole one. The torn text is built the way a
+/// retaken snapshot would produce it: the guest reads 8 bytes
+/// (`STAT_HEAD`), sleeps a second, and reads the rest, so a snapshot
+/// retaken at the second read splices the head of one instant onto the
+/// rest of an instant at least 100 ticks later.
+#[test]
+fn a_torn_proc_stat_snapshot_is_refused() {
+    let earlier = 12_100;
+    let continued = 12_200;
+    assert_eq!(
+        proc_stat_snapshot(&proc_stat_rendering(continued), earlier),
+        Ok(continued),
+        "one instant, a second past the earlier read"
+    );
+    assert_eq!(
+        proc_stat_snapshot(&proc_stat_rendering(earlier), earlier),
+        Ok(earlier),
+        "the same instant as the earlier read is still one snapshot"
+    );
+    let torn = format!(
+        "{}{}",
+        &proc_stat_rendering(continued)[..8],
+        &proc_stat_rendering(continued + 100)[8..]
+    );
+    let finding = proc_stat_snapshot(&torn, earlier)
+        .expect_err("a snapshot retaken after the sleep must not pass");
+    assert!(finding.contains("doesn't render one instant"), "{finding}");
+    // The other ways a continued read can go wrong are refused by name
+    // too, so the check can't pass by only comparing renderings.
+    for (stat, named) in [
+        (
+            proc_stat_rendering(earlier - 100),
+            "before the earlier read's",
+        ),
+        (
+            proc_stat_rendering(continued + 1),
+            "isn't a whole number of seconds",
+        ),
+        ("cpu0 12200 0\n".to_owned(), "no aggregate CPU line"),
+    ] {
+        let finding =
+            proc_stat_snapshot(&stat, earlier).expect_err("a wrong continued read must not pass");
+        assert!(finding.contains(named), "{finding} doesn't name {named:?}");
+    }
+}
+
 /// The backends of `among` that `test` runs on here (`procfs_backends_among`),
 /// each verified, its output compared with ptrace's, and ptrace's output
 /// checked line by line. ptrace runs first: as one of the backends checked,
@@ -14641,16 +14735,7 @@ fn detcore_renders_its_procfs_files_on(test: &str, among: &[&str]) -> Vec<&'stat
         .and_then(|ticks| ticks.parse::<u64>().ok())
         .unwrap_or_else(|| panic!("no aggregate CPU line: {stat}"));
     assert!(user > 0 && user % 100 == 0, "{stat}");
-    // The epoch less the default uptime offset (120 s).
-    let rendering = |ticks: u64| {
-        format!(
-            "cpu  {ticks} 0 0 0 0 0 0 0 0 0\ncpu0 {ticks} 0 0 0 0 0 0 0 0 0\nintr 0{}\nctxt 0\n\
-             btime 1767225480\nprocesses 0\nprocs_running 0\nprocs_blocked 0\nsoftirq 0{}",
-            " 0".repeat(16),
-            " 0".repeat(10),
-        )
-    };
-    assert_eq!(stat, rendering(user), "{first}");
+    assert_eq!(stat, proc_stat_rendering(user), "{first}");
     // /proc/cpuinfo describes the virtual CPU whose table answers the guest's
     // CPUID instruction, one of it, never the host's: the same bytes on every
     // backend (below), from no kernel file. (The guest prints its final
@@ -14701,18 +14786,9 @@ fn detcore_renders_its_procfs_files_on(test: &str, among: &[&str]) -> Vec<&'stat
         line(16, "stat after exec: ")
     )
     .replace("\\n", "\n");
-    let continued = stat_execed
-        .lines()
-        .next()
-        .and_then(|line| line.strip_prefix("cpu  "))
-        .and_then(|line| line.strip_suffix(" 0 0 0 0 0 0 0 0 0"))
-        .and_then(|ticks| ticks.parse::<u64>().ok())
-        .unwrap_or_else(|| panic!("no aggregate CPU line: {stat_execed}"));
-    assert!(
-        continued >= user && continued % 100 == 0,
-        "{continued} against {user}: {first}"
-    );
-    assert_eq!(stat_execed, rendering(continued), "{first}");
+    // `a_torn_proc_stat_snapshot_is_refused` proves this check refuses
+    // the spliced rendering a retaken snapshot would produce.
+    proc_stat_snapshot(&stat_execed, user).unwrap_or_else(|finding| panic!("{finding}\n{first}"));
     for (backend, identity) in &identities {
         assert_eq!(
             identity, first,
@@ -75873,9 +75949,77 @@ fn copy_recording(from: &Path, to: &Path) {
     }
 }
 
+/// Writes a recording that holds metadata and nothing else, at
+/// `version`, for the refusals replay makes from the metadata alone.
+/// Replay's version gate reads the metadata and refuses before it opens
+/// any stream, and the table-digest gate runs before the chroot, so a
+/// stream wouldn't change what these cases exercise; the genuine
+/// streams that stay checked in are the neutral-root ones (see the
+/// fixtures' README for the host-made recordings this replaced). It
+/// writes the required fields plus the era fields a refusal reads,
+/// the version, profile and digest among them; the optional fields a
+/// recorder also wrote, the mount table included, default here, and
+/// the neutral recordings still exercise their shapes.
+#[cfg(target_arch = "x86_64")]
+fn write_metadata_only_recording(
+    run: &UnpinnedRun,
+    id: &str,
+    version: u32,
+    cpu_table_digest: Option<String>,
+) {
+    let directory = run.data().join(id);
+    fs::create_dir_all(&directory).unwrap();
+    let metadata = serde_json::json!({
+        "exe": "/tmp/v2record/work/cpuid-v2-probe",
+        "program": "/tmp/v2record/work/cpuid-v2-probe",
+        "arg0": "/tmp/v2record/work/cpuid-v2-probe",
+        "args": [],
+        "current_dir": "/tmp/v2record/work",
+        "hostname": null,
+        "domainname": null,
+        "envs": {
+            "ASAN_OPTIONS": "detect_leaks=0",
+            "HOME": "/root",
+            "HOSTNAME": "hermetic-container.local",
+            "LOGNAME": "root",
+            "LSAN_OPTIONS": "detect_leaks=0",
+            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "USER": "root",
+        },
+        "version": version,
+        "local_networking": true,
+        "cpu_profile": "x86-64-v2",
+        "cpu_table_digest": cpu_table_digest,
+    });
+    fs::write(
+        directory.join("metadata.json"),
+        serde_json::to_string(&metadata).unwrap(),
+    )
+    .unwrap();
+    if version >= 0x1b1 {
+        // A recording of this era has an expiry log: the writer's header
+        // alone, as a run with no host-clock expiry writes it.
+        fs::write(directory.join("expiries"), "hermit-expiries 1\n").unwrap();
+    }
+}
+
+/// The psABI x86-64-v2 table's digest in the hex form a recording
+/// carries, for a metadata-only recording of the psABI era.
+#[cfg(target_arch = "x86_64")]
+fn psabi_v2_table_digest() -> String {
+    detcore::virtual_cpuid_digest(&detcore::Config {
+        cpu_profile: detcore_model::cpu_profile::CpuProfile::X86_64V2,
+        ..Default::default()
+    })
+    .iter()
+    .map(|byte| format!("{byte:02x}"))
+    .collect()
+}
+
 /// A genuine recording made at the current RECORD_VERSION replays bit
 /// for bit. The fixture under tests/fixtures/recordings is the same
-/// static leak-reporting CPUID probe as the pre-split fixture, recorded
+/// static leak-reporting CPUID probe whose legacy-table output stays
+/// checked in as text, recorded
 /// from a neutral container root at 0x1be (see its README), on the psABI
 /// x86-64-v2 table it binds by digest. Its guest prints a FIXED line
 /// for each of the seven bits that table hides and exits 1, so a replay
@@ -75908,24 +76052,23 @@ fn a_genuine_current_version_recording_replays_bit_for_bit() {
     assert_eq!(logged_profile(&stderr), Some("x86-64-v2"), "{stderr}");
 }
 
-/// A genuine 0x1aa recording is refused by its version before any guest
+/// A recording at 0x1aa is refused by its version before any guest
 /// runs, with the policy refusal's exit status, so that a replay never
-/// meets a stream whose format it does not know. The fixture under
-/// tests/fixtures/recordings is the recording this file replayed at
-/// 0x1aa (see its README). From 0x1ba a `/proc/locks` capture of
-/// several reads records the reads of a second pass, which that stream
-/// does not hold, so its replay would desynchronize. The refusal names
-/// the recording's version, which never changes; the replayer's version
-/// moves with RECORD_VERSION, so the assertion leaves it out.
+/// meets a stream whose format it does not know. From 0x1ba a
+/// `/proc/locks` capture of several reads records the reads of a second
+/// pass, which that stream does not hold, so its replay would
+/// desynchronize. The refusal names the recording's version, which
+/// never changes; the replayer's version moves with RECORD_VERSION, so
+/// the assertion leaves it out. The case holds metadata alone
+/// (`write_metadata_only_recording`): the genuine 0x1aa recording was
+/// made on a host, its mount table named that host's storage, and the
+/// gate refuses from the metadata before it opens any stream.
 #[cfg(target_arch = "x86_64")]
 #[test]
-fn a_genuine_0x1aa_recording_is_refused_by_its_version() {
-    const ID: &str = "8c7a2e4565e34dd8af7eaf087de353bc";
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/recordings")
-        .join(ID);
+fn a_recording_at_0x1aa_is_refused_by_its_version() {
+    const ID: &str = "00000000000000000000000000000426";
     let run = UnpinnedRun::new();
-    copy_recording(&fixture, &run.data().join(ID));
+    write_metadata_only_recording(&run, ID, 0x1aa, Some(psabi_v2_table_digest()));
     let (status, stdout, stderr) = run.run(&["--log=debug", "replay", "--autopilot", ID], &[]);
     assert_eq!(
         status,
@@ -76063,37 +76206,27 @@ fn a_genuine_0x1bd_recording_is_refused_by_its_version() {
     );
 }
 
-/// A genuine pre-split (0x1a0) recording of a CPUID-dependent guest
-/// is refused by its version before any guest runs. It replayed bit
-/// for bit on the legacy table while the 0x1a1 replayer kept a
-/// window open for it; 0x1aa changed the vfork child priority that
-/// every older recording was made under, and closed the window, and
-/// 0x1ab changed how a call whose sleeping mask its turn could not
-/// read is granted. The fixture under tests/fixtures/recordings was
-/// recorded by a pre-fix binary (see its README); its guest prints a
-/// LEAK line per leaked bit. Its copies edited to the current version
-/// still exercise the psABI era's digest gate: without a digest one is
-/// refused by name. A copy forced past that gate can't replay any
-/// more: its bytes decode again at 0x1bc, but replay accepts only OpenV2.
-/// The gate is also
-/// exercised on a current recording of the same guest, recorded
-/// separately
+/// A pre-split (0x1a0) recording is refused by its version before any
+/// guest runs, even though its `x86-64-v2` still migrates to the legacy
+/// table at load. Such a recording replayed bit for bit on the legacy
+/// table while the 0x1a1 replayer kept a window open for it; 0x1aa
+/// changed the vfork child priority that every older recording was made
+/// under and closed the window, and 0x1b0 changed how a call whose
+/// sleeping mask its turn could not read is granted. The case holds
+/// metadata alone (`write_metadata_only_recording`): the genuine
+/// pre-split recording was made on a host, and the gate refuses from
+/// the metadata before it opens any stream. Its guest's output on the
+/// legacy table stays checked in as text, and the digest gate is also
+/// exercised on a current recording of the same guest
 /// (`a_current_recording_of_the_cpuid_probe_replays_on_the_table_its_digest_binds`).
 #[cfg(target_arch = "x86_64")]
 #[test]
-fn a_genuine_pre_psabi_recording_is_refused_by_its_version() {
-    const ID: &str = PRE_PSABI_RECORDING;
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/recordings")
-        .join(ID);
-    let expected = fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/recordings")
-            .join(format!("{ID}-expected-stdout.txt")),
-    )
-    .unwrap();
+fn a_pre_psabi_recording_is_refused_by_its_version() {
+    const ID: &str = "00000000000000000000000000000416";
     let run = UnpinnedRun::new();
-    copy_recording(&fixture, &run.data().join(ID));
+    // No table digest, as no recorder of that era wrote one, which is
+    // also what lets the era migration at load accept it.
+    write_metadata_only_recording(&run, ID, 0x1a0, None);
     let (status, stdout, stderr) = run.run(&["--log=debug", "replay", "--autopilot", ID], &[]);
     assert_ne!(status, Some(0), "{stderr}");
     assert_eq!(
@@ -76111,44 +76244,38 @@ fn a_genuine_pre_psabi_recording_is_refused_by_its_version() {
         "{stderr}"
     );
 
-    // The same recording claiming the current, psABI-era version
-    // carries no table digest for replay to bind, so it is refused
-    // by name.
+    // The same metadata claiming the current, psABI-era version carries
+    // no table digest for replay to bind, so it is refused by name
+    // before the chroot, rather than replayed on whatever table this
+    // build presents.
     let edited = UnpinnedRun::new();
-    copy_recording(&fixture, &edited.data().join(ID));
-    let metadata_path = edited.data().join(ID).join("metadata.json");
-    let mut metadata: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
-    metadata["version"] = 0x1be.into();
-    fs::write(&metadata_path, serde_json::to_string(&metadata).unwrap()).unwrap();
-    // A current-version recording has an expiry log: the writer's header
-    // alone, as a run with no host-clock expiry writes it.
-    fs::write(
-        edited.data().join(ID).join("expiries"),
-        "hermit-expiries 1\n",
-    )
-    .unwrap();
+    write_metadata_only_recording(&edited, ID, 0x1be, None);
     let (status, stdout, stderr) = edited.run(&["--log=debug", "replay", "--autopilot", ID], &[]);
     assert_ne!(status, Some(0), "{stderr}");
-    assert_ne!(stdout, expected, "{stderr}");
+    assert_eq!(stdout, "", "no guest may run:\n{stderr}");
     assert!(stderr.contains("carries no CPUID table digest"), "{stderr}");
-
-    // The old forced-digest control, which relabeled this stream as
-    // current and replayed it on the psABI table, can't survive the
-    // schema moves since: its opens are the old Open form and replay
-    // accepts only OpenV2, with no fallback. The genuine current-version
-    // fixture pins the table by output instead.
 }
 
-/// The genuine pre-split (0x1a0) recording under tests/fixtures/recordings.
-const PRE_PSABI_RECORDING: &str = "7a1b8833fde348c785270b61161d3a17";
+/// The leak-reporting CPUID probe's output on the legacy table, under
+/// tests/fixtures/recordings. It is the genuine pre-split recording's
+/// expected stdout, kept as text when that host-made recording was
+/// retired; the fixtures' README says how it was made.
+#[cfg(target_arch = "x86_64")]
+const LEGACY_CPUID_STDOUT: &str = "cpuid-v2-probe-legacy-table-stdout.txt";
 
-/// A current recording of the guest the pre-split fixture ran, under
+/// The content-addressed snapshot of the static leak-reporting probe
+/// every checked-in recording ran, which the current recording's
+/// `exec_files/` must still hold.
+#[cfg(target_arch = "x86_64")]
+const CPUID_PROBE_SNAPSHOT: &str =
+    "4587db6d5d63cdeacfc1197006b47801529ae1b38b7cd2267359a7e617c2479c";
+
+/// A current recording of the leak-reporting CPUID probe, under
 /// tests/fixtures/recordings.
 const CURRENT_CPUID_RECORDING: &str = "abeeb234c5914010924faee9a835f99c";
 
-/// A current recording of the CPUID probe the pre-split fixture ran,
-/// recorded separately by a current build on the psABI x86-64-v2
+/// A current recording of the leak-reporting CPUID probe, recorded by
+/// a current build on the psABI x86-64-v2
 /// table (tests/fixtures/recordings/README.md says how; a
 /// RECORD_VERSION bump records it again). It replays bit for bit on
 /// the table its digest binds, and the psABI era's digest gate holds
@@ -76158,10 +76285,11 @@ const CURRENT_CPUID_RECORDING: &str = "abeeb234c5914010924faee9a835f99c";
 ///   refused, naming the digest;
 /// - a copy renamed to the legacy table is refused.
 ///
-/// The two recordings ran the same guest bytes, one on each table.
-/// Their expected outputs agree on every line the two tables answer
-/// alike and differ from the first line whose verdict the tables flip,
-/// which keeps the two fixtures consistent with each other. The table
+/// The recording ran the probe whose legacy-table output stays checked
+/// in as text, which its pinned guest snapshot proves. The two tables'
+/// outputs of those bytes agree on every line the tables answer alike
+/// and differ from the first line whose verdict they flip, which keeps
+/// the two fixtures consistent with each other. The table
 /// the replay presents is pinned by the replay's exact output: the
 /// guest runs again in replay, and on the legacy table its branches on
 /// the seven bits go the other way, so it could not reproduce this
@@ -76181,21 +76309,17 @@ fn a_current_recording_of_the_cpuid_probe_replays_on_the_table_its_digest_binds(
         recordings.join(format!("{CURRENT_CPUID_RECORDING}-expected-stdout.txt")),
     )
     .unwrap();
-    let legacy_expected =
-        fs::read_to_string(recordings.join(format!("{PRE_PSABI_RECORDING}-expected-stdout.txt")))
-            .unwrap();
-    let guest_snapshots = |id: &str| {
-        let mut names: Vec<_> = fs::read_dir(recordings.join(id).join("exec_files"))
+    let legacy_expected = fs::read_to_string(recordings.join(LEGACY_CPUID_STDOUT)).unwrap();
+    let mut guest_snapshots: Vec<_> =
+        fs::read_dir(recordings.join(CURRENT_CPUID_RECORDING).join("exec_files"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
-        names.sort();
-        names
-    };
+    guest_snapshots.sort();
     assert_eq!(
-        guest_snapshots(CURRENT_CPUID_RECORDING),
-        guest_snapshots(PRE_PSABI_RECORDING),
-        "both recordings ran the same guest bytes"
+        guest_snapshots,
+        [std::ffi::OsString::from(CPUID_PROBE_SNAPSHOT)],
+        "the current recording ran the probe the legacy output came from"
     );
     let metadata_of = |run: &UnpinnedRun| {
         run.data()
@@ -76374,15 +76498,14 @@ fn hermit_cpu_profile_in_the_environment_does_not_lift_a_documents_migration() {
     );
 }
 
-/// The checked-in recordings, the pre-split one and the current ones,
-/// are exported publicly, so no file of them may carry the recording
-/// host's environment: no home-directory paths, host names, or
-/// internal tree or domain names. Each was recorded with
-/// `--base-env=minimal` from a neutral scratch directory for exactly
-/// this property (see their README); this scan keeps a future
-/// re-record honest.
+/// The checked-in recordings are exported publicly, so no file of them
+/// may carry the recording host's environment: no home-directory
+/// paths, host names, or internal tree or domain names. Each was
+/// recorded with `--base-env=minimal` from a neutral container root
+/// for exactly this property (see their README); this scan keeps a
+/// future re-record honest.
 #[test]
-fn the_checked_in_pre_psabi_recording_carries_no_host_environment() {
+fn the_checked_in_recordings_carry_no_host_environment() {
     const FORBIDDEN: &[&[u8]] = &[
         b"/home/",
         b"devbig",
@@ -76457,15 +76580,11 @@ fn the_checked_in_pre_psabi_recording_carries_no_host_environment() {
 
     // Each recording's guest environment is exactly the synthetic
     // minimal set `--base-env=minimal` presents, key for key:
-    // anything else in `envs` came from a recording host. All
-    // checked-in recordings, the pre-split one and its re-records at
-    // 0x1aa and at the current version, were made that way.
+    // anything else in `envs` came from a recording host. Every
+    // checked-in recording was made that way, and each is required by
+    // name here, so a recording that goes missing fails instead of
+    // narrowing the scan.
     for id in [
-        PRE_PSABI_RECORDING,
-        "8c7a2e4565e34dd8af7eaf087de353bc",
-        "7f9a2f7324714fe988a7ea8102b67715",
-        "2f82140aed9746d7b9e9fe59eb6f58b9",
-        "d63cc2c14d654430880806126c1fb9bf",
         "5bbf9196adcb434f91a6a9f27e50d8a7",
         "64209a07d9d04c1985f2eaa3bdfe9ec4",
         "399b739532674821b8ca26dedb39ce89",
@@ -76502,24 +76621,6 @@ fn the_checked_in_pre_psabi_recording_carries_no_host_environment() {
 /// holds nothing else that a recording could name, so every path such a
 /// recording stores lies under it.
 const NEUTRAL_DIRECTORY: &str = "/tmp/v2record";
-
-/// The checked-in recordings that a host made before that recipe existed.
-/// They are genuine recordings of older versions, which replay refuses by
-/// version, so they cannot be made again; their mount tables name their
-/// host's storage. No other recording is exempt from [`host_storage_in`].
-/// The exception has an owner: the trunk's clean-up of its recording
-/// fixtures, whose scope includes the genuine pre-psABI recording among
-/// these, retires or replaces these and then deletes this list. The
-/// placeholder-version (0x1ab) recordings joined at integration are
-/// here for the same reason: genuine, host-made, and refused by version,
-/// so they cannot be made again either.
-const HOST_MADE_RECORDINGS: [&str; 5] = [
-    "7a1b8833fde348c785270b61161d3a17",
-    "8c7a2e4565e34dd8af7eaf087de353bc",
-    "7f9a2f7324714fe988a7ea8102b67715",
-    "2f82140aed9746d7b9e9fe59eb6f58b9",
-    "d63cc2c14d654430880806126c1fb9bf",
-];
 
 /// A field a recording stores as text: a JSON string, or the array of byte
 /// values it stores a path in, which a scan of the JSON text cannot read.
@@ -76836,8 +76937,8 @@ fn host_storage_in(metadata: &serde_json::Value) -> (usize, Vec<String>) {
     (rows.len(), findings)
 }
 
-/// A checked-in recording that is not on [`HOST_MADE_RECORDINGS`] was made
-/// from the recipe's neutral container root (see the fixtures' README), so
+/// Every checked-in recording was made from the recipe's neutral
+/// container root (see the fixtures' README), so
 /// its mount table names no host storage. The scan decodes the byte arrays
 /// the table is stored in and refuses by structure: a root outside the
 /// neutral directory, a path as a source, an option that names a subvolume,
@@ -76852,7 +76953,7 @@ fn the_checked_in_recordings_made_from_a_neutral_root_name_no_host_storage() {
     for entry in fs::read_dir(&root).unwrap() {
         let entry = entry.unwrap();
         let id = entry.file_name().to_string_lossy().into_owned();
-        if !entry.file_type().unwrap().is_dir() || HOST_MADE_RECORDINGS.contains(&id.as_str()) {
+        if !entry.file_type().unwrap().is_dir() {
             continue;
         }
         let metadata: serde_json::Value =
@@ -76861,9 +76962,6 @@ fn the_checked_in_recordings_made_from_a_neutral_root_name_no_host_storage() {
         assert!(rows > 0, "recording {id}: no mount table rows to scan");
         findings.extend(hits.into_iter().map(|hit| format!("{id}: {hit}")));
         scanned += 1;
-    }
-    for id in HOST_MADE_RECORDINGS {
-        assert!(root.join(id).is_dir(), "stale exemption: no recording {id}");
     }
     // The neutral-root recordings are required, not merely scanned if
     // present: the genuine 0x1ba, 0x1bb, 0x1bc and 0x1bd refusals and
@@ -76876,10 +76974,6 @@ fn the_checked_in_recordings_made_from_a_neutral_root_name_no_host_storage() {
         "abeeb234c5914010924faee9a835f99c",
     ] {
         assert!(root.join(id).is_dir(), "missing neutral recording {id}");
-        assert!(
-            !HOST_MADE_RECORDINGS.contains(&id),
-            "neutral recording {id} must not be exempt"
-        );
     }
     assert_eq!(scanned, 5, "exactly the five neutral recordings");
     assert!(
