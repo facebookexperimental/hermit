@@ -225,9 +225,9 @@ impl Scheduler {
             .is_some_and(|(mm, _)| self.rpc_incarnation_matches(dettid, mm))
     }
 
-    /// The shared copies a guest send to `thread`'s process chose it to take:
-    /// its claims (`guest_send_claims`) and its taker mark
-    /// (`process_signal_takers`).
+    /// The shared copies `thread` was chosen to take: a guest send's claims
+    /// (`guest_send_claims`), its taker mark (`process_signal_takers`), and
+    /// a POSIX timer copy generation chose it for (`timer_claims`).
     fn shared_copies_chosen_for(&self, thread: DetTid) -> u64 {
         self.guest_send_claims
             .get(&thread)
@@ -237,6 +237,7 @@ impl Scheduler {
                 .get(&thread)
                 .copied()
                 .unwrap_or(0)
+            | self.parked.timer_claims.get(&thread).copied().unwrap_or(0)
     }
 
     /// The shared copies a guest send chose a thread of `process` other than
@@ -246,6 +247,7 @@ impl Scheduler {
         self.guest_send_claims
             .keys()
             .chain(self.process_signal_takers.keys())
+            .chain(self.parked.timer_claims.keys())
             .filter(|other| **other != thread && self.registered_process(**other) == Some(process))
             .fold(0, |bits, other| {
                 bits | self.shared_copies_chosen_for(*other)

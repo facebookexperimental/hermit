@@ -1275,7 +1275,7 @@ fn keeps_poll_deadline_for_rerun(
 ) -> bool {
     restarts_only_through_erestartsys
         && deadline.is_some()
-        && (woken == crate::syscalls::helpers::WokenWait::Poll
+        && (matches!(woken, crate::syscalls::helpers::WokenWait::Poll { .. })
             || matches!(result, Err(Error::Errno(errno)) if *errno == Errno::ERESTARTSYS))
 }
 
@@ -7111,7 +7111,16 @@ mod tests {
         let restart: Result<i64, Error> = Err(Error::Errno(Errno::ERESTARTSYS));
         let eintr: Result<i64, Error> = Err(Error::Errno(Errno::EINTR));
         for (label, restarts, deadline, woken, result, kept) in [
-            ("woken, then ready", true, at, WokenWait::Poll, &ready, true),
+            (
+                "woken, then ready",
+                true,
+                at,
+                WokenWait::Poll {
+                    claimed_for_another: 0,
+                },
+                &ready,
+                true,
+            ),
             (
                 "not woken, ERESTARTSYS",
                 true,
@@ -7124,7 +7133,9 @@ mod tests {
                 "woken, no end time",
                 true,
                 None,
-                WokenWait::Poll,
+                WokenWait::Poll {
+                    claimed_for_another: 0,
+                },
                 &restart,
                 false,
             ),
@@ -7132,7 +7143,9 @@ mod tests {
                 "a backend with restart codes",
                 false,
                 at,
-                WokenWait::Poll,
+                WokenWait::Poll {
+                    claimed_for_another: 0,
+                },
                 &restart,
                 false,
             ),

@@ -9020,6 +9020,7 @@ impl Scheduler {
         self.thread_timer_copies
             .retain(|(thread, _), _| thread != dtid);
         self.process_signal_takers.remove(dtid);
+        self.parked.timer_claims.remove(dtid);
         self.remove_physical_thread(dtid, mm);
         // A killed vfork parent must not leave its barrier behind: step2a
         // drops a barrier only when it can read the parent's pending request,
@@ -22790,9 +22791,11 @@ impl Scheduler {
             // neither process ran its own code again
             // (https://github.com/rrnewton/hermit/issues/4505's livelock,
             // across processes).
-            // Asked only while a taker exists: a run with no process signal
-            // control (ptrace) never has one, and selects as before.
-            let alarm_taker = if self.parked.alarm_takers.is_empty()
+            // Asked only while a SIGALRM taker or a timer claimant exists: a
+            // run with no process signal control (ptrace) never has either,
+            // and selects as before.
+            let alarm_taker = if (self.parked.alarm_takers.is_empty()
+                && self.parked.timer_claims.is_empty())
                 || self.first_sigreturn_continuation().is_some()
             {
                 None

@@ -755,7 +755,7 @@ impl Scheduler {
     /// `Scheduler::wake_signaled_guest_as`), and it waits in the run queue.
     /// Not a delivery stop's own request, which asks for its signal
     /// read-write after the kernel dequeued it.
-    fn committed_own_signal_wake(&self, thread: DetTid) -> Option<u64> {
+    pub(super) fn committed_own_signal_wake(&self, thread: DetTid) -> Option<u64> {
         if !self.run_queue.contains_tid(thread) {
             return None;
         }

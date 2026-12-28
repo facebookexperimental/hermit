@@ -837,11 +837,23 @@ impl Scheduler {
                 .guest_send_claims
                 .get(&thread)
                 .is_some_and(|claim| claim.shared() | claim.private() != 0);
+        let chosen = chosen
+            || self
+                .parked
+                .timer_claims
+                .get(&thread)
+                .is_some_and(|bits| *bits != 0);
         if chosen {
             return Wants::Busy;
         }
         match self.read_guest_signal_state(thread) {
-            Ok(state) if self.own_signals_to_take(thread, &state, mask) != 0 => Wants::Busy,
+            Ok(state)
+                if self.own_signals_to_take(thread, &state, mask)
+                    & !self.committed_own_wake_on_controlled_backend(thread, bit)
+                    != 0 =>
+            {
+                Wants::Busy
+            }
             Ok(_) => Wants::Yes,
             Err(_) => Wants::Unknown,
         }
@@ -970,18 +982,29 @@ impl Scheduler {
     /// Which of `shared`'s bits `tid` may itself take: copies claimed for
     /// another live thread of its process are subtracted, so a poller
     /// cannot consume a process-directed copy admission chose for a
-    /// sibling (dh-ng607m R1). An unknown thread has no claim contest
-    /// the scheduler can name, so its mask is returned unchanged; the
-    /// caller's own unreadable-sets handling governs that case.
+    /// sibling (dh-ng607m R1), a POSIX timer copy generation chose for one
+    /// (`timer_claims`), or a SIGALRM whose taker is another thread. Linux
+    /// flagged the chosen thread alone, so an asleep sibling isn't woken
+    /// for any of them. An unknown thread has no claim contest the
+    /// scheduler can name, so its mask is returned unchanged; the caller's
+    /// own unreadable-sets handling governs that case.
     pub(crate) fn shared_pending_eligible(&self, tid: DetTid, shared: u64) -> u64 {
         let Some(process) = self.thread_tree.process_of(tid) else {
             return shared;
         };
-        let mut eligible = shared;
+        let mut eligible = shared & !self.timer_copies_claimed_for_another(tid);
         for (receiver, claim) in &self.guest_send_claims {
             if *receiver != tid && self.thread_tree.is_current_thread_of(*receiver, process) {
                 eligible &= !claim.shared();
             }
+        }
+        if self
+            .parked
+            .alarm_takers
+            .get(&process)
+            .is_some_and(|taker| *taker != tid)
+        {
+            eligible &= !kernel_signal_bit(libc::SIGALRM);
         }
         eligible
     }

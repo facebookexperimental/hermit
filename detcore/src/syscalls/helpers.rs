@@ -5090,8 +5090,18 @@ where
     T: RunMode,
     G: Guest<Detcore<T>>,
 {
-    if let Ok(sets) = guest.signal_sets(guest.tid()) {
-        guest.thread_state_mut().woken_wait = WokenWait::Poll;
+    if let Ok(mut sets) = guest.signal_sets(guest.tid()) {
+        // A shared copy another thread was chosen for isn't this poll's to
+        // settle on, as at its entry check. The scheduler can be asked here,
+        // while settlement can't ask it anything, so the bits it withholds
+        // ride in the wait's record for that last read.
+        let eligible =
+            crate::tool_global::shared_pending_eligible(guest, sets.shared_pending).await;
+        let claimed_for_another = sets.shared_pending & !eligible;
+        sets.shared_pending = eligible;
+        guest.thread_state_mut().woken_wait = WokenWait::Poll {
+            claimed_for_another,
+        };
         return Ok(woken_poll_errno_from_sets(sets));
     }
     let mut stack = guest.stack().await;
@@ -5179,7 +5189,18 @@ pub(crate) enum WokenWait {
     None,
     /// A woken `poll`, unmasked `ppoll`, or wait on a recorded socket,
     /// answered where its wait ended ([`woken_poll_errno`]).
-    Poll,
+    /// `claimed_for_another` holds the shared bits the scheduler withheld
+    /// there because another thread was chosen for them; settlement is a
+    /// plain function after the last await and can't ask again, so it
+    /// subtracts this snapshot from the sets it re-reads. Ordering and
+    /// deferral keep such a copy from reaching this return in the first
+    /// place in the ordinary case, since filtering the sets chooses the
+    /// errno and doesn't stop the backend dequeuing it. The snapshot names
+    /// bits rather than copies, though: a copy taken and replaced during
+    /// the handler's later awaits, or one claimed for a sibling after the
+    /// snapshot, isn't what settlement reads. Copy identity through a
+    /// delivery permit is the fix, and it isn't in this change.
+    Poll { claimed_for_another: u64 },
     /// A blocking send on a recorded socket that a wake with nothing sent and
     /// only ignored copies to deliver ended with `ERESTARTSYS`
     /// (`Detcore::network_send_wait`).
@@ -5257,18 +5278,22 @@ where
     T: RunMode,
     G: Guest<Detcore<T>>,
 {
-    let send = match std::mem::take(&mut guest.thread_state_mut().woken_wait) {
-        WokenWait::Poll => false,
-        WokenWait::Send => true,
+    let (send, claimed_for_another) = match std::mem::take(&mut guest.thread_state_mut().woken_wait)
+    {
+        WokenWait::Poll {
+            claimed_for_another,
+        } => (false, claimed_for_another),
+        WokenWait::Send => (true, 0),
         WokenWait::None | WokenWait::Settled(_) => return Settlement::Return(res),
     };
     let answered = match &res {
         Err(Error::Errno(errno)) if matches!(*errno, Errno::EINTR | Errno::ERESTARTSYS) => *errno,
         _ => return Settlement::Return(res),
     };
-    let Ok(sets) = guest.signal_sets(guest.tid()) else {
+    let Ok(mut sets) = guest.signal_sets(guest.tid()) else {
         return Settlement::Return(res);
     };
+    sets.shared_pending &= !claimed_for_another;
     let settled = if send {
         if delivers_a_signal_with_an_effect(sets) {
             return Settlement::Refuse(crate::syscalls::network_trace::send_interruption_refusal());
@@ -14905,7 +14930,9 @@ pub(crate) mod kernel_signal_wait_failures {
                 observe_retry_masks: true,
                 ..ProofScript::default()
             })));
-            guest.thread.woken_wait = WokenWait::Poll;
+            guest.thread.woken_wait = WokenWait::Poll {
+                claimed_for_another: 0,
+            };
             let call = syscalls::Poll::new().with_nfds(0).with_timeout(7);
             <crate::Detcore>::keep_deadline_for_rerun(&mut guest, &Ok(0), call, deadline).await;
             match guest.thread.restart_block {
@@ -17744,10 +17771,11 @@ pub(crate) mod kernel_signal_wait_failures {
             Err(Error::Errno(errno)) => Some(*errno),
             _ => None,
         };
-        for (label, flagged, sets, res, settled, keeps_restart) in [
+        for (label, flagged, claimed, sets, res, settled, keeps_restart) in [
             (
                 "sent",
                 true,
+                0,
                 Some(caught_copy),
                 erestartsys(),
                 Some(Errno::EINTR),
@@ -17756,6 +17784,7 @@ pub(crate) mod kernel_signal_wait_failures {
             (
                 "taken",
                 true,
+                0,
                 Some(taken),
                 eintr(),
                 Some(Errno::ERESTARTSYS),
@@ -17764,6 +17793,7 @@ pub(crate) mod kernel_signal_wait_failures {
             (
                 "unchanged",
                 true,
+                0,
                 Some(caught_copy),
                 eintr(),
                 Some(Errno::EINTR),
@@ -17772,6 +17802,7 @@ pub(crate) mod kernel_signal_wait_failures {
             (
                 "not flagged",
                 false,
+                0,
                 Some(caught_copy),
                 erestartsys(),
                 Some(Errno::ERESTARTSYS),
@@ -17780,17 +17811,31 @@ pub(crate) mod kernel_signal_wait_failures {
             (
                 "no sets",
                 true,
+                0,
                 None,
                 erestartsys(),
                 Some(Errno::ERESTARTSYS),
                 true,
             ),
-            ("a result", true, Some(caught_copy), Ok(1), None, true),
+            ("a result", true, 0, Some(caught_copy), Ok(1), None, true),
+            // The only caught copy stands claimed for another thread, so
+            // this poll restarts rather than failing on it.
+            (
+                "claimed for another",
+                true,
+                alrm,
+                Some(caught_copy),
+                eintr(),
+                Some(Errno::ERESTARTSYS),
+                true,
+            ),
         ] {
             let (mut guest, _) = WaitGuest::live(guest_mask());
             guest.sets = sets;
             guest.thread.woken_wait = if flagged {
-                WokenWait::Poll
+                WokenWait::Poll {
+                    claimed_for_another: claimed,
+                }
             } else {
                 WokenWait::None
             };

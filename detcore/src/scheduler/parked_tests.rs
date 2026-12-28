@@ -9860,6 +9860,8 @@ fn an_unsettled_sleep_is_left_parked() {
             WokenCopy {
                 signo: libc::SIGALRM,
                 queue: CopyQueue::Process,
+                due: None,
+                committed_at: None,
             },
         ),
         ParkedSleepEnd::LeftParked
@@ -9881,6 +9883,8 @@ fn an_unreadable_state_ends_no_sleep_until_a_later_pass() {
             WokenCopy {
                 signo: libc::SIGALRM,
                 queue: CopyQueue::Process,
+                due: None,
+                committed_at: None,
             },
         ),
         ParkedSleepEnd::LeftParked
@@ -16748,4 +16752,591 @@ fn a_host_clock_sleep_ends_in_its_own_turn_for_a_signal() {
     );
     assert!(s.run_queue.contains_tid(tid));
     assert!(s.blocked.woken_sleeps.contains(&tid));
+}
+
+/// Process 100 with a runnable leader and worker, both catching SIGUSR1 and
+/// SIGALRM, `shared` pending in the shared queue, and both reported as
+/// SIGALRM recipients. The caller files the worker differently where a case
+/// needs it polling.
+fn timer_claim_process(shared: u64) -> (Scheduler, Arc<Backend>, DetTid, DetTid) {
+    let usr1 = 1 << (libc::SIGUSR1 - 1);
+    let (mut s, b) = fixture();
+    let (leader, _, _) = add(&mut s, 100, 100);
+    let (worker, _, _) = add(&mut s, 100, 101);
+    for raw in [100, 101] {
+        report_signal_sets(
+            &b,
+            100,
+            raw,
+            reverie::SignalSets::new(0, shared, 0, 0, usr1 | SIGALRM_BIT),
+        );
+        b.recipients.lock().unwrap().push(SignalRecipient {
+            task: task(100, raw),
+        });
+    }
+    file_ordinary(&mut s, leader);
+    s.runqueue_push_back(leader);
+    (s, b, leader, worker)
+}
+
+/// A leader whose pause its worker's untimed same-process SIGUSR1 ended still wants
+/// the SIGALRM beside it, as on ptrace and as Linux's wake latency gives it
+/// (`busypause`). A sleep ended for a process copy, and a wake with no
+/// recorded copy, subtract nothing: the private signal still makes the
+/// leader busy and the worker takes the alarm.
+#[test]
+fn a_committed_own_wake_does_not_make_the_leader_busy_for_an_alarm() {
+    let usr1 = 1 << (libc::SIGUSR1 - 1);
+    for (copy, expected) in [
+        (
+            Some(WokenCopy {
+                signo: libc::SIGUSR1,
+                queue: CopyQueue::Thread,
+                due: None,
+                committed_at: Some(at(10)),
+            }),
+            100,
+        ),
+        // Another signal due at this instant leaves the leader flagged, so
+        // the worker takes the alarm.
+        (
+            Some(WokenCopy {
+                signo: libc::SIGUSR1,
+                queue: CopyQueue::Thread,
+                due: Some(at(10)),
+                committed_at: None,
+            }),
+            101,
+        ),
+        (
+            Some(WokenCopy {
+                signo: libc::SIGUSR1,
+                queue: CopyQueue::Process,
+                due: None,
+                committed_at: None,
+            }),
+            101,
+        ),
+        (None, 101),
+    ] {
+        let (mut s, b, leader, worker) = timer_claim_process(SIGALRM_BIT);
+        replace_signal_sets(
+            &b,
+            100,
+            100,
+            reverie::SignalSets::new(usr1, SIGALRM_BIT, 0, 0, usr1 | SIGALRM_BIT),
+        );
+        let mut request = Resources::new(leader);
+        request.insert(
+            ResourceID::InboundSignal(crate::types::SigWrapper(libc::SIGUSR1)),
+            Permission::W,
+        );
+        s.next_turns.get_mut(&leader).unwrap().req = Ivar::full(Ok(request));
+        if let Some(copy) = copy {
+            s.parked.woken_copies.insert(leader, copy);
+        }
+        s.committed_time = at(10);
+        file_ordinary(&mut s, worker);
+        s.runqueue_push_back(worker);
+        let recipients = b.alarm_recipients(task(100, 100).process).unwrap();
+        assert_eq!(
+            s.alarm_receiver(DetPid::from_raw(100), &recipients),
+            Some(DetTid::from_raw(expected)),
+            "{copy:?}"
+        );
+    }
+}
+
+/// A POSIX timer copy claimed for the leader isn't eligible for its polling
+/// sibling, and a SIGALRM whose taker is the leader isn't either. The leader
+/// takes the bounded alarm slot once; a spent priority gives the queue its
+/// own choice again, which is the periodic-timer livelock bound, and a
+/// claimant that yielded doesn't take the slot at all.
+#[test]
+fn a_timer_claimant_holds_its_copy_and_takes_the_bounded_slot_once() {
+    let usr1 = 1 << (libc::SIGUSR1 - 1);
+    let (mut s, _b, leader, worker) = timer_claim_process(usr1 | SIGALRM_BIT);
+    file_poller(&mut s, worker, "poll", Some(Errno::EINTR));
+    s.parked.timer_claims.insert(leader, usr1);
+    assert_eq!(
+        s.shared_pending_eligible(worker, usr1 | SIGALRM_BIT),
+        SIGALRM_BIT
+    );
+    assert_eq!(
+        s.shared_pending_eligible(leader, usr1 | SIGALRM_BIT),
+        usr1 | SIGALRM_BIT
+    );
+    s.parked.alarm_takers.insert(DetPid::from_raw(100), leader);
+    assert_eq!(s.shared_pending_eligible(worker, usr1 | SIGALRM_BIT), 0);
+    assert_eq!(s.first_alarm_taker(), Some(leader));
+    s.parked.alarm_priority_served = Some(DetPid::from_raw(100));
+    assert_eq!(s.first_alarm_taker(), None, "one grant spends the priority");
+    s.parked.alarm_priority_served = None;
+    let mut yielded = Resources::new(leader);
+    yielded.insert(ResourceID::SchedYield, Permission::W);
+    s.next_turns.get_mut(&leader).unwrap().req = Ivar::full(Ok(yielded));
+    assert_eq!(
+        s.first_alarm_taker(),
+        None,
+        "a yielding claimant waits for its ordinary turn"
+    );
+}
+
+/// The contested-wake case no guest reaches: the alarm's receiver polls
+/// while a timer copy it leaves unblocked stands claimed for the leader, so
+/// the pass leaves the poller asleep rather than returning it onto the
+/// leader's copy. Once that copy is gone the claim drops and the same pass
+/// wakes the poller for the alarm.
+#[test]
+fn a_contested_alarm_wake_is_deferred_until_the_claim_drops() {
+    let usr1 = 1 << (libc::SIGUSR1 - 1);
+    let (mut s, b, leader, worker) = timer_claim_process(usr1 | SIGALRM_BIT);
+    file_poller(&mut s, worker, "poll", Some(Errno::EINTR));
+    s.parked.timer_claims.insert(leader, usr1);
+    s.committed_time = at(10);
+    s.select_parked_alarm().unwrap();
+    assert!(s.parked.alarm_takers.is_empty(), "no alarm taker was named");
+    assert!(
+        !s.parked.alarm_woken.contains(&worker),
+        "the poller stayed asleep"
+    );
+    // The leader took its copy and blocks the alarm, so only the poller
+    // remains a recipient.
+    replace_signal_sets(
+        &b,
+        100,
+        100,
+        reverie::SignalSets::new(0, SIGALRM_BIT, SIGALRM_BIT, 0, usr1 | SIGALRM_BIT),
+    );
+    replace_signal_sets(
+        &b,
+        100,
+        101,
+        reverie::SignalSets::new(0, SIGALRM_BIT, 0, 0, usr1 | SIGALRM_BIT),
+    );
+    b.recipients
+        .lock()
+        .unwrap()
+        .retain(|recipient| recipient.task == task(100, 101));
+    s.select_parked_alarm().unwrap();
+    assert!(
+        s.parked.timer_claims.is_empty(),
+        "the taken copy's claim dropped"
+    );
+    assert_eq!(s.first_alarm_taker(), Some(worker));
+}
+
+/// Generation records the choice, and the audit drops a claim whose thread
+/// blocked the signal, so the copy retargets through the ordinary choice
+/// rather than refusing the run.
+#[test]
+fn generation_claims_the_chosen_thread_and_a_blocked_claim_drops() {
+    let usr1 = 1 << (libc::SIGUSR1 - 1);
+    let (mut s, b, leader, worker) = timer_claim_process(0);
+    file_ordinary(&mut s, worker);
+    s.runqueue_push_back(worker);
+    replace_signal_sets(
+        &b,
+        100,
+        100,
+        reverie::SignalSets::new(0, 0, usr1, 0, usr1 | SIGALRM_BIT),
+    );
+    b.signal_recipient_list.lock().unwrap().push((
+        libc::SIGUSR1,
+        SignalRecipient {
+            task: task(100, 101),
+        },
+    ));
+    s.dispatch_timed_signal(
+        at(100_000),
+        timed_waiters::SignalTimerId::Posix(DetPid::from_raw(100), 3),
+        timed_waiters::SignalTarget::Process(leader),
+        timed_waiters::TimerSignal::Send(Signal::SIGUSR1),
+        true,
+        at(100_000),
+    );
+    assert_eq!(s.parked.timer_claims.get(&worker).copied(), Some(usr1));
+    replace_signal_sets(
+        &b,
+        100,
+        101,
+        reverie::SignalSets::new(0, usr1, usr1, 0, usr1 | SIGALRM_BIT),
+    );
+    s.audit_timer_claims();
+    assert!(s.parked.timer_claims.is_empty());
+}
+
+/// Step 3 itself offers the bounded slot to a timer claim with no SIGALRM
+/// taker anywhere, which the helper alone couldn't show. A spent priority
+/// and a yielding claimant both leave the queue its own choice.
+#[test]
+fn step_three_schedules_a_pure_timer_claimant() {
+    let usr1 = 1 << (libc::SIGUSR1 - 1);
+    for (spent, yielded, expected) in [(false, false, 101), (true, false, 100), (false, true, 100)]
+    {
+        let (mut s, b) = fixture();
+        let (leader, _, _) = add(&mut s, 100, 100);
+        let (worker, _, _) = add(&mut s, 100, 101);
+        for raw in [100, 101] {
+            report_signal_sets(&b, 100, raw, reverie::SignalSets::new(0, usr1, 0, 0, usr1));
+        }
+        file_ordinary(&mut s, leader);
+        s.runqueue_push_back(leader);
+        if yielded {
+            let mut request = Resources::new(worker);
+            request.insert(ResourceID::SchedYield, Permission::W);
+            s.next_turns[&worker].req.put(Ok(request));
+        } else {
+            file_ordinary(&mut s, worker);
+        }
+        s.runqueue_push_back(worker);
+        s.parked.timer_claims.insert(worker, usr1);
+        if spent {
+            s.parked.alarm_priority_served = Some(DetPid::from_raw(100));
+        }
+        assert!(s.parked.alarm_takers.is_empty());
+        assert_eq!(
+            s.step3_peek().unwrap().0,
+            DetTid::from_raw(expected),
+            "{spent} {yielded}"
+        );
+    }
+}
+
+/// Two claimants of different signals, both parked, both wake: the progress
+/// order defers only a thread holding no claim, so cross-claims the busy
+/// rule makes on purpose can't hold each other. A private wake isn't
+/// deferred either.
+#[test]
+fn cross_claims_and_a_private_wake_all_progress() {
+    let usr1 = 1 << (libc::SIGUSR1 - 1);
+    let usr2 = 1 << (libc::SIGUSR2 - 1);
+    for (first, second) in [(usr1, usr2), (usr2, usr1)] {
+        let (mut s, b) = fixture();
+        let (a, mm, a_site) = add(&mut s, 100, 100);
+        let (c, _, c_site) = add(&mut s, 100, 101);
+        for raw in [100, 101] {
+            report_signal_sets(
+                &b,
+                100,
+                raw,
+                reverie::SignalSets::new(0, usr1 | usr2, 0, 0, usr1 | usr2),
+            );
+            for signal in [libc::SIGUSR1, libc::SIGUSR2] {
+                b.signal_recipient_list.lock().unwrap().push((
+                    signal,
+                    SignalRecipient {
+                        task: task(100, raw),
+                    },
+                ));
+            }
+        }
+        parked_pause(&mut s, a, mm, a_site);
+        parked_pause(&mut s, c, mm, c_site);
+        s.parked.timer_claims.insert(a, first);
+        s.parked.timer_claims.insert(c, second);
+        s.parked
+            .published_timer_signals
+            .insert(DetPid::from_raw(100), usr1 | usr2);
+        s.committed_time = at(10);
+        s.select_parked_alarm().unwrap();
+        s.select_parked_alarm().unwrap();
+        assert!(s.blocked.woken_sleeps.contains(&a), "{first} {second}");
+        assert!(s.blocked.woken_sleeps.contains(&c), "{first} {second}");
+    }
+}
+
+/// A backend suspend sibling stays asleep for a copy claimed elsewhere, the
+/// audit drops exited and unreachable claimants and keeps an unreadable
+/// one, and the guest-send reader sees claims and committed wakes as the
+/// timer reader does.
+#[test]
+fn suspends_audit_and_guest_sends_honour_the_same_claim() {
+    let usr1 = 1 << (libc::SIGUSR1 - 1);
+    let (mut s, _b, leader, worker) = timer_claim_process(usr1);
+    file_backend_suspend(&mut s, worker, 0);
+    s.parked.timer_claims.insert(leader, usr1);
+    s.wake_backend_signal_waits();
+    assert!(
+        !s.run_queue.contains_tid(worker),
+        "the unchosen suspend stayed asleep"
+    );
+    assert_eq!(
+        s.controlled_wants(leader, worker, SIGALRM_BIT),
+        super::process_signal_receiver::Wants::Busy
+    );
+
+    // Exited, then unreachable, then unreadable.
+    s.logically_killed_threads.insert(leader);
+    s.audit_timer_claims();
+    assert!(s.parked.timer_claims.is_empty());
+    let (mut s, _b, leader, worker) = timer_claim_process(usr1);
+    let mut futex = Resources::new(worker);
+    futex.insert(ResourceID::FutexWait, Permission::W);
+    s.next_turns[&worker].req.put(Ok(futex));
+    s.parked.timer_claims.insert(worker, usr1);
+    s.audit_timer_claims();
+    assert!(s.parked.timer_claims.is_empty(), "unreachable retargets");
+    let (mut s, b, leader, _worker) = timer_claim_process(usr1);
+    b.unreadable_signal_sets.lock().unwrap().push(100);
+    s.parked.timer_claims.insert(leader, usr1);
+    s.audit_timer_claims();
+    assert_eq!(
+        s.parked.timer_claims.get(&leader).copied(),
+        Some(usr1),
+        "unreadable keeps"
+    );
+}
+
+/// A `WaitidSignals` wake subtracts another signal, and a same-signal wake
+/// from an earlier instant wants a later copy while one from this instant
+/// leaves it to the sibling.
+#[test]
+fn wake_timing_decides_the_same_signal_case() {
+    let usr1 = 1 << (libc::SIGUSR1 - 1);
+    for (woken_at, committed_at, expected) in [
+        (Some(at(5)), None, 100),
+        (Some(at(10)), None, 101),
+        (None, None, 101),
+        (None, Some(at(5)), 100),
+        (None, Some(at(10)), 101),
+    ] {
+        let (mut s, b, leader, worker) = timer_claim_process(SIGALRM_BIT);
+        replace_signal_sets(
+            &b,
+            100,
+            100,
+            reverie::SignalSets::new(SIGALRM_BIT, SIGALRM_BIT, 0, 0, SIGALRM_BIT),
+        );
+        let mut request = Resources::new(leader);
+        request.insert(
+            ResourceID::InboundSignal(crate::types::SigWrapper(libc::SIGALRM)),
+            Permission::W,
+        );
+        s.next_turns.get_mut(&leader).unwrap().req = Ivar::full(Ok(request));
+        s.parked.woken_copies.insert(
+            leader,
+            WokenCopy {
+                signo: libc::SIGALRM,
+                queue: CopyQueue::Thread,
+                due: woken_at,
+                committed_at,
+            },
+        );
+        s.committed_time = at(10);
+        file_ordinary(&mut s, worker);
+        s.runqueue_push_back(worker);
+        let recipients = b.alarm_recipients(task(100, 100).process).unwrap();
+        assert_eq!(
+            s.alarm_receiver(DetPid::from_raw(100), &recipients),
+            Some(DetTid::from_raw(expected)),
+            "{woken_at:?}"
+        );
+    }
+    // Late dispatch: the copy fell due with the generated one, though the
+    // scheduler commits both later, so the sibling is chosen.
+    let (mut s, b, leader, worker) = timer_claim_process(SIGALRM_BIT);
+    replace_signal_sets(
+        &b,
+        100,
+        100,
+        reverie::SignalSets::new(SIGALRM_BIT, SIGALRM_BIT, 0, 0, SIGALRM_BIT),
+    );
+    let mut request = Resources::new(leader);
+    request.insert(
+        ResourceID::InboundSignal(crate::types::SigWrapper(libc::SIGALRM)),
+        Permission::W,
+    );
+    s.next_turns.get_mut(&leader).unwrap().req = Ivar::full(Ok(request));
+    s.parked.woken_copies.insert(
+        leader,
+        WokenCopy {
+            signo: libc::SIGALRM,
+            queue: CopyQueue::Thread,
+            due: Some(at(10)),
+            committed_at: None,
+        },
+    );
+    s.committed_time = at(20);
+    s.signal_sent_at = Some(at(10));
+    file_ordinary(&mut s, worker);
+    s.runqueue_push_back(worker);
+    let recipients = b.alarm_recipients(task(100, 100).process).unwrap();
+    assert_eq!(
+        s.alarm_receiver(DetPid::from_raw(100), &recipients),
+        Some(worker)
+    );
+    // The untimed arm compares its bound with generation, not with the
+    // later commit: comparing with committed_time would give the leader.
+    let (mut s, b, leader, worker) = timer_claim_process(SIGALRM_BIT);
+    replace_signal_sets(
+        &b,
+        100,
+        100,
+        reverie::SignalSets::new(SIGALRM_BIT, SIGALRM_BIT, 0, 0, SIGALRM_BIT),
+    );
+    let mut request = Resources::new(leader);
+    request.insert(
+        ResourceID::InboundSignal(crate::types::SigWrapper(libc::SIGALRM)),
+        Permission::W,
+    );
+    s.next_turns.get_mut(&leader).unwrap().req = Ivar::full(Ok(request));
+    s.parked.woken_copies.insert(
+        leader,
+        WokenCopy {
+            signo: libc::SIGALRM,
+            queue: CopyQueue::Thread,
+            due: None,
+            committed_at: Some(at(10)),
+        },
+    );
+    s.committed_time = at(20);
+    s.signal_sent_at = Some(at(10));
+    file_ordinary(&mut s, worker);
+    s.runqueue_push_back(worker);
+    let recipients = b.alarm_recipients(task(100, 100).process).unwrap();
+    assert_eq!(
+        s.alarm_receiver(DetPid::from_raw(100), &recipients),
+        Some(worker)
+    );
+    let (mut s, b, leader, worker) = timer_claim_process(SIGALRM_BIT);
+    replace_signal_sets(
+        &b,
+        100,
+        100,
+        reverie::SignalSets::new(usr1, SIGALRM_BIT, 0, 0, usr1 | SIGALRM_BIT),
+    );
+    let mut request = Resources::new(leader);
+    request.insert(
+        ResourceID::WaitidSignals(vec![crate::types::SigWrapper(libc::SIGUSR1)]),
+        Permission::W,
+    );
+    s.next_turns.get_mut(&leader).unwrap().req = Ivar::full(Ok(request));
+    file_ordinary(&mut s, worker);
+    s.runqueue_push_back(worker);
+    let recipients = b.alarm_recipients(task(100, 100).process).unwrap();
+    assert_eq!(
+        s.alarm_receiver(DetPid::from_raw(100), &recipients),
+        Some(leader)
+    );
+    // A backend suspend wake for the same signal, in a scheduler that once
+    // recorded an old wake for this thread. The time lives in that copy and
+    // died with it, so the suspend keeps the same-instant rule.
+    let (mut s, b, leader, worker) = timer_claim_process(SIGALRM_BIT);
+    s.parked.woken_copies.insert(
+        leader,
+        WokenCopy {
+            signo: libc::SIGUSR1,
+            queue: CopyQueue::Thread,
+            due: Some(at(1)),
+            committed_at: None,
+        },
+    );
+    s.parked.woken_copies.remove(&leader);
+    replace_signal_sets(
+        &b,
+        100,
+        100,
+        reverie::SignalSets::new(SIGALRM_BIT, SIGALRM_BIT, 0, 0, SIGALRM_BIT),
+    );
+    let mut request = Resources::new(leader);
+    request.insert(
+        ResourceID::WaitidSignals(vec![crate::types::SigWrapper(libc::SIGALRM)]),
+        Permission::W,
+    );
+    s.next_turns.get_mut(&leader).unwrap().req = Ivar::full(Ok(request));
+    s.committed_time = at(10);
+    file_ordinary(&mut s, worker);
+    s.runqueue_push_back(worker);
+    let recipients = b.alarm_recipients(task(100, 100).process).unwrap();
+    assert_eq!(
+        s.alarm_receiver(DetPid::from_raw(100), &recipients),
+        Some(worker)
+    );
+}
+
+/// A new copy clears that signal's stale claim across the process before
+/// the walk, even where nobody wants the new copy, so one signal never has
+/// two claimants.
+#[test]
+fn generation_clears_a_stale_claim_before_choosing() {
+    let usr1 = 1 << (libc::SIGUSR1 - 1);
+    let (mut s, b, leader, worker) = timer_claim_process(usr1);
+    file_ordinary(&mut s, worker);
+    s.runqueue_push_back(worker);
+    // The backend reports no recipient, so generation chooses nobody,
+    // while the audit alone would keep the stale bit beside the new copy.
+    drop(b);
+    s.parked.timer_claims.insert(leader, usr1);
+    s.note_signal_generation(DetPid::from_raw(100), libc::SIGUSR1)
+        .unwrap();
+    assert!(s.parked.timer_claims.is_empty());
+}
+
+/// A thread's own private signal wakes it whatever timer copy stands
+/// claimed beside it, as Linux wakes it.
+#[test]
+fn a_private_wake_is_never_deferred_for_a_timer_claim() {
+    let usr1 = 1 << (libc::SIGUSR1 - 1);
+    let usr2 = 1 << (libc::SIGUSR2 - 1);
+    let (mut s, b) = fixture();
+    let (leader, mm, _) = add(&mut s, 100, 100);
+    let (worker, _, site) = add(&mut s, 100, 101);
+    report_signal_sets(
+        &b,
+        100,
+        100,
+        reverie::SignalSets::new(0, usr1, 0, 0, usr1 | usr2),
+    );
+    report_signal_sets(
+        &b,
+        100,
+        101,
+        reverie::SignalSets::new(usr2, usr1, 0, 0, usr1 | usr2),
+    );
+    file_ordinary(&mut s, leader);
+    s.runqueue_push_back(leader);
+    parked_pause(&mut s, worker, mm, site);
+    s.parked.timer_claims.insert(leader, usr1);
+    s.committed_time = at(10);
+    s.select_parked_alarm().unwrap();
+    assert!(s.blocked.woken_sleeps.contains(&worker));
+}
+
+/// A process copy whose stored record carries a due time still has its
+/// receiver, so a second pass leaves the other sibling parked. Comparing
+/// the whole record against a probe with no time would lose that.
+#[test]
+fn a_woken_copy_with_a_due_time_still_names_its_taker() {
+    let (mut s, b) = fixture();
+    let (a, mm, a_site) = add(&mut s, 100, 100);
+    let (c, _, c_site) = add(&mut s, 100, 101);
+    for raw in [100, 101] {
+        report_signal_sets(
+            &b,
+            100,
+            raw,
+            reverie::SignalSets::new(0, SIGALRM_BIT, 0, 0, SIGALRM_BIT),
+        );
+        b.recipients.lock().unwrap().push(SignalRecipient {
+            task: task(100, raw),
+        });
+    }
+    parked_pause(&mut s, a, mm, a_site);
+    parked_pause(&mut s, c, mm, c_site);
+    s.committed_time = at(10);
+    s.select_parked_alarm().unwrap();
+    let woken: Vec<_> = s.blocked.woken_sleeps.iter().copied().collect();
+    assert_eq!(woken.len(), 1);
+    s.parked.woken_copies.get_mut(&woken[0]).unwrap().due = Some(at(10));
+    // Its own SIGALRM arrives after the wake, which makes it busy: without a
+    // taker the walk would choose the sibling and end that pause instead.
+    replace_signal_sets(
+        &b,
+        100,
+        woken[0].as_raw(),
+        reverie::SignalSets::new(SIGALRM_BIT, SIGALRM_BIT, 0, 0, SIGALRM_BIT),
+    );
+    s.select_parked_alarm().unwrap();
+    assert_eq!(s.blocked.woken_sleeps.len(), 1, "the sibling stayed parked");
 }
