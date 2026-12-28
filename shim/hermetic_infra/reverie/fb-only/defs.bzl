@@ -18,7 +18,9 @@
 #   test here;
 # - DOWNSTREAM_TEST_VISIBILITY is public, as every target of this shim is;
 # - REVERIE_SOURCE_ROOT is the reverie submodule's path in the Hermit checkout;
-# - REVERIE_ONCALL is the downstream oncall, as internally.
+# - REVERIE_ONCALL is the downstream oncall, as internally;
+# - RPC_TOOL_LIBCRYPTO_* are empty: no declared libcrypto here, so the
+#   rpc_tool test searches the system paths, as under Cargo.
 
 DOWNSTREAM_TEST_VISIBILITY = ["PUBLIC"]
 
@@ -30,6 +32,12 @@ REVERIE_SOURCE_ROOT = "reverie"
 
 # The oncall every Reverie BUCK file names: oncall(REVERIE_ONCALL).
 REVERIE_ONCALL = "hermit"
+
+# No declared libcrypto in this tree; see the internal defs.bzl. The
+# rpc_tool test then searches the system paths, where the guest and
+# the library share the host libc.
+RPC_TOOL_LIBCRYPTO_RESOURCES = []
+RPC_TOOL_LIBCRYPTO_ENV = {}
 
 def run_gated_only():
     return []
