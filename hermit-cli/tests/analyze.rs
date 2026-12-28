@@ -753,58 +753,57 @@ fn a_recorded_prefix_continuation_carries_no_forged_address() {
             && pair[1].dettid == pair[0].dettid),
         "the schedule holds a lone end at a check-in"
     );
-    for (name, len) in [("inside", inside + 1)] {
-        let prefix = dir.join(format!("{name}.preempts"));
-        target
-            .replayed_prefix(len)
-            .with_chaos_timeslice(Some(1005))
-            .write_to_disk(&prefix)
-            .unwrap();
-        let continuation = dir.join(format!("{name}-out.preempts"));
-        let (output, _) = run(
-            &format!("record the {name} continuation"),
-            &[
-                format!("--replay-schedule-from={}", prefix.display()),
-                format!("--record-preemptions-to={}", continuation.display()),
-            ],
-        );
-        // The guest itself may exit nonzero; what mustn't happen is a
-        // refusal, a desync, or a record that never lands.
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let len = inside + 1;
+    let prefix = dir.join("inside.preempts");
+    target
+        .replayed_prefix(len)
+        .with_chaos_timeslice(Some(1005))
+        .write_to_disk(&prefix)
+        .unwrap();
+    let continuation = dir.join("inside-out.preempts");
+    let (output, _) = run(
+        "record the inside continuation",
+        &[
+            format!("--replay-schedule-from={}", prefix.display()),
+            format!("--record-preemptions-to={}", continuation.display()),
+        ],
+    );
+    // The guest itself may exit nonzero; what mustn't happen is a
+    // refusal, a desync, or a record that never lands.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        continuation.is_file() && !stderr.contains("DESYNC") && !stderr.contains("Error:"),
+        "the recorded continuation failed: {stderr}"
+    );
+    let realized = PreemptionReader::try_new(&continuation)
+        .unwrap()
+        .into_inner();
+    let realized = realized.schedevents();
+    // No slice the guest ran past carries the address of the check-in
+    // that eventually stopped it.
+    if let Some(check_in) = realized[len..]
+        .iter()
+        .position(|e| e.op == Op::OtherInstructions)
+    {
+        let rip = realized[len + check_in].end_rip;
+        assert!(rip.is_some(), "the check-in read no address");
         assert!(
-            continuation.is_file() && !stderr.contains("DESYNC") && !stderr.contains("Error:"),
-            "{name}: the recorded continuation failed: {stderr}"
-        );
-        let realized = PreemptionReader::try_new(&continuation)
-            .unwrap()
-            .into_inner();
-        let realized = realized.schedevents();
-        // No slice the guest ran past carries the address of the check-in
-        // that eventually stopped it.
-        if let Some(check_in) = realized[len..]
-            .iter()
-            .position(|e| e.op == Op::OtherInstructions)
-        {
-            let rip = realized[len + check_in].end_rip;
-            assert!(rip.is_some(), "{name}: the check-in read no address");
-            assert!(
-                realized[len..len + check_in]
-                    .iter()
-                    .all(|e| e.end_rip != rip),
-                "{name}: a continuation slice carries the check-in's address"
-            );
-        }
-        // And the record is one a replay can follow, strictly.
-        let (output, _) = run(
-            &format!("replay the {name} continuation"),
-            &[format!("--replay-schedule-from={}", continuation.display())],
-        );
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            !stderr.contains("DESYNC") && !stderr.contains("Error:"),
-            "{name}: the recorded continuation doesn't replay: {stderr}"
+            realized[len..len + check_in]
+                .iter()
+                .all(|e| e.end_rip != rip),
+            "a continuation slice carries the check-in's address"
         );
     }
+    // And the record is one a replay can follow, strictly.
+    let (output, _) = run(
+        "replay the inside continuation",
+        &[format!("--replay-schedule-from={}", continuation.display())],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("DESYNC") && !stderr.contains("Error:"),
+        "the recorded continuation doesn't replay: {stderr}"
+    );
 }
 
 /// A stopped replay establishes neither a baseline outcome nor a realized
