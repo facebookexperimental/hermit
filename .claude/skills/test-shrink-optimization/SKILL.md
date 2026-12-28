@@ -1,6 +1,7 @@
 ---
 name: test-shrink-optimization
 description: "Optimize or review slow Hermit tests and manifest workloads. Use when reducing inputs, iterations, or CI time while preserving real syscall, scheduler, JIT, runtime, and Hermit code-coverage surface, or when deciding whether an irreducibly slow test belongs in occasional validation."
+oncalls: ['hermit']
 ---
 
 # Test Shrink Optimization
