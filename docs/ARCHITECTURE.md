@@ -66,6 +66,14 @@ https://github.com/rrnewton/hermit/issues/4659.
    One opt-in is approved (owner, 2026-10-15): with `--allow-unsupported-syscalls`
    the run prints the same named refusal and then returns the errno to the
    guest instead of stopping. Without the flag, the run stops.
+   One narrow exception is approved (lead, 2026-12-27): a blocking
+   `waitid(P_PIDFD)` on a pidfd the host kernel proves stable, whose
+   target is a process Detcore never knew, answers the guest
+   `EOPNOTSUPP`. Go's `os/exec` needs an answer its `wait4` fallback can
+   act on, and a run-stopping refusal broke a program that had worked.
+   The exception covers nothing else in that wait. Unreadable or
+   disagreeing evidence, and every backend or namespace where a host read
+   can't name the descriptor, still refuse loudly.
    Checked by: not yet enforced; see https://github.com/rrnewton/hermit/issues/4485.
 7. **Interchangeability is shown by tests.** The Reverie-level
    native-comparison conformance test runs the same tool on every backend and

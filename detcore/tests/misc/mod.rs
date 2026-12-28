@@ -249,6 +249,24 @@ fn det_test_fn_sequential_without_pmu_with_post_fork_and_oracle<F, O>(
     detcore_testutils::det_test_fn_with_config(true, f, config, oracle)
 }
 
+/// As [`det_test_fn_sequential_without_pmu`], with the ptrace backend's
+/// own capabilities, as a real run prepares them. The default
+/// configuration is unprepared and claims no host task reads, so a guest
+/// whose wait resolves a descriptor through the host kernel would refuse
+/// there for a reason the product doesn't have.
+fn det_test_fn_sequential_ptrace<F>(f: F)
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    let config = detcore::Config {
+        max_timeslice: None,
+        sequentialize_threads: true,
+        backend: <reverie_ptrace::PtraceBackend as reverie::Backend>::capabilities(),
+        ..Default::default()
+    };
+    detcore_testutils::det_test_fn_with_config(true, f, config, detcore_testutils::expect_success)
+}
+
 fn madvise_result(address: *mut libc::c_void, len: usize, advice: libc::c_int) -> Result<(), i32> {
     let result = unsafe { libc::madvise(address, len, advice) };
     if result == 0 {
@@ -1516,30 +1534,7 @@ fn waitid_blocking_pidfd_keeps_its_child_when_the_number_is_reused() {
         let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, child, 0) } as libc::c_int;
         assert!(pidfd >= 0, "blocking pidfd_open should succeed");
         let writer = pipe[1];
-        let helper = std::thread::spawn(move || {
-            // Let the main thread park in its blocking wait first (virtual time).
-            let pause = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 10_000_000,
-            };
-            unsafe { libc::nanosleep(&pause, std::ptr::null_mut()) };
-            // Replace the pidfd's number with an unrelated pipe end: dup2
-            // closes the pidfd and reuses its number in one step.
-            let mut spare = [0; 2];
-            assert_eq!(unsafe { libc::pipe(spare.as_mut_ptr()) }, 0);
-            assert_eq!(unsafe { libc::dup2(spare[0], pidfd) }, pidfd);
-            unsafe {
-                libc::close(spare[0]);
-                libc::close(spare[1]);
-            }
-            // Release the child.
-            let byte = 1_u8;
-            assert_eq!(
-                unsafe { libc::write(writer, (&byte as *const u8).cast(), 1) },
-                1
-            );
-            unsafe { libc::close(writer) };
-        });
+        let helper = reuse_number_and_release(pidfd, writer);
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         let waited = unsafe {
             libc::syscall(
@@ -1799,8 +1794,8 @@ fn waitid_blocking_through_a_tracked_clone_pidfd_reaps_its_child() {
         // A CLONE_PIDFD child that shares neither the caller's memory nor its
         // descriptor table: Detcore tracks its pidfd with the child's
         // identity (`register_clone_pidfd`), so a blocking wait through it
-        // is retained and reaps the child, where an untracked pidfd's
-        // blocking wait is refused.
+        // is retained and reaps the child from the model alone, without
+        // asking the host kernel what the descriptor names.
         let mut pidfd: libc::c_int = -1;
         let child = unsafe {
             libc::syscall(
@@ -1848,6 +1843,465 @@ fn waitid_blocking_through_a_tracked_clone_pidfd_reaps_its_child() {
         assert_eq!(info.si_code, libc::CLD_EXITED);
         assert_eq!(unsafe { info.si_status() }, 42);
         assert_eq!(unsafe { libc::close(pidfd) }, 0);
+    });
+}
+
+/// A child Detcore leaves the pidfd of out of its model, gated on a pipe
+/// the caller releases: `(child, pidfd, gate writer)`. CLONE_FILES is the
+/// shape a Rust guest can make safely; Go's vfork shape runs in
+/// `tests/c/clone_pidfd.c`, and both reach the wait untracked for the same
+/// reason (`clone_pidfd_address`).
+fn untracked_clone_child_with(exit_signal: libc::c_int) -> (libc::pid_t, libc::c_int, libc::c_int) {
+    let mut gate = [0; 2];
+    assert_eq!(unsafe { libc::pipe(gate.as_mut_ptr()) }, 0);
+    let mut pidfd: libc::c_int = -1;
+    let child = unsafe {
+        libc::syscall(
+            libc::SYS_clone,
+            (libc::CLONE_PIDFD | libc::CLONE_FILES | exit_signal) as libc::c_ulong,
+            0,
+            &mut pidfd as *mut libc::c_int,
+            0,
+            0,
+        )
+    };
+    assert!(child >= 0, "clone should succeed");
+    if child == 0 {
+        unsafe {
+            let mut byte = 0_u8;
+            let read = libc::read(gate[0], (&mut byte as *mut u8).cast(), 1);
+            libc::_exit(if read == 1 { 42 } else { 1 });
+        }
+    }
+    assert!(pidfd >= 0, "CLONE_PIDFD should store a pidfd");
+    (child as libc::pid_t, pidfd, gate[1])
+}
+
+fn untracked_clone_child() -> (libc::pid_t, libc::c_int, libc::c_int) {
+    untracked_clone_child_with(libc::SIGCHLD)
+}
+
+/// A helper that replaces `pidfd`'s number with a pipe end while a wait
+/// is parked on it, then releases the gated child.
+fn reuse_number_and_release(
+    pidfd: libc::c_int,
+    writer: libc::c_int,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let pause = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 10_000_000,
+        };
+        unsafe { libc::nanosleep(&pause, std::ptr::null_mut()) };
+        let mut spare = [0; 2];
+        assert_eq!(unsafe { libc::pipe(spare.as_mut_ptr()) }, 0);
+        assert_eq!(unsafe { libc::dup2(spare[0], pidfd) }, pidfd);
+        let byte = 1_u8;
+        assert_eq!(
+            unsafe { libc::write(writer, (&byte as *const u8).cast(), 1) },
+            1
+        );
+        unsafe {
+            libc::close(spare[0]);
+            libc::close(spare[1]);
+            libc::close(writer);
+        }
+    })
+}
+
+/// A blocking `waitid(P_PIDFD)` with `info` filled with a sentinel first,
+/// so a copyout shows in the six fields and nowhere else.
+fn blocking_pidfd_wait_with(
+    pidfd: libc::c_int,
+    info: &mut libc::siginfo_t,
+    options: libc::c_int,
+) -> libc::c_long {
+    unsafe {
+        std::ptr::write_bytes(
+            (info as *mut libc::siginfo_t).cast::<u8>(),
+            0xa5,
+            std::mem::size_of::<libc::siginfo_t>(),
+        );
+        libc::syscall(
+            libc::SYS_waitid,
+            libc::P_PIDFD,
+            pidfd,
+            info,
+            options,
+            std::ptr::null_mut::<libc::rusage>(),
+        )
+    }
+}
+
+fn blocking_pidfd_wait(pidfd: libc::c_int, info: &mut libc::siginfo_t) -> libc::c_long {
+    blocking_pidfd_wait_with(pidfd, info, libc::WEXITED)
+}
+
+fn assert_zeroed_waitid_error(info: &libc::siginfo_t) {
+    assert_eq!(info.si_signo, 0);
+    assert_eq!(info.si_errno, 0);
+    assert_eq!(info.si_code, 0);
+    assert_eq!(unsafe { info.si_pid() }, 0);
+    assert_eq!(unsafe { info.si_uid() }, 0);
+    assert_eq!(unsafe { info.si_status() }, 0);
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            (info as *const libc::siginfo_t).cast::<u8>(),
+            std::mem::size_of::<libc::siginfo_t>(),
+        )
+    };
+    assert_eq!(bytes[12], 0xa5, "the padding is not Linux's to write");
+}
+
+#[test]
+fn waitid_blocking_through_an_untracked_clone_pidfd_keeps_its_child() {
+    det_test_fn_sequential_ptrace(|| {
+        // The wait resolves the untracked pidfd at entry, in the caller's
+        // turn, and retains the process. A helper then replaces the
+        // number with a pipe end while the wait is parked and releases
+        // the child, so a wait that polled the number would answer EBADF
+        // where Linux reaps the child. Go's os/exec is the real program
+        // behind this: its vfork pidfd is untracked for the same reason,
+        // and the typed refusal stopped the whole run.
+        let (child, pidfd, writer) = untracked_clone_child();
+        let helper = reuse_number_and_release(pidfd, writer);
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let waited = blocking_pidfd_wait(pidfd, &mut info);
+        let error = std::io::Error::last_os_error();
+        helper.join().expect("helper thread");
+        assert_eq!(
+            waited, 0,
+            "the retained child, not the reused number, is waited for: {error}"
+        );
+        assert_eq!(unsafe { info.si_pid() }, child);
+        assert_eq!(info.si_code, libc::CLD_EXITED);
+        assert_eq!(unsafe { info.si_status() }, 42);
+    });
+}
+
+#[test]
+fn waitid_blocking_through_a_reaped_untracked_pidfd_answers_echild() {
+    det_test_fn_sequential_ptrace(|| {
+        // The kernel prints no process for a pidfd whose child was
+        // reaped, and Linux answers ECHILD with the zeroed fields rather
+        // than refusing a descriptor it can still name.
+        let (child, pidfd, writer) = untracked_clone_child();
+        let byte = 1_u8;
+        assert_eq!(
+            unsafe { libc::write(writer, (&byte as *const u8).cast(), 1) },
+            1
+        );
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        assert_eq!(blocking_pidfd_wait(pidfd, &mut info), -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        assert_zeroed_waitid_error(&info);
+    });
+}
+
+#[test]
+fn waitid_blocking_through_a_regular_file_answers_ebadf() {
+    // One file per test process, named before the helper, as the flock
+    // test names its lock file.
+    use std::os::unix::ffi::OsStrExt;
+    static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let mut file_path = std::env::var_os("TMPDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+    file_path.push(format!(
+        "detcore-waitid-regular-{}-{id}",
+        std::process::id()
+    ));
+    let path = std::ffi::CString::new(file_path.as_os_str().as_bytes())
+        .expect("file path contains no NUL");
+    det_test_fn_sequential_ptrace(move || {
+        // Detcore models a regular file without knowing whether it is a
+        // pidfd received from outside, so the model alone cannot answer.
+        // The host descriptor settles it, and Linux's EBADF stands in
+        // place of a refusal.
+        let fd = unsafe {
+            libc::open(
+                path.as_bytes_with_nul().as_ptr().cast(),
+                libc::O_CREAT | libc::O_CLOEXEC | libc::O_RDWR | libc::O_TRUNC,
+                0o600,
+            )
+        };
+        assert!(fd >= 0, "open errno={:?}", nix::errno::Errno::last());
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        assert_eq!(blocking_pidfd_wait(fd, &mut info), -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EBADF)
+        );
+        assert_zeroed_waitid_error(&info);
+        // A faulting output wins over the proven errno, as Linux's stores
+        // on the way out do.
+        let faulted = unsafe {
+            libc::syscall(
+                libc::SYS_waitid,
+                libc::P_PIDFD,
+                fd,
+                1_usize,
+                libc::WEXITED,
+                std::ptr::null_mut::<libc::rusage>(),
+            )
+        };
+        assert_eq!(faulted, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EFAULT)
+        );
+        let path_fd = unsafe {
+            libc::open(
+                path.as_bytes_with_nul().as_ptr().cast(),
+                libc::O_CLOEXEC | libc::O_PATH,
+            )
+        };
+        assert!(path_fd >= 0);
+        assert_eq!(blocking_pidfd_wait(path_fd, &mut info), -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EBADF)
+        );
+        assert_zeroed_waitid_error(&info);
+        assert_eq!(unsafe { libc::close(path_fd) }, 0);
+        // A regular file is unknown to the model, so a nonblocking one
+        // reaches the host flags read and then the kernel's one-shot
+        // answer, with no classification in between.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        assert_eq!(blocking_pidfd_wait(fd, &mut info), -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EBADF)
+        );
+        assert_zeroed_waitid_error(&info);
+        assert_eq!(unsafe { libc::close(fd) }, 0);
+        // A closed number, missing from a table the reader can list.
+        assert_eq!(blocking_pidfd_wait(fd, &mut info), -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EBADF)
+        );
+        assert_zeroed_waitid_error(&info);
+        unsafe { libc::unlink(path.as_bytes_with_nul().as_ptr().cast()) };
+    });
+}
+
+#[test]
+fn waitid_clone_child_through_an_untracked_pidfd_keeps_its_child() {
+    det_test_fn_sequential_ptrace(|| {
+        // Go's own path, parked. A child with no exit signal isn't a
+        // terminal child the scheduler models, so the wait stays on the
+        // legacy kernel-poll loop with __WCLONE, while a helper replaces
+        // the number and then releases the child. The probes have to name
+        // the retained process throughout; the zombie-by-entry guest in
+        // clone_pidfd.c can't show that.
+        const WCLONE: libc::c_int = 0x8000_0000_u32 as libc::c_int;
+        let (child, pidfd, writer) = untracked_clone_child_with(0);
+        let helper = reuse_number_and_release(pidfd, writer);
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let waited = blocking_pidfd_wait_with(pidfd, &mut info, libc::WEXITED | WCLONE);
+        let error = std::io::Error::last_os_error();
+        helper.join().expect("helper thread");
+        assert_eq!(
+            waited, 0,
+            "the parked clone child, not the reused number, is waited for: {error}"
+        );
+        assert_eq!(unsafe { info.si_pid() }, child);
+        assert_eq!(info.si_code, libc::CLD_EXITED);
+        assert_eq!(unsafe { info.si_status() }, 42);
+    });
+}
+
+#[test]
+fn waitid_blocking_through_an_autoreaped_untracked_pidfd_answers_echild() {
+    det_test_fn_sequential_ptrace(|| {
+        // With SIGCHLD ignored the scheduler consumes the exit at the
+        // logical exit, while the host task can still be tearing down
+        // and its fdinfo can still print the number. The wait has to
+        // answer from the scheduler's gone record, not from that race.
+        unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+        let (_child, pidfd, writer) = untracked_clone_child();
+        let byte = 1_u8;
+        assert_eq!(
+            unsafe { libc::write(writer, (&byte as *const u8).cast(), 1) },
+            1
+        );
+        let pause = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 100_000_000,
+        };
+        unsafe { libc::nanosleep(&pause, std::ptr::null_mut()) };
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        assert_eq!(blocking_pidfd_wait(pidfd, &mut info), -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        assert_zeroed_waitid_error(&info);
+    });
+}
+
+#[test]
+fn waitid_thread_pidfd_answers_echild() {
+    extern "C" fn gated_thread(gate: *mut libc::c_void) -> libc::c_int {
+        let mut byte = 0_u8;
+        unsafe {
+            libc::read(gate as libc::c_int, (&mut byte as *mut u8).cast(), 1);
+        }
+        0
+    }
+    det_test_fn_sequential_ptrace(|| {
+        // No thread sits on any process's children list, so Linux's wait
+        // through a thread pidfd is ECHILD in every option shape. The
+        // clone below is untracked for the same reason Go's is, so the
+        // host read is what names it. Glibc's clone wrapper does the
+        // spawning, since a raw SYS_clone would return through a stack
+        // frame the new thread doesn't have.
+        let mut gate = [0; 2];
+        assert_eq!(unsafe { libc::pipe(gate.as_mut_ptr()) }, 0);
+        let mut stack = vec![0_u8; 1 << 16];
+        let top = unsafe { stack.as_mut_ptr().add(stack.len()) };
+        let top = (top as usize & !15) as *mut u8;
+        let mut pidfd: libc::c_int = -1;
+        let thread = unsafe {
+            libc::clone(
+                gated_thread,
+                top.cast(),
+                libc::CLONE_PIDFD | libc::CLONE_VM | libc::CLONE_THREAD | libc::CLONE_SIGHAND,
+                gate[0] as *mut libc::c_void,
+                &mut pidfd,
+                std::ptr::null_mut::<libc::c_void>(),
+                std::ptr::null_mut::<libc::c_void>(),
+            )
+        };
+        assert!(thread > 0, "clone errno={:?}", nix::errno::Errno::last());
+        assert!(pidfd >= 0);
+        const WCLONE: libc::c_int = 0x8000_0000_u32 as libc::c_int;
+        let answers_echild = |options: libc::c_int| {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            assert_eq!(blocking_pidfd_wait_with(pidfd, &mut info, options), -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ECHILD),
+                "options {options:#x}"
+            );
+            assert_zeroed_waitid_error(&info);
+        };
+        for options in [
+            libc::WEXITED,
+            libc::WEXITED | WCLONE,
+            libc::WEXITED | 0x4000_0000,
+            libc::WSTOPPED,
+        ] {
+            answers_echild(options);
+        }
+        // Released and exited, it answers the same. The unit case decides
+        // teardown landing between the reads, which a guest can't schedule.
+        let byte = 1_u8;
+        assert_eq!(
+            unsafe { libc::write(gate[1], (&byte as *const u8).cast(), 1) },
+            1
+        );
+        let pause = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 100_000_000,
+        };
+        unsafe { libc::nanosleep(&pause, std::ptr::null_mut()) };
+        answers_echild(libc::WEXITED);
+        drop(stack);
+    });
+}
+
+#[test]
+fn waitid_untracked_blocking_refuses_where_no_host_read_proves_it() {
+    // The default configuration claims no host task reads, as an in-guest
+    // backend doesn't. The oracle checks the refusal itself, since the
+    // guest errno alone can't tell a named refusal from the narrow
+    // EOPNOTSUPP exception.
+    let config = detcore::Config {
+        max_timeslice: None,
+        sequentialize_threads: true,
+        ..Default::default()
+    };
+    detcore_testutils::det_test_fn_with_config(
+        true,
+        || {
+            let (_child, pidfd, writer) = untracked_clone_child();
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            assert_eq!(blocking_pidfd_wait(pidfd, &mut info), -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EOPNOTSUPP)
+            );
+            assert_zeroed_waitid_error(&info);
+            let byte = 1_u8;
+            unsafe { libc::write(writer, (&byte as *const u8).cast(), 1) };
+        },
+        config,
+        |output, mut state| {
+            assert_eq!(output.status, reverie::ExitStatus::Exited(0));
+            assert!(
+                state.take_unsupported_syscalls().contains("waitid"),
+                "the named refusal fired, not a fail-open errno"
+            );
+        },
+    );
+}
+
+#[test]
+fn waitid_reads_the_calling_threads_own_table() {
+    static RESULT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+    extern "C" fn waiter(_arg: *mut libc::c_void) -> libc::c_int {
+        let (child, pidfd, writer) = untracked_clone_child();
+        let byte = 1_u8;
+        unsafe { libc::write(writer, (&byte as *const u8).cast(), 1) };
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let waited = blocking_pidfd_wait(pidfd, &mut info);
+        let ok =
+            waited == 0 && unsafe { info.si_pid() } == child && unsafe { info.si_status() } == 42;
+        RESULT.store(i64::from(ok), Ordering::SeqCst);
+        0
+    }
+    det_test_fn_sequential_ptrace(|| {
+        // A thread cloned without CLONE_FILES waits on an untracked
+        // pidfd its leader doesn't hold. Reading through the leader
+        // would answer EBADF for a live child, or retain whatever the
+        // leader happened to hold at that number.
+        RESULT.store(-1, Ordering::SeqCst);
+        let mut stack = vec![0_u8; 1 << 16];
+        let top = unsafe { stack.as_mut_ptr().add(stack.len()) };
+        let top = (top as usize & !15) as *mut u8;
+        let thread = unsafe {
+            libc::clone(
+                waiter,
+                top.cast(),
+                libc::CLONE_VM | libc::CLONE_THREAD | libc::CLONE_SIGHAND,
+                std::ptr::null_mut::<libc::c_void>(),
+            )
+        };
+        assert!(thread > 0, "clone errno={:?}", nix::errno::Errno::last());
+        for _ in 0..100 {
+            if RESULT.load(Ordering::SeqCst) >= 0 {
+                break;
+            }
+            let pause = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 10_000_000,
+            };
+            unsafe { libc::nanosleep(&pause, std::ptr::null_mut()) };
+        }
+        assert_eq!(RESULT.load(Ordering::SeqCst), 1, "the caller's own pidfd");
     });
 }
 

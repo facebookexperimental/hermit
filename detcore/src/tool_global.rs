@@ -7554,6 +7554,11 @@ impl GlobalState {
                         )
                     }),
             ),
+            GlobalRequest::HostPidfdTarget(named) => {
+                let scheduler = self.lock_rpc_scheduler(false).await;
+                let incarnation = self.inodes.lock().unwrap().incarnation(named.as_raw());
+                R::HostPidfdTarget(scheduler.host_pidfd_target(named, incarnation))
+            }
             GlobalRequest::PosixTimerThread(process, named) => R::PosixTimerThread(
                 self.lock_rpc_scheduler(false)
                     .await
@@ -9883,9 +9888,11 @@ pub enum SignalScope {
 /// same revision brings `ChildWaitSnapshot` itself into the digest (domain
 /// 19, `CHILD_WAIT_SNAPSHOT_WIRE`), as 67 brought `TaskStatFacts`, because
 /// types.rs sits outside every digested file and a later field on it would
-/// otherwise move the reply's layout with the fingerprint unchanged; 78 is
-/// current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 78;
+/// otherwise move the reply's layout with the fingerprint unchanged. 79
+/// adds the `HostPidfdTarget` pair, which a blocking wait uses to resolve
+/// a pidfd Detcore did not track, and digests that answer with
+/// `SchedValue`; 79 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 79;
 
 /// A pseudoterminal's reader lock, `GlobalRequest::PtyReader`'s key: the
 /// terminal every reader of it shares, as `n_tty_read`'s
@@ -11173,6 +11180,10 @@ pub enum GlobalRequest {
     /// is stamped with at its open and each served write compares
     /// (`crate::fd::proc_mem_writer`). Appended last.
     ProcessImageId(DetPid),
+    /// What the scheduler knows about the number a host pidfd names
+    /// (`Scheduler::host_pidfd_target`), for a blocking wait resolving a
+    /// pidfd Detcore did not track. Appended last.
+    HostPidfdTarget(DetPid),
 }
 
 /// What a guest thread publishes of its CPU accounting with a request
@@ -11666,6 +11677,8 @@ pub enum GlobalResponse {
     CaptureForeignFd(Result<ForeignCapture, i32>),
     /// The answer to `GlobalRequest::ProcessImageId`. Appended last.
     ProcessImageId(Option<crate::fd::ProcessImageId>),
+    /// The answer to `GlobalRequest::HostPidfdTarget`. Appended last.
+    HostPidfdTarget(crate::scheduler::HostPidfdTarget),
 }
 
 /// Read only the mapping predicate through a backend's synchronous external
@@ -16660,6 +16673,23 @@ where
     let response = send_and_update_time(guest, GlobalRequest::CpuClockProcess(named)).await;
     match response.1 {
         GlobalResponse::CpuClockProcess(process) => process,
+        _ => unreachable!(),
+    }
+}
+
+/// What the scheduler knows about the number a host pidfd names
+/// (`Scheduler::host_pidfd_target`), in one lookup under one lock.
+pub(crate) async fn host_pidfd_target<G, T>(
+    guest: &mut G,
+    named: DetPid,
+) -> crate::scheduler::HostPidfdTarget
+where
+    G: Guest<Detcore<T>>,
+    T: RunMode,
+{
+    let response = send_and_update_time(guest, GlobalRequest::HostPidfdTarget(named)).await;
+    match response.1 {
+        GlobalResponse::HostPidfdTarget(target) => target,
         _ => unreachable!(),
     }
 }

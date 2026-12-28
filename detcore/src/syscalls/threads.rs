@@ -639,7 +639,10 @@ fn copy_waitid_info(
 /// to mirror, and a faulting output must not turn the refusal into a
 /// kernel-looking EFAULT. A descriptor Detcore cannot classify is the
 /// other way, because the emulated path copies out for its matching
-/// refusal and the backends should not disagree about the buffer.
+/// refusal and the backends should not disagree about the buffer. The
+/// errnos a proven host descriptor answers there aren't refusals at
+/// all — EBADF and ECHILD are Linux's, and EOPNOTSUPP names a stable
+/// pidfd Detcore can't retain — so they carry the copyout too.
 fn waitid_error(memory: &mut impl MemoryAccess, call: syscalls::Waitid, errno: Errno) -> Error {
     match copy_waitid_info(memory, call, &GuestSiginfo::zeroed()) {
         Ok(()) => errno.into(),
@@ -2482,15 +2485,282 @@ fn snapshot_process_group(pid: Pid) -> Result<libc::pid_t, Errno> {
     }
 }
 
-fn guest_fd_status_flags(pid: Pid, fd: libc::c_int) -> Result<libc::c_int, Errno> {
-    let path = format!("/proc/{}/fdinfo/{}", pid.as_raw(), fd);
-    let contents = std::fs::read_to_string(path).map_err(|_| Errno::EBADF)?;
-    let flags = contents
-        .lines()
-        .find_map(|line| line.strip_prefix("flags:"))
-        .map(str::trim)
-        .ok_or(Errno::EINVAL)?;
-    libc::c_int::from_str_radix(flags, 8).map_err(|_| Errno::EINVAL)
+/// Whether the tracer can read a guest's descriptor table from host
+/// procfs at all. The backend's host reads have to reach guest threads,
+/// the tool must not share the guest's descriptor table, and guest tids
+/// have to name host tasks, which leaves ptrace and e9patch. Inside a
+/// guest, procfs is the guest's own surface and its numbers aren't
+/// Detcore's to trust; under DBT or KVM the numbers name another task
+/// entirely. Status flags and a closed number need only this proof,
+/// because the tracer sits outside the guest's chroot and PID namespace
+/// and neither answer interprets the `Pid:` line. The fifo and stream
+/// host reads gate themselves the same way, in `fifo_peer` and
+/// `stream_task_gone`.
+fn tracer_can_read_guest_fd_table(backend: BackendCapabilities, physical_tid: Option<i32>) -> bool {
+    backend.host_task_reads_reach_guest_threads
+        && !backend.tool_shares_guest_descriptor_table
+        && crate::procfs_inode::guest_tids_name_host_tasks(&backend, physical_tid)
+}
+
+/// Whether a host descriptor read can name the process a pidfd holds,
+/// which needs more than the table being readable. A caller in a nested
+/// PID namespace numbers tasks differently than the fdinfo does, a
+/// changed root moves the surface the guest sees, and sequentialized
+/// threads are what make the caller's turn order the reads.
+fn host_pidfd_identity_is_proven(
+    backend: BackendCapabilities,
+    physical_tid: Option<i32>,
+    nested_pid_namespace: bool,
+    changed_root: bool,
+    sequentialize_threads: bool,
+) -> bool {
+    tracer_can_read_guest_fd_table(backend, physical_tid)
+        && !nested_pid_namespace
+        && !changed_root
+        && sequentialize_threads
+}
+
+/// What the host kernel holds at a descriptor number Detcore cannot
+/// classify from its own model, read through the calling thread, whose table may not be its
+/// leader's, from `/proc/<tid>/fdinfo/<fd>` and
+/// the link beside it, where `tracer_can_read_guest_fd_table` holds.
+/// Linux resolves a pidfd once, at entry (`kernel_waitid_prepare`,
+/// kernel/exit.c), and this is that resolution read back:
+/// `pidfd_show_fdinfo` (fs/pidfs.c) prints the process number in the
+/// reader's PID namespace, or -1 once the task is released. The gate is
+/// what makes that number a DetPid, not a habit of today's ids.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HostDescriptor {
+    /// A pidfd. `target` is `None` where the kernel printed -1, and
+    /// `ino` is the pidfs inode, which one read can compare with the
+    /// next: the kernel gives every pidfd for one task the same inode
+    /// and never hands a released task's inode out again, so agreement
+    /// proves the same task rather than the same file.
+    Pidfd {
+        target: Option<DetPid>,
+        ino: u64,
+        flags: libc::c_int,
+    },
+    /// A file that is not a pidfd, or an `O_PATH` descriptor, which
+    /// `fdget` does not open either way: Linux answers EBADF.
+    NotPidfd { flags: libc::c_int },
+    /// The link or the fdinfo could not be read as Linux writes them, so
+    /// the kind is not proven and only the status flags stand.
+    Unknown { flags: libc::c_int },
+}
+
+impl HostDescriptor {
+    fn flags(self) -> libc::c_int {
+        match self {
+            Self::Pidfd { flags, .. } | Self::NotPidfd { flags } | Self::Unknown { flags } => flags,
+        }
+    }
+}
+
+/// Why a host descriptor read produced no descriptor. A closed number is
+/// proven only where the descriptor's entry is missing from a table the
+/// reader can see; a dumpable-0 guest, a permission failure, or text
+/// Linux never prints proves nothing, and a blocking wait refuses.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HostDescriptorError {
+    Closed,
+    Unreadable,
+}
+
+/// The descriptor Linux's `fdinfo` text and `fd` link describe. The link
+/// decides the kind, because only a pidfd links to `anon_inode:[pidfd]`,
+/// while a `Pid:` line alone is a format other files could grow. Status
+/// flags Linux did not print as octal prove nothing.
+fn parse_host_descriptor(
+    fdinfo: &str,
+    link: Option<&std::ffi::OsStr>,
+) -> Result<HostDescriptor, HostDescriptorError> {
+    let field = |name: &str| {
+        fdinfo
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .map(str::trim)
+    };
+    let flags = field("flags:")
+        .and_then(|flags| libc::c_int::from_str_radix(flags, 8).ok())
+        .ok_or(HostDescriptorError::Unreadable)?;
+    if flags & libc::O_PATH != 0 {
+        return Ok(HostDescriptor::NotPidfd { flags });
+    }
+    let Some(link) = link else {
+        return Ok(HostDescriptor::Unknown { flags });
+    };
+    if link != std::ffi::OsStr::new("anon_inode:[pidfd]") {
+        return Ok(HostDescriptor::NotPidfd { flags });
+    }
+    let parsed = field("Pid:")
+        .and_then(|pid| pid.parse::<libc::pid_t>().ok())
+        .zip(field("ino:").and_then(|ino| ino.parse::<u64>().ok()));
+    Ok(match parsed {
+        Some((-1, ino)) => HostDescriptor::Pidfd {
+            target: None,
+            ino,
+            flags,
+        },
+        Some((pid, ino)) if pid > 0 => HostDescriptor::Pidfd {
+            target: Some(DetPid::from_raw(pid)),
+            ino,
+            flags,
+        },
+        _ => HostDescriptor::Unknown { flags },
+    })
+}
+
+fn host_descriptor(tid: Pid, fd: libc::c_int) -> Result<HostDescriptor, HostDescriptorError> {
+    let table = format!("/proc/{}", tid.as_raw());
+    let fdinfo = match std::fs::read_to_string(format!("{table}/fdinfo/{fd}")) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Missing proves closed only from a table this reader can
+            // list; an unlistable one hides every number alike.
+            return Err(
+                if crate::util::find_in_directory(
+                    std::path::Path::new(&format!("{table}/fdinfo")),
+                    |_| Some(()),
+                )
+                .is_ok()
+                {
+                    HostDescriptorError::Closed
+                } else {
+                    HostDescriptorError::Unreadable
+                },
+            );
+        }
+        Err(_) => return Err(HostDescriptorError::Unreadable),
+    };
+    let link = std::fs::read_link(format!("{table}/fd/{fd}")).ok();
+    parse_host_descriptor(&fdinfo, link.as_deref().map(std::path::Path::as_os_str))
+}
+
+/// What a blocking wait may do with the pidfd the host kernel named.
+/// Every errno here has its own reason, because `EOPNOTSUPP` without one
+/// is the broad fail-open the ruling refused: it goes only to a pidfd
+/// whose target is a stable process Detcore never knew. Disagreement between the reads isn't
+/// unsupported at all. It's unproven, so it refuses.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HostPidfdRetention {
+    /// The process, with the incarnation of its number.
+    Retained(DetPid, u32),
+    /// Linux's `ECHILD`: no task behind the pidfd, or an exit the
+    /// scheduler already consumed.
+    Gone,
+    /// Linux's `EBADF`.
+    NotPidfd,
+    /// A stable pidfd for a non-leader thread, live or exited. No
+    /// thread is a waitable child, so Linux answers ECHILD.
+    Thread,
+    /// A stable pidfd for a number with no scheduler record: a process
+    /// outside the run, or one Detcore never registered.
+    Outside,
+    /// The reads disagreed, or the second one failed. Nothing is proven.
+    Unstable,
+    /// The first read proved no kind.
+    Unknown,
+}
+
+/// The retention two descriptor reads and one scheduler lookup prove
+/// between them. A descriptor that isn't a pidfd, and one with no task
+/// behind it, are each true at the instant of the first read, so neither
+/// needs a second. A named target does, whatever the scheduler said: the
+/// second read has to carry the same pidfs inode and the same number, or
+/// -1 for a gone exit or a thread, since the host teardown
+/// can finish between the reads and that transition still names the same
+/// task. Status flags may change, because a flag flip isn't an identity
+/// change, and the wait keeps the flags it sampled first.
+fn host_pidfd_retention(
+    first: HostDescriptor,
+    target: Option<crate::scheduler::HostPidfdTarget>,
+    second: Option<Result<HostDescriptor, HostDescriptorError>>,
+) -> HostPidfdRetention {
+    use crate::scheduler::HostPidfdTarget;
+    let (named, ino) = match first {
+        HostDescriptor::NotPidfd { .. } => return HostPidfdRetention::NotPidfd,
+        HostDescriptor::Unknown { .. } => return HostPidfdRetention::Unknown,
+        HostDescriptor::Pidfd { target: None, .. } => return HostPidfdRetention::Gone,
+        HostDescriptor::Pidfd {
+            target: Some(named),
+            ino,
+            ..
+        } => (named, ino),
+    };
+    let (
+        Some(target),
+        Some(Ok(HostDescriptor::Pidfd {
+            target: reread,
+            ino: reread_ino,
+            ..
+        })),
+    ) = (target, second)
+    else {
+        return HostPidfdRetention::Unstable;
+    };
+    if reread_ino != ino {
+        return HostPidfdRetention::Unstable;
+    }
+    match (target, reread) {
+        (HostPidfdTarget::Process { incarnation }, Some(reread)) if reread == named => {
+            HostPidfdRetention::Retained(named, incarnation)
+        }
+        (HostPidfdTarget::Gone, Some(reread)) if reread == named => HostPidfdRetention::Gone,
+        (HostPidfdTarget::Gone, None) => HostPidfdRetention::Gone,
+        (HostPidfdTarget::Thread, Some(reread)) if reread == named => HostPidfdRetention::Thread,
+        (HostPidfdTarget::Thread, None) => HostPidfdRetention::Thread,
+        (HostPidfdTarget::Unknown, Some(reread)) if reread == named => HostPidfdRetention::Outside,
+        _ => HostPidfdRetention::Unstable,
+    }
+}
+
+/// The retention for the descriptor at `fd`, from the read the caller
+/// took in its turn. The clone that made such a pidfd proved nothing at
+/// the time — a vfork child shares the caller's memory and runs first,
+/// so it can rewrite the pidfd word, and a sibling can reuse the number
+/// before the caller resumes (`clone_pidfd_address`, issue 4443) — but a
+/// wait resolves its descriptor at its own entry, and the gate plus the
+/// caller's turn order these reads. One channel stays unordered: a
+/// background call of a sibling entering the kernel at a host-timed
+/// moment. The second read is what catches it, since a number closed or
+/// reused between the reads can't present the same pidfs inode for the
+/// same task, and disagreement refuses rather than answering. Flags are
+/// the exception, as `host_pidfd_retention` explains.
+async fn retain_host_pidfd<T, G>(
+    guest: &mut G,
+    fd: libc::c_int,
+    first: HostDescriptor,
+) -> HostPidfdRetention
+where
+    T: RunMode,
+    G: Guest<Detcore<T>>,
+{
+    let HostDescriptor::Pidfd {
+        target: Some(named),
+        ..
+    } = first
+    else {
+        return host_pidfd_retention(first, None, None);
+    };
+    let target = crate::tool_global::host_pidfd_target(guest, named).await;
+    host_pidfd_retention(first, Some(target), Some(host_descriptor(guest.tid(), fd)))
+}
+
+/// The errno a proven retention answers, or `None` where the wait
+/// refuses. Linux never waits on a thread, so a thread pidfd is ECHILD
+/// in every option shape, measured on this host's kernel for WEXITED,
+/// __WALL, __WCLONE and WSTOPPED alike. Only a process Detcore never
+/// knew is unsupported.
+fn host_pidfd_errno(retention: HostPidfdRetention) -> Option<Errno> {
+    match retention {
+        HostPidfdRetention::NotPidfd => Some(Errno::EBADF),
+        HostPidfdRetention::Gone | HostPidfdRetention::Thread => Some(Errno::ECHILD),
+        HostPidfdRetention::Outside => Some(Errno::EOPNOTSUPP),
+        HostPidfdRetention::Retained(..)
+        | HostPidfdRetention::Unstable
+        | HostPidfdRetention::Unknown => None,
+    }
 }
 
 /// What a `waitid(P_PIDFD)` descriptor names, retained at entry: the
@@ -2499,13 +2769,15 @@ fn guest_fd_status_flags(pid: Pid, fd: libc::c_int) -> Result<libc::c_int, Errno
 /// for, as Linux's held struct pid reference preserves it (`kernel_waitid`,
 /// kernel/exit.c). Classifies as `emulated_waitid::pidfd_target` does for
 /// the emulated path, except that the process is held by its number and the
-/// incarnation that number had when the pidfd was created
+/// incarnation that number had when Detcore learned the pidfd's identity
 /// (`DetFd::pidfd_identity`), so a pidfd without that incarnation is unknown
-/// here.
+/// here. A pidfd the model doesn't hold can still be resolved at the wait's
+/// entry, where `host_pidfd_identity_is_proven` holds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RetainedPidfdWait {
-    /// The process the pidfd names, the incarnation its number had when the
-    /// pidfd was created, and whether its description is nonblocking.
+    /// The process the pidfd names, the incarnation its number had when
+    /// Detcore learned the identity, and whether its description is
+    /// nonblocking.
     Process {
         target: DetPid,
         incarnation: u32,
@@ -7186,12 +7458,13 @@ impl<T: RunMode> Detcore<T> {
         // holds a struct pid reference taken at entry (`pidfd_get_pid`,
         // kernel/pid.c), so closing or reusing the descriptor number during
         // a blocking wait cannot change its target. A descriptor Detcore
-        // cannot classify, or one missing from its model, keeps the
-        // numeric-descriptor path below, fail-closed: missing is no proof
-        // that the number is closed, as Detcore leaves some real pidfds out
-        // of its model (`clone_pidfd_address`). On that path the kernel, or
-        // the host's fdinfo, answers EBADF for a closed number, and a
-        // blocking wait on a blocking descriptor is refused.
+        // cannot classify, or one missing from its model, is resolved
+        // against the host kernel below where the wait needs an identity:
+        // missing is no proof that the number is closed, as Detcore leaves
+        // some real pidfds out of its model (`clone_pidfd_address`), and
+        // Go's os/exec waits on exactly such a vfork pidfd. A polled wait
+        // keeps the numeric-descriptor path, where the kernel's own
+        // one-shot answer is the strongest evidence there is.
         let mut retained_pidfd: Option<(DetPid, u32)> = None;
         let mut pidfd_retained_nonblocking = false;
         if call.which() == libc::P_PIDFD as i32 {
@@ -7224,46 +7497,95 @@ impl<T: RunMode> Detcore<T> {
         // hand-off below, so before every scheduler question, pid lookup and
         // injection that names the number (`check_retained_pidfd`).
         check_retained_pidfd(guest, retained_pidfd, call).await?;
-        let retained_pidfd_target = retained_pidfd.map(|(target, _)| target);
         // A blocking waitid on an O_NONBLOCK pidfd must return EAGAIN rather
         // than being converted to WNOHANG. Acquire the scheduler resource first,
         // then snapshot the flags and issue the one-shot wait without another
         // yield. A retained pidfd's flags come from Detcore's descriptor
         // model, read at entry above; only an unclassified descriptor still
-        // reads the host's fdinfo.
-        let pidfd_nonblocking =
-            if call.which() == libc::P_PIDFD as i32 && call.options() & libc::WNOHANG == 0 {
-                resource_request(guest, rsrc.clone()).await;
-                // A hand-off: what follows asks the scheduler about the number.
-                check_retained_pidfd(guest, retained_pidfd, call).await?;
-                if retained_pidfd_target.is_some() {
-                    pidfd_retained_nonblocking
-                } else {
-                    match guest_fd_status_flags(guest.pid(), call.pid()) {
-                        Ok(flags) => flags & libc::O_NONBLOCK != 0,
-                        // The host's fdinfo is weaker evidence than a
-                        // kernel selector answer, and a closed number is
-                        // the case it decides: Linux answers EBADF with
-                        // the zeroed fields.
-                        Err(errno) => {
-                            return Err(waitid_error(&mut guest.memory(), call, errno));
+        // reads the host's fdinfo, and that read, taken in the caller's
+        // turn, is also what classifies it below.
+        let mut host_retention: Option<HostPidfdRetention> = None;
+        let pidfd_nonblocking = if call.which() == libc::P_PIDFD as i32
+            && call.options() & libc::WNOHANG == 0
+        {
+            resource_request(guest, rsrc.clone()).await;
+            // A hand-off: what follows asks the scheduler about the number.
+            check_retained_pidfd(guest, retained_pidfd, call).await?;
+            if retained_pidfd.is_some() {
+                pidfd_retained_nonblocking
+            } else if !tracer_can_read_guest_fd_table(
+                guest.config().backend,
+                guest.thread_state().physical_tid,
+            ) {
+                // No host read can name this descriptor here, so none is
+                // taken. WNOHANG keeps the kernel's own answer, while an
+                // unclassified wait without it keeps the refusal below
+                // until an in-guest mechanism is designed.
+                false
+            } else {
+                match host_descriptor(guest.tid(), call.pid()) {
+                    Err(HostDescriptorError::Closed) => {
+                        return Err(waitid_error(&mut guest.memory(), call, Errno::EBADF));
+                    }
+                    Err(HostDescriptorError::Unreadable) => {
+                        host_retention = Some(HostPidfdRetention::Unknown);
+                        false
+                    }
+                    Ok(descriptor) => {
+                        let nonblocking = descriptor.flags() & libc::O_NONBLOCK != 0;
+                        // Only a blocking wait needs an identity, and only
+                        // where the stronger gate holds. A nonblocking one
+                        // keeps the kernel's one-shot answer on the number,
+                        // in a nested namespace or after a chroot too,
+                        // because the flags don't interpret any pid.
+                        if !nonblocking
+                            && host_pidfd_identity_is_proven(
+                                guest.config().backend,
+                                guest.thread_state().physical_tid,
+                                guest.thread_state().nested_pid_namespace,
+                                guest
+                                    .thread_state()
+                                    .changed_root
+                                    .load(std::sync::atomic::Ordering::SeqCst),
+                                guest.config().sequentialize_threads,
+                            )
+                        {
+                            let retention = retain_host_pidfd(guest, call.pid(), descriptor).await;
+                            if let HostPidfdRetention::Retained(target, incarnation) = retention {
+                                retained_pidfd = Some((target, incarnation));
+                            }
+                            host_retention = Some(retention);
                         }
+                        nonblocking
                     }
                 }
-            } else {
-                false
-            };
+            }
+        } else {
+            false
+        };
+        let retained_pidfd_target = retained_pidfd.map(|(target, _)| target);
         if call.which() == libc::P_PIDFD as i32
             && retained_pidfd_target.is_none()
             && call.options() & libc::WNOHANG == 0
             && !pidfd_nonblocking
         {
             // Polling a numeric pidfd cannot preserve Linux's held file
-            // reference if another thread closes and reuses the descriptor.
-            // Reject the blocking form until Detcore can retain that
-            // identity, through the same typed refusal the emulated path
-            // uses: strict mode stops the run, and only a guest that opted
-            // into unsupported syscalls gets EOPNOTSUPP, with the copyout.
+            // reference if another thread closes and reuses the descriptor,
+            // so a blocking wait that retained no process does not poll.
+            // Each errno has the reason `HostPidfdRetention` names. A file
+            // that is not a pidfd and a pidfd with no task behind it get
+            // Linux's own EBADF and ECHILD, and so does a thread pidfd,
+            // since no thread is a waitable child. Only a stable pidfd
+            // for a process Detcore never knew is genuinely unsupported,
+            // and the guest gets EOPNOTSUPP under the narrow
+            // rule-6 exception in docs/ARCHITECTURE.md: Go's os/exec is
+            // why, since a guest with a wait4 fallback needs an answer to
+            // fall back from. Disagreement, unreadable evidence, and every
+            // run the gate excludes keep the typed refusal.
+            let proven = host_retention.and_then(host_pidfd_errno);
+            if let Some(errno) = proven {
+                return Err(waitid_error(&mut guest.memory(), call, errno));
+            }
             return match self
                 .refuse_waitid(
                     guest,
@@ -9072,6 +9394,259 @@ mod tests {
             retained_pidfd_wait(FdType::Regular, None, libc::O_PATH, false),
             RetainedPidfdWait::NotPidfd
         );
+    }
+
+    #[test]
+    fn host_descriptor_proves_only_what_linux_printed() {
+        use super::HostDescriptor;
+        use super::parse_host_descriptor;
+        // Linux's own text for a blocking clone pidfd, and the same file
+        // after its process was reaped (measured against a live kernel).
+        let pidfd = "pos:\t0\nflags:\t02000002\nmnt_id:\t5\nino:\t2767673145\nPid:\t9\nNSpid:\t9\n";
+        let reaped =
+            "pos:\t0\nflags:\t02000002\nmnt_id:\t5\nino:\t2767673145\nPid:\t-1\nNSpid:\t-1\n";
+        let flags = libc::O_CLOEXEC | libc::O_RDWR;
+        assert_eq!(
+            parse_host_descriptor(pidfd, Some(std::ffi::OsStr::new("anon_inode:[pidfd]"))),
+            Ok(HostDescriptor::Pidfd {
+                target: Some(DetPid::from_raw(9)),
+                ino: 2767673145,
+                flags,
+            })
+        );
+        assert_eq!(
+            parse_host_descriptor(reaped, Some(std::ffi::OsStr::new("anon_inode:[pidfd]"))),
+            Ok(HostDescriptor::Pidfd {
+                target: None,
+                ino: 2767673145,
+                flags,
+            })
+        );
+        // The link decides the kind: a regular file whose fdinfo grew a
+        // Pid line is still no pidfd, and so is an O_PATH descriptor.
+        assert_eq!(
+            parse_host_descriptor(pidfd, Some(std::ffi::OsStr::new("/tmp/regular"))),
+            Ok(HostDescriptor::NotPidfd { flags })
+        );
+        let path = "pos:\t0\nflags:\t010000000\nmnt_id:\t5\nino:\t7\n";
+        assert_eq!(
+            parse_host_descriptor(path, Some(std::ffi::OsStr::new("anon_inode:[pidfd]"))),
+            Ok(HostDescriptor::NotPidfd {
+                flags: libc::O_PATH
+            })
+        );
+        // Nothing unproven names a process: no link, no Pid or ino line,
+        // a pid Linux never prints, and flags that are not octal.
+        for fdinfo in [
+            "pos:\t0\nflags:\t02000002\nmnt_id:\t5\nino:\t7\n",
+            "pos:\t0\nflags:\t02000002\nmnt_id:\t5\nPid:\t9\n",
+            "pos:\t0\nflags:\t02000002\nmnt_id:\t5\nino:\t7\nPid:\t0\n",
+            "pos:\t0\nflags:\t02000002\nmnt_id:\t5\nino:\t7\nPid:\t-2\n",
+        ] {
+            assert_eq!(
+                parse_host_descriptor(fdinfo, Some(std::ffi::OsStr::new("anon_inode:[pidfd]"))),
+                Ok(HostDescriptor::Unknown { flags }),
+                "{fdinfo:?}"
+            );
+        }
+        // A name that isn't UTF-8 is ordinary Linux, and still no pidfd.
+        assert_eq!(
+            parse_host_descriptor(
+                pidfd,
+                Some(std::os::unix::ffi::OsStrExt::from_bytes(b"/tmp/bad-\xff"))
+            ),
+            Ok(HostDescriptor::NotPidfd { flags })
+        );
+        assert_eq!(
+            parse_host_descriptor(pidfd, None),
+            Ok(HostDescriptor::Unknown { flags })
+        );
+        assert_eq!(
+            parse_host_descriptor(
+                "flags:\t9\n",
+                Some(std::ffi::OsStr::new("anon_inode:[pidfd]"))
+            ),
+            Err(super::HostDescriptorError::Unreadable)
+        );
+        assert_eq!(
+            parse_host_descriptor("", None),
+            Err(super::HostDescriptorError::Unreadable)
+        );
+    }
+
+    #[test]
+    fn host_pidfd_identity_needs_every_clause() {
+        use super::host_pidfd_identity_is_proven;
+        // Ptrace and e9patch sequentialized are the runs a host read can
+        // speak for. Each other backend fails on its own clause, and so
+        // does ptrace in a nested namespace, under a changed root, or
+        // without the turn discipline.
+        for backend in [BackendCapabilities::PTRACE, BackendCapabilities::E9PATCH] {
+            assert!(host_pidfd_identity_is_proven(
+                backend, None, false, false, true
+            ));
+        }
+        for backend in [
+            BackendCapabilities::LITEINST_IN_GUEST,
+            BackendCapabilities::SABRE,
+            BackendCapabilities::DBT,
+            BackendCapabilities::KVM,
+        ] {
+            assert!(!host_pidfd_identity_is_proven(
+                backend, None, false, false, true
+            ));
+        }
+        let ptrace = BackendCapabilities::PTRACE;
+        assert!(!host_pidfd_identity_is_proven(
+            ptrace, None, true, false, true
+        ));
+        assert!(!host_pidfd_identity_is_proven(
+            ptrace, None, false, true, true
+        ));
+        assert!(!host_pidfd_identity_is_proven(
+            ptrace, None, false, false, false
+        ));
+        // Each mechanism clause on its own, flipped off ptrace, plus a
+        // physical tid beside the guest's own.
+        assert!(!host_pidfd_identity_is_proven(
+            ptrace,
+            Some(42),
+            false,
+            false,
+            true
+        ));
+        for flip in [
+            (|b: &mut BackendCapabilities| b.host_task_reads_reach_guest_threads = false)
+                as fn(&mut BackendCapabilities),
+            |b| b.tool_shares_guest_descriptor_table = true,
+            |b| b.provides_process_signal_control = true,
+        ] {
+            let mut backend = ptrace;
+            flip(&mut backend);
+            assert!(!super::tracer_can_read_guest_fd_table(backend, None));
+            assert!(!host_pidfd_identity_is_proven(
+                backend, None, false, false, true
+            ));
+        }
+        // Flags need less than identity: a nested namespace, a changed
+        // root and unsequentialized threads still leave the table readable.
+        assert!(super::tracer_can_read_guest_fd_table(ptrace, None));
+    }
+
+    #[test]
+    fn host_pidfd_retention_names_every_answer() {
+        use super::HostDescriptor;
+        use super::HostDescriptorError;
+        use super::HostPidfdRetention;
+        use super::host_pidfd_retention;
+        use crate::scheduler::HostPidfdTarget;
+        let named = DetPid::from_raw(9);
+        let pidfd = |target, ino, flags| HostDescriptor::Pidfd { target, ino, flags };
+        let first = pidfd(Some(named), 7, libc::O_RDWR);
+        let same = Some(Ok(first));
+        assert_eq!(
+            host_pidfd_retention(
+                first,
+                Some(HostPidfdTarget::Process { incarnation: 3 }),
+                same
+            ),
+            HostPidfdRetention::Retained(named, 3)
+        );
+        // A flag flip isn't an identity change.
+        assert_eq!(
+            host_pidfd_retention(
+                first,
+                Some(HostPidfdTarget::Process { incarnation: 3 }),
+                Some(Ok(pidfd(Some(named), 7, libc::O_RDWR | libc::O_NONBLOCK)))
+            ),
+            HostPidfdRetention::Retained(named, 3)
+        );
+        // Gone holds whether the host teardown has printed -1 yet, as
+        // long as the inode is the same task's.
+        for second in [same, Some(Ok(pidfd(None, 7, libc::O_RDWR)))] {
+            assert_eq!(
+                host_pidfd_retention(first, Some(HostPidfdTarget::Gone), second),
+                HostPidfdRetention::Gone
+            );
+        }
+        for second in [same, Some(Ok(pidfd(None, 7, libc::O_RDWR)))] {
+            assert_eq!(
+                host_pidfd_retention(first, Some(HostPidfdTarget::Thread), second),
+                HostPidfdRetention::Thread,
+                "host teardown between the reads is still ECHILD"
+            );
+        }
+        assert_eq!(
+            host_pidfd_retention(first, Some(HostPidfdTarget::Unknown), same),
+            HostPidfdRetention::Outside
+        );
+        // Disagreement never becomes an errno. A reused number, another
+        // task's pidfd, a regular file, a closed number, an unreadable
+        // table, and a process turned -1 with no gone record all refuse,
+        // whatever the scheduler said.
+        for target in [
+            HostPidfdTarget::Process { incarnation: 3 },
+            HostPidfdTarget::Gone,
+            HostPidfdTarget::Thread,
+            HostPidfdTarget::Unknown,
+        ] {
+            for second in [
+                Some(Ok(pidfd(Some(named), 8, libc::O_RDWR))),
+                Some(Ok(HostDescriptor::NotPidfd { flags: 0 })),
+                Some(Ok(HostDescriptor::Unknown { flags: 0 })),
+                Some(Err(HostDescriptorError::Closed)),
+                Some(Err(HostDescriptorError::Unreadable)),
+                None,
+            ] {
+                assert_eq!(
+                    host_pidfd_retention(first, Some(target), second),
+                    HostPidfdRetention::Unstable,
+                    "{target:?} {second:?}"
+                );
+            }
+        }
+        assert_eq!(
+            host_pidfd_retention(
+                first,
+                Some(HostPidfdTarget::Process { incarnation: 3 }),
+                Some(Ok(pidfd(None, 7, libc::O_RDWR)))
+            ),
+            HostPidfdRetention::Unstable
+        );
+        assert_eq!(
+            host_pidfd_retention(
+                first,
+                Some(HostPidfdTarget::Unknown),
+                Some(Ok(pidfd(Some(DetPid::from_raw(10)), 7, libc::O_RDWR)))
+            ),
+            HostPidfdRetention::Unstable
+        );
+        // Single-read answers need no lookup and no second read.
+        assert_eq!(
+            host_pidfd_retention(pidfd(None, 7, 0), None, None),
+            HostPidfdRetention::Gone
+        );
+        assert_eq!(
+            host_pidfd_retention(HostDescriptor::NotPidfd { flags: 0 }, None, None),
+            HostPidfdRetention::NotPidfd
+        );
+        assert_eq!(
+            host_pidfd_retention(HostDescriptor::Unknown { flags: 0 }, None, None),
+            HostPidfdRetention::Unknown
+        );
+        // Which errno each answer becomes, pinned rather than left in the
+        // handler. Only the outside process is unsupported.
+        for (retention, errno) in [
+            (HostPidfdRetention::NotPidfd, Some(Errno::EBADF)),
+            (HostPidfdRetention::Gone, Some(Errno::ECHILD)),
+            (HostPidfdRetention::Thread, Some(Errno::ECHILD)),
+            (HostPidfdRetention::Outside, Some(Errno::EOPNOTSUPP)),
+            (HostPidfdRetention::Unstable, None),
+            (HostPidfdRetention::Unknown, None),
+            (HostPidfdRetention::Retained(named, 3), None),
+        ] {
+            assert_eq!(super::host_pidfd_errno(retention), errno, "{retention:?}");
+        }
     }
 
     struct SchedParamMemory {

@@ -1340,6 +1340,31 @@ pub(crate) enum PidfdTargetState {
     Gone,
 }
 
+/// What the scheduler knows about the number a host pidfd names,
+/// decided once under one lock (`Scheduler::host_pidfd_target`). The
+/// wait that resolves an untracked pidfd needs these apart: only a
+/// process can be retained, a gone exit and a thread are Linux's
+/// `ECHILD`, and only a number with no record is unsupported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostPidfdTarget {
+    /// An existing process, a zombie included, with the incarnation of
+    /// its number.
+    Process { incarnation: u32 },
+    /// Exit recorded and consumed, by an ordinary reap, an autoreap, an
+    /// init-orphan reap, or Hermit itself for a process with no guest
+    /// parent. Linux releases the task at the reap, so a
+    /// wait through its pidfd is `ECHILD` however long the host teardown
+    /// takes to print -1.
+    Gone,
+    /// A thread that is not its leader, live or exited. No thread sits
+    /// on any process's children list, so Linux's wait through its
+    /// pidfd is always `ECHILD` and there's nothing to retain.
+    Thread,
+    /// No record at all: a process outside the run, or one Detcore
+    /// never registered.
+    Unknown,
+}
+
 /// Which end of a thread's priority band a run-queue admission targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AdmitSide {
@@ -17767,6 +17792,37 @@ impl Scheduler {
         self.process_exists(process).then_some(process)
     }
 
+    /// What the scheduler knows about `named` for a wait resolving a
+    /// host pidfd (`HostPidfdTarget`). One lookup under one lock, so
+    /// gone, thread and never-known cannot be read from two moments.
+    /// A gone number that a later task reuses is that task: registration
+    /// clears the gone record, and the live answer comes first here.
+    pub fn host_pidfd_target(&self, named: DetPid, incarnation: u32) -> HostPidfdTarget {
+        match self.cpu_clock_process(named) {
+            Some(process) if process == named => HostPidfdTarget::Process { incarnation },
+            Some(_) => HostPidfdTarget::Thread,
+            // An exited non-leader thread keeps its leader record, and an
+            // exited process with no guest parent was reaped by Hermit
+            // itself. Both would otherwise read as never-known until the
+            // host teardown printed -1, which is a host-timed answer.
+            None if self
+                .thread_tree
+                .thread_to_leader
+                .get(&named)
+                .is_some_and(|leader| *leader != named) =>
+            {
+                HostPidfdTarget::Thread
+            }
+            None if self.process_gone_for_pidfd(named)
+                || (self.exited_process_is_zombie(named).is_some()
+                    && self.thread_tree.parent_process(&named).is_none()) =>
+            {
+                HostPidfdTarget::Gone
+            }
+            None => HostPidfdTarget::Unknown,
+        }
+    }
+
     /// What the `sigev_notify_thread_id` `named` of a `timer_create` in
     /// `process` names. Linux's `good_sigevent` accepts only a task of the
     /// caller's thread group, found by its pid in the caller's namespace, so
@@ -32929,6 +32985,79 @@ mod test {
         scheduler.logically_kill_thread(&thread, &root, MmId::initial(root));
         assert_eq!(scheduler.cpu_clock_process(thread), None);
         assert_eq!(scheduler.cpu_clock_process(DetPid::from_raw(42)), None);
+    }
+
+    /// Every answer a wait resolving a host pidfd can get, from scheduler
+    /// records alone. An exited thread and an exited process with no
+    /// guest parent matter most: both used to read as never-known until
+    /// the host teardown printed -1.
+    #[test]
+    fn a_host_pidfd_names_a_process_a_thread_a_gone_exit_or_nothing() {
+        let mut scheduler = Scheduler::new(&Config::default());
+        let root = DetPid::from_raw(930_801);
+        let zombie = DetPid::from_raw(930_802);
+        let autoreaped = DetPid::from_raw(930_803);
+        let orphan = DetPid::from_raw(930_804);
+        scheduler.thread_tree.add_child(root, root, true);
+        for pid in [zombie, autoreaped, orphan] {
+            scheduler.thread_tree.add_child(root, pid, true);
+        }
+        assert_eq!(
+            scheduler.host_pidfd_target(zombie, 3),
+            HostPidfdTarget::Process { incarnation: 3 }
+        );
+        exit_process(&mut scheduler, zombie);
+        assert_eq!(
+            scheduler.host_pidfd_target(zombie, 3),
+            HostPidfdTarget::Process { incarnation: 3 },
+            "a zombie is still the process its pidfd names"
+        );
+        // An ordinary reap, then the number reused by a later process.
+        assert!(scheduler.consume_child_wait(root, zombie));
+        assert_eq!(
+            scheduler.host_pidfd_target(zombie, 3),
+            HostPidfdTarget::Gone
+        );
+        scheduler.thread_tree.add_child(root, zombie, true);
+        scheduler.pidfd_gone_processes.remove(&zombie);
+        assert_eq!(
+            scheduler.host_pidfd_target(zombie, 4),
+            HostPidfdTarget::Process { incarnation: 4 },
+            "registration clears the gone record, so reuse is the new task"
+        );
+        scheduler
+            .thread_tree
+            .set_sigchld_disposition(root, true, false);
+        exit_process(&mut scheduler, autoreaped);
+        assert_eq!(
+            scheduler.host_pidfd_target(autoreaped, 0),
+            HostPidfdTarget::Gone
+        );
+        // No guest parent: Hermit itself reaps it.
+        scheduler.thread_tree.process_parent.remove(&orphan);
+        exit_process(&mut scheduler, orphan);
+        assert_eq!(
+            scheduler.host_pidfd_target(orphan, 0),
+            HostPidfdTarget::Gone
+        );
+        // A thread, live and then exited, is never a waitable child.
+        let thread = DetTid::from_raw(930_805);
+        scheduler.thread_tree.add_child(root, thread, false);
+        register_known_thread(&mut scheduler, thread);
+        assert_eq!(
+            scheduler.host_pidfd_target(thread, 0),
+            HostPidfdTarget::Thread
+        );
+        scheduler.logically_kill_thread(&thread, &root, MmId::initial(root));
+        assert_eq!(
+            scheduler.host_pidfd_target(thread, 0),
+            HostPidfdTarget::Thread,
+            "an exited thread keeps its leader record"
+        );
+        assert_eq!(
+            scheduler.host_pidfd_target(DetPid::from_raw(930_899), 0),
+            HostPidfdTarget::Unknown
+        );
     }
 
     /// A process Linux no longer has, although its wait record remains (a

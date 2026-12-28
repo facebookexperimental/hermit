@@ -67684,7 +67684,9 @@ fn an_untraced_clone3_child_runs_as_natively() {
 /// but such clones run as on Linux: a vfork child (glibc's pidfd_spawn
 /// flags) and a CLONE_FILES child are created and reaped, and a vfork child
 /// that rewrites the pidfd word cannot make another descriptor (stdout) a
-/// pidfd.
+/// pidfd. A blocking wait still resolves the untracked pidfd at its own
+/// entry, which is the wait Go's os/exec makes on a vfork child with no
+/// exit signal; refusing it stopped that program outright.
 #[test]
 fn a_clone_pidfd_is_known_to_detcore() {
     let guest = clone_pidfd_guest().to_str().unwrap().to_owned();
@@ -67723,6 +67725,14 @@ fn a_clone_pidfd_is_known_to_detcore() {
         ("waitid", "waitid: pid matches 1, code 1, status 5\n"),
         ("flags", "cloexec 1, child status 7\n"),
         ("vfork", "vfork: pidfd 1, status 4\n"),
+        (
+            "nonblock",
+            "nonblock: wait -1, eagain 1, zeroed 1, pid matches 1, status 42\n",
+        ),
+        (
+            "vfork-waitid",
+            "vfork-waitid: pid matches 1, code 1, status 4, padding 1\n",
+        ),
         (
             "rewrite",
             "rewrite: word 1, send -1 (Bad file descriptor), status 4\n",

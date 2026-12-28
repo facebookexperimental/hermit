@@ -606,6 +606,12 @@ mod tests {
         // the rest of dh-uxyyj. after(77); digest computed at this head with
         // the revision test's own rule.
         (78, "d69b41edb18b6546", "5ee97f3678ed0832"),
+        // Adds the `HostPidfdTarget` pair, what the scheduler knows about
+        // the number a host pidfd names, and digests `HostPidfdTarget`
+        // itself with `SchedValue` (scheduler.rs), since bincode encodes
+        // its variants by position. after(78); digest computed at this
+        // head with the revision test's own rule.
+        (79, "f45e6f4bc5133e0a", "5ee97f3678ed0832"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
@@ -752,7 +758,7 @@ mod tests {
     /// record-mode host-clock waits change them, and a change to them would
     /// otherwise leave the fingerprint as it was.
     const SCHED_ANSWER_WIRE: [&str; 2] = ["pub enum ResumeStatus {", "pub enum FutexAction {"];
-    const SCHED_VALUE_WIRE: [&str; 1] = ["pub enum SchedValue {"];
+    const SCHED_VALUE_WIRE: [&str; 2] = ["pub enum SchedValue {", "pub enum HostPidfdTarget {"];
 
     /// The file-time types in tool_global.rs that the global RPC carries:
     /// the update `GlobalRequest::SetFileTimes` carries for each of atime and
