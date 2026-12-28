@@ -80320,10 +80320,18 @@ fn a_worker_is_not_held_off_by_futex_waits_that_time_out() {
     // thresholds sit well under what keeping only the turn count would give
     // (the cap's floor alone leaves about 24 more loops a slice), and at
     // 220 us, shorter than one turn charge, that floor nullified the bound
-    // outright: five chunks took 12,342 timeouts before and take 1,087 now.
+    // outright: five chunks took 12,342 timeouts before. Two chunks run here
+    // because the worker's exact PMU stops dominate the case's CPU budget:
+    // this host block-steps about 1,880 branches a preemption inside the 2K
+    // skid margin, so five chunks cost about 12.5 s of the 22 CPU-s the OSS
+    // node allows the whole case. Two chunks still separate the bound from
+    // the floor it replaced. Restoring that 400-turn floor in
+    // `chaos_turns_per_slice_for` gave 4,684 timeouts, 2.84 s of worker
+    // virtual time and a 1.53 s longest gap, against 566, 0.69 s and 373 ms
+    // with the bound, so every threshold below sits between the two.
     for (maximum, chunks, most_timeouts, most_us) in [
         ("--max-timeslice=5103600", "20", 5_000, 3_000_000),
-        ("--max-timeslice=219666", "5", 3_000, 2_500_000),
+        ("--max-timeslice=219666", "2", 1_500, 1_500_000),
     ] {
         let output = hermit(&[
             "run",
