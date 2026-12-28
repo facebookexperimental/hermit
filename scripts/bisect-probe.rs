@@ -712,22 +712,47 @@ fn git_dirs_are_primary(dir: &str, common: &str) -> bool {
 }
 
 /// Resolve the primary checkout that owns `root` for the self-test below.
+/// `Ok(None)` means the repository is bare, so no primary checkout exists.
 ///
-/// Most linked worktrees have a common directory spelled `<primary>/.git`, so
-/// its parent is the primary checkout. A submodule initialized inside a linked
-/// outer worktree is different: its common directory lives below the outer
-/// repository's Git metadata, and `core.worktree` points back to the submodule
-/// checkout. A validation worktree created from that submodule inherits the
-/// same common directory. Read the configured worktree when one exists instead
-/// of treating a Git metadata parent as a checkout.
-fn primary_checkout_for_self_test(root: &Path) -> Result<PathBuf, String> {
+/// ⚠️ ASK GIT INSTEAD OF RECONSTRUCTING THE ANSWER FROM CONFIG KEYS. The earlier
+/// version read `core.worktree` with no config scope and trusted whatever came
+/// back. Under `extensions.worktreeConfig` a linked worktree's own
+/// `config.worktree` shadows the common config, so a tree that pins
+/// `core.worktree` to itself — the shape validate checkouts took in December
+/// 2026 — resolved as its own primary, and the guard rightly refused to
+/// recognise it. Restricting the read to the common config would have fixed
+/// that shape and left the resolver lying elsewhere: a submodule prepared for
+/// sharing holds `core.worktree` only in the main worktree's `config.worktree`,
+/// so the fallback returned a Git metadata parent, which reads as primary
+/// through discovery of the outer repository. A resolver that returns a
+/// directory nobody checked out, and a self-test that then claims it recognised
+/// the primary, is the vacuous pass this function exists to prevent.
+///
+/// `git worktree list` documents that the main worktree comes first, and the
+/// porcelain records say outright when the repository is bare, provided the
+/// question is asked in the common directory. Git builds that first record
+/// from the configuration in scope where it's asked, so asking from the linked
+/// tree lets the tree's own pin shadow the record a second time: a bare-backed
+/// validate tree loses its `bare` field and fails with the wrong cause, and a
+/// tree claiming `core.bare=true` reports no primary while a good one exists.
+/// The one wrinkle
+/// is that git names the Git directory in that first record whenever the main
+/// work tree doesn't sit above the common directory, as with a submodule. In
+/// that case git itself resolves the tree from inside the common directory,
+/// because the main worktree's own configuration is the one in scope there,
+/// whether its `core.worktree` lives in the common config or in the main
+/// `config.worktree`. A common directory that can't name a work tree is an
+/// error by name rather than a guess: a linked worktree of a separate Git
+/// directory is exactly that case, since git doesn't record where the main
+/// work tree lives.
+fn primary_checkout_for_self_test(root: &Path) -> Result<Option<PathBuf>, String> {
     let dir = git(root, &["rev-parse", "--absolute-git-dir"])?;
     let common = git(
         root,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?;
     if git_dirs_are_primary(&dir, &common) {
-        return root.canonicalize().map_err(|e| {
+        return root.canonicalize().map(Some).map_err(|e| {
             format!(
                 "cannot canonicalize primary checkout {}: {e}",
                 root.display()
@@ -735,43 +760,61 @@ fn primary_checkout_for_self_test(root: &Path) -> Result<PathBuf, String> {
         });
     }
 
-    let configured_worktree = git_command()
-        .current_dir(root)
-        .args(["config", "--path", "--get", "core.worktree"])
-        .output()
-        .map_err(|e| format!("could not read core.worktree: {e}"))?;
-    let common = PathBuf::from(common);
-    let candidate = match configured_worktree.status.code() {
-        Some(0) => {
-            let configured = PathBuf::from(
-                String::from_utf8_lossy(&configured_worktree.stdout)
-                    .trim()
-                    .to_string(),
-            );
-            if configured.is_absolute() {
-                configured
-            } else {
-                common.join(configured)
-            }
-        }
-        Some(1) => common.parent().map(Path::to_path_buf).ok_or_else(|| {
+    let common = PathBuf::from(&common);
+    let canonical_common = common.canonicalize().map_err(|e| {
+        format!(
+            "cannot canonicalize common Git directory {}: {e}",
+            common.display()
+        )
+    })?;
+    let listing = git(
+        &canonical_common,
+        &["worktree", "list", "--porcelain", "-z"],
+    )?;
+    // Records are groups of NUL-terminated fields, separated by an empty field.
+    // Reading the fields git promises beats scraping the human-readable list,
+    // whose paths aren't even quoted consistently.
+    let record: Vec<&str> = listing
+        .split('\0')
+        .take_while(|field| !field.is_empty())
+        .collect();
+    let first = record
+        .first()
+        .and_then(|field| field.strip_prefix("worktree "))
+        .ok_or_else(|| {
             format!(
-                "common Git directory {} has no parent from which to resolve the primary checkout",
-                common.display()
+                "git worktree list --porcelain -z in {} named no main worktree: {record:?}",
+                canonical_common.display()
             )
-        })?,
-        _ => {
-            return Err(format!(
-                "git config --path --get core.worktree exited {:?}: {}",
-                configured_worktree.status.code(),
-                String::from_utf8_lossy(&configured_worktree.stderr).trim()
-            ));
-        }
-    };
-    candidate.canonicalize().map_err(|e| {
+        })?;
+    if record.contains(&"bare") {
+        return Ok(None);
+    }
+
+    let first = PathBuf::from(first);
+    let candidate = first.canonicalize().map_err(|e| {
+        format!(
+            "cannot canonicalize the main worktree {} that git named: {e}",
+            first.display()
+        )
+    })?;
+    if candidate != canonical_common {
+        return Ok(Some(candidate));
+    }
+
+    let toplevel = git(&canonical_common, &["rev-parse", "--show-toplevel"]).map_err(|e| {
+        format!(
+            "git names the common directory {} as the main worktree and can't name a work \
+             tree from inside it, so the primary checkout is unresolvable rather than \
+             guessed (a separate Git directory records no main work tree): {e}",
+            canonical_common.display()
+        )
+    })?;
+    let toplevel = PathBuf::from(toplevel);
+    toplevel.canonicalize().map(Some).map_err(|e| {
         format!(
             "cannot canonicalize resolved primary checkout {}: {e}",
-            candidate.display()
+            toplevel.display()
         )
     })
 }
@@ -1527,17 +1570,29 @@ fn self_test() -> i32 {
 
         // Exercise the checkout we are actually running from and the primary
         // checkout that owns it. This covers a canonical checkout, an ordinary
-        // linked worktree, a submodule inside an outer linked worktree, and a
-        // validation worktree created from that submodule.
+        // linked worktree, a submodule inside an outer linked worktree, a
+        // submodule prepared for sharing, and a validation worktree that pins
+        // `core.worktree` to itself. A bare repository has no primary to
+        // recognise, and asserting that outcome is different from inventing
+        // one; a primary git doesn't record fails by name.
         let here = repo_root();
         match primary_checkout_for_self_test(&here) {
-            Ok(primary) => {
+            Ok(Some(primary)) => {
                 if !is_primary_checkout(&primary) {
                     bad.push("the shared-primary guard must RECOGNISE the primary checkout".into());
                 }
                 if here != primary && is_primary_checkout(&here) {
                     bad.push(
                         "control: the shared-primary guard must NOT fire in a linked worktree"
+                            .into(),
+                    );
+                }
+            }
+            Ok(None) => {
+                if is_primary_checkout(&here) {
+                    bad.push(
+                        "control: a linked worktree of a bare repository must NOT read as a \
+                         primary checkout that doesn't exist"
                             .into(),
                     );
                 }
@@ -1993,6 +2048,57 @@ esac
             self.git(root, &["add", "seed"]);
             self.git(root, &["commit", "-q", "-m", "seed"]);
         }
+
+        fn add_linked(&self, from: &Path, to: &Path) {
+            self.git(
+                from,
+                &[
+                    "worktree",
+                    "add",
+                    "--quiet",
+                    "--detach",
+                    to.to_str().expect("linked worktree path is UTF-8"),
+                    "HEAD",
+                ],
+            );
+        }
+
+        /// The validate shape: per-worktree configuration is on, and the linked
+        /// tree pins `core.worktree` to itself in its own `config.worktree`.
+        fn pin_to_itself(&self, linked: &Path) {
+            self.git(
+                linked,
+                &[
+                    "config",
+                    "--worktree",
+                    "core.worktree",
+                    linked.to_str().expect("linked worktree path is UTF-8"),
+                ],
+            );
+            self.git(linked, &["config", "--worktree", "core.bare", "false"]);
+        }
+
+        fn add_submodule(&self, label: &str) -> (PathBuf, PathBuf) {
+            let source = self.root.join(format!("{label}-source"));
+            self.init_repository(&source);
+            let outer = self.root.join(format!("{label}-outer"));
+            self.init_repository(&outer);
+            self.git(
+                &outer,
+                &[
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    "--quiet",
+                    source.to_str().expect("source path is UTF-8"),
+                    "hermit",
+                ],
+            );
+            self.git(&outer, &["commit", "-q", "-am", "add submodule"]);
+            let submodule = outer.join("hermit");
+            (outer, submodule)
+        }
     }
 
     impl Drop for CheckoutFixture {
@@ -2240,19 +2346,218 @@ esac
         assert!(is_primary_checkout(&canonical_source));
         assert_eq!(
             primary_checkout_for_self_test(&canonical_source).expect("resolve source checkout"),
-            canonical_source
+            Some(canonical_source)
         );
         assert!(is_primary_checkout(&canonical_nested));
         assert_eq!(
             primary_checkout_for_self_test(&canonical_nested)
                 .expect("resolve nested submodule checkout"),
-            canonical_nested
+            Some(canonical_nested.clone())
         );
         assert!(!is_primary_checkout(&validation));
         assert_eq!(
             primary_checkout_for_self_test(&validation)
                 .expect("resolve nested submodule primary checkout"),
-            canonical_nested
+            Some(canonical_nested)
+        );
+    }
+
+    /// ⚠️ EXACT PATHS, NOT "SOMETHING THAT READS AS PRIMARY". Several wrong
+    /// answers satisfy the weaker assertion: a Git metadata parent discovers the
+    /// outer repository, and a directory that isn't a repository at all reads as
+    /// primary through the guard's fail-safe. Only the path tells right from
+    /// wrong, so every shape below asserts it.
+    #[test]
+    fn a_linked_worktree_that_pins_core_worktree_to_itself_resolves_to_its_primary() {
+        let fixture = CheckoutFixture::new("pinned-linked-worktree");
+        let primary = fixture.root.join("primary");
+        fixture.init_repository(&primary);
+        fixture.git(&primary, &["config", "extensions.worktreeConfig", "true"]);
+        fixture.git(&primary, &["config", "--worktree", "user.name", "bot"]);
+
+        let linked = fixture.root.join("linked");
+        fixture.add_linked(&primary, &linked);
+        let canonical_primary = primary.canonicalize().expect("canonicalize primary");
+        assert_eq!(
+            primary_checkout_for_self_test(&linked).expect("resolve ordinary linked worktree"),
+            Some(canonical_primary.clone())
+        );
+
+        // Validate checkouts took this shape in December 2026, and the unscoped
+        // `core.worktree` read returned the linked tree itself.
+        fixture.pin_to_itself(&linked);
+        assert!(!is_primary_checkout(&linked));
+        assert_eq!(
+            primary_checkout_for_self_test(&linked).expect("resolve pinned linked worktree"),
+            Some(canonical_primary)
+        );
+    }
+
+    #[test]
+    fn a_prepared_submodule_resolves_to_the_submodule_checkout() {
+        let fixture = CheckoutFixture::new("prepared-submodule");
+        let (_outer, submodule) = fixture.add_submodule("prepared");
+        let canonical_submodule = submodule
+            .canonicalize()
+            .expect("canonicalize submodule checkout");
+
+        let ordinary = fixture.root.join("ordinary");
+        fixture.add_linked(&submodule, &ordinary);
+        assert_eq!(
+            primary_checkout_for_self_test(&ordinary).expect("resolve submodule worktree"),
+            Some(canonical_submodule.clone())
+        );
+
+        // Preparing a submodule for sharing moves `core.worktree` out of the
+        // common config and into the main worktree's `config.worktree`, which a
+        // linked worktree doesn't read at all. The old fallback returned the
+        // metadata parent here, and that parent reads as primary.
+        let common = PathBuf::from(fixture.git(
+            &submodule,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        ));
+        let main_config = common.join("config.worktree");
+        let common_config = common.join("config");
+        fixture.git(&submodule, &["config", "extensions.worktreeConfig", "true"]);
+        fixture.git(
+            &submodule,
+            &[
+                "config",
+                "--file",
+                main_config.to_str().expect("config path is UTF-8"),
+                "core.worktree",
+                canonical_submodule
+                    .to_str()
+                    .expect("submodule path is UTF-8"),
+            ],
+        );
+        fixture.git(
+            &submodule,
+            &[
+                "config",
+                "--file",
+                common_config.to_str().expect("config path is UTF-8"),
+                "--unset",
+                "core.worktree",
+            ],
+        );
+
+        let linked = fixture.root.join("prepared-linked");
+        fixture.add_linked(&submodule, &linked);
+        assert_eq!(
+            primary_checkout_for_self_test(&linked).expect("resolve prepared submodule"),
+            Some(canonical_submodule.clone())
+        );
+        fixture.pin_to_itself(&linked);
+        assert!(!is_primary_checkout(&linked));
+        assert_eq!(
+            primary_checkout_for_self_test(&linked)
+                .expect("resolve prepared submodule with a pinned worktree"),
+            Some(canonical_submodule)
+        );
+    }
+
+    #[test]
+    fn a_bare_repository_has_no_primary_and_a_separate_git_dir_fails_by_name() {
+        let fixture = CheckoutFixture::new("bare-and-separate");
+        let source = fixture.root.join("source");
+        fixture.init_repository(&source);
+        let bare = fixture.root.join("bare.git");
+        fixture.git(
+            &fixture.root,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                source.to_str().expect("source path is UTF-8"),
+                bare.to_str().expect("bare path is UTF-8"),
+            ],
+        );
+        let bare_linked = fixture.root.join("bare-linked");
+        fixture.add_linked(&bare, &bare_linked);
+        assert_eq!(
+            primary_checkout_for_self_test(&bare_linked).expect("a bare repository is an outcome"),
+            None,
+            "a bare repository has no primary checkout to invent"
+        );
+        assert!(!is_primary_checkout(&bare_linked));
+
+        // The pair that stops the shadowing regressing. Git builds the main
+        // record from the configuration in scope where it's asked, so listing
+        // from the linked tree let its pin drop the `bare` field here, which
+        // failed a legitimate validate tree with the wrong cause, and let a
+        // tree claiming `core.bare=true` below report no primary at all.
+        fixture.git(
+            &bare_linked,
+            &["config", "extensions.worktreeConfig", "true"],
+        );
+        fixture.pin_to_itself(&bare_linked);
+        assert!(!is_primary_checkout(&bare_linked));
+        assert_eq!(
+            primary_checkout_for_self_test(&bare_linked)
+                .expect("a pinned bare repository is still an outcome"),
+            None,
+            "a bare repository pinned the validate way still has no primary"
+        );
+
+        let claiming_bare = fixture.root.join("claiming-bare");
+        fixture.add_linked(&source, &claiming_bare);
+        fixture.git(
+            &claiming_bare,
+            &["config", "extensions.worktreeConfig", "true"],
+        );
+        fixture.git(
+            &claiming_bare,
+            &["config", "--worktree", "core.bare", "true"],
+        );
+        assert_eq!(
+            primary_checkout_for_self_test(&claiming_bare)
+                .expect("a tree claiming bare still has its primary"),
+            Some(source.canonicalize().expect("canonicalize source")),
+            "a linked tree must not talk its own primary out of existence"
+        );
+
+        // Git doesn't record where the main work tree of a separate Git directory
+        // lives, so the honest answer is an error rather than the common
+        // directory's parent, which the fail-safe would then call primary.
+        let separate = fixture.root.join("separate");
+        let git_dir = fixture.root.join("separate.git");
+        let separate_arg = format!(
+            "--separate-git-dir={}",
+            git_dir.to_str().expect("git dir path is UTF-8")
+        );
+        fixture.git(
+            &fixture.root,
+            &[
+                "init",
+                "-q",
+                &separate_arg,
+                separate.to_str().expect("separate path is UTF-8"),
+            ],
+        );
+        fixture.git(
+            &separate,
+            &["config", "user.email", "bisect-probe@example.invalid"],
+        );
+        fixture.git(&separate, &["config", "user.name", "bisect-probe test"]);
+        fixture.git(&separate, &["config", "core.hooksPath", "/dev/null"]);
+        fs::write(separate.join("seed"), "seed\n").expect("write fixture seed");
+        fixture.git(&separate, &["add", "seed"]);
+        fixture.git(&separate, &["commit", "-q", "-m", "seed"]);
+        assert!(is_primary_checkout(&separate));
+        assert_eq!(
+            primary_checkout_for_self_test(&separate).expect("the primary resolves to itself"),
+            Some(separate.canonicalize().expect("canonicalize separate"))
+        );
+
+        let linked = fixture.root.join("separate-linked");
+        fixture.add_linked(&separate, &linked);
+        assert!(!is_primary_checkout(&linked));
+        let error = primary_checkout_for_self_test(&linked)
+            .expect_err("an unrecorded primary must not be guessed");
+        assert!(
+            error.contains("unresolvable rather than guessed"),
+            "the error must name what git doesn't record: {error}"
         );
     }
 
