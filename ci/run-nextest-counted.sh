@@ -403,13 +403,14 @@ function emit_libtest_count {
         printf 'run-nextest-counted: cannot derive typed test results from %s\n' "$events" >&2
         return "$writer_status"
     fi
-    # Zero-skips gate (opt-in per node, HERMIT_FORBID_SKIPS=1): a node that
-    # must really run its population (the cli_kvm nodes, which already
-    # refuse a host without /dev/kvm) fails when any test reported a
-    # runtime skip, naming each skipped test and its reason. The typed
-    # report stays published; only the node's status changes.
-    if [[ ${HERMIT_FORBID_SKIPS:-} == 1 && $path != - && -n $path ]]; then
-        if ! python3 - "$path" <<'PYEOF'
+    # Name every runtime skip from the typed report. Nextest printed
+    # these as PASS, because a test that records a skip returns early,
+    # so without this line the log's only per-case word is wrong. The
+    # zero-skips gate (opt-in per node, HERMIT_FORBID_SKIPS=1) then fails
+    # a node that must really run its population; the typed report stays
+    # published either way.
+    if [[ $path != - && -n $path ]]; then
+        if ! python3 - "$path" "${HERMIT_FORBID_SKIPS:-}" <<'PYEOF'
 import json
 import sys
 
@@ -420,17 +421,18 @@ skips = [
 ]
 for row in skips:
     print(
-        f"run-nextest-counted: FORBID-SKIPS: {row.get('id')}: "
+        f"run-nextest-counted: SKIP (nextest printed PASS; the test declared "
+        f"it could not run): {row.get('id')}: "
         f"{row.get('skip_reason') or 'no reason recorded'}",
         file=sys.stderr,
     )
-if skips:
+if skips and sys.argv[2] == "1":
     print(
         f"run-nextest-counted: FORBID-SKIPS: {len(skips)} skipped test(s) "
         "in a zero-skips node",
         file=sys.stderr,
     )
-sys.exit(1 if skips else 0)
+    sys.exit(1)
 PYEOF
         then
             return 1
@@ -800,7 +802,11 @@ PYEOF
         >"$scratch/skips.txt"
     got=$(HERMIT_NEXTEST_RESULTS_SCHEMA=5 HERMIT_TEST_SKIP_FILE="$scratch/skips.txt" \
         DAGRUN_TEST_COUNTS_PATH="$scratch/skip-counts.json" \
-        emit_libtest_count "$scratch/events.jsonl" 0)
+        emit_libtest_count "$scratch/events.jsonl" 0 2>"$scratch/skip.stderr")
+    # Even without the zero-skips gate, the log names the skip nextest
+    # printed as PASS.
+    grep -q 'SKIP (nextest printed PASS; the test declared it could not run): suite\$passes: no /dev/kvm on this host' \
+        "$scratch/skip.stderr" || { self_test_failed "$LINENO"; return 1; }
     expected=$'running 2 tests\ntest result: ok. 1 passed; 0 failed; 1 skipped; 0 ignored; 7 filtered out'
     [[ $got == "$expected" ]] || { self_test_failed "$LINENO"; return 1; }
     python3 - "$scratch/skip-counts.json" <<'PYEOF' || { self_test_failed "$LINENO"; return 1; }
@@ -835,7 +841,7 @@ PYEOF
         emit_libtest_count "$scratch/events.jsonl" 0 \
         >/dev/null 2>"$scratch/forbid-skip.stderr" || status=$?
     [[ $status == 1 ]] || { self_test_failed "$LINENO"; return 1; }
-    grep -q 'FORBID-SKIPS: suite\$passes: no /dev/kvm on this host' \
+    grep -q 'SKIP (nextest printed PASS; the test declared it could not run): suite\$passes: no /dev/kvm on this host' \
         "$scratch/forbid-skip.stderr" || { self_test_failed "$LINENO"; return 1; }
     [[ -e $scratch/forbid-skip-counts.json ]] || { self_test_failed "$LINENO"; return 1; }
 

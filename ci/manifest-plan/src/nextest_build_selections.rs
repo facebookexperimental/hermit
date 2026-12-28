@@ -684,6 +684,16 @@ pub(super) fn for_step(tag: &str) -> Option<&'static [&'static str]> {
             "--test",
             "liteinst_stacks",
         ]),
+        "privileged-test.autofs_bind_cases" => Some(&[
+            "-p",
+            "hermit-run",
+            "--features",
+            "liteinst,kvm-native-test-support",
+            "--lib",
+            "--bins",
+            "--test",
+            "cli",
+        ]),
         "privileged-test.autofs_cases" => Some(&[
             "-p",
             "hermit-run",
@@ -1922,7 +1932,7 @@ mod tests {
                     .collect::<Vec<_>>(),
             )
         };
-        // The committed graph's 87 records all pass: the skid-refusal
+        // The committed graph's 91 records (87 before autofs_bind_cases' compile, cpu wrapper, listing and companion) all pass: the skid-refusal
         // cohort's compile, cpu wrapper, listing and binaries companion,
         // and super's cli listing with its companion, joined the earlier
         // 81 (expected_build_records
@@ -1936,7 +1946,7 @@ mod tests {
                     .unwrap()
                     .len())
                 .sum::<usize>(),
-            87
+            91
         );
         // Each selector form the records use is admitted.
         for argv in [
@@ -2740,6 +2750,17 @@ mod tests {
         let autofs_key = crate::nextest_binaries::selection_key(&autofs_selection);
         assert_eq!(full.get(&autofs_key), Some(&autofs_selection));
         assert!(!portable.contains_key(&autofs_key));
+        let autofs_bind = graph
+            .steps
+            .iter()
+            .find(|step| step.tag() == "privileged-test.autofs_bind_cases")
+            .unwrap();
+        assert_command_selection(autofs_bind).unwrap();
+        let autofs_bind_selection: Vec<String> =
+            serde_json::from_str(&autofs_bind.env[SELECTION_ENV]).unwrap();
+        let autofs_bind_key = crate::nextest_binaries::selection_key(&autofs_bind_selection);
+        assert_eq!(full.get(&autofs_bind_key), Some(&autofs_bind_selection));
+        assert!(!portable.contains_key(&autofs_bind_key));
         let mut narrowed = ledger.clone();
         narrowed.cmd = narrowed
             .cmd
@@ -2769,7 +2790,8 @@ mod tests {
                 pty_blocking_key.clone(),
                 ledger_key.clone(),
                 pmu_key.clone(),
-                autofs_key.clone()
+                autofs_key.clone(),
+                autofs_bind_key.clone()
             ])
         );
         for (key, selection) in &portable {

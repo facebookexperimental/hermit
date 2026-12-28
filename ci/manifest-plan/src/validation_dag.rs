@@ -727,6 +727,7 @@ const PINNED_ROOT_EXECUTION_STEPS: &[&str] = &[
     "privileged-test.pmu_cli_cases",
     "privileged-test.autofs_cases",
     "privileged-test.binder_cli_cases",
+    "privileged-test.autofs_bind_cases",
     "privileged-test.pmu_detcore_time_cases",
     "privileged-cpuid.cpu_profile_v3",
     "test.pmu_integration_cases",
@@ -936,6 +937,8 @@ const PROFILES: [Profile; 11] = [
         // 12/20 since privileged-test.autofs_cases joined the privileged
         // lane for the two host-limited autofs cases (dh-b1go3k): 11/19
         // before.
+        // autofs_bind_cases doesn't move these counts: they describe the
+        // retained source lineage, and the registry admits it separately.
         label: "privileged",
         direct_steps: 12,
         selected_steps: 20,
@@ -4680,9 +4683,11 @@ fn assert_structured_result_producers(cfg: &DagConfig) -> Result<(), String> {
     // consumer, registering a binary that no node ran.
     // 160 with super.release_barrier_held_past_thirty_seconds, the slow
     // release-barrier cli case.
-    if expected.len() != 160 {
+    // 161 with privileged-test.autofs_bind_cases, split from autofs_cases
+    // so the sudo fixture doesn't block the five bind cases.
+    if expected.len() != 161 {
         return Err(format!(
-            "structured result producer registry has {} entries, expected 160",
+            "structured result producer registry has {} entries, expected 161",
             expected.len()
         ));
     }
@@ -7142,7 +7147,10 @@ mod tests {
 
     /// The pinned-root step the privileged autofs cases add: their counted
     /// node proves its host conditions, then runs inside the pinned root.
-    const PINNED_AUTOFS_TAGS: [&str; 1] = ["privileged-test.autofs_cases"];
+    const PINNED_AUTOFS_TAGS: [&str; 2] = [
+        "privileged-test.autofs_cases",
+        "privileged-test.autofs_bind_cases",
+    ];
 
     /// The pinned-root step the dedicated pty slave completion node adds.
     const PINNED_PTY_BLOCKING_READ_TAGS: [&str; 1] = ["test.pty_blocking_read"];

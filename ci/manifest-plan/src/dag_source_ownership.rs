@@ -328,6 +328,18 @@ pub const POST_SPLIT_CORE_NODES: &[ExtensionNode] = &[
         ],
         populations: &[],
     },
+    ExtensionNode {
+        tag: "privileged-test.autofs_bind_cases",
+        labels: &["privileged"],
+        deps: &[
+            "build.rust_scripts_in_pinned_root",
+            "gate.manifest",
+            "pre.reverie_pin",
+            "privileged-only-build.privileged_tests_in_pinned_root",
+            "setup.pinned_root_fetch",
+        ],
+        populations: &[],
+    },
 ];
 
 /// Tags admitted by `extension`, after validating it against `source`.

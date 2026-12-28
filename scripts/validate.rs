@@ -16719,7 +16719,11 @@ mod case_selection_tests {
                 node: node.into(),
                 attempt,
                 id: id.into(),
-                passed,
+                outcome: if passed {
+                    TestOutcome::Pass
+                } else {
+                    TestOutcome::Fail
+                },
                 inner_attempts: 1,
             };
         let vector = test_case_vector(&[
@@ -16740,16 +16744,19 @@ mod case_selection_tests {
                     id: "e2e.manifest_compat::compat/java [ptrace/verify]".into(),
                     outcome: "pass".into(),
                     duration_s: None,
+                    skip_reason: None,
                 },
                 TestCaseResultV1 {
                     id: "test.cli::hermit-run::cli$flaky".into(),
                     outcome: "pass".into(),
                     duration_s: None,
+                    skip_reason: None,
                 },
                 TestCaseResultV1 {
                     id: "test.cli::hermit-run::cli$red".into(),
                     outcome: "fail".into(),
                     duration_s: None,
+                    skip_reason: None,
                 },
             ]
         );
@@ -16761,6 +16768,95 @@ mod case_selection_tests {
             .collect();
         let parsed = parse_case_ids(failed.into_iter()).unwrap();
         assert_eq!(parsed["test.cli"], vec!["hermit-run::cli$red"]);
+    }
+
+    #[test]
+    fn skips_and_diagnostics_are_never_failures_whatever_the_node_colour() {
+        // Run 48's shape in miniature: a red node with a real failure, a
+        // skip and a diagnostic, beside a green node with a skip. The
+        // vector once called all four non-passes `fail`, and FAILURE
+        // listed the red node's skip while hiding the green node's.
+        let observation = |node: &str, id: &str, outcome: TestOutcome| TestAttemptObservation {
+            node: node.into(),
+            attempt: 1,
+            id: id.into(),
+            outcome,
+            inner_attempts: 1,
+        };
+        let reason = "this host has no autofs mount below a plain directory";
+        let observations = vec![
+            observation("test.cli", "red", TestOutcome::Fail),
+            observation("test.cli", "autofs", TestOutcome::Skip(reason.into())),
+            observation("test.cli", "diag", TestOutcome::Diagnostic),
+            observation("test.unit", "autofs", TestOutcome::Skip(reason.into())),
+            observation("test.unit", "green", TestOutcome::Pass),
+        ];
+        let vector = test_case_vector(&observations);
+        assert_eq!(
+            vector
+                .iter()
+                .map(|c| (c.id.as_str(), c.outcome.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("test.cli::autofs", "skip"),
+                ("test.cli::diag", "diagnostic"),
+                ("test.cli::red", "fail"),
+                ("test.unit::autofs", "skip"),
+                ("test.unit::green", "pass"),
+            ]
+        );
+        assert!(
+            vector
+                .iter()
+                .filter(|c| c.outcome == "skip")
+                .all(|c| c.skip_reason.as_deref() == Some(reason))
+        );
+        assert!(
+            vector
+                .iter()
+                .filter(|c| c.outcome != "skip")
+                .all(|c| c.skip_reason.is_none())
+        );
+        let summary = test_id_summary(observations, &[], &BTreeSet::from(["test.cli".to_string()]));
+        assert_eq!(summary.failed.len(), 1);
+        assert_eq!(summary.failed[0].id, "red");
+        assert_eq!(summary.skipped.len(), 2);
+        assert_eq!(summary.diagnostic.len(), 1);
+        let stray = test_id_summary(
+            vec![
+                observation("test.infra", "lost", TestOutcome::Fail),
+                observation("e2e.x", "cell", TestOutcome::Error),
+            ],
+            &[],
+            &BTreeSet::new(),
+        );
+        assert_eq!(stray.other_failed.len(), 2);
+        let mut first = observation("e2e.x", "cell", TestOutcome::Error);
+        first.attempt = 1;
+        let mut second = observation("e2e.x", "cell", TestOutcome::Pass);
+        second.attempt = 2;
+        let recovered = test_id_summary(vec![first, second], &[], &BTreeSet::new());
+        assert_eq!(recovered.recovered.len(), 1);
+        let mut skip_first = observation("test.unit", "autofs", TestOutcome::Skip(reason.into()));
+        skip_first.attempt = 1;
+        let mut skip_second = observation("test.unit", "autofs", TestOutcome::Pass);
+        skip_second.attempt = 2;
+        assert!(
+            test_id_summary(vec![skip_first, skip_second], &[], &BTreeSet::new())
+                .recovered
+                .is_empty()
+        );
+        assert!(stray.failed.is_empty());
+        let mut run = RunSummary::new(Verdict::Fail, 1, "self-test", Vec::new());
+        run.failed_ids = summary.failed;
+        run.skipped_ids = summary.skipped;
+        run.individual_test_results_complete = true;
+        run.wall_s = Some(0.0);
+        run.nodes_executed = 2;
+        let rendered = run_summary_lines(&run, std::time::Instant::now()).join("\n");
+        assert!(rendered.contains("FAILURE — 1 test id(s)"), "{rendered}");
+        assert!(rendered.contains("SKIPPED — 2 test id(s)"), "{rendered}");
+        assert!(rendered.contains(&format!("autofs (node test.unit): {reason}")));
     }
 
     #[test]
@@ -26629,8 +26725,8 @@ fn scheduler_accounting_bracket() -> Result<String, String> {
             if e2e.len() != 2
                 || e2e[0].node != "e2e.manifest_applications"
                 || e2e[0].id != "applications/example [ptrace/verify]"
-                || e2e[0].passed
-                || !e2e[1].passed
+                || e2e[0].outcome != TestOutcome::Fail
+                || e2e[1].outcome != TestOutcome::Pass
             {
                 return Err(format!(
                     "end-of-run summary: E2E rows did not retain test id, backend, mode, attempt, \
@@ -26694,14 +26790,14 @@ fn scheduler_accounting_bracket() -> Result<String, String> {
                             node: failing_node.into(),
                             attempt: 1,
                             id: shared_id.into(),
-                            passed: false,
+                            outcome: TestOutcome::Fail,
                             inner_attempts: 1,
                         },
                         TestAttemptObservation {
                             node: passing_node.into(),
                             attempt: 1,
                             id: shared_id.into(),
-                            passed: true,
+                            outcome: TestOutcome::Pass,
                             inner_attempts: 1,
                         },
                     ],
@@ -32614,6 +32710,15 @@ struct RunSummary {
     flaky: Vec<TestIdRetry>,
     /// Individual test ids that failed FINALLY, after any retries were exhausted.
     failed_ids: Vec<TestIdRetry>,
+    /// Individual test ids whose producer declared a runtime skip, with
+    /// the reason, whatever their node's colour. A skip exercised
+    /// nothing, so the summary names it rather than letting a green
+    /// node hide it or a red node call it a failure.
+    skipped_ids: Vec<TestIdSkip>,
+    diagnostic_ids: Vec<TestIdRetry>,
+    /// Failures and errors in nodes the classification didn't call
+    /// product failures, so they don't vanish from the summary.
+    other_failed_ids: Vec<TestIdRetry>,
     /// Per-test-case result vector (executed cases only), carried into the
     /// service result so a later rerun can select exactly the failed cases.
     test_cases: Vec<TestCaseResultV1>,
@@ -32678,6 +32783,9 @@ impl RunSummary {
             skipped_tests: None,
             flaky: Vec::new(),
             failed_ids: Vec::new(),
+            skipped_ids: Vec::new(),
+            diagnostic_ids: Vec::new(),
+            other_failed_ids: Vec::new(),
             test_cases: Vec::new(),
             failed_nodes_without_test_ids: Vec::new(),
             retry_occurrences: 0,
@@ -32778,12 +32886,42 @@ struct TestIdRetry {
     inner_retry_occurrences: usize,
 }
 
+/// One terminal test outcome, as its producer typed it. A bool here
+/// once flattened runtime skips and declared diagnostics into failures:
+/// the per-case vector called eight autofs skips `fail`, and the FAILURE
+/// list showed the two in a red node while hiding the six in green ones.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum TestOutcome {
+    Pass,
+    Fail,
+    Skip(String),
+    Diagnostic,
+    /// An e2e cell that produced no product verdict (ERROR).
+    Error,
+}
+
+impl TestOutcome {
+    /// Whether a later attempt after this outcome is a retry of something
+    /// that went wrong. A skip exercised nothing, so it never counts; an
+    /// error or diagnostic does, or ERROR-then-PASS reads as a clean pass.
+    fn is_retryable_failure(&self) -> bool {
+        matches!(self, Self::Fail | Self::Error | Self::Diagnostic)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TestIdSkip {
+    node: String,
+    id: String,
+    reason: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct TestAttemptObservation {
     node: String,
     attempt: usize,
     id: String,
-    passed: bool,
+    outcome: TestOutcome,
     /// Attempts made inside the test runner before this terminal result.
     inner_attempts: usize,
 }
@@ -32792,6 +32930,9 @@ struct TestAttemptObservation {
 struct TestIdSummary {
     recovered: Vec<TestIdRetry>,
     failed: Vec<TestIdRetry>,
+    skipped: Vec<TestIdSkip>,
+    diagnostic: Vec<TestIdRetry>,
+    other_failed: Vec<TestIdRetry>,
     failed_nodes_without_test_ids: Vec<String>,
     retry_occurrences: usize,
 }
@@ -32831,7 +32972,7 @@ fn retry_classes_for_test(
     // Innermost retries are counted separately (`retry_rollup_v1`).
     observations
         .iter()
-        .filter(|observation| !observation.passed)
+        .filter(|observation| observation.outcome.is_retryable_failure())
         .filter_map(|observation| {
             attempts
                 .iter()
@@ -32849,7 +32990,7 @@ fn inner_retry_occurrences_for_test(
 ) -> usize {
     observations
         .iter()
-        .filter(|observation| !observation.passed)
+        .filter(|observation| observation.outcome.is_retryable_failure())
         .filter(|observation| {
             observations
                 .iter()
@@ -32906,13 +33047,8 @@ fn nextest_test_observations(
                 attempts: inner_attempts,
                 // This terminal summary does not consume schema-3 attempt causes.
                 attempt_results: _,
-                // A diagnostic failure keeps `passed: false`. It reaches the
-                // failed-test listing only if its node failed, and a node fails
-                // only on blocking rows, so it is not reported as the cause.
-                diagnostic: _,
-                // A runtime skip likewise keeps `passed: false` without being
-                // a failure; the skip listing is a separate surface.
-                skip_reason: _,
+                diagnostic,
+                skip_reason,
             } = result;
             let Ok(inner_attempts) = usize::try_from(*inner_attempts) else {
                 errors.push(format!(
@@ -32925,7 +33061,17 @@ fn nextest_test_observations(
                 node: attempt.tag.clone(),
                 attempt: attempt.attempt,
                 id: id.clone(),
-                passed: *passed,
+                // dagrun's own classification, in its order: a skip or a
+                // declared diagnostic is never a blocking failure.
+                outcome: if *passed {
+                    TestOutcome::Pass
+                } else if let Some(reason) = skip_reason {
+                    TestOutcome::Skip(reason.clone())
+                } else if diagnostic.is_some() {
+                    TestOutcome::Diagnostic
+                } else {
+                    TestOutcome::Fail
+                },
                 inner_attempts,
             });
         }
@@ -32997,7 +33143,25 @@ fn e2e_test_observations_snapshot(
             node: format!("{group}.manifest_{category}"),
             attempt,
             id,
-            passed: outcome == "PASS",
+            outcome: match outcome {
+                "PASS" => TestOutcome::Pass,
+                "FAIL" => TestOutcome::Fail,
+                "ERROR" => TestOutcome::Error,
+                "HOST-INAPPLICABLE" => TestOutcome::Skip(
+                    row.get("reason")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|reason| !reason.trim().is_empty())
+                        .unwrap_or("host-inapplicable cell with no recorded reason")
+                        .to_string(),
+                ),
+                other => {
+                    return Err(format!(
+                        "{}:{} has unrecognized outcome {other}",
+                        file.display(),
+                        line_number
+                    ));
+                }
+            },
             inner_attempts: 1,
         });
     }
@@ -33027,10 +33191,20 @@ fn test_case_vector(observations: &[TestAttemptObservation]) -> Vec<TestCaseResu
     }
     terminal
         .into_iter()
-        .map(|((node, id), observation)| TestCaseResultV1 {
-            id: format!("{node}::{id}"),
-            outcome: if observation.passed { "pass" } else { "fail" }.to_string(),
-            duration_s: None,
+        .map(|((node, id), observation)| {
+            let (outcome, skip_reason) = match &observation.outcome {
+                TestOutcome::Pass => ("pass", None),
+                TestOutcome::Fail => ("fail", None),
+                TestOutcome::Diagnostic => ("diagnostic", None),
+                TestOutcome::Error => ("error", None),
+                TestOutcome::Skip(reason) => ("skip", Some(reason.clone())),
+            };
+            TestCaseResultV1 {
+                id: format!("{node}::{id}"),
+                outcome: outcome.to_string(),
+                duration_s: None,
+                skip_reason,
+            }
         })
         .collect()
 }
@@ -33057,6 +33231,9 @@ fn test_id_summary(
     }
     let mut recovered = Vec::new();
     let mut failed = Vec::new();
+    let mut skipped = Vec::new();
+    let mut diagnostic = Vec::new();
+    let mut other_failed = Vec::new();
     let mut failed_nodes_with_test_ids = BTreeSet::new();
     let mut unclassified_outer_retry_occurrences = 0;
     let mut test_runner_retry_occurrences = 0;
@@ -33080,18 +33257,31 @@ fn test_id_summary(
             retry_classes,
             inner_retry_occurrences: inner_retry_occurrences + unclassified,
         };
-        if last.passed {
-            if was_retried {
-                recovered.push(item);
+        match &last.outcome {
+            TestOutcome::Pass => {
+                if was_retried {
+                    recovered.push(item);
+                }
             }
-        } else if failed_nodes.contains(&last.node) {
-            failed_nodes_with_test_ids.insert(last.node.clone());
-            failed.push(item);
+            TestOutcome::Skip(reason) => skipped.push(TestIdSkip {
+                node: item.node,
+                id: item.id,
+                reason: reason.clone(),
+            }),
+            TestOutcome::Diagnostic => diagnostic.push(item),
+            TestOutcome::Fail | TestOutcome::Error if failed_nodes.contains(&last.node) => {
+                failed_nodes_with_test_ids.insert(last.node.clone());
+                failed.push(item);
+            }
+            TestOutcome::Fail | TestOutcome::Error => other_failed.push(item),
         }
     }
     TestIdSummary {
         recovered,
         failed,
+        skipped,
+        diagnostic,
+        other_failed,
         failed_nodes_without_test_ids: failed_nodes
             .difference(&failed_nodes_with_test_ids)
             .cloned()
@@ -33382,6 +33572,41 @@ fn run_summary_lines(s: &RunSummary, started: std::time::Instant) -> Vec<String>
         let ids: Vec<String> = s.failed_ids.iter().map(render_test_id_retry).collect();
         lines.extend(summary_id_list(&ids));
     }
+    if !s.skipped_ids.is_empty() {
+        lines.push(String::new());
+        lines.push(format!(
+            "   ⏭️  SKIPPED — {} test id(s) started, declared they could not run, and exercised nothing:",
+            s.skipped_ids.len()
+        ));
+        let ids: Vec<String> = s
+            .skipped_ids
+            .iter()
+            .map(|item| format!("{} (node {}): {}", item.id, item.node, item.reason))
+            .collect();
+        lines.extend(summary_id_list(&ids));
+    }
+    if !s.diagnostic_ids.is_empty() {
+        lines.push(String::new());
+        lines.push(format!(
+            "   🩺 DIAGNOSTIC — {} test id(s) failed as declared non-blocking diagnostics:",
+            s.diagnostic_ids.len()
+        ));
+        let ids: Vec<String> = s.diagnostic_ids.iter().map(render_test_id_retry).collect();
+        lines.extend(summary_id_list(&ids));
+    }
+    if !s.other_failed_ids.is_empty() {
+        lines.push(String::new());
+        lines.push(format!(
+            "   ❓ NO PRODUCT VERDICT — {} test id(s) failed or errored in nodes the classification didn't call product failures:",
+            s.other_failed_ids.len()
+        ));
+        let ids: Vec<String> = s
+            .other_failed_ids
+            .iter()
+            .map(render_test_id_retry)
+            .collect();
+        lines.extend(summary_id_list(&ids));
+    }
     if !s.failed_nodes_without_test_ids.is_empty() {
         lines.push(String::new());
         lines.push(format!(
@@ -33414,6 +33639,9 @@ fn run_summary_lines(s: &RunSummary, started: std::time::Instant) -> Vec<String>
     // have counted, and claiming otherwise would be the same error inverted.
     if s.flaky.is_empty()
         && s.failed_ids.is_empty()
+        && s.skipped_ids.is_empty()
+        && s.diagnostic_ids.is_empty()
+        && s.other_failed_ids.is_empty()
         && s.failed_nodes_without_test_ids.is_empty()
         && s.retry_occurrences == 0
         && s.individual_test_results_complete
@@ -37205,8 +37433,14 @@ fn run(
     }
     match executed_tests {
         Some(n) => detail.push(format!(
-            "{n} test(s) executed, {} passed, {} filtered (aggregated from typed step outcomes)",
+            "{n} test(s) executed, {} passed, {} runtime-skipped, {} diagnostic, {} filtered (aggregated from typed step outcomes)",
             passed_tests
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "unknown".into()),
+            skipped_tests
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "unknown".into()),
+            diagnostic_failed_tests
                 .map(|p| p.to_string())
                 .unwrap_or_else(|| "unknown".into()),
             filtered_tests
@@ -37256,6 +37490,9 @@ fn run(
     s.memory_caps = Some(memory_caps);
     s.flaky = test_summary.recovered;
     s.failed_ids = test_summary.failed;
+    s.skipped_ids = test_summary.skipped;
+    s.diagnostic_ids = test_summary.diagnostic;
+    s.other_failed_ids = test_summary.other_failed;
     s.test_cases = test_cases;
     s.failed_nodes_without_test_ids = test_summary.failed_nodes_without_test_ids;
     s.retry_occurrences = test_summary.retry_occurrences;
@@ -39551,7 +39788,8 @@ printf finalized >target/finalized
         // plain liteinst cli selection to the privileged lane: 3 before.
         // 5 since privileged-test.autofs_cases added the liteinst
         // mount_introspection selection: 4 before.
-        assert_eq!(privileged_selections.len(), 5);
+        // 6 since autofs_bind_cases added the unit-plus-cli selection.
+        assert_eq!(privileged_selections.len(), 6);
         assert!(
             privileged_selections
                 .values()
@@ -40448,7 +40686,7 @@ mod typed_termination_tests {
         assert_eq!(observations[0].node, tag);
         assert_eq!(observations[0].attempt, 4);
         assert_eq!(observations[0].id, "hermit::fixture$inner_retry");
-        assert!(observations[0].passed);
+        assert_eq!(observations[0].outcome, TestOutcome::Pass);
         assert_eq!(observations[0].inner_attempts, 2);
 
         let mut foreign = refused;
@@ -40533,7 +40771,7 @@ mod typed_termination_tests {
             assert_eq!(observation.node, tag);
             assert_eq!(observation.attempt, 4);
             assert_eq!(observation.id, id);
-            assert_eq!(observation.passed, passed);
+            assert_eq!(observation.outcome == TestOutcome::Pass, passed);
             assert_eq!(observation.inner_attempts, inner_attempts);
         }
     }

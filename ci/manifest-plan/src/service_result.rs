@@ -236,13 +236,18 @@ pub struct CompositionV1 {
 #[serde(deny_unknown_fields)]
 pub struct TestCaseResultV1 {
     pub id: String,
-    /// pass | fail | skip | error (error = producer-declared diagnostic
-    /// failure: classified, non-blocking, but not a pass).
+    /// pass | fail | skip | error | diagnostic. A declared diagnostic is
+    /// its own outcome, so rerun selection never mistakes it for a red case.
     pub outcome: String,
     /// Per-case duration in seconds where the runner records one; null
     /// where the producer does not surface one into validate's result
     /// path (nextest producers and the e2e snapshot today).
     pub duration_s: Option<f64>,
+    /// The declared reason, present exactly when `outcome` is `skip`
+    /// (schema 8 only, matching ci-hub's reader). A reason on any other
+    /// outcome is malformed, so it can never relabel a failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -644,6 +649,47 @@ impl ValidationServiceResult {
                 }
             }
         }
+        // The per-case vector obeys ci-hub's reader rule in one place:
+        // skip only with a nonempty reason and only on schema 8, and a
+        // reason on any other outcome refuses the whole result.
+        for case in self.test_cases.iter().flatten() {
+            if case.id.trim().is_empty()
+                || !matches!(
+                    case.outcome.as_str(),
+                    "pass" | "fail" | "error" | "skip" | "diagnostic"
+                )
+                || case
+                    .duration_s
+                    .is_some_and(|duration| duration.is_nan() || duration < 0.0)
+            {
+                return Err(format!(
+                    "validation-service-result-test_cases: malformed entry {case:?}"
+                ));
+            }
+            if case.outcome == "skip" {
+                if self.schema_version < SKIPPED_COUNTS_SCHEMA_VERSION {
+                    return Err(format!(
+                        "validation-service-result-test_cases: schema {} cannot carry a skip entry ({:?})",
+                        self.schema_version, case.id
+                    ));
+                }
+                if case
+                    .skip_reason
+                    .as_deref()
+                    .is_none_or(|reason| reason.trim().is_empty())
+                {
+                    return Err(format!(
+                        "validation-service-result-test_cases: skip entry {:?} needs a nonempty skip_reason",
+                        case.id
+                    ));
+                }
+            } else if case.skip_reason.is_some() {
+                return Err(format!(
+                    "validation-service-result-test_cases: {:?} entry {:?} must not carry skip_reason",
+                    case.outcome, case.id
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -778,11 +824,13 @@ mod tests {
                 id: "test.cli::hermit-run::cli$some_test".into(),
                 outcome: "fail".into(),
                 duration_s: None,
+                skip_reason: None,
             },
             TestCaseResultV1 {
                 id: "e2e.manifest_compat::compat/java [ptrace/verify]".into(),
                 outcome: "pass".into(),
                 duration_s: Some(12.5),
+                skip_reason: None,
             },
         ]);
         let encoded = serde_json::to_vec(&result).unwrap();
@@ -797,6 +845,45 @@ mod tests {
             ValidationServiceResult::from_json_slice(&serde_json::to_vec(&valid()).unwrap())
                 .unwrap();
         assert_eq!(without.test_cases, None);
+    }
+
+    #[test]
+    fn a_skip_needs_its_reason_and_a_reason_never_relabels_a_failure() {
+        let case = |outcome: &str, skip_reason: Option<&str>| TestCaseResultV1 {
+            id: "test.cli::hermit-run::cli$autofs".into(),
+            outcome: outcome.into(),
+            duration_s: None,
+            skip_reason: skip_reason.map(str::to_string),
+        };
+        let mut result = valid();
+        result.test_cases = Some(vec![case(
+            "skip",
+            Some("no autofs mount below a plain directory"),
+        )]);
+        let encoded = serde_json::to_vec(&result).unwrap();
+        assert_eq!(
+            ValidationServiceResult::from_json_slice(&encoded).unwrap(),
+            result
+        );
+        for (label, planted) in [
+            ("skip without reason", case("skip", None)),
+            ("skip with blank reason", case("skip", Some("  "))),
+            ("reason on a failure", case("fail", Some("could not run"))),
+            ("reason on a pass", case("pass", Some("could not run"))),
+            ("unknown outcome", case("skipped", None)),
+        ] {
+            result.test_cases = Some(vec![planted]);
+            assert!(result.validate().is_err(), "{label}");
+        }
+        result.schema_version = DIAGNOSTIC_COUNTS_SCHEMA_VERSION;
+        result.skipped_tests = None;
+        result.test_cases = Some(vec![case("skip", Some("no autofs"))]);
+        assert!(
+            result
+                .validate()
+                .unwrap_err()
+                .contains("cannot carry a skip entry")
+        );
     }
 
     #[test]
