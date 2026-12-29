@@ -30163,9 +30163,10 @@ fn poll_retry_line(mode: &str) -> String {
 /// the leader ignores SIGALRM while the waiter's delivery of it has its turn,
 /// and SIGTERM, pending behind it, takes the EINTR with its handler (the
 /// Claude and Codex reviews of round 6, which found this refused). Each must
-/// print the native line at bitwise parity. (`mixedlate`, which KVM cannot match yet,
-/// is pinned apart: `run_kvm_a_late_posix_timer_signal_waits_for_the_polls_return_until_4995`;
-/// the combinations KVM refuses are in
+/// print the native line at bitwise parity. In `mixedlate` the POSIX timer's
+/// SIGUSR1 falls due 1 ms after an ignored SIGALRM restarted the waiter's
+/// poll, and its handler interrupts the restarted poll (`MIXED_LATE`), as on
+/// Linux. (The combinations KVM refuses are in
 /// `run_kvm_a_woken_poll_linux_would_end_otherwise_is_refused_by_name`.)
 #[test]
 fn run_kvm_a_woken_poll_fails_with_eintr_when_any_handler_runs() {
@@ -30175,7 +30176,7 @@ fn run_kvm_a_woken_poll_fails_with_eintr_when_any_handler_runs() {
     }
     for (mode, expected) in MIXED_PENDING_CASES
         .into_iter()
-        .chain([WOKEN_POLL_BEHIND_CASES[1]])
+        .chain([MIXED_LATE, WOKEN_POLL_BEHIND_CASES[1]])
     {
         assert_eq!(
             alarm_receiver_reach_at_l2(&["--backend=kvm"], mode),
@@ -30189,28 +30190,6 @@ fn run_kvm_a_woken_poll_fails_with_eintr_when_any_handler_runs() {
         &alarm_receiver_reach_at_l2(&["--backend=kvm"], mode),
         &lines,
     );
-}
-
-/// A KNOWN DIVERGENCE, pinned until
-/// https://github.com/rrnewton/hermit/issues/4995 is fixed: KVM never wakes a
-/// polling thread for a POSIX timer's signal other than SIGALRM. In
-/// tests/c/alarm_receiver_reach.c's `mixedlate` the timer's SIGUSR1 falls due
-/// 1 ms after an ignored SIGALRM restarted the waiter's poll; natively (10 of
-/// 10 runs) and on ptrace its handler interrupts the restarted poll, which
-/// fails with EINTR (`MIXED_LATE`). On KVM the SIGUSR1 waits until the poll
-/// returns the byte, and its handler runs then. This holds KVM's line at
-/// bitwise parity, apart from Linux's, so a fix of 4995 fails it, and it must
-/// then be folded into `run_kvm_a_woken_poll_fails_with_eintr_when_any_handler_runs`.
-#[test]
-fn run_kvm_a_late_posix_timer_signal_waits_for_the_polls_return_until_4995() {
-    if !Path::new("/dev/kvm").exists() {
-        eprintln!("skipping the KVM late POSIX-timer pin: /dev/kvm is unavailable");
-        return;
-    }
-    let (mode, linux) = MIXED_LATE;
-    let kvm = "mode=mixedlate first=1 errno=0 eintr=0 usr1=1 on_waiter=1\n";
-    assert_ne!(kvm, linux);
-    assert_eq!(alarm_receiver_reach_at_l2(&["--backend=kvm"], mode), kvm);
 }
 
 /// <https://github.com/rrnewton/hermit/issues/4929> (the Codex review of
@@ -30289,7 +30268,7 @@ fn run_kvm_a_woken_poll_linux_would_end_otherwise_is_refused_by_name() {
 }
 
 /// The ptrace half of `run_kvm_a_woken_poll_fails_with_eintr_when_any_handler_runs`,
-/// and of the refused and pinned KVM cases: `mixedpoll`, `mixedusr2`,
+/// and of the refused KVM cases: `mixedpoll`, `mixedusr2`,
 /// `mixedshared`, `mixedlate`, `mixedbehind`, `mixedbehindnors`,
 /// `mixedtgkill` and `mixedignterm` (either of its two native lines,
 /// [`MIXED_IGNORE_TERM`]), which ptrace runs as Linux does,
