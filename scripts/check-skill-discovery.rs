@@ -104,6 +104,28 @@ fn frontmatter<'a>(contents: &'a str, path: &Path) -> Result<&'a str, String> {
     Ok(&contents[..4 + closing + 5])
 }
 
+/// `['name', 'other_name']`: at least one single-quoted oncall name of
+/// lowercase letters, digits, `_` and `-`.
+fn is_oncall_list(value: &str) -> bool {
+    value
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .is_some_and(|names| {
+            names.split(", ").all(|name| {
+                name.strip_prefix('\'')
+                    .and_then(|name| name.strip_suffix('\''))
+                    .is_some_and(|name| {
+                        !name.is_empty()
+                            && name.bytes().all(|byte| {
+                                byte.is_ascii_lowercase()
+                                    || byte.is_ascii_digit()
+                                    || matches!(byte, b'_' | b'-')
+                            })
+                    })
+            })
+        })
+}
+
 fn checked_frontmatter<'a>(
     contents: &'a str,
     path: &Path,
@@ -160,7 +182,20 @@ fn checked_frontmatter<'a>(
             path.display()
         ));
     }
-    if lines.next().is_some() {
+    // One optional field: the owning oncalls, which fbsource tooling adds to
+    // skills on its own. Both clients ignore it.
+    let mut rest = lines.next();
+    if let Some(oncalls) = rest.and_then(|line| line.strip_prefix("oncalls: ")) {
+        if !is_oncall_list(oncalls) {
+            return Err(format!(
+                "{} frontmatter oncalls must be a nonempty list of single-quoted names \
+                 (a-z, 0-9, `_`, `-`), as in `oncalls: ['one', 'two']`",
+                path.display()
+            ));
+        }
+        rest = lines.next();
+    }
+    if rest.is_some() {
         return Err(format!(
             "{} frontmatter contains unsupported or duplicate fields",
             path.display()
@@ -182,6 +217,12 @@ fn parser_regression_tests() -> Result<(), String> {
     let path = Path::new("<skill-frontmatter-fixture>");
     let valid = "---\nname: fixture-skill\ndescription: \"Useful guidance.\"\n---\n# Body\n";
     checked_frontmatter(valid, path, "fixture-skill")?;
+    for oncalls in ["['one']", "['one', 'two_2']"] {
+        let owned = format!(
+            "---\nname: fixture-skill\ndescription: \"Useful.\"\noncalls: {oncalls}\n---\n# Body\n"
+        );
+        checked_frontmatter(&owned, path, "fixture-skill")?;
+    }
 
     let invalid = [
         (
@@ -207,6 +248,38 @@ fn parser_regression_tests() -> Result<(), String> {
         (
             "unterminated quote",
             "---\nname: fixture-skill\ndescription: \"Useful.\n---\n# Body\n",
+        ),
+        (
+            "empty oncalls",
+            "---\nname: fixture-skill\ndescription: \"Useful.\"\noncalls: []\n---\n# Body\n",
+        ),
+        (
+            "empty oncall name",
+            "---\nname: fixture-skill\ndescription: \"Useful.\"\noncalls: ['']\n---\n# Body\n",
+        ),
+        (
+            "unquoted oncall",
+            "---\nname: fixture-skill\ndescription: \"Useful.\"\noncalls: [one]\n---\n# Body\n",
+        ),
+        (
+            "uppercase oncall name",
+            "---\nname: fixture-skill\ndescription: \"Useful.\"\noncalls: ['One']\n---\n# Body\n",
+        ),
+        (
+            "oncalls without a space after the comma",
+            "---\nname: fixture-skill\ndescription: \"Useful.\"\noncalls: ['one','two']\n---\n# Body\n",
+        ),
+        (
+            "duplicate oncalls",
+            "---\nname: fixture-skill\ndescription: \"Useful.\"\noncalls: ['one']\noncalls: ['one']\n---\n# Body\n",
+        ),
+        (
+            "field after oncalls",
+            "---\nname: fixture-skill\ndescription: \"Useful.\"\noncalls: ['one']\ncompatibility: both\n---\n# Body\n",
+        ),
+        (
+            "oncalls before name",
+            "---\noncalls: ['one']\nname: fixture-skill\ndescription: \"Useful.\"\n---\n# Body\n",
         ),
         (
             "metadata-only skill",
