@@ -6,12 +6,18 @@
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
  */
+
 //! Tier 2 of the two-tier `Cargo.lock` gate (Reverie pin-flow design,
-//! Finding 4): the omission lint. A change that touches any `Cargo.toml`
-//! must also touch the owning Cargo root's `Cargo.lock`. There is no
-//! attach-a-signal escape: a manifest edit whose lock genuinely does
-//! not change regenerates to a no-op lock diff only by re-resolving,
-//! and Tier 1 (`scripts/check-cargo-lock-freshness.rs`, the
+//! Finding 4): the omission lint. A lockfile is required in a change
+//! when the fingerprint shows it no longer matches the manifests
+//! it records, and
+//! every lock here is judged that way, the owning lock included.
+//! That second half matters as much as the first: an edit a lock
+//! can't record — a comment, a license, an unused workspace entry, a
+//! fixture outside the resolution — regenerates to a byte-identical
+//! lock, so demanding a lock touch for it would be a refusal no
+//! remedy satisfies. There is still no attach-a-signal escape, and
+//! Tier 1 (`scripts/check-cargo-lock-freshness.rs`, the
 //! `pre.cargo_lock` DAG node) independently proves freshness on every
 //! run regardless. This catches "bumped the manifest, forgot the
 //! lock" at diff time, in milliseconds, with no Cargo run — which is
@@ -27,7 +33,18 @@
 //! is owned by its own `Cargo.lock`; any other manifest under
 //! `reverie/` by `reverie/Cargo.lock`; under
 //! `liteinst-runtime-build/` by `liteinst-runtime-build/Cargo.lock`;
-//! any other Hermit manifest by the Hermit root `Cargo.lock`. One
+//! any other Hermit manifest by the Hermit root `Cargo.lock`. The
+//! owning lock is then judged by resolved-edge fingerprint, the same
+//! comparison the nested locks below use: a member must be recorded
+//! under its current name and match, dev edges included, since its
+//! own lock records them; a root edit re-judges every member, the
+//! root's patches and the lock's reachability, so a new member, a
+//! moved inherited declaration and an orphaned path package all
+//! fire; and a manifest that's neither root nor member is judged
+//! only when the lock records its package, because one it doesn't
+//! record isn't an input of that resolution. Membership comes from
+//! the root's own `[workspace] members`. Anything unreadable fails
+//! closed, and so does a lock the caller didn't supply. One
 //! co-owner rule sits on top for each nested workspace
 //! (`liteinst-runtime-build`, `extract-harness`): it resolves Hermit
 //! and Reverie packages by path, so its lockfile records those
@@ -112,10 +129,14 @@
 //! hosted-portable labels only, so it does not run in the quick or
 //! super lanes — a buried manifest-only commit judged only by a
 //! quick/super run is caught by neither tier until a full/portable
-//! run (or its own last-commit lint) sees it. The nested co-owner
-//! rule has limits of the same kind, stated plainly: membership is
-//! read from the tree's nested lockfiles, so it judges packages
-//! already in those resolutions; lockfiles record no feature sets,
+//! run (or its own last-commit lint) sees it. The fingerprint has
+//! limits of the same kind, stated plainly, and they now apply to
+//! the owning lock as well as the nested ones: nested membership is
+//! read from the tree's nested lockfiles, so that arm judges
+//! packages already in those resolutions; a member removed from a
+//! workspace while another member still depends on it by path stays
+//! reachable, so only Tier 1 sees its dev edges go; and lockfiles
+//! record no feature sets,
 //! so over a changed set an edit that only rewires which optional
 //! dependencies a feature enables is left to Tier 1 and to
 //! `--check-tree`, which works the feature sets out (below); and on
@@ -124,7 +145,7 @@
 //! checker never sees — Tier 1's `pre.cargo_lock` probe on the
 //! export-shaped tree (which covers both nested roots) is the
 //! cover there. The static comparison is deliberately narrower than Cargo
-//! resolution: it proves the nested lock still matches its
+//! resolution: it proves a lock still matches its
 //! manifests' versions, edges and requirements, not that Cargo
 //! would resolve to the same versions — Tier 1 remains the proof.
 //!
@@ -159,6 +180,10 @@ const HERMIT_LOCK: &str = "Cargo.lock";
 const REVERIE_LOCK: &str = "reverie/Cargo.lock";
 const LITEINST_LOCK: &str = "liteinst-runtime-build/Cargo.lock";
 const EXTRACT_LOCK: &str = "reverie/reverie-liteinst/extract-harness/Cargo.lock";
+
+/// Every lockfile the changed-set rule judges: each manifest's
+/// owning lock, plus the nested co-owners below.
+const ALL_LOCKS: &[&str] = &[HERMIT_LOCK, REVERIE_LOCK, LITEINST_LOCK, EXTRACT_LOCK];
 
 /// Nested workspaces whose resolutions reach into the other roots by
 /// path, so a manifest edit outside them can stale their lockfiles.
@@ -217,8 +242,8 @@ struct Config {
 fn usage() -> &'static str {
     "Usage: check-cargo-lock-cochange.rs [OPTIONS]\n\
      \n\
-     Refuse a change that edits a Cargo.toml without its owning root's\n\
-     Cargo.lock. Remedy: regenerate and include the lockfile. CI passes\n\
+     Refuse a change whose Cargo.toml edits leave a lockfile stale\n\
+     without that lockfile. Remedy: regenerate and include it. CI passes\n\
      the change's parent as BASE (HEAD^ at the commit under test) so a\n\
      clean checkout still sees the change itself. With --check-tree,\n\
      refuse a tree whose lockfiles no longer match the manifests they\n\
@@ -1993,25 +2018,27 @@ fn lock_changed(changed: &BTreeSet<String>, lock: &str) -> bool {
     })
 }
 
-/// The workspace-root manifest of a nested lock, normalized.
-fn nested_root_manifest(lock: &str) -> &'static str {
+/// The workspace-root manifest of a lock, normalized.
+fn lock_root_manifest(lock: &str) -> &'static str {
     match lock {
+        REVERIE_LOCK => "reverie/Cargo.toml",
+        LITEINST_LOCK => "liteinst-runtime-build/Cargo.toml",
         EXTRACT_LOCK => "reverie/reverie-liteinst/extract-harness/Cargo.toml",
-        _ => "liteinst-runtime-build/Cargo.toml",
+        _ => "Cargo.toml",
     }
 }
 
 /// Whether the manifest at `normalized` is a member of the nested
 /// workspace `lock_path` belongs to (its dev edges are recorded).
 fn is_nested_member(normalized: &str, lock_path: &str) -> bool {
-    workspace_root_of(normalized) == nested_root_manifest(lock_path)
+    workspace_root_of(normalized) == lock_root_manifest(lock_path)
 }
 
 /// `[patch]` declarations of a nested workspace root (empty when
 /// its manifest cannot be read; the judged manifest comparison
 /// then proceeds unpatched, as before patches were judged).
 fn nested_patches(lock_path: &str, read: &dyn Fn(&str) -> Option<String>) -> Vec<ManifestDep> {
-    read(nested_root_manifest(lock_path))
+    read(lock_root_manifest(lock_path))
         .map(|text| parse_manifest(&text).patches)
         .unwrap_or_default()
 }
@@ -2123,6 +2150,123 @@ fn root_stales_nested(
     false
 }
 
+/// Whether a `[patch]` table stales a lock that records one of its
+/// packages. Member fingerprints already judge patched direct
+/// dependencies; this covers a patched transitive package, which no
+/// member edge names. A patch for a package the lock doesn't record
+/// changes no resolution, so it requires nothing.
+fn patch_stales_lock(patches: &[ManifestDep], lock: &Lockfile) -> bool {
+    patches.iter().any(|patch| {
+        let candidates: Vec<&LockedPackage> = lock
+            .packages
+            .iter()
+            .filter(|pkg| pkg.name == patch.package)
+            .collect();
+        !candidates.is_empty()
+            && !candidates.iter().any(|candidate| {
+                source_matches(&patch.source, candidate.source.as_deref())
+                    && patch
+                        .req
+                        .as_deref()
+                        .is_none_or(|req| req_satisfied(req, &candidate.version) == Some(true))
+            })
+    })
+}
+
+/// Whether one changed manifest stales its owning lock, judged by the
+/// same resolved-edge fingerprint as the nested locks. The invariant
+/// doesn't care which edit arrived: a lock is required when the
+/// fingerprint shows
+/// it no longer matches the manifests it records, so an edit the lock
+/// can't record (a comment, a license, an unused workspace entry, a
+/// fixture outside the resolution) requires nothing, and every
+/// refusal has a regeneration that moves the lock.
+///
+/// Membership comes from the root's own `[workspace] members`, never
+/// from a list here. A member must be recorded under its current
+/// name and match its fingerprint, dev edges included, since the
+/// owning lock records them. A root edit re-judges every member the
+/// same way, plus the root's patches and the lock's reachability, so
+/// a new member, a moved inherited declaration and an orphaned path
+/// package all fire. A manifest that's neither the root nor a member
+/// is judged only when the lock records its package as a path
+/// package; one the lock doesn't record isn't an input of that
+/// resolution at all.
+///
+/// Anything the judge can't read fails closed: a missing root, glob
+/// members it can't enumerate, a deleted member manifest, and the
+/// unreadable entries `fingerprint_mismatch` already refuses by name.
+fn owning_stale_for_manifest(
+    normalized: &str,
+    lock_path: &str,
+    lock: &Lockfile,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    let normalized = normalized.strip_prefix("hermit/").unwrap_or(normalized);
+    let root = lock_root_manifest(lock_path);
+    let Some(root_text) = read(root) else {
+        return true;
+    };
+    let root_manifest = parse_manifest(&root_text);
+    let Some(members) = member_manifests(root, &root_manifest) else {
+        return true;
+    };
+    let matched_member = |member: &str| -> Option<String> {
+        // `None` names no package at all, which the caller treats as
+        // stale: a member the judge can't name can't be matched.
+        let text = read(member)?;
+        let package = package_of(member, Some(&text))?;
+        let locked = lock.path_package(&package)?;
+        fingerprint_mismatch(
+            &parse_manifest(&text),
+            Some(&root_manifest),
+            locked,
+            lock,
+            true,
+            &root_manifest.patches,
+            None,
+        )
+        .is_none()
+        .then_some(package)
+    };
+    if normalized == root {
+        let mut names = BTreeSet::new();
+        for member in &members {
+            let Some(package) = matched_member(member) else {
+                return true;
+            };
+            names.insert(package);
+        }
+        let member_names: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+        return patch_stales_lock(&root_manifest.patches, lock)
+            || !unreachable_path_packages(lock, &member_names).is_empty();
+    }
+    if members.iter().any(|member| member == normalized) {
+        return matched_member(normalized).is_none();
+    }
+    let text = read(normalized);
+    let Some(package) = package_of(normalized, text.as_deref()) else {
+        return false;
+    };
+    let Some(locked) = lock.path_package(&package) else {
+        return false;
+    };
+    let Some(text) = text else {
+        return true;
+    };
+    let workspace = read(workspace_root_of(normalized)).map(|t| parse_manifest(&t));
+    fingerprint_mismatch(
+        &parse_manifest(&text),
+        workspace.as_ref(),
+        locked,
+        lock,
+        false,
+        &root_manifest.patches,
+        None,
+    )
+    .is_some()
+}
+
 /// Apply the co-change rule to a changed-path set. Returns the list of
 /// `(manifest, required lock)` violations, sorted for stable output.
 /// A manifest missing two required locks appears twice, once per lock,
@@ -2130,16 +2274,31 @@ fn root_stales_nested(
 fn violations(
     reverie: ReverieSource,
     changed: &BTreeSet<String>,
-    nested: &[(&'static str, &Lockfile)],
+    locks: &[(&'static str, &Lockfile)],
     read: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<(String, &'static str)> {
+    let nested: Vec<(&'static str, &Lockfile)> = locks
+        .iter()
+        .copied()
+        .filter(|(lock_path, _)| NESTED_LOCKS.contains(lock_path))
+        .collect();
+    let nested = nested.as_slice();
     let mut found = Vec::new();
     for path in changed {
         let normalized = normalize_path(path);
         let Some(owner) = owning_lock(&normalized) else {
             continue;
         };
-        if !lock_changed(changed, owner) {
+        // The owning lock gets the fingerprint the nested locks
+        // already had. A lock the caller didn't supply can't be
+        // judged, so it stays required: a missing input never
+        // reads as a matching one.
+        if !lock_changed(changed, owner)
+            && locks
+                .iter()
+                .find(|(lock_path, _)| *lock_path == owner)
+                .is_none_or(|(_, lock)| owning_stale_for_manifest(&normalized, owner, lock, read))
+        {
             found.push((normalized.clone(), owner));
         }
         for (lock_path, lock) in nested {
@@ -2351,11 +2510,7 @@ fn judge_tree(repo: &Path, reverie: ReverieSource) -> Result<TreeVerdict, String
     let locks = std::iter::once((HERMIT_LOCK, &root_lock))
         .chain(nested.iter().map(|(path, lock)| (*path, lock)));
     for (lock_path, lock) in locks {
-        let ws_root = if lock_path == HERMIT_LOCK {
-            "Cargo.toml"
-        } else {
-            nested_root_manifest(lock_path)
-        };
+        let ws_root = lock_root_manifest(lock_path);
         let members: BTreeSet<&str> = manifests
             .iter()
             .filter(|(_path, _manifest, root)| root == ws_root)
@@ -2614,22 +2769,22 @@ fn run_with_config(config: Config) -> Result<i32, String> {
     } else {
         changed_from_git(&repo, config.base.as_deref().unwrap_or("HEAD"))?
     };
-    let locks: Vec<(&str, Lockfile)> = NESTED_LOCKS
+    let locks: Vec<(&str, Lockfile)> = ALL_LOCKS
         .iter()
         .map(|lock| Ok((*lock, load_lock(&repo, lock)?)))
         .collect::<Result<_, String>>()?;
-    let nested: Vec<(&str, &Lockfile)> = locks.iter().map(|(path, lock)| (*path, lock)).collect();
+    let locks: Vec<(&str, &Lockfile)> = locks.iter().map(|(path, lock)| (*path, lock)).collect();
     let read = |path: &str| read_tree_file(&repo, path);
     eprintln!(
         "Scope: checking {} changed path(s) for Cargo.toml/Cargo.lock co-change \
-         ({} nested lockfile(s) judged by resolved-edge fingerprint).",
+         ({} lockfile(s) judged by resolved-edge fingerprint).",
         changed.len(),
-        nested.len()
+        locks.len()
     );
 
-    let found = violations(config.reverie, &changed, &nested, &read);
+    let found = violations(config.reverie, &changed, &locks, &read);
     if found.is_empty() {
-        println!("OK: every changed Cargo.toml is accompanied by its required Cargo.lock(s).");
+        println!("OK: no changed Cargo.toml leaves a lockfile stale without it.");
         return Ok(0);
     }
     loud_header("MANIFEST CHANGED WITHOUT ITS LOCKFILE - BLOCKED");
@@ -2641,7 +2796,7 @@ fn run_with_config(config: Config) -> Result<i32, String> {
         "Regenerate and include the lockfile(s) above \
          (`cargo metadata --format-version 1` at that root). There is no \
          signal to attach instead: Tier 1 (pre.cargo_lock) proves freshness \
-         on every run. Nested locks above were judged by resolved-edge \
+         on every run. Every lock above was judged by resolved-edge \
          fingerprint, so each named regeneration moves that lock."
     );
     Ok(1)
@@ -3187,6 +3342,295 @@ reverie-syscalls = { path = \"reverie/reverie-syscalls\", version = \"0.5.7\" }\
         assert_eq!(
             violations(&changed(&["Cargo.toml", "Cargo.lock"]), &nested, &stale),
             [("Cargo.toml".to_string(), LITEINST_LOCK)]
+        );
+    }
+
+    /// An owning resolution: one member with a dev edge and a path
+    /// helper no workspace lists, plus a transitive package only a
+    /// patch can name.
+    const OWNING_LOCK_TEXT: &str = "\
+version = 4\n\
+\n\
+[[package]]\n\
+name = \"detcore-model\"\n\
+version = \"0.5.7\"\n\
+dependencies = [\n\
+ \"helper\",\n\
+ \"libc\",\n\
+ \"pretty_assertions\",\n\
+ \"serde\",\n\
+]\n\
+\n\
+[[package]]\n\
+name = \"helper\"\n\
+version = \"0.1.0\"\n\
+dependencies = [\n\
+ \"libc\",\n\
+]\n\
+\n\
+[[package]]\n\
+name = \"itoa\"\n\
+version = \"1.0.18\"\n\
+source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+\n\
+[[package]]\n\
+name = \"libc\"\n\
+version = \"0.2.186\"\n\
+source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+\n\
+[[package]]\n\
+name = \"pretty_assertions\"\n\
+version = \"1.4.1\"\n\
+source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+\n\
+[[package]]\n\
+name = \"serde\"\n\
+version = \"1.0.219\"\n\
+source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+dependencies = [\n\
+ \"itoa\",\n\
+]\n";
+
+    const OWNING_ROOT_TEXT: &str = "\
+[workspace]\n\
+members = [\"detcore-model\"]\n\
+\n\
+[workspace.dependencies]\n\
+serde = \"1.0.219\"\n";
+
+    const OWNING_MEMBER_TEXT: &str = "\
+[package]\n\
+name = \"detcore-model\"\n\
+version = \"0.5.7\"\n\
+license = \"BSD-3-Clause\"\n\
+\n\
+[dependencies]\n\
+helper = { path = \"../helper\" }\n\
+libc = \"0.2.186\"\n\
+serde = { workspace = true }\n\
+\n\
+[dev-dependencies]\n\
+pretty_assertions = \"1.4\"\n";
+
+    /// Green half of the owning-lock fingerprint. The checker sees
+    /// only the tree after the edit, so each case is a manifest the
+    /// lock already matches: regenerating that lock is byte-identical
+    /// and requiring a touch would be unsatisfiable. The root case is
+    /// the one that blocked a real export, where the root lost an
+    /// unused workspace dependency and two unused package fields.
+    #[test]
+    fn edits_the_owning_lock_cannot_record_do_not_require_it() {
+        let lock = parse_lockfile(OWNING_LOCK_TEXT);
+        let locks = [(HERMIT_LOCK, &lock)];
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "Cargo.toml",
+                "# a comment\n[workspace]\nmembers = [\"detcore-model\"]\n\
+                 \n[workspace.package]\nlicense = \"BSD-3-Clause\"\n\
+                 repository = \"https://example.invalid/hermit\"\n\
+                 \n[workspace.dependencies]\nserde = \"1.0.219\"\n\
+                 unused-extension = { path = \"reverie/unused\", version = \"0.5.7\" }\n",
+                OWNING_MEMBER_TEXT,
+            ),
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"detcore-model\"]\n\
+                 \n[patch.crates-io]\nnever-resolved = { path = \"vendor/never\" }\n\
+                 \n[workspace.dependencies]\nserde = \"1.0.219\"\n",
+                OWNING_MEMBER_TEXT,
+            ),
+            (
+                "detcore-model/Cargo.toml",
+                OWNING_ROOT_TEXT,
+                "# reworded\n[package]\nname = \"detcore-model\"\nversion = \"0.5.7\"\n\
+                 license = \"MIT\"\ndescription = \"new words\"\n\
+                 \n[dependencies]\nhelper = { path = \"../helper\" }\n\
+                 libc = \"0.2.186\"\nserde = { workspace = true }\n\
+                 \n[dev-dependencies]\npretty_assertions = \"1.4\"\n",
+            ),
+        ];
+        for (changed_path, root, member) in cases {
+            let read = reader(&[("Cargo.toml", root), ("detcore-model/Cargo.toml", member)]);
+            assert!(
+                violations(&changed(&[changed_path]), &locks, &read).is_empty(),
+                "{changed_path} as locked must not require its owning lock"
+            );
+        }
+        // A fixture no workspace lists and no lock records isn't an
+        // input of this resolution, whatever its dependencies say.
+        let fixture = reader(&[
+            ("Cargo.toml", OWNING_ROOT_TEXT),
+            ("detcore-model/Cargo.toml", OWNING_MEMBER_TEXT),
+            (
+                "tests/fixture/Cargo.toml",
+                "[package]\nname = \"fixture\"\nversion = \"9.9.9\"\n\
+                 \n[workspace]\n\n[dependencies]\nlibc = \"0.3\"\n",
+            ),
+        ]);
+        assert!(
+            violations(&changed(&["tests/fixture/Cargo.toml"]), &locks, &fixture).is_empty(),
+            "an unrecorded fixture must not require the root lock"
+        );
+        // The recorded helper, exactly as locked.
+        let helper = reader(&[
+            ("Cargo.toml", OWNING_ROOT_TEXT),
+            (
+                "helper/Cargo.toml",
+                "[package]\nname = \"helper\"\nversion = \"0.1.0\"\n\
+                 \n[dependencies]\nlibc = \"0.2.186\"\n",
+            ),
+        ]);
+        assert!(
+            violations(&changed(&["helper/Cargo.toml"]), &locks, &helper).is_empty(),
+            "a recorded path package as locked must pass"
+        );
+    }
+
+    /// Red half: the ways a changed manifest can leave its owning
+    /// lock stale that the fingerprint sees still refuse by name, and including the lock
+    /// satisfies each one. Nothing here names a particular crate or
+    /// key; the fingerprint decides.
+    #[test]
+    fn a_stale_owning_lock_is_still_required() {
+        let lock = parse_lockfile(OWNING_LOCK_TEXT);
+        let locks = [(HERMIT_LOCK, &lock)];
+        let member_cases: &[(&str, &str)] = &[
+            (
+                "a new dependency",
+                "[package]\nname = \"detcore-model\"\nversion = \"0.5.7\"\n\
+                 \n[dependencies]\nhelper = { path = \"../helper\" }\n\
+                 libc = \"0.2.186\"\nserde = { workspace = true }\ntracing = \"0.1\"\n\
+                 \n[dev-dependencies]\npretty_assertions = \"1.4\"\n",
+            ),
+            (
+                "a dev requirement past the lock, which its own lock records",
+                "[package]\nname = \"detcore-model\"\nversion = \"0.5.7\"\n\
+                 \n[dependencies]\nhelper = { path = \"../helper\" }\n\
+                 libc = \"0.2.186\"\nserde = { workspace = true }\n\
+                 \n[dev-dependencies]\npretty_assertions = \"1.5\"\n",
+            ),
+            (
+                "a requirement past the lock",
+                "[package]\nname = \"detcore-model\"\nversion = \"0.5.7\"\n\
+                 \n[dependencies]\nhelper = { path = \"../helper\" }\n\
+                 libc = \"0.3\"\nserde = { workspace = true }\n\
+                 \n[dev-dependencies]\npretty_assertions = \"1.4\"\n",
+            ),
+            (
+                "a version bump",
+                "[package]\nname = \"detcore-model\"\nversion = \"0.5.8\"\n\
+                 \n[dependencies]\nhelper = { path = \"../helper\" }\n\
+                 libc = \"0.2.186\"\nserde = { workspace = true }\n\
+                 \n[dev-dependencies]\npretty_assertions = \"1.4\"\n",
+            ),
+            (
+                "a rename the lock doesn't record",
+                "[package]\nname = \"detcore-model-renamed\"\nversion = \"0.5.7\"\n\
+                 \n[dependencies]\nhelper = { path = \"../helper\" }\n\
+                 libc = \"0.2.186\"\nserde = { workspace = true }\n\
+                 \n[dev-dependencies]\npretty_assertions = \"1.4\"\n",
+            ),
+        ];
+        for (what, member) in member_cases {
+            let read = reader(&[
+                ("Cargo.toml", OWNING_ROOT_TEXT),
+                ("detcore-model/Cargo.toml", member),
+            ]);
+            assert_eq!(
+                violations(&changed(&["detcore-model/Cargo.toml"]), &locks, &read),
+                [("detcore-model/Cargo.toml".to_string(), HERMIT_LOCK)],
+                "{what} must require the owning lock"
+            );
+            assert!(
+                violations(
+                    &changed(&["detcore-model/Cargo.toml", "Cargo.lock"]),
+                    &locks,
+                    &read
+                )
+                .is_empty(),
+                "including the owning lock must satisfy {what}"
+            );
+        }
+
+        let root_cases: &[(&str, &str, &[(&str, &str)])] = &[
+            (
+                "an inherited requirement moved past the lock",
+                "[workspace]\nmembers = [\"detcore-model\"]\n\
+                 \n[workspace.dependencies]\nserde = \"1.1\"\n",
+                &[],
+            ),
+            (
+                "a new member the lock doesn't record",
+                "[workspace]\nmembers = [\"detcore-model\", \"fresh\"]\n\
+                 \n[workspace.dependencies]\nserde = \"1.0.219\"\n",
+                &[(
+                    "fresh/Cargo.toml",
+                    "[package]\nname = \"fresh\"\nversion = \"0.1.0\"\n",
+                )],
+            ),
+            (
+                "a member removed, orphaning its path packages",
+                "[workspace]\nmembers = []\n\n[workspace.dependencies]\nserde = \"1.0.219\"\n",
+                &[],
+            ),
+            (
+                "a patch on a transitive package no member names",
+                "[workspace]\nmembers = [\"detcore-model\"]\n\
+                 \n[patch.crates-io]\nitoa = { path = \"vendor/itoa\" }\n\
+                 \n[workspace.dependencies]\nserde = \"1.0.219\"\n",
+                &[],
+            ),
+            (
+                "glob members the judge can't enumerate",
+                "[workspace]\nmembers = [\"detcore*\"]\n",
+                &[],
+            ),
+        ];
+        for (what, root, extra) in root_cases {
+            let mut files = vec![
+                ("Cargo.toml", *root),
+                ("detcore-model/Cargo.toml", OWNING_MEMBER_TEXT),
+            ];
+            files.extend(extra.iter().copied());
+            let read = reader(&files);
+            assert_eq!(
+                violations(&changed(&["Cargo.toml"]), &locks, &read),
+                [("Cargo.toml".to_string(), HERMIT_LOCK)],
+                "{what} must require the owning lock"
+            );
+        }
+
+        // Deleted and missing inputs fail closed, and a recorded
+        // non-member is judged like any other recorded package.
+        let root_only = reader(&[("Cargo.toml", OWNING_ROOT_TEXT)]);
+        assert_eq!(
+            violations(&changed(&["detcore-model/Cargo.toml"]), &locks, &root_only),
+            [("detcore-model/Cargo.toml".to_string(), HERMIT_LOCK)],
+            "a deleted member manifest must require the owning lock"
+        );
+        assert_eq!(
+            violations(&changed(&["detcore-model/Cargo.toml"]), &locks, &no_files),
+            [("detcore-model/Cargo.toml".to_string(), HERMIT_LOCK)],
+            "an unreadable workspace root must fail closed"
+        );
+        let helper_bumped = reader(&[
+            ("Cargo.toml", OWNING_ROOT_TEXT),
+            (
+                "helper/Cargo.toml",
+                "[package]\nname = \"helper\"\nversion = \"0.2.0\"\n\
+                 \n[dependencies]\nlibc = \"0.2.186\"\n",
+            ),
+        ]);
+        assert_eq!(
+            violations(&changed(&["helper/Cargo.toml"]), &locks, &helper_bumped),
+            [("helper/Cargo.toml".to_string(), HERMIT_LOCK)],
+            "a recorded non-member past the lock must fire"
+        );
+        // A lock nobody supplied can't be judged, so it stays required.
+        assert_eq!(
+            violations(&changed(&["detcore-model/Cargo.toml"]), &[], &root_only),
+            [("detcore-model/Cargo.toml".to_string(), HERMIT_LOCK)],
+            "a missing lock input must fail closed"
         );
     }
 
@@ -4130,24 +4574,45 @@ name = \"not-a-package\"\n";
         git(&["config", "user.name", "cochange test"]);
         git(&["config", "user.email", "cochange-test@example.invalid"]);
         git(&["config", "commit.gpgsign", "false"]);
-        fs::write(repo.join("detcore/Cargo.toml"), "[package]\nname=\"d\"\n").unwrap();
-        fs::write(repo.join("Cargo.lock"), "version = 4\n").unwrap();
-        // The co-owner rule reads the nested resolution from this lock;
-        // its one package is unrelated to the fixture manifest, so the
-        // verdicts below stay the single-owner ones under test.
         fs::write(
-            repo.join("liteinst-runtime-build/Cargo.lock"),
-            "version = 4\n\n[[package]]\nname = \"unrelated-fixture-crate\"\nversion = \"0.0.0\"\n",
+            repo.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"detcore\"]\n\
+             \n[workspace.package]\nlicense = \"BSD-3-Clause\"\n\
+             \n[workspace.dependencies]\n\
+             unused = { path = \"reverie/unused\", version = \"0.1.0\" }\n",
         )
         .unwrap();
         fs::write(
-            repo.join("reverie/reverie-liteinst/extract-harness/Cargo.lock"),
-            "version = 4\n\n[[package]]\nname = \"unrelated-fixture-crate\"\nversion = \"0.0.0\"\n",
+            repo.join("detcore/Cargo.toml"),
+            "[package]\nname = \"d\"\nversion = \"0.1.0\"\n",
         )
         .unwrap();
+        fs::write(
+            repo.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"d\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        // Every lock is judged now, so the fixture carries all of
+        // them. The other resolutions hold one unrelated package, so
+        // the verdicts below stay the owning-lock ones under test.
+        for lock in [
+            "reverie/Cargo.lock",
+            "liteinst-runtime-build/Cargo.lock",
+            "reverie/reverie-liteinst/extract-harness/Cargo.lock",
+        ] {
+            fs::write(
+                repo.join(lock),
+                "version = 4\n\n[[package]]\nname = \"unrelated-fixture-crate\"\nversion = \"0.0.0\"\n",
+            )
+            .unwrap();
+        }
         git(&["add", "--all"]);
         git(&["commit", "-qm", "base"]);
-        fs::write(repo.join("detcore/Cargo.toml"), "[package]\nname=\"d2\"\n").unwrap();
+        fs::write(
+            repo.join("detcore/Cargo.toml"),
+            "[package]\nname = \"d2\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
         git(&["add", "--all"]);
         git(&["commit", "-qm", "manifest only"]);
 
@@ -4172,6 +4637,24 @@ name = \"not-a-package\"\n";
         // Including the lock (even uncommitted) satisfies the same base.
         fs::write(repo.join("Cargo.lock"), "version = 4\n# regenerated\n").unwrap();
         assert_eq!(judge("HEAD^"), 0, "lock included must pass at parent base");
+        git(&["checkout", "-q", "--", "Cargo.lock"]);
+        git(&["reset", "-q", "--hard", "HEAD^"]);
+        // The export shape that used to refuse forever: a committed
+        // root edit removing only entries the lock can't record, in a
+        // clean tree at its own head. Regeneration is byte-identical,
+        // so there's no lock touch to ask for.
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"detcore\"]\n",
+        )
+        .unwrap();
+        git(&["add", "--all"]);
+        git(&["commit", "-qm", "drop unused workspace entries"]);
+        assert_eq!(
+            judge("HEAD^"),
+            0,
+            "unused-entry removal must pass at parent base"
+        );
         let _ = fs::remove_dir_all(&repo);
     }
 

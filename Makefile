@@ -463,8 +463,9 @@ lint-check-cargo-proxy:
 lint-check-cargo-lock-freshness:
 	$(SUBMODULE_PROXY) ./scripts/check-cargo-lock-freshness.rs
 
-# Tier 2 (omission lint): a Cargo.toml change without its owning
-# Cargo.lock is refused. The base is the change's PARENT (HEAD^ at the
+# Tier 2 (omission lint): a Cargo.toml change that leaves a lockfile
+# stale is refused without that lockfile, judged by resolved-edge
+# fingerprint so an edit no lock can record asks for no touch. The base is the change's PARENT (HEAD^ at the
 # commit under test): against HEAD itself a clean CI checkout diffs
 # empty and the lint could never fire (seat review of the first
 # version). Locally HEAD^ also covers uncommitted work. There is no
