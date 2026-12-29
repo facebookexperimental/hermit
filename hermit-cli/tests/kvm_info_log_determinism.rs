@@ -820,3 +820,144 @@ fn memory_record_parser_requires_a_content_digest() {
         }),
     );
 }
+
+/// Hermit's KVM machine reserves the reference kernel's 2,444 bytes when it
+/// places a signal frame, while the image inside stays the fixed machine's
+/// own 832 bytes. The alternate stack's top sits eight bytes past a
+/// 64-byte boundary, one of the eight alignments where the wider
+/// reservation moves the frame 1,664 bytes rather than 1,600, so a fixed
+/// adjustment fails here. Reverie's own guest covers the geometries and
+/// restore rules; this pins Hermit's wiring of the policy.
+#[test]
+fn kvm_signal_frames_take_the_reference_placement_and_keep_their_image() {
+    if !Path::new("/dev/kvm").exists() {
+        eprintln!("SKIP kvm_signal_frames: /dev/kvm is not present");
+        return;
+    }
+    let _guard = KVM_RUN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let binary = compile_source_guest(
+        "kvm-signal-frame-placement",
+        r#"
+#define _GNU_SOURCE
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <ucontext.h>
+#include <unistd.h>
+static volatile uint64_t entry_rsp, seen_entry, seen_info, seen_uc, seen_f;
+static volatile uint32_t ext, xstate;
+static volatile uint64_t mask;
+extern char ud2_site[];
+void c_handler(int, siginfo_t*, void*);
+__asm__(".globl entry_stub\nentry_stub:\n mov %rsp,entry_rsp(%rip)\n jmp c_handler\n");
+extern void entry_stub(void);
+void c_handler(int sig, siginfo_t *info, void *ctx) {
+    (void)sig;
+    ucontext_t *uc = ctx;
+    seen_entry = entry_rsp; seen_info = (uint64_t)info; seen_uc = (uint64_t)ctx;
+    seen_f = (uint64_t)uc->uc_mcontext.fpregs;
+    memcpy((void*)&ext, (void*)(seen_f + 468), 4);
+    memcpy((void*)&xstate, (void*)(seen_f + 480), 4);
+    memcpy((void*)&mask, (void*)(seen_f + 472), 8);
+    if (uc->uc_mcontext.gregs[REG_RIP] != (long)ud2_site) _exit(42);
+    uc->uc_mcontext.gregs[REG_RIP] += 2;
+}
+int main(void) {
+    size_t n = 1 << 20;
+    char *m = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) return 2;
+    memset(m, 0xA5, n);
+    uint64_t top = (uint64_t)m + 65536 + 8;
+    stack_t ss; memset(&ss, 0, sizeof ss); ss.ss_sp = m; ss.ss_size = top - (uint64_t)m;
+    if (sigaltstack(&ss, NULL)) return 3;
+    struct sigaction sa; memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = (void*)entry_stub; sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGILL, &sa, NULL)) return 4;
+    __asm__ volatile(".globl ud2_site\nud2_site: ud2");
+    /* Linux's rule, stated here: the greatest 64-aligned image whose
+       2,444-byte reservation ends at or below the top, frame 456 below. */
+    uint64_t f = (top - 2444) & ~63ULL, b = f - 456;
+    int failures = 0;
+    if (seen_entry != b) failures |= 1;
+    if (seen_info != b + 312) failures |= 2;
+    if (seen_uc != b + 8) failures |= 4;
+    if (seen_f != f) failures |= 8;
+    if (ext != 836 || xstate != 832 || mask != 7) failures |= 16;
+    for (uint64_t a = f + 836; a < top; a++) if (*(unsigned char*)a != 0xA5) failures |= 32;
+    printf("placement failures=%d entry=0x%lx F=0x%lx ext=%u xstate=%u\n",
+           failures, (unsigned long)seen_entry, (unsigned long)seen_f, ext, xstate);
+    return failures ? 1 : 0;
+}
+"#,
+        &[],
+    );
+    let log = run_kvm_log(&binary, "info", &[]);
+    assert!(!log.is_empty());
+}
+
+/// A blocked child-exit `SIGCHLD` stays pending without an INFO record.
+/// The ptrace send path logs no blocked-fate INFO, and the INFO log is one
+/// envelope across backends, so promoting this line would diverge every
+/// cell whose parent blocks the signal. The line itself still exists at
+/// debug, which is what makes the INFO absence a check rather than a
+/// vacuous one, and the guest proves the copy survived to the unblock.
+#[test]
+fn a_blocked_sigchld_stays_pending_without_an_info_record() {
+    if !Path::new("/dev/kvm").exists() {
+        eprintln!("SKIP a_blocked_sigchld: /dev/kvm is not present");
+        return;
+    }
+    let _guard = KVM_RUN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let binary = compile_source_guest(
+        "kvm-blocked-sigchld",
+        r#"
+#define _GNU_SOURCE
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+static volatile sig_atomic_t got;
+static void h(int s) { (void)s; got++; }
+int main(void) {
+    struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = h;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGCHLD, &sa, 0)) return 2;
+    sigset_t b, o; sigemptyset(&b); sigaddset(&b, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &b, &o);
+    pid_t p = fork(); if (p == 0) _exit(7);
+    struct timespec ts = {0, 200000000}; nanosleep(&ts, 0);
+    sigset_t pend; sigpending(&pend);
+    int pending = sigismember(&pend, SIGCHLD), silent = !got;
+    sigprocmask(SIG_SETMASK, &o, 0);
+    int st; pid_t w = waitpid(p, &st, 0);
+    printf("blocked pending=%d silent=%d got=%d reaped=%d status=%d\n",
+           pending, silent, (int)got, w == p, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    return pending && silent && got == 1 && w == p && WEXITSTATUS(st) == 7 ? 0 : 1;
+}
+"#,
+        &[],
+    );
+    const BLOCKED: &str = "SIGCHLD blocked by its receiver stays pending; waking no thread.";
+    let debug = run_kvm_log(&binary, "debug", &[]);
+    assert!(
+        debug
+            .lines()
+            .any(|line| line.contains("DEBUG") && line.contains(BLOCKED)),
+        "the blocked fate never happened, so its INFO absence would prove nothing"
+    );
+    let info = run_kvm_log(&binary, "info", &[]);
+    assert!(
+        !info.contains(BLOCKED),
+        "a blocked SIGCHLD gained an INFO record the ptrace path doesn't write"
+    );
+    assert!(info.contains("handling inbound signal (#0) SIGCHLD"));
+}

@@ -3428,6 +3428,22 @@ fn ensure_backend_dispatch(backend: Backend) -> Result<(), Error> {
 #[cfg(target_arch = "x86_64")]
 const KVM_GUEST_MEMORY_BYTES: usize = 3 * 1024 * 1024 * 1024;
 
+/// Bytes Hermit's KVM machine reserves below a signal frame's ceiling for
+/// the XSAVE image: the reference x86-64 Linux kernel's 2,440-byte image
+/// (XCR0 0x2e7 on Linux 7.1.3) plus its four-byte trailer, measured in a
+/// handler natively and under ptrace, where the host kernel writes the
+/// frames. It's placement policy, fixed here rather than probed from the
+/// host at run time, because a live probe must never decide a guest
+/// address. The KVM vCPU still has only x87, SSE and YMM, so the backend
+/// writes its truthful 832-byte image and trailer inside the reservation
+/// and leaves the rest as guest stack; a program that reads the header
+/// sizes or wants a host-only component can still tell the machines apart,
+/// while stack addresses below a handler now match the ptrace reference on
+/// that host class. Other host kernels write other widths, and this claims
+/// no frame equivalence there.
+#[cfg(target_arch = "x86_64")]
+const KVM_SIGNAL_XSAVE_RESERVATION: usize = 2444;
+
 /// Maximum `#!` interpreter indirection levels, matching the Linux kernel's
 /// `BINPRM_MAX_RECURSION` limit for chained script interpreters.
 #[cfg(target_arch = "x86_64")]
@@ -3902,6 +3918,13 @@ async fn run_kvm(
     backend
         .set_system_identity(kvm_system_identity(&config)?)
         .map_err(|error| anyhow!("failed to configure the KVM system identity: {error}"))?;
+    // Guests also see their signal frames' stack addresses, so place KVM's
+    // frames where the reference kernel places ptrace's, before any image
+    // loads. Only placement follows the reservation; the FP image stays the
+    // fixed machine's own (see `KVM_SIGNAL_XSAVE_RESERVATION`).
+    backend
+        .set_signal_xsave_reservation(KVM_SIGNAL_XSAVE_RESERVATION)
+        .map_err(|error| anyhow!("failed to configure KVM signal frames: {error}"))?;
     // The ptrace launcher execs the path `find_program` resolved, so that is
     // the filename Linux records in AT_EXECFN and copies to the top of the
     // stack, including for a `#!` script whose argv now starts with the
