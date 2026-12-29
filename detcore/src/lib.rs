@@ -193,6 +193,8 @@ pub use config::set_kernel_signal_facts;
 pub use config::to_legacy_backend_json;
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-1120): Review the public canonical Detcore root identity.
+pub use consts::DEFAULT_DOMAINNAME;
+pub use consts::DEFAULT_HOSTNAME;
 pub use consts::ROOT_DETPID;
 pub use detcore_model::cpu_profile::CpuProfile;
 pub use detcore_model::pid::GuestIds;

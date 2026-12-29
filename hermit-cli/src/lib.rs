@@ -3718,6 +3718,25 @@ async fn run_kvm(
     )
 }
 
+/// The system a KVM guest is told it runs on, from the machine description
+/// Detcore itself reads (`detcore::machine::MachineDescription::of`), so
+/// the executor's answer and Detcore's can't disagree. Only the release is
+/// caller-configurable, and a library caller can put a NUL in it, so a
+/// field the kernel's structure won't hold is an error rather than a panic.
+#[cfg(target_arch = "x86_64")]
+fn kvm_system_identity(config: &DetConfig) -> Result<reverie_kvm::SystemIdentity, Error> {
+    let kernel = detcore::machine::MachineDescription::of(config).kernel;
+    reverie_kvm::SystemIdentity::new(
+        kernel.sysname.as_bytes(),
+        detcore::DEFAULT_HOSTNAME.as_bytes(),
+        kernel.release.as_bytes(),
+        kernel.version().as_bytes(),
+        b"x86_64",
+        detcore::DEFAULT_DOMAINNAME.as_bytes(),
+    )
+    .map_err(|error| anyhow!("configured kernel identity: {error}"))
+}
+
 /// Dispatch a command onto the real reverie-kvm Tool runtime.
 #[cfg(target_arch = "x86_64")]
 async fn run_kvm(
@@ -3874,6 +3893,15 @@ async fn run_kvm(
     backend
         .set_ids_per_task(reverie::task_ids::HERMIT_PTRACE_IDS_PER_TASK)
         .map_err(|error| anyhow!("failed to configure KVM task IDs: {error}"))?;
+    // The executor answers uname itself now, from the same machine
+    // description Detcore reads, so a copy that faults partway can't leave
+    // this host's identity in guest memory or a shared file. Detcore still
+    // overwrites the kernel fields and both names on a completed call, and
+    // KVM never enters a UTS namespace, so nothing a guest sees changes:
+    // machine was the host's x86_64 and is configured as x86_64.
+    backend
+        .set_system_identity(kvm_system_identity(&config)?)
+        .map_err(|error| anyhow!("failed to configure the KVM system identity: {error}"))?;
     // The ptrace launcher execs the path `find_program` resolved, so that is
     // the filename Linux records in AT_EXECFN and copies to the top of the
     // stack, including for a `#!` script whose argv now starts with the

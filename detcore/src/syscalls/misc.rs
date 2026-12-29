@@ -1062,7 +1062,7 @@ impl<T: RunMode> Detcore<T> {
                 // FIXME: It should be possible to remove this once all tests
                 // are also using namespaces.
                 un.nodename = from_str(DEFAULT_HOSTNAME);
-                un.domainname = from_str(DEFAULT_HOSTNAME.split('.').next_back().unwrap_or(""));
+                un.domainname = from_str(crate::consts::DEFAULT_DOMAINNAME);
             }
 
             // The kernel procfs describes too (`procfs::fixed`).
