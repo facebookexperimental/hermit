@@ -3094,7 +3094,6 @@ enum CalibrationMiss {
     Inputs,
     Hybrid,
     Hypervisor,
-    NoCacheDir,
     NoEvent,
     VerdictRefused(String),
 }
@@ -3112,7 +3111,6 @@ impl std::fmt::Display for CalibrationMiss {
             CalibrationMiss::Hypervisor => {
                 write!(f, "under a hypervisor: no calibration cache use")
             }
-            CalibrationMiss::NoCacheDir => write!(f, "no cache directory on this host"),
             CalibrationMiss::NoEvent => {
                 write!(f, "no documented interrupts-taken event for this CPU")
             }
@@ -3181,7 +3179,7 @@ fn consult_calibration_cache(hypervisor: bool) -> Result<String, CalibrationMiss
 /// [`consult_calibration_cache`] with key, event config, path and hybrid
 /// fact injected, so it behaves identically on every test host.
 fn consult_calibration_cache_at(
-    path: Option<std::path::PathBuf>,
+    path: std::path::PathBuf,
     key: &CalibrationKey,
     config: u64,
     hypervisor: bool,
@@ -3196,7 +3194,6 @@ fn consult_calibration_cache_at(
     if let Some(field) = key.empty_field() {
         return Err(CalibrationMiss::EmptyField(field));
     }
-    let path = path.ok_or(CalibrationMiss::NoCacheDir)?;
     let (stored, inputs, cached) =
         crate::host_qualification::load_entry::<CalibrationKey, CachedCalibration>(&path)
             .map_err(CalibrationMiss::Load)?;
@@ -3242,7 +3239,7 @@ fn store_calibration(cpu: usize, hypervisor: bool, sums: &irq_counter::Calibrati
 /// unreadable key field. Best effort like every cache here; called only on
 /// calibration success, under the probe lock, before the matrix runs.
 fn store_calibration_at(
-    path: Option<std::path::PathBuf>,
+    path: std::path::PathBuf,
     key: &CalibrationKey,
     config: u64,
     hypervisor: bool,
@@ -3253,9 +3250,6 @@ fn store_calibration_at(
     if hypervisor || hybrid || key.empty_field().is_some() {
         return false;
     }
-    let Some(path) = path else {
-        return false;
-    };
     let cached = CachedCalibration {
         counter: sums.counter,
         timer_expected: sums.timer_expected,
@@ -5119,13 +5113,13 @@ mod tests {
         // Absent, then a positive-control hit under the injected key (any
         // binary identity: the key has no binary field by construction).
         assert_eq!(
-            consult_calibration_cache_at(Some(path.clone()), &key, CONFIG, false, false),
+            consult_calibration_cache_at(path.clone(), &key, CONFIG, false, false),
             Err(CalibrationMiss::Load(
                 crate::host_qualification::LoadMiss::Absent
             ))
         );
         assert!(store_calibration_at(
-            Some(path.clone()),
+            path.clone(),
             &key,
             CONFIG,
             false,
@@ -5134,40 +5128,35 @@ mod tests {
             &calibration_sum(),
         ));
         assert_eq!(
-            consult_calibration_cache_at(Some(path.clone()), &key, CONFIG, false, false),
+            consult_calibration_cache_at(path.clone(), &key, CONFIG, false, false),
             Ok(cached_calibration())
         );
         // A changed key field is refused through the real load path, by name.
         let mut other = key.clone();
         other.boot_id = "boot-b".into();
         assert_eq!(
-            consult_calibration_cache_at(Some(path.clone()), &other, CONFIG, false, false),
+            consult_calibration_cache_at(path.clone(), &other, CONFIG, false, false),
             Err(CalibrationMiss::KeyField("boot_id"))
         );
         // Wrong inputs and an unreadable key field are each named.
         assert_eq!(
-            consult_calibration_cache_at(Some(path.clone()), &key, CONFIG + 1, false, false),
+            consult_calibration_cache_at(path.clone(), &key, CONFIG + 1, false, false),
             Err(CalibrationMiss::Inputs)
         );
         let mut empty = key.clone();
         empty.online_cpus.clear();
         assert_eq!(
-            consult_calibration_cache_at(Some(path.clone()), &empty, CONFIG, false, false),
+            consult_calibration_cache_at(path.clone(), &empty, CONFIG, false, false),
             Err(CalibrationMiss::EmptyField("online_cpus"))
         );
         // Hypervisor and hybrid consult nothing, even with an entry stored.
         assert_eq!(
-            consult_calibration_cache_at(Some(path.clone()), &key, CONFIG, true, false),
+            consult_calibration_cache_at(path.clone(), &key, CONFIG, true, false),
             Err(CalibrationMiss::Hypervisor)
         );
         assert_eq!(
-            consult_calibration_cache_at(Some(path.clone()), &key, CONFIG, false, true),
+            consult_calibration_cache_at(path.clone(), &key, CONFIG, false, true),
             Err(CalibrationMiss::Hybrid)
-        );
-        // No cache directory is its own named miss.
-        assert_eq!(
-            consult_calibration_cache_at(None, &key, CONFIG, false, false),
-            Err(CalibrationMiss::NoCacheDir)
         );
         // A stored entry whose sums no longer bind is refused by name.
         let mut bad = cached_calibration();
@@ -5179,13 +5168,13 @@ mod tests {
             &bad,
         ));
         assert!(matches!(
-            consult_calibration_cache_at(Some(path.clone()), &key, CONFIG, false, false),
+            consult_calibration_cache_at(path.clone(), &key, CONFIG, false, false),
             Err(CalibrationMiss::VerdictRefused(_))
         ));
         // Garbage and truncated bytes are Corrupt; a bumped schema is Schema.
         std::fs::write(&path, b"not json").unwrap();
         assert_eq!(
-            consult_calibration_cache_at(Some(path.clone()), &key, CONFIG, false, false),
+            consult_calibration_cache_at(path.clone(), &key, CONFIG, false, false),
             Err(CalibrationMiss::Load(
                 crate::host_qualification::LoadMiss::Corrupt
             ))
@@ -5199,7 +5188,7 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::write(&path, &text[..text.len() / 2]).unwrap();
         assert_eq!(
-            consult_calibration_cache_at(Some(path.clone()), &key, CONFIG, false, false),
+            consult_calibration_cache_at(path.clone(), &key, CONFIG, false, false),
             Err(CalibrationMiss::Load(
                 crate::host_qualification::LoadMiss::Corrupt
             ))
@@ -5220,7 +5209,7 @@ mod tests {
             "the schema edit changed no bytes"
         );
         assert_eq!(
-            consult_calibration_cache_at(Some(path.clone()), &key, CONFIG, false, false),
+            consult_calibration_cache_at(path.clone(), &key, CONFIG, false, false),
             Err(CalibrationMiss::Load(
                 crate::host_qualification::LoadMiss::Schema
             ))
@@ -5229,7 +5218,7 @@ mod tests {
         let dirpath = directory.path().join("calibration-dir");
         std::fs::create_dir(&dirpath).unwrap();
         assert_eq!(
-            consult_calibration_cache_at(Some(dirpath), &key, CONFIG, false, false),
+            consult_calibration_cache_at(dirpath, &key, CONFIG, false, false),
             Err(CalibrationMiss::Load(
                 crate::host_qualification::LoadMiss::Unreadable
             ))
@@ -5250,7 +5239,7 @@ mod tests {
             (false, false, &empty),
         ] {
             assert!(!store_calibration_at(
-                Some(path.clone()),
+                path.clone(),
                 candidate,
                 CONFIG,
                 hypervisor,
@@ -5293,7 +5282,7 @@ mod tests {
         let stored = Cell::new(false);
         let text = calibrate_or_reuse(
             CalibrationSource::Cached,
-            || Err(CalibrationMiss::NoCacheDir),
+            || Err(CalibrationMiss::Inputs),
             || Ok(("fresh sums".into(), calibration_sum())),
             |_| stored.set(true),
         )
@@ -5308,7 +5297,7 @@ mod tests {
             let stored = Cell::new(false);
             let result = calibrate_or_reuse(
                 CalibrationSource::Cached,
-                || Err(CalibrationMiss::NoCacheDir),
+                || Err(CalibrationMiss::Inputs),
                 || Err(failure),
                 |_| stored.set(true),
             );

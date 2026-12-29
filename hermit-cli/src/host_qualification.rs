@@ -6,10 +6,14 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! Expensive one-time host qualifications, cached in the user's cache
-//! directory (`$XDG_CACHE_HOME/hermit/`, by default `~/.cache/hermit/`), so
-//! that a later run reuses the verdict instead of measuring the host again
-//! (<https://github.com/rrnewton/hermit/issues/4515>).
+//! Expensive one-time host qualifications, cached so that a later run
+//! reuses the verdict instead of measuring the host again
+//! (<https://github.com/rrnewton/hermit/issues/4515>). A whole
+//! qualification cached through [`default_path`] goes in the user's cache
+//! directory (`$XDG_CACHE_HOME/hermit/`, by default `~/.cache/hermit/`);
+//! the xstate probe's per-boot files, its calibration sub-result included,
+//! live beside its lock in the coordination directory instead
+//! ([`calibration_cache_path`]).
 //!
 //! Each qualification is one file holding one verdict and the key it was
 //! measured under: the kernel release, the boot, the CPU (vendor, family,
@@ -225,17 +229,36 @@ pub(crate) fn default_path(name: &str) -> Option<PathBuf> {
     })
 }
 
-/// Where the xstate probe's calibration sub-result is cached, or `None`
-/// without a home directory. Unlike [`default_path`] the name carries no
-/// binary suffix: the binding is a host property shared by every build,
-/// and the probe code-digest prefix in the name keeps two probe versions
-/// on one host from overwriting each other (issue 452's thrash in the
-/// other direction). The entry's key inside still binds.
-pub(crate) fn calibration_cache_path(digest_prefix: &str) -> Option<PathBuf> {
-    dirs::cache_dir().map(|dir| {
-        dir.join("hermit")
-            .join(format!("cpu-profile-calibration-{digest_prefix}.json"))
-    })
+/// Where the xstate probe's calibration sub-result is cached: beside the
+/// probe lock and the decided verdict in the coordination (runtime)
+/// directory, never under the cache home. The calibration key already
+/// binds the boot, so a cache-home file could never be reused across a
+/// reboot; it only split one per-boot verdict across two directories and
+/// left the calibration behind in a directory the decided verdict's own
+/// contract keeps clean. The runtime directory is the same deliberate,
+/// named exemption from per-test cache isolation the lock already takes:
+/// the binding is one host fact for every process of this user, and the
+/// probe re-judges the stored sums on every load. Unlike [`default_path`]
+/// the name carries no binary suffix, because the binding is a host
+/// property shared by every build, and the probe code-digest prefix keeps
+/// two probe versions on one host from overwriting each other (issue
+/// 452's thrash in the other direction). It does carry the user, like the
+/// lock and the decided file beside it, because the coordination
+/// directory can fall back to a shared temporary directory. The entry's
+/// key inside still binds.
+pub(crate) fn calibration_cache_path(digest_prefix: &str) -> PathBuf {
+    calibration_cache_path_in(
+        &coordination_dir(),
+        nix::unistd::getuid().as_raw(),
+        digest_prefix,
+    )
+}
+
+/// [`calibration_cache_path`] with its directory and user named, for tests.
+fn calibration_cache_path_in(directory: &Path, uid: u32, digest_prefix: &str) -> PathBuf {
+    directory.join(format!(
+        "hermit-cpu-profile-calibration-{uid}-{digest_prefix}.json"
+    ))
 }
 
 /// A short filename-safe token naming the running Hermit binary: the
@@ -258,7 +281,7 @@ pub(crate) fn binary_suffix() -> &'static str {
 }
 
 /// The directory holding the probe's per-user coordination files (its
-/// serialization lock and the decided verdict file beside it):
+/// serialization lock, the decided verdict and the calibration beside it):
 /// the user's runtime directory
 /// (`$XDG_RUNTIME_DIR`) where there is a usable one, else the
 /// temporary directory. The runtime directory is the same for every
@@ -744,6 +767,37 @@ mod tests {
                 format!("some-probe-{suffix}.json")
             );
         }
+    }
+
+    /// The calibration lives beside the probe lock, in the directory it is
+    /// given, and its name carries the user and the probe version rather
+    /// than the binary: the key binds the boot, so the cache home could
+    /// never have reused it across one, and a name that started with the
+    /// probe files' own prefix would read as a second verdict to the
+    /// tests that count those.
+    #[test]
+    fn the_calibration_cache_sits_beside_the_probe_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = calibration_cache_path_in(directory.path(), 212630, "0123456789abcdef");
+        assert_eq!(path.parent(), Some(directory.path()));
+        assert_eq!(
+            path.file_name().unwrap().to_string_lossy(),
+            "hermit-cpu-profile-calibration-212630-0123456789abcdef.json"
+        );
+        assert!(
+            !path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("hermit-xinuse-probe-"),
+            "the calibration must not read as a probe verdict"
+        );
+        // The production path is that same name in the coordination
+        // directory, which is where the lock already is.
+        assert_eq!(
+            calibration_cache_path("0123456789abcdef").parent(),
+            Some(coordination_dir().as_path())
+        );
     }
 
     #[test]

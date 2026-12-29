@@ -74096,6 +74096,25 @@ fn auto_does_not_upgrade_for_a_later_exec() {
     );
 }
 
+/// Every JSON file Hermit left in a probe coordination directory, sorted:
+/// the census the cache tests account for by name. The decided verdict
+/// and the calibration both live there now, so a census that filters to
+/// one prefix would let the other appear, vanish or multiply unnoticed.
+/// The lock isn't JSON and isn't a verdict, so it isn't here.
+fn probe_json_files(directory: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(directory)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("hermit-") && name.ends_with(".json"))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
 /// Whether this host reports a hypervisor (CPUID leaf 1, ECX bit 31), where
 /// auto presents x86-64-v2 without qualifying the host.
 #[cfg(target_arch = "x86_64")]
@@ -77540,29 +77559,43 @@ fn replay_only_qualifies_a_v3_recording_before_its_container() {
         stderr(&output)
     );
     // The replay measured (the warning above is the proof), and
-    // a decided verdict is published per boot beside the probe
-    // lock: exactly the decided-cache file may appear in its
-    // fresh runtime directory, and nothing else probe-shaped.
-    let published: Vec<String> = fs::read_dir(host_state.path().join("runtime"))
-        .map(|entries| {
-            entries
-                .filter_map(|entry| entry.ok())
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .filter(|name| name.starts_with("hermit-xinuse-probe-") && name.ends_with(".json"))
-                .collect()
-        })
-        .unwrap_or_default();
+    // what it published per boot beside the probe lock is
+    // accounted for by name: its one decided verdict, at most
+    // one calibration, and nothing else. The calibration isn't
+    // required here, because a hybrid part and an unreadable key
+    // field both store none on a host that still qualifies.
+    let published = probe_json_files(&host_state.path().join("runtime"));
+    let decided: Vec<&String> = published
+        .iter()
+        .filter(|name| name.starts_with("hermit-xinuse-probe-decided-"))
+        .collect();
+    let calibration: Vec<&String> = published
+        .iter()
+        .filter(|name| name.starts_with("hermit-cpu-profile-calibration-"))
+        .collect();
+    assert_eq!(
+        decided.len() + calibration.len(),
+        published.len(),
+        "the replay's fresh runtime directory holds a probe file nobody \
+         accounted for: {published:?}\n{replay_stderr}"
+    );
     if host_reports_a_hypervisor() {
         assert!(
             published.is_empty(),
-            "under a hypervisor nothing is cached, so no verdict may be \
-             published: {published:?}\n{replay_stderr}"
+            "under a hypervisor nothing is cached, so neither a verdict nor \
+             a calibration may be published: {published:?}\n{replay_stderr}"
         );
     } else {
+        assert_eq!(
+            decided.len(),
+            1,
+            "the replay's fresh runtime directory holds {published:?}, not \
+             exactly its one decided verdict:\n{replay_stderr}"
+        );
         assert!(
-            published.len() == 1 && published[0].starts_with("hermit-xinuse-probe-decided-"),
-            "the replay's fresh runtime directory holds {published:?}, not exactly \
-             its one decided verdict:\n{replay_stderr}"
+            calibration.len() <= 1,
+            "the replay published more than one calibration: \
+             {published:?}\n{replay_stderr}"
         );
     }
     let log = fs::read_to_string(second.join("run.log")).unwrap();
@@ -92244,21 +92277,16 @@ fn host_capabilities_never_touches_the_probe_cache() {
         !cache_home.path().join("hermit").exists(),
         "host-capabilities wrote the cache"
     );
-    // The decided cache lives beside the probe lock in the
-    // runtime directory: the diagnostic neither reads nor
-    // writes it there either.
-    let decided = std::fs::read_dir(runtime_dir.path())
-        .map(|entries| {
-            entries
-                .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
-                .filter(|name| {
-                    name.to_str()
-                        .is_some_and(|name| name.starts_with("hermit-xinuse-probe-decided-"))
-                })
-                .count()
-        })
-        .unwrap_or(0);
-    assert_eq!(decided, 0, "host-capabilities wrote a decided verdict");
+    // The decided verdict and the calibration both live beside
+    // the probe lock in the runtime directory, and the
+    // diagnostic writes neither: the whole census is empty, so
+    // a calibration stored there can't hide behind a filter
+    // that only counts verdicts.
+    assert_eq!(
+        probe_json_files(runtime_dir.path()),
+        Vec::<String>::new(),
+        "host-capabilities wrote a probe cache file"
+    );
 }
 
 /// Negative control for MPX widening: a still-uncovered XCR0 component

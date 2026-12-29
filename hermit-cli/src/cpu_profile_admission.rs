@@ -4418,13 +4418,15 @@ pub(crate) mod tests {
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>(),
-            // Refusals carry their undecided flag as a field now,
-            // and every producer, verdict and sentence is otherwise
-            // the xinuse-v3 calibration's, so the version stays: a
+            // The calibration file moved beside the probe lock and
+            // a missing cache directory stopped being a possible
+            // miss; what the probe measures, how it judges the sums
+            // and every verdict it can reach are otherwise the
+            // xinuse-v3 calibration's, so the version stays: a
             // decided verdict measured before this change means the
             // same thing after it. The calibration code digest below
             // still moves, as it must for any probe source change.
-            "929bbf72546da5cb824552a0e136586e03538fefef5e18192aab931688489065",
+            "3c21227304f34e2fafb90d7ea3983bd4d45d7cadd3936d0bc0f739e7004176b0",
             "calibration source changed: bump DECIDED_CACHE_ALGORITHM_VERSION \
              if calibration semantics changed, then update this pin deliberately"
         );
@@ -6639,11 +6641,11 @@ pub(crate) mod tests {
         );
     }
     const PINNED_XSTATE_MOD_SHA256: &str =
-        "1e3413f47fea874ad33f274cd7047b3779250ebf2e06cdd1e105092c20989d1a";
+        "968471731bd2077b889bca7b4cdb94a54a95de4ece339af83f06787d4542d73d";
     const PINNED_IRQ_COUNTER_SHA256: &str =
         "bd3841e2970b8ac0cbdb11d302519cf0ea32b9307ad4fb7ba4700bcd96496e68";
     const PINNED_ASM_SHA256: &str =
         "1a628a1b00f6763e336201baae51f0867e161902db3cbba519dad1616db247e0";
     const PINNED_HOST_QUALIFICATION_SHA256: &str =
-        "1160290be081ae95d833887f14e83348d66b8ca4d2bc4cb3cbcbb892554f5f87";
+        "6c4b9d544344bba52c19f979dbbdb014c14996bc4e0f3676b072dc9b34f6fb2b";
 }
