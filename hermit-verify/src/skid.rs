@@ -16,6 +16,8 @@ use detcore_model::HERMIT_GUEST_DEADLOCK_EXIT;
 use detcore_model::HERMIT_MODEL_DEADLOCK_LINE;
 use detcore_model::HERMIT_POLICY_REFUSAL_EXIT;
 
+use crate::policy_refusal::POLICY_REFUSAL_PREFIX;
+
 /// Attempts at one iteration while Hermit refuses its runs for PMU skid
 /// overshoot.
 pub const SKID_ATTEMPTS: u32 = detcore_model::SKID_RETRY_MAX_ATTEMPTS;
@@ -38,7 +40,7 @@ const SKID_OVERSHOOT_REFUSAL_PREFIX: &str =
 /// instead of counting as the guest failing under that schedule.
 const HERMIT_OUTCOMES: [(i32, &str); 7] = [
     (HERMIT_GUEST_DEADLOCK_EXIT, HERMIT_MODEL_DEADLOCK_LINE),
-    (HERMIT_POLICY_REFUSAL_EXIT, "HERMIT_POLICY_REFUSAL "),
+    (HERMIT_POLICY_REFUSAL_EXIT, POLICY_REFUSAL_PREFIX),
     (123, "HERMIT_LOG_CAP "),
     (124, "HERMIT_RUN_TIMEOUT class=run-timeout"),
     (124, "HERMIT_RUN_TIMEOUT class=virtual-timeout "),

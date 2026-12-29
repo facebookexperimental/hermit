@@ -270,8 +270,8 @@ fn run_replay_with(binary: &Path, scenario: Option<&str>, mode: Mode, hermit_arg
         // debug build against nextest's 57 s limit; 16 s without them.
         .env("RUST_LOG", "reverie_ptrace::timer=debug");
     let rendered = format!("{command:?}");
-    // hermit-verify exits with its own status, not its Hermit run's, so the
-    // typed classifier judges the run hermit-verify reports as failed: its own
+    // hermit-verify exits with its Hermit run's status only for a refusal, so
+    // the typed classifier judges the run hermit-verify reports as failed: its own
     // exit status and its own stderr. Only such a refusal is retried; the
     // retry is recorded, and credited a CPU budget, like hermit_output's.
     let thread = std::thread::current();

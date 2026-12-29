@@ -22,6 +22,8 @@ use rand::RngExt as _;
 use crate::CommonOpts;
 use crate::cli_wrapper::display_cmd;
 use crate::cli_wrapper::*;
+use crate::policy_refusal::PolicyRefusal;
+use crate::policy_refusal::relay_stderr;
 use crate::skid::RunOutcome;
 use crate::skid::SKID_ATTEMPTS;
 use crate::skid::classify;
@@ -60,7 +62,22 @@ impl ChaosStressOpts {
     /// The guest's stdout is piped and re-emitted tagged in both modes,
     /// so a sequential and a parallel search present the same output
     /// shape (under a test runner that stdout is captured either way).
-    fn run_hermit(&self, common_args: &CommonOpts, run: i32) -> anyhow::Result<(RunOutcome, u16)> {
+    ///
+    /// From Hermit's first `HERMIT_` line on, stderr is held until the run
+    /// ends: a refused run's lines are relayed as Hermit wrote them, once,
+    /// and any other run's are tagged like the rest. Every marker a
+    /// classifier looks for at the start of a line begins that way, so no
+    /// tag hides one of the refused run's. Held lines are also printed on
+    /// stdout as they arrive, so a search killed during the run shows them.
+    ///
+    /// A skid refusal is returned for a retry until ATTEMPT is the last;
+    /// every other refusal is a [`PolicyRefusal`].
+    fn run_hermit(
+        &self,
+        common_args: &CommonOpts,
+        run: i32,
+        attempt: u32,
+    ) -> anyhow::Result<(RunOutcome, u16)> {
         let mut rng = rand::rng();
         let random_seed: u16 = rng.random();
         let tag = format!("[run #{run} seed={random_seed}]");
@@ -94,14 +111,25 @@ impl ChaosStressOpts {
                 Ok(())
             })
         });
+        // An unfinished last line is ended, or the next run's first line, which
+        // may be a relayed refusal, would continue it.
+        let print_tagged = |out: &mut dyn std::io::Write, line: &[u8]| -> std::io::Result<()> {
+            out.write_all(tag.as_bytes())?;
+            out.write_all(b" ")?;
+            out.write_all(line.strip_suffix(b"\n").unwrap_or(line))?;
+            out.write_all(b"\n")
+        };
         let mut stderr = String::new();
+        let mut held = Vec::new();
         let mut reader = std::io::BufReader::new(child.stderr.take().expect("stderr is piped"));
         let mut line = Vec::new();
         while reader.read_until(b'\n', &mut line)? > 0 {
-            let mut out = std::io::stderr().lock();
-            out.write_all(tag.as_bytes())?;
-            out.write_all(b" ")?;
-            out.write_all(&line)?;
+            if held.is_empty() && !line.starts_with(b"HERMIT_") {
+                print_tagged(&mut std::io::stderr().lock(), &line)?;
+            } else {
+                print_tagged(&mut std::io::stdout().lock(), &line)?;
+                held.extend_from_slice(&line);
+            }
             stderr.push_str(&String::from_utf8_lossy(&line));
             line.clear();
         }
@@ -117,7 +145,25 @@ impl ChaosStressOpts {
             "{tag} Executed command with status: {status_text} in {:.1?}",
             started.elapsed()
         );
-        let outcome = classify(status, &stderr).map_err(|err| anyhow::anyhow!("{tag} {err}"))?;
+        let outcome = classify(status, &stderr);
+        let skid = matches!(outcome, Ok(RunOutcome::SkidRefused(_)));
+        if let Some(refusal) = PolicyRefusal::of_run(status, stderr.as_bytes())
+            && !(skid && attempt < SKID_ATTEMPTS)
+        {
+            relay_stderr(&held)?;
+            return Err(anyhow::Error::new(refusal).context(if skid {
+                format!(
+                    "Hermit refused run #{run} seed={random_seed} for PMU skid overshoot on all {SKID_ATTEMPTS} attempts; verdict {} (not a test failure)",
+                    detcore_model::SKID_INFRA_VERDICT
+                )
+            } else {
+                tag
+            }));
+        }
+        for line in held.split_inclusive(|byte| *byte == b'\n') {
+            print_tagged(&mut std::io::stderr().lock(), line)?;
+        }
+        let outcome = outcome.map_err(|err| anyhow::anyhow!("{tag} {err}"))?;
         Ok((outcome, random_seed))
     }
 
@@ -128,18 +174,14 @@ impl ChaosStressOpts {
         let mut attempt = 1;
         let mut skid_retries = 0;
         let outcome = loop {
-            match self.run_hermit(common_args, i)? {
-                (RunOutcome::SkidRefused(refusal), seed) if attempt < SKID_ATTEMPTS => {
+            match self.run_hermit(common_args, i, attempt)? {
+                (RunOutcome::SkidRefused(refusal), seed) => {
                     record_retry(&format!(
                         "[run #{i} seed={seed}] SKID-RETRY attempt {attempt}: {refusal}"
                     ))?;
                     skid_retries += 1;
                     attempt += 1;
                 }
-                (RunOutcome::SkidRefused(refusal), seed) => anyhow::bail!(
-                    "Hermit refused run #{i} seed={seed} for PMU skid overshoot on all {SKID_ATTEMPTS} attempts; verdict {} (not a test failure): {refusal}",
-                    detcore_model::SKID_INFRA_VERDICT
-                ),
                 (outcome, _seed) => break outcome,
             }
         };

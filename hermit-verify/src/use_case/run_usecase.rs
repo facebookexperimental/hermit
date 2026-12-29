@@ -14,6 +14,8 @@ use crate::common::LogDiffOptions;
 use crate::common::RunEnvironment;
 use crate::common::TestArtifacts;
 use crate::common::Verify;
+use crate::policy_refusal::PolicyRefusal;
+use crate::policy_refusal::relay_stderr;
 use crate::use_case::run_hermit::output_stderr;
 use crate::use_case::run_hermit::output_stdout;
 
@@ -73,6 +75,21 @@ fn compare_results<T: UseCase>(
     Ok(result)
 }
 
+/// RESULT of the last of RUNS, after writing the stderr of all of them to this
+/// process's stderr if Hermit refused it. An earlier run can have failed and
+/// been accepted (`--allow-nonzero-exit`), and what Hermit printed for it can
+/// be what tells a caller that the refusal is not the whole story.
+fn relay_if_refused(result: anyhow::Result<()>, runs: &[RunEnvironment]) -> anyhow::Result<()> {
+    if let Err(error) = &result
+        && error.chain().any(|cause| cause.is::<PolicyRefusal>())
+    {
+        for run in runs {
+            relay_stderr(&std::fs::read(&run.std_err_file_path)?)?;
+        }
+    }
+    result
+}
+
 pub fn run_use_case<T: UseCase>(use_case: T, common_args: &CommonOpts) -> anyhow::Result<bool> {
     let temp_env = use_case.build_temp_env(common_args).build()?;
     let mut iter = temp_env.runs().iter();
@@ -83,7 +100,10 @@ pub fn run_use_case<T: UseCase>(use_case: T, common_args: &CommonOpts) -> anyhow
 
     println!("{}", format!(":: Run #{}...", counter + 1).yellow().bold());
 
-    use_case.exec_first_run(common_args, &temp_env, current)?;
+    relay_if_refused(
+        use_case.exec_first_run(common_args, &temp_env, current),
+        &temp_env.runs()[..1],
+    )?;
 
     let mut result = true;
     // Compare each run to the one before it (rather than comparing all to the first):
@@ -92,7 +112,10 @@ pub fn run_use_case<T: UseCase>(use_case: T, common_args: &CommonOpts) -> anyhow
         if let Some(next) = iter.next() {
             println!("{}", format!(":: Run #{}...", counter + 1).yellow().bold());
 
-            use_case.exec_next_run(common_args, counter + 1, &temp_env, current, next)?;
+            relay_if_refused(
+                use_case.exec_next_run(common_args, counter + 1, &temp_env, current, next),
+                &temp_env.runs()[..=counter],
+            )?;
 
             if !compare_results(&use_case, common_args, current, next)? {
                 result = false;

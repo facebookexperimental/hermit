@@ -31,7 +31,9 @@ pub struct CommonOpts {
     pub temp_dir_path: Option<PathBuf>,
 
     /// Allow the run itself to exit with a nonzero code, but still count the
-    /// verification as successful if all runs match each other.
+    /// verification as successful if all runs match each other. A run that
+    /// Hermit refused (exit 122 with its HERMIT_POLICY_REFUSAL line) is never
+    /// accepted.
     #[clap(long)]
     pub allow_nonzero_exit: bool,
 
