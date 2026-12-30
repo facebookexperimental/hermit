@@ -40,6 +40,7 @@ pub mod calibration_digest;
 pub mod irq_counter;
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -115,7 +116,7 @@ impl Case {
 /// ([`is_decided_calibration_refusal`] and [`FPU_RELOAD_INSTABILITY`],
 /// matched at the lead of live and loaded refusals alike). Only
 /// [`is_did_not_finish_refusal`] is disk-only, because the stored
-/// form this binary writes is text-only by design and the xinuse-v3
+/// form this binary writes is text-only by design and the xinuse-v4
 /// key depends on it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProbeRefusal {
@@ -219,7 +220,7 @@ pub const DID_NOT_FINISH_MARKER: &str = "did not finish";
 /// the decided cache, where the text is all the stored form carries
 /// and validate_decided_hit must refuse to reuse an undecided one.
 /// The stored form is text-only by design in this binary too, not
-/// merely a legacy of older ones, since the xinuse-v3 key binds it.
+/// merely a legacy of older ones, since the xinuse-v4 key binds it.
 pub fn is_did_not_finish_refusal(reason: &str) -> bool {
     reason.contains(DID_NOT_FINISH_MARKER)
 }
@@ -717,7 +718,7 @@ fn parse_cpu_list_checked(text: &str) -> Option<Vec<usize>> {
 
 /// The probe algorithm version in every decided-cache key:
 /// bump it when calibration semantics change.
-pub(crate) const DECIDED_CACHE_ALGORITHM_VERSION: &str = "xinuse-v3";
+pub(crate) const DECIDED_CACHE_ALGORITHM_VERSION: &str = "xinuse-v4";
 
 /// Every live fact a decided-verdict cache key binds besides
 /// the HostKey and the measured CPU (which travels inside the
@@ -1813,6 +1814,8 @@ struct Probe {
     source: CalibrationSource,
     /// Whether this host presents as running under a hypervisor.
     hypervisor: bool,
+    /// The CPUs this process may run on, read before the first pin.
+    allowed: Vec<usize>,
 }
 
 impl Probe {
@@ -1858,11 +1861,11 @@ impl Probe {
         // certificate's schedstat line all follow it. A decided
         // refusal on any CPU ends the probe at once; only
         // did-not-finish rotates.
+        let allowed = allowed_cpus()?;
         let (cpu, counter, calibration) = {
             // Read once, before the first pin: afterwards this
             // thread's affinity is the pinned CPU alone, and
             // rotation would see no other candidate.
-            let allowed = allowed_cpus()?;
             let mut tried: Vec<usize> = Vec::new();
             let mut last_undecided: Option<ProbeRefusal> = None;
             loop {
@@ -1911,6 +1914,7 @@ impl Probe {
                     CALIBRATION_BUDGET,
                     source,
                     hypervisor,
+                    &allowed,
                 ) {
                     Ok((counter, calibration)) => break (cpu, counter, calibration),
                     Err(CalibrateError::DidNotFinish(why)) => {
@@ -2040,6 +2044,7 @@ impl Probe {
             deadline: options.deadline.unwrap_or(PROBE_WALL_DEADLINE),
             source,
             hypervisor,
+            allowed,
         };
         if probe.report.calibration.starts_with("reused calibration") {
             tracing::info!(
@@ -2348,6 +2353,7 @@ impl Probe {
             self.deadline,
             self.source,
             self.hypervisor,
+            &self.allowed,
         )
         .map_err(CalibrateError::into_refusal)?;
         self.counter = counter;
@@ -2486,6 +2492,7 @@ fn open_calibrated_counter(
     bound: std::time::Duration,
     source: CalibrationSource,
     hypervisor: bool,
+    allowed: &[usize],
 ) -> Result<(IrqCounter, String), CalibrateError> {
     let mut reopens = reopens;
     loop {
@@ -2495,7 +2502,7 @@ fn open_calibrated_counter(
         match calibrate_or_reuse(
             source,
             || consult_calibration_cache(hypervisor),
-            || calibrate(&counter, cpu, started, bound),
+            || calibrate(&counter, cpu, started, bound, allowed),
             |sums| store_calibration(cpu, hypervisor, sums),
         ) {
             Ok(calibration) => return Ok((counter, calibration)),
@@ -2583,6 +2590,7 @@ fn calibrate_with(
     started: std::time::Instant,
     bound: std::time::Duration,
     mut spin: std::time::Duration,
+    unavailable: Option<&str>,
     mut measure: impl FnMut(
         std::time::Duration,
     ) -> Result<(MeasuredWindow, Option<Switches>), CalibrationFailure>,
@@ -2603,7 +2611,7 @@ fn calibrate_with(
              {windows_tried} windows: {} used windows expected {} local-timer \
              interrupts while the probe thread ran and {} on near-exclusive \
              windows (need {} of each), discarded {} \
-             ({} idle, {} migrated, {} read share, {} below share floor) \
+             ({} idle, {} migrated, {} read share, {} below share floor, {} sibling idle) \
              and {wrapped} wrapped, \
              {switched} with the thread switched out or faulted in them ({} \
              involuntary and {} voluntary context switches and {} page faults \
@@ -2617,6 +2625,7 @@ fn calibrate_with(
             sum.discarded_migrated,
             sum.discarded_outside,
             sum.discarded_share,
+            sum.discarded_sibling,
             lost_spins.involuntary,
             lost_spins.voluntary,
             lost_spins.faults
@@ -2688,17 +2697,53 @@ fn calibrate_with(
         }
         let allowance = sum.allowance();
         let cpu_total = sum.total_near;
-        sum.verdict().map_err(|why| {
-            CalibrationFailure::Refused(ProbeRefusal::refused(
-                irq_counter::CounterRefusal::Calibration(why).to_string(),
-            ))
-        })?;
+        match (sum.verdict(), unavailable) {
+            // The busy core is part of what the binding means where
+            // the event needs it, in both directions. Without it an
+            // overcount can't be told from the known received-event
+            // effect, and a pass can't be trusted either, since that
+            // same effect inflates the counter and can carry a
+            // counter that misses interrupts over the lower bound.
+            // Either way the calibration ends as did-not-finish, which
+            // rotates and never caches. An undercount is different:
+            // nothing measured says a missing busy core makes the
+            // counter read low, and it's the unsafe direction, so it
+            // refuses at once and doesn't get retried into a pass.
+            (Err(why), Some(reason)) if why.starts_with(irq_counter::CALIBRATION_DECIDED) => {
+                return Err(CalibrationFailure::DidNotFinish(
+                    ProbeRefusal::did_not_finish(format!(
+                        "the interrupt-counter calibration on CPU {cpu} \
+                         {DID_NOT_FINISH_MARKER}: the core couldn't be kept busy \
+                         ({reason}), so this disagreement isn't decided: {}",
+                        why.strip_prefix(irq_counter::CALIBRATION_DECIDED)
+                            .unwrap_or(&why)
+                    )),
+                ));
+            }
+            (Ok(()), Some(reason)) => {
+                return Err(CalibrationFailure::DidNotFinish(
+                    ProbeRefusal::did_not_finish(format!(
+                        "the interrupt-counter calibration on CPU {cpu} \
+                         {DID_NOT_FINISH_MARKER}: the sums met both bounds, but \
+                         the core couldn't be kept busy ({reason}), and an \
+                         inflated counter can carry one that misses interrupts \
+                         over the lower bound"
+                    )),
+                ));
+            }
+            (Err(why), _) => {
+                return Err(CalibrationFailure::Refused(ProbeRefusal::refused(
+                    irq_counter::CounterRefusal::Calibration(why).to_string(),
+                )));
+            }
+            (Ok(()), None) => {}
+        }
         return Ok((
             format!(
                 "counter {}, local timer {} expected while running ({} on the CPU, \
              {} on near-exclusive windows in all), allowance {} (cap {}), margins lower {} \
              upper {}, over {} used windows ({} discarded: {} idle, {} \
-             migrated, {} read share, {} below share floor, {} wrapped) \
+             migrated, {} read share, {} below share floor, {} sibling idle, {} wrapped) \
              ({:.1}% of the interval outside the counter)",
                 sum.counter,
                 timer_expected,
@@ -2714,6 +2759,7 @@ fn calibrate_with(
                 sum.discarded_migrated,
                 sum.discarded_outside,
                 sum.discarded_share,
+                sum.discarded_sibling,
                 wrapped,
                 sum.outside() * 100.0
             ),
@@ -2729,11 +2775,203 @@ fn calibrate_with(
     ))
 }
 
+/// Every sibling hyperthread calibration must keep busy, or why it
+/// can't. Pure, so the unavailable shapes are tested without a host.
+/// An unavailable sibling never becomes a skip. Calibration still
+/// runs so an undercount can refuse at once, but neither a pass nor
+/// an overcount stands without the condition: both end as
+/// did-not-finish rather than deciding the boot. An Intel host
+/// whose every allowed CPU has a withheld sibling therefore can't
+/// qualify, and each run repeats the search, since nothing caches
+/// an undecided result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Sibling {
+    /// The core has no other hyperthread, so the probe's own spin
+    /// already keeps it busy.
+    None,
+    /// Some sibling exists but this process may not run on it, so
+    /// the rest of the core can't be kept busy.
+    NotAllowed(usize),
+    Available(Vec<usize>),
+}
+
+fn sibling_for(cpu: usize, siblings: &[usize], allowed: &[usize]) -> Sibling {
+    let others: Vec<usize> = siblings.iter().copied().filter(|o| *o != cpu).collect();
+    if others.is_empty() {
+        return Sibling::None;
+    }
+    match others.iter().copied().find(|o| !allowed.contains(o)) {
+        Some(other) => Sibling::NotAllowed(other),
+        None => Sibling::Available(others),
+    }
+}
+
+/// Whether a window's sibling evidence shows the core stayed busy:
+/// the spinner itself ran, and the sibling CPU never went idle. The
+/// heartbeat alone wouldn't do, since a spinner descheduled for most
+/// of a window still advances it at the edges.
+fn sibling_stayed_busy(heartbeat_advanced: bool, sibling_busy: bool) -> bool {
+    heartbeat_advanced && sibling_busy
+}
+
+/// A thread spinning on the sibling hyperthread for one calibration.
+/// Dropping it stops and joins the thread, so no spinner outlives the
+/// measurement it was part of.
+struct SiblingSpinner {
+    cpu: usize,
+    stop: Arc<AtomicBool>,
+    heartbeat: Arc<AtomicU64>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SiblingSpinner {
+    /// One spinner on `other`, pinned before this returns, so a
+    /// failed pin is a named error here rather than a heartbeat that
+    /// never moves.
+    fn spawn(other: usize) -> Result<Self, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let heartbeat = Arc::new(AtomicU64::new(0));
+        let (thread_stop, thread_heartbeat) = (stop.clone(), heartbeat.clone());
+        let (ready, pinned) = std::sync::mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name("xinuse-sibling".into())
+            .spawn(move || {
+                let pin = pin_to(other);
+                let _ = ready.send(pin.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+                if pin.is_err() {
+                    return;
+                }
+                while !thread_stop.load(Ordering::Relaxed) {
+                    for _ in 0..4096 {
+                        std::hint::spin_loop();
+                    }
+                    thread_heartbeat.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+            .map_err(|e| format!("the sibling spinner wouldn't start: {e}"))?;
+        pinned
+            .recv()
+            .map_err(|_| "the sibling spinner died before pinning".to_string())?
+            .map_err(|e| format!("the sibling spinner couldn't pin to CPU {other}: {e}"))?;
+        Ok(Self {
+            cpu: other,
+            stop,
+            heartbeat,
+            handle: Some(handle),
+        })
+    }
+
+    /// Spinners for every sibling where the event needs a busy core,
+    /// or the reason the condition couldn't be established. The
+    /// second value is `None` when it was established, AMD and
+    /// single-thread cores included.
+    fn start_all(cpu: usize, allowed: &[usize]) -> (Vec<Self>, Option<String>) {
+        if !irq_counter::needs_busy_core(CpuModel::host()) {
+            return (Vec::new(), None);
+        }
+        let list = match std::fs::read_to_string(format!(
+            "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+        )) {
+            Ok(list) => list,
+            Err(e) => {
+                return (
+                    Vec::new(),
+                    Some(format!("the sibling list is unreadable: {e}")),
+                );
+            }
+        };
+        Self::from_list(cpu, &list, allowed)
+    }
+
+    /// Everything after the vendor check and the sysfs read, so the
+    /// withheld, malformed and doesn't-name-this-CPU branches are
+    /// tested on any host rather than only where Intel runs.
+    fn from_list(cpu: usize, list: &str, allowed: &[usize]) -> (Vec<Self>, Option<String>) {
+        let Some(siblings) = parse_cpu_list_checked(list.trim()) else {
+            return (
+                Vec::new(),
+                Some(format!("the sibling list {:?} is malformed", list.trim())),
+            );
+        };
+        if !siblings.contains(&cpu) {
+            return (
+                Vec::new(),
+                Some(format!(
+                    "the sibling list {siblings:?} doesn't name CPU {cpu}"
+                )),
+            );
+        }
+        let others = match sibling_for(cpu, &siblings, allowed) {
+            Sibling::Available(others) => others,
+            Sibling::None => return (Vec::new(), None),
+            Sibling::NotAllowed(other) => {
+                return (
+                    Vec::new(),
+                    Some(format!("sibling CPU {other} is outside the allowed set")),
+                );
+            }
+        };
+        let mut spinners = Vec::new();
+        for other in others {
+            match Self::spawn(other) {
+                Ok(spinner) => spinners.push(spinner),
+                Err(why) => return (Vec::new(), Some(why)),
+            }
+        }
+        (spinners, None)
+    }
+
+    fn sample(&self) -> (u64, Option<u64>, Option<u64>) {
+        (
+            self.heartbeat.load(Ordering::Relaxed),
+            cpu_idle_us(self.cpu),
+            cpu_idle_usage(self.cpu),
+        )
+    }
+
+    fn stayed_busy(
+        &self,
+        before: (u64, Option<u64>, Option<u64>),
+        stat_before: &str,
+        stat_after: &str,
+        wall_us: u64,
+    ) -> bool {
+        let after = self.sample();
+        let exact = match (before.1, after.1, before.2, after.2) {
+            (Some(t0), Some(t1), Some(u0), Some(u1)) => {
+                Some((t1.checked_sub(t0), u1.checked_sub(u0)))
+            }
+            _ => None,
+        };
+        let jiffy = match (
+            cpu_idle_jiffies(stat_before, self.cpu),
+            cpu_idle_jiffies(stat_after, self.cpu),
+        ) {
+            (Some(a), Some(b)) => b.checked_sub(a),
+            _ => None,
+        };
+        sibling_stayed_busy(
+            after.0 > before.0,
+            cpu_busy_throughout(exact, jiffy, wall_us),
+        )
+    }
+}
+
+impl Drop for SiblingSpinner {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 fn calibrate(
     counter: &IrqCounter,
     cpu: usize,
     started: std::time::Instant,
     bound: std::time::Duration,
+    allowed: &[usize],
 ) -> Result<(String, irq_counter::CalibrationSums), CalibrationFailure> {
     if cpu_is_nohz_full(cpu) {
         return Err(CalibrationFailure::Refused(ProbeRefusal::refused(
@@ -2757,8 +2995,16 @@ fn calibrate(
         // 160 ms window can cost.
         CALIBRATION_SPIN.max(JIFFY_IDLE_MIN_WINDOW)
     };
-    calibrate_with(cpu, started, bound, spin, |spin| {
-        measure_window(counter, cpu, spin)
+    // Intel's event counts interrupts received, and it reads above
+    // the interrupts the CPU took while the sibling hyperthread
+    // isn't kept busy. A spinner on the sibling is therefore part
+    // of the measurement condition, the way the probe's own spin
+    // is. It covers calibration alone: in a trial the counter only
+    // has to stay equal, so an extra count can force a retry and
+    // can't hide an interrupt.
+    let (siblings, unavailable) = SiblingSpinner::start_all(cpu, allowed);
+    calibrate_with(cpu, started, bound, spin, unavailable.as_deref(), |spin| {
+        measure_window(counter, cpu, spin, &siblings)
     })
 }
 
@@ -2769,6 +3015,7 @@ fn measure_window(
     counter: &IrqCounter,
     cpu: usize,
     spin: std::time::Duration,
+    siblings: &[SiblingSpinner],
 ) -> Result<(MeasuredWindow, Option<Switches>), CalibrationFailure> {
     let refused = |e: irq_counter::CounterRefusal| {
         CalibrationFailure::Refused(ProbeRefusal::refused(e.to_string()))
@@ -2781,6 +3028,7 @@ fn measure_window(
     let stat_before = snapshot_proc_stat().map_err(CalibrationFailure::Refused)?;
     let idle_before = cpu_idle_us(cpu);
     let usage_before = cpu_idle_usage(cpu);
+    let sibling_before: Vec<_> = siblings.iter().map(|spinner| spinner.sample()).collect();
     let cpu_before = current_cpu().map_err(CalibrationFailure::Refused)?;
     let switches = Switches::now().map_err(CalibrationFailure::Refused)?;
     let window_start = std::time::Instant::now();
@@ -2809,6 +3057,10 @@ fn measure_window(
     // exact cpuidle deltas where a driver publishes them, else
     // idle+iowait USER_HZ ticks over a long-enough window.
     let usage_after = cpu_idle_usage(cpu);
+    let core_busy = siblings
+        .iter()
+        .zip(&sibling_before)
+        .all(|(spinner, before)| spinner.stayed_busy(*before, &stat_before, &stat_after, wall_us));
     let exact_idle = match (idle_before, idle_after, usage_before, usage_after) {
         (Some(t0), Some(t1), Some(u0), Some(u1)) => Some((t1.checked_sub(t0), u1.checked_sub(u0))),
         _ => None,
@@ -2830,6 +3082,7 @@ fn measure_window(
         outside,
         cpu_busy,
         cpu_before != cpu || cpu_after != cpu,
+        core_busy,
     )
     .map_err(|why| {
         CalibrationFailure::Refused(ProbeRefusal::refused(
@@ -2988,7 +3241,9 @@ fn cpu_idle_jiffies(text: &str, cpu: usize) -> Option<u64> {
 /// build changes only how slowly the probe reads, which calibration's own
 /// spin rejection already judges. Process conditions (cpuset, cpu.max,
 /// load) decide only whether a calibration completes, never whether the
-/// binding is true, so they are not fields.
+/// binding is true, so they are not fields. A cpuset that withholds the
+/// sibling is exactly that case: without the busy-core condition a
+/// refusal ends as did-not-finish and is never stored here.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CalibrationKey {
     pub(crate) kernel_release: String,
@@ -4004,6 +4259,7 @@ mod tests {
             std::time::Instant::now(),
             std::time::Duration::from_secs(60),
             CALIBRATION_SPIN,
+            None,
             |_| Ok((MeasuredWindow::Wrapped, None)),
         );
         let Err(CalibrationFailure::DidNotFinish(why)) = outcome else {
@@ -4098,6 +4354,170 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_unavailable_sibling_is_named_and_never_a_skip() {
+        assert_eq!(
+            sibling_for(33, &[33, 73], &[0, 33, 73]),
+            Sibling::Available(vec![73])
+        );
+        assert_eq!(sibling_for(33, &[33, 73], &[33]), Sibling::NotAllowed(73));
+        assert_eq!(sibling_for(33, &[33], &[33]), Sibling::None);
+        assert_eq!(sibling_for(33, &[], &[33]), Sibling::None);
+        // More than two threads: every sibling must be spinnable,
+        // and a later allowed one doesn't rescue an earlier withheld one.
+        assert_eq!(
+            sibling_for(1, &[0, 1, 2, 3], &[0, 1, 2, 3]),
+            Sibling::Available(vec![0, 2, 3])
+        );
+        assert_eq!(sibling_for(1, &[0, 1, 2], &[1, 2]), Sibling::NotAllowed(0));
+    }
+
+    /// The spinner itself, on a real allowed CPU: it pins before it
+    /// returns, its heartbeat moves, and dropping it joins the
+    /// thread. Vendor doesn't matter here, which is why `spawn`
+    /// takes a CPU number rather than deciding for itself.
+    #[test]
+    fn a_spawned_spinner_pins_runs_and_joins_on_drop() {
+        let cpu = allowed_cpus().unwrap()[0];
+        let spinner = SiblingSpinner::spawn(cpu).unwrap();
+        let before = spinner.sample();
+        let heartbeat = spinner.heartbeat.clone();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while spinner.sample().0 == before.0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "heartbeat didn't move"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(spinner);
+        assert_eq!(Arc::strong_count(&heartbeat), 1, "drop didn't join");
+        // A CPU the machine doesn't have. One outside the affinity
+        // mask wouldn't do: a process can widen its own mask, so the
+        // pin succeeds under taskset.
+        let possible = std::fs::read_to_string("/sys/devices/system/cpu/possible").unwrap();
+        let nonexistent = parse_cpu_list(possible.trim()).iter().max().unwrap() + 1;
+        assert!(nonexistent < 1024, "cpu_set_t can't name the next CPU");
+        assert!(SiblingSpinner::spawn(nonexistent).is_err());
+        // The successful wiring: an allowed sibling in the list
+        // really produces a spinner on it, with no unavailable reason.
+        let allowed = allowed_cpus().unwrap();
+        if allowed.len() >= 2 {
+            let (a, b) = (allowed[0], allowed[1]);
+            let (spinners, why) = SiblingSpinner::from_list(a, &format!("{a},{b}"), &allowed);
+            assert_eq!(why, None);
+            assert_eq!(spinners.len(), 1);
+            assert_eq!(spinners[0].cpu, b);
+        }
+    }
+
+    /// The loop's own verdicts for the two sibling paths. An
+    /// overcount measured without the busy-core condition can't
+    /// decide the boot, however large it is, and sibling-idle
+    /// windows reach did-not-finish rather than a verdict.
+    #[test]
+    fn an_unspun_overcount_never_decides_the_boot() {
+        let over = |_: std::time::Duration| {
+            let mut w = planted_window(1.0, 0.0);
+            w.counter = 140;
+            Ok((MeasuredWindow::Made(w), None))
+        };
+        let spun = calibrate_with(
+            0,
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(60),
+            CALIBRATION_SPIN,
+            None,
+            over,
+        );
+        let Err(CalibrationFailure::Refused(why)) = spun else {
+            panic!("a spun overcount must decide: {spun:?}");
+        };
+        assert!(is_decided_calibration_refusal(why.why()), "{why}");
+        let unspun = calibrate_with(
+            0,
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(60),
+            CALIBRATION_SPIN,
+            Some("sibling CPU 73 is outside the allowed set"),
+            over,
+        );
+        let Err(CalibrationFailure::DidNotFinish(why)) = unspun else {
+            panic!("an unspun overcount must not decide: {unspun:?}");
+        };
+        assert!(
+            why.is_undecided() && !is_decided_calibration_refusal(why.why()),
+            "{why}"
+        );
+        assert!(why.why().contains("outside the allowed set"), "{why}");
+        // A pass doesn't stand either: the same inflation can carry
+        // a counter that misses interrupts over the lower bound.
+        // An undercount does decide, because nothing measured says a
+        // missing busy core makes the counter read low.
+        let clean = calibrate_with(
+            0,
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(60),
+            CALIBRATION_SPIN,
+            Some("sibling CPU 73 is outside the allowed set"),
+            |_| Ok((MeasuredWindow::Made(planted_window(1.0, 0.0)), None)),
+        );
+        assert!(
+            matches!(clean, Err(CalibrationFailure::DidNotFinish(_))),
+            "{clean:?}"
+        );
+        let low = calibrate_with(
+            0,
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(60),
+            CALIBRATION_SPIN,
+            Some("sibling CPU 73 is outside the allowed set"),
+            |_| {
+                let mut w = planted_window(1.0, 0.0);
+                w.counter = 10;
+                Ok((MeasuredWindow::Made(w), None))
+            },
+        );
+        let Err(CalibrationFailure::Refused(why)) = low else {
+            panic!("an unspun undercount must still refuse: {low:?}");
+        };
+        assert!(!why.is_undecided(), "{why}");
+        // The wiring between the topology text and that reason.
+        for (list, allowed) in [
+            ("33,73", vec![33]),
+            ("33,73garbage", vec![33, 73]),
+            ("73", vec![33, 73]),
+        ] {
+            let (spinners, why) = SiblingSpinner::from_list(33, list, &allowed);
+            assert!(spinners.is_empty() && why.is_some(), "{list}: {why:?}");
+        }
+        assert_eq!(SiblingSpinner::from_list(33, "33", &[33]).1, None);
+        let idle = calibrate_with(
+            0,
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(60),
+            CALIBRATION_SPIN,
+            None,
+            |_| {
+                let mut w = planted_window(1.0, 0.0);
+                w.core_busy = false;
+                Ok((MeasuredWindow::Made(w), None))
+            },
+        );
+        assert!(
+            matches!(idle, Err(CalibrationFailure::DidNotFinish(_))),
+            "{idle:?}"
+        );
+    }
+
+    #[test]
+    fn a_descheduled_spinner_does_not_count_as_a_busy_core() {
+        assert!(sibling_stayed_busy(true, true));
+        assert!(!sibling_stayed_busy(false, true), "spinner never ran");
+        assert!(!sibling_stayed_busy(true, false), "sibling went idle");
+        assert!(!sibling_stayed_busy(false, false));
+    }
+
     fn planted_window(share: f64, outside: f64) -> irq_counter::CalibrationWindow {
         irq_counter::CalibrationWindow {
             counter: 70,
@@ -4108,6 +4528,7 @@ mod tests {
             outside,
             cpu_busy: true,
             migrated: false,
+            core_busy: true,
         }
     }
 
@@ -4123,6 +4544,7 @@ mod tests {
             std::time::Instant::now(),
             std::time::Duration::from_secs(60),
             CALIBRATION_SPIN,
+            None,
             |_| {
                 calls.set(calls.get() + 1);
                 Ok((
@@ -4153,6 +4575,7 @@ mod tests {
             std::time::Instant::now(),
             std::time::Duration::from_secs(60),
             CALIBRATION_SPIN,
+            None,
             |_| {
                 calls.set(calls.get() + 1);
                 Ok((MeasuredWindow::Wrapped, None))
@@ -4177,6 +4600,7 @@ mod tests {
             std::time::Instant::now(),
             std::time::Duration::from_secs(60),
             CALIBRATION_SPIN,
+            None,
             |spin| {
                 spins.borrow_mut().push(spin);
                 Ok((

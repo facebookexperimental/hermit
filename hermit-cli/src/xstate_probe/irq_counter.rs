@@ -108,6 +108,18 @@ pub fn interrupts_taken_event(cpu: CpuModel) -> Option<u64> {
     }
 }
 
+/// Whether calibration must keep the whole core busy for this CPU's
+/// event. Intel's event counts interrupts *received*, and on model
+/// 0x55 it reads above the interrupts the CPU took whenever the
+/// sibling hyperthread isn't kept busy — by CI-sized amounts under
+/// cross-CPU interrupt storms, and never at all in 68 of 68 measured
+/// phases with the sibling spinning. AMD's event counts interrupts
+/// *taken* and showed no such effect, so AMD gets no spinner;
+/// the shared parser fix still applies there.
+pub fn needs_busy_core(cpu: CpuModel) -> bool {
+    cpu.vendor_ebx == GENUINE_INTEL_EBX && interrupts_taken_event(cpu).is_some()
+}
+
 /// Why the counter cannot certify trials on this host.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CounterRefusal {
@@ -289,6 +301,19 @@ pub struct CpuInterrupts {
 /// Parses `/proc/interrupts` text for `cpu`'s column. Rows whose entry in that
 /// column is not a number (the trailing descriptions of `ERR` and `MIS`) are
 /// skipped; the `LOC` row must be present.
+///
+/// The total drops the `TLB` and `PMI` rows, because the kernel already
+/// counts both somewhere else. A TLB-flush interrupt is a call interrupt, so
+/// it's in `CAL`, and the `TLB` row can even run larger than `CAL` because
+/// one call interrupt drains a whole queue of flush requests. Kernels
+/// since 2016 print `CAL`
+/// raw rather than subtracting it. A performance-monitoring interrupt is an
+/// NMI, so it's in `NMI` too. Summing every row, as this used to, made the
+/// upper bound accept a counter that overcounted by as much as the whole TLB
+/// row. Both rows stay in the per-row map, so row comparability still sees
+/// them. The total still isn't exactly the interrupts taken — `MCP:`
+/// counts machine-check polls, at roughly 0.1 a second a CPU — but that
+/// residual sits far inside the slack.
 pub fn parse_proc_interrupts(text: &str, cpu: usize) -> Option<CpuInterrupts> {
     let mut lines = text.lines();
     let want = format!("CPU{cpu}");
@@ -300,7 +325,9 @@ pub fn parse_proc_interrupts(text: &str, cpu: usize) -> Option<CpuInterrupts> {
         let mut fields = line.split_whitespace();
         let Some(label) = fields.next() else { continue };
         if let Some(Ok(count)) = fields.nth(column).map(str::parse::<u64>) {
-            total = total.checked_add(count)?;
+            if !matches!(label, "TLB:" | "PMI:") {
+                total = total.checked_add(count)?;
+            }
             rows.insert(label.to_string(), count);
             if label == "LOC:" {
                 local_timer = Some(count);
@@ -395,7 +422,10 @@ pub const READ_SHARE_DISCARD_DIVISOR: u64 = 16;
 /// counter can never be refused. Residuals, named: two or more
 /// CPU-bound competitors on every allowed CPU (share near 1/3)
 /// never decide; a CPU-quota-throttled process can be discarded
-/// window after window and never decide; and a host that never
+/// window after window and never decide, and on Intel the sibling
+/// spinner shares that quota through pauses and reads as well as
+/// windows, so a quota near one CPU may leave no near-exclusive
+/// window at all; and a host that never
 /// offers a near-exclusive window gets the named no-verdict,
 /// never a decided refusal. The floor is never lowered without
 /// measured share data under this model.
@@ -403,7 +433,7 @@ pub const MIN_RUNTIME_SHARE: f64 = 0.50;
 
 /// The share at or above which a window also decides the UPPER
 /// bound: the probe ran for essentially the whole window, so the
-/// CPU's whole interrupt total over it - every row, unscaled and
+/// CPU's whole interrupt total over it - every row but TLB and PMI, unscaled and
 /// uncapped - is what the counter could have counted, with no
 /// arrival assumption for any row class. The two sides cover
 /// different intervals by construction: the share is the
@@ -497,6 +527,11 @@ pub struct CalibrationWindow {
     pub cpu_busy: bool,
     /// The probe thread left its pinned CPU in the window.
     pub migrated: bool,
+    /// The rest of the core stayed busy through the window, where the
+    /// event needs that ([`needs_busy_core`]). True when it doesn't and when the core has no sibling. When a needed
+    /// sibling couldn't be kept busy the condition is unestablished, and
+    /// the loop won't let such a calibration decide the boot.
+    pub core_busy: bool,
 }
 
 /// The accounted windows summed: what [`calibration_verdict`] judges.
@@ -527,6 +562,7 @@ pub struct CalibrationSums {
     pub discarded_idle: u64,
     pub discarded_outside: u64,
     pub discarded_share: u64,
+    pub discarded_sibling: u64,
     outside_interrupts: f64,
 }
 
@@ -582,6 +618,9 @@ pub fn window_discard_reason(window: &CalibrationWindow) -> Option<&'static str>
     if !window.cpu_busy {
         return Some("idle");
     }
+    if !window.core_busy {
+        return Some("sibling idle");
+    }
     if window.outside > 1.0 / READ_SHARE_DISCARD_DIVISOR as f64 {
         return Some("read share");
     }
@@ -620,6 +659,7 @@ pub fn sum_windows(windows: &[CalibrationWindow]) -> CalibrationSums {
             Some("idle") => sum.discarded_idle += 1,
             Some("read share") => sum.discarded_outside += 1,
             Some("below share floor") => sum.discarded_share += 1,
+            Some("sibling idle") => sum.discarded_sibling += 1,
             Some(_) => unreachable!(),
             None => {
                 let share = window_share(window);
@@ -671,6 +711,7 @@ pub fn window_from_samples(
     outside: f64,
     cpu_busy: bool,
     migrated: bool,
+    core_busy: bool,
 ) -> Result<Option<CalibrationWindow>, String> {
     // The counter itself first: a backwards counter is a broken
     // counter on any window, named even when the IRQ snapshots are
@@ -708,6 +749,7 @@ pub fn window_from_samples(
         outside,
         cpu_busy,
         migrated,
+        core_busy,
     }))
 }
 
@@ -727,7 +769,7 @@ pub fn window_from_samples(
 /// - upper bound, on near-exclusive windows only
 ///   ([`NEAR_EXCLUSIVE_SHARE`]): the counter there must not exceed
 ///   the whole interrupts the pinned CPU itself took in those
-///   windows - every row, unscaled and uncapped - plus
+///   windows - every row but TLB and PMI, unscaled and uncapped - plus
 ///   [`CALIBRATION_SLACK`]. No arrival assumption for any row class
 ///   is needed there, so an exact counter can never be refused by
 ///   it, and an overcounting one refuses whatever its mix. The
@@ -872,7 +914,7 @@ mod tests {
             parse_proc_interrupts(INTERRUPTS, 1),
             Some(CpuInterrupts {
                 local_timer: 217_340_956,
-                total: 217_341_678,
+                total: 217_341_178, // every row but TLB, which CAL already counts
                 rows: [
                     ("0:".to_string(), 0),
                     ("24:".to_string(), 200),
@@ -891,6 +933,59 @@ mod tests {
             None,
             "no LOC row"
         );
+    }
+
+    /// A TLB-flush storm as measured on Cooper Lake: the TLB row
+    /// runs larger than CAL and a PMI sits inside NMI, so summing
+    /// every row would hand the upper bound thousands of interrupts
+    /// the CPU never took and accept a counter that's wrong high.
+    #[test]
+    fn the_total_drops_rows_the_kernel_already_counts() {
+        let parsed = parse_proc_interrupts(
+            "            CPU0\n\
+             LOC:  1000   Local timer interrupts\n\
+             NMI:  40   Non-maskable interrupts\n\
+             PMI:  40   Performance monitoring interrupts\n\
+             CAL:  4123   Function call interrupts\n\
+             TLB:  4485   TLB shootdowns\n\
+             RES:  7   Rescheduling interrupts\n",
+            0,
+        )
+        .unwrap();
+        assert_eq!(parsed.total, 1000 + 40 + 4123 + 7);
+        // Both rows stay visible to row comparability.
+        assert_eq!(parsed.rows["TLB:"], 4485);
+        assert_eq!(parsed.rows["PMI:"], 40);
+        // A counter that's wrong high by the TLB row is refused
+        // against the corrected total, and one that's wrong low
+        // still fails the lower bound. The slack hasn't moved.
+        assert!(calibration_verdict(400, 196, 13, parsed.total + 4485, parsed.total, 196).is_err());
+        assert!(calibration_verdict(100, 196, 13, 100, parsed.total, 196).is_err());
+    }
+
+    #[test]
+    fn only_the_received_event_needs_a_busy_core() {
+        assert!(needs_busy_core(intel(0x55)));
+        assert!(needs_busy_core(intel(0x8f)));
+        assert!(!needs_busy_core(amd(0x1a, 0x11)), "AMD counts taken");
+        assert!(!needs_busy_core(intel(0x6a)), "no documented event");
+    }
+
+    /// A sibling that got descheduled can't decide a window, however
+    /// clean the rest of it looks. Planted at full share with an exact
+    /// counter, so nothing but the sibling can discard it.
+    #[test]
+    fn a_descheduled_sibling_is_noticed_and_the_window_discarded() {
+        let good = window(70, 70, 70_000, 70_000, 0.02);
+        let descheduled = CalibrationWindow {
+            core_busy: false,
+            ..good
+        };
+        assert_eq!(window_discard_reason(&descheduled), Some("sibling idle"));
+        let sum = sum_windows(&[good, descheduled, descheduled]);
+        assert_eq!(sum.used, 1);
+        assert_eq!(sum.discarded_sibling, 2);
+        assert_eq!(sum_windows(&[descheduled; 3]).used, 0);
     }
 
     /// The masked decrease: a non-LOC row drops 100
@@ -1039,6 +1134,7 @@ mod tests {
             outside,
             cpu_busy: true,
             migrated: false,
+            core_busy: true,
         }
     }
 
@@ -1156,6 +1252,7 @@ mod tests {
                 outside: 0.02,
                 cpu_busy: true,
                 migrated: false,
+                core_busy: true,
             })
             .collect();
         let err = sum_windows(&gold).verdict().unwrap_err();
@@ -1173,6 +1270,7 @@ mod tests {
                 outside: 0.02,
                 cpu_busy: true,
                 migrated: false,
+                core_busy: true,
             })
             .collect();
         let sum = sum_windows(&loaded_near);
@@ -1215,6 +1313,7 @@ mod tests {
             0.05,
             true,
             false,
+            true,
         );
         assert_eq!(
             window,
@@ -1227,6 +1326,7 @@ mod tests {
                 outside: 0.05,
                 cpu_busy: true,
                 migrated: false,
+                core_busy: true,
             }))
         );
         // A wrapped /proc count discards the window.
@@ -1240,6 +1340,7 @@ mod tests {
                 0.05,
                 true,
                 false,
+                true,
             ),
             Ok(None)
         );
@@ -1273,6 +1374,7 @@ mod tests {
                 0.05,
                 true,
                 false,
+                true,
             ),
             Ok(None)
         );
@@ -1288,6 +1390,7 @@ mod tests {
                 0.05,
                 true,
                 false,
+                true,
             )
             .is_err()
         );
@@ -1303,6 +1406,7 @@ mod tests {
                 0.05,
                 true,
                 false,
+                true,
             )
             .is_err()
         );
@@ -1321,6 +1425,7 @@ mod tests {
                 0.05,
                 true,
                 false,
+                true,
             )
             .expect_err("a backwards counter refuses");
             assert!(!err.contains(CALIBRATION_DECIDED), "{err}");
@@ -1410,6 +1515,7 @@ mod tests {
                 outside,
                 cpu_busy: true,
                 migrated: false,
+                core_busy: true,
             };
         let sum = sum_windows(&[spin(60, 64, 70, 0.05), spin(130, 132, 140, 0.0)]);
         assert_eq!(sum.counter, 190);

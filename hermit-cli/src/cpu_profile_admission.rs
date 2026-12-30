@@ -4574,24 +4574,19 @@ pub(crate) mod tests {
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>(),
-            // The probe gained a predicate naming its three XINUSE
-            // instability leads, so a caller offering a remedy can't
-            // miss one; the repetition lead also became a constant,
-            // with the same bytes. What the probe measures, how it
-            // judges the sums and every verdict it can reach are
-            // otherwise the xinuse-v3 calibration's, so the version
-            // stays: a decided verdict measured before this change
-            // means the same thing after it. The calibration code
-            // digest below still moves, as it must for any probe
-            // source change.
-            "6ec09394527ed0308a0b7226c505eab6b9f2d0f30f21c0f3f6c7a039f763d912",
+            // Calibration drops the TLB and PMI rows the kernel
+            // already counts in CAL and NMI, and on Intel it keeps
+            // the sibling hyperthread busy while it measures. Both
+            // change what a decided verdict means, so the version
+            // moves to xinuse-v4 and older entries miss.
+            "edc416925b2115ae88b31186777a73b25fc26161d82a6ed7757325833af16f9d",
             "calibration source changed: bump DECIDED_CACHE_ALGORITHM_VERSION \
              if calibration semantics changed, then update this pin deliberately"
         );
         assert_eq!(
             xstate_probe::DECIDED_CACHE_ALGORITHM_VERSION,
-            "xinuse-v3",
-            "the pinned source above is the xinuse-v3 calibration semantics"
+            "xinuse-v4",
+            "the pinned source above is the xinuse-v4 calibration semantics"
         );
     }
 
@@ -6891,11 +6886,11 @@ pub(crate) mod tests {
         );
     }
     const PINNED_XSTATE_MOD_SHA256: &str =
-        "ca5a408d06abaa4014679bda00dc207e53dfaa75d5e90caf09dac2bf71beae16";
+        "dcdeb7e9baca9c4e4f8d134c906b816eb880f028dee04f3dd887ec8b091b04a2";
     const PINNED_IRQ_COUNTER_SHA256: &str =
-        "bd3841e2970b8ac0cbdb11d302519cf0ea32b9307ad4fb7ba4700bcd96496e68";
+        "6d6dc9766259292960cc084d57c1962c95da54a4501296fa9f84eee31dbfd2a7";
     const PINNED_ASM_SHA256: &str =
         "1a628a1b00f6763e336201baae51f0867e161902db3cbba519dad1616db247e0";
     const PINNED_HOST_QUALIFICATION_SHA256: &str =
-        "6c4b9d544344bba52c19f979dbbdb014c14996bc4e0f3676b072dc9b34f6fb2b";
+        "d5116322af6e56f46a4eaa023b5132be06badb12d138c944f1aaedef1a212a0c";
 }

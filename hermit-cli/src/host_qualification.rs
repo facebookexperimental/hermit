@@ -20,7 +20,8 @@
 //! model, stepping, microcode), the Hermit binary that measured it, this
 //! cache's schema and the qualification's own inputs. A reboot, a kernel or
 //! CPU change, a microcode update, a rebuilt or reinstalled Hermit, or new
-//! inputs miss and measure again. Only verdicts that depend on the host alone
+//! inputs miss and measure again, apart from the probe's two
+//! code-version-guarded files below. Only verdicts that depend on the host alone
 //! belong here: nothing in the key can tell a chroot or container from the
 //! host, so a check whose answer depends on the caller's sandbox (namespaces,
 //! ptrace, seccomp) must run every time instead. Each qualification decides
@@ -58,9 +59,10 @@ pub(crate) struct HostKey {
     /// device, inode, size and modification time): a qualification's own
     /// code is part of what it certifies, so a verdict measured by another
     /// build is never reused, even one copied in place with its mtime kept.
-    /// The one exception is the xstate probe's calibration cache, whose
-    /// binding is a host property guarded instead by its own key and code
-    /// version (`xstate_probe::CalibrationKey`).
+    /// Two xstate probe files are the exceptions: its calibration cache
+    /// and its stored refusal, both host properties guarded instead by
+    /// their own keys and the probe code version
+    /// (`xstate_probe::CalibrationKey`).
     pub(crate) hermit_binary: String,
 }
 
