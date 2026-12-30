@@ -9990,7 +9990,7 @@ fn is_auto_v3_libc_refusal(line: &str) -> bool {
 /// and no glibc line to find:
 /// - the retained report's `not_run`, digest checked, exit 122 with no
 ///   signal, with all three facts in one stderr line
-///   ([`is_auto_v3_libc_refusal`]). The v2 rootfs is the same cure, because
+///   (`is_auto_v3_libc_refusal`). The v2 rootfs is the same cure, because
 ///   the retry names v2 explicitly, because admission reads the host libc
 ///   even under `--image` and would choose v3 inside the rootfs too.
 ///

@@ -169,7 +169,7 @@ pub fn report_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
 /// Between fork and exec the child may not allocate, format or take a
 /// stdio lock, and the notice sink does all three, so the child decides
 /// nothing about where the warning goes. It makes the one probe syscall
-/// and writes one byte with [`write_shielded`]; the pipe is empty and the
+/// and writes one byte with `write_shielded`; the pipe is empty and the
 /// byte is far inside `PIPE_BUF`, so the write neither waits for the
 /// parent nor lands in pieces, and a parent that has already gone costs
 /// the child no signal. The descriptor is close-on-exec, so the guest
