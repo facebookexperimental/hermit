@@ -347,7 +347,7 @@ fn copied_path_source_checks(case: &Path, original: &Path, runner: &mut Runner) 
                     .as_array()
                     .unwrap()
                     .len(),
-                1482,
+                1508,
             );
         }
         CompiledSourceLayout::GitlinkCheckout => {
@@ -376,17 +376,18 @@ fn copied_path_source_checks(case: &Path, original: &Path, runner: &mut Runner) 
     }
     // The path inventory is the reviewed catalog plus every
     // source-shaped file in the compiled closure, not the git arm's
-    // catalog alone: 1482 entries on this tree. The previous pin
-    // was 1481, and reconstructing both sets shows two additions
-    // and one removal, so this is a move someone landed rather
-    // than a scan that changed its mind. The additions are the
-    // catalog's reverie/src/cargo_layout.rs above and
-    // reverie/tests/injection_held_signal_forwarding.rs; the
-    // removal is liteinst/tests/support/
-    // native_fixture_registration.rs, whose registrations moved
-    // to their call sites when the unsafe census refused a macro
-    // declaring out-of-line modules. Most of the closure is
-    // LiteInst's fold into Reverie (958 entries), because the
+    // catalog alone: 1508 entries on this tree. The count was last
+    // set at the 6978e7aa pin (1482), and reconstructing each set
+    // shows only additions since, so this is a move someone landed
+    // rather than a scan that changed its mind. The 3d02ea95 pin
+    // already held 1500, from the LiteInst translator's jit
+    // sources and guests plus two unsafe modules, and the
+    // 2807ab8a pin adds eight more: six jit guest programs,
+    // reverie/src/provider/lifecycle.rs and the in-guest lifecycle
+    // contract tests. The catalog itself stayed at 90 rows
+    // throughout, which is why the 91-entry pins don't move. Most
+    // of the closure is LiteInst's fold into Reverie (980 entries),
+    // because the
     // liteinst package root sits in the metadata graph and the
     // scan takes every source-shaped file below a package root,
     // nested crates and tests included. The Git arm's count
@@ -395,7 +396,7 @@ fn copied_path_source_checks(case: &Path, original: &Path, runner: &mut Runner) 
     let reverie_inventory = observed["authority"]["reverie_inventory"]
         .as_array()
         .unwrap();
-    assert_eq!(reverie_inventory.len(), 1482);
+    assert_eq!(reverie_inventory.len(), 1508);
     let mut inventory_paths: Vec<&str> = reverie_inventory
         .iter()
         .map(|entry| entry["relative"].as_str().unwrap())
@@ -413,6 +414,10 @@ fn copied_path_source_checks(case: &Path, original: &Path, runner: &mut Runner) 
         "path inventory lost the catalog's newest compiled source",
     );
     assert!(
+        inventory_paths.contains(&"reverie/src/provider/lifecycle.rs"),
+        "path inventory lost the closure's newest compiled source",
+    );
+    assert!(
         inventory_paths.contains(&"liteinst/Cargo.toml"),
         "path inventory lost the folded LiteInst package root",
     );
@@ -424,7 +429,7 @@ fn copied_path_source_checks(case: &Path, original: &Path, runner: &mut Runner) 
     // constant deliberately, like the count above.
     assert_eq!(
         crate::artifact::sha256(format!("{}\n", inventory_paths.join("\n")).as_bytes()),
-        "360999ad04c270082715ac2f8b909a3a8764e66ad6f0851b92fe44c99257b9dc",
+        "588562fdfa4e247d2d0694e23838324a372b79c4fa2b78fe5c64b39ef410e34e",
     );
     assert_eq!(
         context.compiler_manifest_path()?.as_os_str(),
