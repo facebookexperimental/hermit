@@ -21891,13 +21891,23 @@ impl RunOpts {
         // program, and hermit changing its signal dispositions would alter the
         // behaviour being observed.
         //
+        // The proc warning is Hermit's notice, so `--log-file` takes it and
+        // the guest keeps stderr, but the notice sink formats a timestamped
+        // record and cannot run between fork and exec. The child therefore
+        // probes `/proc` and queues one byte naming the mode on this pipe,
+        // and Hermit warns from here once the spawn returns
+        // (`hermit::proc_mount::send_proc_mode`).
+        let (proc_report_reader, proc_report_writer) = hermit::proc_mount::report_pipe()?;
+        let proc_report_end = proc_report_writer.as_raw_fd();
         // SAFETY: the arming (prctl, an atomic read-modify-write and `_exit`)
-        // and the proc diagnostic use only Linux syscall wrappers and
-        // signal-set operations, without allocation or stdio locks.
+        // and the proc probe use only Linux syscall wrappers and
+        // signal-set operations, without allocation or stdio locks; the
+        // report pipe's write end stays open in Hermit until `spawn`
+        // returns.
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
                 super::container::arm_namespace_only_guest()?;
-                hermit::proc_mount::warn_if_readonly_proc();
+                hermit::proc_mount::send_proc_mode(proc_report_end);
                 Ok(())
             });
         }
@@ -21947,7 +21957,15 @@ impl RunOpts {
             NetworkingMode::Host => {}
         }
 
-        let mut child = match command.spawn() {
+        let spawned = command.spawn();
+        // The child queued its proc report before it exec'd or exited, so
+        // warn about it now, on both outcomes: a launch that failed after
+        // the probe warned before this split too, and one that failed
+        // before the probe queued nothing. Dropping Hermit's write end
+        // first leaves the pipe with no writer at all.
+        drop(proc_report_writer);
+        hermit::proc_mount::warn_if_reported_readonly_proc(proc_report_reader.as_raw_fd());
+        let mut child = match spawned {
             Ok(child) => {
                 // The child's mounts, the overlays among them, were made
                 // before spawn returned.

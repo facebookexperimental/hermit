@@ -36534,6 +36534,12 @@ struct CappedRun<'a> {
     /// contain this text. That shows the run with the full pipe writes it too,
     /// so it would hang there if the write waited.
     prints: Option<&'a str>,
+    /// A notice this configuration writes to `--log-file` instead of stderr,
+    /// as Hermit's own notices do (`detcore::host_notice`). The premise run
+    /// must hold this text in its log file and not on its stderr, which is
+    /// what shows the configuration really reached the code that used to
+    /// write it to stderr and hang on the full pipe.
+    logs: Option<&'a str>,
     /// The `--max-log-bytes` value. 64K is crossed early in a run; a larger
     /// cap lets a quiet first verify run finish under it.
     max_log_bytes: &'a str,
@@ -36549,6 +36555,7 @@ impl Default for CappedRun<'_> {
             guest: &LOG_CAP_NOISY_GUEST,
             exit_code: HERMIT_LOG_CAP_EXIT,
             prints: None,
+            logs: None,
             max_log_bytes: "64K",
         }
     }
@@ -36594,14 +36601,29 @@ impl CappedRun<'_> {
     fn assert_exits_promptly_with_full_unread_stderr(&self, configure: impl Fn(&mut Command)) {
         let _lock = hermit_run_guard();
         let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-        if let Some(text) = self.prints {
-            let mut command = self.command(&directory.path().join("premise.log"), &configure);
+        if self.prints.is_some() || self.logs.is_some() {
+            let premise_log = directory.path().join("premise.log");
+            let mut command = self.command(&premise_log, &configure);
             let (status, elapsed, stderr) = stderr_when_read(&mut command);
-            assert!(
-                stderr.contains(text),
-                "the premise does not hold: with stderr read, the run ({status:?} after \
-                 {elapsed:?}) did not print {text:?}; stderr:\n{stderr}"
-            );
+            if let Some(text) = self.prints {
+                assert!(
+                    stderr.contains(text),
+                    "the premise does not hold: with stderr read, the run ({status:?} after \
+                     {elapsed:?}) did not print {text:?}; stderr:\n{stderr}"
+                );
+            }
+            if let Some(text) = self.logs {
+                let logged = fs::read_to_string(&premise_log).unwrap_or_default();
+                assert!(
+                    logged.contains(text),
+                    "the premise does not hold: with stderr read, the run ({status:?} after \
+                     {elapsed:?}) did not log {text:?}; log:\n{logged}"
+                );
+                assert!(
+                    !stderr.contains(text),
+                    "the notice reached stderr beside --log-file; stderr:\n{stderr}"
+                );
+            }
             assert_eq!(
                 status.and_then(|status| status.code()),
                 Some(self.exit_code),
@@ -36704,25 +36726,26 @@ const READONLY_PROC_RUN_OPTIONS: [&str; 4] = [
 /// [`readonly_proc_command`]. The container init then warns about it
 /// (`hermit::proc_mount::warn_if_readonly_proc` in `run_in_container`) before
 /// it starts the guest, so before the cap can cross. That warning was a
-/// blocking `write(2)`, and this run was still running when it was killed at
-/// the 45 s bound.
+/// blocking `write(2)` to stderr, and this run was still running when it was
+/// killed at the 45 s bound; as Hermit's notice it now goes to `--log-file`,
+/// which the premise run has to show.
 #[test]
 fn max_log_bytes_exits_promptly_when_proc_is_readonly_and_stderr_is_a_full_pipe() {
     CappedRun {
         build: readonly_proc_command,
         global: &["--backend=ptrace"],
         run_options: &READONLY_PROC_RUN_OPTIONS,
-        prints: Some(hermit::proc_mount::READONLY_WARNING.trim()),
+        logs: Some(hermit::proc_mount::READONLY_WARNING.trim()),
         ..CappedRun::default()
     }
     .assert_exits_promptly_with_full_unread_stderr(|_| {});
 }
 
-/// The same read-only `/proc` warning under `--namespace-only`, where it is
-/// written in the `pre_exec` callback, in the forked child before it executes
-/// the guest. The non-waiting write is safe there: it makes only syscalls.
-/// Nothing logs enough here to reach the cap, so the run must end with the
-/// guest's own exit status, 0.
+/// The same read-only `/proc` warning under `--namespace-only`, where the
+/// forked child probes `/proc` in the `pre_exec` callback and Hermit warns
+/// from the parent once the spawn returns, because the notice sink cannot
+/// run between fork and exec. Nothing logs enough here to reach the cap, so
+/// the run must end with the guest's own exit status, 0.
 #[test]
 fn max_log_bytes_namespace_only_exits_promptly_when_proc_is_readonly_and_stderr_is_a_full_pipe() {
     CappedRun {
@@ -36730,7 +36753,7 @@ fn max_log_bytes_namespace_only_exits_promptly_when_proc_is_readonly_and_stderr_
         run_options: &["--namespace-only", "--network=host"],
         guest: &["/bin/true"],
         exit_code: 0,
-        prints: Some(hermit::proc_mount::READONLY_WARNING.trim()),
+        logs: Some(hermit::proc_mount::READONLY_WARNING.trim()),
         ..CappedRun::default()
     }
     .assert_exits_promptly_with_full_unread_stderr(|_| {});
@@ -37002,7 +37025,7 @@ fn max_log_bytes_verify_exits_promptly_when_proc_is_readonly_and_stderr_is_a_ful
         build: readonly_proc_command,
         global: &["--backend=ptrace"],
         run_options: &run_options,
-        prints: Some(hermit::proc_mount::READONLY_WARNING.trim()),
+        logs: Some(hermit::proc_mount::READONLY_WARNING.trim()),
         ..CappedRun::default()
     }
     .assert_exits_promptly_with_full_unread_stderr(|_| {});
@@ -42963,8 +42986,11 @@ fn log_file_under_tmp_lands_on_the_host() {
     );
     let diagnostics = std::fs::read_to_string(&log).unwrap();
     assert!(diagnostics.contains(" INFO "), "{diagnostics}");
-    // An explicit epoch is not reported.
-    assert!(!diagnostics.contains("hermit::controller"), "{diagnostics}");
+    // An explicit epoch is not reported. The controller target itself may
+    // appear, since Hermit's notices land there too -- the read-only /proc
+    // warning on a host whose container cannot mount a fresh procfs, which
+    // is exactly why the exact stderr below still holds there.
+    assert!(!diagnostics.contains("this run drew"), "{diagnostics}");
     assert_eq!(output.stderr, b"guest-stderr-control\n");
 }
 
@@ -43136,7 +43162,11 @@ fn log_diff_compares_the_log_files_of_two_separate_runs() {
         log_true_run(log, "info", epoch);
         let contents = std::fs::read_to_string(log).unwrap();
         assert!(first_record.is_match(&contents), "{contents}");
-        assert!(!contents.contains("hermit::controller"), "{contents}");
+        // No epoch notice at an explicit epoch. A controller record may
+        // still appear -- Hermit's notices go to the log file, the
+        // read-only /proc warning among them -- and the comparisons below
+        // have to accept it, since it is a record like any other.
+        assert!(!contents.contains("this run drew"), "{contents}");
     }
     let (a, b) = (logs[0].to_str().unwrap(), logs[1].to_str().unwrap());
     for options in [&[][..], &["--canonical-info"][..]] {
@@ -43200,8 +43230,16 @@ fn log_ring_keeps_the_end_of_the_info_log_and_log_diff_reads_it() {
 
 /// Two logs without guest or Detcore evidence are refused as having no
 /// comparable messages in every mode, never reported as a match (review of
-/// <https://github.com/rrnewton/hermit/pull/3427>). At the default log level
-/// a run at an explicit epoch writes nothing to its `--log-file`.
+/// <https://github.com/rrnewton/hermit/pull/3427>).
+///
+/// The real runs go through [`readonly_proc_command`], which denies every
+/// writable mount, so the condition holds on any host rather than only where
+/// the container can't mount a fresh procfs. At the default log level a run
+/// at an explicit epoch then writes exactly one record to its `--log-file`:
+/// the DEBUG controller record carrying Hermit's read-only `/proc` warning,
+/// which is Hermit's notice and not evidence about the guest. A pair of
+/// truly empty files goes through the same shapes beside it, so neither an
+/// empty log nor one holding only that notice can satisfy a comparison.
 #[test]
 fn log_diff_refuses_two_logs_without_evidence() {
     let _lock = HERMIT_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -43210,56 +43248,85 @@ fn log_diff_refuses_two_logs_without_evidence() {
         directory.path().join("a.log"),
         directory.path().join("b.log"),
     ];
+    let timestamp_shape = regex::Regex::new(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+Z$").unwrap();
     for log in &logs {
         let log_arg = format!("--log-file={}", log.display());
         let args = [
             log_arg.as_str(),
             "run",
             "--base-env=minimal",
+            // Local networking would require another flags-zero mount for sysfs.
+            "--network=host",
             // Without CPUID faulting Reverie logs one ERROR record per exec;
-            // not asking for CPUID interception keeps the log empty on every
-            // host.
+            // not asking for CPUID interception keeps the log to the warning
+            // on every host.
             // x86-64-v2 beside --no-virtualize-cpuid: see assert_readonly_proc_run.
             "--no-virtualize-cpuid",
             "--cpu-profile=x86-64-v2",
             "--max-timeslice=disabled",
+            // A contended CPU would add its own notice beside the warning.
+            "--pinned-cpu-notice=off",
             "--epoch=2026-01-01T00:00:00Z",
             "--",
             "/bin/true",
         ];
         let output = hermit_test::hermit_output(
             "hermit run",
-            hermit_command(&args)
+            readonly_proc_command(&args)
                 .env_remove("HERMIT_LOG")
                 .env_remove("RUST_LOG")
                 .stdin(Stdio::null()),
         );
         assert_success(&output, &args);
         let contents = std::fs::read_to_string(log).unwrap();
-        // The premise: the log holds no record at all.
-        assert_eq!(contents, "", "{contents}");
-    }
-    let (a, b) = (logs[0].to_str().unwrap(), logs[1].to_str().unwrap());
-    let report = directory.path().join("report.json");
-    let report_arg = report.to_str().unwrap();
-    for options in [
-        &[a, b][..],
-        &["--canonical-info", a, b][..],
-        &["--json", report_arg, a, b][..],
-        &[a][..],
-    ] {
-        let output = log_diff(options);
+        // The premise, exactly: one DEBUG controller record naming the
+        // read-only /proc warning, its timestamp the only part a run
+        // chooses, and no other bytes.
+        let record = contents
+            .strip_suffix('\n')
+            .unwrap_or_else(|| panic!("the warning record must end the log: {contents:?}"));
+        let (timestamp, line) = record
+            .split_once(" DEBUG hermit::controller: ")
+            .unwrap_or_else(|| {
+                panic!("the log must hold one DEBUG controller record: {contents:?}")
+            });
+        assert!(timestamp_shape.is_match(timestamp), "{contents:?}");
         assert_eq!(
-            output.status.code(),
-            Some(2),
-            "{options:?} must refuse two logs without evidence: {}{}",
-            stdout(&output),
-            stderr(&output)
+            line,
+            hermit::proc_mount::READONLY_WARNING.trim(),
+            "{contents:?}"
         );
     }
-    let json: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
-    assert_eq!(json["verdict"], "no_comparable_messages", "{json}");
+    let empty = [
+        directory.path().join("empty-a.log"),
+        directory.path().join("empty-b.log"),
+    ];
+    for log in &empty {
+        std::fs::write(log, "").unwrap();
+    }
+    for (pair, report_name) in [(&logs, "report.json"), (&empty, "empty-report.json")] {
+        let (a, b) = (pair[0].to_str().unwrap(), pair[1].to_str().unwrap());
+        let report = directory.path().join(report_name);
+        let report_arg = report.to_str().unwrap();
+        for options in [
+            &[a, b][..],
+            &["--canonical-info", a, b][..],
+            &["--json", report_arg, a, b][..],
+            &[a][..],
+        ] {
+            let output = log_diff(options);
+            assert_eq!(
+                output.status.code(),
+                Some(2),
+                "{options:?} must refuse two logs without evidence: {}{}",
+                stdout(&output),
+                stderr(&output)
+            );
+        }
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+        assert_eq!(json["verdict"], "no_comparable_messages", "{json}");
+    }
 }
 
 /// Relaxed comparisons of two processes' logs canonicalize marked host
@@ -43484,6 +43551,158 @@ fn log_file_at_debug_leaves_stdout_and_stderr_to_the_guest() {
         leaks.join("\n\n")
     );
 }
+/// The condition [`log_file_at_debug_leaves_stdout_and_stderr_to_the_guest`]
+/// failed on, arranged on any host: [`readonly_proc_command`] denies every
+/// writable mount, so the container falls back to a read-only `/proc` and
+/// Hermit warns once per launch. That warning is Hermit's notice, so
+/// `--log-file` takes it in every launch that probes `/proc`, and the guest
+/// keeps its streams.
+///
+/// The run legs are the ones that test collects: a guest that exits 0, one
+/// that exits 3, and one killed by a signal, whose own bytes still come
+/// first. `--namespace-only` is the launch that cannot use the notice sink
+/// itself, because its probe runs in the forked child before exec and the
+/// parent warns from the byte the child queued. Recording and replaying
+/// print final reports of their own, so those legs fix the warning's place
+/// and count rather than the whole stderr.
+#[test]
+fn log_file_takes_the_readonly_proc_warning_from_every_launch() {
+    let _guard = hermit_run_guard();
+    let directory = tempfile::tempdir().unwrap();
+    let warning = hermit::proc_mount::READONLY_WARNING.trim();
+    // The warning is in the log exactly `count` times, as a controller
+    // record other log readers accept, and nowhere on stderr.
+    let warned_in_log = |case: &str, log: &Path, output: &Output, count: usize| {
+        let logged = fs::read_to_string(log).unwrap_or_default();
+        assert_eq!(
+            logged.matches(warning).count(),
+            count,
+            "{case}: the read-only /proc warning must be logged {count} time(s); log:\n{logged}"
+        );
+        assert!(
+            logged
+                .lines()
+                .filter(|line| line.contains(warning))
+                .all(|line| line.contains(" DEBUG hermit::controller: ")),
+            "{case}: the warning must be a log record, not a bare line; log:\n{logged}"
+        );
+        assert!(
+            !stderr(output).contains(warning),
+            "{case}: the warning reached the guest's stderr: {output:?}"
+        );
+    };
+    let launch = |case: &str, subcommand: &[&str], guest: &str| {
+        let log = directory.path().join(format!("{case}.log"));
+        let log_arg = format!("--log-file={}", log.display());
+        let mut args = vec!["--log=debug", log_arg.as_str()];
+        args.extend_from_slice(subcommand);
+        args.extend_from_slice(&["--", "/bin/sh", "-c", guest]);
+        let output = hermit_test::hermit_output("hermit run", &mut readonly_proc_command(&args));
+        (log, output)
+    };
+    // Arranging a read-only /proc costs one line of its own: Hermit warns
+    // on stderr that it admitted the seccomp filter the arrangement
+    // installed, and that warning doesn't go through the notice sink yet.
+    // Name it exactly and judge what follows, so this test still fixes the
+    // guest's bytes rather than tolerating whatever Hermit prints.
+    let guest_stderr = |case: &str, output: &Output| -> Vec<u8> {
+        let end = output
+            .stderr
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .unwrap_or_else(|| panic!("{case}: stderr holds no seccomp warning: {output:?}"));
+        let (line, rest) = (&output.stderr[..end], &output.stderr[end + 1..]);
+        let line = std::str::from_utf8(line).unwrap();
+        assert!(
+            line.starts_with(
+                "WARNING: --unsafe-ignore-host-seccomp: hermit is starting the guest under a \
+                 seccomp filter it inherited (Seccomp: 2 (filter mode)"
+            ) && line.ends_with("for example on a host without it."),
+            "{case}: the first stderr line isn't the seccomp warning: {line:?}"
+        );
+        rest.to_vec()
+    };
+    let mut run = vec!["--backend=ptrace", "run", "--pinned-cpu-notice=off"];
+    run.extend_from_slice(&READONLY_PROC_RUN_OPTIONS);
+    for (case, tail, status) in [("exit-0", "exit 0", 0), ("exit-3", "exit 3", 3)] {
+        let (log, output) = launch(case, &run, &log_file_guest(tail));
+        assert_eq!(output.status.code(), Some(status), "{case}: {output:?}");
+        assert_eq!(output.stdout, LOG_FILE_GUEST_STDOUT, "{case}: {output:?}");
+        assert_eq!(
+            guest_stderr(case, &output),
+            LOG_FILE_GUEST_STDERR,
+            "{case}: {output:?}"
+        );
+        warned_in_log(case, &log, &output, 1);
+    }
+    let (log, output) = launch("signal", &run, &log_file_guest("kill -s SEGV $$"));
+    assert!(!output.status.success(), "signal: {output:?}");
+    assert_eq!(output.stdout, LOG_FILE_GUEST_STDOUT, "signal: {output:?}");
+    assert!(
+        guest_stderr("signal", &output).starts_with(LOG_FILE_GUEST_STDERR),
+        "signal: the guest's stderr bytes do not come first: {output:?}"
+    );
+    warned_in_log("signal", &log, &output, 1);
+
+    let (log, output) = launch(
+        "namespace-only",
+        &[
+            "run",
+            "--namespace-only",
+            "--network=host",
+            "--pinned-cpu-notice=off",
+        ],
+        &log_file_guest("exit 3"),
+    );
+    assert_eq!(output.status.code(), Some(3), "namespace-only: {output:?}");
+    assert_eq!(
+        output.stdout, LOG_FILE_GUEST_STDOUT,
+        "namespace-only: {output:?}"
+    );
+    assert_eq!(
+        guest_stderr("namespace-only", &output),
+        LOG_FILE_GUEST_STDERR,
+        "namespace-only: {output:?}"
+    );
+    warned_in_log("namespace-only", &log, &output, 1);
+
+    // /bin/true, as the other read-only record cases use: replay refuses a
+    // shell under the inherited seccomp filter, because it can't know the
+    // filter allows the calls a shared file mapping would need.
+    let data = directory.path().join("recordings");
+    let data_arg = data.to_str().unwrap();
+    let log = directory.path().join("record.log");
+    let log_arg = format!("--log-file={}", log.display());
+    let args = [
+        "--log=debug",
+        log_arg.as_str(),
+        "record",
+        "--network=host",
+        "--pinned-cpu-notice=off",
+        "--data-dir",
+        data_arg,
+        "--",
+        "/bin/true",
+    ];
+    let output = hermit_test::hermit_output("hermit record", &mut readonly_proc_command(&args));
+    assert_success(&output, &args);
+    warned_in_log("record", &log, &output, 1);
+    let replay_log = directory.path().join("replay.log");
+    let replay_log_arg = format!("--log-file={}", replay_log.display());
+    let args = [
+        "--log=debug",
+        replay_log_arg.as_str(),
+        "replay",
+        "--autopilot",
+        "--pinned-cpu-notice=off",
+        "--data-dir",
+        data_arg,
+    ];
+    let output = hermit_test::hermit_output("hermit replay", &mut readonly_proc_command(&args));
+    assert_success(&output, &args);
+    warned_in_log("replay", &replay_log, &output, 1);
+}
+
 /// Staging the LiteInst runtime works in a source tree with no git metadata
 /// (<https://github.com/rrnewton/hermit/issues/3419>). The fbsource Buck import
 /// runs tests from such a tree, and `stage-liteinst-runtime.sh` used to derive

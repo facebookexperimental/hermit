@@ -21,9 +21,8 @@
 //! within its bounded deadline, never inside `write(2)`.
 //!
 //! This lives in detcore, below the `hermit` library and binary, because
-//! detcore's own stderr writer reads the flag, and because `hermit`'s
-//! `proc_mount` writes its warning from the namespace-only `pre_exec` callback,
-//! after `fork`, and from the container init: every function here except
+//! detcore's own stderr writer reads the flag, and because forked children
+//! read it too: every function here except
 //! [`write_without_waiting_for_a_reader`] makes only syscalls and signal-set
 //! operations, without allocation, stdio locks or formatting.
 

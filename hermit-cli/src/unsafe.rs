@@ -11,6 +11,9 @@
 //! callers elsewhere in the crate use the safe function.
 
 use std::ffi::CStr;
+use std::os::fd::FromRawFd;
+use std::os::fd::OwnedFd;
+use std::os::fd::RawFd;
 
 /// `llistxattr(2)`: writes into `buffer` the NUL-separated names of the
 /// extended attributes of the entry at `path`, never following a symlink, and
@@ -61,4 +64,28 @@ fn buffer_ptr(buffer: &mut [u8]) -> *mut u8 {
 /// The size a call answered, or the error it set when it answered -1.
 fn answer_size(answer: libc::ssize_t) -> std::io::Result<usize> {
     usize::try_from(answer).map_err(|_| std::io::Error::last_os_error())
+}
+
+/// `pipe2(2)` with `O_CLOEXEC | O_NONBLOCK`: a pipe whose ends no exec'd
+/// guest holds, and whose reader finds nothing rather than waiting where
+/// the writer queued nothing.
+pub(crate) fn nonblocking_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut pair = [-1; 2];
+    // SAFETY: pipe2 writes two descriptors into `pair`, which holds two.
+    if unsafe { libc::pipe2(pair.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: both descriptors were just opened, they are distinct, and
+    // ownership of each is transferred once.
+    Ok(unsafe { (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])) })
+}
+
+/// One `read(2)` of at most `buffer`'s length from `fd`, answering the
+/// bytes it queued. A caller that cares about `EINTR` retries, since only
+/// it knows whether waiting again is right.
+pub(crate) fn read_once(fd: RawFd, buffer: &mut [u8]) -> std::io::Result<usize> {
+    // SAFETY: `buffer` points to its length in writable bytes, and the
+    // call writes at most that many.
+    let read = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+    usize::try_from(read).map_err(|_| std::io::Error::last_os_error())
 }

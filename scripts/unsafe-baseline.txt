@@ -22,7 +22,7 @@
 # scope, verified: test-package detcore-testutils: no normal or build dependency chain from a production package reaches it
 # scope, verified: test-package hermit-test-workdir: no normal or build dependency chain from a production package reaches it
 # scope, verified: test-package test-allocator: no normal or build dependency chain from a production package reaches it
-total 1884
+total 1887
 total-allow 1
 total-test-only 3
 total-unreached 436
@@ -167,7 +167,7 @@ hermit-cli/src/proc_mem_probe.rs 4
 hermit-cli/src/proc_mount.rs 5
 hermit-cli/src/ptrace_completion.rs 12
 hermit-cli/src/tracer_thread.rs 1
-hermit-cli/src/unsafe.rs 3
+hermit-cli/src/unsafe.rs 6
 hermit-cli/src/vm_teardown.rs 14
 hermit-cli/src/xstate_probe/asm.rs 1
 hermit-cli/src/xstate_probe/irq_counter.rs 4
@@ -345,6 +345,6 @@ outside inguest-engine 254
 outside tests 54
 external-root reverie 1
 justify detcore-model/src/unsafe.rs 4 P3H moves detcore-model's CPUID-faulting probe (fork, arch_prctl, _exit, waitpid) from src/host_capability.rs into src/unsafe.rs behind the safe arch_prctl_set_cpuid_off(); the /dev/kvm probe moves to std, removing 4 more; the crate's outside count falls from 8 to 0
-justify hermit-cli/src/unsafe.rs 3 D140680215 adds lremovexattr(2) beside llistxattr and lgetxattr, each behind a safe wrapper that takes NUL-terminated strings; the new unsafe went into the crate's unsafe module, which is where the ceiling wants it
+justify hermit-cli/src/unsafe.rs 6 the read-only /proc warning goes through the notice sink, and the namespace-only child reports the mode it probed over a pipe because formatting a log record is not safe between fork and exec; pipe2 and the parent's read went into the crate's unsafe module behind safe wrappers, so no outside ceiling moves
 justify-allow detcore-model/src/lib.rs 1 the crate root's expect(unsafe_code) on mod r#unsafe, the only unsafe-admitting attribute in detcore-model, which is otherwise under deny(unsafe_code)
 justify-unreached scripts/changelog.rs 0 a rust-script (one file per unreleased changelog entry) that a Buck contract check builds by path; no Cargo target reaches it, and it holds no unsafe (D140687269 landed it after this diff's original base)
