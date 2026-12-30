@@ -137,6 +137,47 @@ impl std::fmt::Display for CpuProfileRefusal {
 
 impl std::error::Error for CpuProfileRefusal {}
 
+/// What `hermit run` prints for a refused x86-64-v3: the measured
+/// reason line exactly as it always read, plus a remedy on its own
+/// line when the reason is the XINUSE instability. Only that reason
+/// earns one. A backend, gdbserver or calibration refusal has a
+/// different working path, and telling its user to find another
+/// host would send them the wrong way.
+///
+/// `reason` is why the run presents v3. A declared program gets
+/// [`detcore_model::cpu_profile::V3_XINUSE_DECLARED_REMEDY`]; anything
+/// else gets the shorter named form, which never claims the program
+/// needs v3. `libc` keeps its existing suffix on the reason line,
+/// because the host-fact classifier accepts that tail by name.
+pub fn v3_run_refusal_message(
+    refusal: &str,
+    reason: Option<ProfileReason>,
+    libc: Option<&Path>,
+) -> String {
+    let first = match libc {
+        Some(libc) => format!(
+            "--cpu-profile x86-64-v3 refused: {refusal}; auto chose x86-64-v3 \
+             because the C library at {} declares that it needs x86-64-v3 or above; \
+             pass --cpu-profile=x86-64-v2 if the guest really runs at x86-64-v2",
+            libc.display()
+        ),
+        None => format!("--cpu-profile x86-64-v3 refused: {refusal}"),
+    };
+    #[cfg(target_arch = "x86_64")]
+    let xinuse = xstate_probe::is_xinuse_instability(refusal);
+    #[cfg(not(target_arch = "x86_64"))]
+    let xinuse = false;
+    if !xinuse {
+        return first;
+    }
+    let remedy = if reason == Some(ProfileReason::Declared) {
+        detcore_model::cpu_profile::V3_XINUSE_DECLARED_REMEDY
+    } else {
+        detcore_model::cpu_profile::V3_XINUSE_NAMED_REMEDY
+    };
+    format!("{first}\n{remedy}")
+}
+
 /// The admission request of a recording or replay, which always runs on the
 /// ptrace backend with virtual CPUID.
 pub fn record_or_replay_request(gdbserver: bool) -> AdmissionRequest<'static> {
@@ -4533,15 +4574,17 @@ pub(crate) mod tests {
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>(),
-            // The calibration file moved beside the probe lock and
-            // a missing cache directory stopped being a possible
-            // miss; what the probe measures, how it judges the sums
-            // and every verdict it can reach are otherwise the
-            // xinuse-v3 calibration's, so the version stays: a
-            // decided verdict measured before this change means the
-            // same thing after it. The calibration code digest below
-            // still moves, as it must for any probe source change.
-            "3c21227304f34e2fafb90d7ea3983bd4d45d7cadd3936d0bc0f739e7004176b0",
+            // The probe gained a predicate naming its three XINUSE
+            // instability leads, so a caller offering a remedy can't
+            // miss one; the repetition lead also became a constant,
+            // with the same bytes. What the probe measures, how it
+            // judges the sums and every verdict it can reach are
+            // otherwise the xinuse-v3 calibration's, so the version
+            // stays: a decided verdict measured before this change
+            // means the same thing after it. The calibration code
+            // digest below still moves, as it must for any probe
+            // source change.
+            "6ec09394527ed0308a0b7226c505eab6b9f2d0f30f21c0f3f6c7a039f763d912",
             "calibration source changed: bump DECIDED_CACHE_ALGORITHM_VERSION \
              if calibration semantics changed, then update this pin deliberately"
         );
@@ -5930,6 +5973,98 @@ pub(crate) mod tests {
         );
     }
 
+    /// The XINUSE refusal gains a remedy line and nothing else: the
+    /// measured first line stays byte-identical, C-library suffix
+    /// included, because classifiers match that line. Every other
+    /// refusal keeps its old message exactly.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_xinuse_refusal_names_the_working_path_below_its_measured_line() {
+        use detcore_model::cpu_profile::V3_XINUSE_DECLARED_REMEDY;
+        use detcore_model::cpu_profile::V3_XINUSE_NAMED_REMEDY;
+
+        let reason = "XINUSE is not stable across a host FPU reload: XSTATE_BV 0x2e5 \
+                      against 0x2e7, first difference at save-area byte 512 (case \
+                      XrstorInit of component 1, peer DirtyPkruDiffers, MXCSR 0x3f80) \
+                      (host CPU GenuineIntel family 0x6 model 0x8f stepping 0x8, \
+                      microcode 0x2b000620 on cpu0)";
+        let declared = v3_run_refusal_message(reason, Some(ProfileReason::Declared), None);
+        assert_eq!(
+            declared,
+            format!("--cpu-profile x86-64-v3 refused: {reason}\n{V3_XINUSE_DECLARED_REMEDY}")
+        );
+        assert!(V3_XINUSE_DECLARED_REMEDY.contains("--image and --cpu-profile=x86-64-v2"));
+        // A named v3, and a choice nobody recorded, get the shorter
+        // form: it must not claim the program needs v3.
+        for who in [Some(ProfileReason::Explicit), None] {
+            let named = v3_run_refusal_message(reason, who, None);
+            assert_eq!(
+                named,
+                format!("--cpu-profile x86-64-v3 refused: {reason}\n{V3_XINUSE_NAMED_REMEDY}")
+            );
+        }
+        assert!(!V3_XINUSE_NAMED_REMEDY.contains("needs x86-64-v3"));
+        // The decided-cached form and the C-library suffix stay on
+        // the first line, where the host-fact classifier expects
+        // them; the remedy still follows below.
+        let cached = "XINUSE is not stable across a host FPU reload: XSTATE_BV 0x2fd \
+                      against 0x2ff (decided-cached: boot 1234-boot) \
+                      (host CPU Vendor, microcode 0x1 on cpu0)"
+            .to_owned();
+        let with_libc = v3_run_refusal_message(
+            &cached,
+            Some(ProfileReason::Declared),
+            Some(Path::new("/usr/lib64/libc.so.6")),
+        );
+        let (first, remedy) = with_libc.split_once('\n').expect("two lines");
+        assert_eq!(
+            first,
+            format!(
+                "--cpu-profile x86-64-v3 refused: {cached}; auto chose x86-64-v3 because \
+                 the C library at /usr/lib64/libc.so.6 declares that it needs x86-64-v3 \
+                 or above; pass --cpu-profile=x86-64-v2 if the guest really runs at \
+                 x86-64-v2"
+            )
+        );
+        assert_eq!(remedy, V3_XINUSE_DECLARED_REMEDY);
+        // All three measured instabilities earn the remedy. A
+        // declared or named v3 still probes under a hypervisor, so
+        // the exit and repetition forms reach real users too.
+        for instability in [
+            "XINUSE is not stable across a hypervisor exit: XSTATE_BV 0x2fd against 0x2ff",
+            "XINUSE is not stable across repetitions: the reference image changed at \
+             repetition 3 (case XrstorInit of component 1, peer DirtyPkruDiffers, \
+             MXCSR 0x3f80)",
+        ] {
+            assert_eq!(
+                v3_run_refusal_message(instability, Some(ProfileReason::Declared), None),
+                format!(
+                    "--cpu-profile x86-64-v3 refused: {instability}\n\
+                     {V3_XINUSE_DECLARED_REMEDY}"
+                )
+            );
+            assert_eq!(
+                v3_run_refusal_message(instability, Some(ProfileReason::Explicit), None),
+                format!(
+                    "--cpu-profile x86-64-v3 refused: {instability}\n\
+                     {V3_XINUSE_NAMED_REMEDY}"
+                )
+            );
+        }
+        // Other refusals have other working paths, so they don't
+        // borrow this one.
+        for other in [
+            "only the ptrace backend is qualified",
+            "the interrupts-taken counter failed calibration: the counter saw 1",
+            "XCR0 0x802e7 enables components the XINUSE probe does not cover (it covers 0x2ff)",
+        ] {
+            assert_eq!(
+                v3_run_refusal_message(other, Some(ProfileReason::Declared), None),
+                format!("--cpu-profile x86-64-v3 refused: {other}")
+            );
+        }
+    }
+
     #[test]
     fn kernels_before_5_16_are_refused() {
         assert_eq!(kernel_version("7.1.3-0_fbk0_0_g295ad0959f34"), Some((7, 1)));
@@ -6756,7 +6891,7 @@ pub(crate) mod tests {
         );
     }
     const PINNED_XSTATE_MOD_SHA256: &str =
-        "968471731bd2077b889bca7b4cdb94a54a95de4ece339af83f06787d4542d73d";
+        "ca5a408d06abaa4014679bda00dc207e53dfaa75d5e90caf09dac2bf71beae16";
     const PINNED_IRQ_COUNTER_SHA256: &str =
         "bd3841e2970b8ac0cbdb11d302519cf0ea32b9307ad4fb7ba4700bcd96496e68";
     const PINNED_ASM_SHA256: &str =

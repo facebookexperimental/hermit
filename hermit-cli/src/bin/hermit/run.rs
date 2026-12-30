@@ -16767,17 +16767,13 @@ impl RunOpts {
                 }
                 Ok(())
             }
-            Err(refusal) => Err(
-                Error::new(PolicyRefusal).context(match &self.auto_libc_path {
-                    Some(libc) => format!(
-                        "--cpu-profile x86-64-v3 refused: {refusal}; auto chose x86-64-v3 \
-                         because the C library at {} declares that it needs x86-64-v3 or above; \
-                         pass --cpu-profile=x86-64-v2 if the guest really runs at x86-64-v2",
-                        libc.display()
-                    ),
-                    None => format!("--cpu-profile x86-64-v3 refused: {refusal}"),
-                }),
-            ),
+            Err(refusal) => Err(Error::new(PolicyRefusal).context(
+                hermit::cpu_profile_admission::v3_run_refusal_message(
+                    &refusal,
+                    self.cpu_profile_choice.as_ref().map(|choice| choice.reason),
+                    self.auto_libc_path.as_deref(),
+                ),
+            )),
         }
     }
 

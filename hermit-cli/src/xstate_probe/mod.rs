@@ -259,6 +259,27 @@ pub(crate) fn lock_wait_refusal(path: &std::path::Path, wait: std::time::Duratio
 /// name it.
 const HYPERVISOR_EXIT_INSTABILITY: &str = "XINUSE is not stable across a hypervisor exit:";
 
+/// How the changed-reference refusal begins, written verbatim by
+/// `Probe::cell` like the two comparison leads above.
+const REPETITIONS_INSTABILITY: &str = "XINUSE is not stable across repetitions:";
+
+/// Whether a probe refusal is one of the three measured XINUSE
+/// instabilities: a host FPU reload, a hypervisor exit, or the
+/// reference image changing across repetitions. The leads live
+/// here with their producers, so a caller offering a remedy for
+/// unstable XINUSE can't grow its own list of prose and miss one.
+/// This says nothing about host facts: only the FPU-reload form
+/// is one, which the harness classifier decides for itself.
+pub fn is_xinuse_instability(reason: &str) -> bool {
+    [
+        FPU_RELOAD_INSTABILITY,
+        HYPERVISOR_EXIT_INSTABILITY,
+        REPETITIONS_INSTABILITY,
+    ]
+    .iter()
+    .any(|lead| reason.starts_with(lead))
+}
+
 /// The admitted component sets: x87, SSE and AVX are required by v3; the two
 /// MPX components and the three AVX-512 components each come together or not
 /// at all; PKRU is optional. Any other bit refuses, over all 64 bits.
@@ -2175,7 +2196,7 @@ impl Probe {
                 self.first.0[..size + 4].copy_from_slice(&self.save[0].0[..size + 4]);
             } else if self.first.0[..size + 4] != self.save[0].0[..size + 4] {
                 return Err(ProbeRefusal::refused(format!(
-                    "XINUSE is not stable across repetitions: the reference image changed \
+                    "{REPETITIONS_INSTABILITY} the reference image changed \
                      at repetition {repetition} ({})",
                     where_()
                 )));

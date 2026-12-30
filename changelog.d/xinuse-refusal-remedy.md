@@ -1,0 +1,1 @@
+- `hermit run` now ends an XINUSE refusal of x86-64-v3 with what to run instead: a host that passes `hermit host-capabilities --cpu-profile x86-64-v3`, or a build or image that needs only x86-64-v2. The measured reason and exit 122 don't change, and CentOS 10 host programs still don't run on the Intel parts that refuse.

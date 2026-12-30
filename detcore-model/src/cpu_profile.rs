@@ -262,6 +262,24 @@ macro_rules! v3_residual {
 /// the docs.
 pub const V3_RESIDUAL: &str = v3_residual!();
 
+/// What a `hermit run` refusal adds, on its own line after the measured
+/// reason, when XINUSE isn't stable and the program or its C library
+/// declared x86-64-v3. The reason line itself never changes: the
+/// host-fact classifier matches that line, and a remedy inside the
+/// reason would fail its decided-cached tail check.
+pub const V3_XINUSE_DECLARED_REMEDY: &str = "This program or its C library declares more than x86-64-v2, and Hermit can't present \
+     x86-64-v3 deterministically on this host, so nothing ran. Run a build or image that \
+     needs only x86-64-v2, for example with --image and --cpu-profile=x86-64-v2. If \
+     x86-64-v3 is enough for it, a host that passes `hermit host-capabilities \
+     --cpu-profile x86-64-v3` will also work; naming x86-64-v2 for the same program won't \
+     help while its declarations need more.";
+
+/// The shorter form for a named x86-64-v3. The program may run perfectly
+/// well at x86-64-v2, so this one doesn't claim it needs v3.
+pub const V3_XINUSE_NAMED_REMEDY: &str = "Hermit can't present x86-64-v3 deterministically on this host, so nothing ran. Run it \
+     on a host that passes `hermit host-capabilities --cpu-profile x86-64-v3`, or pass \
+     --cpu-profile=x86-64-v2 if the program runs at that level.";
+
 /// The host-profile caveat, shared by help and admission diagnostics.
 #[macro_export]
 macro_rules! host_no_rdrand_residual {

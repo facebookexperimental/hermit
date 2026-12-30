@@ -314,6 +314,79 @@ mod host_fact_v3_tests {
         }
     }
 
+    /// `host-fact-v3-verdict` still recognizes the refusal now that
+    /// `hermit run` prints a remedy below it. The classifier judges
+    /// the reason line alone, so fresh, decided-cached and
+    /// C-library-suffixed forms all qualify in both modes, while a
+    /// remedy folded into the reason itself would fail the cached
+    /// tail check.
+    #[test]
+    fn a_remedy_below_the_refusal_still_qualifies() {
+        use detcore_model::cpu_profile::V3_XINUSE_DECLARED_REMEDY;
+        use detcore_model::cpu_profile::V3_XINUSE_NAMED_REMEDY;
+
+        let fresh = "XINUSE is not stable across a host FPU reload: XSTATE_BV 0x2e5 \
+                     against 0x2e7, first difference at save-area byte 512 (case \
+                     XrstorInit of component 1, peer DirtyPkruDiffers, MXCSR 0x3f80) \
+                     (host CPU GenuineIntel family 0x6 model 0x8f stepping 0x8, \
+                     microcode 0x2b000620 on cpu0)";
+        let cached = "XINUSE is not stable across a host FPU reload: XSTATE_BV 0x2fd \
+                      against 0x2ff (decided-cached: boot 1234-boot) \
+                      (host CPU Vendor, microcode 0x1 on cpu0)";
+        let with_libc = format!(
+            "{cached}; auto chose x86-64-v3 because the C library at /lib/libc.so.6 \
+             declares that it needs x86-64-v3 or above; pass --cpu-profile=x86-64-v2 \
+             if the guest really runs at x86-64-v2"
+        );
+        for (reason, remedy) in [
+            (fresh.to_owned(), V3_XINUSE_DECLARED_REMEDY),
+            (fresh.to_owned(), V3_XINUSE_NAMED_REMEDY),
+            (cached.to_owned(), V3_XINUSE_DECLARED_REMEDY),
+            (with_libc.clone(), V3_XINUSE_DECLARED_REMEDY),
+        ] {
+            let stderr = format!(
+                "HERMIT_POLICY_REFUSAL class=policy-refusal\n\
+                 Error: --cpu-profile x86-64-v3 refused: {reason}\n{remedy}\n     \
+                 > Hermit refused the run: a fail-closed policy stopped it before \
+                 completion. This is not a hermit failure; the refusal reason is above.\n"
+            );
+            assert_eq!(
+                host_fact_refusal(Some(122), &stderr),
+                Some(reason.as_str()),
+                "{stderr}"
+            );
+            // Reason mode reads the bare JSON reason, which carries
+            // no remedy at all.
+            assert_eq!(reason_exit_code(&reason, |_| None), 0, "{reason}");
+            // The same remedy inside the reason isn't a host fact
+            // where the tail is checked, which is why production
+            // prints it below the line.
+            if reason.contains("(decided-cached:") {
+                assert!(!is_host_fact_reason(&format!("{reason}\n{remedy}")));
+            }
+        }
+        // A remedy line earns nothing by itself.
+        let calibration = format!(
+            "HERMIT_POLICY_REFUSAL class=policy-refusal\n\
+             Error: --cpu-profile x86-64-v3 refused: the probe did not finish\n\
+             {V3_XINUSE_DECLARED_REMEDY}\n"
+        );
+        assert_eq!(host_fact_refusal(Some(122), &calibration), None);
+        // The remedy doesn't mint a skip for the other two
+        // instabilities: neither lead is a host fact, with or
+        // without the paragraph below it.
+        for instability in [
+            "XINUSE is not stable across a hypervisor exit: XSTATE_BV 0x2fd against 0x2ff",
+            "XINUSE is not stable across repetitions: the reference image changed at \
+             repetition 3",
+        ] {
+            let stderr = format!("{}{V3_XINUSE_DECLARED_REMEDY}\n", refused(instability));
+            assert_eq!(host_fact_refusal(Some(122), &stderr), None, "{stderr}");
+            assert_eq!(reason_exit_code(instability, |_| None), 1);
+        }
+        assert_eq!(host_fact_refusal(Some(1), &refused(fresh)), None);
+    }
+
     #[test]
     fn decided_guard_admits_only_a_decided_host_fact() {
         assert_decided_host_fact(
