@@ -245,11 +245,11 @@ mod tests {
     /// `NoNewPrivs:` value.
     #[test]
     fn id_maps_and_no_new_privs_are_read_as_linux_writes_them() {
-        let single = b"         0     212630          1\n";
+        let single = b"         0     123456          1\n";
         assert!(maps(single, 0));
         assert!(!maps(single, 1));
         assert!(!maps(single, 65534));
-        let wide = b"         0     212630          1\n         1 1879048192      65536\n";
+        let wide = b"         0     123456          1\n         1 1879048192      65536\n";
         assert!(maps(wide, 1000));
         assert!(maps(wide, 65536));
         assert!(!maps(wide, 65537));

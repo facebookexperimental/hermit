@@ -780,11 +780,11 @@ mod tests {
     #[test]
     fn the_calibration_cache_sits_beside_the_probe_lock() {
         let directory = tempfile::tempdir().unwrap();
-        let path = calibration_cache_path_in(directory.path(), 212630, "0123456789abcdef");
+        let path = calibration_cache_path_in(directory.path(), 123456, "0123456789abcdef");
         assert_eq!(path.parent(), Some(directory.path()));
         assert_eq!(
             path.file_name().unwrap().to_string_lossy(),
-            "hermit-cpu-profile-calibration-212630-0123456789abcdef.json"
+            "hermit-cpu-profile-calibration-123456-0123456789abcdef.json"
         );
         assert!(
             !path

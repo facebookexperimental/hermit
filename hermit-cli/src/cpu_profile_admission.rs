@@ -6892,5 +6892,5 @@ pub(crate) mod tests {
     const PINNED_ASM_SHA256: &str =
         "1a628a1b00f6763e336201baae51f0867e161902db3cbba519dad1616db247e0";
     const PINNED_HOST_QUALIFICATION_SHA256: &str =
-        "d5116322af6e56f46a4eaa023b5132be06badb12d138c944f1aaedef1a212a0c";
+        "fefd31ceacdd1f5a5f6b1e2927b89980d387b7590b6ee98b3542c4315560e9b1";
 }

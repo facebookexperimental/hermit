@@ -17327,7 +17327,7 @@ total_commit_ms 0\n"
         let mut file = ProcfsFile::of_kernel_open(spelling, 1).unwrap();
         file.bind_id_map_view(view);
         file.initialize(
-            b"         0     212630          1\n".to_vec(),
+            b"         0     123456          1\n".to_vec(),
             ProcfsSnapshotContext::default(),
         );
         assert_eq!(file.take(usize::MAX).unwrap(), ROOT_TO_ROOT);
@@ -17577,7 +17577,7 @@ total_commit_ms 0\n"
             file.initialize(kernel.to_vec(), ProcfsSnapshotContext::default());
             file.take(usize::MAX).unwrap()
         };
-        let host = b"         0     212630          1\n";
+        let host = b"         0     123456          1\n";
         for spelling in [
             "/proc/self/uid_map",
             "/proc/thread-self/gid_map",
@@ -17627,13 +17627,13 @@ total_commit_ms 0\n"
             // namespace of its own).
             b"         0          0 4294967295\n",
             // More than one extent, or more than one id.
-            b"         0     212630          1\n         1     100000      65536\n",
+            b"         0     123456          1\n         1     100000      65536\n",
             b"         0     100000      65536\n",
             // Not a map Linux prints.
             b"",
-            b"0 212630\n",
-            b"         0     212630          1",
-            b"\xff 212630 1\n",
+            b"0 123456\n",
+            b"         0     123456          1",
+            b"\xff 123456 1\n",
         ] {
             assert_eq!(
                 read("/proc/self/uid_map", kept, Some(IdMapView::ContainerOwn)),
@@ -17673,7 +17673,7 @@ total_commit_ms 0\n"
     #[test]
     fn an_id_map_reads_through_its_iterator_over_the_map_as_it_is_now() {
         const ROOT_TO_ROOT: &[u8] = b"         0          0          1\n";
-        let host = b"         0     212630          1\n".to_vec();
+        let host = b"         0     123456          1\n".to_vec();
         let mut file = ProcfsFile::from_path(Path::new("/proc/self/uid_map")).unwrap();
         file.bind_id_map_view(IdMapView::ContainerOwn);
         let records = |file: &mut ProcfsFile, raw: &[u8]| {

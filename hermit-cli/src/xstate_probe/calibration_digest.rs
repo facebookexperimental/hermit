@@ -21,7 +21,7 @@
 /// `xstate_probe/mod.rs`, `xstate_probe/irq_counter.rs`,
 /// `xstate_probe/asm.rs` and `host_qualification.rs`, in that order.
 pub(crate) const CALIBRATION_CODE_DIGEST: &str =
-    "4aed0809336076b67f85bbc58d47ff5705df3167cb58618654f428b3a1a6b8a0";
+    "b4421b7ed78f9cb4711675990c13545762b3a7199d74648cab30f04e870a6981";
 
 /// The digest prefix used in the calibration cache file name.
 pub(crate) fn calibration_code_digest_prefix() -> &'static str {
