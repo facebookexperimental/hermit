@@ -8262,7 +8262,7 @@ pub(crate) struct KernelSignalWait {
     /// The backend holds a signal from a stop that `inject_absorbing` could not
     /// identify, which may be one whose loss matters, so no later stop may
     /// replace it (`would_replace_precious`).
-    held_unidentified: bool,
+    held_unidentified: Option<UnidentifiedReason>,
     /// The backend hold generation this wait last accounted for. A different
     /// one at an injection entry means an injection outside the wait changed
     /// the slot, and the wait adopts that hold before guarding it.
@@ -8338,6 +8338,43 @@ enum HeldKind {
     Precious,
 }
 
+/// Why `identified_stop` withheld identification: the first check that
+/// failed, in the order that function runs them, over contract-valid backend
+/// answers. It therefore doesn't rule out the checks after it. The arms still
+/// call for different remedies, so a refusal names its own instead of
+/// collapsing them into one bool.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UnidentifiedReason {
+    /// The backend can't name its hold, and `/proc` didn't name the stop.
+    BackendUnknown,
+    /// A tracking backend reports no hold after the injection.
+    BackendHoldsNothing,
+    /// A tracking backend's hold generation didn't change.
+    GenerationUnchanged,
+    /// A hold existed before the injection and none does after it.
+    HoldVanished,
+    /// The mask or dispositions changed around the stop.
+    MaskOrDispositionsChanged,
+    /// A second signal left a queue beside the held one.
+    SecondSignalDeparted,
+    /// Signals left a queue, and the one the backend holds isn't among them.
+    ProcDisagreesWithBackend,
+}
+
+impl UnidentifiedReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::BackendUnknown => "the backend can't name its hold",
+            Self::BackendHoldsNothing => "the backend reports no hold",
+            Self::GenerationUnchanged => "the backend's hold didn't change",
+            Self::HoldVanished => "the backend's hold vanished",
+            Self::MaskOrDispositionsChanged => "the mask or dispositions changed",
+            Self::SecondSignalDeparted => "a second signal left a queue",
+            Self::ProcDisagreesWithBackend => "/proc disagrees with the backend",
+        }
+    }
+}
+
 /// How a wait would lose a signal that the backend holds, or deliver it in
 /// place of the result Linux gives (`HeldSignalRefusal`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -8400,6 +8437,10 @@ pub(crate) struct HeldSignalRefusal {
     pub(crate) replacing: Option<i32>,
     /// How it would be lost.
     pub(crate) loss: HeldSignalLoss,
+    /// Why the held signal couldn't be identified, where that's the loss.
+    pub(crate) unidentified: Option<UnidentifiedReason>,
+    /// Why the stop that ended the wait couldn't be identified, where one did.
+    pub(crate) stop_unidentified: Option<UnidentifiedReason>,
 }
 
 /// A signal's name, such as `SIGCHLD`, or its number for a real-time signal.
@@ -8419,10 +8460,26 @@ impl std::fmt::Display for HeldSignalRefusal {
             .wait
             .map_or_else(|| "a blocking".to_string(), |sysno| sysno.to_string());
         let held = match self.held {
-            Some(_) => format!("the held signal {}", signal_label(self.held)),
-            None => "a held signal that could not be identified".to_string(),
+            Some(_) => format!(
+                "the held signal {}{}",
+                signal_label(self.held),
+                self.unidentified.map_or_else(String::new, |reason| format!(
+                    ", which replaced a held signal that could not be identified ({})",
+                    reason.label()
+                ))
+            ),
+            None => match self.unidentified {
+                Some(reason) => format!(
+                    "a held signal that could not be identified ({})",
+                    reason.label()
+                ),
+                None => "a held signal that could not be identified".to_string(),
+            },
         };
         let replacing = signal_label(self.replacing);
+        let stop_reason = self
+            .stop_unidentified
+            .map_or_else(String::new, |reason| format!(" ({})", reason.label()));
         match self.loss {
             HeldSignalLoss::Replaced => write!(
                 f,
@@ -8431,8 +8488,8 @@ impl std::fmt::Display for HeldSignalRefusal {
             )?,
             HeldSignalLoss::UnidentifiedStop => write!(
                 f,
-                "unsupported: the {wait} wait cannot keep {held}: a signal stop that /proc \
-                 cannot identify replaced it"
+                "unsupported: the {wait} wait cannot keep {held}: a signal stop that \
+                 cannot be identified{stop_reason} replaced it"
             )?,
             HeldSignalLoss::StopBound => write!(
                 f,
@@ -8451,8 +8508,8 @@ impl std::fmt::Display for HeldSignalRefusal {
             }
             HeldSignalLoss::Restoration => write!(
                 f,
-                "unsupported: the {wait} wait cannot keep {held}: {replacing} stopped the \
-                 injection that puts the guest's signal mask back and replaced it"
+                "unsupported: the {wait} wait cannot keep {held}: {replacing}{stop_reason} \
+                 stopped the injection that puts the guest's signal mask back and replaced it"
             )?,
             HeldSignalLoss::MaskedDelivery => write!(
                 f,
@@ -8515,7 +8572,7 @@ impl KernelSignalWait {
             unblockable: false,
             blocked_in_place: false,
             held: None,
-            held_unidentified: false,
+            held_unidentified: None,
             held_generation: None,
             host_timed: 0,
             committed: 0,
@@ -8586,7 +8643,7 @@ impl KernelSignalWait {
     /// injections (`held`, `held_unidentified`), which it delivers when the
     /// guest resumes.
     pub(crate) fn holds_signal(&self) -> bool {
-        self.held.is_some() || self.held_unidentified
+        self.held.is_some() || self.held_unidentified.is_some()
     }
 
     /// Whether a signal that ends the wait, pending in the kernel per `state`,
@@ -8956,7 +9013,7 @@ impl KernelSignalWait {
             && self.held_generation != Some(held.generation())
         {
             self.held_generation = Some(held.generation());
-            self.held_unidentified = false;
+            self.held_unidentified = None;
             self.held = Some(HeldSignal {
                 signal: held.number(),
                 queue: None,
@@ -9037,7 +9094,7 @@ impl KernelSignalWait {
         }
         if held.backend_own() {
             self.held = None;
-            self.held_unidentified = false;
+            self.held_unidentified = None;
             return Ok(());
         }
         if kernel_ended {
@@ -9048,7 +9105,7 @@ impl KernelSignalWait {
         let default_ignored = [libc::SIGCONT, libc::SIGURG, libc::SIGWINCH]
             .into_iter()
             .fold(0, |set, signal| set | kernel_sigset_bit(signal));
-        self.held_unidentified = false;
+        self.held_unidentified = None;
         self.held = Some(HeldSignal {
             signal: held.number(),
             queue: None,
@@ -9154,12 +9211,15 @@ impl KernelSignalWait {
             }
             let identified =
                 identified_stop(&before, &after, held_before, guest.injection_held_signal());
-            let Some(IdentifiedStop {
+            let Ok(IdentifiedStop {
                 signal,
                 queue,
                 backend_own,
             }) = identified
             else {
+                let Err(reason) = identified else {
+                    unreachable!()
+                };
                 // A signal that `before` did not show stopped the injection. The
                 // backend holds it in place of any held one and delivers it when
                 // the guest resumes, but `/proc` cannot name it. If the backend
@@ -9173,25 +9233,31 @@ impl KernelSignalWait {
                 // `interrupted_with_state`.
                 if self.holds_precious() {
                     tracing::trace!(
-                        "[tid {}] a signal stop that cannot be identified replaced the held signal {:?}; the wait is refused",
+                        "[tid {}] a signal stop that cannot be identified ({}) replaced the held signal {:?}; the wait is refused",
                         self.tid,
+                        reason.label(),
                         self.held
                     );
-                    return Err(self.refusal(None, HeldSignalLoss::UnidentifiedStop));
+                    return Err(self.refusal_with_stop(
+                        None,
+                        HeldSignalLoss::UnidentifiedStop,
+                        reason,
+                    ));
                 }
                 if !self.deadline && absorbed >= MAX_ABSORBED_STOPS {
                     // The backend now holds the unidentified signal.
                     self.held = None;
-                    self.held_unidentified = true;
+                    self.held_unidentified = Some(reason);
                     return Err(self.refusal(None, HeldSignalLoss::StopBound));
                 }
                 absorbed += 1;
                 tracing::trace!(
-                    "[tid {}] a signal stop that cannot be identified is held; the injection runs again",
-                    self.tid
+                    "[tid {}] a signal stop that cannot be identified ({}) is held; the injection runs again",
+                    self.tid,
+                    reason.label()
                 );
                 self.held = None;
-                self.held_unidentified = true;
+                self.held_unidentified = Some(reason);
                 continue;
             };
             // A stop with no queue wasn't pending at the read before the
@@ -9221,15 +9287,16 @@ impl KernelSignalWait {
             match verdict {
                 StopVerdict::Absorb(kind) => {
                     let kind = self.held.map_or(kind, |held| held.kind.max(kind));
-                    let unidentified = self.held_unidentified;
+                    let unidentified = self.held_unidentified.take();
                     self.held = Some(HeldSignal {
                         signal,
                         queue,
                         kind,
                     });
-                    self.held_unidentified = false;
+                    self.held_unidentified = None;
                     if !self.deadline && absorbed >= MAX_ABSORBED_STOPS {
-                        if kind == HeldKind::Precious || unidentified {
+                        if kind == HeldKind::Precious || unidentified.is_some() {
+                            self.held_unidentified = unidentified;
                             return Err(self.refusal(None, HeldSignalLoss::StopBound));
                         }
                         return Err(Errno::ERESTARTNOINTR.into());
@@ -9335,7 +9402,7 @@ impl KernelSignalWait {
     /// (`held_unidentified`). Linux merges a standard signal into the same one
     /// pending on the same queue, so that one replaces nothing.
     fn would_replace_precious(&self, signal: i32, queue: SignalQueue) -> bool {
-        self.held_unidentified
+        self.held_unidentified.is_some()
             || self.held.is_some_and(|held| {
                 held.kind == HeldKind::Precious
                     && !(signal == held.signal
@@ -9347,10 +9414,28 @@ impl KernelSignalWait {
     /// Whether the backend holds a signal whose loss matters
     /// (`HeldKind::Precious`), or one it could not identify, which may matter.
     fn holds_precious(&self) -> bool {
-        self.held_unidentified
+        self.held_unidentified.is_some()
             || self
                 .held
                 .is_some_and(|held| held.kind == HeldKind::Precious)
+    }
+
+    /// The `HeldSignalRefusal` where an unidentified stop caused the loss, so
+    /// the text can name that stop's own reason beside any earlier one.
+    fn refusal_with_stop(
+        &self,
+        replacing: Option<i32>,
+        loss: HeldSignalLoss,
+        stop: UnidentifiedReason,
+    ) -> Error {
+        Error::Tool(anyhow::Error::new(HeldSignalRefusal {
+            wait: None,
+            held: self.held.map(|held| held.signal),
+            replacing,
+            loss,
+            unidentified: self.held_unidentified,
+            stop_unidentified: Some(stop),
+        }))
     }
 
     /// The `HeldSignalRefusal` that ends the wait, naming the signal the backend
@@ -9362,6 +9447,8 @@ impl KernelSignalWait {
             held: self.held.map(|held| held.signal),
             replacing,
             loss,
+            unidentified: self.held_unidentified,
+            stop_unidentified: None,
         }))
     }
 
@@ -9424,7 +9511,7 @@ impl KernelSignalWait {
         // signal, under its own mask while the blocked signal is admitted.
         if state.blocked == wait_mask
             && held == 0
-            && !self.held_unidentified
+            && self.held_unidentified.is_none()
             && !self.kernel_ended_hold_unknown
             && (state.pending | self.kernel_ended_held) & state.interrupting(wait_mask) & !own_mask
                 == 0
@@ -9799,22 +9886,26 @@ impl KernelSignalWait {
         held_after: reverie::InjectionHeldSignal,
     ) -> Option<Error> {
         let identified = identified_stop(before, after, held_before, held_after);
-        let Some(IdentifiedStop {
+        let Ok(IdentifiedStop {
             signal,
             queue,
             backend_own,
         }) = identified
         else {
+            let Err(reason) = identified else {
+                unreachable!()
+            };
             let loss = self
                 .holds_precious()
-                .then(|| self.refusal(None, HeldSignalLoss::Restoration));
+                .then(|| self.refusal_with_stop(None, HeldSignalLoss::Restoration, reason));
             tracing::trace!(
-                "[tid {}] a signal stop that cannot be identified stopped the mask restoration; it replaced the held signal {:?}",
+                "[tid {}] a signal stop that cannot be identified ({}) stopped the mask restoration; it replaced the held signal {:?}",
                 self.tid,
+                reason.label(),
                 self.held
             );
             self.held = None;
-            self.held_unidentified = true;
+            self.held_unidentified = Some(reason);
             return loss;
         };
         let loss = (queue.map_or(self.holds_precious(), |queue| {
@@ -9842,7 +9933,7 @@ impl KernelSignalWait {
             queue,
             kind,
         });
-        self.held_unidentified = false;
+        self.held_unidentified = None;
         loss
     }
 }
@@ -9916,6 +10007,7 @@ fn set_signal_mask_call(cell: Addr<'_, KernelSigset>) -> syscalls::RtSigprocmask
 
 /// One stop a wait can name, with its queue where `/proc` supplied one and
 /// whether the backend proved the signal is its own mechanism's.
+#[derive(Debug, Eq, PartialEq)]
 struct IdentifiedStop {
     signal: i32,
     queue: Option<SignalQueue>,
@@ -9935,53 +10027,59 @@ fn identified_stop(
     after: &KernelSignalState,
     held_before: reverie::InjectionHeldSignal,
     held_after: reverie::InjectionHeldSignal,
-) -> Option<IdentifiedStop> {
+) -> Result<IdentifiedStop, UnidentifiedReason> {
     let proc = before
         .next_dequeued(before.blocked)
         .filter(|&(signal, queue)| stop_took_only(before, after, signal, queue));
-    if matches!(held_before, reverie::InjectionHeldSignal::Unknown)
-        || matches!(held_after, reverie::InjectionHeldSignal::Unknown)
-    {
-        return proc.map(|(signal, queue)| IdentifiedStop {
-            signal,
-            queue: Some(queue),
-            backend_own: false,
-        });
-    }
     let held = match (held_before, held_after) {
-        (_, reverie::InjectionHeldSignal::None) => return None,
+        (reverie::InjectionHeldSignal::Unknown, _) | (_, reverie::InjectionHeldSignal::Unknown) => {
+            return proc
+                .map(|(signal, queue)| IdentifiedStop {
+                    signal,
+                    queue: Some(queue),
+                    backend_own: false,
+                })
+                .ok_or(UnidentifiedReason::BackendUnknown);
+        }
+        (reverie::InjectionHeldSignal::Held(_), reverie::InjectionHeldSignal::None) => {
+            return Err(UnidentifiedReason::HoldVanished);
+        }
+        (reverie::InjectionHeldSignal::None, reverie::InjectionHeldSignal::None) => {
+            return Err(UnidentifiedReason::BackendHoldsNothing);
+        }
         (reverie::InjectionHeldSignal::None, reverie::InjectionHeldSignal::Held(h)) => h,
         (reverie::InjectionHeldSignal::Held(a), reverie::InjectionHeldSignal::Held(b)) => {
             if a.generation() == b.generation() {
-                return None;
+                return Err(UnidentifiedReason::GenerationUnchanged);
             }
             b
         }
-        _ => return None,
     };
     if before.blocked != after.blocked
         || before.caught != after.caught
         || before.ignored != after.ignored
     {
-        return None;
+        return Err(UnidentifiedReason::MaskOrDispositionsChanged);
     }
     let departed = (before.thread_pending & !after.thread_pending)
         | (before.shared_pending & !after.shared_pending);
+    if departed != 0 && departed & kernel_sigset_bit(held.number()) == 0 {
+        return Err(UnidentifiedReason::ProcDisagreesWithBackend);
+    }
     if departed & !kernel_sigset_bit(held.number()) != 0
         || (before.thread_pending & !after.thread_pending)
             & (before.shared_pending & !after.shared_pending)
             != 0
     {
-        return None;
+        return Err(UnidentifiedReason::SecondSignalDeparted);
     }
-    match proc {
-        Some((signal, _)) if signal != held.number() => None,
-        _ => Some(IdentifiedStop {
-            signal: held.number(),
-            queue: proc.map(|(_, queue)| queue),
-            backend_own: held.backend_own(),
-        }),
-    }
+    // Any signal `proc` names here is the held one: it left its queue, and only
+    // the held number did.
+    Ok(IdentifiedStop {
+        signal: held.number(),
+        queue: proc.map(|(_, queue)| queue),
+        backend_own: held.backend_own(),
+    })
 }
 
 /// Whether a signal stop between the kernel states `before` and `after` took
@@ -15302,6 +15400,8 @@ pub(crate) mod kernel_signal_wait_failures {
                 held: None,
                 replacing: None,
                 loss: HeldSignalLoss::Restoration,
+                unidentified: Some(UnidentifiedReason::BackendUnknown),
+                stop_unidentified: Some(UnidentifiedReason::BackendUnknown),
             }
         );
         let kernel = kernel.lock().unwrap();
@@ -15901,6 +16001,8 @@ pub(crate) mod kernel_signal_wait_failures {
                 held: Some(libc::SIGCHLD),
                 replacing: Some(libc::SIGWINCH),
                 loss: HeldSignalLoss::Replaced,
+                unidentified: None,
+                stop_unidentified: None,
             }
         );
         let kernel = kernel.lock().unwrap();
@@ -15960,14 +16062,25 @@ pub(crate) mod kernel_signal_wait_failures {
             assert_eq!(kernel.held_slot, Some(libc::SIGSTOP));
             assert_eq!(kernel.lost, vec![libc::SIGCHLD]);
         }
+        let refused = refusal(result);
         assert_eq!(
-            refusal(result),
+            refused,
             HeldSignalRefusal {
                 wait: None,
                 held: Some(libc::SIGCHLD),
                 replacing: None,
                 loss: HeldSignalLoss::Restoration,
+                unidentified: None,
+                stop_unidentified: Some(UnidentifiedReason::BackendUnknown),
             }
+        );
+        let message = refused.to_string();
+        assert!(
+            message.contains(
+                "a signal that could not be identified (the backend can't name its hold) \
+                 stopped the injection"
+            ),
+            "{message}"
         );
     }
 
@@ -16001,6 +16114,8 @@ pub(crate) mod kernel_signal_wait_failures {
                 held: Some(libc::SIGCHLD),
                 replacing: Some(RESERVED),
                 loss: HeldSignalLoss::Restoration,
+                unidentified: None,
+                stop_unidentified: None,
             }
         );
         let message = refused.to_string();
@@ -16025,12 +16140,16 @@ pub(crate) mod kernel_signal_wait_failures {
             held: Some(libc::SIGCHLD),
             replacing: None,
             loss: HeldSignalLoss::Restoration,
+            unidentified: None,
+            stop_unidentified: Some(UnidentifiedReason::BackendUnknown),
         };
         let replaced = HeldSignalRefusal {
             wait: None,
             held: Some(libc::SIGCHLD),
             replacing: Some(libc::SIGUSR1),
             loss: HeldSignalLoss::Replaced,
+            unidentified: None,
+            stop_unidentified: None,
         };
         let not_restored = BlockedWaitSignalError::MaskNotRestored {
             pid: Pid::from_raw(1),
@@ -16160,6 +16279,8 @@ pub(crate) mod kernel_signal_wait_failures {
                 held: Some(libc::SIGCHLD),
                 replacing: None,
                 loss: HeldSignalLoss::StopBound,
+                unidentified: None,
+                stop_unidentified: None,
             }
         );
         assert_eq!(kernel.lock().unwrap().requested.len(), 65);
@@ -16193,7 +16314,7 @@ pub(crate) mod kernel_signal_wait_failures {
             if deadline {
                 assert!(matches!(result, Ok(Ok(0))), "{result:?}");
                 assert_eq!(kernel.lock().unwrap().requested.len(), 66);
-                assert!(wait.held_unidentified);
+                assert!(wait.held_unidentified.is_some());
             } else {
                 assert_eq!(
                     refusal(result),
@@ -16202,6 +16323,8 @@ pub(crate) mod kernel_signal_wait_failures {
                         held: None,
                         replacing: None,
                         loss: HeldSignalLoss::StopBound,
+                        unidentified: Some(UnidentifiedReason::BackendUnknown),
+                        stop_unidentified: None,
                     }
                 );
                 assert_eq!(kernel.lock().unwrap().requested.len(), 65);
@@ -16212,6 +16335,29 @@ pub(crate) mod kernel_signal_wait_failures {
                 "deadline={deadline}"
             );
         }
+    }
+
+    /// A stop-bound refusal whose known held signal replaced an unidentified
+    /// one prints that earlier reason. No wait-level case reaches this state
+    /// today, because the replacement guard refuses first, so the text is
+    /// pinned directly rather than through a scripted kernel that can't
+    /// produce it.
+    #[test]
+    fn the_stop_bound_names_the_unidentified_hold_it_replaced() {
+        let error = HeldSignalRefusal {
+            wait: None,
+            held: Some(libc::SIGUSR1),
+            replacing: None,
+            loss: HeldSignalLoss::StopBound,
+            unidentified: Some(UnidentifiedReason::BackendUnknown),
+            stop_unidentified: None,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("the backend can't name its hold"),
+            "{error}"
+        );
     }
 
     /// A stop that cannot be identified while the backend holds a `SIGCHLD`
@@ -16236,6 +16382,8 @@ pub(crate) mod kernel_signal_wait_failures {
                     held: Some(libc::SIGCHLD),
                     replacing: None,
                     loss: HeldSignalLoss::UnidentifiedStop,
+                    unidentified: None,
+                    stop_unidentified: Some(UnidentifiedReason::BackendUnknown),
                 },
                 "deadline={deadline}"
             );
@@ -16266,6 +16414,8 @@ pub(crate) mod kernel_signal_wait_failures {
                     held: None,
                     replacing: None,
                     loss: HeldSignalLoss::UnidentifiedStop,
+                    unidentified: Some(UnidentifiedReason::BackendUnknown),
+                    stop_unidentified: Some(UnidentifiedReason::BackendUnknown),
                 },
                 "deadline={deadline}"
             );
@@ -16316,6 +16466,8 @@ pub(crate) mod kernel_signal_wait_failures {
                     held: None,
                     replacing: Some(libc::SIGCHLD),
                     loss: HeldSignalLoss::Replaced,
+                    unidentified: Some(UnidentifiedReason::BackendUnknown),
+                    stop_unidentified: None,
                 },
                 "deadline={deadline}"
             );
@@ -16327,11 +16479,11 @@ pub(crate) mod kernel_signal_wait_failures {
             assert!(
                 message.starts_with(
                     "unsupported: the futex wait cannot keep a held signal that could not be \
-                     identified: the pending SIGCHLD would stop the next injection and replace it"
+                     identified (the backend can't name its hold): the pending SIGCHLD would stop the next injection and replace it"
                 ),
                 "deadline={deadline}: {message}"
             );
-            assert!(wait.held_unidentified, "deadline={deadline}");
+            assert!(wait.held_unidentified.is_some(), "deadline={deadline}");
             let kernel = kernel.lock().unwrap();
             assert_eq!(
                 kernel.requested.len(),
@@ -16377,7 +16529,7 @@ pub(crate) mod kernel_signal_wait_failures {
         let result = inject_mask_absorbing(&mut wait, &mut guest, guest_mask()).await;
 
         assert!(matches!(result, Ok(Ok(0))), "{result:?}");
-        assert!(!wait.held_unidentified);
+        assert!(wait.held_unidentified.is_none());
         assert_eq!(
             wait.held.map(|held| (held.signal, held.queue, held.kind)),
             Some((libc::SIGWINCH, None, HeldKind::Precious)),
@@ -16388,6 +16540,69 @@ pub(crate) mod kernel_signal_wait_failures {
             vec![reverie::PERF_EVENT_SIGNAL as i32]
         );
         assert_eq!(kernel.lock().unwrap().held_slot, Some(libc::SIGWINCH));
+    }
+
+    /// Two stops that can't be identified, for different reasons. The refusal
+    /// names each one's own, so neither can stand in for the other.
+    #[tokio::test]
+    async fn two_unidentified_stops_each_keep_their_own_reason() {
+        let (mut guest, kernel) = unidentified_stops_guest(1);
+        let _proc = scripted_proc(&kernel);
+        let mut wait =
+            KernelSignalWait::new(&guest, 0, true, Errno::ERESTARTNOHAND).with_deadline(true);
+        let first = inject_mask_absorbing(&mut wait, &mut guest, guest_mask()).await;
+        assert!(matches!(first, Ok(Ok(0))), "{first:?}");
+        {
+            let mut kernel = kernel.lock().unwrap();
+            kernel.reports_held = true;
+            kernel.outcomes = VecDeque::from([MaskOutcome::StoppedBefore]);
+        }
+
+        let result = inject_mask_absorbing(&mut wait, &mut guest, guest_mask()).await;
+
+        let error = refusal(result);
+        assert_eq!(
+            (error.unidentified, error.stop_unidentified),
+            (
+                Some(UnidentifiedReason::BackendUnknown),
+                Some(UnidentifiedReason::BackendHoldsNothing)
+            )
+        );
+        assert!(
+            error.to_string().contains(
+                "(the backend can't name its hold): a signal stop that cannot be identified \
+                 (the backend reports no hold)"
+            ),
+            "{error}"
+        );
+    }
+
+    /// A tracking backend, as ptrace is, still holds the `SIGCHLD` of an earlier
+    /// stop, unchanged, after a stop it took no signal for. The refusal that
+    /// follows names that arm in the text a human reads.
+    #[tokio::test]
+    async fn a_tracking_backend_whose_hold_did_not_change_names_it_in_the_refusal() {
+        let (mut guest, kernel) = stopping_guest(kernel_sigset_bit(libc::SIGCHLD), 0);
+        {
+            let mut kernel = kernel.lock().unwrap();
+            kernel.reports_held = true;
+            kernel.outcomes = VecDeque::from([MaskOutcome::StoppedBefore]);
+        }
+        let _proc = scripted_proc(&kernel);
+        let mut wait =
+            KernelSignalWait::new(&guest, 0, false, Errno::ERESTARTSYS).with_deadline(true);
+        let result = inject_mask_absorbing(&mut wait, &mut guest, guest_mask()).await;
+        let error = refusal(result);
+        assert_eq!(
+            error.stop_unidentified,
+            Some(UnidentifiedReason::GenerationUnchanged)
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("the backend's hold didn't change"),
+            "{error}"
+        );
     }
 
     /// A backend-named late stop over a precious hold refuses in the probe
@@ -16451,7 +16666,7 @@ pub(crate) mod kernel_signal_wait_failures {
         wait.hold_until_return(kernel_sigset_bit(libc::SIGWINCH));
         let result = inject_mask_absorbing(&mut wait, &mut guest, guest_mask()).await;
         assert!(matches!(result, Ok(Ok(0))), "{result:?}");
-        assert!(!wait.held_unidentified);
+        assert!(wait.held_unidentified.is_none());
         assert_eq!(kernel.lock().unwrap().held_slot, Some(libc::SIGWINCH));
     }
 
@@ -16510,8 +16725,7 @@ pub(crate) mod kernel_signal_wait_failures {
                 &state(0, 0, 0),
                 reverie::InjectionHeldSignal::None,
                 held(libc::SIGCHLD, 1)
-            )
-            .is_none()
+            ) == Err(UnidentifiedReason::ProcDisagreesWithBackend)
         );
         // A second signal left a queue beside the held one.
         assert!(
@@ -16520,8 +16734,7 @@ pub(crate) mod kernel_signal_wait_failures {
                 &state(0, 0, 0),
                 reverie::InjectionHeldSignal::None,
                 held(libc::SIGWINCH, 1)
-            )
-            .is_none()
+            ) == Err(UnidentifiedReason::SecondSignalDeparted)
         );
         // The mask changed around the stop.
         assert!(
@@ -16530,8 +16743,7 @@ pub(crate) mod kernel_signal_wait_failures {
                 &state(0, 0, winch),
                 reverie::InjectionHeldSignal::None,
                 held(libc::SIGWINCH, 1)
-            )
-            .is_none()
+            ) == Err(UnidentifiedReason::MaskOrDispositionsChanged)
         );
         // A tracking backend whose hold didn't change took no signal.
         assert!(
@@ -16540,8 +16752,42 @@ pub(crate) mod kernel_signal_wait_failures {
                 &state(0, 0, 0),
                 held(libc::SIGWINCH, 1),
                 held(libc::SIGWINCH, 1)
-            )
-            .is_none()
+            ) == Err(UnidentifiedReason::GenerationUnchanged)
+        );
+        // A hold that was there before the injection and isn't after it.
+        assert!(
+            identified_stop(
+                &state(0, 0, 0),
+                &state(0, 0, 0),
+                held(libc::SIGWINCH, 1),
+                reverie::InjectionHeldSignal::None
+            ) == Err(UnidentifiedReason::HoldVanished)
+        );
+        // A changed mask is named before a disagreement.
+        assert!(
+            identified_stop(
+                &state(chld, 0, 0),
+                &state(0, 0, winch),
+                reverie::InjectionHeldSignal::None,
+                held(libc::SIGWINCH, 1)
+            ) == Err(UnidentifiedReason::MaskOrDispositionsChanged)
+        );
+        // A backend that holds nothing, and one that can't name its hold.
+        assert!(
+            identified_stop(
+                &state(winch, 0, 0),
+                &state(0, 0, 0),
+                reverie::InjectionHeldSignal::None,
+                reverie::InjectionHeldSignal::None
+            ) == Err(UnidentifiedReason::BackendHoldsNothing)
+        );
+        assert!(
+            identified_stop(
+                &state(0, 0, 0),
+                &state(0, 0, 0),
+                reverie::InjectionHeldSignal::Unknown,
+                reverie::InjectionHeldSignal::Unknown
+            ) == Err(UnidentifiedReason::BackendUnknown)
         );
         // Agreement supplies the queue.
         let stop = identified_stop(
@@ -16986,6 +17232,8 @@ pub(crate) mod kernel_signal_wait_failures {
                 held: Some(libc::SIGCHLD),
                 replacing: Some(libc::SIGWINCH),
                 loss: HeldSignalLoss::Replaced,
+                unidentified: None,
+                stop_unidentified: None,
             }
         );
         let kernel = kernel.lock().unwrap();
@@ -17090,6 +17338,8 @@ pub(crate) mod kernel_signal_wait_failures {
                 held: None,
                 replacing: Some(libc::SIGCHLD),
                 loss: HeldSignalLoss::Consumed,
+                unidentified: None,
+                stop_unidentified: None,
             }
         );
         assert_eq!(kernel.lock().unwrap().taken, vec![libc::SIGCHLD]);
@@ -17135,6 +17385,8 @@ pub(crate) mod kernel_signal_wait_failures {
                 held: Some(libc::SIGCHLD),
                 replacing: Some(libc::SIGWINCH),
                 loss: HeldSignalLoss::Replaced,
+                unidentified: None,
+                stop_unidentified: None,
             })))
         };
         let (mut guest, _kernel) = WaitGuest::live(guest_mask());
@@ -17173,6 +17425,8 @@ pub(crate) mod kernel_signal_wait_failures {
             held: Some(libc::SIGCHLD),
             replacing: Some(libc::SIGWINCH),
             loss: HeldSignalLoss::Replaced,
+            unidentified: None,
+            stop_unidentified: None,
         }
         .to_string();
         for part in [
