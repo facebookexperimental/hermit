@@ -663,6 +663,135 @@ pub const CHAOS_CONTENTION_2026_12_23_TIMEOUT_CALIBRATIONS: [TimeoutCalibration;
         configured_wall_seconds: 368,
     }];
 
+/// The seven KVM chaos cells, measured alone before anyone selected them.
+/// The catalogue called chaos unsupported by KVM long after the backend grew
+/// Detcore's scheduler and a real preemption timer, so a census probed each
+/// disabled cell three times at a 4x CPU multiplier, first attempt only,
+/// beside one ptrace control per cell. Measured 2026-12-26 on the host named
+/// in `docs/TESTING_ENVIRONMENTS.md` ("Named measurement hosts"), optimized
+/// Buck bundle, through `test-harness run --probe-disabled --no-retry`:
+/// every repeat passed, and each cell's class histogram and every seed's
+/// status and stdout matched its ptrace control exactly. Alone cost was
+/// 10.3-13.3 CPU s, in ptrace's range, because a chaos cell is 64 Hermit
+/// startups over a tiny guest either way. One lock-granularity repeat took
+/// 110.0 wall seconds at 10.392 CPU s under neighbor load, its schedule
+/// unchanged; that spike is why its required wall is 330.
+///
+/// One number for seven cells, and the same number ptrace carries, though
+/// the first arm argued for less. Sixteen KVM copies of order-violation
+/// alone on a quiet host read a median of 19.065 CPU s and a maximum of
+/// 19.319, but that batch wasn't the sweep regime: `cell.sh` puts its KVM
+/// pool inside a 32-wide tracing pool, and the cargo route has no KVM slot
+/// at all. The mixed batch that followed ran exactly 16 copies of
+/// fp-reduction, the dearest cell alone, on KVM beside 16 ptrace chaos
+/// neighbors, uncensored at a 4x multiplier on a busier host. Every copy
+/// passed, and the charges came out equal across backends, 37.251-38.674
+/// CPU s on KVM against the neighbors' 37.589-38.754, roughly double the
+/// quiet arm. One batch can't separate pool width from neighbor load, and
+/// this chain doesn't pretend to; a sweep day looks like that batch rather
+/// than the quiet one either way.
+///
+/// Forty-six is a stated departure, about 1.19x the observed worst case for
+/// both backends. The ordinary factor would give ceil(1.5 x 38.674) = 59,
+/// just under the 60 ceiling above and too loose to work as an inner cap,
+/// which is the shape ptrace's chain already departed from. Wall stays 368
+/// because lock-granularity's required wall is 330 from the spike above.
+/// Ten fresh first attempts per cell passed alone at charges of 13.103 or
+/// less, and the seven cells then passed as local Buck tests. The p90 fields
+/// are the nearest rank over three alone repeats, which is the maximum.
+/// Falsifier, observable under the cap: exactly 16 copies of
+/// `c-programs/fp-reduction-nondeterminism` on KVM beside 16 ptrace chaos
+/// neighbors completing above 38.674 CPU s by more than neighbor noise, or
+/// a KVM chaos cell stopped at the bound in a sweep, means real
+/// per-invocation growth or a missing concurrency bound to chase, and no
+/// budget is raised again first.
+pub const KVM_CHAOS_2026_12_26_TIMEOUT_CALIBRATIONS: [TimeoutCalibration; 7] = [
+    TimeoutCalibration {
+        test: "c-programs/fp-reduction-nondeterminism",
+        mode: "chaos",
+        backend: "kvm",
+        samples: 3,
+        p90_cpu_usec: 13259010,
+        p90_wall_millis: 25139,
+        required_cpu_seconds: 20,
+        required_wall_seconds: 101,
+        configured_cpu_seconds: 46,
+        configured_wall_seconds: 368,
+    },
+    TimeoutCalibration {
+        test: "c-programs/ipc-determinism",
+        mode: "chaos",
+        backend: "kvm",
+        samples: 3,
+        p90_cpu_usec: 13006088,
+        p90_wall_millis: 32536,
+        required_cpu_seconds: 20,
+        required_wall_seconds: 98,
+        configured_cpu_seconds: 46,
+        configured_wall_seconds: 368,
+    },
+    TimeoutCalibration {
+        test: "c-programs/thread-sync-determinism",
+        mode: "chaos",
+        backend: "kvm",
+        samples: 3,
+        p90_cpu_usec: 12235031,
+        p90_wall_millis: 27426,
+        required_cpu_seconds: 19,
+        required_wall_seconds: 110,
+        configured_cpu_seconds: 46,
+        configured_wall_seconds: 368,
+    },
+    TimeoutCalibration {
+        test: "chaos-c/lock-granularity",
+        mode: "chaos",
+        backend: "kvm",
+        samples: 3,
+        p90_cpu_usec: 10594284,
+        p90_wall_millis: 110000,
+        required_cpu_seconds: 16,
+        required_wall_seconds: 330,
+        configured_cpu_seconds: 46,
+        configured_wall_seconds: 368,
+    },
+    TimeoutCalibration {
+        test: "determinism-stress-c/thread-contention",
+        mode: "chaos",
+        backend: "kvm",
+        samples: 3,
+        p90_cpu_usec: 12835917,
+        p90_wall_millis: 41172,
+        required_cpu_seconds: 20,
+        required_wall_seconds: 124,
+        configured_cpu_seconds: 46,
+        configured_wall_seconds: 368,
+    },
+    TimeoutCalibration {
+        test: "determinism-stress/order-violation",
+        mode: "chaos",
+        backend: "kvm",
+        samples: 3,
+        p90_cpu_usec: 12061377,
+        p90_wall_millis: 26591,
+        required_cpu_seconds: 19,
+        required_wall_seconds: 107,
+        configured_cpu_seconds: 46,
+        configured_wall_seconds: 368,
+    },
+    TimeoutCalibration {
+        test: "determinism-stress/thread-interleaving",
+        mode: "chaos",
+        backend: "kvm",
+        samples: 3,
+        p90_cpu_usec: 11048399,
+        p90_wall_millis: 24001,
+        required_cpu_seconds: 17,
+        required_wall_seconds: 97,
+        configured_cpu_seconds: 46,
+        configured_wall_seconds: 368,
+    },
+];
+
 /// The DBT verify cell of the Python random example, from its 249 passing
 /// result rows in coordinator-launched full validations of 2026-10-11 to
 /// 2026-10-25 (row-level `cpu_usage_usec` and `duration_ms`), after the
@@ -2502,6 +2631,7 @@ pub fn check_retained_p90_calibrations() -> usize {
         .chain(&LITEINST_2026_09_16_TIMEOUT_CALIBRATIONS)
         .chain(&LITEINST_2026_09_17_TIMEOUT_CALIBRATIONS)
         .chain(&CHAOS_2026_12_23_TIMEOUT_CALIBRATIONS)
+        .chain(&KVM_CHAOS_2026_12_26_TIMEOUT_CALIBRATIONS)
         .copied()
     {
         check_timeout_calibration(calibration);

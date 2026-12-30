@@ -99,6 +99,7 @@ use crate::timeouts::FLIP_2026_10_30_TIMEOUT_CALIBRATIONS;
 use crate::timeouts::KVM_2026_11_08_TIMEOUT_CALIBRATIONS;
 use crate::timeouts::KVM_2026_11_26_TIMEOUT_CALIBRATIONS;
 use crate::timeouts::KVM_2026_11_27_TIMEOUT_CALIBRATIONS;
+use crate::timeouts::KVM_CHAOS_2026_12_26_TIMEOUT_CALIBRATIONS;
 use crate::timeouts::KVM_RATCHET_TIMEOUT_CALIBRATIONS;
 use crate::timeouts::LITEINST_2026_09_16_TIMEOUT_CALIBRATIONS;
 use crate::timeouts::LITEINST_2026_09_17_TIMEOUT_CALIBRATIONS;
@@ -13551,6 +13552,7 @@ pub fn check_shipped_plan_matches_the_frozen_timeout_calibration_partition(
         .chain(&KVM_2026_11_27_TIMEOUT_CALIBRATIONS)
         .chain(&CHAOS_2026_12_23_TIMEOUT_CALIBRATIONS)
         .chain(&CHAOS_CONTENTION_2026_12_23_TIMEOUT_CALIBRATIONS)
+        .chain(&KVM_CHAOS_2026_12_26_TIMEOUT_CALIBRATIONS)
         .map(|calibration| {
             (
                 (calibration.test, calibration.mode, calibration.backend),

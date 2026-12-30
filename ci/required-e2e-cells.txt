@@ -301,6 +301,7 @@ c-programs/fork-exec-pipeline replay ptrace
 c-programs/fork-exec-pipeline verify dbt
 c-programs/fork-exec-pipeline verify kvm
 c-programs/fork-exec-pipeline verify ptrace
+c-programs/fp-reduction-nondeterminism chaos kvm
 c-programs/fp-reduction-nondeterminism chaos ptrace
 c-programs/fp-reduction-nondeterminism replay ptrace
 c-programs/fp-reduction-nondeterminism verify dbt
@@ -485,6 +486,7 @@ c-programs/ioctl-siocethtool verify in-guest-trap
 c-programs/ioctl-siocethtool verify kvm
 c-programs/ioctl-siocethtool verify liteinst
 c-programs/ioctl-siocethtool verify ptrace
+c-programs/ipc-determinism chaos kvm
 c-programs/ipc-determinism chaos ptrace
 c-programs/ipc-determinism replay ptrace
 c-programs/ipc-determinism verify kvm
@@ -1543,6 +1545,7 @@ c-programs/thread-self-procfs-handoff replay ptrace
 c-programs/thread-self-procfs-handoff verify dbt
 c-programs/thread-self-procfs-handoff verify kvm
 c-programs/thread-self-procfs-handoff verify ptrace
+c-programs/thread-sync-determinism chaos kvm
 c-programs/thread-sync-determinism chaos ptrace
 c-programs/thread-sync-determinism replay ptrace
 c-programs/thread-sync-determinism verify kvm
@@ -1637,6 +1640,7 @@ c-programs/wait-on-child verify ptrace
 c-programs/writev-determinism replay ptrace
 c-programs/writev-determinism verify kvm
 c-programs/writev-determinism verify ptrace
+chaos-c/lock-granularity chaos kvm
 chaos-c/lock-granularity chaos ptrace
 chaos-c/lock-granularity replay ptrace
 chaos-c/lock-granularity verify dbt
@@ -2690,6 +2694,7 @@ determinism-stress-c/signal-order replay ptrace
 determinism-stress-c/signal-order verify dbt
 determinism-stress-c/signal-order verify kvm
 determinism-stress-c/signal-order verify ptrace
+determinism-stress-c/thread-contention chaos kvm
 determinism-stress-c/thread-contention chaos ptrace
 determinism-stress-c/thread-contention replay ptrace
 determinism-stress-c/thread-contention verify kvm
@@ -2702,6 +2707,7 @@ determinism-stress/example-race replay ptrace
 determinism-stress/example-race verify dbt
 determinism-stress/example-race verify kvm
 determinism-stress/example-race verify ptrace
+determinism-stress/order-violation chaos kvm
 determinism-stress/order-violation chaos ptrace
 determinism-stress/order-violation replay ptrace
 determinism-stress/order-violation verify dbt
@@ -2715,6 +2721,7 @@ determinism-stress/thread-contention replay ptrace
 determinism-stress/thread-contention verify dbt
 determinism-stress/thread-contention verify kvm
 determinism-stress/thread-contention verify ptrace
+determinism-stress/thread-interleaving chaos kvm
 determinism-stress/thread-interleaving chaos ptrace
 determinism-stress/thread-interleaving replay ptrace
 determinism-stress/thread-interleaving verify dbt

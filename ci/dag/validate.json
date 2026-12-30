@@ -2988,6 +2988,13 @@
           "category": "c-programs",
           "test": "c-programs/fp-reduction-nondeterminism",
           "mode": "chaos",
+          "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/fp-reduction-nondeterminism",
+          "mode": "chaos",
           "backend": "ptrace"
         },
         {
@@ -4025,6 +4032,13 @@
           "test": "c-programs/ioctl-siocethtool",
           "mode": "verify",
           "backend": "ptrace"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/ipc-determinism",
+          "mode": "chaos",
+          "backend": "kvm"
         },
         {
           "lane": "portable",
@@ -10212,6 +10226,13 @@
           "category": "c-programs",
           "test": "c-programs/thread-sync-determinism",
           "mode": "chaos",
+          "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/thread-sync-determinism",
+          "mode": "chaos",
           "backend": "ptrace"
         },
         {
@@ -10808,6 +10829,13 @@
         "category": "chaos-c"
       },
       "result_manifests": [
+        {
+          "lane": "portable",
+          "category": "chaos-c",
+          "test": "chaos-c/lock-granularity",
+          "mode": "chaos",
+          "backend": "kvm"
+        },
         {
           "lane": "portable",
           "category": "chaos-c",
@@ -23068,6 +23096,13 @@
           "category": "determinism-stress-c",
           "test": "determinism-stress-c/thread-contention",
           "mode": "chaos",
+          "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "determinism-stress-c",
+          "test": "determinism-stress-c/thread-contention",
+          "mode": "chaos",
           "backend": "ptrace"
         },
         {
@@ -23193,6 +23228,13 @@
           "category": "determinism-stress",
           "test": "determinism-stress/order-violation",
           "mode": "chaos",
+          "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "determinism-stress",
+          "test": "determinism-stress/order-violation",
+          "mode": "chaos",
           "backend": "ptrace"
         },
         {
@@ -23257,6 +23299,13 @@
           "test": "determinism-stress/thread-contention",
           "mode": "verify",
           "backend": "ptrace"
+        },
+        {
+          "lane": "portable",
+          "category": "determinism-stress",
+          "test": "determinism-stress/thread-interleaving",
+          "mode": "chaos",
+          "backend": "kvm"
         },
         {
           "lane": "portable",
@@ -47336,6 +47385,13 @@
           "category": "c-programs",
           "test": "c-programs/fp-reduction-nondeterminism",
           "mode": "chaos",
+          "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/fp-reduction-nondeterminism",
+          "mode": "chaos",
           "backend": "ptrace"
         },
         {
@@ -48373,6 +48429,13 @@
           "test": "c-programs/ioctl-siocethtool",
           "mode": "verify",
           "backend": "ptrace"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/ipc-determinism",
+          "mode": "chaos",
+          "backend": "kvm"
         },
         {
           "lane": "portable",
@@ -54560,6 +54623,13 @@
           "category": "c-programs",
           "test": "c-programs/thread-sync-determinism",
           "mode": "chaos",
+          "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/thread-sync-determinism",
+          "mode": "chaos",
           "backend": "ptrace"
         },
         {
@@ -55148,6 +55218,13 @@
         "category": "chaos-c"
       },
       "result_manifests": [
+        {
+          "lane": "portable",
+          "category": "chaos-c",
+          "test": "chaos-c/lock-granularity",
+          "mode": "chaos",
+          "backend": "kvm"
+        },
         {
           "lane": "portable",
           "category": "chaos-c",
@@ -61179,6 +61256,13 @@
           "category": "determinism-stress-c",
           "test": "determinism-stress-c/thread-contention",
           "mode": "chaos",
+          "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "determinism-stress-c",
+          "test": "determinism-stress-c/thread-contention",
+          "mode": "chaos",
           "backend": "ptrace"
         },
         {
@@ -61296,6 +61380,13 @@
           "category": "determinism-stress",
           "test": "determinism-stress/order-violation",
           "mode": "chaos",
+          "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "determinism-stress",
+          "test": "determinism-stress/order-violation",
+          "mode": "chaos",
           "backend": "ptrace"
         },
         {
@@ -61360,6 +61451,13 @@
           "test": "determinism-stress/thread-contention",
           "mode": "verify",
           "backend": "ptrace"
+        },
+        {
+          "lane": "portable",
+          "category": "determinism-stress",
+          "test": "determinism-stress/thread-interleaving",
+          "mode": "chaos",
+          "backend": "kvm"
         },
         {
           "lane": "portable",
