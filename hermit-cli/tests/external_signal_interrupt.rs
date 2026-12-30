@@ -7659,8 +7659,17 @@ enum PollState {
     InPoll,
     /// Running, or stopped outside a system call: no answer yet.
     Undecided,
-    /// In another system call, or gone: past its poll, or not yet in it.
+    /// In another system call: past its poll, or not yet in it.
     Elsewhere(String),
+    /// Its syscall file couldn't be read. Usually the guest is gone, but a
+    /// transient error on a live guest reads the same way, so a confirmation
+    /// read keeps trying rather than ending the rendezvous on one failure.
+    Unreadable(String),
+    /// In the signal-mask call Detcore injects around the poll's own probes.
+    /// That call is part of the wait rather than a place past it, which is
+    /// what a loaded host showed when a confirmation read landed there and
+    /// failed a cell whose event had come inside the poll.
+    InjectedMask,
 }
 
 /// How far an inherited-terminal cell's event has come.
@@ -7690,8 +7699,18 @@ const GUEST_POLL_CALLS: &[libc::c_long] = &[libc::SYS_ppoll];
 fn guest_poll_state(pid: libc::pid_t) -> PollState {
     let line = match fs::read_to_string(format!("/proc/{pid}/syscall")) {
         Ok(line) => line,
-        Err(error) => return PollState::Elsewhere(format!("gone ({error})")),
+        Err(error) => return PollState::Unreadable(format!("gone ({error})")),
     };
+    parse_poll_state(&line)
+}
+
+/// Where a guest is, from one `/proc/<pid>/syscall` line. Only a poll of
+/// exactly one descriptor at a real array counts, because that's the
+/// inherited terminal the guest keeps open. A poll of nothing also appears
+/// in this file with the full timeout, and accepting it once cost weeks:
+/// Hermit jumps virtual time to such a wait's deadline, so it proves no
+/// rendezvous at all.
+fn parse_poll_state(line: &str) -> PollState {
     let mut fields = line.split_whitespace();
     let number = match fields.next() {
         None | Some("running") | Some("-1") => return PollState::Undecided,
@@ -7711,20 +7730,27 @@ fn guest_poll_state(pid: libc::pid_t) -> PollState {
         {
             PollState::InPoll
         }
+        Ok(call) if call == libc::SYS_rt_sigprocmask => PollState::InjectedMask,
         _ => PollState::Elsewhere(format!("in system call {}", line.trim())),
     }
 }
 
-/// Where guest `pid` is, read now and again until it answers (`InPoll` or
-/// `Elsewhere`); `Undecided` only if `deadline`, the cell's watchdog, passes
-/// first. While the guest waits in its poll it is only briefly running or
-/// stopped outside the call, so an answer comes at once.
+/// Where guest `pid` is, read now and again until it answers. The read
+/// continues through states that aren't an answer: running, an unreadable
+/// syscall file, and the signal-mask call Detcore injects around the poll's
+/// probes. It ends only on the same one-descriptor poll, on a later state
+/// that puts the guest past that poll, or when `deadline`, the cell's
+/// watchdog, passes first.
 fn guest_poll_answer(pid: libc::pid_t, deadline: Instant) -> PollState {
     loop {
         let state = guest_poll_state(pid);
-        if state != PollState::Undecided || Instant::now() >= deadline {
+        let retry = matches!(state, PollState::Undecided | PollState::InjectedMask)
+            || (matches!(state, PollState::Unreadable(_))
+                && std::path::Path::new(&format!("/proc/{pid}")).exists());
+        if !retry || Instant::now() >= deadline {
             return state;
         }
+        thread::yield_now();
     }
 }
 
@@ -7982,7 +8008,9 @@ fn run_inherited_terminal_cell_attempt(
                 {
                     match guest_poll_answer(pid, cell_deadline) {
                         PollState::InPoll => send = TerminalSend::Confirmed,
-                        PollState::Undecided => {}
+                        PollState::Undecided
+                        | PollState::Unreadable(_)
+                        | PollState::InjectedMask => {}
                         PollState::Elsewhere(seen) => {
                             failure = Some(format!(
                                 "cell {cell}: {event:?} caused while guest {pid} was in its \
@@ -8383,4 +8411,33 @@ fn ptrace_polling_futex_wait_delivers_both_of_two_external_signals() {
 #[test]
 fn ptrace_polling_futex_wait_delivers_both_of_two_external_signals_in_later_trials() {
     assert_two_external_signals_are_both_delivered("ptrace", SECOND_HALF_OF_EXTERNAL_TRIALS);
+}
+
+/// The one-descriptor check and the confirmation states, pinned directly.
+/// The null-array line below is copied from a busy watcher that caught the old
+/// guest, and it must never count as the terminal poll again.
+#[test]
+fn only_a_poll_of_one_descriptor_counts_as_the_terminal_poll() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert_eq!(
+            parse_poll_state("7 0x7ffc12340000 0x1 0x2710 0x0 0x0 0x0 0x0 0x0\n"),
+            PollState::InPoll
+        );
+        for line in [
+            "7 0x0 0x0 0x2710 0x0 0x0 0x0 0x0 0x0\n",
+            "7 0x7ffc12340000 0x2 0x2710 0x0 0x0 0x0 0x0 0x0\n",
+            "7 0x0 0x1 0x2710 0x0 0x0 0x0 0x0 0x0\n",
+        ] {
+            assert!(
+                matches!(parse_poll_state(line), PollState::Elsewhere(_)),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            parse_poll_state("14 0x2 0x7ffc12340000 0x0 0x8 0x0 0x0 0x0 0x0\n"),
+            PollState::InjectedMask
+        );
+    }
+    assert_eq!(parse_poll_state("running\n"), PollState::Undecided);
 }
