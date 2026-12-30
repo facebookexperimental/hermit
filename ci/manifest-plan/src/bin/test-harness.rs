@@ -4466,7 +4466,7 @@ fn run(root: &Path, manifests: &ManifestSet, args: &Args) -> ExitCode {
                     result.attempt, MAX_ATTEMPTS_PER_CELL
                 ),
                 (true, Some(RetryCause::LoaderV2)) => format!(
-                    " [V2-RETRY: attempt {} of at most {} was refused by the guest loader on the x86-64-v2 CPU, which is a host-userspace property, not a product failure; retrying this cell once inside the v2 rootfs]",
+                    " [V2-RETRY: attempt {} of at most {} was refused over the host C library's x86-64 level, which is a host-userspace property, not a product failure; retrying this cell once inside the v2 rootfs]",
                     result.attempt, MAX_ATTEMPTS_PER_CELL
                 ),
                 (true, _) => format!(
@@ -4479,7 +4479,7 @@ fn run(root: &Path, manifests: &ManifestSet, args: &Args) -> ExitCode {
                     if v2_oci_dir.is_none() && imported.is_none() =>
                 {
                     format!(
-                        " [V2-RETRY NOT RUN: attempt {} was refused by the guest loader on the x86-64-v2 CPU, but this run was given no v2 rootfs ({V2_OCI_DIR_ENV}), so it gets no retry inside one]",
+                        " [V2-RETRY NOT RUN: attempt {} was refused over the host C library's x86-64 level, but this run was given no v2 rootfs ({V2_OCI_DIR_ENV}), so it gets no retry inside one]",
                         result.attempt
                     )
                 }
@@ -13648,6 +13648,87 @@ sys.exit(1 if failed else 0)
         }
     }
 
+    /// On el10 auto chooses x86-64-v3 from the host libc and KVM refuses
+    /// v3 before any loader runs, for verify and chaos cells alike. Both
+    /// earn the v2 retry from the pre-run refusal beside that line; the same rows inside a bucket image, or under --no-retry,
+    /// earn nothing. The chaos cell clones ptrace's and names kvm, since
+    /// this base doesn't select KVM chaos yet.
+    #[test]
+    fn an_auto_v3_libc_refusal_earns_the_v2_retry_on_kvm() {
+        use sha2::Digest;
+        let manifests = ManifestSet::load(&super::root(None)).unwrap();
+        let cell = |test: &str, mode: &str, backend: &str| {
+            manifests
+                .select(&hermit_manifest_plan::runner::Selection {
+                    test: Some(test.into()),
+                    mode: Some(mode.into()),
+                    backend: Some(backend.into()),
+                    population: Some(hermit_manifest_plan::runner::Population::Required),
+                    ..hermit_manifest_plan::runner::Selection::default()
+                })
+                .unwrap()
+                .remove(0)
+        };
+        let verify_cell = cell("c-programs/ipc-determinism", "verify", "kvm");
+        let mut chaos_cell = cell("c-programs/thread-sync-determinism", "chaos", "ptrace");
+        chaos_cell.id.backend = Some("kvm".into());
+        let line = "Error: --cpu-profile x86-64-v3 refused: --backend=kvm: the KVM backend \
+                    switches XCR0 between the guest's and the host's on every VM exit, a \
+                    transition the startup qualification does not cover; auto chose \
+                    x86-64-v3 because the C library at /lib64/libc.so.6 declares that it \
+                    needs x86-64-v3 or above; pass --cpu-profile=x86-64-v2 if the guest \
+                    really runs at x86-64-v2";
+        let row = |cell: &SelectedCell| -> CellResult {
+            let mut report =
+                hermit_manifest_plan::canonical_verdict::VerificationReport::no_result();
+            report.no_result_reason =
+                Some(hermit_manifest_plan::canonical_verdict::NoResultReason::NotRun);
+            let report = serde_json::to_string(&report).unwrap();
+            let digest = hex::encode(sha2::Sha256::digest(report.as_bytes()));
+            let attempt = serde_json::json!({"index": "1", "outcome": "ERROR",
+                "error_kind": "incomplete-verification-evidence", "status": 122, "signal": null,
+                "timed_out": false, "duration_ms": 1, "argv": [], "guest_argv": [],
+                "env": {}, "cwd": "/repo", "shell_command": "", "stdout": "",
+                "stderr": format!("HERMIT_POLICY_REFUSAL class=policy-refusal\n{line}\n"),
+                "reason": "verification recorded no comparison at all (verdict=no_result), so there is no canonical INFO evidence to admit", "verification_report": report,
+                "verification_report_sha256": digest});
+            let mut row = serde_json::json!({
+                "schema": 4, "run_id": "fixture", "hermit_sha": "sha", "source_tree_dirty": false,
+                "test": cell.id.test, "category": cell.category, "lane": "portable",
+                "mode": cell.id.mode, "backend": "kvm",
+                "classification": "required", "outcome": "ERROR", "result": "crash-error",
+                "failure_class": "product_failure", "attempt": 1, "reason": "refused",
+                "argv": [], "guest_argv": [], "env": {}, "cwd": "/repo",
+                "shell_command": "", "artifact_dir": "/repo/a",
+            });
+            row["relaxations"] =
+                serde_json::json!(hermit_manifest_plan::runner::cell_relaxations(cell));
+            row["attempts"] = serde_json::json!([attempt]);
+            serde_json::from_value(row).unwrap()
+        };
+        for cell in [&verify_cell, &chaos_cell] {
+            assert!(cell.image.is_none());
+            let refused = row(cell);
+            assert_eq!(
+                super::attempt_retry_cause(super::Retries::Framework, cell, &refused),
+                Some(super::RetryCause::LoaderV2),
+                "{} {}",
+                cell.id.test,
+                cell.id.mode
+            );
+            assert_eq!(
+                super::attempt_retry_cause(super::Retries::Off, cell, &refused),
+                None
+            );
+            let mut imaged = cell.clone();
+            imaged.image = Some("oci-dir:/images/bucket".into());
+            assert_ne!(
+                super::attempt_retry_cause(super::Retries::Framework, &imaged, &refused),
+                Some(super::RetryCause::LoaderV2)
+            );
+        }
+    }
+
     /// The commit the interpreter-refusal fixtures name: each child runs its
     /// fixture as a Git-less source snapshot, as the skid test does.
     const REFUSAL_FIXTURE_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -14061,8 +14142,8 @@ sys.exit(1 if refused else 0)
         );
         assert!(
             run.stdout.contains(&format!(
-                "FAIL loader/refused (verify/ptrace) [V2-RETRY NOT RUN: attempt 1 was refused by \
-                 the guest loader on the x86-64-v2 CPU, but this run was given no v2 rootfs ({})",
+                "FAIL loader/refused (verify/ptrace) [V2-RETRY NOT RUN: attempt 1 was refused \
+                 over the host C library's x86-64 level, but this run was given no v2 rootfs ({})",
                 super::V2_OCI_DIR_ENV
             )),
             "{}",

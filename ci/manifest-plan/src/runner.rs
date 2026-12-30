@@ -6956,12 +6956,21 @@ fn names_parity_golden_profile(
     matches!(invocation, VerifiedInvocation::Verify)
         && backend == crate::parity::PARITY_REFERENCE_BACKEND
         && context.parity_compares(&cell.id.test)
-        && !cell_hermit_args(&cell.test.modes[&cell.id.mode], backend)
-            .iter()
-            .map(String::as_str)
-            .chain(cell.level_relaxations().into_iter().map(|(arg, _)| arg))
-            .chain(probe_relaxation(cell, backend))
-            .any(|arg| arg == NO_VIRTUALIZE_CPUID_ARG)
+        && virtualizes_cpuid(cell, backend)
+}
+
+/// Whether this run presents a CPU profile at all: no flag source, the
+/// manifest's own policy, the relaxed level or a probe, names
+/// [`NO_VIRTUALIZE_CPUID_ARG`]. The parity golden and the v2 retry both name
+/// a profile only where this holds, since naming one otherwise would make
+/// the record claim a profile its guest never saw.
+fn virtualizes_cpuid(cell: &SelectedCell, backend: &str) -> bool {
+    !cell_hermit_args(&cell.test.modes[&cell.id.mode], backend)
+        .iter()
+        .map(String::as_str)
+        .chain(cell.level_relaxations().into_iter().map(|(arg, _)| arg))
+        .chain(probe_relaxation(cell, backend))
+        .any(|arg| arg == NO_VIRTUALIZE_CPUID_ARG)
 }
 
 /// The one argv builder for verify, replay and chaos cells.
@@ -7043,6 +7052,16 @@ fn verified_invocation_argv(args: VerifiedInvocationArgs<'_>) -> Vec<String> {
     };
     if let Some(image) = cell_image {
         argv.extend(["--image".into(), image.to_owned()]);
+    }
+    if v2_image.is_some()
+        && virtualizes_cpuid(cell, backend)
+        && !argv.iter().any(|arg| arg == PARITY_GOLDEN_PROFILE_ARG)
+    {
+        // The retry chose a v2 rootfs by construction, so it names the
+        // profile rather than asking auto to read the host C library again:
+        // admission reads the host's libc even under --image, and on el10
+        // that repeats the refusal one layer down (D141263344's CI).
+        argv.push(PARITY_GOLDEN_PROFILE_ARG.into());
     }
     if v2_image.is_some() && backend == "kvm" {
         // Strict KVM binder admission inspects the host kernel through
@@ -9917,9 +9936,26 @@ fn is_loader_v3_on_v2_refusal(line: &str) -> bool {
         .is_some_and(|rest| rest.contains(LOADER_V3_ON_V2_REFUSAL_CAUSE))
 }
 
+/// Whether `line` is Hermit refusing the x86-64-v3 profile its own auto
+/// choice picked from the host C library, before any guest or loader runs.
+/// On a host whose libc needs v3 (CentOS Stream 10, the Sandcastle el10
+/// image) auto reads that declaration and chooses v3, and a backend that
+/// cannot qualify v3 then refuses the run outright, so the loader never
+/// gets to abort on v2 and none of the shapes above can appear. All three
+/// facts have to be in the line: v3 refused, auto having chosen v3 because
+/// the C library declares it needs v3 or above, and Hermit's own suggestion
+/// to pass v2. A v3 admission refused for the host alone, with no libc
+/// clause, is not this.
+fn is_auto_v3_libc_refusal(line: &str) -> bool {
+    line.starts_with("Error: --cpu-profile x86-64-v3 refused:")
+        && line.contains("auto chose x86-64-v3 because the C library at ")
+        && line.contains(" declares that it needs x86-64-v3 or above;")
+        && line.contains("pass --cpu-profile=x86-64-v2 if the guest really runs at x86-64-v2")
+}
+
 /// Whether `attempt` is a loader rejection the v2 retry exists for (issue
 /// 5476): the guest loader refused the x86-64-v2 CPU before the guest ran.
-/// Three shapes of retained verification report show it. In the first two
+/// Four shapes of retained verification report show it. In the first two
 /// the run ends with the loader's own exit 127, beside the loader's fatal
 /// ISA line ([`LOADER_V2_SIGNATURE`]) in this attempt's own captured output:
 /// - a typed `first_run_rejected` with guest exit 127, with the line in the
@@ -9947,6 +9983,16 @@ fn is_loader_v3_on_v2_refusal(line: &str) -> bool {
 ///   A chaos pair admits its second run whatever the first exited, and the
 ///   report is still run 1's refusal.
 ///
+/// The fourth happens one step earlier, before any loader runs. Where the
+/// host C library needs x86-64-v3, auto chooses v3 from its declaration and
+/// a backend that cannot qualify v3 refuses the run, so there's no exit 127
+/// and no glibc line to find:
+/// - the retained report's `not_run`, digest checked, exit 122 with no
+///   signal, with all three facts in one stderr line
+///   ([`is_auto_v3_libc_refusal`]). The v2 rootfs is the same cure, because
+///   the retry names v2 explicitly, because admission reads the host libc
+///   even under `--image` and would choose v3 inside the rootfs too.
+///
 /// Both halves come from retained typed evidence, never from the row's
 /// reason text, and from the same attempt: a guest that merely prints the
 /// line without such a report earns no retry, and such a report without the
@@ -9955,7 +10001,7 @@ pub fn loader_v2_rejection(attempt: &AttemptResult) -> bool {
     loader_rejection(attempt).is_some()
 }
 
-/// Which of the three shapes of [`loader_v2_rejection`] `attempt` shows.
+/// Which of the four shapes of [`loader_v2_rejection`] `attempt` shows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LoaderRejection {
     /// A typed `first_run_rejected` at guest exit 127, the loader's line in
@@ -9967,6 +10013,10 @@ enum LoaderRejection {
     /// Run 1's typed `policy_refusal`, Hermit's refusal of an x86-64-v3
     /// program interpreter on the x86-64-v2 CPU as a line of the stderr.
     PolicyRefusal,
+    /// A pre-run refusal: the report's `not_run` at the policy-refusal exit,
+    /// auto having chosen x86-64-v3 from the host C library and the backend
+    /// refusing v3 before any run or loader started.
+    AutoV3LibcRefusal,
 }
 
 /// The shape of `attempt`'s loader rejection, or `None` when it is none
@@ -10004,6 +10054,27 @@ fn loader_rejection(attempt: &AttemptResult) -> Option<LoaderRejection> {
         Some(LoaderRejection::RefusedPair)
     } else if run1_policy_refused && attempt.stderr.lines().any(is_loader_v3_on_v2_refusal) {
         Some(LoaderRejection::PolicyRefusal)
+    } else if matches!(
+        report.no_result_reason,
+        Some(crate::canonical_verdict::NoResultReason::NotRun)
+    ) && attempt.status == Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT)
+        && attempt.signal.is_none()
+        && attempt.verification_report_sha256.as_deref()
+            == attempt
+                .verification_report
+                .as_deref()
+                .map(|raw| hex_digest(raw.as_bytes()))
+                .as_deref()
+        && attempt.stderr.lines().any(is_auto_v3_libc_refusal)
+    {
+        // Admission refuses before any run starts, so this can't tell run
+        // 1's refusal from run 2's: the pair script leaves the same not_run
+        // stamp either way. Admission is run- and seed-independent, so the
+        // distinction would need the host to change mid-cell, and retrying
+        // the whole cell in the rootfs is right in that case too. A guest
+        // can't forge it, because a guest that printed the line and exited
+        // 122 would leave a run record, and its report wouldn't be not_run.
+        Some(LoaderRejection::AutoV3LibcRefusal)
     } else {
         None
     }
@@ -10323,6 +10394,10 @@ fn attempt_interpreter_refusal(attempt: &AttemptResult) -> Option<InterpreterRef
         LoaderRejection::FirstRunRejected | LoaderRejection::RefusedPair => {
             stderr.first().or(stdout.first())?.clone()
         }
+        // No loader ran, so there's no interpreter refusal to quote. This
+        // arm does the work: stderr carrying both lines gets past the
+        // glibc-line check above, as the both-lines case pins.
+        LoaderRejection::AutoV3LibcRefusal => return None,
     };
     Some(InterpreterRefusal {
         line: line.trim().to_owned(),
@@ -19323,6 +19398,14 @@ fi
         };
         assert!(binds_sys_module(&retry), "{retry:?}");
         assert!(!binds_sys_module(&host), "{host:?}");
+        // Only the retry names the v2 profile, once.
+        let profiles = |argv: &[String]| {
+            argv.iter()
+                .filter(|arg| *arg == PARITY_GOLDEN_PROFILE_ARG)
+                .count()
+        };
+        assert_eq!(profiles(&retry), 1, "{retry:?}");
+        assert_eq!(profiles(&host), 0, "{host:?}");
 
         let mut imaged = cell.clone();
         imaged.image = Some("oci-dir:/images/bucket".into());
@@ -19333,6 +19416,7 @@ fi
             "a bucket-image cell seals no host cache: {bucket:?}"
         );
         assert!(!binds_sys_module(&bucket), "{bucket:?}");
+        assert_eq!(profiles(&bucket), 0, "{bucket:?}");
 
         // The ptrace retry, of a verify or a chaos cell, runs in the same
         // rootfs and seals no host cache, but binds no host sysfs: only KVM's
@@ -19381,7 +19465,35 @@ fi
             assert!(!seals(&retry), "{label}: {retry:?}");
             assert!(!binds_sys_module(&retry), "{label}: {retry:?}");
             assert!(!binds_sys_module(&host), "{label}: {host:?}");
+            assert_eq!(profiles(&retry), 1, "{label}: {retry:?}");
+            assert_eq!(profiles(&host), 0, "{label}: {host:?}");
         }
+        // A parity retry already names the golden profile, so the guard
+        // keeps it at one; a retry that won't virtualize CPUID names none,
+        // since its guest never sees a profile.
+        let parity = context
+            .clone()
+            .with_parity_compared([ptrace_verify.id.test.clone()].into_iter().collect());
+        assert_eq!(profiles(&argv(&parity, &ptrace_verify)), 1);
+        assert_eq!(
+            profiles(&argv(&parity.with_v2_retry(rootfs.clone()), &ptrace_verify)),
+            1
+        );
+        let mut host_cpuid = ptrace_verify.clone();
+        host_cpuid
+            .test
+            .modes
+            .get_mut("verify")
+            .unwrap()
+            .hermit_args
+            .entry("ptrace".into())
+            .or_default()
+            .push(NO_VIRTUALIZE_CPUID_ARG.into());
+        assert_eq!(
+            profiles(&argv(&retry_context, &host_cpuid)),
+            0,
+            "a retry that presents no profile names none"
+        );
     }
 
     /// A v2 retry consults the rootfs's fixture verdict before it launches
@@ -27114,6 +27226,90 @@ backends_disabled:
         assert!(!loader_v2_rejected(&row));
         row.attempts.push(refused);
         assert!(loader_v2_rejected(&row));
+    }
+
+    /// The el10 shape, from a real attempt's retained fields: admission
+    /// refused before any run started, so the report is `not_run` at status
+    /// 122 with no signal (D141237858's verify and chaos artifacts, 66 inner
+    /// attempts, all this shape). A typed run failure beside the same line
+    /// earns nothing, because the producer can't write one here, and neither
+    /// do a bad digest, another status, a signal, or a line missing a fact.
+    #[test]
+    fn loader_v2_rejection_takes_the_auto_v3_libc_refusal() {
+        use crate::canonical_verdict::RunFailure;
+        use crate::canonical_verdict::VerificationRun;
+        let line = |libc: &str| {
+            format!(
+                "HERMIT_POLICY_REFUSAL class=policy-refusal\nError: --cpu-profile x86-64-v3 \
+                 refused: --backend=kvm: the KVM backend switches XCR0 between the guest's and \
+                 the host's on every VM exit, a transition the startup qualification does not \
+                 cover; auto chose x86-64-v3 because the C library at {libc} declares that it \
+                 needs x86-64-v3 or above; pass --cpu-profile=x86-64-v2 if the guest really \
+                 runs at x86-64-v2\n"
+            )
+        };
+        let not_run = |stderr: &str| {
+            let mut report = VerificationReport::no_result();
+            report.no_result_reason = Some(crate::canonical_verdict::NoResultReason::NotRun);
+            let raw = serde_json::to_string(&report).unwrap();
+            let mut attempt = attempt_with_sabre_evidence("unused");
+            attempt.outcome = "ERROR".into();
+            attempt.error_kind = Some("incomplete-verification-evidence".into());
+            attempt.status = Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT);
+            attempt.signal = None;
+            attempt.verification_report_sha256 = Some(hex_digest(raw.as_bytes()));
+            attempt.verification_report = Some(raw);
+            attempt.stderr = stderr.into();
+            attempt
+        };
+        assert!(loader_v2_rejection(&not_run(&line("/lib64/libc.so.6"))));
+        assert!(loader_v2_rejection(&not_run(&line("/usr/lib64/libc.so.6"))));
+        // The old fiction stays refused, so nobody re-adds an arm for a
+        // report the producer never writes here.
+        assert!(!loader_v2_rejection(&run_failed_attempt(
+            VerificationRun::Run1,
+            RunFailure::PolicyRefusal,
+            &line("/lib64/libc.so.6")
+        )));
+        for stderr in [
+            "HERMIT_POLICY_REFUSAL class=policy-refusal\nError: --cpu-profile x86-64-v3 \
+             refused: XCR0 0x802ff enables components the XINUSE probe does not cover (it \
+             covers 0x2ff)\n"
+                .to_string(),
+            line("/lib64/libc.so.6").replace(
+                "; pass --cpu-profile=x86-64-v2 if the guest really runs at x86-64-v2",
+                "",
+            ),
+            line("/lib64/libc.so.6").replace("Error: --cpu-profile", "guest: Error: --cpu-profile"),
+            line("/lib64/libc.so.6").replace("x86-64-v3 refused", "x86-64-v4 refused"),
+        ] {
+            assert!(!loader_v2_rejection(&not_run(&stderr)));
+        }
+        let mut bad_digest = not_run(&line("/lib64/libc.so.6"));
+        bad_digest.verification_report_sha256 = Some("0".repeat(64));
+        assert!(!loader_v2_rejection(&bad_digest));
+        let mut wrong_status = not_run(&line("/lib64/libc.so.6"));
+        wrong_status.status = Some(125);
+        assert!(!loader_v2_rejection(&wrong_status));
+        let mut signalled = not_run(&line("/lib64/libc.so.6"));
+        signalled.signal = Some(9);
+        assert!(!loader_v2_rejection(&signalled));
+        let mut in_stdout = not_run("");
+        in_stdout.stdout = line("/lib64/libc.so.6");
+        assert!(!loader_v2_rejection(&in_stdout));
+        let mut chaos = refused_row(1, vec![not_run(&line("/lib64/libc.so.6"))]);
+        chaos.mode = "chaos".into();
+        assert!(loader_v2_rejected(&chaos));
+        let matched = compared_runs_attempt(Verdict::Matched, 0, 0, &line("/lib64/libc.so.6"));
+        assert!(!loader_v2_rejection(&matched));
+        // Both lines together still record no host-inapplicable refusal:
+        // the explicit interpreter arm is load-bearing here.
+        let both = not_run(&format!(
+            "{}Fatal glibc error: CPU does not support x86-64-v3\n",
+            line("/lib64/libc.so.6")
+        ));
+        assert!(loader_v2_rejection(&both));
+        assert!(attempt_interpreter_refusal(&both).is_none());
     }
 
     #[test]
