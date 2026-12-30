@@ -256,7 +256,10 @@ impl<T: RunMode> Detcore<T> {
     /// ([`Self::stage_translated`]): in the guest stack scratch, or, where
     /// that cannot hold them, a transient private page mapped for the call
     /// and unmapped as it returns ([`Self::finish_translated_call`]); the
-    /// guest never learns either address. Every call so translated is one
+    /// guest never learns either address. The call returned need not have the
+    /// guest's number: `access`, `stat` and `lstat` become the call that takes
+    /// a directory descriptor where one of theirs may be respelled to a guest
+    /// descriptor (`Detcore::in_directory_form`). Every call so translated is one
     /// that holds the turn while it runs (no path call is committed as a
     /// background turn), so no other guest thread runs while they are
     /// staged, outside `--no-sequentialize-threads`.
@@ -305,10 +308,13 @@ impl<T: RunMode> Detcore<T> {
         if !Self::may_translate_procfs_call(guest, call) {
             return Ok(None);
         }
-        let (sysno, args) = call.into_parts();
-        let mut values = [
-            args.arg0, args.arg1, args.arg2, args.arg3, args.arg4, args.arg5,
-        ];
+        let arguments = |call: &Syscall| {
+            let (sysno, args) = call.into_parts();
+            let values = [
+                args.arg0, args.arg1, args.arg2, args.arg3, args.arg4, args.arg5,
+            ];
+            (sysno, values)
+        };
         // Where Detcore serves the caller's own task directories (KVM), each
         // absolute path the backend is given is spelled as its executor's
         // `/proc` answers it (`Detcore::own_task_backend_spelling`).
@@ -317,8 +323,10 @@ impl<T: RunMode> Detcore<T> {
             // Boxed: the respelling's future is large, and every handler that
             // injects a path call through this one would carry it inline,
             // while a path below a placeholder descriptor is rare.
+            let call = Self::in_directory_form(guest, call);
+            let (sysno, mut values) = arguments(&call);
             let respelled =
-                Box::pin(Self::respelled_below_descriptor_directory(guest, call)).await?;
+                Box::pin(Self::respelled_below_descriptor_directory(guest, &call)).await?;
             if !respelled.is_empty() {
                 let mut staged = Vec::with_capacity(respelled.len());
                 for operand in respelled {
@@ -326,6 +334,11 @@ impl<T: RunMode> Detcore<T> {
                         values[dirfd] = operand
                             .dirfd_fd
                             .map_or(libc::AT_FDCWD as isize as usize, |fd| fd as isize as usize);
+                    }
+                    if operand.follows
+                        && let Some(flags) = super::descriptor_directory::nofollow_argument(sysno)
+                    {
+                        values[flags] &= !(libc::AT_SYMLINK_NOFOLLOW as usize);
                     }
                     let mut bytes = operand.bytes;
                     if own_tasks
@@ -345,6 +358,7 @@ impl<T: RunMode> Detcore<T> {
                     .map(Some);
             }
         }
+        let (sysno, values) = arguments(call);
         if own_tasks && let Some(operands) = path_operands(sysno) {
             let mut respelled = Vec::new();
             for &(_, argument) in operands {

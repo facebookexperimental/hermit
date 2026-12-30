@@ -6820,10 +6820,12 @@ impl<T: RunMode> Detcore<T> {
         };
         // The one path, where the translation staged it, looked up from the
         // directory it gives (`AT_FDCWD` for a path respelled below a
-        // descriptor directory).
+        // descriptor directory), with the flags it gives: a final `/` in the
+        // guest's path follows a link that the staged path ends at.
         let (_, staged) = translated.call.into_parts();
         let respelled = PathPtr::from_ptr(staged.arg1 as *const libc::c_char);
         let dirfd = staged.arg0 as RawFd;
+        let flags = AtFlags::from_bits_truncate(staged.arg3 as i32);
         let looked_up = match respelled {
             Some(respelled) => {
                 Self::inject_statat_as_spelled(
@@ -30489,6 +30491,10 @@ mod inject_fstat_scratch {
             .collect()
     }
 
+    /// Each injected call's number, arguments and result, to its answer.
+    type Answers =
+        Box<dyn FnMut(Sysno, [usize; 6], Result<i64, Errno>) -> Result<i64, Errno> + Send + Sync>;
+
     struct ScriptedGuest<T: crate::RunMode = crate::SeededMode> {
         config: Config,
         thread: ThreadState<T>,
@@ -30578,6 +30584,13 @@ mod inject_fstat_scratch {
         /// What an injected `ppoll` returns: the number of ready
         /// descriptors (`binder_has_work`'s poll).
         ppoll_ready: Option<i64>,
+        /// What becomes of each injected call's result, by the call and its
+        /// arguments, as an executor answers that is not this process: with
+        /// other owners, capabilities or mounts.
+        answers: Option<Answers>,
+        /// The kernel's path of a descriptor, where the backend reports one
+        /// (`Guest::link_path`).
+        link_paths: std::collections::BTreeMap<RawFd, std::path::PathBuf>,
         /// Whether an injected `fcntl` fails with `EBADF`, as the probes of a
         /// descriptor received outside the model do where it is gone; any
         /// other answer is not scripted.
@@ -30695,6 +30708,8 @@ mod inject_fstat_scratch {
                 maps_reads: Default::default(),
                 binder_read_consumed: None,
                 ppoll_ready: None,
+                answers: None,
+                link_paths: Default::default(),
                 fcntl_ebadf: false,
                 pipe_pin_errors: Default::default(),
                 pipe_pin_attempts: Vec::new(),
@@ -30893,6 +30908,20 @@ mod inject_fstat_scratch {
         fn is_runtime_owned_fd(&self, fd: RawFd) -> bool {
             self.runtime_fd == Some(fd)
         }
+        fn link_path(
+            &self,
+            _: Pid,
+            link: reverie::PathLink,
+        ) -> Result<reverie::LinkPath, reverie::FactError> {
+            match link {
+                reverie::PathLink::Descriptor(fd) => self
+                    .link_paths
+                    .get(&fd)
+                    .map(|path| reverie::LinkPath::Path(path.as_os_str().as_bytes().to_vec()))
+                    .ok_or(reverie::FactError::NotProvided),
+                _ => Err(reverie::FactError::NotProvided),
+            }
+        }
         fn runtime_private_memory_regions(&self) -> Option<reverie::RuntimePrivateMemory> {
             self.private_memory.clone().map(|facts| {
                 if self.private_retired {
@@ -30976,6 +31005,15 @@ mod inject_fstat_scratch {
         }
         async fn inject<S: SyscallInfo>(&mut self, syscall: S) -> Result<i64, Errno> {
             let (number, args) = syscall.into_parts();
+            if let Some(mut answers) = self.answers.take() {
+                let answer = self.inject(Syscall::from_raw(number, args)).await;
+                let values = [
+                    args.arg0, args.arg1, args.arg2, args.arg3, args.arg4, args.arg5,
+                ];
+                let answer = answers(number, values, answer);
+                self.answers = Some(answers);
+                return answer;
+            }
             self.injected.push(number);
             self.injected_arg1.push(args.arg1);
             if number == Sysno::lseek
@@ -36749,6 +36787,10 @@ mod inject_fstat_scratch {
         assert_eq!(rows, printed_lines(&list));
     }
 
+    // The calls it tests have forms without a directory argument on x86_64
+    // only.
+    #[cfg(target_arch = "x86_64")]
+    mod fd_link_form_tests;
     mod locks_tests;
 }
 

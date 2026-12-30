@@ -295,6 +295,47 @@ fn absolute_operands(sysno: Sysno) -> &'static [usize] {
     }
 }
 
+/// `call` in the form that takes a directory descriptor, where it takes
+/// none itself and Linux defines it as that form from `AT_FDCWD`: `access`
+/// is `faccessat` (both `do_faccessat` without flags, fs/open.c), and `stat`
+/// and `lstat` are `newfstatat` without and with `AT_SYMLINK_NOFOLLOW` (all
+/// `vfs_fstatat`, fs/stat.c). `None` for every other call.
+#[cfg(target_arch = "x86_64")]
+fn from_the_working_directory(call: &Syscall) -> Option<Syscall> {
+    let (sysno, args) = call.into_parts();
+    let (sysno, flags) = match sysno {
+        Sysno::access => (Sysno::faccessat, 0),
+        Sysno::stat => (Sysno::newfstatat, 0),
+        Sysno::lstat => (Sysno::newfstatat, libc::AT_SYMLINK_NOFOLLOW as usize),
+        _ => return None,
+    };
+    let values = [libc::AT_FDCWD as usize, args.arg0, args.arg1, flags, 0, 0];
+    Some(Syscall::from_raw(
+        sysno,
+        super::procfs_levels::raw_args(values),
+    ))
+}
+
+/// aarch64 has the forms that take a directory descriptor alone.
+#[cfg(not(target_arch = "x86_64"))]
+fn from_the_working_directory(_call: &Syscall) -> Option<Syscall> {
+    None
+}
+
+/// The `faccessat2` flags that walk a path with the credentials the walk of
+/// `sysno` has, for the calls that check access: `do_faccessat` walks and
+/// checks with the real IDs and the capabilities they give
+/// (`access_override_creds`, fs/open.c), and with `AT_EACCESS` with the
+/// caller's own. `None` for a call that does not check access, whose walk
+/// has the caller's own.
+fn access_walk_flags(sysno: Sysno, args: &syscalls::SyscallArgs) -> Option<i32> {
+    match sysno {
+        Sysno::faccessat => Some(0),
+        Sysno::faccessat2 => Some(args_flag(args, 3) & libc::AT_EACCESS),
+        _ => None,
+    }
+}
+
 /// Whether `sysno`'s lookup of its path argument `path` (by index) follows
 /// a final symbolic link, so that a path that is a descriptor link to a
 /// placeholder, and nothing more (`/proc/self/fd/D`), names the directory
@@ -1164,31 +1205,23 @@ fn caller_fd_name_is_malformed(link: &Path, own: Option<(i32, i32)>) -> bool {
         .is_none()
 }
 
-/// An absolute walk `current` after following the symbolic link at
+/// A walk `current` after following the symbolic link at
 /// its component ending at `link_end`, whose target is `target`: an
 /// absolute target replaces the walk up to the link, a relative one
-/// is named from the link's own directory, and the suffix after the
-/// link follows either (fs/namei.c: a link's target is walked where
-/// the link stands). Kept byte for byte otherwise.
+/// is named from the link's own directory (a relative walk's stays
+/// relative), and the suffix after the link follows either (fs/namei.c:
+/// a link's target is walked where the link stands). Kept byte for byte
+/// otherwise.
 fn spliced_after_link(current: &[u8], link_end: usize, target: &[u8]) -> Vec<u8> {
-    let suffix = &current[link_end..];
-    let mut next = if target.starts_with(b"/") {
-        target.to_vec()
+    let directory = if target.starts_with(b"/") {
+        0
     } else {
-        let prefix = &current[..link_end];
-        let parent = match prefix.iter().rposition(|byte| *byte == b'/') {
-            Some(0) | None => &b"/"[..],
-            Some(index) => &prefix[..index],
-        };
-        let mut joined = parent.to_vec();
-        if !joined.ends_with(b"/") {
-            joined.push(b'/');
-        }
-        joined.extend_from_slice(target);
-        joined
+        current[..link_end]
+            .iter()
+            .rposition(|byte| *byte == b'/')
+            .map_or(0, |slash| slash + 1)
     };
-    next.extend_from_slice(suffix);
-    next
+    [&current[..directory], target, &current[link_end..]].concat()
 }
 
 /// The respelling of one absolute guest path that leads through a
@@ -1207,7 +1240,9 @@ fn spliced_after_link(current: &[u8], link_end: usize, target: &[u8]) -> Vec<u8>
 /// `ELOOP` once the links the walk follows pass `MAXSYMLINKS` (each
 /// descriptor link, the selector links before it
 /// ([`selector_links`]), and `followed_links` the caller already
-/// followed to reach this spelling, as a symbolic link's target).
+/// followed to reach this spelling, as a symbolic link's target),
+/// whichever the walk meets first: the selectors, then the descriptor's
+/// name, then the descriptor link, which only a name that is there is.
 /// A held descriptor that is no directory respells alike: the kernel
 /// below the respelled descriptor answers `ENOTDIR` for a name below
 /// it, as it does below the link (measured natively). The remainder
@@ -1237,25 +1272,30 @@ fn guest_fd_respell_decision(
     let Some((link, end)) = descriptor_link_prefix(path) else {
         return Ok(None);
     };
-    let Some(descriptor) = crate::syscalls::namespace::own_descriptor_link(&link, own) else {
-        return if caller_fd_name_is_malformed(&link, own) {
-            Err(Errno::ENOENT)
-        } else {
-            Ok(None)
-        };
-    };
-    if followed_links + guest_fd_charged_links(&link) > LINK_LIMIT {
+    let selected = followed_links + selector_links(&link);
+    let descriptor = crate::syscalls::namespace::own_descriptor_link(&link, own);
+    if descriptor.is_none() && !caller_fd_name_is_malformed(&link, own) {
+        return Ok(None);
+    }
+    // In the walk's order: the selectors are followed, the descriptor's name
+    // is looked up, and only one that is there is followed in turn.
+    if selected > LINK_LIMIT {
         return Err(Errno::ELOOP);
     }
+    let Some(descriptor) = descriptor else {
+        return Err(Errno::ENOENT);
+    };
     if !is_open(descriptor.fd) {
         return Err(Errno::ENOENT);
     }
     let raw_rest = &path[end..];
+    if (follows || !raw_rest.is_empty()) && selected + 1 > LINK_LIMIT {
+        return Err(Errno::ELOOP);
+    }
     let rest = &raw_rest[raw_rest.iter().take_while(|byte| **byte == b'/').count()..];
     if rest.is_empty() {
         // The link itself, or a final `/` (or `/.`) after it, which
         // Linux follows to the descriptor's own directory.
-        let _ = follows;
         return Ok(if raw_rest.is_empty() {
             None
         } else {
@@ -1363,8 +1403,9 @@ enum DescriptorObject {
     /// A procfs object: a placeholder directory, a task directory the
     /// open reached, or a file Detcore renders for procfs.
     Procfs,
-    /// An object on the guest's sysfs mount (its stat device is the
-    /// sysfs device, [`super::rendered_procfs::sys_device`]).
+    /// A directory on the guest's sysfs mount (its stat device is the
+    /// sysfs device, [`super::rendered_procfs::sys_device`];
+    /// [`directory_device`]).
     Sysfs,
     /// Any other object.
     Other,
@@ -1391,6 +1432,16 @@ fn classify_descriptor_object(
     } else {
         DescriptorObject::Other
     }
+}
+
+/// The device of the directory `stat` describes, or `None` where it is no
+/// directory: a descriptor held on a symbolic link itself (`O_PATH` with
+/// `O_NOFOLLOW`) has nothing below it, and Linux answers a name there
+/// `ENOTDIR` before anything could be absent, though the link's own path
+/// leads on to a directory.
+fn directory_device(stat: Option<DetStat>) -> Option<u64> {
+    stat.filter(|stat| stat.mode & libc::S_IFMT == libc::S_IFDIR)
+        .map(|stat| stat.dev)
 }
 
 /// Whether the walk of `rest` below the sysfs directory `directory`
@@ -1437,6 +1488,144 @@ const PATH_LIMIT: usize = libc::PATH_MAX as usize;
 /// of a rendered file passes (`walk_lock_or_fdinfo_alias`).
 pub(super) const LINK_LIMIT: usize = 40;
 
+/// Room for the answer to one of the respell walk's probes
+/// ([`Detcore::guest_fd_probe`]): a link's target, which Linux keeps below
+/// `PATH_MAX`, a `stat` or a `statfs`.
+const PROBE_ANSWER: usize = PATH_LIMIT;
+
+/// Where `f_flags` is in the kernel's `struct statfs` on 64-bit machines
+/// (include/uapi/asm-generic/statfs.h); libc keeps it private.
+const STATFS_FLAGS: usize = 80;
+
+/// What the respell walk's probe of a name found
+/// ([`Detcore::guest_fd_link_target`]).
+enum WalkedName {
+    /// A symbolic link, with its target.
+    Link(Vec<u8>),
+    /// No symbolic link, or no such name.
+    NoLink,
+    /// The walk fails before the name, or at it.
+    Unreached,
+    /// Not known.
+    Unknown,
+}
+
+/// A symbolic link the respell walk followed.
+struct FollowedLink {
+    /// The directory `path` is looked up from.
+    base: RawFd,
+    /// The link's path, with no link before its last name.
+    path: Vec<u8>,
+    /// Where that name starts.
+    name: usize,
+    /// Whether the lookup ends at it (`WALK_TRAILING`, fs/namei.c).
+    trailing: bool,
+}
+
+/// What a call does with the last name of its path.
+#[derive(Clone, Copy)]
+struct LastName {
+    /// It follows a symbolic link there ([`follows_final`]).
+    follows: bool,
+    /// It is an open, whose flags say what a final `/` does.
+    opens: bool,
+}
+
+/// A path as a lookup from a guest descriptor.
+struct AtDescriptor {
+    dirfd: RawFd,
+    path: Vec<u8>,
+    /// The call follows the path's last link whatever its flags say.
+    follows: bool,
+}
+
+impl AtDescriptor {
+    fn new(dirfd: RawFd, path: Vec<u8>) -> Self {
+        Self {
+            dirfd,
+            path,
+            follows: false,
+        }
+    }
+}
+
+/// Whether the link a lookup ends at, in a sticky directory every user may
+/// write, is one Linux lets the caller follow under `fs.protected_symlinks`
+/// (`may_follow_link`, fs/namei.c): the directory's owner's, or the
+/// caller's own. `None` where two of them read alike and may differ: every
+/// owner outside the user namespace's map reads as the overflow ID. No
+/// capability counts.
+fn trailing_link_is_the_callers(link: u32, directory: u32, caller: u32) -> Option<bool> {
+    const OVERFLOW_ID: u32 = 65534;
+    let same = link == directory || link == caller;
+    (!same || link != OVERFLOW_ID).then_some(same)
+}
+
+/// The user ID the walk of a call has, whose access flags are `access`
+/// ([`access_walk_flags`]): the filesystem ID, or, for an access check
+/// without `AT_EACCESS`, the real one. This is right only where the executor
+/// beneath the injection is in this process, as KVM's is: it then walks with
+/// this process's IDs whatever the guest sets, since Detcore answers the
+/// guest's `set*id` calls itself, and so refuses an injected question about
+/// them. It asks through libc, so no in-guest backend may call it: there the
+/// guest can replace libc's functions.
+fn walking_user(access: Option<i32>) -> u32 {
+    let user = match access {
+        Some(0) => nix::unistd::getuid(),
+        // -1 is no ID: this changes nothing and returns the current one.
+        _ => nix::unistd::setfsuid(nix::unistd::Uid::from_raw(u32::MAX)),
+    };
+    user.as_raw()
+}
+
+/// The refusal of a call whose path has led to a guest descriptor and then to
+/// something Detcore cannot tell, `why`: the error the executor gives for a
+/// descriptor link it does not follow, logged as Detcore's other refusals
+/// are.
+fn refused_past_a_descriptor(why: &str) -> Errno {
+    warn!("[detcore] a path through a guest descriptor link is refused, since {why}: ELOOP");
+    Errno::ELOOP
+}
+
+/// The caller's own spelling of its descriptor `fd`'s link.
+fn own_descriptor_spelling(fd: RawFd) -> Vec<u8> {
+    format!("/proc/thread-self/fd/{fd}").into_bytes()
+}
+
+/// `path` without the empty names and the `.`s that change nothing about a
+/// walk of it: every one but a last `.`, and a `/` after the last name. Linux
+/// bounds the path a call gives and each link's target, not the walk they
+/// make together, so what the walk has gone through is kept short.
+fn without_idle_names(path: &[u8]) -> Vec<u8> {
+    let mut names = path
+        .split(|byte| *byte == b'/')
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>();
+    let last = names.pop();
+    let mut kept = path[..usize::from(path.starts_with(b"/"))].to_vec();
+    for name in names.into_iter().filter(|name| *name != b".") {
+        kept.extend_from_slice(name);
+        kept.push(b'/');
+    }
+    if let Some(last) = last {
+        kept.extend_from_slice(last);
+        if path.ends_with(b"/") {
+            kept.push(b'/');
+        }
+    }
+    kept
+}
+
+/// The argument of `sysno` whose `AT_SYMLINK_NOFOLLOW` says not to follow a
+/// final link, for the calls the respell walk serves that have one.
+pub(super) fn nofollow_argument(sysno: Sysno) -> Option<usize> {
+    match sysno {
+        crate::arch::FSTATAT | Sysno::faccessat2 => Some(3),
+        Sysno::statx => Some(2),
+        _ => None,
+    }
+}
+
 /// One path operand of a call, respelled as Linux resolves it below a
 /// placeholder directory ([`Detcore::respelled_below_descriptor_directory`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1459,6 +1648,10 @@ pub(crate) struct RespelledOperand {
     pub(crate) path: usize,
     /// The respelled path, without its NUL.
     pub(crate) bytes: Vec<u8>,
+    /// Whether the respelled call follows the path's last link where the
+    /// guest's flags say not to, as a final `/` in the guest's path makes it
+    /// ([`nofollow_argument`]).
+    pub(crate) follows: bool,
 }
 
 /// The argument of a call that names the descriptor it operates on, for the
@@ -5987,165 +6180,449 @@ impl<T: RunMode> Detcore<T> {
         Some((state.detpid?.as_raw(), state.dettid.as_raw()))
     }
 
-    /// The target of the symbolic link at the absolute guest path
-    /// `path`, by one injected `readlinkat` in the guest's context (so
-    /// the executor beneath reads the guest's link, never its own
-    /// files), staged in a transient page rather than the guest stack
-    /// scratch the forwarded call may still need, or `None` where it
-    /// is no link, is absent, or its target does not fit the staged
-    /// probe: the lookup then proceeds as it was spelled,
-    /// fail-closed at the executor as today.
-    async fn guest_fd_link_target<G: Guest<Self>>(guest: &mut G, path: &[u8]) -> Option<Vec<u8>> {
-        // The staged probe must fit a backend's guest-stack scratch
-        // (KVM's is 4096 bytes): a link whose path or target does not
-        // fit is left as spelled, fail-closed at the executor.
-        const PATH_PART: usize = 512;
-        const TARGET_PART: usize = 1024;
-        if path.is_empty() || path.len() >= PATH_PART {
-            return None;
+    /// `call` in the form this seam respells it in: the one that takes a
+    /// directory descriptor ([`from_the_working_directory`]), since only a
+    /// directory argument can carry a guest descriptor, where the executor
+    /// is beneath the injection and refuses the caller's descriptor links
+    /// ([`PlaceholderObject::Placeholder`], KVM) and those may be respelled
+    /// ([`Self::guest_fd_caller`]). The call itself otherwise: where the
+    /// guest's kernel resolves the path (ptrace), it needs no other form.
+    pub(super) fn in_directory_form<G: Guest<Self>>(guest: &G, call: &Syscall) -> Syscall {
+        if Self::placeholder_object(guest) != PlaceholderObject::Placeholder
+            || Self::guest_fd_caller(guest).is_none()
+        {
+            return *call;
         }
-        let mut buffer = [0_u8; PATH_PART + TARGET_PART];
-        buffer[..path.len()].copy_from_slice(path);
-        let linked = crate::syscalls::scratch::inject_in_transient_page(guest, buffer, |base| {
-            // SAFETY: the buffer holds a path half and a target half.
-            let target = unsafe { base.add(PATH_PART) };
-            syscalls::Readlinkat::new()
-                .with_dirfd(libc::AT_FDCWD)
-                .with_path(PathPtr::from_ptr(base.as_raw() as *const libc::c_char))
-                .with_buf(Some(target.cast::<libc::c_char>()))
-                .with_buf_len(TARGET_PART)
-                .into()
-        })
-        .await;
-        let (length, buffer) = linked.ok()?;
-        let length = usize::try_from(length).ok()?;
-        if length == 0 || length >= TARGET_PART {
-            return None;
-        }
-        Some(buffer[PATH_PART..PATH_PART + length].to_vec())
+        from_the_working_directory(call).unwrap_or(*call)
     }
 
-    /// [`Self::guest_fd_respelled`] where the descriptor component is
-    /// reached only through a symbolic link on the way (`link/F` with
-    /// `link` a link to `/proc/self/fd/N`, chains of them): the walk is
-    /// replayed in Detcore, one injected `readlinkat` per link, each
-    /// target spliced where its link stands
-    /// ([`spliced_after_link`]) and the spliced spelling decided again
-    /// ([`Self::guest_fd_respelled_absolute`]), at most `MAXSYMLINKS`
-    /// links in all before `ELOOP`, as Linux's walk answers past it
-    /// (fs/namei.c `pick_link`). Only where the executor is beneath
-    /// the injection ([`PlaceholderObject::Placeholder`], KVM): where
-    /// the guest's kernel or the in-guest runtime resolves the path,
-    /// it already walks these links in the guest's own context, and
-    /// no second walk is made. A final component the call does not
-    /// follow is not read as a link, so `O_NOFOLLOW` keeps its native
-    /// `ELOOP`. Spellings under `/proc` or `/dev` are not walked: the
-    /// executor's own objects there are not the guest's links, and a
-    /// descriptor component spelled there is the lexical decision's.
-    async fn guest_fd_respelled_through_links<G: Guest<Self>>(
+    /// One question the respell walk asks the executor about `path`, in the
+    /// guest's context: the call `ask` makes of the staged path's address and
+    /// an answer buffer's, with its result and what the buffer holds after
+    /// it. It is staged in a transient page rather than the guest stack
+    /// scratch the forwarded call may still need. `None` where it cannot be
+    /// asked: a path longer than a call takes, or no page for it.
+    async fn guest_fd_probe<G: Guest<Self>>(
         guest: &mut G,
-        absolute: &[u8],
-        own: (i32, i32),
-        follows: bool,
-    ) -> Result<Option<(RawFd, Vec<u8>)>, Errno> {
-        if Self::placeholder_object(guest) != PlaceholderObject::Placeholder {
-            return Ok(None);
+        path: &[u8],
+        ask: impl Fn(usize, usize) -> (Sysno, [usize; 6]),
+    ) -> Option<Result<(i64, Vec<u8>), Errno>> {
+        if path.len() >= PATH_LIMIT {
+            return None;
         }
-        let guest_spelled = |path: &[u8]| {
-            !path.starts_with(b"/proc/") && path != b"/proc" && !path.starts_with(b"/dev/")
+        let mut buffer = [0_u8; PATH_LIMIT + PROBE_ANSWER];
+        buffer[..path.len()].copy_from_slice(path);
+        let asked = crate::syscalls::scratch::inject_in_transient_page(guest, buffer, |base| {
+            let (sysno, values) = ask(base.as_raw(), base.as_raw() + PATH_LIMIT);
+            Syscall::from_raw(sysno, super::procfs_levels::raw_args(values))
+        })
+        .await;
+        match asked {
+            Ok((result, buffer)) => Some(Ok((result, buffer[PATH_LIMIT..].to_vec()))),
+            Err(Errno::ENOMEM) => None,
+            Err(errno) => Some(Err(errno)),
+        }
+    }
+
+    /// What the last name of `path`, looked up from `base`, is, by one
+    /// injected `readlinkat` (so the executor beneath reads the guest's
+    /// link, never its own files).
+    async fn guest_fd_link_target<G: Guest<Self>>(
+        guest: &mut G,
+        base: RawFd,
+        path: &[u8],
+    ) -> WalkedName {
+        let read = Self::guest_fd_probe(guest, path, |path, target| {
+            (
+                Sysno::readlinkat,
+                [base as usize, path, target, PROBE_ANSWER, 0, 0],
+            )
+        });
+        match read.await {
+            Some(Ok((length, mut target))) => match usize::try_from(length) {
+                // A target that fills the buffer may be cut short; Linux's
+                // longest leaves room.
+                Ok(length) if length > 0 && length < PROBE_ANSWER => {
+                    target.truncate(length);
+                    WalkedName::Link(target)
+                }
+                _ => WalkedName::Unknown,
+            },
+            Some(Err(Errno::EINVAL | Errno::ENOENT)) => WalkedName::NoLink,
+            // The lookup fails before the name, by the call's own directory
+            // where that is no descriptor, or on the way.
+            Some(Err(
+                Errno::EBADF | Errno::ENOTDIR | Errno::EACCES | Errno::ELOOP | Errno::ENAMETOOLONG,
+            )) => WalkedName::Unreached,
+            Some(Err(_)) | None => WalkedName::Unknown,
+        }
+    }
+
+    /// Whether the call's own walk reaches `path` from `base`, not following
+    /// its last name. The executor's `readlinkat` searches directories with
+    /// its own capabilities; a call that checks access searches them with
+    /// others, `access` ([`access_walk_flags`]), and fails with the error
+    /// here where those do not let it pass. `Ok(false)` where that cannot be
+    /// asked.
+    async fn guest_fd_reaches<G: Guest<Self>>(
+        guest: &mut G,
+        base: RawFd,
+        path: &[u8],
+        access: Option<i32>,
+    ) -> Result<bool, Errno> {
+        let Some(flags) = access else {
+            return Ok(true);
         };
-        if !guest_spelled(absolute) {
-            return Ok(None);
+        let flags = (flags | libc::AT_SYMLINK_NOFOLLOW) as usize;
+        let checked = Self::guest_fd_probe(guest, path, |path, _| {
+            (
+                Sysno::faccessat2,
+                [base as usize, path, libc::F_OK as usize, flags, 0, 0],
+            )
+        });
+        match checked.await {
+            Some(checked) => checked.map(|_| true),
+            None => Ok(false),
         }
-        let mut current = absolute.to_vec();
-        let mut followed_links = 0;
+    }
+
+    /// The `stat` of `path` from `base`, following its last name unless
+    /// `flags` say not to; `None` where it cannot be asked.
+    async fn guest_fd_stat<G: Guest<Self>>(
+        guest: &mut G,
+        base: RawFd,
+        path: &[u8],
+        flags: i32,
+    ) -> Option<Result<libc::stat, Errno>> {
+        let stat = Self::guest_fd_probe(guest, path, |path, stat| {
+            (
+                crate::arch::FSTATAT,
+                [base as usize, path, stat, flags as usize, 0, 0],
+            )
+        });
+        Some(stat.await?.map(|(_, answer)| {
+            // SAFETY: the buffer holds more bytes than a `stat`, which any
+            // bytes are.
+            unsafe { std::ptr::read_unaligned(answer.as_ptr().cast::<libc::stat>()) }
+        }))
+    }
+
+    /// Whether Linux lets the call follow `link`, once its walk is there
+    /// (`pick_link`, fs/namei.c): not on a `nosymfollow` mount, nor, for the
+    /// link the lookup ends at, where `fs.protected_symlinks` refuses it
+    /// ([`trailing_link_is_the_callers`]). `None` where Detcore cannot tell.
+    /// A security module is asked where the walk reads the link: SELinux
+    /// checks the same permission for that as for following it
+    /// (`selinux_inode_readlink`, security/selinux/hooks.c).
+    async fn guest_fd_may_follow<G: Guest<Self>>(
+        guest: &mut G,
+        link: &FollowedLink,
+        access: Option<i32>,
+    ) -> Option<bool> {
+        // The directory the link is in, itself: a call without a directory
+        // argument reaches one below a descriptor by its link.
+        let mut directory = link.path[..link.name].to_vec();
+        directory.push(b'.');
+        let mut mounted = directory.clone();
+        if link.base != libc::AT_FDCWD && !directory.starts_with(b"/") {
+            mounted = own_descriptor_spelling(link.base);
+            mounted.push(b'/');
+            mounted.extend_from_slice(&directory);
+        }
+        let mount = Self::guest_fd_probe(guest, &mounted, |path, statfs| {
+            (Sysno::statfs, [path, statfs, 0, 0, 0, 0])
+        });
+        let (_, statfs) = mount.await?.ok()?;
+        let flags: [u8; 8] = statfs[STATFS_FLAGS..STATFS_FLAGS + 8]
+            .try_into()
+            .expect("eight bytes");
+        if u64::from_ne_bytes(flags) & super::rendered_procfs::ST_NOSYMFOLLOW != 0 {
+            return Some(false);
+        }
+        let protected = super::rendered_procfs::protected_symlinks();
+        if !link.trailing || protected == Some(false) {
+            return Some(true);
+        }
+        let directory = Self::guest_fd_stat(guest, link.base, &directory, 0)
+            .await?
+            .ok()?;
+        let shared = libc::S_ISVTX | libc::S_IWOTH;
+        if directory.st_mode & shared != shared {
+            return Some(true);
+        }
+        let nofollow = libc::AT_SYMLINK_NOFOLLOW;
+        let stat = Self::guest_fd_stat(guest, link.base, &link.path, nofollow)
+            .await?
+            .ok()?;
+        trailing_link_is_the_callers(stat.st_uid, directory.st_uid, walking_user(access))
+            .filter(|callers| *callers || protected.is_some())
+    }
+
+    /// The walk Linux makes of `path` from `dirfd`, where it leads through a
+    /// descriptor link of the caller's (`/proc/self/fd/N`) to a guest
+    /// descriptor that is no placeholder: that descriptor, and the names left
+    /// to look up from it. Only where the executor is beneath the injection
+    /// ([`PlaceholderObject::Placeholder`], KVM) and refuses such a link:
+    /// where the guest's kernel or the in-guest runtime resolves the path,
+    /// it already walks these links in the guest's own context.
+    ///
+    /// One walk, from the call's own directory, asks what each name is
+    /// ([`Self::guest_fd_link_target`]), puts a link's target where the link
+    /// stands, and goes on from there, so every link counts once toward
+    /// `MAXSYMLINKS`, a descriptor link and its selectors among them,
+    /// wherever they stand. A descriptor link moves the walk to its
+    /// descriptor, never to a path that names it.
+    ///
+    /// Until it meets one, nothing is decided here: the kernel walks the
+    /// guest's own spelling, and its errors are its own. Then the links that
+    /// led there are checked in order as the call's walk meets them (its
+    /// credentials, [`Self::guest_fd_reaches`], and whether Linux lets it
+    /// follow them, [`Self::guest_fd_may_follow`]), since the respelled call
+    /// passes through none of them; the ones after it, as they are met. A
+    /// name the presented machine does not have, in the directory the walk
+    /// has reached, is replaced by one that no such directory has, for the
+    /// kernel to answer as it answers any missing name.
+    ///
+    /// The path given is the walk's own as far as it stays below that
+    /// descriptor. A link there whose target is absolute, or that Linux does
+    /// not let the call follow, is left in the path for the kernel to follow
+    /// or refuse, as in a call the guest makes at the descriptor itself; the
+    /// walk goes on past an absolute target to count its links, to look for
+    /// names the machine does not have, and to meet another descriptor link.
+    ///
+    /// `Ok(None)` leaves the call as it was spelled: a walk that meets no
+    /// descriptor link of the caller's with a name after it, or one to a
+    /// placeholder, and one that cannot tell about a name or a link before
+    /// it. The executor refuses a descriptor link it meets behind an ordinary
+    /// link. One the guest spells itself it resolves, and walks on from it by
+    /// the host's rules, so once the walk has met a descriptor, what Detcore
+    /// cannot tell refuses the call here ([`refused_past_a_descriptor`]): a
+    /// name or a link it cannot ask about, as where the names gone through do
+    /// not fit in a path (`PATH_MAX`), and a directory whose path is not
+    /// known.
+    async fn guest_fd_walked<G: Guest<Self>>(
+        guest: &mut G,
+        dirfd: RawFd,
+        path: &[u8],
+        own: (i32, i32),
+        last: LastName,
+        access: Option<i32>,
+    ) -> Result<Option<AtDescriptor>, Errno> {
+        let mut base = dirfd;
+        let mut path = without_idle_names(path);
+        // Where the names still to look up start; the ones before are no
+        // links.
+        let mut from = 0;
+        let mut spliced = true;
+        let mut links = 0;
+        // The links followed before the first descriptor link, until it is
+        // met.
+        let mut before = Some(Vec::<FollowedLink>::new());
+        // The descriptor and the path below it, as they were where an
+        // absolute target led the walk out.
+        let mut left: Option<(RawFd, Vec<u8>)> = None;
+        // The kernel's path of the directory the walk is in, once it has met
+        // a descriptor.
+        let mut directory: Option<PathBuf> = None;
         loop {
-            if let Some(respelled) =
-                Self::guest_fd_respelled_absolute(guest, &current, own, follows, followed_links)?
-            {
-                // The respelled remainder's own links count toward the
-                // whole spelling too: the executor's walk of the
-                // remainder restarts its counter, so any link below the
-                // descriptor link is spliced and counted here first,
-                // and past `MAXSYMLINKS` in all the answer is `ELOOP`,
-                // as Linux's walk of the guest spelling answers.
-                if let Some((_, link_end)) = descriptor_link_prefix(&current) {
-                    let mut at = link_end;
-                    let mut spliced_rest = false;
-                    while at < current.len() {
-                        if current[at] == b'/' {
-                            at += 1;
-                            continue;
+            if std::mem::take(&mut spliced) && path.starts_with(b"/") {
+                let named = Self::guest_fd_named(guest, &path, own, last.follows, links);
+                if !matches!(named, Ok(None))
+                    && let Some(before) = before.take()
+                {
+                    for link in &before {
+                        if !Self::guest_fd_reaches(guest, link.base, &link.path, access).await?
+                            || Self::guest_fd_may_follow(guest, link, access).await != Some(true)
+                        {
+                            return Ok(None);
                         }
-                        let start = at;
-                        while at < current.len() && current[at] != b'/' {
-                            at += 1;
-                        }
-                        if &current[start..at] == b"." {
-                            continue;
-                        }
-                        let is_final = current[at..]
-                            .iter()
-                            .all(|byte| *byte == b'/' || *byte == b'.');
-                        if is_final && !follows {
-                            break;
-                        }
-                        let Some(target) = Self::guest_fd_link_target(guest, &current[..at]).await
-                        else {
-                            continue;
-                        };
-                        followed_links += 1;
-                        if followed_links > LINK_LIMIT {
-                            return Err(Errno::ELOOP);
-                        }
-                        current = spliced_after_link(&current, at, &target);
-                        spliced_rest = true;
-                        break;
-                    }
-                    if spliced_rest {
-                        continue;
                     }
                 }
-                return Ok(Some(respelled));
-            }
-            if !guest_spelled(&current) {
-                return Ok(None);
-            }
-            // The end of each component of the walk, in order.
-            let mut ends = Vec::new();
-            let mut at = 0;
-            while at < current.len() {
-                if current[at] == b'/' {
-                    at += 1;
-                    continue;
-                }
-                let start = at;
-                while at < current.len() && current[at] != b'/' {
-                    at += 1;
-                }
-                if &current[start..at] != b"." {
-                    ends.push(at);
-                }
-            }
-            let mut spliced = false;
-            for (index, end) in ends.iter().enumerate() {
-                if index + 1 == ends.len() && !follows {
+                if let (Some((fd, rest)), Some((link, end))) =
+                    (named?, descriptor_link_prefix(&path))
+                {
+                    links += guest_fd_charged_links(&link);
+                    let object = Self::descriptor_object(guest, fd);
+                    if object == DescriptorObject::Procfs {
+                        return Ok(Some(AtDescriptor::new(fd, rest)));
+                    }
+                    if !last.opens && path[end..].iter().all(|byte| *byte == b'/') {
+                        return Self::guest_fd_directory(guest, fd).await;
+                    }
+                    directory = Self::own_descriptor_link_from_fact(guest, fd)
+                        .flatten()
+                        .filter(|path| path.starts_with(b"/"))
+                        .map(|path| PathBuf::from(std::ffi::OsString::from_vec(path)));
+                    if directory.is_none()
+                        && Self::guest_fd_is_directory(guest, fd).await != Some(Ok(false))
+                    {
+                        // What its names are is not known.
+                        return Err(refused_past_a_descriptor(
+                            "the directory's path is not known",
+                        ));
+                    }
+                    (base, path, from, left) = (fd, rest, 0, None);
+                } else if path == b"/proc"
+                    || path.starts_with(b"/proc/")
+                    || (before.is_some() && path.starts_with(b"/dev/"))
+                {
+                    // The executor's own objects there are not the guest's,
+                    // and it refuses a path that ends at one of procfs's.
                     break;
                 }
-                let Some(target) = Self::guest_fd_link_target(guest, &current[..*end]).await else {
-                    continue;
-                };
-                followed_links += 1;
-                if followed_links > LINK_LIMIT {
-                    return Err(Errno::ELOOP);
-                }
-                current = spliced_after_link(&current, *end, &target);
-                spliced = true;
+            }
+            let start = from
+                + path[from..]
+                    .iter()
+                    .take_while(|byte| **byte == b'/')
+                    .count();
+            let end = start
+                + path[start..]
+                    .iter()
+                    .take_while(|byte| **byte != b'/')
+                    .count();
+            let name = &path[start..end];
+            if name.is_empty() || name == b"." {
+                // A `.` is left only as the last name.
                 break;
             }
-            if !spliced {
-                return Ok(None);
+            let trailing = path[end..].iter().all(|byte| *byte == b'/');
+            // A name followed by another, `.` included, is followed whatever
+            // the call's flags say, and so is a last one a `/` follows
+            // (`lookup_last`), except that what an open does there depends on
+            // its flags: it keeps the executor's own answer.
+            let follows = !trailing || last.follows || (end < path.len() && !last.opens);
+            let walked = Self::guest_fd_link_target(guest, base, &path[..end]).await;
+            match walked {
+                WalkedName::Unknown if before.is_some() => return Ok(None),
+                WalkedName::Unknown => {
+                    return Err(refused_past_a_descriptor("a name cannot be asked about"));
+                }
+                // The respelled call fails there too, as the guest's does.
+                WalkedName::Unreached => break,
+                WalkedName::Link(_) | WalkedName::NoLink => {}
             }
+            if let Some(directory) = &directory
+                && name != b".."
+                && Self::is_absent_from_sysfs(guest, directory, name)
+            {
+                let mut parent = path[..start].to_vec();
+                parent.push(b'.');
+                let Some(parent) = Self::guest_fd_stat(guest, base, &parent, 0).await else {
+                    return Err(refused_past_a_descriptor(
+                        "a directory cannot be asked about",
+                    ));
+                };
+                if parent
+                    .is_ok_and(|parent| Some(parent.st_dev) == super::rendered_procfs::sys_device())
+                {
+                    // As many dashes, a name sysfs does not have
+                    // (`procfs_levels::dashed_spelling`): the kernel's walk
+                    // ends there, unless something before it ends it first.
+                    path[start..end].fill(b'-');
+                    return Ok(Some(AtDescriptor::new(base, path)));
+                }
+            }
+            match walked {
+                WalkedName::Link(target) if follows => {
+                    let link = FollowedLink {
+                        base,
+                        path: path[..end].to_vec(),
+                        name: start,
+                        trailing,
+                    };
+                    if before.is_none()
+                        && !Self::guest_fd_reaches(guest, base, &link.path, access).await?
+                    {
+                        return Err(refused_past_a_descriptor("a link cannot be asked about"));
+                    }
+                    links += 1;
+                    match &mut before {
+                        Some(_) if links > LINK_LIMIT => return Ok(None),
+                        Some(before) => before.push(link),
+                        None if links > LINK_LIMIT => return Err(Errno::ELOOP),
+                        None => match Self::guest_fd_may_follow(guest, &link, access).await {
+                            Some(true) => {}
+                            Some(false) => break,
+                            None => {
+                                return Err(refused_past_a_descriptor(
+                                    "whether Linux follows a link cannot be told",
+                                ));
+                            }
+                        },
+                    }
+                    from = if target.starts_with(b"/") {
+                        if before.is_none() {
+                            left.get_or_insert_with(|| (base, path.clone()));
+                            directory = Some(PathBuf::from("/"));
+                        }
+                        0
+                    } else {
+                        start
+                    };
+                    path = without_idle_names(&spliced_after_link(&path, end, &target));
+                    spliced = true;
+                }
+                // The link itself is what the call names.
+                WalkedName::Link(_) => break,
+                _ => {
+                    if let Some(directory) = &mut directory {
+                        if name == b".." {
+                            directory.pop();
+                        } else {
+                            directory.push(OsStr::from_bytes(name));
+                        }
+                    }
+                    from = end;
+                }
+            }
+        }
+        let (base, path) = left.unwrap_or((base, path));
+        Ok(before.is_none().then(|| AtDescriptor::new(base, path)))
+    }
+
+    /// The call of a descriptor link and a final `/` (`/proc/self/fd/N/`),
+    /// which must lead to a directory and does not search it, as a lookup of
+    /// `.` there would: the link alone, followed, once the descriptor is a
+    /// directory's, by the spelling whose table is the caller's own; `ENOTDIR`
+    /// otherwise.
+    async fn guest_fd_directory<G: Guest<Self>>(
+        guest: &mut G,
+        fd: RawFd,
+    ) -> Result<Option<AtDescriptor>, Errno> {
+        match Self::guest_fd_is_directory(guest, fd).await {
+            None => Err(refused_past_a_descriptor("it cannot be asked about")),
+            Some(directory) if !directory? => Err(Errno::ENOTDIR),
+            Some(_) => Ok(Some(AtDescriptor {
+                dirfd: libc::AT_FDCWD,
+                path: own_descriptor_spelling(fd),
+                follows: true,
+            })),
+        }
+    }
+
+    /// Whether the guest's descriptor `fd` is a directory's; `None` where it
+    /// cannot be asked.
+    async fn guest_fd_is_directory<G: Guest<Self>>(
+        guest: &mut G,
+        fd: RawFd,
+    ) -> Option<Result<bool, Errno>> {
+        let stat = Self::guest_fd_stat(guest, fd, b"", libc::AT_EMPTY_PATH).await?;
+        Some(stat.map(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFDIR))
+    }
+
+    /// Whether the sysfs directory `directory` holds an entry `name` that the
+    /// machine Detcore presents does not have.
+    fn is_absent_from_sysfs<G: Guest<Self>>(guest: &G, directory: &Path, name: &[u8]) -> bool {
+        crate::procfs::is_absent_device_attribute(directory, name)
+            || crate::procfs::is_absent_cpu_entry(directory, name, Self::sysfs_cpus_of(guest))
+    }
+
+    /// The CPUs the presented machine has in sysfs.
+    fn sysfs_cpus_of<G: Guest<Self>>(guest: &G) -> crate::procfs::SysfsCpus {
+        crate::procfs::SysfsCpus {
+            count: guest.config().virtual_cpu_count(),
+            caches: true,
         }
     }
 
@@ -6160,7 +6637,8 @@ impl<T: RunMode> Detcore<T> {
     /// where the executor is beneath (KVM), it receives only a guest
     /// descriptor and a relative remainder, the shape its own dirfd
     /// translation already maps, and no guest `/proc/self/fd` spelling
-    /// reaches its host resolver (which keeps refusing magic links).
+    /// reaches its host resolver (which keeps refusing magic links),
+    /// however links lead there ([`Self::guest_fd_walked`]).
     /// M4c (guest-procfs resolution, S3) must compose with this
     /// respelling, not replace it, and must preserve its link counting
     /// and its native-`ELOOP` cases.
@@ -6170,36 +6648,36 @@ impl<T: RunMode> Detcore<T> {
         dirfd: Option<RawFd>,
         path: &[u8],
         follows: bool,
-    ) -> Result<Option<(RawFd, Vec<u8>)>, Errno> {
+        access: Option<i32>,
+    ) -> Result<Option<AtDescriptor>, Errno> {
         let Some(own) = Self::guest_fd_caller(guest) else {
             return Ok(None);
         };
-        let absolute: Vec<u8> = if path.starts_with(b"/") {
-            path.to_vec()
+        let base = dirfd.unwrap_or(libc::AT_FDCWD);
+        // The path made absolute from the base's recorded path, where that
+        // is the base's.
+        let observed: Option<Vec<u8>> = if path.starts_with(b"/") {
+            Some(path.to_vec())
         } else {
-            let base = dirfd.unwrap_or(libc::AT_FDCWD);
             if Self::placeholder_of(guest, base).is_some() {
                 return Ok(None);
             }
             let relative = Path::new(OsStr::from_bytes(path));
             if Self::starts_at_a_recorded_link(guest, base, relative) {
-                return Ok(None);
-            }
-            match Self::observed_path(guest, base, relative) {
-                Ok(observed) if observed.is_absolute() => {
-                    observed.into_os_string().into_encoded_bytes()
-                }
-                _ => return Ok(None),
+                None
+            } else {
+                Self::observed_path(guest, base, relative)
+                    .ok()
+                    .filter(|observed| observed.is_absolute())
+                    .map(|observed| observed.into_os_string().into_encoded_bytes())
             }
         };
-        match Self::guest_fd_respelled_absolute(guest, &absolute, own, follows, 0)? {
-            Some(respelled) => Ok(Some(respelled)),
-            // The link walk's probes are made only for a call that opens
-            // or stats what it names: a forwarded `readlinkat` is
-            // Detcore's own probe of a link as often as the guest's,
-            // and it names a link itself, whose exact descriptor
-            // spelling the lexical decision above already covers.
-            None if matches!(
+        // The walk's probes are made only for a call that opens or stats
+        // what it names: a forwarded `readlinkat` is Detcore's own probe of
+        // a link as often as the guest's, and it names a link itself, whose
+        // exact descriptor spelling the lexical decision below covers.
+        if Self::placeholder_object(guest) == PlaceholderObject::Placeholder
+            && matches!(
                 sysno,
                 Sysno::openat
                     | Sysno::openat2
@@ -6207,20 +6685,64 @@ impl<T: RunMode> Detcore<T> {
                     | crate::arch::FSTATAT
                     | Sysno::faccessat
                     | Sysno::faccessat2
-            ) =>
-            {
-                Self::guest_fd_respelled_through_links(guest, &absolute, own, follows).await
-            }
-            None => Ok(None),
+            )
+        {
+            let last = LastName {
+                follows,
+                opens: matches!(sysno, Sysno::openat | Sysno::openat2),
+            };
+            // From the call's own directory, which a path that names it may
+            // no longer reach, or reach only through others; except from one
+            // of `/proc`'s, which is Detcore's and not the executor's.
+            let (base, path) = match &observed {
+                Some(observed) if observed.starts_with(b"/proc/") => {
+                    (libc::AT_FDCWD, &observed[..])
+                }
+                _ => (base, path),
+            };
+            return Self::guest_fd_walked(guest, base, path, own, last, access).await;
         }
+        let Some(observed) = observed else {
+            return Ok(None);
+        };
+        Ok(
+            Self::guest_fd_respelled_absolute(guest, &observed, own, follows)?
+                .map(|(fd, rest)| AtDescriptor::new(fd, rest)),
+        )
     }
 
-    /// [`Self::guest_fd_respelled`] of an absolute spelling the walk has
-    /// reached, with `followed_links` symbolic links already followed to
-    /// reach it. A link to a placeholder descriptor is the placeholder
-    /// machinery's, not this respelling's; a process-table link a thread
-    /// that does not hold that table cannot validate is left alone.
+    /// [`Self::guest_fd_respelled`] of an absolute spelling, by its spelling
+    /// alone ([`Self::guest_fd_named`]). The respelled form passes through
+    /// the absence rule the path spelling takes: a name the presented
+    /// machine does not have is not found, by this spelling as by its own
+    /// path (`absent_sysfs_name_below`).
     fn guest_fd_respelled_absolute<G: Guest<Self>>(
+        guest: &G,
+        absolute: &[u8],
+        own: (i32, i32),
+        follows: bool,
+    ) -> Result<Option<(RawFd, Vec<u8>)>, Errno> {
+        let Some((fd, rest)) = Self::guest_fd_named(guest, absolute, own, follows, 0)? else {
+            return Ok(None);
+        };
+        if Self::descriptor_object(guest, fd) == DescriptorObject::Sysfs
+            && let Some(Some(directory)) = Self::own_descriptor_link_from_fact(guest, fd)
+        {
+            let directory = PathBuf::from(std::ffi::OsString::from_vec(directory));
+            if absent_sysfs_name_below(&directory, &rest, Self::sysfs_cpus_of(guest)) {
+                return Err(Errno::ENOENT);
+            }
+        }
+        Ok(Some((fd, rest)))
+    }
+
+    /// The guest descriptor and the remainder below it that an absolute
+    /// spelling the walk has reached names, with `followed_links` symbolic
+    /// links already followed to reach it. A link to a placeholder
+    /// descriptor is the placeholder machinery's, not this respelling's; a
+    /// process-table link a thread that does not hold that table cannot
+    /// validate is left alone.
+    fn guest_fd_named<G: Guest<Self>>(
         guest: &G,
         absolute: &[u8],
         own: (i32, i32),
@@ -6251,44 +6773,25 @@ impl<T: RunMode> Detcore<T> {
         // The respelled form is decided from the descriptor's object,
         // never its recorded spelling, and carries the whole
         // spelling's charges with it (see `guest_fd_charged_links`).
-        match Self::descriptor_object(guest, fd) {
-            DescriptorObject::Procfs => {
-                // The remainder walks procfs from the target the open
-                // reached: its selector and descriptor links count
-                // toward the same budget the unrespelled spelling
-                // spends, and past it the answer is `ELOOP`.
-                let reached = guest
-                    .thread_state()
-                    .with_detfd(fd, |detfd| detfd.procfs_reached())
-                    .ok()
-                    .flatten();
-                if let Some((target, _)) = reached
-                    && let Some((link, _)) = descriptor_link_prefix(absolute)
-                    && whole_spelling_exceeds_link_limit(
-                        followed_links + guest_fd_charged_links(&link),
-                        procfs_rest_link_count(&target, &rest),
-                    )
-                {
-                    return Err(Errno::ELOOP);
-                }
+        if Self::descriptor_object(guest, fd) == DescriptorObject::Procfs {
+            // The remainder walks procfs from the target the open
+            // reached: its selector and descriptor links count
+            // toward the same budget the unrespelled spelling
+            // spends, and past it the answer is `ELOOP`.
+            let reached = guest
+                .thread_state()
+                .with_detfd(fd, |detfd| detfd.procfs_reached())
+                .ok()
+                .flatten();
+            if let Some((target, _)) = reached
+                && let Some((link, _)) = descriptor_link_prefix(absolute)
+                && whole_spelling_exceeds_link_limit(
+                    followed_links + guest_fd_charged_links(&link),
+                    procfs_rest_link_count(&target, &rest),
+                )
+            {
+                return Err(Errno::ELOOP);
             }
-            DescriptorObject::Sysfs => {
-                // The respelled form passes through the absence rule
-                // the path spelling takes: a name the presented
-                // machine does not have is not found, by this spelling
-                // as by its own path (`absent_sysfs_name_below`).
-                if let Some(Some(directory)) = Self::own_descriptor_link_from_fact(guest, fd) {
-                    let directory = PathBuf::from(std::ffi::OsString::from_vec(directory));
-                    let cpus = crate::procfs::SysfsCpus {
-                        count: guest.config().virtual_cpu_count(),
-                        caches: true,
-                    };
-                    if absent_sysfs_name_below(&directory, &rest, cpus) {
-                        return Err(Errno::ENOENT);
-                    }
-                }
-            }
-            DescriptorObject::Other => {}
         }
         Ok(Some((fd, rest)))
     }
@@ -6307,11 +6810,36 @@ impl<T: RunMode> Detcore<T> {
                     detfd.procfs_reached().is_some()
                         || detfd.procfs_rendered_path().is_some()
                         || detfd.procfs_link_name().is_some(),
-                    detfd.stat().map(|stat| stat.dev),
+                    directory_device(detfd.stat()),
                     super::rendered_procfs::sys_device(),
                 )
             })
             .unwrap_or(DescriptorObject::Other)
+    }
+
+    /// The answer to a call whose walk Detcore found to fail with `walk`:
+    /// that error, unless Linux refuses the call's own arguments, which it
+    /// checks before it walks
+    /// (`other_process_procfs::arguments_refused_before_the_walk`). `Ok`
+    /// where those checks answer the call without a walk: it is then left
+    /// as it was spelled, for the backend to answer.
+    fn fails_in_the_walk<G: Guest<Self>>(
+        guest: &G,
+        sysno: Sysno,
+        args: &syscalls::SyscallArgs,
+        walk: Errno,
+    ) -> Result<(), Errno> {
+        let values = [
+            args.arg0, args.arg1, args.arg2, args.arg3, args.arg4, args.arg5,
+        ];
+        match super::other_process_procfs::arguments_refused_before_the_walk(
+            &guest.memory(),
+            sysno,
+            &values,
+        ) {
+            Some(answered) => answered.map(|_| ()),
+            None => Err(walk),
+        }
     }
 
     /// The path operands of `call` that lead below a placeholder directory,
@@ -6366,50 +6894,87 @@ impl<T: RunMode> Detcore<T> {
             if path.is_empty() {
                 continue;
             }
-            let dirfd = dirfd_index.map(|index| argument(&args, index) as i32);
-            let follows = follows_final(sysno, &args, path_index);
-            let placeholder = if Self::serves_placeholders(guest) {
-                Self::respelled_lookup(guest, dirfd, &path, follows, resolve).await?
-            } else {
-                None
-            };
-            if let Some((bytes, absolute)) = placeholder {
-                if resolve & SCOPED_RESOLVE != 0 {
-                    return Err(Errno::EXDEV);
-                }
-                if bytes.len() >= PATH_LIMIT {
-                    return Err(Errno::ENAMETOOLONG);
-                }
-                respelled.push(RespelledOperand {
-                    dirfd: if absolute { dirfd_index } else { None },
-                    dirfd_fd: None,
-                    path: path_index,
-                    bytes,
-                });
-                continue;
-            }
-            // A guest descriptor link below no placeholder, respelled to
-            // its guest descriptor and remainder (dh-23x5y5). Only a call
-            // with a descriptor argument can carry that form; a plain
-            // absolute call's exact link is already the backend's exact
-            // case (and glibc's `open`/`stat` reach here as their `*at`
-            // forms in any case).
-            if let Some(dirfd_index) = dirfd_index
-                && let Some((fd, remainder)) =
-                    Self::guest_fd_respelled(guest, sysno, dirfd, &path, follows).await?
+            match Self::respelled_operand(
+                guest,
+                sysno,
+                &args,
+                (dirfd_index, path_index),
+                &path,
+                resolve,
+            )
+            .await
             {
-                if remainder.len() >= PATH_LIMIT {
-                    return Err(Errno::ENAMETOOLONG);
-                }
-                respelled.push(RespelledOperand {
-                    dirfd: Some(dirfd_index),
-                    dirfd_fd: Some(fd),
-                    path: path_index,
-                    bytes: remainder,
-                });
+                Ok(operand) => respelled.extend(operand),
+                Err(walk) => Self::fails_in_the_walk(guest, sysno, &args, walk)?,
             }
         }
         Ok(respelled)
+    }
+
+    /// The operand `path` of the call `sysno`, argument `path_index`, looked
+    /// up from its argument `dirfd_index` where it has one, respelled where
+    /// it leads below a placeholder directory or a guest descriptor
+    /// ([`Self::respelled_below_descriptor_directory`]); the error its walk
+    /// ends with, where Detcore's does.
+    async fn respelled_operand<G: Guest<Self>>(
+        guest: &mut G,
+        sysno: Sysno,
+        args: &syscalls::SyscallArgs,
+        (dirfd_index, path_index): (Option<usize>, usize),
+        path: &[u8],
+        resolve: u64,
+    ) -> Result<Option<RespelledOperand>, Errno> {
+        let dirfd = dirfd_index.map(|index| argument(args, index) as i32);
+        let follows = follows_final(sysno, args, path_index);
+        if Self::serves_placeholders(guest)
+            && let Some((bytes, absolute)) =
+                Self::respelled_lookup(guest, dirfd, path, follows, resolve).await?
+        {
+            if resolve & SCOPED_RESOLVE != 0 {
+                return Err(Errno::EXDEV);
+            }
+            if bytes.len() >= PATH_LIMIT {
+                return Err(Errno::ENAMETOOLONG);
+            }
+            return Ok(Some(RespelledOperand {
+                dirfd: if absolute { dirfd_index } else { None },
+                dirfd_fd: None,
+                path: path_index,
+                bytes,
+                follows: false,
+            }));
+        }
+        // A guest descriptor link below no placeholder, respelled to its
+        // guest descriptor and remainder. Only a call with a descriptor
+        // argument can carry that form: `access`, `stat` and `lstat` come in
+        // the form that has one (`in_directory_form`), `open` in `openat`'s,
+        // and a call that has none (`chdir`, `statfs`, `truncate`, the xattr
+        // calls, `inotify_add_watch`) keeps the backend's own handling of a
+        // descriptor link it spells, and its refusal of one behind an
+        // ordinary link.
+        let Some(dirfd_index) = dirfd_index else {
+            return Ok(None);
+        };
+        // A path the guest gives longer than a call takes stays as it was
+        // spelled: the backend answers it, after the call's other arguments.
+        if path.len() >= PATH_LIMIT {
+            return Ok(None);
+        }
+        let access = access_walk_flags(sysno, args);
+        let found = Self::guest_fd_respelled(guest, sysno, dirfd, path, follows, access).await?;
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        if found.path.len() >= PATH_LIMIT {
+            return Err(refused_past_a_descriptor("the rest does not fit in a path"));
+        }
+        Ok(Some(RespelledOperand {
+            dirfd: Some(dirfd_index),
+            dirfd_fd: Some(found.dirfd),
+            path: path_index,
+            bytes: found.path,
+            follows: found.follows,
+        }))
     }
 
     /// `path`, looked up from `dirfd` (`None` for a call that looks it up
@@ -7971,6 +8536,10 @@ mod tests {
             spliced_after_link(b"/link/F", 5, b"proc/self/fd/7"),
             b"/proc/self/fd/7/F".to_vec()
         );
+        // A walk from a descriptor stays one.
+        assert_eq!(spliced_after_link(b"link/F", 4, b"a/b"), b"a/b/F".to_vec());
+        assert_eq!(spliced_after_link(b"d/link/F", 6, b"a"), b"d/a/F".to_vec());
+        assert_eq!(spliced_after_link(b"d/link/F", 6, b"/a"), b"/a/F".to_vec());
     }
 
     /// An `O_CREAT` open of `/proc/self/fd/<dir>/new` respells to the
@@ -7992,6 +8561,206 @@ mod tests {
             guest_fd_respell_decision(b"/proc/self/fd/7/new", own, true, 0, |_| true),
             Ok(Some((7, b"new".to_vec())))
         );
+    }
+
+    /// Linux defines `access`, `stat` and `lstat` as the `*at` call from
+    /// `AT_FDCWD`, whose directory argument a guest descriptor can take. No
+    /// other call has a form here: not the ones Linux gives no `*at` form,
+    /// nor the ones that open, make or remove a name.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn guest_fd_forms_take_their_path_from_the_working_directory() {
+        let raw = super::super::procfs_levels::raw_args;
+        let form = |sysno: Sysno| {
+            from_the_working_directory(&Syscall::from_raw(sysno, raw([11, 22, 33, 44, 55, 66])))
+                .map(|call| {
+                    let (sysno, args) = call.into_parts();
+                    (sysno, [args.arg0, args.arg1, args.arg2, args.arg3])
+                })
+        };
+        let cwd = libc::AT_FDCWD as usize;
+        assert_eq!(
+            form(Sysno::access),
+            Some((Sysno::faccessat, [cwd, 11, 22, 0]))
+        );
+        assert_eq!(
+            form(Sysno::stat),
+            Some((Sysno::newfstatat, [cwd, 11, 22, 0]))
+        );
+        let nofollow = libc::AT_SYMLINK_NOFOLLOW as usize;
+        assert_eq!(
+            form(Sysno::lstat),
+            Some((Sysno::newfstatat, [cwd, 11, 22, nofollow]))
+        );
+        for sysno in [
+            Sysno::faccessat,
+            Sysno::faccessat2,
+            Sysno::newfstatat,
+            Sysno::open,
+            Sysno::creat,
+            Sysno::chdir,
+            Sysno::statfs,
+            Sysno::truncate,
+            Sysno::getxattr,
+            Sysno::inotify_add_watch,
+            Sysno::readlink,
+            Sysno::mkdir,
+            Sysno::unlink,
+            Sysno::rename,
+        ] {
+            assert_eq!(form(sysno), None, "{sysno}");
+        }
+    }
+
+    /// The access checks walk with the real IDs' credentials unless
+    /// `AT_EACCESS` says otherwise; no other flag of theirs is the walk's.
+    #[test]
+    fn guest_fd_access_walks_have_the_checks_credentials() {
+        let args =
+            |flags: i32| super::super::procfs_levels::raw_args([0, 0, 0, flags as usize, 0, 0]);
+        let both = libc::AT_EACCESS | libc::AT_SYMLINK_NOFOLLOW;
+        assert_eq!(access_walk_flags(Sysno::faccessat, &args(both)), Some(0));
+        assert_eq!(access_walk_flags(Sysno::faccessat2, &args(0)), Some(0));
+        assert_eq!(
+            access_walk_flags(Sysno::faccessat2, &args(both)),
+            Some(libc::AT_EACCESS)
+        );
+        assert_eq!(access_walk_flags(crate::arch::FSTATAT, &args(both)), None);
+        assert_eq!(access_walk_flags(Sysno::statx, &args(both)), None);
+    }
+
+    /// Only a directory has names below it. A descriptor held on a sysfs
+    /// symbolic link itself is on the sysfs device too, but a name below it
+    /// is `ENOTDIR` (measured natively), so the absence rule must not follow
+    /// the link's path to the directory it names.
+    #[test]
+    fn guest_fd_objects_that_are_no_directory_have_no_absent_names() {
+        let directory = tempfile::tempdir().unwrap();
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(directory.path(), &link).unwrap();
+        let stat = |path: &Path| {
+            let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: a zeroed `stat` is valid, and the path is NUL-terminated.
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::lstat(path.as_ptr(), &mut stat) }, 0);
+            (DetStat::from(&stat), stat.st_dev)
+        };
+        let (held, device) = stat(directory.path());
+        assert_eq!(directory_device(Some(held)), Some(device));
+        let (held, _) = stat(&link);
+        assert_eq!(directory_device(Some(held)), None);
+        assert_eq!(directory_device(None), None);
+        assert_eq!(
+            classify_descriptor_object(false, false, directory_device(Some(held)), Some(device)),
+            DescriptorObject::Other
+        );
+    }
+
+    /// The other links of a task's `/proc` directory, and another task's
+    /// descriptors, are not the caller's to respell, so each stays spelled
+    /// as it was, for the executor to refuse.
+    #[test]
+    fn guest_fd_respelling_leaves_every_other_proc_link_alone() {
+        for path in [
+            "/proc/self/cwd/F",
+            "/proc/self/root/F",
+            "/proc/self/exe",
+            "/proc/thread-self/cwd/F",
+            "/proc/999/fd/7/F",
+            "/proc/123/task/999/fd/7/F",
+            "/proc/self/fdinfo/7",
+        ] {
+            assert_eq!(
+                guest_fd_respell_decision(path.as_bytes(), Some((123, 456)), true, 0, |_| true),
+                Ok(None),
+                "{path}"
+            );
+        }
+    }
+
+    /// Linux follows the selectors, looks the descriptor's name up, and then
+    /// follows what is there (measured natively): a name that is not there
+    /// is `ENOENT` with the last link of the budget already spent, and
+    /// `ELOOP` where a selector was one too many.
+    #[test]
+    fn guest_fd_names_are_looked_up_before_their_link_is_counted() {
+        let at = |name: &str, followed: usize, open: bool| {
+            let path = format!("/proc/self/fd/{name}/F");
+            guest_fd_respell_decision(path.as_bytes(), Some((123, 456)), true, followed, |_| open)
+        };
+        for name in ["7", "07"] {
+            assert_eq!(at(name, 39, false), Err(Errno::ENOENT), "{name}");
+            assert_eq!(at(name, 40, false), Err(Errno::ELOOP), "{name}");
+        }
+        assert_eq!(at("7", 38, true), Ok(Some((7, b"F".to_vec()))));
+        assert_eq!(at("7", 39, true), Err(Errno::ELOOP));
+        // A link the call does not follow is not counted.
+        let exact = |follows| {
+            guest_fd_respell_decision(b"/proc/self/fd/7", Some((1, 1)), follows, 39, |_| true)
+        };
+        assert_eq!(exact(false), Ok(None));
+        assert_eq!(exact(true), Err(Errno::ELOOP));
+    }
+
+    /// `may_follow_link`: the directory's owner's links and the caller's own
+    /// are followed; another's is not, and an owner the namespace does not
+    /// map proves nothing.
+    #[test]
+    fn guest_fd_trailing_links_are_followed_by_owner() {
+        for (link, directory, caller, follows) in [
+            (0, 0, 5, Some(true)),
+            (5, 0, 5, Some(true)),
+            (5, 65534, 5, Some(true)),
+            (6, 0, 5, Some(false)),
+            (6, 65534, 5, Some(false)),
+            (65534, 0, 5, Some(false)),
+            (65534, 65534, 5, None),
+            (65534, 0, 65534, None),
+        ] {
+            assert_eq!(
+                trailing_link_is_the_callers(link, directory, caller),
+                follows,
+                "{link} in {directory}'s for {caller}"
+            );
+        }
+    }
+
+    /// Only names that change nothing are dropped, so that a walk of what is
+    /// left looks up the same names and asks for a directory where it did.
+    #[test]
+    fn guest_fd_walks_drop_the_names_that_change_nothing() {
+        for (path, kept) in [
+            ("a/b", "a/b"),
+            ("./a//./b", "a/b"),
+            ("//a/./../b", "/a/../b"),
+            ("a/", "a/"),
+            ("a//", "a/"),
+            ("a/.", "a/."),
+            ("a/./.", "a/."),
+            ("a/./", "a/./"),
+            (".", "."),
+            ("/", "/"),
+        ] {
+            assert_eq!(
+                without_idle_names(path.as_bytes()),
+                kept.as_bytes(),
+                "{path}"
+            );
+        }
+    }
+
+    /// The link a final `/` leaves the executor is given as it is spelled:
+    /// it is no file of the leader's directory, and has nothing to resolve
+    /// or drop ([`Detcore::own_task_backend_spelling`]).
+    #[test]
+    fn guest_fd_directories_keep_their_spelling_below_the_own_task() {
+        for own in [(1, 1), (1, 2)] {
+            let spelled = own_descriptor_spelling(7);
+            assert_eq!(spelled, b"/proc/thread-self/fd/7".to_vec());
+            assert!(own_tree_dotdot(&spelled, own.0).is_none());
+            assert_eq!(fd_directory::leader_process_spelling(&spelled, own), None);
+            assert_eq!(own_tree_normalized(&spelled, own.0), None);
+        }
     }
 
     #[test]

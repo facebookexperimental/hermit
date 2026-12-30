@@ -455,7 +455,12 @@ fn follows_last_link(sysno: Sysno, operand: usize, values: &[usize; 6]) -> bool 
 /// ENOTDIR, 2662-2668), and past `MAXSYMLINKS` links (ELOOP). `self` and
 /// `thread-self` in `/proc` are the caller's: where `own_entries` holds the
 /// caller's process and thread directories, those, which the tool's lookup
-/// would take for its own; otherwise as the tool's lookup takes them.
+/// would take for its own; otherwise as the tool's lookup takes them. Where
+/// no task in the tool's `/proc` is the caller's (`own_tasks` unset: KVM),
+/// the walk also ends at a link a task's directory holds (`fd/<n>`, `cwd`),
+/// which leads where that task's leads; only `root` leads the caller to the
+/// same place. What the caller's own descriptor holds there is decided from
+/// the descriptor (`Detcore::guest_fd_walked`).
 ///
 /// Without `read_links` it looks nothing up and takes every name but the
 /// last for a directory: right for a path that Linux's walk resolves
@@ -466,6 +471,7 @@ fn absent_on_walk(
     follow: bool,
     read_links: bool,
     own_entries: Option<&(PathBuf, PathBuf)>,
+    own_tasks: bool,
     is_absent: impl Fn(&Path, &[u8]) -> bool,
 ) -> Option<(PathBuf, PathBuf)> {
     let mut pending = named.components().map(owned).collect::<VecDeque<_>>();
@@ -527,6 +533,9 @@ fn absent_on_walk(
             if last && !follow {
                 return None;
             }
+            if !own_tasks && name != "root" && in_a_task_directory(&resolved) {
+                return None;
+            }
             links += 1;
             if links > MAXSYMLINKS {
                 return None;
@@ -542,6 +551,16 @@ fn absent_on_walk(
         }
     }
     None
+}
+
+/// Whether `directory`, a path without links, is a task's directory in
+/// `/proc`, or below one.
+fn in_a_task_directory(directory: &Path) -> bool {
+    directory
+        .strip_prefix("/proc")
+        .ok()
+        .and_then(|below| below.components().next())
+        .is_some_and(|task| task.as_os_str().as_bytes().iter().all(u8::is_ascii_digit))
 }
 
 /// How Linux's walk of `named`, an absolute path in the tool's view, ends
@@ -1736,6 +1755,7 @@ impl<T: RunMode> Detcore<T> {
             follow,
             read_links,
             own_entries.as_ref(),
+            crate::procfs_inode::tool_can_name_guest_descriptors(&self.cfg.backend),
             |directory, name| {
                 (crate::procfs::is_absent_cpu_entry(directory, name, cpus)
                     || crate::procfs::is_absent_device_attribute(directory, name))
@@ -2489,7 +2509,8 @@ mod tests {
             (directory == tree && name == b"node")
                 || (directory == cpu0 && name.starts_with(b"node"))
         };
-        let walk = |path: &Path, follow: bool| absent_on_walk(path, follow, true, None, absent);
+        let walk =
+            |path: &Path, follow: bool| absent_on_walk(path, follow, true, None, true, absent);
         // By its own path, below it, and through a link to it.
         assert_eq!(
             walk(&tree.join("node"), true),
@@ -2556,12 +2577,19 @@ mod tests {
         std::os::unix::fs::symlink("/proc/self/node0", links.join("own")).unwrap();
         let own = (cpu0.clone(), tree.join("thread"));
         assert_eq!(
-            absent_on_walk(&links.join("own"), true, true, Some(&own), absent),
+            absent_on_walk(&links.join("own"), true, true, Some(&own), true, absent),
             Some((cpu0.join("node0"), PathBuf::new()))
         );
         assert_eq!(walk(&links.join("own"), true), None);
         assert_eq!(
-            absent_on_walk(Path::new("/proc/self"), false, true, Some(&own), absent),
+            absent_on_walk(
+                Path::new("/proc/self"),
+                false,
+                true,
+                Some(&own),
+                true,
+                absent
+            ),
             None
         );
         // A `..` that leaves sysfs after the absent object still went
@@ -2572,13 +2600,59 @@ mod tests {
         );
         // Without reading links, every name is taken as it is spelled.
         assert_eq!(
-            absent_on_walk(&tree.join("cpu0/../node/node0"), true, false, None, absent),
+            absent_on_walk(
+                &tree.join("cpu0/../node/node0"),
+                true,
+                false,
+                None,
+                true,
+                absent
+            ),
             Some((tree.join("node"), PathBuf::from("node0")))
         );
         assert_eq!(
-            absent_on_walk(&links.join("cpu/node0"), true, false, None, absent),
+            absent_on_walk(&links.join("cpu/node0"), true, false, None, true, absent),
             None
         );
+    }
+
+    /// Where no task in the tool's `/proc` is the caller's (KVM), this
+    /// process's descriptor at the guest's number decides nothing, whichever
+    /// links lead to it, while a `..` out of `/proc` and the shared root are
+    /// walked on. Where the tool runs on the guest's own thread (DBT), the
+    /// same link is the guest's.
+    #[test]
+    fn a_walk_never_reads_another_tasks_links_for_the_callers() {
+        use std::os::fd::AsRawFd;
+        let directory = tempfile::tempdir().unwrap();
+        let root = crate::util::canonicalize(directory.path()).unwrap();
+        let system = root.join("system");
+        std::fs::create_dir_all(system.join("node")).unwrap();
+        let held = std::fs::File::open(&system).unwrap();
+        let fd = held.as_raw_fd();
+        let absent = |directory: &Path, name: &[u8]| directory == system && name == b"node";
+        let walk = |name: &str, target: String, own_tasks: bool| {
+            let link = root.join(name);
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            absent_on_walk(&link, true, true, None, own_tasks, absent)
+        };
+        let found = Some((system.join("node"), PathBuf::new()));
+        for target in [
+            format!("/proc/self/fd/{fd}/node"),
+            format!("/proc/thread-self/fd/{fd}/node"),
+            format!("/proc/{}/fd/{fd}/node", std::process::id()),
+        ] {
+            assert_eq!(walk("link", target.clone(), true), found, "{target}");
+            assert_eq!(walk("link", target.clone(), false), None, "{target}");
+        }
+        let below = system.strip_prefix("/").unwrap().display();
+        for target in [
+            format!("/proc/self/../../{below}/node"),
+            format!("/proc/self/root/{below}/node"),
+        ] {
+            assert_eq!(walk("link", target.clone(), false), found, "{target}");
+        }
     }
 
     /// Linux's walk under `openat2`'s restrictions: a path without a

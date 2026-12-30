@@ -467,7 +467,7 @@ fn walk_open(dirfd: i32, name: &[u8]) -> Result<(WalkFd, WalkStat), Errno> {
 }
 
 /// `ST_NOSYMFOLLOW` in `statfs`'s `f_flags` (`MNT_NOSYMFOLLOW`).
-const ST_NOSYMFOLLOW: u64 = 0x2000;
+pub(super) const ST_NOSYMFOLLOW: u64 = 0x2000;
 
 /// Whether the mount the symbolic link `fd` (`O_PATH`) is on refuses to
 /// follow symbolic links (`nosymfollow`), or `None` if `fstatfs` fails.
@@ -504,7 +504,7 @@ fn on_nosymfollow_mount(fd: i32) -> Option<bool> {
 }
 
 /// Linux's `fs.protected_symlinks`, read now, or `None` if unreadable.
-fn protected_symlinks() -> Option<bool> {
+pub(super) fn protected_symlinks() -> Option<bool> {
     let mut bytes = [0u8; 16];
     // SAFETY: the path is NUL-terminated; the descriptor is owned below.
     let fd = WalkFd(
