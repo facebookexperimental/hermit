@@ -5,9 +5,10 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-/* Guest for hermit-cli/tests/cli.rs: the thread-group leader calls
- * pthread_exit while another thread lives. Linux keeps the leader as a
- * zombie, the group runs on, and its last thread ends the process
+/* Guest for hermit-cli/tests/cli.rs: the thread-group leader exits while
+ * another thread lives, by pthread_exit in most modes and by the raw exit
+ * syscall in `cleartid` and `stat`. Linux keeps the leader as a zombie,
+ * the group runs on, and its last thread ends the process
  * (https://github.com/rrnewton/hermit/issues/4100).
  *
  * usage: leader_pthread_exit <mode>
@@ -36,9 +37,23 @@
  *   exec:     the worker execs this program.
  *   child:    a forked child does `code`; the parent reaps it.
  *   code:     the worker calls exit(7).
+ *   cleartid: the leader installs a clear-TID word and leaves by the raw
+ *             exit syscall once the worker has captured that TID and
+ *             signalled ready; the worker waits on the futex for the value
+ *             it captured, then prints the cleared word and the leader's
+ *             stat state.
+ *   stat:     the same raw exit, with the worker polling /proc/self/stat
+ *             for the zombie state alone, so nothing but scheduling can
+ *             carry it past the leader's exit.
+ *   umask:    the process sets mask 0077 and reads its own status. Linux
+ *             prints the Umask line; KVM doesn't yet, because Detcore has
+ *             no source for another task's mask (dh-09ffe, with dh-s8lqhl
+ *             across processes), so the mode prints that gap by name
+ *             instead of expecting less.
  */
 #define _GNU_SOURCE
 #include <pthread.h>
+#include <linux/futex.h>
 #include <sched.h>
 #include <signal.h>
 #include <dirent.h>
@@ -49,6 +64,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -172,6 +188,72 @@ static int leader_exits(void) {
   pthread_exit(NULL);
 }
 
+static int ready_word;
+static int clear_tid_word;
+
+static void futex_wait(int *word, int value) {
+  while (__atomic_load_n(word, __ATOMIC_ACQUIRE) == value) {
+    syscall(SYS_futex, word, FUTEX_WAIT, value, NULL, NULL, 0);
+  }
+}
+
+static char stat_state(void) {
+  char buf[4096];
+  int fd = open("/proc/self/stat", O_RDONLY);
+  if (fd < 0) return '?';
+  ssize_t n = read(fd, buf, sizeof buf - 1);
+  close(fd);
+  if (n < 0) return '?';
+  buf[n] = 0;
+  char *close_paren = strrchr(buf, ')');
+  return close_paren && close_paren[1] == ' ' ? close_paren[2] : '?';
+}
+
+static void *raw_worker(void *arg) {
+  (void)arg;
+  /* Capture the TID before signalling ready. The leader can't exit until
+   * it sees that signal, so the captured value is its live TID; loading
+   * the word afterwards could read the 0 its exit already stored, and
+   * waiting for 0 would park this worker forever. */
+  int leader_tid = __atomic_load_n(&clear_tid_word, __ATOMIC_ACQUIRE);
+  __atomic_store_n(&ready_word, 1, __ATOMIC_RELEASE);
+  syscall(SYS_futex, &ready_word, FUTEX_WAKE, 1, NULL, NULL, 0);
+  if (!strcmp(mode, "cleartid")) {
+    futex_wait(&clear_tid_word, leader_tid);
+    printf("cleartid clear_tid=%d state=%c\n",
+           __atomic_load_n(&clear_tid_word, __ATOMIC_ACQUIRE), stat_state());
+  } else {
+    int i;
+    for (i = 0; i < 1000000 && stat_state() != 'Z'; i++) sched_yield();
+    char state = stat_state();
+    printf("stat state=%c\n", state);
+    if (state != 'Z') {
+      /* The poll cap, not the test's wall bound: polling ran out while the
+       * guest was still being scheduled. */
+      fflush(stdout);
+      syscall(SYS_exit, 75);
+    }
+  }
+  fflush(stdout);
+  syscall(SYS_exit, 0);
+  return NULL;
+}
+
+/* The leader waits until the worker is ready, then leaves by
+ * the raw exit syscall. A backend that joins workers on the thread polling
+ * its scheduler deadlocks here, because the worker needs that scheduler to
+ * make any further progress. */
+static int leader_exits_raw(void) {
+  if (!strcmp(mode, "cleartid")) {
+    clear_tid_word = (int)syscall(SYS_set_tid_address, &clear_tid_word);
+  }
+  pthread_t thread;
+  if (pthread_create(&thread, NULL, raw_worker, NULL) != 0) return 70;
+  futex_wait(&ready_word, 0);
+  syscall(SYS_exit, 0);
+  return 72;
+}
+
 int main(int argc, char **argv) {
   mode = argc > 1 ? argv[1] : "sleep";
   self = realpath(argv[0], NULL);
@@ -203,6 +285,27 @@ int main(int argc, char **argv) {
     printf("child reaped=%d exited=%d code=%d\n", reaped == child, WIFEXITED(status),
            WIFEXITED(status) ? WEXITSTATUS(status) : -1);
     return 0;
+  }
+  if (!strcmp(mode, "umask")) {
+    umask(0077);
+    char buf[8192];
+    int fd = open("/proc/self/status", O_RDONLY);
+    ssize_t n = fd < 0 ? -1 : read(fd, buf, sizeof buf - 1);
+    if (fd >= 0) close(fd);
+    if (n < 0) return 73;
+    buf[n] = 0;
+    char *line = strstr(buf, "\nUmask:");
+    if (!line) {
+      printf("umask expected=0077 actual=missing known-gap=dh-09ffe\n");
+      return 0;
+    }
+    char value[8] = {0};
+    if (sscanf(line + 7, "%7s", value) != 1) return 74;
+    printf("umask expected=0077 actual=%s\n", value);
+    return strcmp(value, "0077") == 0 ? 0 : 74;
+  }
+  if (!strcmp(mode, "cleartid") || !strcmp(mode, "stat")) {
+    return leader_exits_raw();
   }
   return leader_exits();
 }

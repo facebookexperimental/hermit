@@ -23009,6 +23009,172 @@ fn run_dbt_leader_pthread_exit_leaves_its_group_running_at_bitwise_parity() {
     }
 }
 
+/// A leader that exits first must not deadlock KVM. The backend used to join
+/// guest workers synchronously on the thread polling its scheduler, so the
+/// sibling that needed that scheduler could never finish: every mode below
+/// burned almost no CPU until an external deadline killed it, while native
+/// Linux and strict ptrace completed at once.
+///
+/// Completion is the discriminating check, which is why each mode is its own
+/// test with an external bound. Hermit's own timeout can't provide one here,
+/// since it rides the runtime that deadlocked, and nextest's kill would name
+/// no cause. `cleartid` also prints the cleared word and the zombie stat
+/// state, and `stat` reaches the same state by polling alone. Neither mode
+/// carries the status `Umask` line in these modes, because the modes below
+/// track that second KVM gap by bead name instead of expecting less.
+fn assert_leader_exit_mode_at_l2(backend: &str, mode: &str, expected: &str) {
+    let _guard = hermit_run_guard();
+    let guest = leader_pthread_exit_guest();
+    let program = guest.to_str().expect("guest path should be UTF-8");
+    let directory = process_build_root(&format!("leader-exit-{backend}-{mode}"));
+    fs::create_dir_all(&directory).expect("failed to create the verification directory");
+    let verdict = directory.join("verify.json");
+    let _ = fs::remove_file(&verdict);
+    let args = [
+        "--log=info",
+        "--backend",
+        backend,
+        "run",
+        "--strict",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        verdict.to_str().unwrap(),
+        "--",
+        program,
+        mode,
+    ];
+    // The harness retries a typed skid refusal and nothing else, so a hang
+    // killed at the bound stays a failure with its cause named below.
+    let (output, (status, elapsed, bound)) =
+        hermit_test::hermit_output_with(&format!("hermit {args:?}"), || {
+            let _ = fs::remove_file(&verdict);
+            let mut command = hermit_command(&args);
+            let mut child = command
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("failed to spawn hermit");
+            let mut pipes = [
+                child
+                    .stdout
+                    .take()
+                    .map(|p| Box::new(p) as Box<dyn Read + Send>),
+                child
+                    .stderr
+                    .take()
+                    .map(|p| Box::new(p) as Box<dyn Read + Send>),
+            ]
+            .into_iter()
+            .map(|pipe| {
+                let mut pipe = pipe.expect("hermit pipes should be piped");
+                thread::spawn(move || {
+                    let mut bytes = Vec::new();
+                    let _ = pipe.read_to_end(&mut bytes);
+                    bytes
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter();
+            let bound = LOG_CAP_RUN_WAIT_BOUND.mul_f64(dap_wall_timeout_multiplier());
+            let (status, elapsed) = wait_at_most(&mut child, bound);
+            let output = output_of(
+                status,
+                pipes.next().unwrap().join().unwrap(),
+                pipes.next().unwrap().join().unwrap(),
+            );
+            (output, (status, elapsed, bound))
+        });
+    let status = status.unwrap_or_else(|| {
+        panic!(
+            "{backend} {mode} was still running after {elapsed:?} (bound {bound:?}) and was \
+             killed: the run didn't finish, which is how the leader-exit deadlock showed itself, though a stalled host can look the same\nstderr:\n{}",
+            stderr(&output)
+        )
+    });
+    assert!(
+        status.success(),
+        "{backend} {mode}: {status:?} after {elapsed:?}\nstderr:\n{}",
+        stderr(&output)
+    );
+    assert_eq!(stdout(&output), expected, "{backend} {mode}");
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(&verdict).expect("failed to read the verify verdict"))
+            .expect("the verify verdict should be JSON");
+    assert_eq!(report["verdict"], "matched", "{backend} {mode}: {report}");
+    assert_eq!(report["bitwise_parity"], true, "{backend} {mode}: {report}");
+    for side in ["left", "right"] {
+        assert!(
+            report["compared_log_messages"][side]
+                .as_u64()
+                .is_some_and(|n| n > 0),
+            "{backend} {mode} compared no {side} INFO messages: {report}"
+        );
+    }
+}
+
+#[test]
+fn run_kvm_leader_sleep_worker_survives_the_leaders_exit() {
+    if kvm_unavailable("run_kvm_leader_sleep_worker_survives_the_leaders_exit") {
+        return;
+    }
+    assert_leader_exit_mode_at_l2("kvm", "sleep", "sleep worker survived the leader's exit\n");
+}
+
+#[test]
+fn run_kvm_leader_cleartid_wakes_its_worker_to_a_zombie() {
+    if kvm_unavailable("run_kvm_leader_cleartid_wakes_its_worker_to_a_zombie") {
+        return;
+    }
+    assert_leader_exit_mode_at_l2("kvm", "cleartid", "cleartid clear_tid=0 state=Z\n");
+}
+
+#[test]
+fn run_kvm_leader_stat_polling_reaches_the_zombie() {
+    if kvm_unavailable("run_kvm_leader_stat_polling_reaches_the_zombie") {
+        return;
+    }
+    assert_leader_exit_mode_at_l2("kvm", "stat", "stat state=Z\n");
+}
+
+/// The ptrace controls for the KVM modes above: the same guest, bound and
+/// expected stdout, on the backend that never deadlocked.
+#[test]
+fn leader_cleartid_wakes_its_worker_to_a_zombie_on_ptrace() {
+    assert_leader_exit_mode_at_l2("ptrace", "cleartid", "cleartid clear_tid=0 state=Z\n");
+}
+
+#[test]
+fn leader_stat_polling_reaches_the_zombie_on_ptrace() {
+    assert_leader_exit_mode_at_l2("ptrace", "stat", "stat state=Z\n");
+}
+
+/// Linux prints a live task's `Umask` line, and native and strict ptrace
+/// controls show `0077` for a process that set that mask. KVM omits the line
+/// because Detcore has no source for another task's mask
+/// (`OMITTED_STATUS_LINES` in `detcore/src/procfs/task_status.rs`): a second
+/// gap, tracked as dh-09ffe with dh-s8lqhl across processes. The guest keeps
+/// expecting `0077` and prints the absence under that name, so the test
+/// can't pass quietly once the line arrives; it will fail and ask for the
+/// gap's removal.
+#[test]
+fn run_kvm_leader_umask_line_is_the_named_dh_09ffe_gap() {
+    if kvm_unavailable("run_kvm_leader_umask_line_is_the_named_dh_09ffe_gap") {
+        return;
+    }
+    assert_leader_exit_mode_at_l2(
+        "kvm",
+        "umask",
+        "umask expected=0077 actual=missing known-gap=dh-09ffe\n",
+    );
+}
+
+#[test]
+fn leader_umask_line_shows_the_set_mask_on_ptrace() {
+    assert_leader_exit_mode_at_l2("ptrace", "umask", "umask expected=0077 actual=0077\n");
+}
+
 #[test]
 fn run_dbt_verifies_process_wait_lifecycle() {
     if dbt_unavailable("run_dbt_verifies_process_wait_lifecycle") {
