@@ -24,6 +24,12 @@ use crate::artifact::Result;
 use crate::artifact::Runner;
 use crate::artifact::VerifiedCompiledSources;
 
+#[path = "liteinst_inventory_pins.rs"]
+mod inventory_pins;
+
+use inventory_pins::GITLESS_REVERIE_INVENTORY_COUNT;
+use inventory_pins::GITLESS_REVERIE_INVENTORY_SHA256;
+
 /// Wall hang backstop for each Runner: 8x the former wall-primary budgets
 /// (90 s child, 120 s parent), capped at the owner rule's 600 s. CPU is the
 /// primary limit for the child run below; donor job eb64ff5f (2026-11-05,
@@ -347,7 +353,7 @@ fn copied_path_source_checks(case: &Path, original: &Path, runner: &mut Runner) 
                     .as_array()
                     .unwrap()
                     .len(),
-                1509,
+                GITLESS_REVERIE_INVENTORY_COUNT,
             );
         }
         CompiledSourceLayout::GitlinkCheckout => {
@@ -376,28 +382,20 @@ fn copied_path_source_checks(case: &Path, original: &Path, runner: &mut Runner) 
     }
     // The path inventory is the reviewed catalog plus every
     // source-shaped file in the compiled closure, not the git arm's
-    // catalog alone: 1509 entries on this tree. The count was last
-    // set at the 6978e7aa pin (1482), and reconstructing each set
-    // shows only additions since, so this is a move someone landed
-    // rather than a scan that changed its mind. The 3d02ea95 pin
-    // already held 1500, from the LiteInst translator's jit
-    // sources and guests plus two unsafe modules, and the
-    // 2807ab8a pin adds eight more: six jit guest programs,
-    // reverie/src/provider/lifecycle.rs and the in-guest lifecycle
-    // contract tests, and the 47eaad44 pin adds one more,
-    // reverie/src/provider/exec.rs. The catalog itself stayed at 90 rows
-    // throughout, which is why the 91-entry pins don't move. Most
-    // of the closure is LiteInst's fold into Reverie (980 entries),
-    // because the
-    // liteinst package root sits in the metadata graph and the
-    // scan takes every source-shaped file below a package root,
-    // nested crates and tests included. The Git arm's count
-    // panics first when the catalog grows, which is how a closure
-    // move stays hidden behind a one-entry failure.
+    // catalog alone. Most of the closure is LiteInst's fold into
+    // Reverie, because the liteinst package root sits in the
+    // metadata graph and the scan takes every source-shaped file
+    // below a package root, nested crates and tests included. The
+    // count and digest are generated at pin-bump time from the pinned
+    // tree's own producer (liteinst_inventory_pins.rs), since this
+    // test has no fbsource target and a hand-carried count once sat a
+    // whole pin stale. The Git arm's count panics first when the
+    // catalog grows, which is how a closure move stays hidden behind
+    // a one-entry failure.
     let reverie_inventory = observed["authority"]["reverie_inventory"]
         .as_array()
         .unwrap();
-    assert_eq!(reverie_inventory.len(), 1509);
+    assert_eq!(reverie_inventory.len(), GITLESS_REVERIE_INVENTORY_COUNT);
     let mut inventory_paths: Vec<&str> = reverie_inventory
         .iter()
         .map(|entry| entry["relative"].as_str().unwrap())
@@ -430,11 +428,11 @@ fn copied_path_source_checks(case: &Path, original: &Path, runner: &mut Runner) 
     // Digest input format, exactly: the sorted inventory relative
     // paths, one per line — joined with "\n" and terminated by one
     // trailing "\n" — as UTF-8 bytes. Any inventory addition,
-    // removal, or rename changes this digest and must update the
-    // constant deliberately, like the count above.
+    // removal, or rename changes this digest, and the pin procedure
+    // regenerates it with the count above.
     assert_eq!(
         crate::artifact::sha256(format!("{}\n", inventory_paths.join("\n")).as_bytes()),
-        "f257dfe472e6ec397227d8f7ef65216cd0e1bd4cf5ff05212dcd7f45a1ff9316",
+        GITLESS_REVERIE_INVENTORY_SHA256,
     );
     assert_eq!(
         context.compiler_manifest_path()?.as_os_str(),
