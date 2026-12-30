@@ -982,12 +982,19 @@ impl Scheduler {
     /// Which of `shared`'s bits `tid` may itself take: copies claimed for
     /// another live thread of its process are subtracted, so a poller
     /// cannot consume a process-directed copy admission chose for a
-    /// sibling (dh-ng607m R1), a POSIX timer copy generation chose for one
-    /// (`timer_claims`), or a SIGALRM whose taker is another thread. Linux
-    /// flagged the chosen thread alone, so an asleep sibling isn't woken
-    /// for any of them. An unknown thread has no claim contest the
-    /// scheduler can name, so its mask is returned unchanged; the caller's
-    /// own unreadable-sets handling governs that case.
+    /// sibling (dh-ng607m R1), and so are the copies the scheduler
+    /// published itself where Linux's `complete_signal` chooses another
+    /// thread (`published_copies_eligible`), which a timer's copy needs
+    /// for the same reason. A copy claimed for `tid` itself is exempt
+    /// from that second judgement: SIGALRM is always in its set and the
+    /// timer and parent-death sets live as long as the process, so a
+    /// later guest send of a signal one of them once used would otherwise
+    /// be judged as a scheduler-published copy and could be taken from
+    /// the receiver admission already chose. The exemption reaches only
+    /// what another thread's claim left eligible, so a contested bit
+    /// stays subtracted. An unknown thread has no claim contest
+    /// the scheduler can name, so its mask is returned unchanged; the
+    /// caller's own unreadable-sets handling governs that case.
     pub(crate) fn shared_pending_eligible(&self, tid: DetTid, shared: u64) -> u64 {
         let Some(process) = self.thread_tree.process_of(tid) else {
             return shared;
@@ -1006,7 +1013,18 @@ impl Scheduler {
         {
             eligible &= !kernel_signal_bit(libc::SIGALRM);
         }
-        eligible
+        let own_claim = (self
+            .guest_send_claims
+            .get(&tid)
+            .map_or(0, |claim| claim.shared())
+            | self.parked.timer_claims.get(&tid).copied().unwrap_or(0)
+            | if self.parked.alarm_takers.get(&process) == Some(&tid) {
+                kernel_signal_bit(libc::SIGALRM)
+            } else {
+                0
+            })
+            & eligible;
+        self.published_copies_eligible(process, tid, eligible & !own_claim) | own_claim
     }
 
     /// Check every claimed copy again (module docs), at a pass that may begin

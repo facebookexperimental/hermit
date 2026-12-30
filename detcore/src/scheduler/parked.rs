@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
  */
@@ -391,6 +392,14 @@ pub(super) struct ParkedRequests {
     /// Kept until the process's last thread leaves: a signal no longer
     /// pending has no recipients.
     pub published_parent_death_signals: BTreeMap<DetPid, u64>,
+    /// New parent-death copies whose generation step hasn't run yet, in
+    /// publication order. Publication happens in the flush that opens the
+    /// drain, but `note_signal_generation` judges run-queue reach and
+    /// temporary masks, so it waits for the settled point after the
+    /// sigkill fence, the run-queue drains and the step2a barriers, where
+    /// a timer's signal is sent (`note_parent_death_generations`). Host
+    /// timing can't choose which thread takes the signal meanwhile.
+    pub(super) parent_death_generations: Vec<(DetPid, libc::c_int)>,
     /// The signals other than `SIGALRM` (a kernel sigset) of the new POSIX
     /// timer copies Detcore published to each live process
     /// (`publish_posix_timer_expiry`), each of which `select_parked_alarm`
@@ -413,13 +422,15 @@ pub(super) struct ParkedRequests {
     /// The exits whose orphans a placing backend has been asked to place
     /// (`Scheduler::place_orphans_in_backend`), each once.
     pub placed_exits: BTreeSet<ProcessGeneration>,
-    /// For each thread whose parked sleep a pass ended
-    /// (`Scheduler::end_parked_sleep_for_signal`), the copy it was ended for:
-    /// the copy's signal and the queue that holds it. Read while the thread
-    /// still waits to take it (`BlockedPool::woken_sleeps`), so that only a
-    /// process-queue copy makes it that copy's taker
-    /// (`Scheduler::woken_signal_taker`); `Scheduler::select_parked_alarm`
-    /// drops the entry of a thread that left `woken_sleeps`.
+    /// For each thread a pass woke for a copy -- a parked sleep it ended
+    /// (`Scheduler::end_parked_sleep_for_signal`) or a poller it woke for a
+    /// SIGALRM (`Scheduler::wake_polling_alarm_receiver`, always the
+    /// process's copy) -- the copy it was woken for: its signal and the
+    /// queue that holds it. Read while the thread still waits to take it, so
+    /// that only a process-queue copy makes a sleep that copy's taker
+    /// (`Scheduler::woken_signal_taker`) and no process wake is read as a
+    /// wake for a private copy; `Scheduler::select_parked_alarm` drops the
+    /// entry once neither holds.
     pub(super) woken_copies: BTreeMap<DetTid, WokenCopy>,
 }
 
@@ -1594,7 +1605,7 @@ impl Scheduler {
                 // that copy coalesced too, so no thread is chosen for it here:
                 // a gap this shares with SIGALRM.
                 if !receipt.coalesced {
-                    self.note_signal_generation(pid, signo)?;
+                    self.note_signal_generation(pid, signo, true)?;
                     if signo != libc::SIGALRM {
                         *self.parked.published_timer_signals.entry(pid).or_default() |=
                             kernel_signal_bit(signo);
@@ -1665,8 +1676,31 @@ impl Scheduler {
         siginfo[20..24].copy_from_slice(&0_u32.to_ne_bytes());
         let event = SignalEvent::new(signo, siginfo, SignalTarget::Process { pid: process.tgid })
             .map_err(|_| ProtocolFailure::Identity)?;
-        match control.process.publish_parent_death_signal(process, event) {
-            ProcessSignalPublicationResult::Committed(_) => {}
+        let outcome = control.process.publish_parent_death_signal(process, event);
+        match outcome {
+            ProcessSignalPublicationResult::Committed(receipt) => {
+                // A new copy runs Linux's `complete_signal` as a timer's
+                // does, so the walk moves `curr_target`, D1 is named, and a
+                // fatal copy whose only receiver waits where this backend
+                // cannot interrupt it is refused by name rather than left
+                // pending for ever. A coalesced copy chooses nothing
+                // (`legacy_queue`).
+                // The generation step itself waits for the settled point
+                // (`parent_death_generations`), and a copy the leader
+                // ignores isn't noted at all, since Linux discards it in
+                // `prepare_signal` before `complete_signal`.
+                if !receipt.coalesced
+                    && !self.discarded_when_sent_to(
+                        DetTid::from_raw(pending.child.as_raw()),
+                        signo,
+                        None,
+                    )
+                {
+                    self.parked
+                        .parent_death_generations
+                        .push((pending.child, signo));
+                }
+            }
             ProcessSignalPublicationResult::FailedAfterCommit { .. } => {
                 self.parked.failures.push(process);
             }
@@ -1780,12 +1814,27 @@ impl Scheduler {
         self.parked
             .alarm_woken
             .retain(|thread| run_queue.contains_tid(*thread));
-        // A woken sleep's copy is kept while the sleep still waits to take it
-        // (`woken_sleeps`, which its grant or its exit leaves).
+        // A woken thread's copy is kept while it still waits to take it: a
+        // sleep in `woken_sleeps`, which its grant or its exit leaves, or a
+        // poller woken for the copy, still queued holding its
+        // `InboundSignal`. Dropping the poller's record here would let a
+        // later pass read that process wake as a wake for a private copy.
         let woken_sleeps = &self.blocked.woken_sleeps;
-        self.parked
-            .woken_copies
-            .retain(|thread, _| woken_sleeps.contains(thread));
+        let run_queue = &self.run_queue;
+        let next_turns = &self.next_turns;
+        self.parked.woken_copies.retain(|thread, copy| {
+            woken_sleeps.contains(thread)
+                || (run_queue.contains_tid(*thread)
+                    && next_turns.get(thread).is_some_and(|turn| {
+                        turn.req.try_read().is_some_and(|request| {
+                            request.is_ok_and(|request| {
+                                request.resources.get(&ResourceID::InboundSignal(
+                                    crate::types::SigWrapper(copy.signo),
+                                )) == Some(&Permission::W)
+                            })
+                        })
+                    }))
+        });
         for pid in self.real_timers.live_processes() {
             let process_failure = |failure| SelectionFailure {
                 pid,
@@ -1841,12 +1890,18 @@ impl Scheduler {
                     .process
                     .signal_recipients(process, signal)
                     .map_err(|_| process_failure(ProtocolFailure::Identity))?;
+                if recipients.is_empty() {
+                    continue;
+                }
                 // A sleep an earlier pass ended for this copy still waits to
                 // take it (`woken_signal_taker`).
                 if self.woken_signal_taker(pid, signal).is_some() {
                     continue;
                 }
-                for recipient in recipients {
+                // A child wait that a ready child or ECHILD completes is
+                // admitted so that ordinary completion can win, whichever
+                // thread the signal goes to.
+                for recipient in &recipients {
                     let tid = DetTid::from_raw(recipient.task.tid.as_raw());
                     if self.timer_claim_contested_by(tid) {
                         continue;
@@ -1854,6 +1909,40 @@ impl Scheduler {
                     // A child wait that a ready child or ECHILD completes is
                     // admitted so that ordinary completion can win.
                     self.admit_completed_child_wait(pid, tid, recipient.task)?;
+                }
+                // The copy goes to the thread Linux's `complete_signal`
+                // chooses, by the timer step's one rule
+                // (`signal_receiver_and_walk`), not to the first parked
+                // recipient the backend lists. Walking the recipients
+                // instead woke a parked sibling for a copy whose receiver
+                // was queued to run -- a leader woken for a signal of its
+                // own among them, which the timer and SIGALRM steps keep
+                // the copy for -- so the three published families disagreed
+                // on one scheduler state. A receiver that isn't parked
+                // takes the copy at its own boundary or probe, and nothing
+                // is done for it here.
+                let Some(chosen) = self
+                    .signal_receiver_and_walk(pid, &recipients, AlarmReachRule::Backend, signal)
+                    .0
+                else {
+                    continue;
+                };
+                if self.timer_claim_contested_by(chosen) {
+                    continue;
+                }
+                let Some((_, chosen_task)) = self.real_timers.task_identity(pid, chosen) else {
+                    continue;
+                };
+                if self.alarm_reach_for(pid, chosen, chosen_task, signal, false)
+                    != AlarmReach::Parked
+                {
+                    continue;
+                }
+                for recipient in recipients
+                    .into_iter()
+                    .filter(|r| DetTid::from_raw(r.task.tid.as_raw()) == chosen)
+                {
+                    let tid = chosen;
                     // A parked sleep ends in its own turn for the published
                     // signal, as for a SIGALRM (`end_parked_sleep_for_signal`),
                     // or stays parked to complete at its own pop.
@@ -2064,28 +2153,35 @@ impl Scheduler {
     /// `complete_signal` chooses one thread per generated copy, so while that
     /// thread waits, the copy has its receiver: no later pass wakes another
     /// thread's sleep for it. A sleep ended for the thread's own copy of the
-    /// same signal is no taker of the process's: Linux keeps the two queues
-    /// apart, and passes over a thread with a signal of its own pending
-    /// (`alarm_wants`).
+    /// same signal isn't recorded here, since Linux keeps the two queues
+    /// apart and only a process wake binds this copy to a thread. That
+    /// thread can still be chosen for the process copy, though: it was
+    /// woken at a committed point and hasn't run since, so the signal it
+    /// was woken for doesn't make it busy, as on ptrace
+    /// (`kernel_sent_wants`, `signal_wants`).
     fn woken_signal_taker(&self, pid: DetPid, signo: libc::c_int) -> Option<DetTid> {
         let inbound = ResourceID::InboundSignal(crate::types::SigWrapper(signo));
-        // The signal and queue identify the copy; its due time doesn't, and
-        // a stored copy usually carries one.
-        self.blocked.woken_sleeps.iter().copied().find(|thread| {
-            self.parked
-                .woken_copies
-                .get(thread)
-                .is_some_and(|copy| copy.signo == signo && copy.queue == CopyQueue::Process)
-                && self.registered_process(*thread) == Some(pid)
-                && self.run_queue.contains_tid(*thread)
-                && self
-                    .next_turns
-                    .get(thread)
-                    .and_then(|turn| turn.req.try_read())
-                    .is_some_and(|request| {
-                        request.is_ok_and(|request| request.resources.contains_key(&inbound))
-                    })
-        })
+        // Every thread woken for the copy, a poller as well as a sleep:
+        // its request was already substituted with the wake, so another
+        // thread taking the copy would leave it a spurious EINTR.
+        self.parked
+            .woken_copies
+            .iter()
+            .filter(|(_, held)| held.signo == signo && held.queue == CopyQueue::Process)
+            .map(|(thread, _)| *thread)
+            .find(|thread| {
+                self.registered_process(*thread) == Some(pid)
+                    && self.run_queue.contains_tid(*thread)
+                    && self
+                        .next_turns
+                        .get(thread)
+                        .and_then(|turn| turn.req.try_read())
+                        .is_some_and(|request| {
+                            request.is_ok_and(|request| {
+                                request.resources.get(&inbound) == Some(&Permission::W)
+                            })
+                        })
+            })
     }
 
     /// The SIGALRM step of `select_parked_alarm` for `pid`, whose exact
@@ -2194,6 +2290,21 @@ impl Scheduler {
                         && !turn.resp.is_full()
                 }) {
                     self.refuse_contested_guest_send_claim(pid, tid);
+                    // A thread woken for a signal of its own, a sleep or a
+                    // poller alike, keeps the alarm priority for this copy,
+                    // as one this
+                    // pass ended does above: without it the unmarked
+                    // InboundSignal turn waits behind the run queue's own
+                    // choice, which could take the copy first, and step 3
+                    // serves no taker at all (`takes_alarm_priority`).
+                    // A recorded wake, not the bare request: an unmarked
+                    // delivery files the same write-only shape in the tests
+                    // that pin it waiting its place.
+                    if self.blocked.woken_sleeps.contains(&tid)
+                        || self.parked.woken_copies.contains_key(&tid)
+                    {
+                        self.parked.alarm_woken.insert(tid);
+                    }
                     self.parked.alarm_takers.insert(pid, tid);
                 }
             }
@@ -2296,7 +2407,7 @@ impl Scheduler {
             let Some((_, task)) = self.real_timers.task_identity(pid, tid) else {
                 continue;
             };
-            if self.alarm_reach(pid, tid, task) != AlarmReach::Parked {
+            if self.alarm_reach_for(pid, tid, task, signal, false) != AlarmReach::Parked {
                 continue;
             }
             let Some(recipient) = recipients
@@ -2532,6 +2643,172 @@ impl Scheduler {
         (bits != 0).then(|| bits.trailing_zeros() as libc::c_int + 1)
     }
 
+    /// Which of `own`, the signals pending for `thread` alone, end its
+    /// parked `pause` or `nanosleep`: every one for a `pause`, and for a
+    /// `nanosleep` every one but a default job-control stop or SIGSTOP,
+    /// which Linux restarts the sleep after (`own_signal_to_end_sleep`).
+    /// Empty where the thread holds no parked sleep.
+    fn sleep_ending_own_signals(&self, thread: DetTid, state: &KernelSignalState, own: u64) -> u64 {
+        match self.parked_sleep_policy(thread) {
+            Some(ParkedWaitPolicy::PauseNoHandlerRestart) => own,
+            Some(ParkedWaitPolicy::NanosleepNoHandlerRestart { absolute_deadline })
+                if absolute_deadline > self.committed_time =>
+            {
+                own & !(state.default_job_control_stops() | kernel_signal_bit(libc::SIGSTOP))
+            }
+            Some(ParkedWaitPolicy::NanosleepNoHandlerRestart { .. }) | None => 0,
+        }
+    }
+
+    /// Which of `shared`'s bits a scheduler-published copy still leaves
+    /// `tid` eligible for, in `pid`: a copy Linux's `complete_signal`
+    /// chooses another thread for is subtracted, so this thread's poll
+    /// retry cannot consume it (`Scheduler::shared_pending_eligible`).
+    ///
+    /// Linux wakes one thread per generated copy and leaves the rest
+    /// asleep, so a waiter in `poll` never returns for a timer copy the
+    /// running leader takes. Hermit revisits that poll in turns of its
+    /// own, and each retry checks the pending sets as an entry would, so
+    /// without this the waiter ran the handler whenever its retry came
+    /// before the leader's next boundary. The choice is re-derived here
+    /// from committed state, as every selection pass derives it
+    /// (`signal_receiver_and_walk`), rather than recorded at the
+    /// generation: a receiver that blocks or exits meanwhile leaves the
+    /// copy to the next thread that wants it, as in Linux.
+    ///
+    /// The caller is in that walk, as the polling candidate it is
+    /// (`alarm_reach_for`), judged by its own mask, busyness and exit
+    /// state like every sibling. The caller is explicit because
+    /// correctness shouldn't hang on an empty request slot. Step 6 has
+    /// usually requeued the granted thread with its request consumed,
+    /// and that queued representation was inert rather than wrong: it
+    /// put the caller in the walk, judged by its own state, so the
+    /// ordinary retry already got the right answer. Only queue absence
+    /// could change it. An absent caller read as out of reach, so two
+    /// pollers for one copy would each see the walk name the other and
+    /// suppress each other for ever. Nobody has established that a
+    /// production route reaches the absent state, so the absent-caller
+    /// unit case guards this function rather than a hang anyone was
+    /// shown to hit; `twopoll` is the end-to-end liveness case, and it
+    /// would have passed before this change. With the caller counted,
+    /// the walk names the same thread whichever retry runs first, and
+    /// that thread's retry takes the copy.
+    ///
+    /// Two committed facts come before the re-derived walk, because the
+    /// walk alone does not hold history. A sleep an earlier pass ended
+    /// for this copy already owns it (`woken_signal_taker`, as both
+    /// selection steps treat it), so no retry takes it in that thread's
+    /// place. A copy claimed for the caller itself never reaches here:
+    /// `shared_pending_eligible` exempts it, since a guest send can
+    /// reuse a signal a timer or a parent death once published, and the
+    /// judged sets below are kept for the process's whole life. A
+    /// receiver that only became busy meanwhile has no such record: a
+    /// runnable one takes the copy at its boundary before a polling band
+    /// runs, and a parked sleep is the woken taker above, so what remains
+    /// is a sibling poller another turn made busy, which this
+    /// re-derivation passes over where Linux had already woken it.
+    /// Recording the generation choice would need the retargeting rules
+    /// the re-derivation avoids, and that shape is unprobed: nobody has
+    /// run a guest in which a runnable leader keeps the polling band
+    /// waiting while a later thread-directed timer makes the chosen
+    /// poller busy, so a divergence there would still need a pin or a
+    /// named refusal.
+    ///
+    /// Where the choice cannot be named, this retry keeps waiting. An
+    /// unknown temporary mask chooses nothing in the selection pass, so
+    /// it must not deliver here either; a failed identity or recipients
+    /// read is that pass's protocol failure at its next run, and
+    /// guessing a receiver in the meantime could run the handler on the
+    /// wrong thread. A copy no thread wants now is a different answer:
+    /// Linux leaves it in the shared queue for the first thread that can
+    /// take it, so nothing is subtracted, and a caller that blocks it
+    /// still does not return for it, since its own mask decides that.
+    ///
+    /// Only the copies the scheduler publishes itself are judged: SIGALRM,
+    /// a POSIX timer's other signals, and a parent-death signal. A guest
+    /// send carries its claim already, and a SIGCHLD names its creator,
+    /// not the leader this walk names.
+    pub(super) fn published_copies_eligible(&self, pid: DetPid, tid: DetTid, shared: u64) -> u64 {
+        let Some(control) = self.parked.control.clone() else {
+            return shared;
+        };
+        let published = kernel_signal_bit(libc::SIGALRM)
+            | self
+                .parked
+                .published_timer_signals
+                .get(&pid)
+                .copied()
+                .unwrap_or(0)
+            | self
+                .parked
+                .published_parent_death_signals
+                .get(&pid)
+                .copied()
+                .unwrap_or(0);
+        let mut judged = shared & published;
+        if judged == 0 {
+            return shared;
+        }
+        let Ok(process) = self.real_timers.process_identity(pid) else {
+            // The selection pass owns this protocol failure; until it
+            // runs, no judged copy is this retry's to take.
+            return shared & !judged;
+        };
+        let mut eligible = shared;
+        while judged != 0 {
+            let signo = judged.trailing_zeros() as libc::c_int + 1;
+            judged &= judged - 1;
+            // A sleep an earlier pass ended for this copy owns it, as at
+            // both selection steps, whatever the walk would name now.
+            if let Some(taker) = self.woken_signal_taker(pid, signo) {
+                if taker != tid {
+                    eligible &= !kernel_signal_bit(signo);
+                }
+                continue;
+            }
+            let recipients = if signo == libc::SIGALRM {
+                control.process.alarm_recipients(process)
+            } else {
+                control.process.signal_recipients(process, signo)
+            };
+            let Ok(recipients) = recipients else {
+                eligible &= !kernel_signal_bit(signo);
+                continue;
+            };
+            // No recipients is not skipped: a temporary mask can admit a
+            // copy the backend's set does not hold, and the walk reads it.
+            let (choice, _) = self.signal_choice_and_walk(
+                pid,
+                &recipients,
+                AlarmReachRule::Backend,
+                signo,
+                Some(tid),
+            );
+            use super::process_signal_receiver::ProcessSignalReceiver;
+            match choice {
+                ProcessSignalReceiver::Thread { thread, .. } if thread == tid => {}
+                ProcessSignalReceiver::Thread { .. } | ProcessSignalReceiver::UnknownMask(_) => {
+                    eligible &= !kernel_signal_bit(signo);
+                }
+                // The shared queue keeps the copy for the first thread
+                // that can take it. `complete_signal` returns nothing
+                // else today; any other outcome keeps this retry
+                // waiting rather than failing open.
+                ProcessSignalReceiver::SharedQueue => {}
+                ProcessSignalReceiver::OutOfSchedule(_)
+                | ProcessSignalReceiver::TakenOutOfTurn(_)
+                | ProcessSignalReceiver::SenderTakesIt
+                | ProcessSignalReceiver::AlreadyQueued
+                | ProcessSignalReceiver::ExecInFlight
+                | ProcessSignalReceiver::NotModeled
+                | ProcessSignalReceiver::ScheduleRunsFirst { .. } => {
+                    eligible &= !kernel_signal_bit(signo);
+                }
+            }
+        }
+        eligible
+    }
+
     /// Whether `thread` has a signal pending for it alone that it neither
     /// blocks nor ignores (Linux's `task_sigpending` after `prepare_signal`
     /// dropped the ignored ones), read as `alarm_wants` reads a busy thread
@@ -2617,20 +2894,40 @@ impl Scheduler {
         rule: AlarmReachRule,
         signo: libc::c_int,
     ) -> (Option<DetTid>, Option<DetTid>) {
-        let leader = DetTid::from_raw(pid.as_raw());
-        let threads = self.signal_wants(pid, recipients, rule, signo);
-        let curr_target = self
-            .signal_curr_targets
-            .get(&pid)
-            .copied()
-            .unwrap_or(leader);
-        match super::process_signal_receiver::complete_signal(&threads, leader, curr_target) {
+        match self.signal_choice_and_walk(pid, recipients, rule, signo, None) {
             (
                 super::process_signal_receiver::ProcessSignalReceiver::Thread { thread, .. },
                 moved,
             ) => (Some(thread), moved),
             _ => (None, None),
         }
+    }
+
+    /// [`Self::signal_receiver_and_walk`] with Linux's whole answer kept,
+    /// so a caller can tell a copy nobody wants from one whose choice an
+    /// unknown mask leaves unknown, and with `polling_caller`, the thread
+    /// asking in its own poll retry, counted as the polling candidate it
+    /// is (`alarm_reach_for`). Every other thread, and every caller that
+    /// passes `None`, keeps the reach its committed state gives it.
+    fn signal_choice_and_walk(
+        &self,
+        pid: DetPid,
+        recipients: &[reverie::SignalRecipient],
+        rule: AlarmReachRule,
+        signo: libc::c_int,
+        polling_caller: Option<DetTid>,
+    ) -> (
+        super::process_signal_receiver::ProcessSignalReceiver,
+        Option<DetTid>,
+    ) {
+        let leader = DetTid::from_raw(pid.as_raw());
+        let threads = self.signal_wants(pid, recipients, rule, signo, polling_caller);
+        let curr_target = self
+            .signal_curr_targets
+            .get(&pid)
+            .copied()
+            .unwrap_or(leader);
+        super::process_signal_receiver::complete_signal(&threads, leader, curr_target)
     }
 
     /// Whether each live thread of `pid`, in thread-ID order, wants a copy of
@@ -2650,6 +2947,11 @@ impl Scheduler {
     /// (`sigtimedwait_sets`), which Linux unblocks for the wait
     /// (kernel/signal.c:3776-3777). An unknown temporary mask makes the
     /// choice unknown, and nothing is chosen.
+    ///
+    /// `polling_caller` is the thread asking in its own poll retry, if
+    /// any: it reaches the walk as a poller (`alarm_reach_for`) and is
+    /// then judged by its own mask, busyness and exit state below, as
+    /// every sibling is. Nothing forces it to want the signal.
     ///
     /// Under `AlarmReachRule::Backend`, on a backend that cannot interrupt a
     /// blocked wait for a signal (`passes_over_waits_it_cannot_interrupt`),
@@ -2679,6 +2981,7 @@ impl Scheduler {
         recipients: &[reverie::SignalRecipient],
         rule: AlarmReachRule,
         signo: libc::c_int,
+        polling_caller: Option<DetTid>,
     ) -> Vec<(DetTid, super::process_signal_receiver::Wants)> {
         use super::process_signal_receiver::Wants;
         let bit = kernel_signal_bit(signo);
@@ -2692,7 +2995,13 @@ impl Scheduler {
                 // the backend can interrupt such a wait (N8a).
                 if rule == AlarmReachRule::Backend
                     && self.passes_over_waits_it_cannot_interrupt()
-                    && self.alarm_reach(pid, thread, identity) == AlarmReach::OutOfReach
+                    && self.alarm_reach_for(
+                        pid,
+                        thread,
+                        identity,
+                        signo,
+                        polling_caller == Some(thread),
+                    ) == AlarmReach::OutOfReach
                 {
                     return (thread, Wants::No);
                 }
@@ -2733,13 +3042,79 @@ impl Scheduler {
                 // while a timer copy it was already chosen for does, since
                 // Linux flagged it for that copy.
                 let claimed = self.parked.timer_claims.get(&thread).copied().unwrap_or(0);
+                // A signal Linux already woke this thread for does not make
+                // it busy, as on ptrace (`kernel_sent_wants`): the thread
+                // dequeues its own queue first and is running again before a
+                // later copy is generated, so the later choice must not pass
+                // it over for that copy. Here the wake has two committed
+                // forms. The scheduler may have ended the sleep already and
+                // queued the thread for its signal
+                // (`committed_own_signal_wake`), which a later pass of the
+                // same turn then reads; or the `pause` or `nanosleep` may
+                // still be parked with the signal pending, because a timer
+                // copy is published before the pass that ends the sleep
+                // (`observe_parked_thread_woken_by_its_own_signal`). Linux
+                // woke it at the send either way (`complete_signal`
+                // names a thread-directed send's target), so the signals
+                // that end that sleep are not busyness. A vfork parent and a
+                // queued thread with a signal nobody woke it for stay busy:
+                // Linux leaves the first asleep and passes over the second.
+                // Linux's `wants_signal` takes SIGKILL whatever else is
+                // pending (kernel/signal.c:954-955), which a POSIX timer
+                // or a parent-death signal can publish.
+                if bit == kernel_signal_bit(libc::SIGKILL) {
+                    return (thread, Wants::Yes);
+                }
+                // A thread already chosen for another copy in the shared
+                // queue has been woken for it, so Linux passes it over
+                // (`signal_wake_up` sets `TIF_SIGPENDING`, as
+                // `kernel_sent_wants` and `controlled_wants` read it): a
+                // guest send's shared claim, a process-signal taker mark,
+                // the SIGALRM step's taker, or a sleep or poller woken for
+                // a process copy. The copy being judged doesn't count,
+                // since its chosen thread is the receiver rather than a
+                // busy bystander, and a private claim isn't listed because
+                // the private pending set below already carries it, with
+                // the committed-wake correction applied.
+                let chosen = self
+                    .process_signal_takers
+                    .get(&thread)
+                    .copied()
+                    .unwrap_or(0)
+                    | self
+                        .guest_send_claims
+                        .get(&thread)
+                        .map_or(0, |claim| claim.shared())
+                    | if self.parked.alarm_takers.get(&pid) == Some(&thread) {
+                        kernel_signal_bit(libc::SIGALRM)
+                    } else {
+                        0
+                    }
+                    | match self.parked.woken_copies.get(&thread) {
+                        Some(copy) if copy.queue == CopyQueue::Process => {
+                            kernel_signal_bit(copy.signo)
+                        }
+                        _ => 0,
+                    };
+                // A record counts only where a copy still stands behind it.
+                // A generation reads these tables before the pass that
+                // cleans them up, so a copy dequeued into a delivery turn,
+                // consumed through `SIG_IGN` or a wait set, or blocked
+                // since the choice would otherwise make its thread busy for
+                // a signal pending nowhere. That corrupted `curr_target`
+                // and could end a run with a fatal refusal the leader would
+                // have taken, or suppress one over an unreachable wait.
                 let busy = !outside
                     && (claimed & !bit != 0
                         || self.read_guest_signal_state(thread).is_ok_and(|state| {
                             let mask = temporary.unwrap_or(state.blocked) & !waited;
-                            self.own_signals_to_take(thread, &state, mask)
-                                & !self.committed_own_wake_on_controlled_backend(thread, bit)
-                                != 0
+                            if chosen & !bit & state.shared_pending & !mask != 0 {
+                                return true;
+                            }
+                            let own = self.own_signals_to_take(thread, &state, mask);
+                            let woken = self.committed_own_wake_on_controlled_backend(thread, bit)
+                                | (self.sleep_ending_own_signals(thread, &state, own) & !bit);
+                            own & !woken != 0
                         }));
                 (thread, if busy { Wants::Busy } else { Wants::Yes })
             })
@@ -2773,6 +3148,31 @@ impl Scheduler {
         pid: DetPid,
         tid: DetTid,
         task: reverie::SignalTaskIdentity,
+    ) -> AlarmReach {
+        self.alarm_reach_for(pid, tid, task, libc::SIGALRM, false)
+    }
+
+    /// [`Self::alarm_reach`], with `polling_caller` set for the thread
+    /// asking in its own poll retry (`published_copies_eligible`, whose
+    /// only production route is the restartable `poll` or unmasked
+    /// `ppoll` retry). That thread polls, whatever its queue
+    /// representation says mid-turn: step 6 usually requeues a granted
+    /// thread with its request consumed, so the empty slot read as
+    /// queued work, and a caller absent from the queue read as out of
+    /// reach, which is how two pollers could each see the walk name the
+    /// other. Only the queue-absence and empty-request answers change.
+    /// A vfork parent, a call outside the schedule, a parked wait, a
+    /// backend-served suspend and a filed request all keep their own
+    /// reach, a temporary mask without the EINTR marker included, so the
+    /// caller is put back in the state it occupies rather than forced to
+    /// want the signal.
+    fn alarm_reach_for(
+        &self,
+        pid: DetPid,
+        tid: DetTid,
+        task: reverie::SignalTaskIdentity,
+        signo: libc::c_int,
+        polling_caller: bool,
     ) -> AlarmReach {
         if self.vfork_barriers.contains_key(&tid) {
             return AlarmReach::VforkParent;
@@ -2809,11 +3209,18 @@ impl Scheduler {
         if self.backend_suspend_mask(tid).is_some() {
             return AlarmReach::BackendSuspend;
         }
-        if !self.run_queue.contains_tid(tid) {
+        if !polling_caller && !self.run_queue.contains_tid(tid) {
             return AlarmReach::OutOfReach;
         }
         let Some(Ok(request)) = turn.req.try_read() else {
-            return AlarmReach::Queued;
+            // The grant consumed the caller's retry, so its slot is empty
+            // while its poll runs; any other queued thread with no filed
+            // request is queued to run.
+            return if polling_caller {
+                AlarmReach::Poll
+            } else {
+                AlarmReach::Queued
+            };
         };
         if request.resources.len() != 1
             || !request
@@ -2837,11 +3244,29 @@ impl Scheduler {
         // a lone masked `ppoll` that Linux chooses would have had a fatal
         // SIGALRM refused (the coord7 review of
         // https://github.com/rrnewton/hermit/pull/5221, finding 5).
-        if request.signal_interrupt_errno() == Some(reverie::syscalls::Errno::EINTR.into_raw())
-            && (matches!(request.fyi.as_str(), "select" | "pselect6")
+        let eintr =
+            request.signal_interrupt_errno() == Some(reverie::syscalls::Errno::EINTR.into_raw());
+        if eintr
+            && (request.fyi.as_str() == "pselect6"
                 || (request.fyi.as_str() == "ppoll" && request.blocked_signal_mask.is_some()))
         {
             return AlarmReach::TakesAtItsProbe;
+        }
+        // Raw `select` on this backend has no kernel signal state in its
+        // probe (`handle_internal_select` reads it only where the backend
+        // can interrupt a blocked wait), and a zero-timeout probe dequeues
+        // nothing, so the probe never takes a pending copy. The SIGALRM
+        // guest still progresses because the copy stays pending for the
+        // thread's own boundary beside a sibling nobody woke, and changing
+        // that established shape isn't this change's business. For another
+        // published signal the same answer would suppress a reachable
+        // `poll` sibling for ever, so the backend rule passes it over (D1).
+        if eintr && request.fyi.as_str() == "select" {
+            return if signo == libc::SIGALRM {
+                AlarmReach::TakesAtItsProbe
+            } else {
+                AlarmReach::OutOfReach
+            };
         }
         if request.blocked_signal_mask.is_some() || request.blocked_signal_mask_unknown {
             // No polled call carries a temporary mask without the EINTR
@@ -2850,7 +3275,37 @@ impl Scheduler {
             // never take.
             return AlarmReach::OutOfReach;
         }
-        AlarmReach::Poll
+        if signo == libc::SIGALRM {
+            // The SIGALRM step wakes every such poller
+            // (`wake_polling_alarm_receiver`).
+            return AlarmReach::Poll;
+        }
+        // No step wakes a poller for another published signal. Only a
+        // `poll` or unmasked `ppoll` retry reads the pending sets itself
+        // (`entry_pending_interrupts` through `shared_pending_eligible`),
+        // and an `rt_sigtimedwait` probe takes a copy of a signal in its
+        // wait set and nothing else. An `epoll_wait`, an unmasked
+        // `epoll_pwait`, a receive, a read or write retry and a
+        // `rt_sigtimedwait` waiting for another signal therefore wait
+        // where this backend cannot interrupt them for this copy. Counting
+        // one as reachable chose it, did nothing for it, and subtracted
+        // the copy from a `poll` sibling that could have taken it, which
+        // hung both. D1 passes it over instead, and a sole fatal copy
+        // reaches the named refusal in `note_signal_generation`.
+        if self
+            .sigtimedwait_sets
+            .get(&tid)
+            .is_some_and(|waited| waited & kernel_signal_bit(signo) != 0)
+        {
+            return AlarmReach::TakesAtItsProbe;
+        }
+        // The call's name, not its wake contract: `Interruptible` also
+        // covers the epoll forms, whose retry never reads the pending sets.
+        if eintr && matches!(request.fyi.as_str(), "poll" | "ppoll") {
+            AlarmReach::Poll
+        } else {
+            AlarmReach::OutOfReach
+        }
     }
 
     /// Wake `tid`, the receiver of a SIGALRM pending in its process's shared
@@ -2898,6 +3353,19 @@ impl Scheduler {
         let woken = self.force_unblock_thread_at(tid, request, true);
         if woken {
             self.parked.alarm_woken.insert(tid);
+            // The copy is the process's, recorded as a woken sleep's is, so
+            // no later choice reads this wake as one for a private copy of
+            // the same signal (`committed_own_signal_wake`) and the poller
+            // stays busy for another signal meanwhile.
+            self.parked.woken_copies.insert(
+                tid,
+                WokenCopy {
+                    signo: libc::SIGALRM,
+                    queue: CopyQueue::Process,
+                    due: None,
+                    committed_at: None,
+                },
+            );
         }
         woken
     }
@@ -3091,7 +3559,7 @@ impl Scheduler {
     /// name (`fatal_alarm_refusal`), so a passed-over thread never delays a
     /// fatal signal.
     pub(super) fn note_alarm_generation(&mut self, pid: DetPid) -> Result<(), ProtocolFailure> {
-        self.note_signal_generation(pid, libc::SIGALRM)
+        self.note_signal_generation(pid, libc::SIGALRM, true)
     }
 
     /// [`Self::note_alarm_generation`] for a new copy of any signal `signo` in
@@ -3101,10 +3569,35 @@ impl Scheduler {
     /// The walk is the one rule, with `signo`'s number, among the backend's
     /// recipients for `signo` (`signal_receiver_and_walk`); D1 and a fatal
     /// copy are named and refused as for a SIGALRM (`fatal_signal_refusal`).
+    /// Runs the generation step for parent-death copies published since
+    /// the last drain, at the settled point after every barrier. A failure
+    /// is reported as a backend failure of that process, as a publication
+    /// failure is.
+    pub(super) fn note_parent_death_generations(&mut self) {
+        for (pid, signo) in std::mem::take(&mut self.parked.parent_death_generations) {
+            if let Err(failure) = self.note_signal_generation(pid, signo, false) {
+                tracing::error!(
+                    "[scheduler] noting parent-death signal {signo} for process {pid} failed: {failure:?}"
+                );
+                if let Some(wake) =
+                    self.report_backend_failure_location(super::BackendFailureLocation {
+                        pid: reverie::Pid::from_raw(pid.as_raw()),
+                        tid: None,
+                        phase: "KVM parent-death signal generation",
+                    })
+                {
+                    self.parked.failure_wakes.push(wake);
+                    self.parked.wake.try_put(());
+                }
+            }
+        }
+    }
+
     pub(super) fn note_signal_generation(
         &mut self,
         pid: DetPid,
         signo: libc::c_int,
+        claims: bool,
     ) -> Result<(), ProtocolFailure> {
         let Some(control) = self.parked.control.clone() else {
             return Ok(());
@@ -3124,7 +3617,7 @@ impl Scheduler {
         // leaves at most one claimant per process and signal, including
         // where this generation chooses nobody.
         self.audit_timer_claims();
-        if signo != libc::SIGALRM && (1..=31).contains(&signo) {
+        if claims && signo != libc::SIGALRM && (1..=31).contains(&signo) {
             let bit = kernel_signal_bit(signo);
             for thread in self.process_signal_targets(pid) {
                 if let Some(bits) = self.parked.timer_claims.get_mut(&thread) {
@@ -3147,8 +3640,9 @@ impl Scheduler {
             tracing::debug!(
                 "[dtid {}] {} for process {} goes to {}: Linux wakes this thread, \
                  which waits where this backend cannot interrupt the wait (a futex \
-                 wait, a call outside the schedule, or another wait outside the run \
-                 queue; KVM gap D1 until N8a, \
+                 wait, a call outside the schedule, another wait outside the run \
+                 queue, or a poller no selection step can wake for this signal; \
+                 KVM gap D1 until N8a, \
                  https://github.com/rrnewton/hermit/issues/4929)",
                 linux,
                 crate::types::SigWrapper(signo),
@@ -3168,7 +3662,8 @@ impl Scheduler {
         // stands as a claim rather than ending with `curr_target`. A
         // coalesced copy never reaches here and a discarded one isn't
         // published, so neither claims anything.
-        if signo != libc::SIGALRM
+        if claims
+            && signo != libc::SIGALRM
             && (1..=31).contains(&signo)
             && let Some(chosen) = chosen
         {
@@ -3212,7 +3707,8 @@ impl Scheduler {
         state.default_action_ends_process(signo).then(|| {
             format!(
                 "hermit: unsupported on the KVM backend: interrupting a futex wait, a call \
-                 outside the schedule, or another wait outside the run queue for a signal. \
+                 outside the schedule, another wait outside the run queue, or a poller no \
+                 selection step can wake for this signal. \
                  A {signal} for process {pid}, whose action is the default, which ends the \
                  process, goes to dtid {linux}, which waits in such a wait, and no other \
                  thread can take it now; Linux ends the process at once, and here it would end \

@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
  */
@@ -12340,6 +12341,18 @@ fn choose_alarm_receiver(
     threads: &[AlarmThread],
     curr_target: Option<i32>,
 ) -> (Scheduler, Arc<Backend>, ParkedResponses) {
+    let (mut s, b, parked) = alarm_receiver_fixture(threads, curr_target);
+    s.select_parked_alarm().unwrap();
+    (s, b, parked)
+}
+
+/// [`choose_alarm_receiver`]'s process, before any selection pass runs:
+/// the state a timer publication judges, since a copy is published before
+/// the pass that ends a sleep for it (`note_signal_generation`).
+fn alarm_receiver_fixture(
+    threads: &[AlarmThread],
+    curr_target: Option<i32>,
+) -> (Scheduler, Arc<Backend>, ParkedResponses) {
     let (mut s, b) = fixture();
     let mut parked = Vec::new();
     for (i, state) in threads.iter().enumerate() {
@@ -12463,7 +12476,6 @@ fn choose_alarm_receiver(
             .insert(DetPid::from_raw(100), DetTid::from_raw(target));
     }
     s.committed_time = at(10);
-    s.select_parked_alarm().unwrap();
     (s, b, parked)
 }
 
@@ -12829,6 +12841,637 @@ fn a_parked_thread_with_its_own_signal_pending_is_woken_without_a_sigalrm() {
         );
         assert!(b.permits.lock().unwrap().is_empty(), "{case}");
         assert!(!s.backend_failed(), "{case}");
+    }
+}
+
+/// A leader Linux woke for its own SIGUSR1 is not busy for a SIGALRM a
+/// later pass of the same turn judges, so that pass leaves its parked
+/// sibling asleep. The first pass ends the leader's `pause` for the
+/// signal it was woken for and admits nothing else for the process; the
+/// next pass reads it queued for that signal, where counting the copy as
+/// busyness gave the SIGALRM to the sibling, whose sleep Linux never
+/// ends for it (tests/c/alarm_receiver_reach.c's `busypause`). Linux
+/// dequeues the leader's own queue first, so it is running again before
+/// the expiry, and `complete_signal` names it.
+#[test]
+fn a_leader_woken_for_its_own_signal_keeps_a_later_copy_from_its_sibling() {
+    let (mut s, b, parked) =
+        choose_alarm_receiver(&[AlarmThread::BusyPause, AlarmThread::Pause], None);
+    assert_eq!(
+        alarm_action(&s, &parked),
+        (None, Some(DetTid::from_raw(100)))
+    );
+    s.select_parked_alarm().unwrap();
+    assert!(
+        !s.blocked.woken_sleeps.contains(&DetTid::from_raw(101)),
+        "the sibling stays asleep"
+    );
+    let recipients = b
+        .alarm_recipients(task(100, 100).process)
+        .expect("recipients");
+    assert_eq!(
+        s.alarm_receiver(DetPid::from_raw(100), &recipients),
+        Some(DetTid::from_raw(100))
+    );
+    assert!(!s.backend_failed());
+}
+
+/// A poll retry may not take a scheduler-published copy Linux's
+/// `complete_signal` gives another thread, and may take the one nobody
+/// else wants. The waiter holding the turn is in the walk as a polling
+/// candidate, so the walk names the running leader in the first case and
+/// the waiter itself in the second, where the leader blocks the signal;
+/// the sole taker's wait then ends, as Linux would have woken it
+/// (tests/c/alarm_receiver_reach.c's `mixedtaken` and `mixedlate`).
+#[test]
+fn a_poll_retry_takes_only_a_published_copy_nobody_else_wants() {
+    for (leader_blocks, eligible) in [(false, 0), (true, SIGALRM_BIT)] {
+        let (mut s, b) = fixture();
+        let (leader, _, _) = add(&mut s, 100, 100);
+        let (waiter, _, _) = add(&mut s, 100, 101);
+        report_signal_sets(
+            &b,
+            100,
+            100,
+            reverie::SignalSets::new(
+                0,
+                SIGALRM_BIT,
+                if leader_blocks { SIGALRM_BIT } else { 0 },
+                0,
+                SIGALRM_BIT,
+            ),
+        );
+        report_signal_sets(
+            &b,
+            100,
+            101,
+            reverie::SignalSets::new(0, SIGALRM_BIT, 0, 0, SIGALRM_BIT),
+        );
+        if !leader_blocks {
+            b.recipients.lock().unwrap().push(SignalRecipient {
+                task: task(100, 100),
+            });
+        }
+        b.recipients.lock().unwrap().push(SignalRecipient {
+            task: task(100, 101),
+        });
+        file_ordinary(&mut s, leader);
+        s.runqueue_push_back(leader);
+        file_poller(&mut s, waiter, "poll", Some(Errno::EINTR));
+        assert!(s.run_queue.remove_tid(waiter), "the waiter holds the turn");
+        assert_eq!(
+            s.shared_pending_eligible(waiter, SIGALRM_BIT),
+            eligible,
+            "leader blocks {leader_blocks}"
+        );
+    }
+}
+
+/// SIGUSR1's bit, the POSIX timer's signal in the poll-retry cases below.
+/// SIGALRM won't do: the alarm step wakes its polling receiver, so only a
+/// copy whose selection step serves parked threads alone reaches a retry
+/// with nobody woken for it, as a parent-death copy does too.
+const TIMER_BIT: u64 = 1 << (libc::SIGUSR1 - 1);
+
+/// Process 100 with a POSIX timer's SIGUSR1 pending in its shared queue:
+/// the leader queued to run, blocking it where `leader_blocks`, and one
+/// polling worker per entry of `workers` (TIDs 101 on), each entry its
+/// (own pending, blocked) sets. The backend reports every thread whose
+/// own mask leaves SIGUSR1 unblocked as a recipient for it.
+fn timer_copy_pollers(
+    leader_blocks: bool,
+    workers: &[(u64, u64)],
+) -> (Scheduler, Arc<Backend>, Vec<DetTid>) {
+    let (mut s, b) = fixture();
+    let (leader, _, _) = add(&mut s, 100, 100);
+    let leader_mask = if leader_blocks { TIMER_BIT } else { 0 };
+    report_signal_sets(
+        &b,
+        100,
+        100,
+        reverie::SignalSets::new(0, TIMER_BIT, leader_mask, 0, TIMER_BIT),
+    );
+    file_ordinary(&mut s, leader);
+    s.runqueue_push_back(leader);
+    let recipient = |raw: i32| {
+        b.signal_recipient_list.lock().unwrap().push((
+            libc::SIGUSR1,
+            SignalRecipient {
+                task: task(100, raw),
+            },
+        ));
+    };
+    if !leader_blocks {
+        recipient(100);
+    }
+    let mut tids = Vec::new();
+    for (i, (own, blocked)) in workers.iter().enumerate() {
+        let raw = 101 + i32::try_from(i).unwrap();
+        let (tid, _, _) = add(&mut s, 100, raw);
+        report_signal_sets(
+            &b,
+            100,
+            raw,
+            reverie::SignalSets::new(*own, TIMER_BIT, *blocked, 0, TIMER_BIT | *own),
+        );
+        if blocked & TIMER_BIT == 0 {
+            recipient(raw);
+        }
+        file_poller(&mut s, tid, "poll", Some(Errno::EINTR));
+        tids.push(tid);
+    }
+    s.parked
+        .published_timer_signals
+        .insert(DetPid::from_raw(100), TIMER_BIT);
+    (s, b, tids)
+}
+
+/// Puts `tid` in its own poll retry, holding the turn. Step 6 usually has
+/// it back in the queue with its request consumed, which is the shape
+/// here; `absent` takes it out of the queue instead, the representation
+/// the walk used to pass over. Nothing about the answer may turn on which.
+fn begin_poll_retry(s: &mut Scheduler, tid: DetTid, absent: bool) {
+    s.next_turns.get_mut(&tid).unwrap().req = Ivar::new();
+    s.parked.running = Some(tid);
+    if absent {
+        assert!(s.run_queue.remove_tid(tid), "the caller was queued");
+    }
+}
+
+/// Files `tid`'s poll retry again and queues it as a poller, as the end
+/// of its turn does.
+fn restore_poller(s: &mut Scheduler, tid: DetTid) {
+    s.run_queue.remove_tid(tid);
+    s.next_turns.get_mut(&tid).unwrap().req = Ivar::new();
+    file_poller(s, tid, "poll", Some(Errno::EINTR));
+}
+
+/// Two pollers for one POSIX timer copy can't suppress each other,
+/// whichever retry runs first. The leader blocks SIGUSR1, both workers
+/// wait in `poll(-1)`, and an earlier copy left `curr_target` on the
+/// second worker, so Linux's walk names that worker rather than the
+/// first by number. The absent-caller representation is the
+/// discriminating guard: without an explicit caller it read as out of
+/// reach, so each retry subtracted the copy for the sibling, by trace
+/// of the original code rather than by a red run. The queued
+/// representation passed before the repair by construction, since step
+/// 6 had already put the caller in the walk, and it now pins that both
+/// representations agree whoever asks. The guest
+/// (tests/c/alarm_receiver_reach.c's `twopoll`) is an end-to-end
+/// liveness case on the ordinary queued route, not a regression guard
+/// for this fix.
+#[test]
+fn two_pollers_for_a_timer_copy_do_not_suppress_each_other() {
+    for absent in [false, true] {
+        for order in [[0, 1], [1, 0]] {
+            let (mut s, _b, workers) = timer_copy_pollers(true, &[(0, 0), (0, 0)]);
+            s.signal_curr_targets
+                .insert(DetPid::from_raw(100), workers[1]);
+            for who in order {
+                begin_poll_retry(&mut s, workers[who], absent);
+                assert_eq!(
+                    s.shared_pending_eligible(workers[who], TIMER_BIT),
+                    if who == 1 { TIMER_BIT } else { 0 },
+                    "absent {absent}, order {order:?}, retry by {}",
+                    workers[who]
+                );
+                restore_poller(&mut s, workers[who]);
+            }
+        }
+    }
+}
+
+/// The polling caller is judged by its own state, not forced to want the
+/// copy. In each case the walk starts on the first worker, which would
+/// take the copy if its own state allowed it; it doesn't, so its retry
+/// is subtracted and its sibling's retry takes the copy.
+#[test]
+fn a_polling_caller_is_judged_by_its_own_state() {
+    let usr2 = 1 << (libc::SIGUSR2 - 1);
+    // (case, the first worker's (own pending, blocked), its exit begun)
+    let cases = [
+        ("it blocks the signal", (0, TIMER_BIT), false),
+        ("its own signal makes it busy", (usr2, 0), false),
+        ("its exit has begun", (0, 0), true),
+    ];
+    for (case, first, exiting) in cases {
+        let (mut s, _b, workers) = timer_copy_pollers(true, &[first, (0, 0)]);
+        if exiting {
+            s.logically_killed_threads.insert(workers[0]);
+        }
+        for (who, eligible) in [(0, 0), (1, TIMER_BIT)] {
+            begin_poll_retry(&mut s, workers[who], true);
+            assert_eq!(
+                s.shared_pending_eligible(workers[who], TIMER_BIT),
+                eligible,
+                "{case}: retry by {}",
+                workers[who]
+            );
+            restore_poller(&mut s, workers[who]);
+        }
+    }
+}
+
+/// A sleep an earlier pass ended for the copy owns it, and a copy claimed
+/// for the caller itself stays the caller's. The walk alone would name
+/// the poller in the first case, since it starts there, and the running
+/// leader in the second, where a guest send reused the timer's signal.
+#[test]
+fn a_woken_taker_and_the_callers_own_claim_come_before_the_walk() {
+    let (mut s, _b, workers) = timer_copy_pollers(true, &[(0, 0), (0, 0)]);
+    let taker = workers[1];
+    let mut woken = Resources::new(taker);
+    woken.insert(
+        ResourceID::InboundSignal(crate::types::SigWrapper(libc::SIGUSR1)),
+        Permission::W,
+    );
+    s.next_turns.get_mut(&taker).unwrap().req = Ivar::full(Ok(woken));
+    s.blocked.woken_sleeps.insert(taker);
+    s.parked.woken_copies.insert(
+        taker,
+        WokenCopy {
+            signo: libc::SIGUSR1,
+            queue: CopyQueue::Process,
+            due: None,
+            committed_at: None,
+        },
+    );
+    begin_poll_retry(&mut s, workers[0], true);
+    assert_eq!(
+        s.shared_pending_eligible(workers[0], TIMER_BIT),
+        0,
+        "the woken sleep keeps the copy"
+    );
+
+    for contested in [false, true] {
+        let (mut s, _b, workers) = timer_copy_pollers(false, &[(0, 0)]);
+        s.guest_send_committed(workers[0], SendScope::Process, libc::SIGUSR1);
+        if contested {
+            // The leader's claim on the same bit: the exemption must not
+            // bring back what another thread's claim subtracted.
+            s.guest_send_committed(DetTid::from_raw(100), SendScope::Process, libc::SIGUSR1);
+        }
+        begin_poll_retry(&mut s, workers[0], true);
+        assert_eq!(
+            s.shared_pending_eligible(workers[0], TIMER_BIT),
+            if contested { 0 } else { TIMER_BIT },
+            "contested {contested}"
+        );
+    }
+}
+
+/// A choice the scheduler can't name delivers nothing. An unknown
+/// temporary mask on the leader isn't "nobody wants it", and a failed
+/// recipients or identity read isn't either: the selection pass chooses
+/// nothing for the first and owns the protocol failure for the others,
+/// so each retry keeps waiting. A signal the scheduler didn't publish
+/// is left alone throughout.
+#[test]
+fn an_unknown_choice_or_a_failed_read_keeps_the_retry_waiting() {
+    let other = 1 << (libc::SIGUSR2 - 1);
+    let (mut s, _b, workers) = timer_copy_pollers(false, &[(0, 0)]);
+    let mut unknown = Resources::new(DetTid::from_raw(100));
+    unknown.blocked_signal_mask_unknown = true;
+    s.next_turns.get_mut(&DetTid::from_raw(100)).unwrap().req = Ivar::full(Ok(unknown));
+    begin_poll_retry(&mut s, workers[0], true);
+    assert_eq!(
+        s.shared_pending_eligible(workers[0], TIMER_BIT | other),
+        other,
+        "an unknown mask"
+    );
+
+    let (mut s, b, workers) = timer_copy_pollers(true, &[(0, 0)]);
+    *b.fail_recipients.lock().unwrap() = Some(task(100, 100).process);
+    begin_poll_retry(&mut s, workers[0], true);
+    assert_eq!(
+        s.shared_pending_eligible(workers[0], TIMER_BIT | other),
+        other,
+        "a failed recipients read"
+    );
+
+    let (mut s, _b, workers) = timer_copy_pollers(true, &[(0, 0)]);
+    s.parked
+        .published_timer_signals
+        .insert(DetPid::from_raw(999), TIMER_BIT);
+    assert_eq!(
+        s.published_copies_eligible(DetPid::from_raw(999), workers[0], TIMER_BIT | other),
+        other,
+        "a failed identity read"
+    );
+}
+
+/// Replaces `tid`'s poll retry with a retry of `fyi` carrying `marker`.
+fn repoll(s: &mut Scheduler, tid: DetTid, fyi: &str, marker: Errno) {
+    s.run_queue.remove_tid(tid);
+    s.next_turns.get_mut(&tid).unwrap().req = Ivar::new();
+    file_poller(s, tid, fyi, Some(marker));
+}
+
+/// A poller no step can wake for a POSIX timer's SIGUSR1 doesn't suppress
+/// a `poll` sibling. The leader blocks the signal, the first worker waits
+/// where nothing interrupts it for this copy -- `epoll_wait`, an unmasked
+/// `epoll_pwait`, a receive, raw `select`, or an `rt_sigtimedwait` waiting
+/// for another signal -- and the second waits in `poll(-1)`, whose retry
+/// reads the pending sets itself. Counting the first worker as reachable
+/// chose it, did nothing for it, and subtracted the copy from the second,
+/// so neither took it. D1 passes the first over instead, and the poll
+/// retry takes the copy. A `rt_sigtimedwait` waiting for this signal
+/// still takes it at its probe, so the poll sibling stays subtracted.
+#[test]
+fn an_unreachable_poller_does_not_suppress_a_poll_sibling() {
+    for (fyi, marker) in [
+        ("epoll_wait", Errno::EINTR),
+        ("epoll_pwait", Errno::EINTR),
+        ("recvfrom", Errno::ERESTARTSYS),
+        ("select", Errno::EINTR),
+        ("rt_sigtimedwait", Errno::EINTR),
+    ] {
+        let (mut s, _b, workers) = timer_copy_pollers(true, &[(0, 0), (0, 0)]);
+        repoll(&mut s, workers[0], fyi, marker);
+        if fyi == "rt_sigtimedwait" {
+            assert!(s.set_sigtimedwait_set(workers[0], Some(1 << (libc::SIGUSR2 - 1))));
+        }
+        begin_poll_retry(&mut s, workers[1], true);
+        assert_eq!(
+            s.shared_pending_eligible(workers[1], TIMER_BIT),
+            TIMER_BIT,
+            "{fyi}: the poll sibling takes the copy"
+        );
+    }
+    let (mut s, _b, workers) = timer_copy_pollers(true, &[(0, 0), (0, 0)]);
+    repoll(&mut s, workers[0], "rt_sigtimedwait", Errno::EINTR);
+    assert!(s.set_sigtimedwait_set(workers[0], Some(TIMER_BIT)));
+    begin_poll_retry(&mut s, workers[1], true);
+    assert_eq!(
+        s.shared_pending_eligible(workers[1], TIMER_BIT),
+        0,
+        "a sigtimedwait for this signal takes it at its probe"
+    );
+}
+
+/// A thread already chosen for another copy in the shared queue is busy,
+/// as `signal_wake_up` makes it, and SIGKILL is taken whatever is pending.
+/// Each record that can hold that choice gets a case: a guest send's shared
+/// claim, a process-signal taker mark, the SIGALRM step's taker, and a
+/// sleep woken for a process copy of another signal. Without them the
+/// leader took a POSIX timer's SIGUSR1 too and suppressed the polling
+/// sibling Linux wakes.
+#[test]
+fn a_thread_chosen_for_another_shared_copy_is_busy() {
+    let usr2 = 1 << (libc::SIGUSR2 - 1);
+    for case in ["claim", "taker", "alarm taker", "woken process copy"] {
+        let (mut s, b, workers) = timer_copy_pollers(false, &[(0, 0)]);
+        let leader = DetTid::from_raw(100);
+        // The other copy stands in the shared queue, as the scheduler
+        // leaves it: a record with no copy behind it counts for nothing.
+        let other = if case == "alarm taker" {
+            SIGALRM_BIT
+        } else {
+            usr2
+        };
+        for raw in [100, 101] {
+            replace_signal_sets(
+                &b,
+                100,
+                raw,
+                reverie::SignalSets::new(0, TIMER_BIT | other, 0, 0, TIMER_BIT | other),
+            );
+        }
+        match case {
+            "claim" => s.guest_send_committed(leader, SendScope::Process, libc::SIGUSR2),
+            "taker" => {
+                s.process_signal_takers.insert(leader, usr2);
+            }
+            "alarm taker" => {
+                s.parked.alarm_takers.insert(DetPid::from_raw(100), leader);
+            }
+            _ => {
+                s.parked.woken_copies.insert(
+                    leader,
+                    WokenCopy {
+                        signo: libc::SIGUSR2,
+                        queue: CopyQueue::Process,
+                        due: None,
+                        committed_at: None,
+                    },
+                );
+            }
+        }
+        begin_poll_retry(&mut s, workers[0], true);
+        assert_eq!(
+            s.shared_pending_eligible(workers[0], TIMER_BIT),
+            TIMER_BIT,
+            "{case}: the polling sibling takes the timer copy"
+        );
+    }
+    // SIGKILL: publish it as the timer's signal beside a busy leader, and
+    // the walk still names the leader, so the poll sibling is subtracted.
+    let (mut s, b, workers) = timer_copy_pollers(false, &[(0, 0)]);
+    let kill = kernel_signal_bit(libc::SIGKILL);
+    s.process_signal_takers.insert(DetTid::from_raw(100), usr2);
+    s.parked
+        .published_timer_signals
+        .insert(DetPid::from_raw(100), kill);
+    for raw in [100, 101] {
+        b.signal_recipient_list.lock().unwrap().push((
+            libc::SIGKILL,
+            SignalRecipient {
+                task: task(100, raw),
+            },
+        ));
+    }
+    begin_poll_retry(&mut s, workers[0], true);
+    assert_eq!(
+        s.shared_pending_eligible(workers[0], kill),
+        0,
+        "SIGKILL goes to the busy leader"
+    );
+}
+
+/// A stale record can't end a run at a generation. The leader took
+/// SIGALRM into its delivery turn, so the alarm taker and woken-copy
+/// records still name it while the shared queue doesn't hold the copy, and
+/// a fatal SIGTERM comes due before any cleanup pass. The walk names the
+/// reachable leader beside an epoll sibling, `curr_target` follows it,
+/// and no fatal refusal fires. The mirror case keeps the refusal: a lone
+/// futex waiter with a stale record is still Linux's choice, so D1 refuses
+/// the fatal copy by name rather than leaving it hanging.
+#[test]
+fn a_stale_record_does_not_end_a_run_at_a_generation() {
+    let term = kernel_signal_bit(libc::SIGTERM);
+    let (mut s, b, workers) = timer_copy_pollers(false, &[(0, 0)]);
+    let leader = DetTid::from_raw(100);
+    let pid = DetPid::from_raw(100);
+    repoll(&mut s, workers[0], "epoll_wait", Errno::EINTR);
+    // SIGTERM at its default action is the only shared copy; SIGALRM was
+    // dequeued into the leader's read-write delivery turn.
+    for raw in [100, 101] {
+        replace_signal_sets(&b, 100, raw, reverie::SignalSets::new(0, term, 0, 0, 0));
+        b.signal_recipient_list.lock().unwrap().push((
+            libc::SIGTERM,
+            SignalRecipient {
+                task: task(100, raw),
+            },
+        ));
+    }
+    s.next_turns.get_mut(&leader).unwrap().req = Ivar::new();
+    let mut delivery = Resources::new(leader);
+    delivery.insert(
+        ResourceID::InboundSignal(crate::types::SigWrapper(libc::SIGALRM)),
+        Permission::RW,
+    );
+    s.next_turns[&leader].req.put(Ok(delivery));
+    s.parked.alarm_takers.insert(pid, leader);
+    s.process_signal_takers.insert(leader, SIGALRM_BIT);
+    s.parked.woken_copies.insert(
+        leader,
+        WokenCopy {
+            signo: libc::SIGALRM,
+            queue: CopyQueue::Process,
+            due: None,
+            committed_at: None,
+        },
+    );
+    let recipients: Vec<_> = [100, 101]
+        .into_iter()
+        .map(|raw| SignalRecipient {
+            task: task(100, raw),
+        })
+        .collect();
+    assert_eq!(
+        s.signal_receiver_and_walk(pid, &recipients, AlarmReachRule::Backend, libc::SIGTERM)
+            .0,
+        Some(leader),
+        "the walk names the leader"
+    );
+    s.note_signal_generation(pid, libc::SIGTERM, true)
+        .expect("generation");
+    assert!(!s.backend_failed(), "no fatal refusal");
+    // A new private copy of the delivered signal isn't masked out either.
+    assert_eq!(s.committed_own_signal_wake(leader), None);
+
+    // The mirror: a lone futex waiter with the same stale records is still
+    // Linux's choice, so the fatal copy is refused rather than hanging.
+    let (mut s, b, _) = choose_alarm_receiver(&[AlarmThread::FutexWait], None);
+    replace_signal_sets(&b, 100, 100, reverie::SignalSets::new(0, term, 0, 0, 0));
+    b.signal_recipient_list.lock().unwrap().push((
+        libc::SIGTERM,
+        SignalRecipient {
+            task: task(100, 100),
+        },
+    ));
+    s.parked.alarm_takers.insert(pid, leader);
+    s.process_signal_takers.insert(leader, SIGALRM_BIT);
+    let recipients = vec![SignalRecipient {
+        task: task(100, 100),
+    }];
+    assert_eq!(
+        s.signal_receiver_and_walk(pid, &recipients, AlarmReachRule::Linux, libc::SIGTERM)
+            .0,
+        Some(leader),
+        "Linux still names the waiter"
+    );
+    assert_eq!(
+        s.signal_receiver_and_walk(pid, &recipients, AlarmReachRule::Backend, libc::SIGTERM)
+            .0,
+        None
+    );
+    assert!(s.fatal_signal_refusal(pid, leader, libc::SIGTERM).is_some());
+}
+
+/// A parent-death copy runs its generation step at the settled point, not
+/// in the flush that opens the drain: publication only queues it, and
+/// `note_parent_death_generations` -- called after the sigkill fence, the
+/// run-queue drains and the step2a barriers -- moves `curr_target`.
+#[test]
+fn a_parent_death_generation_waits_for_the_settled_point() {
+    let (mut s, _b, _workers) = timer_copy_pollers(true, &[(0, 0)]);
+    let pid = DetPid::from_raw(100);
+    s.publish_parent_death_signal(super::PendingParentDeathSignal {
+        child: pid,
+        signal: Signal::SIGUSR1,
+        sender: DetPid::from_raw(50),
+    });
+    assert_eq!(
+        s.signal_curr_targets.get(&pid).copied(),
+        None,
+        "publication alone judges nothing"
+    );
+    assert_eq!(s.parked.parent_death_generations.len(), 1);
+    s.note_parent_death_generations();
+    assert_eq!(
+        s.signal_curr_targets.get(&pid).copied(),
+        Some(DetTid::from_raw(101))
+    );
+    assert!(s.parked.parent_death_generations.is_empty());
+}
+
+/// The still-parked half of `busypause`, judged before any selection
+/// pass: a timer copy is published before the pass that ends the sleep,
+/// so `note_signal_generation` reads the leader's `pause` still parked
+/// with its own SIGUSR1 pending, and that signal must not make it busy.
+/// A `nanosleep` gets the same correction for a signal that ends it, and
+/// not for a default job-control stop, which Linux restarts the sleep
+/// after, so a leader holding one stays busy and the sibling takes the
+/// copy. Its own copy of the judged signal keeps it busy too, since nothing
+/// proves which came first, as for a sleep a pass already ended
+/// (`wake_timing_decides_the_same_signal_case`).
+#[test]
+fn a_still_parked_sleep_is_busy_only_for_what_would_not_end_it() {
+    let (s, b, parked) =
+        alarm_receiver_fixture(&[AlarmThread::BusyPause, AlarmThread::Pause], None);
+    assert!(
+        s.blocked.woken_sleeps.is_empty(),
+        "no pass has ended a sleep yet"
+    );
+    assert_eq!(parked.len(), 2);
+    let recipients = b
+        .alarm_recipients(task(100, 100).process)
+        .expect("recipients");
+    assert_eq!(
+        s.alarm_receiver(DetPid::from_raw(100), &recipients),
+        Some(DetTid::from_raw(100)),
+        "the still-parked pause keeps its copy"
+    );
+
+    let usr1 = 1 << (libc::SIGUSR1 - 1);
+    let tstp = 1 << (libc::SIGTSTP - 1);
+    for (case, own, chosen) in [
+        ("a signal that ends the sleep", usr1, 100),
+        ("a default job-control stop", tstp, 101),
+        ("its own copy of this signal", SIGALRM_BIT, 101),
+    ] {
+        let (mut s, b) = fixture();
+        let (leader, mm, site) = add(&mut s, 100, 100);
+        let (sibling, sibling_mm, sibling_site) = add(&mut s, 100, 101);
+        report_signal_sets(
+            &b,
+            100,
+            100,
+            reverie::SignalSets::new(own, SIGALRM_BIT, 0, 0, SIGALRM_BIT | usr1),
+        );
+        report_signal_sets(
+            &b,
+            100,
+            101,
+            reverie::SignalSets::new(0, SIGALRM_BIT, 0, 0, SIGALRM_BIT),
+        );
+        for raw in [100, 101] {
+            b.recipients.lock().unwrap().push(SignalRecipient {
+                task: task(100, raw),
+            });
+        }
+        let _leader = sleep(&mut s, leader, mm, site, 1_000);
+        let _sibling = parked_pause(&mut s, sibling, sibling_mm, sibling_site);
+        s.committed_time = at(10);
+        let recipients = b
+            .alarm_recipients(task(100, 100).process)
+            .expect("recipients");
+        assert_eq!(
+            s.alarm_receiver(DetPid::from_raw(100), &recipients),
+            Some(DetTid::from_raw(chosen)),
+            "{case}"
+        );
     }
 }
 
@@ -16002,6 +16645,81 @@ fn a_pause_ended_for_its_own_sigalrm_is_no_taker_of_the_process_copy() {
     }
 }
 
+/// The committed-wake contract, as ptrace's `kernel_sent_wants` has it: a
+/// thread woken at a committed point for a signal pending for it alone, and
+/// not yet resumed, isn't busy for a copy generated at a later instant.
+/// Linux woke it when its own signal was sent, and its wake latency is far
+/// below the step between a send and the next expiry, so it dequeues its own
+/// queue first (`dequeue_signal`) and is running again by then. The second
+/// pass here is therefore at a later committed time. At the same instant
+/// nothing proves its own copy came first, and the sibling is woken
+/// (`a_pause_ended_for_its_own_sigalrm_is_no_taker_of_the_process_copy`).
+#[test]
+fn a_pause_ended_for_its_own_sigalrm_keeps_the_process_copy() {
+    for own_first in [true, false] {
+        let (mut s, b) = kvm_fixture();
+        let (w, mm, w_site) = add(&mut s, 100, 100);
+        let (v, _, v_site) = add(&mut s, 100, 101);
+        let own = if own_first { SIGALRM_BIT } else { 0 };
+        report_signal_sets(
+            &b,
+            100,
+            100,
+            reverie::SignalSets::new(own, SIGALRM_BIT, 0, 0, SIGALRM_BIT),
+        );
+        report_signal_sets(
+            &b,
+            100,
+            101,
+            reverie::SignalSets::new(0, SIGALRM_BIT, 0, 0, SIGALRM_BIT),
+        );
+        let w_response = parked_pause(&mut s, w, mm, w_site);
+        let v_response = parked_pause(&mut s, v, mm, v_site);
+        for raw in [100, 101] {
+            b.recipients.lock().unwrap().push(SignalRecipient {
+                task: task(100, raw),
+            });
+        }
+        s.committed_time = at(10);
+        s.select_parked_alarm().unwrap();
+        assert!(
+            s.blocked.woken_sleeps.contains(&w),
+            "own first {own_first}: W's pause ends first"
+        );
+        assert!(
+            !s.blocked.woken_sleeps.contains(&v),
+            "own first {own_first}"
+        );
+        if !own_first {
+            // W's own SIGALRM arrives after the process's copy chose it.
+            let mut sets = b.task_signal_sets.lock().unwrap();
+            sets.retain(|(reported, _)| *reported != task(100, 100));
+            sets.push((
+                task(100, 100),
+                reverie::SignalSets::new(SIGALRM_BIT, SIGALRM_BIT, 0, 0, SIGALRM_BIT),
+            ));
+        }
+        s.committed_time = at(20);
+        s.select_parked_alarm().unwrap();
+        assert!(
+            !s.blocked.woken_sleeps.contains(&v),
+            "own first {own_first}: the sibling sleeps on"
+        );
+        assert_eq!(
+            s.first_alarm_taker(),
+            Some(w),
+            "own first {own_first}: the process copy's taker"
+        );
+        assert!(w_response.try_read().is_none(), "own first {own_first}");
+        assert!(v_response.try_read().is_none(), "own first {own_first}");
+        assert!(
+            b.permits.lock().unwrap().is_empty(),
+            "own first {own_first}"
+        );
+        assert!(!s.backend_failed(), "own first {own_first}");
+    }
+}
+
 /// The same for a published parent-death signal: a `pause` a pass ended for
 /// the thread's own SIGUSR1 is no taker of the process's SIGUSR1 copy, and
 /// the next pass ends the parked sibling's pause for it.
@@ -16047,6 +16765,104 @@ fn a_pause_ended_for_its_own_signal_is_no_taker_of_a_parent_death_copy() {
     assert!(v_response.try_read().is_none());
     assert!(b.permits.lock().unwrap().is_empty());
     assert!(!s.backend_failed());
+}
+
+/// The same for a published parent-death signal, which now goes through
+/// the one receiver walk rather than the first parked recipient the
+/// backend lists: a `pause` a pass ended for the thread's own SIGUSR1 at an
+/// earlier instant keeps the process's SIGUSR1 copy, and the parked sibling
+/// sleeps on.
+#[test]
+fn a_pause_ended_for_its_own_signal_keeps_a_parent_death_copy() {
+    let usr1: u64 = 1 << (libc::SIGUSR1 - 1);
+    let (mut s, b) = placing_fixture();
+    let _ = add(&mut s, 50, 50);
+    let (w, mm, w_site) = add_process_child(&mut s, 50, 100);
+    let (v, _, v_site) = add(&mut s, 100, 101);
+    report_signal_sets(
+        &b,
+        100,
+        100,
+        reverie::SignalSets::new(usr1, usr1, 0, 0, usr1),
+    );
+    report_signal_sets(&b, 100, 101, reverie::SignalSets::new(0, usr1, 0, 0, usr1));
+    let w_response = parked_pause(&mut s, w, mm, w_site);
+    let v_response = parked_pause(&mut s, v, mm, v_site);
+    for raw in [100, 101] {
+        b.signal_recipient_list.lock().unwrap().push((
+            libc::SIGUSR1,
+            SignalRecipient {
+                task: task(100, raw),
+            },
+        ));
+    }
+    s.publish_parent_death_signal(super::PendingParentDeathSignal {
+        child: DetPid::from_raw(100),
+        signal: Signal::SIGUSR1,
+        sender: DetPid::from_raw(50),
+    });
+    s.committed_time = at(10);
+    s.select_parked_alarm().unwrap();
+    assert!(s.blocked.woken_sleeps.contains(&w), "W's pause ends first");
+    assert!(!s.blocked.woken_sleeps.contains(&v));
+    s.committed_time = at(20);
+    s.select_parked_alarm().unwrap();
+    assert!(
+        !s.blocked.woken_sleeps.contains(&v),
+        "the sibling sleeps on; the woken leader takes the copy"
+    );
+    assert!(w_response.try_read().is_none());
+    assert!(v_response.try_read().is_none());
+    assert!(b.permits.lock().unwrap().is_empty());
+    assert!(!s.backend_failed());
+}
+
+/// A sibling a parent-death walk names stays parked while a timer copy
+/// it leaves unblocked stands claimed for the leader.
+#[test]
+fn a_contested_parent_death_wake_waits_for_the_claim() {
+    let usr1: u64 = 1 << (libc::SIGUSR1 - 1);
+    let usr2: u64 = 1 << (libc::SIGUSR2 - 1);
+    let (mut s, b) = placing_fixture();
+    let _ = add(&mut s, 50, 50);
+    let (w, mm, _w_site) = add_process_child(&mut s, 50, 100);
+    let (v, _, v_site) = add(&mut s, 100, 101);
+    file_ordinary(&mut s, w);
+    s.runqueue_push_back(w);
+    report_signal_sets(
+        &b,
+        100,
+        100,
+        reverie::SignalSets::new(0, usr1 | usr2, usr2, 0, usr1 | usr2),
+    );
+    report_signal_sets(
+        &b,
+        100,
+        101,
+        reverie::SignalSets::new(0, usr1 | usr2, 0, 0, usr1 | usr2),
+    );
+    let _v_response = parked_pause(&mut s, v, mm, v_site);
+    b.signal_recipient_list.lock().unwrap().push((
+        libc::SIGUSR2,
+        SignalRecipient {
+            task: task(100, 101),
+        },
+    ));
+    s.parked.timer_claims.insert(w, usr1);
+    s.publish_parent_death_signal(super::PendingParentDeathSignal {
+        child: DetPid::from_raw(100),
+        signal: Signal::SIGUSR2,
+        sender: DetPid::from_raw(50),
+    });
+    s.committed_time = at(10);
+    s.select_parked_alarm().unwrap();
+    assert!(
+        !s.blocked.woken_sleeps.contains(&v),
+        "contested sibling stays parked"
+    );
+    s.parked.timer_claims.clear();
+    s.select_parked_alarm().unwrap();
+    assert!(s.blocked.woken_sleeps.contains(&v), "claim dropped");
 }
 
 /// A `nanosleep` a pass ends for the thread's own SIGALRM takes no due time
@@ -16862,10 +17678,9 @@ fn a_timer_claimant_holds_its_copy_and_takes_the_bounded_slot_once() {
         s.shared_pending_eligible(worker, usr1 | SIGALRM_BIT),
         SIGALRM_BIT
     );
-    assert_eq!(
-        s.shared_pending_eligible(leader, usr1 | SIGALRM_BIT),
-        usr1 | SIGALRM_BIT
-    );
+    // The claim wins its bit, while the walk gives the unclaimed alarm
+    // to the polling worker because the claim makes the leader busy.
+    assert_eq!(s.shared_pending_eligible(leader, usr1 | SIGALRM_BIT), usr1);
     s.parked.alarm_takers.insert(DetPid::from_raw(100), leader);
     assert_eq!(s.shared_pending_eligible(worker, usr1 | SIGALRM_BIT), 0);
     assert_eq!(s.first_alarm_taker(), Some(leader));
@@ -16880,6 +17695,88 @@ fn a_timer_claimant_holds_its_copy_and_takes_the_bounded_slot_once() {
         None,
         "a yielding claimant waits for its ordinary turn"
     );
+}
+
+/// A standing claim wins the poll retry even where a fresh walk would
+/// name a sibling, and a parent-death generation records no claim.
+#[test]
+fn a_standing_claim_wins_the_poll_retry_and_parent_death_does_not_claim() {
+    let usr1 = 1 << (libc::SIGUSR1 - 1);
+    let (mut s, b, leader, worker) = timer_claim_process(usr1 | SIGALRM_BIT);
+    file_poller(&mut s, worker, "poll", Some(Errno::EINTR));
+    s.parked
+        .published_timer_signals
+        .insert(DetPid::from_raw(100), usr1);
+    for raw in [100, 101] {
+        b.signal_recipient_list.lock().unwrap().push((
+            libc::SIGUSR1,
+            SignalRecipient {
+                task: task(100, raw),
+            },
+        ));
+    }
+    // The leader's own signal makes a fresh walk name the worker.
+    replace_signal_sets(
+        &b,
+        100,
+        100,
+        reverie::SignalSets::new(1 << (libc::SIGUSR2 - 1), usr1, 0, 0, usr1 | SIGALRM_BIT),
+    );
+    s.parked.timer_claims.insert(leader, usr1);
+    assert_eq!(s.shared_pending_eligible(leader, usr1) & usr1, usr1);
+    s.note_signal_generation(DetPid::from_raw(100), libc::SIGUSR1, false)
+        .unwrap();
+    assert_eq!(s.parked.timer_claims.get(&leader), Some(&usr1));
+}
+
+/// Each claim repair would fail if removed: a polling claimant and a
+/// named alarm taker keep their bits, and parent death records no claim for
+/// the leader it chooses. The contested sibling's case is
+/// `a_contested_parent_death_wake_waits_for_the_claim`.
+#[test]
+fn claim_repairs_each_catch_their_removal() {
+    let usr1 = 1 << (libc::SIGUSR1 - 1);
+    let usr2 = 1 << (libc::SIGUSR2 - 1);
+    let (mut s, b, leader, worker) = timer_claim_process(usr1 | SIGALRM_BIT);
+    file_poller(&mut s, worker, "poll", Some(Errno::EINTR));
+    s.parked
+        .published_timer_signals
+        .insert(DetPid::from_raw(100), usr1);
+    for raw in [100, 101] {
+        b.signal_recipient_list.lock().unwrap().push((
+            libc::SIGUSR1,
+            SignalRecipient {
+                task: task(100, raw),
+            },
+        ));
+        b.signal_recipient_list.lock().unwrap().push((
+            libc::SIGUSR2,
+            SignalRecipient {
+                task: task(100, raw),
+            },
+        ));
+    }
+    s.parked.timer_claims.insert(worker, usr1);
+    assert_eq!(
+        s.shared_pending_eligible(worker, usr1) & usr1,
+        usr1,
+        "claimant"
+    );
+    s.parked.timer_claims.clear();
+    s.parked.alarm_takers.insert(DetPid::from_raw(100), worker);
+    assert_eq!(
+        s.shared_pending_eligible(worker, SIGALRM_BIT),
+        SIGALRM_BIT,
+        "taker"
+    );
+    s.parked.alarm_takers.clear();
+    s.note_signal_generation(DetPid::from_raw(100), libc::SIGUSR2, false)
+        .unwrap();
+    assert!(
+        s.parked.timer_claims.is_empty(),
+        "parent death claims nothing"
+    );
+    let _ = (leader, usr2);
 }
 
 /// The contested-wake case no guest reaches: the alarm's receiver polls
@@ -17070,7 +17967,7 @@ fn suspends_audit_and_guest_sends_honour_the_same_claim() {
     s.logically_killed_threads.insert(leader);
     s.audit_timer_claims();
     assert!(s.parked.timer_claims.is_empty());
-    let (mut s, _b, leader, worker) = timer_claim_process(usr1);
+    let (mut s, _b, _leader, worker) = timer_claim_process(usr1);
     let mut futex = Resources::new(worker);
     futex.insert(ResourceID::FutexWait, Permission::W);
     s.next_turns[&worker].req.put(Ok(futex));
@@ -17268,7 +18165,7 @@ fn generation_clears_a_stale_claim_before_choosing() {
     // while the audit alone would keep the stale bit beside the new copy.
     drop(b);
     s.parked.timer_claims.insert(leader, usr1);
-    s.note_signal_generation(DetPid::from_raw(100), libc::SIGUSR1)
+    s.note_signal_generation(DetPid::from_raw(100), libc::SIGUSR1, true)
         .unwrap();
     assert!(s.parked.timer_claims.is_empty());
 }

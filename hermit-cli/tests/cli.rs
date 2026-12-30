@@ -28424,9 +28424,11 @@ const SENDS_BY_PIDFD: [(&str, &str); 2] = [("runnable", "pidfd"), ("runnable", "
 /// `tgkill`, to a child that ignores the signal or waits for it, by `kill`
 /// to a child whose two threads both wait in `sigsuspend`, and by `kill` to
 /// a child alone in the raw `select` system call.
-const SENDS_KVM_ADMITS: [(&str, &str); 12] = [
+const SENDS_KVM_ADMITS: [(&str, &str); 14] = [
     ("ignored", "kill"),
     ("ignored", "tgkill"),
+    ("poll", "kill"),
+    ("poll", "tgkill"),
     ("select", "kill"),
     ("select", "tgkill"),
     ("pselect", "kill"),
@@ -28573,6 +28575,9 @@ fn run_kvm_guest_signals_to_another_process_by_pidfd_match_linux() {
 /// (`SENDS_KVM_ADMITS`), on ptrace:
 /// - ignored, blocked and default-ignored copies, and SIGCONT, leave the
 ///   child's `pause()` running until its own alarm;
+/// - a child in `poll` ends with EINTR and the handler, by `kill` and by
+///   `tgkill` (on KVM the restartable-poll route settles the wait at its
+///   retry; this was the stage X1 slice D refusal);
 /// - `select`, `pselect6` under a temporary mask that admits the signal,
 ///   `sigsuspend` and `sigtimedwait` end as on Linux;
 /// - with both of the child's threads in `sigsuspend` under such a mask,
@@ -28820,7 +28825,8 @@ fn run_kvm_guest_signals_to_another_process_across_a_wait_a_thread_or_an_exec_ma
 /// The modes of tests/c/cross_process_signal_admission.c whose admitted
 /// delivery on KVM is also run under `--verify --verify-strict`: the runnable
 /// receiver, which takes its copy at a boundary of its own
-/// (`CatchReach::Boundary`), the receivers whose next probe takes it
+/// (`CatchReach::Boundary`), the `poll` receiver whose retry settles it
+/// (`CatchReach::RestartablePoll`), the receivers whose next probe takes it
 /// (`CatchReach::Probe`: `select`, `pselect6`, `rt_sigtimedwait`, including
 /// the wait for a blocked default-fatal SIGTERM), the receivers the
 /// observation pass serves (`CatchReach::Parked`: `pause`, a polled `read`,
@@ -28835,8 +28841,9 @@ fn run_kvm_guest_signals_to_another_process_across_a_wait_a_thread_or_an_exec_ma
 /// need the bitwise comparison too (condition C1 of the
 /// deterministic-scheduling review of
 /// https://github.com/rrnewton/hermit/pull/5415).
-const STRICT_VERIFY_ADMITTED_MODES: [&str; 17] = [
+const STRICT_VERIFY_ADMITTED_MODES: [&str; 18] = [
     "runnable",
+    "poll",
     "select",
     "pselect",
     "sigtimedwait",
@@ -29021,8 +29028,7 @@ const RAW_SELECT_MODES: [&str; 4] = [
 /// tests/c/cross_process_signal_admission.c on KVM: the sends to another
 /// process that stage X1 still refuses by name, before any effect
 /// (https://github.com/rrnewton/hermit/issues/4485): a caught signal to a
-/// child in a `poll` whose probe never takes a pending signal (slice D) or
-/// waiting on a futex (N8a); a default-fatal SIGTERM to a two-thread
+/// child waiting on a futex (N8a); a default-fatal SIGTERM to a two-thread
 /// child or to a one-thread child polling in `rt_sigtimedwait` — for
 /// another signal (`waitother-*`) or for SIGTERM itself unblocked
 /// (`waitunblocked`), whose probe takes only wait-set copies and would
@@ -29030,7 +29036,9 @@ const RAW_SELECT_MODES: [&str; 4] = [
 /// runs below show that behaviour); SIGKILL (slice G); and a default
 /// stop (stage X2). The
 /// `pause`, polled `read` and `nanosleep` receivers slice D1 admits are
-/// `run_kvm_guest_signals_to_a_parked_receiver_match_linux`, and the
+/// `run_kvm_guest_signals_to_a_parked_receiver_match_linux`, the `poll`
+/// receiver the restartable-poll route admits is in `SENDS_KVM_ADMITS`
+/// (by `kill` and by `tgkill`, verified bitwise), and the
 /// one-thread fatal shapes slice F-minimal admits are
 /// `run_kvm_guest_fatal_signals_to_a_one_thread_target_match_linux`. A fail-closed run ends with the policy-refusal status naming
 /// the refusal, and the sender prints nothing after its call. With
@@ -29071,15 +29079,7 @@ fn run_kvm_guest_signals_kvm_cannot_yet_deliver_are_named_refusals() {
                       another process sends to a target with more than one live thread, \
                       a vfork parent, a live vfork child, a receiver polling in rt_sigtimedwait, \
                       or no chosen receiver (stage X1 slice F)";
-    let cases: [(&str, &str, &str); 7] = [
-        (
-            "poll",
-            "polls in a call whose probe never takes a pending signal (poll, epoll_wait, an \
-             unmasked ppoll), which KVM does not yet end for a signal another process sends \
-             (stage X1 slice D)",
-            "kill of USR1: -1 ENOSYS\nchild: poll returned 0\nchild: handler ran 0 time(s)\n\
-             child exited 0\n",
-        ),
+    let cases: [(&str, &str, &str); 6] = [
         (
             "futex",
             "waits on a futex, and KVM cannot interrupt a futex wait for a signal (N8a)",
@@ -30220,6 +30220,23 @@ const MIXED_LATE: (&str, &str) = (
     "mode=mixedlate first=-1 errno=EINTR eintr=1 usr1=1 on_waiter=1\n",
 );
 
+/// tests/c/alarm_receiver_reach.c's `twopoll`: the leader blocks a POSIX
+/// timer's SIGUSR1 and two workers wait in `poll(-1)`, with no byte written
+/// until the handler runs. Linux wakes the first worker its walk reaches
+/// and leaves the other asleep. KVM's alarm step wakes a polling receiver,
+/// but a timer signal other than SIGALRM gets no such wake, so the copy
+/// reaches a worker only through its poll retry. This is an end-to-end
+/// liveness case, not the regression guard for the explicit caller:
+/// step 6 had usually requeued the granted thread, so the ordinary
+/// retry already put the caller in the walk and this guest would have
+/// passed before that fix. The absent-caller unit case
+/// (`two_pollers_for_a_timer_copy_do_not_suppress_each_other`) is the
+/// guard, discriminating by trace of the original code.
+const TWO_POLLERS: (&str, &str) = (
+    "twopoll",
+    "mode=twopoll handler_on=A eintr_a=1 eintr_b=0 usr1=1\n",
+);
+
 /// The modes of tests/c/alarm_receiver_reach.c whose woken poll, on KVM, finds
 /// a caught SIGALRM pending behind an ignored SIGUSR1 at its return (no other
 /// thread can take the SIGALRM), and the line native Linux prints for each (10
@@ -30329,10 +30346,19 @@ fn poll_retry_line(mode: &str) -> String {
 /// the leader ignores SIGALRM while the waiter's delivery of it has its turn,
 /// and SIGTERM, pending behind it, takes the EINTR with its handler (the
 /// Claude and Codex reviews of round 6, which found this refused). Each must
-/// print the native line at bitwise parity. In `mixedlate` the POSIX timer's
-/// SIGUSR1 falls due 1 ms after an ignored SIGALRM restarted the waiter's
-/// poll, and its handler interrupts the restarted poll (`MIXED_LATE`), as on
-/// Linux. (The combinations KVM refuses are in
+/// print the native line at bitwise parity. `mixedlate` is here too: the
+/// restartable-poll retry now ends the restarted poll for a POSIX timer's
+/// SIGUSR1, so the divergence this test once pinned apart
+/// (https://github.com/rrnewton/hermit/issues/4995) has closed. In
+/// `mixedtaken` that same retry must not take the copy, because Linux's
+/// `complete_signal` gives it to the running leader and leaves the waiter
+/// asleep; the scheduler re-derives that choice at the retry
+/// (`published_copies_eligible`), with the caller counted as a polling
+/// candidate. `twopoll` exercises the other side as a liveness case,
+/// where two pollers for one timer copy still make progress on the
+/// ordinary queued route; the absent-caller unit case guards the
+/// explicit caller itself. The combinations KVM
+/// refuses are in
 /// `run_kvm_a_woken_poll_linux_would_end_otherwise_is_refused_by_name`.)
 #[test]
 fn run_kvm_a_woken_poll_fails_with_eintr_when_any_handler_runs() {
@@ -30340,9 +30366,10 @@ fn run_kvm_a_woken_poll_fails_with_eintr_when_any_handler_runs() {
         eprintln!("skipping the KVM mixed-signal poll cases: /dev/kvm is unavailable");
         return;
     }
-    for (mode, expected) in MIXED_PENDING_CASES
-        .into_iter()
-        .chain([MIXED_LATE, WOKEN_POLL_BEHIND_CASES[1]])
+    for (mode, expected) in
+        MIXED_PENDING_CASES
+            .into_iter()
+            .chain([MIXED_LATE, TWO_POLLERS, WOKEN_POLL_BEHIND_CASES[1]])
     {
         assert_eq!(
             alarm_receiver_reach_at_l2(&["--backend=kvm"], mode),
@@ -31047,19 +31074,15 @@ const fn target_case(
 /// printed the same at b198041ece8
 /// (<https://github.com/rrnewton/hermit/issues/5242>, trail in minibeads dh-90p9w).
 ///
-/// KVM's KNOWN DIVERGENCES are its POSIX-timer modes but `posix-sigwait`: KVM
-/// steers a timer's process-directed signal only when it is SIGALRM
-/// (https://github.com/rrnewton/hermit/issues/4929), and a `timer_create`
-/// `SIGEV_SIGNAL` timer whose signal is another one (SIGUSR1 here) is
-/// published to the process with no receiver chosen, so no handler runs for
-/// it where Linux's walk or busy rule picks a thread. Each diverged at
-/// b198041ece8, before SIGSHARE S3b, too: `posix-walk` and `posix-busy` with
-/// the same line, and `posix-curr-target` at its setup (no thread took the
-/// steering `SIGCHLD`), which S3b's child-exit choice now completes. This is
-/// <https://github.com/rrnewton/hermit/issues/4995>'s gap (the generalisation
-/// to every timer signal is tracked in minibeads dh-ly7rb), and each record
-/// flips once it closes. `posix-sigwait`, where M waits for the signal, prints
-/// Linux's line on KVM, as it did at b198041ece8. In `chld-busy` KVM gives the
+/// KVM's POSIX-timer modes print Linux's line now: the scheduler chooses a
+/// receiver for every timer signal it publishes, not SIGALRM alone
+/// (`select_timer_signal_receivers`), so `posix-walk`, `posix-curr-target`
+/// and `posix-busy` reach the thread Linux's walk or busy rule picks. Each
+/// once diverged with no handler run
+/// (<https://github.com/rrnewton/hermit/issues/4995>, minibeads dh-ly7rb),
+/// and `judge_process_signal_target` fails if one diverges again.
+/// `posix-sigwait`, where M waits for the signal, prints Linux's line on
+/// KVM, as it did at b198041ece8. In `chld-busy` KVM gives the
 /// child's `SIGCHLD` to W2, as Linux does, but its backend also queues a
 /// `SIGCHLD` for W1's vfork child, whose exit signal is 0 and for which Linux
 /// sends nothing (https://github.com/rrnewton/reverie/issues/1300), and W1 takes it once released; busy=
@@ -31073,12 +31096,7 @@ const PROCESS_SIGNAL_TARGET_CASES: [ProcessSignalTargetCase; 30] = [
     target_case("alrm-leader", "receiver=M interrupted=M\n", Linux, Linux),
     target_case("alrm-walk", "receiver=W2 interrupted=W2\n", Linux, Linux),
     target_case("alrm-queued", "pending=1 receiver=W1\n", Linux, Linux),
-    target_case(
-        "posix-walk",
-        "receiver=W2 interrupted=W2\n",
-        Linux,
-        kvm_unsteered_timer_signal("receiver=none interrupted=none\n"),
-    ),
+    target_case("posix-walk", "receiver=W2 interrupted=W2\n", Linux, Linux),
     target_case(
         "alrm-ignored-blocked",
         "pending=1 receiver=W2\n",
@@ -31107,7 +31125,7 @@ const PROCESS_SIGNAL_TARGET_CASES: [ProcessSignalTargetCase; 30] = [
         "posix-curr-target",
         "receiver=W2 interrupted=W2\n",
         Linux,
-        kvm_unsteered_timer_signal("receiver=none interrupted=none\n"),
+        Linux,
     ),
     target_case(
         "chld-sigwait",
@@ -31146,7 +31164,7 @@ const PROCESS_SIGNAL_TARGET_CASES: [ProcessSignalTargetCase; 30] = [
         "posix-busy",
         "receiver=W2 interrupted=W2 busy=W1\n",
         Linux,
-        kvm_unsteered_timer_signal("receiver=none interrupted=none busy=W1+W1\n"),
+        Linux,
     ),
     target_case(
         "coalesced-child-curr",
@@ -31218,15 +31236,6 @@ const PROCESS_SIGNAL_TARGET_CASES: [ProcessSignalTargetCase; 30] = [
         Linux,
     ),
 ];
-
-/// KVM's KNOWN DIVERGENCE for a POSIX timer whose signal is not SIGALRM
-/// (#4995, minibeads dh-ly7rb; `PROCESS_SIGNAL_TARGET_CASES`): `line`.
-const fn kvm_unsteered_timer_signal(line: &'static str) -> TargetExpectation {
-    Diverges(KnownDivergence {
-        issue: "https://github.com/rrnewton/hermit/issues/4995",
-        line,
-    })
-}
 
 fn process_signal_target_guest() -> &'static Path {
     PROCESS_SIGNAL_TARGET_GUEST.get_or_init(|| compile_c_guest("process_signal_target"))
@@ -31318,7 +31327,7 @@ fn judge_process_signal_target(
 /// (`kernel_signal_targets_are_predictable`), so a process-directed signal the
 /// kernel generates for a multithreaded process reaches the thread Linux's
 /// `complete_signal` chooses, where the scheduler steers it: a child's exit
-/// `SIGCHLD`, and a timer whose signal is SIGALRM. The scheduler chooses the
+/// `SIGCHLD`, and a timer's signal, SIGALRM or another. The scheduler chooses the
 /// thread from each thread's mask, wait and pending signals, as on ptrace,
 /// and the backend's delivery permit follows the choice. Each mode of
 /// [`PROCESS_SIGNAL_TARGET_CASES`] must print Linux's line natively, and on
@@ -69571,9 +69580,9 @@ fn assert_parent_death_mode_verifies(
 /// the thread that became the parent, sends it again.
 /// Each mode at L2 (KVM), with the guest's native output. One known gap is
 /// pinned so that it cannot change unnoticed: a published signal does not end
-/// a futex wait, so a child waiting on a futex never takes it and the run
-/// ends as a deadlock under Hermit's model, where Linux ends the child with
-/// the signal. Some modes stay refused by name,
+/// a futex wait, so where a default-action signal finds the child waiting on a
+/// futex the run is refused by name (`fatal_signal_refusal`), where Linux ends
+/// the child with the signal. Some modes stay refused by name too,
 /// ending the run with the policy-refusal status: a stop signal, a real-time
 /// signal and SIGCHLD, which KVM cannot send (its typed refusal
 /// `ParentDeathSignal`), an exec from a thread that does not lead its process
@@ -69693,12 +69702,12 @@ fn run_kvm_a_parent_death_signal_reaches_the_child_as_on_linux() {
     );
     assert_eq!(
         status.and_then(|status| status.code()),
-        Some(detcore_model::HERMIT_GUEST_DEADLOCK_EXIT),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
         "futex: {log}"
     );
     assert!(
-        log.contains("Deadlock under Hermit's model"),
-        "futex: the run must end as a deadlock under Hermit's model:\n{log}"
+        log.contains("refusing the run rather than delaying it"),
+        "futex: the run must refuse by name:\n{log}"
     );
 }
 

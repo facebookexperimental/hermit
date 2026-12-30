@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
  */
@@ -755,9 +756,38 @@ impl Scheduler {
     /// `Scheduler::wake_signaled_guest_as`), and it waits in the run queue.
     /// Not a delivery stop's own request, which asks for its signal
     /// read-write after the kernel dequeued it.
+    ///
+    /// Where the scheduler recorded the copy it woke the thread for
+    /// (`woken_copies`), that record decides and the bare request doesn't:
+    /// a sleep or poller woken for a process copy holds the same
+    /// `InboundSignal` a private wake files, and reading it as a private
+    /// wake would mask out a private copy of the same signal that nobody
+    /// woke the thread for. Only a thread-queue record is a wake for its
+    /// own signal. The ptrace drains record no copy, since their sends are
+    /// thread-directed in the kernel, so they keep the request reading.
     pub(super) fn committed_own_signal_wake(&self, thread: DetTid) -> Option<u64> {
         if !self.run_queue.contains_tid(thread) {
             return None;
+        }
+        if let Some(copy) = self.parked.woken_copies.get(&thread) {
+            // The record stands only while the write-only wake it names is
+            // still filed. A delivery stop asks read-write after the
+            // backend dequeued the copy, and a generation can read the
+            // record before the cleanup pass drops it, so honoring it
+            // there would mask out a new private copy of the same signal.
+            let wake_stands =
+                self.next_turns
+                    .get(&thread)
+                    .and_then(|turn| turn.req.try_read())
+                    .is_some_and(|request| {
+                        request.is_ok_and(|request| {
+                            request.resources.get(&ResourceID::InboundSignal(
+                                crate::types::SigWrapper(copy.signo),
+                            )) == Some(&Permission::W)
+                        })
+                    });
+            return (wake_stands && copy.queue == super::parked::CopyQueue::Thread)
+                .then(|| kernel_signal_bit(copy.signo));
         }
         let request = self.next_turns.get(&thread)?.req.try_read()?.ok()?;
         if request.resources.len() != 1 {

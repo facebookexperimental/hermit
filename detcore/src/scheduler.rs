@@ -13346,6 +13346,11 @@ impl Scheduler {
         // way into a background call under a temporary mask has installed
         // it, so host timing cannot choose which thread takes the signal.
         self.send_signal_at();
+        // Parent-death copies published in the flush that opened this drain
+        // run their generation step here, for the same reason: the walk
+        // judges run-queue reach and temporary masks, and every barrier
+        // above has settled them (`note_parent_death_generations`).
+        self.note_parent_death_generations();
         // After every barrier too: a wait under a temporary mask that the
         // backend's own calls serve ends when its reported state shows a
         // signal that ends it (SIGSHARE S2b, `backend_signal_waits`).
@@ -23833,13 +23838,19 @@ impl Scheduler {
             // A still-queued sleep the scheduler woke for its own signal is
             // granted at once, and keeps `sigchld_ready` for the delivery
             // (`woken_sleeps`).
-            ResourceID::InboundSignal(_) if self.blocked.woken_sleeps.remove(&dettid) => Ok(()),
+            ResourceID::InboundSignal(_) if self.blocked.woken_sleeps.remove(&dettid) => {
+                self.parked.woken_copies.remove(&dettid);
+                Ok(())
+            }
             ResourceID::InboundSignal(sig) => {
                 // The thread's own request at a delivery stop
                 // (`handle_signal_event`, read-write) follows the kernel's
                 // dequeue of this signal for it: a timer's copy of it there is
                 // consumed. The scheduler's wakes of a signaled sleeper ask
                 // for the same resource write-only, and deliver nothing.
+                // The wake is spent either way: a write-only wake being
+                // granted, or a delivery after the dequeue.
+                self.parked.woken_copies.remove(&dettid);
                 if *perm == Permission::RW {
                     self.thread_timer_copies.remove(&(dettid, sig.raw()));
                     self.note_process_signal_taken(dettid, sig.raw());

@@ -81,6 +81,20 @@
  *       restarted: nothing is left that a handler takes on the waiter, and
  *       its ignored SIGUSR1 is dropped. Prints "mode=mixedshared first=1
  *       errno=0 eintr=0 usr1=1 on_waiter=0".
+ *   twopoll
+ *       The leader blocks SIGUSR1 and two workers, which leave it
+ *       unblocked, wait for a byte of their own in poll(-1); a one-shot
+ *       10 ms POSIX timer sends SIGUSR1, and the leader writes no byte
+ *       until the handler has run. Linux's walk starts on the leader,
+ *       which blocks the signal, and wakes A, the first worker, whose
+ *       poll fails with EINTR; B stays asleep until its byte. This is an
+ *       end-to-end liveness case, not the regression guard for counting
+ *       the polling caller explicitly: the ordinary turn route had
+ *       requeued the granted thread, so this guest would have passed
+ *       before that fix. The absent-caller unit case
+ *       (two_pollers_for_a_timer_copy_do_not_suppress_each_other) is the
+ *       guard. Prints "mode=twopoll handler_on=A eintr_a=1 eintr_b=0
+ *       usr1=1".
  *   mixedlate
  *       As mixedpoll with the POSIX timer's SIGUSR1 at 11 ms, after the
  *       ignored SIGALRM: the waiter restarts its poll for the SIGALRM, and
@@ -712,6 +726,94 @@ static int mixed_pending(const char* mode) {
     printf(" usr2=%d", usr2_count);
   }
   printf("\n");
+  return 0;
+}
+
+/* The twopoll mode. */
+static int twopoll_fds[2][2];
+static volatile pid_t twopoll_tid[2];
+static volatile int twopoll_eintr[2];
+
+static void* twopoll_waiter(void* arg) {
+  int who = (int)(long)arg;
+  twopoll_tid[who] = (pid_t)syscall(SYS_gettid);
+  sigset_t open;
+  sigemptyset(&open);
+  sigaddset(&open, SIGUSR1);
+  pthread_sigmask(SIG_UNBLOCK, &open, NULL);
+  for (;;) {
+    struct pollfd wait_for = {.fd = twopoll_fds[who][0], .events = POLLIN};
+    int n = poll(&wait_for, 1, -1);
+    if (n == -1 && errno == EINTR) {
+      twopoll_eintr[who]++;
+      /* The chosen worker is done. Linux gives the one copy to one
+       * thread, so waiting again here would only hide which thread its
+       * handler ran on behind the byte the leader writes next. */
+      return NULL;
+    }
+    if (n != 1) {
+      _exit(3);
+    }
+    char byte;
+    if (read(twopoll_fds[who][0], &byte, 1) != 1) {
+      _exit(3);
+    }
+    return NULL;
+  }
+}
+
+static int two_pollers(void) {
+  if (pipe(twopoll_fds[0]) || pipe(twopoll_fds[1])) {
+    perror("pipe");
+    return 1;
+  }
+  struct sigaction action;
+  memset(&action, 0, sizeof(action));
+  action.sa_handler = count_usr1; /* no SA_RESTART */
+  sigaction(SIGUSR1, &action, NULL);
+  sigset_t blocked;
+  sigemptyset(&blocked);
+  sigaddset(&blocked, SIGUSR1);
+  pthread_sigmask(SIG_BLOCK, &blocked, NULL);
+  pthread_t threads[2];
+  for (long who = 0; who < 2; who++) {
+    if (pthread_create(&threads[who], NULL, twopoll_waiter, (void*)who) != 0) {
+      return 1;
+    }
+  }
+  struct timespec settle = {0, 20000000};
+  nanosleep(&settle, NULL);
+  struct sigevent event;
+  memset(&event, 0, sizeof(event));
+  event.sigev_notify = SIGEV_SIGNAL;
+  event.sigev_signo = SIGUSR1;
+  timer_t timer;
+  if (timer_create(CLOCK_MONOTONIC, &event, &timer) != 0) {
+    perror("timer_create");
+    return 1;
+  }
+  struct itimerspec once;
+  memset(&once, 0, sizeof(once));
+  once.it_value.tv_nsec = 10000000;
+  timer_settime(timer, 0, &once, NULL);
+  /* No byte and no timeout can end either poll. Only the handler can,
+   * which is what makes this a liveness case: a genuine suppression
+   * waits here rather than printing a line that looks close. */
+  while (!usr1_count) {
+    struct timespec millisecond = {0, 1000000};
+    nanosleep(&millisecond, NULL);
+  }
+  char byte = 'x';
+  if (write(twopoll_fds[0][1], &byte, 1) != 1 || write(twopoll_fds[1][1], &byte, 1) != 1) {
+    return 1;
+  }
+  pthread_join(threads[0], NULL);
+  pthread_join(threads[1], NULL);
+  printf("mode=twopoll handler_on=%s eintr_a=%d eintr_b=%d usr1=%d\n",
+         usr1_handled_by == twopoll_tid[0]   ? "A"
+         : usr1_handled_by == twopoll_tid[1] ? "B"
+                                             : "other",
+         twopoll_eintr[0], twopoll_eintr[1], usr1_count);
   return 0;
 }
 
@@ -1506,6 +1608,9 @@ int main(int argc, char** argv) {
   }
   if (strncmp(mode, "mixed", 5) == 0) {
     return mixed_pending(mode);
+  }
+  if (strcmp(mode, "twopoll") == 0) {
+    return two_pollers();
   }
   if (strncmp(mode, "dfljoin", 7) == 0) {
     return fatal_join(mode);
