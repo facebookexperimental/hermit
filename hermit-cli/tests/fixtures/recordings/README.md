@@ -30,7 +30,7 @@ guest from the content-addressed snapshot under `exec_files/` (the same
 bytes), which is what is checked in, so point gdb at that snapshot for
 symbols.
 
-## The five recordings
+## The six recordings
 
 `5bbf9196adcb434f91a6a9f27e50d8a7/` is the probe at RECORD_VERSION 0x1ba, on
 2026-12-16, with a hermit binary built from the change that introduced 0x1ba
@@ -88,9 +88,22 @@ exited 0, and its 608 bytes of stdout match the 0x1bd recording's exactly.
 That recording now stays as a genuine refusal
 (`a_genuine_0x1bd_recording_is_refused_by_its_version`), because an open that
 confirms a fdinfo table, or a task a `self` or `thread-self` selector
-named, now records one more read, of `/proc/thread-self`. The
-current-version replay test and the digest-gate test, with all of its
-negative controls, run on this recording. All five neutral recordings are
+named, now records one more read, of `/proc/thread-self`. This
+recording now stays as a genuine refusal
+(`a_genuine_0x1be_recording_is_refused_by_its_version`), because a
+host-clock expiry woke its thread ahead of work that queued first there.
+
+`5e235d1c97e64a94b398ed53b36840f2/` is that same guest recorded again at
+RECORD_VERSION 0x1bf on 2026-12-30, with the recipe below through the
+bounded wrapper, from master `e18e73d8dd61` with the 0x1bf change itself
+(binary sha256
+`258bf0ea619cab87926b7d3734eb244d47c3cf87ec61e5bd7b342b72dd067533`). Only its
+top-level `exe` is omitted; nothing else here has been edited, relabeled or
+trimmed. The probe printed the seven FIXED lines and exited 1, the copy
+exited 0, its 608 bytes of stdout match the 0x1be recording's exactly, and
+a fresh copy's autopilot replay also exited 1 with byte-identical output.
+The current-version replay test and the digest-gate test, with all of its
+negative controls, run on this recording. All six neutral recordings are
 required by name in the host-environment and neutral-root checks.
 
 ## How a recording is made

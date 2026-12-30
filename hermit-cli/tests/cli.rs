@@ -15330,7 +15330,7 @@ fn a_recording_from_before_rendered_io_and_arch_status_is_refused_by_version() {
     let mut metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
     assert_eq!(
-        metadata["version"], 0x1be,
+        metadata["version"], 0x1bf,
         "RECORD_VERSION moved; point this test at the current version and the one before"
     );
     metadata["version"] = serde_json::json!(0x197);
@@ -63729,7 +63729,7 @@ fn the_4505_signal_guests_get_past_their_handlers_under_record() {
     };
     let mut metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
-    assert_eq!(metadata["version"], 0x1be, "RECORD_VERSION moved");
+    assert_eq!(metadata["version"], 0x1bf, "RECORD_VERSION moved");
     metadata["version"] = serde_json::json!(0x17f);
     // Drop the current recorder's CPU profile fields, so the era check does not fire first.
     if let Some(document) = metadata.as_object_mut() {
@@ -76413,7 +76413,7 @@ fn psabi_v2_table_digest() -> String {
 /// for bit. The fixture under tests/fixtures/recordings is the same
 /// static leak-reporting CPUID probe whose legacy-table output stays
 /// checked in as text, recorded
-/// from a neutral container root at 0x1be (see its README), on the psABI
+/// from a neutral container root at 0x1bf (see its README), on the psABI
 /// x86-64-v2 table it binds by digest. Its guest prints a FIXED line
 /// for each of the seven bits that table hides and exits 1, so a replay
 /// on another table, or one that loses or reorders a recorded event,
@@ -76423,7 +76423,7 @@ fn psabi_v2_table_digest() -> String {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn a_genuine_current_version_recording_replays_bit_for_bit() {
-    const ID: &str = "abeeb234c5914010924faee9a835f99c";
+    const ID: &str = "5e235d1c97e64a94b398ed53b36840f2";
     let recordings = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recordings");
     let expected =
         fs::read_to_string(recordings.join(format!("{ID}-expected-stdout.txt"))).unwrap();
@@ -76599,6 +76599,37 @@ fn a_genuine_0x1bd_recording_is_refused_by_its_version() {
     );
 }
 
+/// A genuine 0x1be recording is refused by its version before any
+/// guest runs. That recording is real and stays checked in exactly as
+/// it was made, but a host-clock expiry woke its thread at the head of
+/// its priority band there, ahead of work that queued first. The
+/// scheduler now wakes it behind that work, so an older recording's
+/// expiry points don't line up wherever a host wait expired beside a
+/// queued thread. The refusal names the recording's version, 446. A
+/// fresh current-version recording of the same guest replaces this
+/// fixture as the replay control; nothing here relabels it.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_genuine_0x1be_recording_is_refused_by_its_version() {
+    const ID: &str = "abeeb234c5914010924faee9a835f99c";
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/recordings")
+        .join(ID);
+    let run = UnpinnedRun::new();
+    copy_recording(&fixture, &run.data().join(ID));
+    let (status, stdout, stderr) = run.run(&["--log=debug", "replay", "--autopilot", ID], &[]);
+    assert_eq!(
+        status,
+        Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT),
+        "{stderr}"
+    );
+    assert_eq!(stdout, "", "no guest may run:\n{stderr}");
+    assert!(
+        stderr.contains("Version mismatch, recording version RecordVersion(446), replayer version"),
+        "the 0x1be recording must be refused by its version:\n{stderr}"
+    );
+}
+
 /// A pre-split (0x1a0) recording is refused by its version before any
 /// guest runs, even though its `x86-64-v2` still migrates to the legacy
 /// table at load. Such a recording replayed bit for bit on the legacy
@@ -76642,7 +76673,7 @@ fn a_pre_psabi_recording_is_refused_by_its_version() {
     // before the chroot, rather than replayed on whatever table this
     // build presents.
     let edited = UnpinnedRun::new();
-    write_metadata_only_recording(&edited, ID, 0x1be, None);
+    write_metadata_only_recording(&edited, ID, 0x1bf, None);
     let (status, stdout, stderr) = edited.run(&["--log=debug", "replay", "--autopilot", ID], &[]);
     assert_ne!(status, Some(0), "{stderr}");
     assert_eq!(stdout, "", "no guest may run:\n{stderr}");
@@ -76665,7 +76696,7 @@ const CPUID_PROBE_SNAPSHOT: &str =
 
 /// A current recording of the leak-reporting CPUID probe, under
 /// tests/fixtures/recordings.
-const CURRENT_CPUID_RECORDING: &str = "abeeb234c5914010924faee9a835f99c";
+const CURRENT_CPUID_RECORDING: &str = "5e235d1c97e64a94b398ed53b36840f2";
 
 /// A current recording of the leak-reporting CPUID probe, recorded by
 /// a current build on the psABI x86-64-v2
@@ -76983,6 +77014,7 @@ fn the_checked_in_recordings_carry_no_host_environment() {
         "399b739532674821b8ca26dedb39ce89",
         "1f300d73334a4be093482789696778f5",
         "abeeb234c5914010924faee9a835f99c",
+        "5e235d1c97e64a94b398ed53b36840f2",
     ] {
         let metadata: serde_json::Value =
             serde_json::from_slice(&fs::read(root.join(id).join("metadata.json")).unwrap())
@@ -77357,18 +77389,19 @@ fn the_checked_in_recordings_made_from_a_neutral_root_name_no_host_storage() {
         scanned += 1;
     }
     // The neutral-root recordings are required, not merely scanned if
-    // present: the genuine 0x1ba, 0x1bb, 0x1bc and 0x1bd refusals and
-    // the current 0x1be one, each by name.
+    // present: the genuine 0x1ba through 0x1be refusals and the
+    // current 0x1bf one, each by name.
     for id in [
         "5bbf9196adcb434f91a6a9f27e50d8a7",
         "64209a07d9d04c1985f2eaa3bdfe9ec4",
         "399b739532674821b8ca26dedb39ce89",
         "1f300d73334a4be093482789696778f5",
         "abeeb234c5914010924faee9a835f99c",
+        "5e235d1c97e64a94b398ed53b36840f2",
     ] {
         assert!(root.join(id).is_dir(), "missing neutral recording {id}");
     }
-    assert_eq!(scanned, 5, "exactly the five neutral recordings");
+    assert_eq!(scanned, 6, "exactly the six neutral recordings");
     assert!(
         findings.is_empty(),
         "host storage in a checked-in recording's mount table:\n{}",

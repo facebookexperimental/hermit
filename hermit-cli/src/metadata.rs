@@ -1192,7 +1192,20 @@ impl RecordVersion {
 // A 0x1bd stream holds no such read, and this replayer would consume
 // the next thread event for it and desynchronize. The exact-match gate
 // refuses the older recording by its version instead.
-pub(crate) const RECORD_VERSION: RecordVersion = RecordVersion(0x1be);
+// 0x1be -> 0x1bf (HIGHEST_SHIPPED + 1 on master e18e73d8dd61,
+// which ships 0x1be; this change lands first, so it takes the next
+// free value and later changes renumber above it): a host-clock
+// expiry wakes its thread at the back of its priority band, behind work that queued first,
+// where it used to jump to the head. Step2b files every queued
+// host-clock sleep before it reads the clock, so a sleep shorter than
+// the overhead since its syscall expired in the filing pass and then
+// ran ahead of a sibling that had queued before it, for as long as it
+// kept sleeping. Record and replay both order the queue this way, so
+// an older recording's expiry points, which name the turns its
+// expiries popped at, don't line up under the new order wherever a
+// host wait expired beside queued work. The exact-match gate refuses
+// the older recording by its version instead.
+pub(crate) const RECORD_VERSION: RecordVersion = RecordVersion(0x1bf);
 
 /// The last recording version whose `x86-64-v2` (named or absent)
 /// means the pre-psABI legacy table.
@@ -1221,7 +1234,7 @@ pub(crate) const LAST_PRE_PSABI_RECORD_VERSION: RecordVersion = RecordVersion(0x
 /// the version exists to prevent.
 ///
 /// RAISE THIS IN THE SAME COMMIT THAT RAISES RECORD_VERSION.
-const HIGHEST_SHIPPED_RECORD_VERSION: u32 = 0x1be;
+const HIGHEST_SHIPPED_RECORD_VERSION: u32 = 0x1bf;
 
 const _: () = assert!(
     RECORD_VERSION.0 >= HIGHEST_SHIPPED_RECORD_VERSION,

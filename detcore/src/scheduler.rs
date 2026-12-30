@@ -12150,8 +12150,30 @@ impl Scheduler {
     /// host-clock read found it due, in replay at the logged point: virtual
     /// time becomes the later of now and the wait's virtual deadline, as the
     /// empty-queue jump makes it today, so the guest's virtual clocks move
-    /// across the wait and never stand still; then the thread wakes as at any
-    /// timed event.
+    /// across the wait and never stand still; then the thread wakes at the
+    /// back of its priority band, behind work that queued first.
+    ///
+    /// The side matters because step2b files every queued host-clock sleep
+    /// before it reads the clock, and a sleep shorter than the overhead
+    /// between its syscall and that read is due in the filing pass itself.
+    /// Woken to the head of its band, as a virtual timed event is, such a
+    /// sleeper jumped ahead of a sibling that had queued before it, slept
+    /// again, and kept every turn: a parent sleeping 5 us at a time beside a
+    /// child polling a pipe took 51,048 of 51,051 turns under record, and
+    /// the child ran twice. Filing orders
+    /// the sleep against timers and child-exit signals; it isn't a reason
+    /// to run it ahead of runnable work. Linux wakes a sleeper without
+    /// running it ahead of every other runnable thread, and ordinary tail
+    /// admission is one schedule Linux permits. Several expiries from one
+    /// merged pass also keep their merged order this way, where head
+    /// admission reversed them. Record and replay both end waits here, so
+    /// they order the queue alike.
+    ///
+    /// A virtual timed event keeps the head of its band. In a plain run,
+    /// a run of virtual waits that each end already due shares one turn
+    /// charge while another thread is queued, so the next wait blocks and the queued thread runs
+    /// (`expired_wait_runs_charged_once`). That guard can't reach a host
+    /// deadline, which passes in real time whatever virtual time says.
     fn end_host_wait(
         &mut self,
         global_time: &Mutex<GlobalTime>,
@@ -12172,7 +12194,7 @@ impl Scheduler {
             self.host_waits_ended.insert(dettid, wait.virtual_deadline);
         }
         self.note_timed_pop(wait.virtual_deadline, TimedEvent::ThreadEvt(dettid));
-        self.wake_timed_event(wait.virtual_deadline, dettid);
+        self.wake_timed_event_on(wait.virtual_deadline, dettid, AdmitSide::Back);
     }
 
     /// Replay: the rejoin-log lines replayed so far, the count each expiry
@@ -17981,7 +18003,14 @@ impl Scheduler {
         threads
     }
 
+    /// Wake a thread at a virtual timed event, at the head of its priority
+    /// band. A host-clock expiry wakes at the back instead
+    /// (`end_host_wait`).
     fn wake_timed_event(&mut self, time_ns: LogicalTime, dettid: DetTid) {
+        self.wake_timed_event_on(time_ns, dettid, AdmitSide::Front);
+    }
+
+    fn wake_timed_event_on(&mut self, time_ns: LogicalTime, dettid: DetTid, side: AdmitSide) {
         let futex_timed_out = {
             let next_turn = self
                 .next_turns
@@ -18002,12 +18031,15 @@ impl Scheduler {
                 );
             } else {
                 info!(
-                    "[sched-step2] Time-based event on thread {} (time {}) jumping back to the head of it's priority at global(committed) time {}",
-                    dettid, time_ns, self.committed_time
+                    "[sched-step2] Time-based event on thread {} (time {}) waking at the {:?} of its priority at global(committed) time {}",
+                    dettid, time_ns, side, self.committed_time
                 );
             }
         }
-        self.runqueue_push_front(dettid);
+        match side {
+            AdmitSide::Front => self.runqueue_push_front(dettid),
+            AdmitSide::Back => self.runqueue_push_back(dettid),
+        };
     }
 
     /// Send a signal to the guest. A scheduler-parked thread is made runnable immediately. SaBRe
@@ -66813,6 +66845,104 @@ mod test {
                 "{case}"
             );
             assert!(scheduler.blocked.woken_sleeps.contains(&target), "{case}");
+        }
+    }
+
+    /// A host-clock expiry wakes behind work that queued first, in record
+    /// and in replay alike. Step2b files a queued sleep before it reads the
+    /// clock, and a sleep shorter than the overhead since its syscall is due
+    /// in that same pass; woken to the head of its band, a parent sleeping
+    /// 5 us at a time beside a child polling a pipe took every turn under
+    /// record, and the child ran only when the parent's timeslice ended
+    /// (`record_rs_poll_spin`). Several expiries from one pass keep their
+    /// merged order, and a sleeper with nobody else queued still runs at
+    /// once.
+    #[test]
+    fn a_host_clock_expiry_wakes_behind_work_that_queued_first() {
+        let deadline = host_sleep_virtual_deadline();
+        for replay in [false, true] {
+            // Ordinary work queued before two due sleeps, the later one
+            // filed first, so merged order isn't queue order.
+            let case = format!("replay {replay}, beside queued work");
+            let dir = tempfile::tempdir().unwrap();
+            let mut scheduler = signal_modelling_host_clock_scheduler(dir.path(), replay);
+            scheduler.test_sends_skip_physical_send = true;
+            let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+            let sibling = DetTid::from_raw(101);
+            let early = DetTid::from_raw(100);
+            let late = DetTid::from_raw(102);
+            register_known_thread(&mut scheduler, sibling);
+            scheduler.next_turns.get_mut(&sibling).unwrap().req =
+                Ivar::full(Ok(Resources::new(sibling)));
+            scheduler.runqueue_push_back(sibling);
+            let now = host_monotonic_ns();
+            host_clock_nanosleep_at(
+                &mut scheduler,
+                late,
+                deadline,
+                true,
+                now.saturating_sub(100_000_000),
+            );
+            host_clock_nanosleep_at(
+                &mut scheduler,
+                early,
+                deadline,
+                true,
+                now.saturating_sub(200_000_000),
+            );
+            scheduler.turn = 7;
+            if replay {
+                scheduler.expiry_replay = Some(
+                    [
+                        mark(7, 0, 0, 0),
+                        expiry(7, 0, 0, 0, early, 1),
+                        expiry(7, 0, 0, 0, late, 1),
+                    ]
+                    .into_iter()
+                    .collect(),
+                );
+            }
+            let _ = scheduler.step2_process_blocked(&global_time);
+            assert_eq!(
+                scheduler.run_queue.tids().copied().collect::<Vec<_>>(),
+                vec![sibling, early, late],
+                "{case}: the sibling queued first, then the expiries in merged order"
+            );
+            assert_eq!(
+                scheduler.host_waits_ended.get(&early),
+                Some(&deadline),
+                "{case}"
+            );
+            assert_eq!(scheduler.expiry_refusal, None, "{case}");
+
+            // Nobody else queued: the expiry still makes the sleeper runnable.
+            let case = format!("replay {replay}, alone");
+            let dir = tempfile::tempdir().unwrap();
+            let mut scheduler = signal_modelling_host_clock_scheduler(dir.path(), replay);
+            scheduler.test_sends_skip_physical_send = true;
+            let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+            host_clock_nanosleep_at(
+                &mut scheduler,
+                early,
+                deadline,
+                true,
+                host_monotonic_ns().saturating_sub(200_000_000),
+            );
+            scheduler.turn = 7;
+            if replay {
+                scheduler.expiry_replay = Some(
+                    [mark(7, 0, 0, 0), expiry(7, 0, 0, 0, early, 1)]
+                        .into_iter()
+                        .collect(),
+                );
+            }
+            let _ = scheduler.step2_process_blocked(&global_time);
+            assert_eq!(
+                scheduler.run_queue.tids().copied().collect::<Vec<_>>(),
+                vec![early],
+                "{case}"
+            );
+            assert_eq!(scheduler.expiry_refusal, None, "{case}");
         }
     }
 
