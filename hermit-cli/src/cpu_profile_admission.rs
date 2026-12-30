@@ -2418,10 +2418,25 @@ fn decided_cache_path_with(
     // probe queue in the harness. The runtime directory is
     // cleared at reboot, per-boot by nature on top of the boot
     // id in the key.
-    Some(crate::host_qualification::coordination_dir().join(format!(
-        "hermit-{DECIDED_CACHE_NAME}-{uid}-{}.json",
-        crate::host_qualification::binary_suffix()
-    )))
+    Some(
+        crate::host_qualification::coordination_dir().join(decided_cache_file_name(
+            uid,
+            xstate_probe::calibration_digest::calibration_code_digest_prefix(),
+        )),
+    )
+}
+
+/// The decided verdict's file name for user `uid` and the probe
+/// whose code digest starts with `probe`. It names the probe, not
+/// the binary, as the calibration's does: the verdict is a host
+/// property, and two builds of one probe must not each measure
+/// it. They can decide differently on one boot, and then the same
+/// case fails for calibration under one build and is skipped for
+/// XINUSE under the other. A changed probe gets a new name, so it
+/// never reads what an older probe decided.
+#[cfg(target_arch = "x86_64")]
+fn decided_cache_file_name(uid: u32, probe: &str) -> String {
+    format!("hermit-{DECIDED_CACHE_NAME}-{uid}-{probe}.json")
 }
 
 /// The XINUSE probe for [`admit`], through the decided-only
@@ -4013,6 +4028,106 @@ pub(crate) mod tests {
             !under_hypervisor(),
             "a build-id identity caches exactly off a hypervisor"
         );
+    }
+
+    /// Production names the decided verdict's file for the probe's
+    /// code, never for the binary.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_decided_cache_is_named_for_the_probe_not_the_binary() {
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        let Some(path) = decided_cache_path_with(&cache_host(), false) else {
+            assert!(under_hypervisor(), "a complete host key has a cache path");
+            return;
+        };
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let probe = xstate_probe::calibration_digest::calibration_code_digest_prefix();
+        assert_eq!(
+            name,
+            format!("hermit-xinuse-probe-decided-{uid}-{probe}.json")
+        );
+        assert!(
+            !name.contains(crate::host_qualification::binary_suffix()),
+            "{name} names the binary, so each build measures for itself"
+        );
+    }
+
+    /// Two builds of one probe report one reason for one host: the
+    /// calibration refusal the first build decided is what the
+    /// second reports, still as a refusal, although the second
+    /// would have measured an FPU-reload instability. A changed
+    /// probe ignores that decision and measures for itself, and
+    /// leaves the older probe's decision as it was.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn builds_of_one_probe_agree_and_a_new_probe_ignores_the_old_verdict() {
+        let _cache_guard = decided_cache_test_lock();
+        let directory = tempfile::tempdir().unwrap();
+        let xcr0 = live_xcr0();
+        let cpu = xstate_probe::candidate_cpu().unwrap_or(0);
+        let facts =
+            || xstate_probe::decided_key_facts(xcr0, &xstate_probe::ProbeOptions::default());
+        let measures = std::cell::Cell::new(0usize);
+        let run = |probe: &str, binary: &str, why: &str| {
+            let path = directory.path().join(decided_cache_file_name(0, probe));
+            let host = crate::host_qualification::HostKey {
+                hermit_binary: binary.into(),
+                ..cache_host()
+            };
+            decided_probe_at(
+                Some(&path),
+                &DecidedSources {
+                    host: &|| host.clone(),
+                    facts: &facts,
+                    facts_on: &|cpu| {
+                        xstate_probe::decided_key_facts_on(
+                            cpu,
+                            &xstate_probe::ProbeOptions::default(),
+                        )
+                    },
+                },
+                xcr0,
+                std::time::Instant::now(),
+                std::time::Duration::from_secs(30),
+                &|_| {},
+                |_, store, _| {
+                    measures.set(measures.get() + 1);
+                    let result = Err(xstate_probe::ProbeRefusal::refused(why.to_owned()));
+                    let measured = xstate_probe::MeasuredFacts {
+                        cpu,
+                        identity: xstate_probe::cpu_identity(cpu),
+                        facts: facts(),
+                    };
+                    store(Some(&measured), &result);
+                    xstate_probe::CachedProbe::measured(result)
+                },
+            )
+            .unwrap_err()
+        };
+        let calibration = "the interrupts-taken counter failed calibration: \
+             counter disagreement: the counter saw 265 interrupts on \
+             near-exclusive windows but the CPU took only 245 in all";
+        let instability = format!(
+            "{} XSTATE_BV 0x2fd against 0x2ff",
+            xstate_probe::FPU_RELOAD_INSTABILITY
+        );
+        let first = run("probe-1", "build-a", calibration);
+        assert!(!first.cached, "{first:?}");
+        assert!(first.why.starts_with(calibration), "{}", first.why);
+        let second = run("probe-1", "build-b", &instability);
+        assert_eq!(measures.get(), 1, "the second build measured for itself");
+        assert!(second.cached && !second.undecided, "{second:?}");
+        assert!(second.why.starts_with(calibration), "{}", second.why);
+        // The same build with a changed probe measures, and so
+        // reports the other reason: the split the shared name closes.
+        let changed = run("probe-2", "build-b", &instability);
+        assert_eq!(measures.get(), 2, "a new probe reused an old verdict");
+        assert!(!changed.cached, "{changed:?}");
+        assert!(changed.why.starts_with(&instability), "{}", changed.why);
+        let again = run("probe-1", "build-a", &instability);
+        assert_eq!(measures.get(), 2, "the new probe displaced the old verdict");
+        assert!(again.why.starts_with(calibration), "{}", again.why);
     }
 
     /// A forced answer neither reads nor writes the cache: the
