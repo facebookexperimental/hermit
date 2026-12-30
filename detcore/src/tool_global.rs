@@ -4895,7 +4895,8 @@ impl GlobalState {
     }
 
     /// Prints, once per run, a WARN for each signal whose handler an in-guest
-    /// runtime refused and one for a refused alternate stack
+    /// runtime refused, plus the retired alternate-stack warning where an
+    /// older runtime still sends that bool
     /// (`crate::refused_signal_controls`), whichever process reports it.
     fn announce_refused_signal_controls(&self, actions: u64, alternate_stack: bool) {
         let mut announced = self.announced_refused_signal_controls.lock().unwrap();
@@ -10793,7 +10794,7 @@ pub enum GlobalRequest {
     /// (`ProcessAuxvTable::record_cmdline`). Appended last.
     AuxvFromKernel(AuxvFromKernel, Option<crate::procfs::CmdlineArea>),
     /// The signals whose new action an in-guest runtime refused, bit `n - 1`
-    /// for signal `n`, and whether it refused an alternate signal stack
+    /// for signal `n`, and a retired alternate-stack bool no current runtime sets
     /// (`crate::refused_signal_controls`). Answered before the forwarded-record
     /// drain and any clock or scheduler accounting. Appended last.
     AnnounceRefusedSignalControls(u64, bool),

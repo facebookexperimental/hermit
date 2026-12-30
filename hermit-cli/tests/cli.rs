@@ -3302,8 +3302,9 @@ int main(void) {
 }
 "#;
 
-/// On the in-guest backends the runtime refuses a guest's handler and
-/// alternate stack with EPERM before Detcore sees the call (until A5 step 3c).
+/// On the in-guest backends the runtime refuses a guest's handler with
+/// EPERM before Detcore sees the call (until A5 step 3c), while the
+/// guest's alternate stack is virtual and installs, as on Linux.
 /// Each refusal is announced by name exactly once per run, whichever process
 /// makes it (the child's SIGTERM is announced from the child, its SIGUSR1 is
 /// not announced again), at the default level, and not under `--log=error`;
@@ -3347,13 +3348,18 @@ fn a_refused_guest_signal_handler_is_announced_once_per_run() {
             let output = hermit(&args);
             assert_success(&output, &args);
             let stderr = stderr(&output);
-            for warning in [SIGUSR1, SIGUSR2, SIGTERM, STACK] {
+            for warning in [SIGUSR1, SIGUSR2, SIGTERM] {
                 assert_eq!(
                     stderr.matches(warning).count(),
                     expected,
                     "{backend} {log:?} {warning}: {output:?}"
                 );
             }
+            assert_eq!(
+                stderr.matches(STACK).count(),
+                0,
+                "{backend} {log:?}: the stack installed, so nothing announces it: {output:?}"
+            );
             let refused = if in_guest {
                 "Operation not permitted"
             } else {
@@ -3363,7 +3369,7 @@ fn a_refused_guest_signal_handler_is_announced_once_per_run() {
                 stdout(&output),
                 format!(
                     "SIGUSR1: {refused}\nSIGUSR1 again: {refused}\nSIGUSR2: {refused}\n\
-                     sigaltstack: {refused}\nchild SIGUSR1: {refused}\nchild SIGTERM: {refused}\n"
+                     sigaltstack: ok\nchild SIGUSR1: {refused}\nchild SIGTERM: {refused}\n"
                 ),
                 "{backend} {log:?}"
             );

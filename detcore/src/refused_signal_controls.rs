@@ -10,9 +10,11 @@
 //! call, reported once per run.
 //!
 //! On the in-guest backends the runtime answers a guest's handler-installing
-//! `rt_sigaction`, and an alternate signal stack, with `EPERM` itself
-//! (reverie-inguest `protect_runtime_control`): a guest handler would run
-//! outside the Tool's view. Until A5 step 3c makes guest handlers supported,
+//! `rt_sigaction` with `EPERM` itself (reverie-inguest
+//! `protect_runtime_control`), SIGALRM's supported phase aside: a guest
+//! handler would otherwise run outside the Tool's view. The guest's
+//! alternate signal stack is virtual and installs, so nothing here reports
+//! one any more. Until A5 step 3c makes guest handlers supported generally,
 //! each refusal is announced once per run, by name, so that a run whose guest
 //! carries on after the `EPERM` (many do, Rust's standard library among them)
 //! is not silently different from Linux.
@@ -20,8 +22,8 @@
 //! The runtime records each refusal; the runtime crate that hosts Detcore
 //! installs the function that takes them ([`install`]); Detcore takes them at
 //! each syscall entry (`report`) and tells the coordinator, which prints one
-//! WARN per refused signal and one for the alternate stack, per run. No other
-//! backend installs a source, so nothing is reported there.
+//! WARN per refused signal, per run. No other backend installs a source, so
+//! nothing is reported there.
 //!
 //! A refusal is reported at the process's next syscall Detcore sees, which is
 //! its exit call at the latest when it exits normally. A process that dies
@@ -45,8 +47,9 @@ use crate::Detcore;
 use crate::run_mode::RunMode;
 
 /// What a runtime refused since it was last asked: the signals whose new
-/// action it refused, bit `n - 1` for signal `n`, and whether it refused an
-/// alternate signal stack.
+/// action it refused, bit `n - 1` for signal `n`, and a retired bool that
+/// once named a refused alternate stack. It stays in the pair while the
+/// wire shape does, and a current runtime never sets it.
 pub type RefusedSignalControls = (u64, bool);
 
 static SOURCE: OnceLock<fn() -> RefusedSignalControls> = OnceLock::new();
@@ -86,6 +89,23 @@ where
 /// while it traps instructions).
 pub(crate) fn handler_refused_warning(signum: i32) -> String {
     let name = signal_name(signum);
+    if signum == libc::SIGALRM {
+        // SIGALRM has a supported phase, and Detcore receives only a
+        // bitmask, so it can't know which condition failed. The text
+        // states the phase's conditions instead, which is true in every
+        // case and tells the reader what to change.
+        return format!(
+            "HERMIT_SIGNAL_HANDLER_REFUSED signum={signum} ({name}): the guest asked for a \
+             handler for it and received EPERM, so the handler was not installed. Signal \
+             phase 1 admits a SIGALRM handler only where the run's backend opts in \
+             with syscall site patching off, the process has no seccomp filter of its \
+             own, its memory all has protection key 0, and the handler doesn't ask \
+             for SA_ONSTACK beside a usable alternate signal stack. The runtime \
+             couldn't establish those conditions for this process, which includes \
+             not being able to read the filter count or the memory keys. A {name} the guest \
+             receives takes the action it had before."
+        );
+    }
     format!(
         "HERMIT_SIGNAL_HANDLER_REFUSED signum={signum} ({name}): the guest asked for a new \
          action for it (a handler, or any action for a signal the in-guest runtime keeps for \
@@ -114,7 +134,9 @@ pub(crate) fn unsequentialized_handler_refused_warning(signum: i32, caller: i32)
     )
 }
 
-/// The WARN for an alternate signal stack change the runtime refused.
+/// The WARN for an alternate signal stack change an older runtime refused.
+/// Unreachable from a current one, whose guest stack is virtual; it stays
+/// while the wire shape carries the bool.
 pub(crate) fn alternate_stack_refused_warning() -> String {
     "HERMIT_SIGNAL_ALTSTACK_REFUSED: the guest asked to set or change its alternate signal \
      stack and received EPERM, so it was not installed: in-guest signal handlers are \
@@ -614,6 +636,30 @@ mod tests {
     fn the_warnings_name_the_signal_the_errno_and_why() {
         let usr1 = handler_refused_warning(libc::SIGUSR1);
         assert!(usr1.starts_with("HERMIT_SIGNAL_HANDLER_REFUSED signum=10 (SIGUSR1): "));
+        // SIGALRM has a supported phase, so its refusal names that
+        // phase's conditions rather than claiming A5 step 3c is the
+        // reason. Detcore receives only a bitmask, so the text can't say
+        // which condition failed; it has to be true in every case.
+        let alarm = handler_refused_warning(libc::SIGALRM);
+        assert!(
+            alarm.starts_with("HERMIT_SIGNAL_HANDLER_REFUSED signum=14 (SIGALRM): "),
+            "{alarm}"
+        );
+        for condition in [
+            "opts in",
+            "couldn't establish",
+            "syscall site patching off",
+            "no seccomp filter",
+            "protection key 0",
+            "SA_ONSTACK beside a usable alternate signal stack",
+        ] {
+            assert!(alarm.contains(condition), "{condition}: {alarm}");
+        }
+        assert!(
+            !alarm.contains("in-guest signal handlers are unsupported until A5 step 3c"),
+            "{alarm}"
+        );
+        assert!(alarm.contains("received EPERM"), "{alarm}");
         let stack = alternate_stack_refused_warning();
         assert!(stack.starts_with("HERMIT_SIGNAL_ALTSTACK_REFUSED: "));
         for text in [&usr1, &stack] {
@@ -697,14 +743,18 @@ mod tests {
                 text.contains("https://github.com/rrnewton/hermit/issues/4485"),
                 "{text}"
             );
-            for backend in ["liteinst", "LiteInst", "in-guest-trap", "sabre", "SaBRe"] {
-                assert!(!text.contains(backend), "{text}");
+            // Case-insensitive, so an environment variable in capitals
+            // can't name a backend the text otherwise avoids.
+            for backend in ["liteinst", "in-guest-trap", "sabre"] {
+                assert!(!text.to_lowercase().contains(backend), "{text}");
             }
         }
         // No backend is named: the text is the same wherever it is printed.
-        for text in [usr1, stack] {
-            for backend in ["liteinst", "LiteInst", "in-guest-trap", "sabre", "SaBRe"] {
-                assert!(!text.contains(backend), "{text}");
+        for text in [usr1, stack, alarm] {
+            // Case-insensitive, so an environment variable in capitals
+            // can't name a backend the text otherwise avoids.
+            for backend in ["liteinst", "in-guest-trap", "sabre"] {
+                assert!(!text.to_lowercase().contains(backend), "{text}");
             }
         }
     }
