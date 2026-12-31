@@ -91,7 +91,8 @@ fn forwarding_difference(
                 assert!(required.insert(method.sig.ident.to_string()));
                 if method.sig.ident == "into_guest" {
                     // This default must wrap the adapter itself. Forwarding it
-                    // to inner would discard pidfd respelling. This is the only
+                    // to inner would discard pidfd respelling. Apart from the
+                    // temporary task_umask exception below, this is the only
                     // default deliberately inherited; every other default is
                     // included in the required set, including future ones.
                     let body = method.default.as_ref().expect("into_guest has a default");
@@ -110,6 +111,16 @@ fn forwarding_difference(
         required.remove("into_guest"),
         "the default exception must exist"
     );
+    // Temporary, self-expiring: Reverie may publish task_umask before
+    // Detcore's forwarder can compile against the pin. Token-pin its
+    // NotProvided default, and fail once the adapter defines it, so the
+    // consumer can't forget to delete this exception.
+    let pending_umask = guest.items.iter().any(|item| {
+        matches!(item, TraitItem::Fn(method) if method.sig.ident == "task_umask"
+            && method.default.as_ref().is_some_and(|body|
+                body.to_token_stream().to_string()
+                    == quote::quote!({ Err(crate::FactError::NotProvided) }).to_string()))
+    });
 
     let mut implemented = BTreeSet::new();
     for item in &adapter.items {
@@ -120,6 +131,13 @@ fn forwarding_difference(
             ImplItem::Const(_) | ImplItem::Type(_) => {}
             _ => panic!("opaque PhysicalSpelling item cannot be audited for forwarding"),
         }
+    }
+    if pending_umask {
+        assert!(
+            !implemented.contains("task_umask"),
+            "task_umask is forwarded now; delete its temporary exception"
+        );
+        required.remove("task_umask");
     }
     (
         required.difference(&implemented).cloned().collect(),
@@ -167,5 +185,55 @@ fn physical_spelling_covers_the_pinned_guest_methods() {
             BTreeSet::new()
         ),
         "a new defaulted Guest method must require an explicit forwarder"
+    );
+
+    // The temporary task_umask window: accepted only while unforwarded,
+    // and another method's omission stays red by name inside it.
+    let mut pending = guest.clone();
+    if !pending.items.iter().any(|item| {
+        matches!(item,
+        TraitItem::Fn(method) if method.sig.ident == "task_umask")
+    }) {
+        pending.items.push(syn::parse_quote! {
+            fn task_umask(&self, _tid: Pid) -> Result<u16, crate::FactError> {
+                Err(crate::FactError::NotProvided)
+            }
+        });
+    }
+    assert_eq!(
+        forwarding_difference(&pending, &adapter),
+        (BTreeSet::new(), BTreeSet::new())
+    );
+    assert_eq!(
+        forwarding_difference(&pending, &incomplete),
+        (BTreeSet::from([omitted.to_owned()]), BTreeSet::new()),
+        "the window must not hide another omission"
+    );
+    let mut changed = pending.clone();
+    for item in &mut changed.items {
+        if let TraitItem::Fn(method) = item
+            && method.sig.ident == "task_umask"
+        {
+            method.default = Some(syn::parse_quote!({ Ok(0o022) }));
+        }
+    }
+    assert_eq!(
+        forwarding_difference(&changed, &adapter),
+        (BTreeSet::from(["task_umask".to_owned()]), BTreeSet::new()),
+        "the window must close when task_umask's default changes"
+    );
+    let mut forwarded = adapter.clone();
+    forwarded.items.push(syn::parse_quote! {
+        fn task_umask(&self, tid: Pid) -> Result<u16, crate::FactError> {
+            self.inner.task_umask(tid)
+        }
+    });
+    let expired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        forwarding_difference(&pending, &forwarded)
+    }))
+    .expect_err("the exception must fail once the forwarder exists");
+    assert_eq!(
+        expired.downcast_ref::<&str>().copied(),
+        Some("task_umask is forwarded now; delete its temporary exception")
     );
 }
