@@ -194,6 +194,10 @@ where
         self.inner.ppid()
     }
 
+    fn held_signal_reportable(&mut self, prospective_ret: Option<i64>) -> bool {
+        self.inner.held_signal_reportable(prospective_ret)
+    }
+
     fn is_command_bootstrap(&self) -> bool {
         self.inner.is_command_bootstrap()
     }

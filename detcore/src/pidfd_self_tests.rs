@@ -283,6 +283,9 @@ impl<T: RunMode<RecordReplay: reverie::Tool<ThreadState = ()>>> Guest<Detcore<T>
             reverie::InjectionHeldSignal::Held,
         )
     }
+    fn held_signal_reportable(&mut self, prospective_ret: Option<i64>) -> bool {
+        prospective_ret == Some(4242)
+    }
     fn descriptor_provider(&self) -> Option<Arc<dyn reverie::DescriptorProvider>> {
         Some(self.provider.clone())
     }
@@ -616,6 +619,19 @@ fn the_adapter_forwards_the_injection_held_signal() {
     ));
     let mut adapter = PhysicalSpelling::<_, Detcore>::new(&mut inner, respelled);
     assert_eq!(adapter.injection_held_signal(), want);
+}
+
+/// The adapter returns the wrapped thread's answer, argument included,
+/// not the trait's `false` default. The name comparison would pass a
+/// forwarder that always returned `false`; this wouldn't.
+#[test]
+fn the_adapter_forwards_held_signal_reportable() {
+    let respelled = respelling(pidfd_send_signal(register(GROUP), 0, 0, 0));
+    let mut inner = ScriptGuest::<crate::SeededMode>::new(PidfdSelfSpelling::Legacy);
+    let mut adapter = PhysicalSpelling::<_, Detcore>::new(&mut inner, respelled);
+    assert!(adapter.held_signal_reportable(Some(4242)));
+    assert!(!adapter.held_signal_reportable(Some(-4)));
+    assert!(!adapter.held_signal_reportable(None));
 }
 
 /// Through Detcore's forwarding, with the slot armed: the record tool

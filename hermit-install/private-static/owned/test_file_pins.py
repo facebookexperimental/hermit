@@ -117,7 +117,7 @@ REVERIE_PINS = {
     'owned/prepare.py': {
         # The ordinary provider's fixed-gates source role (prepare.py's
         # "ordinary source role differs from actual factory source").
-        'ff3f6f6c46e872734ae921e869dbccc0ce1aeefe4bc3af8f29363cf276501e54': 'reverie-inguest/src/trap/fixed_gates.rs',
+        '7ec28e822fee9384a79971803f7e66c0a3bc108b3e134e0ac37cfe69a92acedd': 'reverie-inguest/src/trap/fixed_gates.rs',
         # The native leaf sources, read on every run from the tool Reverie
         # checkout c['R']; the gitlink's copy is the reviewed one.
         'aa843bcfb5b75e232df8d26dab6e5cec4f7123b33bebe655ce957f95f839f2e1': 'reverie-liteinst-artifact/tests/fixtures/musl_memset_source.txt',
