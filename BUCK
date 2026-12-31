@@ -152,10 +152,11 @@ rust_library(
         "fbsource//third-party/rust:libc",
         "//hermetic_infra/hermit/detcore:detcore",
         "//hermetic_infra/reverie:reverie",
-        # The reverie-inguest feature variant that reverie-liteinst links, so
-        # the runtime and reverie-liteinst share one reverie_inguest crate.
-        "//hermetic_infra/reverie:reverie-inguest-liteinst",  # @manual name:reverie_inguest
-        "//hermetic_infra/reverie:reverie-liteinst-sitepatch",  # @manual name:reverie_liteinst
+        # The fixed-gate variants, as Cargo builds them: detcore-liteinst
+        # enables reverie-liteinst/fixed-syscall-gates unconditionally, and
+        # the runtime and reverie-liteinst must share one reverie_inguest.
+        "//hermetic_infra/reverie:reverie-inguest-liteinst-fixed-gates",  # @manual name:reverie_inguest
+        "//hermetic_infra/reverie:reverie-liteinst-sitepatch-fixed-gates",  # @manual name:reverie_liteinst
         # No reverie-rpc-transport here: in Cargo it is optional, selected
         # only by the exec-private-init feature, and this target builds the
         # ordinary runtime with features = [].
@@ -235,8 +236,8 @@ rust_library(
         "//hermetic_infra/reverie:reverie",
         # The reverie-inguest feature variant that reverie-liteinst links, so
         # the runtime and reverie-liteinst share one reverie_inguest crate.
-        "//hermetic_infra/reverie:reverie-inguest-liteinst-allocator-fixture",  # @manual name:reverie_inguest
-        "//hermetic_infra/reverie:reverie-liteinst-sitepatch-allocator-fixture",  # @manual name:reverie_liteinst
+        "//hermetic_infra/reverie:reverie-inguest-liteinst-allocator-fixture-fixed-gates",  # @manual name:reverie_inguest
+        "//hermetic_infra/reverie:reverie-liteinst-sitepatch-allocator-fixture-fixed-gates",  # @manual name:reverie_liteinst
         # No reverie-rpc-transport here: in Cargo it is optional, selected
         # only by the exec-private-init feature, and this target sets
         # features = ["allocator-fixture"] only, not exec-private-init.
