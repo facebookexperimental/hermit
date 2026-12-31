@@ -73,6 +73,7 @@ const CONTROL_FINAL_REGRESSION_ENV: &str = "HERMIT_NEXTEST_CPU_CONTROL_FINAL_REG
 const CONTROL_PID_FILE_ENV: &str = "HERMIT_NEXTEST_CPU_CONTROL_PID_FILE";
 const CONTROL_PROC_ROOT_ENV: &str = "HERMIT_NEXTEST_CPU_CONTROL_PROC_ROOT";
 const CONTROL_RESERVED_FILE_ENV: &str = "HERMIT_NEXTEST_CPU_CONTROL_RESERVED_FILE";
+const CONTROL_REMOVAL_FAILURE_ENV: &str = "HERMIT_NEXTEST_CPU_CONTROL_REMOVAL_FAILURE";
 const CONTROL_RESUME_FILE_ENV: &str = "HERMIT_NEXTEST_CPU_CONTROL_RESUME_FILE";
 const CONTROL_SIGNAL_FILE_ENV: &str = "HERMIT_NEXTEST_CPU_CONTROL_SIGNAL_FILE";
 const CONTROL_WAIT4_RESUME_FILE_ENV: &str = "HERMIT_NEXTEST_CPU_CONTROL_WAIT4_RESUME_FILE";
@@ -1606,6 +1607,7 @@ fn run_wrapper(args: Vec<OsString>) -> Result<WrapperOutcome, String> {
     command.env_remove(CONTROL_FINAL_READ_FAILURE_ENV);
     command.env_remove(CONTROL_FINAL_REGRESSION_ENV);
     command.env_remove(CONTROL_PROC_ROOT_ENV);
+    command.env_remove(CONTROL_REMOVAL_FAILURE_ENV);
     command.env_remove(CONTROL_RESERVED_FILE_ENV);
     command.env_remove(CONTROL_RESUME_FILE_ENV);
     command.env_remove(CONTROL_WAIT4_RESUME_FILE_ENV);
@@ -1998,14 +2000,30 @@ fn run_wrapper(args: Vec<OsString>) -> Result<WrapperOutcome, String> {
             finalization_errors.push(format!("cannot publish final cgroup CPU control: {error}"));
         }
     }
-    if let Err(error) = cgroup.remove_empty() {
-        finalization_errors.push(format!("owned empty cgroup removal failed: {error}"));
-    }
+    // Removal runs here, while the cgroup is known empty, but its failure
+    // waits until the attempt record is written below: an EBUSY cgroup must
+    // not discard the only evidence of a CPU timeout, and failing the
+    // attempt would also disagree with a record that says it passed.
+    let removal = cgroup.remove_empty();
+    let removal_error = if env::var_os(CONTROL_ARM_ENV).is_some()
+        && env::var_os(CONTROL_REMOVAL_FAILURE_ENV).is_some()
+    {
+        Some(
+            "cannot remove owned empty attempt cgroup: Device or resource busy (os error 16)"
+                .into(),
+        )
+    } else {
+        removal.err()
+    };
+    let with_removal = |error: String| match &removal_error {
+        Some(removal) => format!("{error}; owned empty cgroup removal failed: {removal}"),
+        None => error,
+    };
     if !finalization_errors.is_empty() {
-        return Err(format!(
+        return Err(with_removal(format!(
             "primary outcome {cause:?}; {}",
             finalization_errors.join("; ")
-        ));
+        )));
     }
     max_cpu_usec = final_cpu_usec.expect("successful finalization retained final CPU");
     // The budget with every retry the test credited, read after it ended.
@@ -2013,7 +2031,7 @@ fn run_wrapper(args: Vec<OsString>) -> Result<WrapperOutcome, String> {
         .as_mut()
         .expect("budgeted path created a skid-retry credit")
         .budget(base_budget_usec)
-        .map_err(|error| format!("primary outcome {cause:?}; {error}"))?;
+        .map_err(|error| with_removal(format!("primary outcome {cause:?}; {error}")))?;
 
     let cause = match cause {
         FirstCause::Exit(status) if status.success() && max_cpu_usec >= cpu_budget_usec => {
@@ -2024,7 +2042,7 @@ fn run_wrapper(args: Vec<OsString>) -> Result<WrapperOutcome, String> {
         cause => cause,
     };
     let completion = match cause {
-        FirstCause::Exit(status) => completion_from_status(status)?,
+        FirstCause::Exit(status) => completion_from_status(status).map_err(&with_removal)?,
         FirstCause::CpuTimeout { observed_cpu_usec } => AttemptCompletion::CpuTimeout {
             cpu_budget_usec,
             observed_cpu_usec,
@@ -2036,12 +2054,15 @@ fn run_wrapper(args: Vec<OsString>) -> Result<WrapperOutcome, String> {
         run_id,
         identity,
         max_cpu_usec,
-        elapsed_ms(started)?,
+        elapsed_ms(started).map_err(&with_removal)?,
         completion.clone(),
         CPU_SOURCE_CGROUP_V2,
     )
     .with_wait4(wait4);
-    write_attempt_atomic(&record_dir, &record)?;
+    write_attempt_atomic(&record_dir, &record).map_err(&with_removal)?;
+    if let Some(error) = removal_error {
+        eprintln!("nextest-cpu-wrapper: owned empty cgroup removal failed: {error}");
+    }
     // A supervisor signal does not prove a timeout; preserve its streams exactly.
     // Only our CPU-timeout decision can add a diagnostic to the child output.
     if matches!(&completion, AttemptCompletion::CpuTimeout { .. }) {
@@ -2183,7 +2204,7 @@ fn control_child(mode: &str, args: &[OsString]) -> Result<ExitCode, String> {
             burn_cpu(100);
             Ok(ExitCode::SUCCESS)
         }
-        "burn-long" => {
+        "burn-long" | "removal-burn" => {
             burn_cpu(500);
             Ok(ExitCode::SUCCESS)
         }
@@ -3448,6 +3469,41 @@ fn self_test() -> Result<(), String> {
         return Err(format!("forced CPU-timeout control returned {forced:?}"));
     }
 
+    // A cgroup that won't remove after a CPU timeout keeps its attempt
+    // record and its timeout exit, rather than losing both to EBUSY.
+    let mut removal_command = control_command_with_limits(
+        &executable,
+        &test_binary,
+        &scratch.0,
+        "removal-burn",
+        1,
+        50_000,
+        100,
+    );
+    let removal_path_file = scratch.0.join("cgroup-removal-cgroup.path");
+    removal_command
+        .env(CONTROL_CGROUP_PATH_FILE_ENV, &removal_path_file)
+        .env(CONTROL_REMOVAL_FAILURE_ENV, "1");
+    let removal = removal_command
+        .output()
+        .map_err(|error| format!("cannot run cgroup-removal control: {error}"))?;
+    if removal.status.code() != Some(CPU_TIMEOUT_EXIT.into())
+        || !String::from_utf8_lossy(&removal.stderr).contains("cgroup removal failed")
+    {
+        return Err(format!("cgroup-removal control returned {removal:?}"));
+    }
+    let removal_path = PathBuf::from(
+        fs::read_to_string(&removal_path_file)
+            .map_err(|error| format!("cannot read cgroup-removal cgroup path: {error}"))?
+            .trim(),
+    );
+    if removal_path.exists() {
+        return Err(format!(
+            "cgroup-removal control leaked owned cgroup {}",
+            removal_path.display()
+        ));
+    }
+
     // A credited skid retry gives the attempt one more base budget: 150ms of
     // CPU completes under a 100ms base with one credit. Six credits earn only
     // the four the retry helper can use, so 700ms times out at 500ms. A line
@@ -3877,7 +3933,7 @@ fn self_test() -> Result<(), String> {
         .iter()
         .map(|r| r.identity.test.as_str())
         .collect::<std::collections::BTreeSet<_>>();
-    if records.len() != 20
+    if records.len() != 21
         || identities
             != [
                 "success",
@@ -3887,6 +3943,7 @@ fn self_test() -> Result<(), String> {
                 "tree",
                 "hang",
                 "burn-long",
+                "removal-burn",
                 "exit-after-escaped-burner",
                 "stop-hang",
                 "wait-for-escaped-burner",
@@ -3973,6 +4030,18 @@ fn self_test() -> Result<(), String> {
     ) {
         return Err(format!(
             "forced control did not retain its CPU-timeout boundary: {forced_record:?}"
+        ));
+    }
+    let removal_record = find_record(&records, "removal-burn")?;
+    if !matches!(
+        removal_record.completion,
+        AttemptCompletion::CpuTimeout {
+            cpu_budget_usec: 50_000,
+            observed_cpu_usec,
+        } if observed_cpu_usec >= 50_000
+    ) {
+        return Err(format!(
+            "cgroup-removal control lost its CPU-timeout record: {removal_record:?}"
         ));
     }
     let credited_record = find_record(&records, "credited-burn")?;
