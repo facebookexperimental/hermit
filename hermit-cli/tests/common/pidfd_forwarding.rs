@@ -92,7 +92,8 @@ fn forwarding_difference(
                 if method.sig.ident == "into_guest" {
                     // This default must wrap the adapter itself. Forwarding it
                     // to inner would discard pidfd respelling. Apart from the
-                    // temporary task_umask exception below, this is the only
+                    // temporary task_umask and exec handoff exceptions below,
+                    // this is the only
                     // default deliberately inherited; every other default is
                     // included in the required set, including future ones.
                     let body = method.default.as_ref().expect("into_guest has a default");
@@ -111,16 +112,43 @@ fn forwarding_difference(
         required.remove("into_guest"),
         "the default exception must exist"
     );
-    // Temporary, self-expiring: Reverie may publish task_umask before
-    // Detcore's forwarder can compile against the pin. Token-pin its
-    // NotProvided default, and fail once the adapter defines it, so the
-    // consumer can't forget to delete this exception.
-    let pending_umask = guest.items.iter().any(|item| {
-        matches!(item, TraitItem::Fn(method) if method.sig.ident == "task_umask"
-            && method.default.as_ref().is_some_and(|body|
-                body.to_token_stream().to_string()
-                    == quote::quote!({ Err(crate::FactError::NotProvided) }).to_string()))
-    });
+    // Temporary, self-expiring: Reverie may publish these methods before
+    // Detcore's forwarders can compile against the pin. Token-pin each
+    // refusing default, and fail once the adapter defines the method, so
+    // the pin can't forget to delete the exception. Each method is excused
+    // on its own, so a changed default turns only that method red again.
+    let pending: Vec<(&str, &str)> = [
+        (
+            "task_umask",
+            quote::quote!({ Err(crate::FactError::NotProvided) }).to_string(),
+            "task_umask is forwarded now; delete its temporary exception",
+        ),
+        (
+            "exec_handoff_supported",
+            quote::quote!({ None }).to_string(),
+            "the exec handoff is forwarded now; delete its temporary exception",
+        ),
+        (
+            "set_exec_handoff",
+            quote::quote!({ Err(Errno::ENOSYS) }).to_string(),
+            "the exec handoff is forwarded now; delete its temporary exception",
+        ),
+        (
+            "set_exec_filter_install_answer",
+            quote::quote!({ Err(Errno::ENOSYS) }).to_string(),
+            "the exec handoff is forwarded now; delete its temporary exception",
+        ),
+    ]
+    .into_iter()
+    .filter(|(name, default, _)| {
+        guest.items.iter().any(|item| {
+            matches!(item, TraitItem::Fn(method) if method.sig.ident == name
+                && method.default.as_ref().is_some_and(|body|
+                    body.to_token_stream().to_string() == *default))
+        })
+    })
+    .map(|(name, _, expired)| (name, expired))
+    .collect();
 
     let mut implemented = BTreeSet::new();
     for item in &adapter.items {
@@ -132,12 +160,9 @@ fn forwarding_difference(
             _ => panic!("opaque PhysicalSpelling item cannot be audited for forwarding"),
         }
     }
-    if pending_umask {
-        assert!(
-            !implemented.contains("task_umask"),
-            "task_umask is forwarded now; delete its temporary exception"
-        );
-        required.remove("task_umask");
+    for (name, expired) in pending {
+        assert!(!implemented.contains(name), "{expired}");
+        required.remove(name);
     }
     (
         required.difference(&implemented).cloned().collect(),
@@ -233,7 +258,107 @@ fn physical_spelling_covers_the_pinned_guest_methods() {
     }))
     .expect_err("the exception must fail once the forwarder exists");
     assert_eq!(
-        expired.downcast_ref::<&str>().copied(),
+        expired.downcast_ref::<String>().map(String::as_str),
         Some("task_umask is forwarded now; delete its temporary exception")
     );
+
+    // The temporary exec handoff window, with the same controls as the
+    // umask one: accepted only while unforwarded, another omission stays
+    // red by name inside it, and each method's window closes on its own
+    // when its default or its forwarder changes.
+    let mut pending = guest.clone();
+    for (name, method) in [
+        (
+            "exec_handoff_supported",
+            syn::parse_quote! {
+                fn exec_handoff_supported(&self) -> Option<ExecHandoffSite> { None }
+            },
+        ),
+        (
+            "set_exec_handoff",
+            syn::parse_quote! {
+                fn set_exec_handoff(&mut self, _bytes: Vec<u8>) -> Result<(), Errno> {
+                    Err(Errno::ENOSYS)
+                }
+            },
+        ),
+        (
+            "set_exec_filter_install_answer",
+            syn::parse_quote! {
+                fn set_exec_filter_install_answer(
+                    &mut self,
+                    _answer: FilterInstallAnswer,
+                ) -> Result<(), Errno> {
+                    Err(Errno::ENOSYS)
+                }
+            },
+        ),
+    ] {
+        if !pending
+            .items
+            .iter()
+            .any(|item| matches!(item, TraitItem::Fn(m) if m.sig.ident == name))
+        {
+            pending.items.push(method);
+        }
+    }
+    assert_eq!(
+        forwarding_difference(&pending, &adapter),
+        (BTreeSet::new(), BTreeSet::new())
+    );
+    assert_eq!(
+        forwarding_difference(&pending, &incomplete),
+        (BTreeSet::from([omitted.to_owned()]), BTreeSet::new()),
+        "the window must not hide another omission"
+    );
+    for name in [
+        "exec_handoff_supported",
+        "set_exec_handoff",
+        "set_exec_filter_install_answer",
+    ] {
+        let mut changed = pending.clone();
+        for item in &mut changed.items {
+            if let TraitItem::Fn(method) = item
+                && method.sig.ident == name
+            {
+                method.default = Some(syn::parse_quote!({ todo!() }));
+            }
+        }
+        assert_eq!(
+            forwarding_difference(&changed, &adapter),
+            (BTreeSet::from([name.to_owned()]), BTreeSet::new()),
+            "the window must close when {name}'s default changes"
+        );
+    }
+    for forwarder in [
+        syn::parse_quote! {
+            fn exec_handoff_supported(&self) -> Option<ExecHandoffSite> {
+                self.inner.exec_handoff_supported()
+            }
+        },
+        syn::parse_quote! {
+            fn set_exec_handoff(&mut self, bytes: Vec<u8>) -> Result<(), Errno> {
+                self.inner.set_exec_handoff(bytes)
+            }
+        },
+        syn::parse_quote! {
+            fn set_exec_filter_install_answer(
+                &mut self,
+                answer: FilterInstallAnswer,
+            ) -> Result<(), Errno> {
+                self.inner.set_exec_filter_install_answer(answer)
+            }
+        },
+    ] {
+        let mut forwarded = adapter.clone();
+        forwarded.items.push(forwarder);
+        let expired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            forwarding_difference(&pending, &forwarded)
+        }))
+        .expect_err("the exception must fail once a forwarder exists");
+        assert_eq!(
+            expired.downcast_ref::<String>().map(String::as_str),
+            Some("the exec handoff is forwarded now; delete its temporary exception")
+        );
+    }
 }
