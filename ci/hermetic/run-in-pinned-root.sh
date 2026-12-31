@@ -436,34 +436,105 @@ src_git() {
 
 cargo_mount=(); cargo_home_in=/build/.cargo
 git_mounts=()
+
+# No mount may plant a `.git` over the container's root, scratch, tests or
+# home. A bind destination under one of these paths makes Podman create that
+# `.git` directory, holding only the mounted subtree, so every temporary
+# directory below it looks as if it sits inside a damaged checkout. A fresh
+# worktree of a submodule produced exactly that: its submodule gitfiles climb
+# four levels to the parent's `.git`, replaying the climb from /src/reverie
+# runs off the top of the container, and `realpath -m` clamped it at
+# `/.git/modules/...`, which failed every snapshot test in a full validate.
+mount_checkout_marker() {
+    local destination=$1 marker
+    for marker in /.git /tmp/.git /test/.git /build/.git; do
+        if [[ $destination == "$marker" || $destination == "$marker/"* ]]; then
+            printf %s "$marker"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Where one worktree's Git metadata goes in the guest. Metadata spelled inside
+# the source rides the source mount, and a gitfile naming an absolute path
+# keeps that path. Any other gitfile spells a route through host directories
+# the container doesn't have, so the whole repository -- git directory and
+# common directory together -- moves to a private /git-metadata slot, and
+# private copies of the gitfile and commondir below name it. Spellings are
+# compared, not resolved locations: Git in the guest follows the text. Sets
+# resolved_guest_git_dir, resolved_guest_common_dir and resolved_git_relocated.
+git_metadata_counter=0
+resolve_guest_git_paths() {
+    local host_source=$1 guest_source=$2 host_worktree=$3 raw_git_dir=$4 host_git_dir=$5 host_common_dir=$6
+    local git_spelling common_spelling
+    git_spelling=$raw_git_dir
+    [[ $git_spelling == /* ]] || git_spelling=$host_worktree/$git_spelling
+    git_spelling=$(realpath -ms -- "$git_spelling")
+    common_spelling=$git_spelling
+    if [[ $host_git_dir != "$host_common_dir" && -f "$host_git_dir/commondir" ]]; then
+        common_spelling=$(cat -- "$host_git_dir/commondir")
+        [[ $common_spelling == /* ]] || common_spelling=$git_spelling/$common_spelling
+        common_spelling=$(realpath -ms -- "$common_spelling")
+    fi
+    resolved_git_relocated=false
+    if [[ $raw_git_dir == /* ]]; then
+        resolved_guest_git_dir=$git_spelling
+        resolved_guest_common_dir=$common_spelling
+        return 0
+    fi
+    if [[ $git_spelling == "$host_source"/* && $common_spelling == "$host_source"/* ]]; then
+        resolved_guest_git_dir=$guest_source${git_spelling#"$host_source"}
+        resolved_guest_common_dir=$guest_source${common_spelling#"$host_source"}
+        return 0
+    fi
+    git_metadata_counter=$((git_metadata_counter + 1))
+    resolved_guest_git_dir=/git-metadata/$git_metadata_counter/git
+    if [[ $host_git_dir == "$host_common_dir" ]]; then
+        resolved_guest_common_dir=$resolved_guest_git_dir
+    else
+        resolved_guest_common_dir=/git-metadata/$git_metadata_counter/common
+    fi
+    resolved_git_relocated=true
+}
+
+# Name relocated metadata through private copies, the way the config copies
+# below already work: the host gitfile and commondir stay byte-unchanged, and
+# Git inside the container follows the copies to the private slot instead.
+bind_relocated_git_paths() {
+    local out=$1 guest_worktree=$2 host_git_dir=$3 guest_git_dir=$4 guest_common_dir=$5
+    local private_dir
+    private_dir=$(mktemp -d "$out/git-relocated.XXXXXX")
+    printf 'gitdir: %s\n' "$guest_git_dir" > "$private_dir/gitfile"
+    git_mounts+=(--mount "type=bind,source=$private_dir/gitfile,destination=$guest_worktree/.git,ro=true")
+    if [[ -f "$host_git_dir/commondir" ]]; then
+        printf '%s\n' "$guest_common_dir" > "$private_dir/commondir"
+        git_mounts+=(--mount "type=bind,source=$private_dir/commondir,destination=$guest_git_dir/commondir,ro=true")
+    fi
+}
 append_source_git_mounts() {
     local src=$1 guest_source=$2 out=$3
 if [[ -f "$src/.git" ]]; then
     git_common_dir=$(src_git -C "$src" rev-parse --path-format=absolute --git-common-dir)
     root_git_dir=$(src_git -C "$src" rev-parse --path-format=absolute --git-dir)
     raw_root_git_dir=$(sed -n "s/^gitdir: //p" "$src/.git")
-    guest_root_git_dir=$(realpath -m "$guest_source/$raw_root_git_dir")
-    if [[ $raw_root_git_dir == /* ]]; then
-        guest_root_git_dir=$raw_root_git_dir
-    fi
-    guest_common_dir=$guest_root_git_dir
-    if [[ -f "$root_git_dir/commondir" ]]; then
-        raw_common_dir=$(cat "$root_git_dir/commondir")
-        if [[ $raw_common_dir == /* ]]; then
-            guest_common_dir=$raw_common_dir
-        else
-            guest_common_dir=$(realpath -m "$guest_root_git_dir/$raw_common_dir")
-        fi
-    fi
+    resolve_guest_git_paths "$src" "$guest_source" "$src" "$raw_root_git_dir" "$root_git_dir" "$git_common_dir"
+    guest_root_git_dir=$resolved_guest_git_dir
+    guest_common_dir=$resolved_guest_common_dir
+    root_git_relocated=$resolved_git_relocated
     # Keep the host-absolute common path for existing object/alternate references,
-    # and also mount the paths that the unchanged gitfile/commondir resolve to
-    # after the source is relocated to $guest_source. Mount ancestors before descendants.
+    # and also mount the paths the gitfile/commondir resolve to after the source
+    # moves to $guest_source, under the rule above. Mount ancestors before
+    # descendants.
     git_mounts+=(--mount "type=bind,source=$git_common_dir,destination=$git_common_dir,ro=true")
     if [[ $guest_common_dir != "$git_common_dir" ]]; then
         git_mounts+=(--mount "type=bind,source=$git_common_dir,destination=$guest_common_dir,ro=true")
     fi
     if [[ $root_git_dir != "$git_common_dir" || $guest_root_git_dir != "$guest_common_dir" ]]; then
         git_mounts+=(--mount "type=bind,source=$root_git_dir,destination=$guest_root_git_dir,ro=true")
+    fi
+    if [[ $root_git_relocated == true ]]; then
+        bind_relocated_git_paths "$out" "$guest_source" "$root_git_dir" "$guest_root_git_dir" "$guest_common_dir"
     fi
     # A submodule root's core.worktree points back to its host parent. Override
     # only private config copies, never shared metadata or a global Git env var:
@@ -517,7 +588,7 @@ if [[ -e "$src/.git" ]]; then
     # Relocate each submodule's Git metadata without changing the shared host
     # configuration. Recreating its old worktree path makes Git report that
     # alias instead of $guest_source/<path>, which the strict submodule verifier refuses.
-    # Keep objects and indexes read-only; overlay only private config copies.
+    # Keep objects and indexes read-only; overlay only private copies.
     git_config_root=""
     submodule_paths=$(src_git -C "$src" submodule foreach --quiet --recursive 'printf "%s\n" "$displaypath"')
     while IFS= read -r submodule_path; do
@@ -527,23 +598,14 @@ if [[ -e "$src/.git" ]]; then
         submodule_git_dir=$(src_git -C "$submodule_root" rev-parse --path-format=absolute --git-dir)
         submodule_common_dir=$(src_git -C "$submodule_root" rev-parse --path-format=absolute --git-common-dir)
         raw_git_dir=$(sed -n "s/^gitdir: //p" "$submodule_root/.git")
-        if [[ $raw_git_dir == /* ]]; then
-            guest_git_dir=$raw_git_dir
-        else
-            guest_git_dir=$(realpath -m "$guest_source/$submodule_path/$raw_git_dir")
-        fi
-        guest_submodule_common_dir=$guest_git_dir
-        if [[ -f "$submodule_git_dir/commondir" ]]; then
-            raw_common_dir=$(cat "$submodule_git_dir/commondir")
-            if [[ $raw_common_dir == /* ]]; then
-                guest_submodule_common_dir=$raw_common_dir
-            else
-                guest_submodule_common_dir=$(realpath -m "$guest_git_dir/$raw_common_dir")
-            fi
-        fi
+        resolve_guest_git_paths "$src" "$guest_source" "$submodule_root" "$raw_git_dir" "$submodule_git_dir" "$submodule_common_dir"
+        guest_git_dir=$resolved_guest_git_dir
+        guest_submodule_common_dir=$resolved_guest_common_dir
+        submodule_git_relocated=$resolved_git_relocated
         # A linked submodule worktree can keep its common objects, refs and
         # config outside the root repository's metadata. Its gitdir alone is
-        # not a repository: preserve the unchanged commondir resolution too.
+        # not a repository: preserve its commondir resolution too, through a
+        # private copy where the repository moved to a private slot.
         if [[ $submodule_common_dir != "$submodule_git_dir" ]]; then
             git_mounts+=(--mount "type=bind,source=$submodule_common_dir,destination=$submodule_common_dir,ro=true")
             if [[ $guest_submodule_common_dir != "$submodule_common_dir" ]]; then
@@ -551,6 +613,9 @@ if [[ -e "$src/.git" ]]; then
             fi
         fi
         git_mounts+=(--mount "type=bind,source=$submodule_git_dir,destination=$guest_git_dir,ro=true")
+        if [[ $submodule_git_relocated == true ]]; then
+            bind_relocated_git_paths "$out" "$guest_source/$submodule_path" "$submodule_git_dir" "$guest_git_dir" "$guest_submodule_common_dir"
+        fi
         if [[ -z $git_config_root ]]; then
             git_config_root=$(mktemp -d "$out/git-configs.XXXXXX")
         fi
@@ -1008,6 +1073,24 @@ done <<< "$proc_status"
     echo "run-in-pinned-root: cannot read a nonempty caller CPU affinity" >&2
     exit 2
 }
+
+# Last word on every mount this wrapper built, fixed destinations included by
+# construction and the derived ones checked here. Relocated Git metadata
+# can't plant a checkout marker, but a repository's common directory also
+# mounts at its host path for the absolute references inside it, and that
+# path is the caller's to choose. Refusing by name beats a container whose
+# /tmp sits inside a checkout nobody made.
+all_mounts=("${project_mounts[@]}" "${cargo_mount[@]}" "${git_mounts[@]}" "${extra_mounts[@]}" "${bundle_mount[@]}" "${hermit_bundle_mount[@]}" "${calibration_mount[@]}")
+for ((mount_index=0; mount_index<${#all_mounts[@]}; mount_index++)); do
+    [[ ${all_mounts[mount_index]} == --mount ]] || continue
+    mount_value=${all_mounts[mount_index+1]}
+    mount_destination=${mount_value#*,destination=}
+    mount_destination=${mount_destination%%,*}
+    if marker=$(mount_checkout_marker "$mount_destination"); then
+        echo "run-in-pinned-root: mount destination $mount_destination would create $marker inside the container; refusing to launch a container whose temporary directories sit inside a checkout nobody made" >&2
+        exit 2
+    fi
+done
 
 # /tmp is a tmpfs mountpoint, not the image overlay's empty /tmp directory:
 # in the transient post-reboot window of the 2026-11-24 d4a16cb5 post-land,

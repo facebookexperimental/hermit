@@ -231,6 +231,97 @@ class CargoCacheMounts(unittest.TestCase):
         calls = [json.loads(line) for line in self.capture.read_text().splitlines()]
         return result, [c for c in calls if c[:2] == ["image", "exists"]]
 
+    def assert_no_checkout_marker_mounts(self, destinations):
+        """No mount may plant a `.git` over scratch, home, tests, or `/`.
+
+        A bind whose destination sits under one of these paths makes
+        Podman create that `.git` directory, holding only the mounted
+        subtree. Every temporary directory below it then looks as if it
+        sits inside a damaged checkout, which is how a submodule source
+        failed every snapshot test in a full validate.
+        """
+        for destination in destinations:
+            for marker in ("/.git", "/tmp/.git", "/test/.git", "/build/.git"):
+                self.assertFalse(
+                    destination == marker or destination.startswith(marker + "/"),
+                    f"mount destination {destination} creates {marker}",
+                )
+
+    def guest_git_paths(self, destinations, guest_worktree, host_worktree, host_git_dir):
+        """Where Git inside the container finds one worktree's metadata.
+
+        This follows the mounts the wrapper actually made: a private
+        gitfile or commondir copy wins over the host file it covers, and
+        an uncovered file keeps its host text. Recomputing the host
+        arithmetic instead would repeat the wrapper's old clamping at
+        the container root and prove nothing about the guest.
+        """
+        gitfile = destinations.get(guest_worktree + "/.git")
+        gitfile_path = (
+            Path(gitfile["source"]) if gitfile else Path(host_worktree) / ".git"
+        )
+        raw = gitfile_path.read_text().removeprefix("gitdir: ").strip()
+        guest_dir = os.path.normpath(os.path.join(guest_worktree, raw))
+        commondir = destinations.get(guest_dir + "/commondir")
+        if commondir:
+            raw_common = Path(commondir["source"]).read_text().strip()
+        elif (Path(host_git_dir) / "commondir").is_file():
+            raw_common = (Path(host_git_dir) / "commondir").read_text().strip()
+        else:
+            return guest_dir, guest_dir
+        return guest_dir, os.path.normpath(os.path.join(guest_dir, raw_common))
+
+    def git_fixture(self):
+        """A real-Git runner and seed maker, neutral to inherited Git state."""
+        git_bin = shutil.which("git")
+        self.assertIsNotNone(git_bin)
+        git_env = repository_neutral_env()
+        git_env.update(
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_OPTIONAL_LOCKS="0",
+        )
+
+        def git(root, *args):
+            result = subprocess.run(
+                [
+                    git_bin,
+                    "-c",
+                    "protocol.file.allow=always",
+                    "-c",
+                    "user.name=fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "-C",
+                    str(root),
+                    *args,
+                ],
+                env=git_env,
+                capture_output=True,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            return result.stdout
+
+        def seed(path):
+            root = Path(path)
+            root.mkdir(parents=True)
+            git(root, "init", "-q")
+            (root / "payload").write_text(root.name + "\n")
+            git(root, "add", "payload")
+            git(root, "commit", "-qm", "fixture")
+            return root
+
+        return git, seed
+
+    def mount_destinations(self, argv):
+        mounts = [
+            dict(field.split("=", 1) for field in argv[i + 1].split(","))
+            for i, arg in enumerate(argv)
+            if arg == "--mount"
+        ]
+        return {mount["destination"]: mount for mount in mounts}
+
     def test_check_image_timeout_gets_one_logged_retry_and_still_refuses(self):
         # The probe's WALL bound is generous (120 s) and a timeout status is
         # retried once, logged; admission still refuses afterwards. The fake
@@ -1495,6 +1586,8 @@ class CargoCacheMounts(unittest.TestCase):
                     3,
                     "both nested configs and config.worktree must relocate",
                 )
+                destinations = self.mount_destinations(argv)
+                self.assert_no_checkout_marker_mounts(destinations)
                 for path, directory in metadata.items():
                     raw = (
                         (source / path / ".git")
@@ -1502,7 +1595,21 @@ class CargoCacheMounts(unittest.TestCase):
                         .removeprefix("gitdir: ")
                         .strip()
                     )
-                    guest_dir = os.path.normpath(os.path.join("/src", path, raw))
+                    guest_dir, _ = self.guest_git_paths(
+                        destinations, "/src/" + path, source / path, directory
+                    )
+                    # Metadata spelled inside the source rides its mount; a
+                    # separate git directory sits outside it, so it moves.
+                    if separate_metadata:
+                        self.assertTrue(
+                            guest_dir.startswith("/git-metadata/"), guest_dir
+                        )
+                    else:
+                        self.assertEqual(
+                            guest_dir,
+                            os.path.normpath(os.path.join("/src", path, raw)),
+                        )
+                    self.assertEqual(destinations[guest_dir]["source"], str(directory))
                     for name in ("config", "config.worktree"):
                         original = directory / name
                         if not original.exists():
@@ -1842,16 +1949,18 @@ class CargoCacheMounts(unittest.TestCase):
                     for repo in (source, nested)
                 }
                 raw = (source / ".git").read_text().removeprefix("gitdir: ").strip()
-                guest_dir = os.path.normpath(os.path.join("/src", raw))
+                arithmetic_dir = os.path.normpath(os.path.join("/src", raw))
                 self.assertEqual(os.path.isabs(raw), topology == "absolute-worktree")
                 if topology != "absolute-worktree":
-                    self.assertNotEqual(guest_dir, str(directory))
+                    self.assertNotEqual(arithmetic_dir, str(directory))
                 common_raw = (
                     (directory / "commondir").read_text().strip()
                     if (directory / "commondir").is_file()
                     else "."
                 )
-                guest_common = os.path.normpath(os.path.join(guest_dir, common_raw))
+                arithmetic_common = os.path.normpath(
+                    os.path.join(arithmetic_dir, common_raw)
+                )
                 self.assertEqual(directory == common, topology == "parent-submodule")
                 self.capture.unlink(missing_ok=True)
                 result, calls = self.invoke(source=source)
@@ -1864,6 +1973,24 @@ class CargoCacheMounts(unittest.TestCase):
                     if arg == "--mount"
                 ]
                 destinations = {m["destination"]: m for m in mounts}
+                self.assert_no_checkout_marker_mounts(destinations)
+                # An absolute root gitfile keeps its host path. A relative
+                # one that leaves the source spells a route through host
+                # directories the container doesn't have, so that repository
+                # moves to private metadata, which a private gitfile copy
+                # names.
+                guest_dir, guest_common = self.guest_git_paths(
+                    destinations, "/src", source, directory
+                )
+                if topology == "absolute-worktree":
+                    self.assertEqual(
+                        (guest_dir, guest_common),
+                        (arithmetic_dir, arithmetic_common),
+                    )
+                    self.assertNotIn("/src/.git", destinations)
+                else:
+                    self.assertTrue(guest_dir.startswith("/git-metadata/"), guest_dir)
+                    self.assertIn("/src/.git", destinations)
                 self.assertIn(
                     guest_dir,
                     destinations,
@@ -1924,8 +2051,14 @@ class CargoCacheMounts(unittest.TestCase):
                 nested_raw = (
                     (nested / ".git").read_text().removeprefix("gitdir: ").strip()
                 )
-                guest_nested = os.path.normpath(
-                    os.path.join("/src/nested module", nested_raw)
+                guest_nested, _ = self.guest_git_paths(
+                    destinations, "/src/nested module", nested, nested_dir
+                )
+                # Every nested gitfile here leaves the source, so none of
+                # them may depend on what the host directories are called.
+                self.assertFalse(os.path.isabs(nested_raw))
+                self.assertTrue(
+                    guest_nested.startswith("/git-metadata/"), guest_nested
                 )
                 self.assertEqual(destinations[guest_nested]["source"], str(nested_dir))
                 nested_copy = destinations[guest_nested + "/config"]
@@ -1976,6 +2109,407 @@ class CargoCacheMounts(unittest.TestCase):
                         ),
                         identities[str(repo)],
                     )
+
+    def test_submodule_source_never_plants_a_git_at_the_container_root(self):
+        """A fresh worktree of a submodule keeps usable Git, without `/.git`.
+
+        This is the topology that failed a full validate: the source was
+        a fresh worktree of dev-hermit's `hermit` submodule, so each
+        submodule gitfile climbed four levels to the parent's `.git`.
+        Replaying that climb from `/src/reverie` runs off the top of the
+        container, and clamping it there mounted metadata under
+        `/.git/modules/...`. Podman created the `/.git` holding it, and
+        every snapshot test then read `/tmp` as inside a damaged
+        checkout. The wrapper must instead give that worktree a private
+        gitfile copy naming private metadata, and leave the host alone.
+        """
+        git, seed = self.git_fixture()
+        leaf = seed(self.root / "reverie-seed")
+        product = seed(self.root / "hermit-seed")
+        git(product, "submodule", "add", "-q", str(leaf), "reverie")
+        git(product, "commit", "-qam", "reverie fixture")
+        parent = seed(self.root / "dev")
+        git(parent, "submodule", "add", "-q", str(product), "hermit")
+        git(parent, "commit", "-qam", "hermit fixture")
+        git(parent, "submodule", "update", "--init", "--recursive")
+        source = parent / "worktrees" / "validate" / "fresh"
+        git(parent / "hermit", "worktree", "add", "--detach", str(source))
+        git(source, "submodule", "update", "--init", "--recursive")
+
+        reverie = source / "reverie"
+        raw = (reverie / ".git").read_text().removeprefix("gitdir: ").strip()
+        self.assertEqual(
+            raw, "../../../../.git/modules/hermit/worktrees/fresh/modules/reverie"
+        )
+        self.assertEqual(
+            os.path.normpath(os.path.join("/src/reverie", raw)),
+            "/.git/modules/hermit/worktrees/fresh/modules/reverie",
+            "the planted violation: clamping this gitfile plants /.git",
+        )
+        directories = {
+            repo: Path(git(repo, "rev-parse", "--absolute-git-dir").decode().strip())
+            for repo in (source, reverie)
+        }
+        commons = {
+            repo: Path(
+                git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+                .decode()
+                .strip()
+            )
+            for repo in (source, reverie)
+        }
+        before = {
+            str(f): f.read_bytes()
+            for f in (
+                source / ".git",
+                reverie / ".git",
+                directories[source] / "commondir",
+                directories[reverie] / "config",
+                commons[source] / "config",
+            )
+            if f.is_file()
+        }
+        heads = {repo: git(repo, "rev-parse", "HEAD") for repo in directories}
+
+        result, calls = self.invoke(source=source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        destinations = self.mount_destinations(calls[1])
+        self.assert_no_checkout_marker_mounts(destinations)
+
+        gitfile = destinations["/src/reverie/.git"]
+        self.assertEqual(gitfile["ro"], "true")
+        self.assertTrue(Path(gitfile["source"]).is_relative_to(self.root / "output"))
+        guest_dir, guest_common = self.guest_git_paths(
+            destinations, "/src/reverie", reverie, directories[reverie]
+        )
+        self.assertTrue(guest_dir.startswith("/git-metadata/"), guest_dir)
+        self.assertEqual(guest_common, guest_dir)
+        self.assertEqual(destinations[guest_dir]["source"], str(directories[reverie]))
+        self.assertEqual(destinations[guest_dir]["ro"], "true")
+        copied = destinations[guest_dir + "/config"]
+        self.assertEqual(
+            git(source, "config", "--file", copied["source"], "--get", "core.worktree")
+            .decode()
+            .strip(),
+            "/src/reverie",
+        )
+        # The root gitfile names its host metadata absolutely and needs no
+        # copy: it still resolves, commondir included, to the real mounts.
+        self.assertNotIn("/src/.git", destinations)
+        guest_root, guest_root_common = self.guest_git_paths(
+            destinations, "/src", source, directories[source]
+        )
+        self.assertEqual(destinations[guest_root]["source"], str(directories[source]))
+        self.assertEqual(
+            destinations[guest_root_common]["source"], str(commons[source])
+        )
+        for filename, data in before.items():
+            self.assertEqual(Path(filename).read_bytes(), data, filename)
+        for repo, head in heads.items():
+            self.assertEqual(git(repo, "rev-parse", "HEAD"), head)
+
+    def test_gitfiles_landing_exactly_on_a_checkout_marker_relocate(self):
+        """Exact `/.git` and `/tmp/.git` arithmetic relocates too.
+
+        Clamping isn't the only way to plant a marker: a gitfile whose
+        climb stops exactly at the container root, or steps into its
+        `/tmp`, names a bogus `.git` just as surely. The host spellings
+        here resolve through a symlink to the real metadata, so Git on
+        the host is happy with both; only the guest paths are unusable.
+        """
+        git, seed = self.git_fixture()
+        cases = (
+            ("root", ".git", "../../.git/modules/child", "/.git/modules/child"),
+            ("tmp", "tmp/.git", "../../tmp/.git/modules/child", "/tmp/.git/modules/child"),
+        )
+        for name, link, raw, forbidden in cases:
+            with self.subTest(name=name):
+                leaf = seed(self.root / f"{name}-marker-leaf")
+                case = self.root / f"{name}-marker"
+                source = seed(case / "src")
+                git(source, "submodule", "add", "-q", str(leaf), "child")
+                git(source, "commit", "-qam", "child fixture")
+                child = source / "child"
+                real = Path(
+                    git(child, "rev-parse", "--absolute-git-dir").decode().strip()
+                )
+                linked = case / link
+                linked.parent.mkdir(parents=True, exist_ok=True)
+                linked.symlink_to(source / ".git", target_is_directory=True)
+                (child / ".git").write_text(f"gitdir: {raw}\n")
+                self.assertEqual(
+                    os.path.normpath(os.path.join("/src/child", raw)), forbidden
+                )
+                head = git(child, "rev-parse", "HEAD")
+                before = (child / ".git").read_bytes()
+                self.capture.unlink(missing_ok=True)
+                result, calls = self.invoke(source=source)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                destinations = self.mount_destinations(calls[1])
+                self.assert_no_checkout_marker_mounts(destinations)
+                guest_dir, _ = self.guest_git_paths(
+                    destinations, "/src/child", child, real
+                )
+                self.assertTrue(guest_dir.startswith("/git-metadata/"), guest_dir)
+                self.assertEqual(
+                    Path(destinations[guest_dir]["source"]).resolve(), real.resolve()
+                )
+                self.assertIn("/src/child/.git", destinations)
+                self.assertEqual((child / ".git").read_bytes(), before)
+                self.assertEqual(git(child, "rev-parse", "HEAD"), head)
+
+    def test_a_worktree_beside_a_checkout_named_like_a_guest_directory(self):
+        """The main checkout's directory name never reaches the container.
+
+        A submodule gitfile in a sibling worktree spells that name, so a
+        checkout called `src` put metadata under the `/src/.git` file and
+        the container could not start; `test`, `build` and `tmp` planted a
+        checkout marker. A repository whose Git directory is itself called
+        `src` lands on the source mount.
+        """
+        git, seed = self.git_fixture()
+        leaf = seed(self.root / "named-leaf")
+        product = seed(self.root / "named-product")
+        git(product, "submodule", "add", "-q", str(leaf), "child")
+        git(product, "commit", "-qam", "child fixture")
+        for name, bare, relative_roots in (
+            ("src", False, (False, True)),
+            ("test", False, (False,)),
+            ("build", False, (False,)),
+            ("tmp", False, (False,)),
+            ("proc", False, (False,)),
+            ("fresh-main", False, (False, True)),
+            ("src", True, (False,)),
+        ):
+            for relative_root in relative_roots:
+                with self.subTest(name=name, bare=bare, relative_root=relative_root):
+                    case = self.root / f"named-{name}-{bare}-{relative_root}"
+                    case.mkdir()
+                    main = case / name
+                    git(self.root, "clone", "-q", *(["--bare"] if bare else []), str(product), str(main))
+                    source = case / "fresh"
+                    git(main, "worktree", "add", "--detach", str(source))
+                    git(source, "submodule", "update", "--init")
+                    directory = Path(git(source, "rev-parse", "--absolute-git-dir").decode().strip())
+                    if relative_root:
+                        (source / ".git").write_text(f"gitdir: {os.path.relpath(directory, source)}\n")
+                    child = source / "child"
+                    child_dir = Path(git(child, "rev-parse", "--absolute-git-dir").decode().strip())
+                    self.capture.unlink(missing_ok=True)
+                    result, calls = self.invoke(source=source)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    destinations = self.mount_destinations(calls[1])
+                    self.assert_no_checkout_marker_mounts(destinations)
+                    for guest, host, host_dir in (("/src", source, directory), ("/src/child", child, child_dir)):
+                        guest_dir, guest_common = self.guest_git_paths(destinations, guest, host, host_dir)
+                        self.assertEqual(destinations[guest_dir]["source"], str(host_dir))
+                        self.assertIn(guest_common, destinations)
+                        for path in (guest_dir, guest_common):
+                            self.assertFalse(path == "/src" or path.startswith(("/src/", "/proc/")), path)
+
+    def test_metadata_moves_when_only_its_common_directory_leaves_the_source(self):
+        """A git directory inside the source can't leave its objects behind.
+
+        The submodule's own directory rides the source mount, but its
+        commondir names a repository outside, so the pair has to move.
+        """
+        git, seed = self.git_fixture()
+        source = seed(self.root / "split" / "src")
+        outside = seed(self.root / "split" / "outside")
+        git(source, "submodule", "add", "-q", str(outside), "child")
+        git(source, "commit", "-qam", "child fixture")
+        child = source / "child"
+        linked = self.root / "split" / "linked"
+        git(outside, "worktree", "add", "-q", "--detach", str(linked))
+        moved = Path(git(linked, "rev-parse", "--absolute-git-dir").decode().strip())
+        directory = source / ".git" / "modules" / "child"
+        shutil.rmtree(directory)
+        moved.rename(directory)
+        (directory / "commondir").write_text(
+            os.path.relpath(outside / ".git", directory) + "\n"
+        )
+        (directory / "gitdir").write_text(f"{child / '.git'}\n")
+        self.assertEqual((child / ".git").read_text(), "gitdir: ../.git/modules/child\n")
+        git(child, "rev-parse", "HEAD^{tree}")
+        result, calls = self.invoke(source=source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        destinations = self.mount_destinations(calls[1])
+        guest_dir, guest_common = self.guest_git_paths(
+            destinations, "/src/child", child, directory
+        )
+        self.assertEqual(destinations[guest_dir]["source"], str(directory))
+        self.assertIn(guest_common, destinations)
+        self.assertEqual(
+            destinations[guest_common]["source"], str(outside / ".git")
+        )
+
+    def test_a_relocated_linked_worktree_keeps_its_common_directory(self):
+        """A relocated repository moves as a pair, commondir copy included.
+
+        A linked worktree's git directory alone isn't a repository: its
+        objects and refs live in the common directory, which its
+        commondir file spells relative to the git directory. Moving only
+        the first would leave that spelling pointing at whatever happens
+        to sit above the private slot, so both move and a private
+        commondir copy joins them.
+        """
+        git, seed = self.git_fixture()
+        product = seed(self.root / "linked-product")
+        source = self.root / "a" / "b" / "fresh"
+        git(product, "worktree", "add", "--detach", str(source))
+        directory = Path(git(source, "rev-parse", "--absolute-git-dir").decode().strip())
+        common = Path(
+            git(source, "rev-parse", "--path-format=absolute", "--git-common-dir")
+            .decode()
+            .strip()
+        )
+        self.assertNotEqual(directory, common)
+        (source / ".git").write_text(
+            "gitdir: " + os.path.relpath(directory, source) + "\n"
+        )
+        before = {
+            str(f): f.read_bytes()
+            for f in (source / ".git", directory / "commondir")
+        }
+        head = git(source, "rev-parse", "HEAD")
+        result, calls = self.invoke(source=source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        destinations = self.mount_destinations(calls[1])
+        self.assert_no_checkout_marker_mounts(destinations)
+        guest_dir, guest_common = self.guest_git_paths(
+            destinations, "/src", source, directory
+        )
+        self.assertTrue(guest_dir.startswith("/git-metadata/"), guest_dir)
+        self.assertTrue(guest_common.startswith("/git-metadata/"), guest_common)
+        self.assertNotEqual(guest_dir, guest_common)
+        self.assertEqual(destinations[guest_dir]["source"], str(directory))
+        self.assertEqual(destinations[guest_common]["source"], str(common))
+        self.assertIn(guest_dir + "/commondir", destinations)
+        self.assertIn("/src/.git", destinations)
+        for filename, data in before.items():
+            self.assertEqual(Path(filename).read_bytes(), data, filename)
+        self.assertEqual(git(source, "rev-parse", "HEAD"), head)
+
+    def test_two_relocated_workspaces_get_distinct_private_metadata(self):
+        """Core and project relocations can't collide at one destination.
+
+        Both workspaces are relative worktrees with submodules, so every
+        repository leaves its source and moves. The old wrapper clamped
+        the two onto shared spellings and refused with conflicting
+        project Git metadata mounts; private slots keep them apart.
+        """
+        git, seed = self.git_fixture()
+        leaf = seed(self.root / "pair-leaf")
+        product = seed(self.root / "pair-product")
+        git(product, "submodule", "add", "-q", str(leaf), "child")
+        git(product, "commit", "-qam", "child fixture")
+        core = self.root / "core-a" / "b" / "core"
+        git(product, "worktree", "add", "-q", "--detach", str(core))
+        git(core, "submodule", "update", "--init", "--recursive")
+        project_main = self.root / "pair-project-main"
+        git(self.root, "clone", "-q", str(product), str(project_main))
+        descriptor_dir = project_main / "ci"
+        descriptor_dir.mkdir()
+        (descriptor_dir / "graph.json").write_text('{"steps":[]}\n')
+        (descriptor_dir / "project.json").write_text(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "repository": "/project",
+                    "tools_root": "/src",
+                    "graph": "/project/ci/graph.json",
+                    "shared_package": "hermit-run",
+                }
+            )
+        )
+        git(project_main, "add", "ci")
+        git(project_main, "commit", "-qm", "project inputs")
+        project = self.root / "project-a" / "b" / "proj"
+        git(
+            project_main,
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            str(project),
+        )
+        for root in (core, project):
+            directory = git(root, "rev-parse", "--absolute-git-dir").decode().strip()
+            (root / ".git").write_text(f"gitdir: {os.path.relpath(directory, root)}\n")
+        git(project, "submodule", "update", "--init", "--recursive")
+        repos = (
+            ("/src", core),
+            ("/src/child", core / "child"),
+            ("/project", project),
+            ("/project/child", project / "child"),
+        )
+        directories = {
+            guest: Path(git(host, "rev-parse", "--absolute-git-dir").decode().strip())
+            for guest, host in repos
+        }
+        result, calls = self.invoke(
+            source=core,
+            project=[
+                "--project-src",
+                str(project),
+                "--project-out",
+                str(self.root / "pair-project-output"),
+                "--project-descriptor",
+                str(project / "ci/project.json"),
+            ],
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        destinations = self.mount_destinations(calls[1])
+        self.assert_no_checkout_marker_mounts(destinations)
+        guest_dirs = set()
+        for guest, host in repos:
+            guest_dir, guest_common = self.guest_git_paths(
+                destinations, guest, host, directories[guest]
+            )
+            self.assertTrue(guest_dir.startswith("/git-metadata/"), guest_dir)
+            self.assertEqual(destinations[guest_dir]["source"], str(directories[guest]))
+            self.assertIn(guest_common, destinations)
+            guest_dirs.add(guest_dir)
+        self.assertEqual(len(guest_dirs), len(repos))
+
+    def test_a_mount_that_would_create_a_checkout_marker_refuses_before_launch(self):
+        """The launch guard catches a marker no relocation can move.
+
+        Relocated metadata can't produce one, but the wrapper also
+        mounts a repository's common directory at its host path, for
+        the absolute references inside it. A common directory at
+        `/.git` itself would plant the marker anyway, so the wrapper
+        refuses by name instead of starting a container whose `/tmp`
+        sits inside a checkout. A fake `git` plants that host path,
+        because no test may create `/.git` on a shared machine.
+        """
+        for marker in ("/.git", "/tmp/.git", "/test/.git", "/build/.git"):
+            with self.subTest(marker=marker):
+                source = self.root / "guard-source"
+                source.mkdir(exist_ok=True)
+                (source / ".git").write_text("gitdir: ../guard-metadata\n")
+                metadata = self.root / "guard-metadata"
+                metadata.mkdir(exist_ok=True)
+                (metadata / "commondir").write_text(marker + "\n")
+                fake = self.root / "tools/git"
+                fake.write_text(
+                    f"#!{sys.executable}\n"
+                    "import sys\n"
+                    "args = sys.argv[1:]\n"
+                    "if args[:1] == ['-C']:\n"
+                    "    args = args[2:]\n"
+                    "if '--git-common-dir' in args:\n"
+                    f"    print({marker!r})\n"
+                    f"elif '--git-dir' in args:\n"
+                    f"    print({str(metadata)!r})\n"
+                    "elif '--get' in args:\n"
+                    "    sys.exit(1)\n"
+                )
+                fake.chmod(0o755)
+                result, calls = self.invoke(source=source)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(f"would create {marker} inside the container", result.stderr)
+                self.assertFalse(any(call and call[0] == "run" for call in calls))
 
     def test_a_shared_config_rewrite_renames_over_no_mount_destination(self):
         """A Git config write in the shared checkout replaces no mounted file.
@@ -2222,17 +2756,21 @@ class CargoCacheMounts(unittest.TestCase):
 
             # Only the output directory and the mktemp suffixes may differ.
             def normalize(text):
-                return re.sub(
+                text = re.sub(
                     r"/git-(root-)?configs\.[^/,]+",
                     r"/git-\1configs.*",
                     text.replace(real_output, "<output>"),
                 )
+                return re.sub(r"/git-relocated\.[^/,]+", "/git-relocated.*", text)
 
-            copies = {
-                normalize(str(path)): path.read_bytes()
-                for path in sorted(Path(real_output).glob("git-*configs.*/**/*"))
+            # A list, not a dict: two relocated gitfiles normalise to one
+            # path, and their bytes are what tell them apart.
+            copies = sorted(
+                (normalize(str(path)), path.read_bytes())
+                for pattern in ("git-*configs.*/**/*", "git-relocated.*/*")
+                for path in Path(real_output).glob(pattern)
                 if path.is_file()
-            }
+            )
             return [normalize(arg) for arg in calls[1]], copies
 
         baseline_argv, baseline_copies = podman_run("none", {})
@@ -2253,7 +2791,8 @@ class CargoCacheMounts(unittest.TestCase):
             sum("/git-root-configs.*/" in path for path in mount_sources), 1
         )
         self.assertEqual(sum("/git-configs.*/" in path for path in mount_sources), 2)
-        self.assertEqual(len(baseline_copies), 3)
+        self.assertEqual(sum("/git-relocated.*/" in path for path in mount_sources), 2)
+        self.assertEqual(len(baseline_copies), 5)
         before = other_state()
         for names in (
             ("GIT_DIR",),
