@@ -12,6 +12,7 @@
  * https://github.com/rrnewton/hermit/issues/4213), answer as Linux's do.
  *
  * usage: rendered_io_and_diskstats --io-access
+ *        rendered_io_and_diskstats --io-access-threaded
  *        rendered_io_and_diskstats --io-access-full-table
  *        rendered_io_and_diskstats --io-access-after-chroot
  *        rendered_io_and_diskstats --io-access-after-chroot-effective-only
@@ -43,6 +44,12 @@
  *   Linux gives to global root once the task's memory is gone, would not).
  *   It prints the same lines natively, as root in a user namespace
  *   (unshare --user --map-root-user), and under Hermit.
+ *
+ * --io-access-threaded: the thread rows of --io-access alone, so a backend
+ *   without guest threads can skip them without losing the process rows: a
+ *   nondumpable target's live thread through both spellings, its leader a
+ *   zombie while the thread lives, and the dumpability Linux saved at the
+ *   leader's exit after the thread makes the map dumpable again.
  *
  * --io-access-full-table: another process's /proc/<pid>/io read, sought and
  *   pread through a descriptor opened before the reader filled its
@@ -599,6 +606,13 @@ static void io_access(void) {
     die("the second target failed (status %#x)", status);
   }
 
+}
+
+/* --io-access-threaded: the Dec 26 thread rows alone, so a backend
+ * without guest threads can skip them without losing the process rows. */
+static void io_access_threaded(void) {
+  int status = 0;
+  pid_t target;
   /* A nondumpable target with a second thread, through both of the
    * thread's spellings: /proc/<tid>, whose top-level number is the
    * thread, and /proc/<pid>/task/<tid>. The target drops
@@ -2213,7 +2227,8 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (argc != 2) {
-    die("usage: rendered_io_and_diskstats --io-access|--io-access-full-table|"
+    die("usage: rendered_io_and_diskstats --io-access|--io-access-threaded|"
+        "--io-access-full-table|"
         "--io-access-after-chroot|--io-access-after-chroot-effective-only|"
         "--io-access-after-chroot-own-userns|--positioned-reads|"
         "--positioned-reads-through-dotdot|--sequence-across-fork|"
@@ -2227,6 +2242,8 @@ int main(int argc, char** argv) {
   }
   if (strcmp(argv[1], "--io-access") == 0) {
     io_access();
+  } else if (strcmp(argv[1], "--io-access-threaded") == 0) {
+    io_access_threaded();
   } else if (strcmp(argv[1], "--io-access-full-table") == 0) {
     io_access_full_table();
   } else if (strcmp(argv[1], "--io-access-after-chroot") == 0) {
