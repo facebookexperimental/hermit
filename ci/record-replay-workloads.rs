@@ -344,6 +344,12 @@ pub fn names() -> impl Iterator<Item = &'static str> {
         .chain(RUST_SOURCES.into_iter().map(|(name, _, _)| name))
 }
 
+/// How many workloads the catalog holds. The harness counts derive from
+/// this one, so adding a workload can't leave a stale copy of them behind.
+/// The fb-only generator test keeps its typed pins on purpose: they're the
+/// independent check that a catalog edit changed the population.
+pub const WORKLOAD_COUNT: usize = C_SOURCES.len() + RUST_SOURCES.len();
+
 pub fn source(name: &str) -> Option<&'static str> {
     C_SOURCES
         .into_iter()
@@ -498,9 +504,9 @@ pub fn prepared_envelope(workloads: &BTreeMap<String, Prepared>) -> Result<Strin
         .collect::<BTreeSet<_>>()
         != names().collect()
     {
-        return Err(
-            "prepared record workload population must contain exactly all 52 aliases".into(),
-        );
+        return Err(format!(
+            "prepared record workload population must contain exactly all {WORKLOAD_COUNT} aliases"
+        ));
     }
     let workloads = workloads
         .iter()
@@ -574,9 +580,9 @@ pub fn consume_prepared(
         }
     }
     if paths.keys().map(String::as_str).collect::<BTreeSet<_>>() != names().collect() {
-        return Err(
-            "prepared record workload population must contain exactly all 52 aliases".into(),
-        );
+        return Err(format!(
+            "prepared record workload population must contain exactly all {WORKLOAD_COUNT} aliases"
+        ));
     }
     Ok(Some(
         names()
@@ -693,7 +699,10 @@ pub fn cargo_executables(
         || result.keys().map(String::as_str).collect::<BTreeSet<_>>()
             != RUST_SOURCES.into_iter().map(|(name, _, _)| name).collect()
     {
-        return Err("Cargo did not complete all 16 record workload artifacts".into());
+        return Err(format!(
+            "Cargo did not complete all {} record workload artifacts",
+            RUST_SOURCES.len()
+        ));
     }
     Ok(result)
 }
@@ -1269,7 +1278,7 @@ mod tests {
         fs::rename(events[0]["executable"].as_str().unwrap(), &artifact).unwrap();
         events[0]["executable"] = serde_json::json!(artifact);
         let paths = cargo_executables(&jsonl(&events), &cargo, &fixture.0, &fixture.0).unwrap();
-        assert_eq!(paths.len(), 26);
+        assert_eq!(paths.len(), RUST_SOURCES.len());
         assert_eq!(paths["rs_clock_gettime"], artifact);
         assert!(!paths.contains_key("rustbin_clock_gettime"));
     }
@@ -1802,7 +1811,7 @@ mod tests {
     /// always contend, however short a build is. The real compiler's failure
     /// path is covered by
     /// `real_c_compiler_failure_preserves_diagnostics_and_does_not_accept_stale_output`,
-    /// and a successful compile of all 50 real sources by every producer run.
+    /// and a successful compile of all the real C sources by every producer run.
     #[test]
     fn standalone_population_is_shared_across_processes_and_pruned() {
         let fixture = Fixture::new();

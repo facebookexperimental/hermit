@@ -5083,19 +5083,27 @@ mod tests {
 
     #[test]
     fn record_workload_verified_producer_envelope_reaches_the_complete_consumer() {
+        assert_eq!(
+            record_workloads::names().collect::<BTreeSet<_>>().len(),
+            record_workloads::WORKLOAD_COUNT,
+            "catalog workload names must be unique"
+        );
         let fixture = Fixture::new();
         let (record, cargo) = record_fixture(&fixture);
         let raw = verify_record_workloads(&record, &cargo).unwrap().unwrap();
         let population = record_workloads::consume_prepared(true, Some(&raw))
             .unwrap()
             .unwrap();
-        // The 76 workloads the consumer carried before (50 C sources and
-        // 26 Rust ones), plus the thread-reopen flock guest, which is the
-        // only workload the combined tree adds: no name or path left, and
-        // the exact set comparison below holds every one of them.
-        assert_eq!(population.len(), 77);
-        assert_eq!(record_workloads::C_SOURCES.len(), 51);
-        assert_eq!(record_workloads::RUST_SOURCES.len(), 26);
+        // The catalog in ci/record-replay-workloads.rs owns the population,
+        // so derive its size from the catalog rather than typing it again
+        // here: a hand-typed copy turns this test red whenever a change adds
+        // a workload properly. This test alone can't catch a catalog loss,
+        // since consume_prepared builds its population from names(). The
+        // refusals in prepared_envelope and consume_prepared catch losses
+        // in transit, the record/replay cases catch catalog losses by taking
+        // each name literally, and the witnesses below pin the names no
+        // running case covers.
+        assert_eq!(population.len(), record_workloads::WORKLOAD_COUNT);
         assert!(
             population
                 .iter()
@@ -5111,6 +5119,28 @@ mod tests {
         assert_eq!(
             record_workloads::source("c_record_replay_thread_reopen_flock"),
             Some("tests/c/record_replay_thread_reopen_flock.c")
+        );
+        assert!(
+            population
+                .iter()
+                .any(|workload| workload.name == "c_record_replay_choice_tape_blocking"),
+            "the choice-tape blocking workload must reach the prepared consumer"
+        );
+        assert_eq!(
+            record_workloads::source("c_record_replay_choice_tape_blocking"),
+            Some("tests/c/record_replay_choice_tape_blocking.c")
+        );
+        // Its only record/replay case is ignored, so nothing else in the
+        // exported tree would notice this workload leaving the catalog.
+        assert!(
+            population
+                .iter()
+                .any(|workload| workload.name == "rustbin_futex_and_print"),
+            "the futex-and-print workload must reach the prepared consumer"
+        );
+        assert_eq!(
+            record_workloads::source("rustbin_futex_and_print"),
+            Some("tests/rust/futex_and_print.rs")
         );
         assert_eq!(
             population.iter().map(|w| w.name).collect::<BTreeSet<_>>(),
