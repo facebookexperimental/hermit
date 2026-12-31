@@ -288,6 +288,8 @@ static THREAD_JOIN_AFTER_EXIT_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CPUID_PROFILE_V3_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CPUID_PROFILE_V3_LAZY_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CPUID_HOST_NO_RDRAND_GUEST: OnceLock<PathBuf> = OnceLock::new();
+#[cfg(all(feature = "liteinst", target_arch = "x86_64"))]
+static RDTSC_RECORD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static RANDOM_DEVICE_HOST_NO_RDRAND_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static RANDOM_DEVICE_INDEPENDENT_OPENS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static NESTED_VFORK_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -759,6 +761,29 @@ fn abstract_unix_bind_guest() -> &'static Path {
         assert!(
             output.status.success(),
             "abstract-unix-bind guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+#[cfg(all(feature = "liteinst", target_arch = "x86_64"))]
+fn rdtsc_record_guest() -> &'static Path {
+    RDTSC_RECORD_GUEST.get_or_init(|| {
+        let build_root = process_build_root("rdtsc-record");
+        fs::create_dir_all(&build_root).expect("failed to create rdtsc-record guest directory");
+        let guest = build_root.join("rdtsc_record");
+        let output = Command::new("cc")
+            .args(["-O2", "-Wall", "-Wextra", "-Werror"])
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rdtsc_record.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile rdtsc-record guest");
+        assert!(
+            output.status.success(),
+            "rdtsc-record guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -52545,6 +52570,30 @@ fn liteinst_in_guest_verify_compares_the_records_the_guest_forwards() {
         "guest output entered the log:\n{}",
         run.golden_log
     );
+}
+
+/// Ordinary in-guest verification includes Detcore's plain INFO records, not
+/// only DETLOG. The guest's RDTSC reads are the visible case: both backends
+/// returned virtual time while their logs omitted every inbound record,
+/// because only InitialImage installed the plain INFO forwarder. The guest
+/// also presets RCX before RDTSCP, so trap cannot pass by preserving it.
+#[test]
+#[cfg(all(feature = "liteinst", target_arch = "x86_64"))]
+fn in_guest_verify_forwards_rdtsc_records_and_zero_aux() {
+    let _lock = hermit_run_guard();
+    let guest = rdtsc_record_guest().to_str().expect("UTF-8 guest path");
+    for backend in ["liteinst", "in-guest-trap"] {
+        let run = in_guest_verify_with_forwarded_records_on(backend, &[guest], None, None);
+        assert_eq!(run.stdout, "advancing=1 aux=0\n", "{backend}");
+        assert!(
+            run.golden_log
+                .lines()
+                .any(|line| line.contains("INFO detcore: [dtid")
+                    && line.contains("inbound rdtsc, new logical time:")),
+            "{backend} run 1's log holds no forwarded rdtsc record:\n{}",
+            run.golden_log
+        );
+    }
 }
 
 /// Run 1's retained verify log of `/bin/true` under `backend`, with one fixed

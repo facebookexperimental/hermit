@@ -5969,7 +5969,9 @@ impl<T: RunMode> Tool for Detcore<T> {
             Ok(RdtscResult {
                 // We treat virtual cycles as equivalent to virtual nanoseconds.
                 tsc: tsc.as_nanos(),
-                aux: None,
+                // CPUID promises TSC_AUX zero. Name it for RDTSCP instead of
+                // leaving each backend to default or preserve the guest's RCX.
+                aux: (request == Rdtsc::Tscp).then_some(0),
             })
         } else {
             self.record_or_replay

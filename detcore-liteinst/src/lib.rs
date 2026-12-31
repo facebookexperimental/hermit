@@ -296,12 +296,14 @@ unsafe fn initialize_detcore(inputs: InitializationInputs) {
                 #[cfg(feature = "exec-private-init")]
                 if exec_initial::active() {
                     if TOOL_OUTPUT_IDENTITY.set(identity).is_err()
-                        || detcore::detlog::set_forwarder(forward_detlog, policy).is_err()
+                        || detcore::detlog::set_counted_socket_forwarders(
+                            forward_detlog,
+                            forward_plain_info,
+                            policy,
+                        )
+                        .is_err()
                     {
                         fail("InitialImage DETLOG identity or forwarder installed twice");
-                    }
-                    if detcore::detlog::set_plain_info_forwarder(forward_plain_info).is_err() {
-                        fail("InitialImage plain INFO forwarder installed twice");
                     }
                     if reverie::set_tail_start_forwarder(detcore::detlog::forward_tail_start)
                         .is_err()
@@ -310,12 +312,20 @@ unsafe fn initialize_detcore(inputs: InitializationInputs) {
                     }
                 } else {
                     let _ = TOOL_OUTPUT_IDENTITY.set(identity);
-                    let _ = detcore::detlog::set_forwarder(forward_detlog, policy);
+                    let _ = detcore::detlog::set_counted_socket_forwarders(
+                        forward_detlog,
+                        forward_plain_info,
+                        policy,
+                    );
                 }
                 #[cfg(not(feature = "exec-private-init"))]
                 {
                     let _ = TOOL_OUTPUT_IDENTITY.set(identity);
-                    let _ = detcore::detlog::set_forwarder(forward_detlog, policy);
+                    let _ = detcore::detlog::set_counted_socket_forwarders(
+                        forward_detlog,
+                        forward_plain_info,
+                        policy,
+                    );
                 }
             }
             Err(error) => fail(&format!(
@@ -539,7 +549,6 @@ fn authenticated_output_socket() -> Option<libc::c_int> {
     .then_some(socket)
 }
 
-#[cfg(feature = "exec-private-init")]
 fn forward_plain_info(target: &str, index: u64, message: std::fmt::Arguments<'_>) {
     detcore::detlog::send_plain_info_record(authenticated_output_socket(), target, index, message);
 }

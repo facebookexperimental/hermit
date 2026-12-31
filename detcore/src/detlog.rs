@@ -473,9 +473,8 @@ pub fn decode_plain_info(bytes: &[u8]) -> Result<(&str, &str), &'static str> {
     Ok((target, message))
 }
 
-/// Explicitly selected only by the genuine InitialImage runtime. Existing
-/// preload/DBT callers never select this delivery mode merely by installing
-/// the historical DETLOG forwarder.
+/// Selected by every runtime that owns the counted forwarding socket. An
+/// in-process DETLOG sink alone never selects this delivery mode.
 pub type PlainInfoForwarder = for<'a> fn(&str, u64, fmt::Arguments<'a>);
 static PLAIN_INFO_FORWARDER: OnceLock<PlainInfoForwarder> = OnceLock::new();
 
@@ -490,7 +489,21 @@ pub fn set_plain_info_forwarder(forwarder: PlainInfoForwarder) -> Result<(), &'s
         .map_err(|_| "plain INFO forwarder installed twice")
 }
 
-/// Whether the explicit InitialImage mode was selected. This is a routing
+/// Install both record classes for one counted forwarding socket.
+///
+/// Socket owners use this rather than [`set_forwarder`] alone. DETLOG and the
+/// two plain INFO producers share the policy, count and terminal cut, so
+/// installing only one class silently removes the other from verification.
+pub fn set_counted_socket_forwarders(
+    detlog: DetlogForwarder,
+    plain_info: PlainInfoForwarder,
+    policy: ForwardPolicy,
+) -> Result<(), &'static str> {
+    set_forwarder(detlog, policy).map_err(|_| "DETLOG forwarder installed twice")?;
+    set_plain_info_forwarder(plain_info)
+}
+
+/// Whether counted plain INFO delivery was selected. This is a routing
 /// choice, not an assertion that arbitrary tracing fields/spans are forwarded.
 #[doc(hidden)]
 pub fn plain_info_forwarding() -> bool {
@@ -512,8 +525,8 @@ pub fn emit_plain_info(target: &str, message: fmt::Arguments<'_>) {
 }
 
 /// The ordinary tracing arm retains the original tokens, callsite target,
-/// fields and subscriber context. Only explicit InitialImage opt-in selects
-/// the counted message-only arm; this does not capture arbitrary INFO events.
+/// fields and subscriber context. Only a counted socket owner selects the
+/// message-only arm; this does not capture arbitrary INFO events.
 #[macro_export]
 macro_rules! ordered_info {
     ($format:literal $(, $argument:expr)* $(,)?) => {{
@@ -2696,15 +2709,21 @@ mod tests {
         let sender = unsafe { OwnedFd::from_raw_fd(fds[0]) };
         let receiver = unsafe { OwnedFd::from_raw_fd(fds[1]) };
         SOCKET.store(sender.as_raw_fd(), Ordering::Release);
-        super::set_forwarder(
+        super::set_counted_socket_forwarders(
             legacy,
+            plain,
             ForwardPolicy::decode("1,detcore::blocked=0").unwrap(),
         )
         .unwrap();
-        // A historical DETLOG forwarder alone must not select plain delivery.
-        assert!(!super::plain_info_forwarding());
-        super::set_plain_info_forwarder(plain).unwrap();
-        assert!(super::set_plain_info_forwarder(plain).is_err());
+        assert!(super::plain_info_forwarding());
+        assert!(
+            super::set_counted_socket_forwarders(
+                legacy,
+                plain,
+                ForwardPolicy::decode("1").unwrap(),
+            )
+            .is_err()
+        );
         tracing::subscriber::with_default(Capture(captured.clone()), || {
             crate::ordered_info!("[dtid {}] inbound rdtsc, new logical time: {:?}", 3, 17);
             super::emit_forwarded("detcore", "", format_args!("middle"));

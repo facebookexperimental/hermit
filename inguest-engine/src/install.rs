@@ -249,7 +249,11 @@ unsafe fn initialize_detcore(mechanism: Mechanism, inputs: InitializationInputs)
         match reserved {
             Ok(_) => {
                 let _ = TOOL_OUTPUT_IDENTITY.set(identity);
-                let _ = detcore::detlog::set_forwarder(forward_detlog, policy);
+                let _ = detcore::detlog::set_counted_socket_forwarders(
+                    forward_detlog,
+                    forward_plain_info,
+                    policy,
+                );
             }
             Err(error) => fail(&format!(
                 "cannot reserve the DETLOG forwarding descriptor {fd}: {error}"
@@ -400,6 +404,10 @@ fn forward_detlog(target: &str, record_suffix: &str, index: u64, message: std::f
     if let Some(socket) = authenticated_output_socket() {
         detcore::detlog::send_forwarded_record(socket, target, record_suffix, index, message);
     }
+}
+
+fn forward_plain_info(target: &str, index: u64, message: std::fmt::Arguments<'_>) {
+    detcore::detlog::send_plain_info_record(authenticated_output_socket(), target, index, message);
 }
 
 fn authenticated_output_socket() -> Option<libc::c_int> {
