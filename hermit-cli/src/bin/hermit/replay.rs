@@ -159,6 +159,11 @@ impl ReplayOpts {
             }
         };
         let metadata = hermit.recording_metadata(id)?;
+        // A tape recording replays in the controlled mode; its choice
+        // session leaves a fault of Hermit's own here, as for `hermit run`.
+        if metadata.schedule.has_choice_tape() {
+            super::choice_internal_note::arm()?;
+        }
         hermit::cpu_profile_admission::check_record_or_replay(metadata.cpu_profile).map_err(
             |refusal| Error::new(super::container::PolicyRefusal).context(refusal.to_string()),
         )?;

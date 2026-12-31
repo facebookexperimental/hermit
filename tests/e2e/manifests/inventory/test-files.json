@@ -2546,6 +2546,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/record_replay_choice_tape_blocking.c",
+      "runner": "hermit-cli/tests/record_replay.rs",
+      "why": "tests/c/record_replay_choice_tape_blocking.c is owned by hermit-cli/tests/record_replay.rs: record_choice_tape_around_backgrounded_calls_and_a_vfork records and replays this workload under two choice tapes at the canonical policy. Its main thread waits in sigsuspend for a yielding sibling's signal, then vforks and forks yielding children it waits for, which are the choice sites a yielding race guest can't reach. It stays a fixture because it needs a record/replay command with a tape that a generic manifest does not express."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/record_replay_cleartid_admission.c",
       "runner": "hermit-cli/tests/record_replay.rs",
       "why": "tests/c/record_replay_cleartid_admission.c is owned by hermit-cli/tests/record_replay.rs: record_replay_keeps_the_order_of_a_cleartid_join_wake_beside_an_admission compiles it and runs it under record start --strict --verify --verify-strict, requiring the order in which a clear-TID join wake and a waitpid admission resume to replay as recorded (https://github.com/rrnewton/hermit/issues/4362, part 2 step 0b). It stays a fixture because it needs a record/replay command that a generic manifest does not express."

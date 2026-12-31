@@ -687,6 +687,7 @@ use std::time::Instant;
 
 use anyhow::anyhow;
 use clap::ValueEnum;
+pub use consts::CHOICE_TAPE_NAME;
 pub use consts::LAST;
 pub use consts::LAST_RUN;
 use consts::MANIFEST_NAME as RUN_MANIFEST_NAME;

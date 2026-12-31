@@ -1245,6 +1245,19 @@ const _: () = assert!(
 
 /// How a recording schedules guest threads. Replay schedules them the same
 /// way, so a schedule-dependent failure that one chaos seed provokes replays.
+///
+/// The event stream alone does not carry the schedule: it holds each
+/// thread's syscalls, and replay re-runs Detcore's scheduler to interleave
+/// them. That scheduler is a function of this schedule and the recorded
+/// syscall results, which is why the seed lives here, and why a choice tape
+/// works the same way: Detcore answers choice points in run order, each
+/// request is a function of the answers before it and the guest's inputs,
+/// and replay serves those inputs from the recording, so the same tape
+/// meets the same requests. A tape is therefore a variant of its own rather
+/// than a field beside `Chaos`: a reader that does not know the variant
+/// refuses the metadata when it parses it, where it would ignore a field
+/// it does not know and replay the recording seeded. No version bump is
+/// needed for that, and a recording without a tape keeps its exact shape.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecordedSchedule {
     /// Detcore's default scheduler.
@@ -1255,22 +1268,78 @@ pub enum RecordedSchedule {
         /// Seed of the scheduler's random number generator.
         seed: u64,
     },
+    /// Chaos scheduling driven by `seed`, with the choice points answered
+    /// from the tape the recording holds in its `choice-tape` file
+    /// (`record start --chaos --choice-tape`). The seed still matters: it
+    /// draws every default, and byte 0 or an exhausted tape takes one.
+    ChaosChoiceTape {
+        /// Seed of the scheduler's random number generator.
+        seed: u64,
+        /// SHA-256 of the tape's bytes. A tape is arbitrary bytes with no
+        /// structure replay could check, unlike the expiry log's turns and
+        /// sequences or a content-addressed exec image, so this is what
+        /// binds the file to the recording: a tape a partial copy emptied
+        /// would otherwise replay seeded in silence.
+        tape: detcore::Digest,
+    },
 }
 
 impl RecordedSchedule {
-    /// Makes a record/replay configuration schedule threads this way. Only the
-    /// scheduler is seeded: the guest's own randomness is recorded, not seeded.
-    pub(crate) fn apply(self, config: &mut detcore::Config) {
-        if let Self::Chaos { seed } = self {
-            config.chaos = true;
-            config.sched_seed = Some(seed);
+    /// Whether this schedule answers choices from the recording's tape.
+    pub fn has_choice_tape(self) -> bool {
+        matches!(self, Self::ChaosChoiceTape { .. })
+    }
+
+    /// Makes a record/replay configuration schedule threads this way, with
+    /// `dir` the recording directory the tape, if any, lives in. Only the
+    /// scheduler is seeded: the guest's own randomness is recorded, not
+    /// seeded. A schedule that states a tape the directory does not hold, or
+    /// holds different bytes for, is refused by name before any guest starts,
+    /// never replayed seeded.
+    pub(crate) fn apply(self, config: &mut detcore::Config, dir: &Path) -> Result<(), Error> {
+        let (Self::Chaos { seed } | Self::ChaosChoiceTape { seed, .. }) = self else {
+            return Ok(());
+        };
+        config.chaos = true;
+        config.sched_seed = Some(seed);
+        let Self::ChaosChoiceTape { tape: digest, .. } = self else {
+            return Ok(());
+        };
+        let tape = dir.join(crate::consts::CHOICE_TAPE_NAME);
+        // A regular file, read whole: a directory would open and fail later
+        // with Detcore's generic tape error, and a FIFO would block here.
+        let bytes = fs::metadata(&tape)
+            .ok()
+            .filter(|metadata| metadata.is_file())
+            .and_then(|_| fs::read(&tape).ok());
+        let Some(bytes) = bytes else {
+            return Err(record_format_refusal(format!(
+                "HERMIT_CHOICE_TAPE_MISSING: this recording was scheduled by a choice \
+                 tape, but {} is not a readable file. Keep the recording directory \
+                 intact, or record it again; replaying it seeded would run another \
+                 schedule.",
+                tape.display()
+            )));
+        };
+        if detcore::Digest::new(&bytes) != digest {
+            return Err(record_format_refusal(format!(
+                "HERMIT_CHOICE_TAPE_ALTERED: {} holds {} bytes whose SHA-256 is not the \
+                 {digest} this recording states, so it isn't the tape that made this \
+                 schedule. Restore the recording directory, or record it again; \
+                 replaying these bytes would run another schedule and call it the \
+                 recording's.",
+                tape.display(),
+                bytes.len()
+            )));
         }
+        config.choice_tape = Some(tape);
+        Ok(())
     }
 }
 
 /// Choices `hermit record start` makes that the recording stores in its
 /// `metadata.json` and that its replays honor.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct RecordOptions {
     /// Run the guest with an isolated loopback interface instead of the host
     /// network (`record start --network local`).
@@ -1281,6 +1350,13 @@ pub struct RecordOptions {
     pub cpu_profile: detcore_model::cpu_profile::CpuProfile,
     /// How the guest's threads are scheduled.
     pub schedule: RecordedSchedule,
+    /// The choice tape's bytes, where `schedule` is
+    /// [`RecordedSchedule::ChaosChoiceTape`]: the recorder writes them into
+    /// the recording before the guest starts and answers the recording's
+    /// choices from that copy, so the file the caller named cannot change
+    /// under either phase. The recorder refuses a tape schedule without
+    /// bytes, and bytes without one.
+    pub choice_tape: Option<Vec<u8>>,
 }
 
 /// Metadata associated with the recording. This is serialized as a JSON file.
@@ -1383,7 +1459,8 @@ pub struct Metadata {
     /// recording sees it.
     #[serde(default)]
     pub cpu_profile_residual: Option<String>,
-    /// How the recording scheduled guest threads (`record start --chaos`).
+    /// How the recording scheduled guest threads (`record start --chaos`,
+    /// with `--choice-tape` where the recording holds a `choice-tape` file).
     /// Absent means the default scheduler.
     #[serde(default)]
     pub schedule: RecordedSchedule,
@@ -3175,12 +3252,16 @@ mod tests {
     #[test]
     fn a_chaos_schedule_reaches_the_record_replay_configuration() {
         let mut config = record_or_replay_config(Path::new("replay-data"));
-        RecordedSchedule::Default.apply(&mut config);
+        RecordedSchedule::Default
+            .apply(&mut config, Path::new("replay-data"))
+            .unwrap();
         assert!(!config.chaos);
         assert_eq!(config.sched_seed, None);
 
         let seed = config.seed;
-        RecordedSchedule::Chaos { seed: 16 }.apply(&mut config);
+        RecordedSchedule::Chaos { seed: 16 }
+            .apply(&mut config, Path::new("replay-data"))
+            .unwrap();
         assert!(config.chaos);
         assert_eq!(config.sched_seed(), 16);
         assert_eq!(config.seed, seed, "only the scheduler is seeded");
@@ -3189,9 +3270,80 @@ mod tests {
     #[test]
     fn a_recorded_schedule_round_trips_through_metadata_json() {
         let mut metadata = Metadata::new(&Command::new("/bin/true")).unwrap();
-        metadata.schedule = RecordedSchedule::Chaos { seed: 7 };
-        let loaded: Metadata =
-            serde_json::from_str(&serde_json::to_string(&metadata).unwrap()).unwrap();
-        assert_eq!(loaded.schedule, RecordedSchedule::Chaos { seed: 7 });
+        for schedule in [
+            RecordedSchedule::Chaos { seed: 7 },
+            RecordedSchedule::ChaosChoiceTape {
+                seed: 7,
+                tape: detcore::Digest::new(&[1, 0, 255]),
+            },
+        ] {
+            metadata.schedule = schedule;
+            let loaded: Metadata =
+                serde_json::from_str(&serde_json::to_string(&metadata).unwrap()).unwrap();
+            assert_eq!(loaded.schedule, schedule);
+        }
+        // The tape is a variant, not a field a reader could ignore: metadata
+        // naming a schedule this build does not know does not parse at all,
+        // which is what makes an older reader refuse a tape recording rather
+        // than replay it seeded.
+        let text = serde_json::to_string(&metadata).unwrap();
+        assert!(text.contains("ChaosChoiceTape"), "{text}");
+        assert!(
+            serde_json::from_str::<Metadata>(&text.replace("ChaosChoiceTape", "ChaosLater"))
+                .is_err()
+        );
+    }
+
+    /// A tape schedule points Detcore at the recording's own tape and seeds
+    /// the scheduler beside it, since the seed draws every default. A
+    /// directory without the tape is refused by name, never applied seeded.
+    #[test]
+    fn a_choice_tape_schedule_needs_the_recordings_tape() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = record_or_replay_config(dir.path());
+        let schedule = RecordedSchedule::ChaosChoiceTape {
+            seed: 5,
+            tape: detcore::Digest::new(&[1, 0, 255]),
+        };
+        let refusal = schedule.apply(&mut config, dir.path()).unwrap_err();
+        assert!(
+            format!("{refusal:#}").contains("HERMIT_CHOICE_TAPE_MISSING"),
+            "{refusal:#}"
+        );
+
+        fs::write(
+            dir.path().join(crate::consts::CHOICE_TAPE_NAME),
+            [1, 0, 255],
+        )
+        .unwrap();
+        let mut config = record_or_replay_config(dir.path());
+        schedule.apply(&mut config, dir.path()).unwrap();
+        assert!(config.chaos);
+        assert_eq!(config.sched_seed(), 5);
+        assert_eq!(
+            config.choice_tape,
+            Some(dir.path().join(crate::consts::CHOICE_TAPE_NAME))
+        );
+
+        // An emptied tape is the case that matters: seeded in silence is
+        // exactly what it would replay. A directory in its place is missing,
+        // not a later generic failure.
+        fs::write(dir.path().join(crate::consts::CHOICE_TAPE_NAME), []).unwrap();
+        let refusal = schedule
+            .apply(&mut record_or_replay_config(dir.path()), dir.path())
+            .unwrap_err();
+        assert!(
+            format!("{refusal:#}").contains("HERMIT_CHOICE_TAPE_ALTERED"),
+            "{refusal:#}"
+        );
+        fs::remove_file(dir.path().join(crate::consts::CHOICE_TAPE_NAME)).unwrap();
+        fs::create_dir(dir.path().join(crate::consts::CHOICE_TAPE_NAME)).unwrap();
+        let refusal = schedule
+            .apply(&mut record_or_replay_config(dir.path()), dir.path())
+            .unwrap_err();
+        assert!(
+            format!("{refusal:#}").contains("HERMIT_CHOICE_TAPE_MISSING"),
+            "{refusal:#}"
+        );
     }
 }

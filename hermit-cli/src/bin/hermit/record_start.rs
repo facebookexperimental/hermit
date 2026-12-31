@@ -326,6 +326,24 @@ pub struct StartOpts {
     #[clap(long, alias = "sched-seed", value_name = "uint64", requires = "chaos")]
     seed: Option<u64>,
 
+    /// Experimental: answer the chaos scheduler's choice points from this
+    /// byte tape, as `hermit run --chaos --choice-tape` does. Hermit reads
+    /// the tape before the container starts and the recording holds its own
+    /// copy, so `hermit replay` follows the schedule the tape made without
+    /// being given the tape again. Editing this file afterwards changes
+    /// neither the recording nor its ordinary replay, though a split
+    /// `--verify-replay-of` half that names the edited file is refused,
+    /// since that command does read it. Byte 0, or an exhausted tape, takes
+    /// the seeded
+    /// choice, so an empty tape is the ordinary chaos recording. The tape
+    /// answers choices under the recording configuration, whose choices are
+    /// not the ones the same tape meets under `hermit run`. There is no
+    /// `--choice-controller` here: a controller's answers are not recording
+    /// content, so record from a tape, or capture a controller run with
+    /// `hermit run --record-preemptions-to`.
+    #[clap(long, value_name = "filepath", requires = "chaos")]
+    choice_tape: Option<PathBuf>,
+
     /// Set the working directory for both recording and replay after mounts apply.
     #[clap(long, value_name = "path")]
     workdir: Option<String>,
@@ -632,20 +650,72 @@ impl StartOpts {
         }
     }
 
+    /// The tape this command named, read here, before any container: the
+    /// recording holds its own copy, so the path needs no visibility inside
+    /// the container and cannot change under the recording.
+    fn choice_tape_bytes(&self) -> Result<Option<Vec<u8>>, Error> {
+        let Some(path) = &self.choice_tape else {
+            return Ok(None);
+        };
+        fs::read(path).map(Some).map_err(|error| {
+            Error::msg(format!(
+                "--choice-tape {}: cannot read the tape: {error}. Name a readable file \
+                 (an empty file gives the seeded recording).",
+                path.display()
+            ))
+        })
+    }
+
     /// What the recording stores for its replays to honor.
-    fn record_options(&self) -> hermit::RecordOptions {
-        hermit::RecordOptions {
+    fn record_options(&self) -> Result<hermit::RecordOptions, Error> {
+        let choice_tape = self.choice_tape_bytes()?;
+        let seed = self.seed.unwrap_or_default();
+        Ok(hermit::RecordOptions {
             local_networking: self.network() == NetworkingMode::Local,
             proc_level: self.proc,
             cpu_profile: self.cpu_profile,
-            schedule: if self.chaos {
-                hermit::RecordedSchedule::Chaos {
-                    seed: self.seed.unwrap_or_default(),
-                }
-            } else {
-                hermit::RecordedSchedule::Default
+            schedule: match (self.chaos, &choice_tape) {
+                (true, Some(bytes)) => hermit::RecordedSchedule::ChaosChoiceTape {
+                    seed,
+                    tape: detcore::Digest::new(bytes),
+                },
+                (true, None) => hermit::RecordedSchedule::Chaos { seed },
+                // Clap refuses a tape without --chaos.
+                (false, _) => hermit::RecordedSchedule::Default,
             },
+            choice_tape,
+        })
+    }
+
+    /// Refuse a `--verify-replay-of` half that states a schedule which
+    /// isn't the one its recording's metadata states. Both halves take the
+    /// same options, and the replay schedules from the metadata alone, so a
+    /// different seed, a different tape, or chaos where the recording has
+    /// none would otherwise be silently ignored, and the comparison would
+    /// claim a schedule neither half was given. The metadata is the
+    /// authority here, as it is for `hermit replay`: a stray `choice-tape`
+    /// file in a seeded recording states nothing. The digest inside the
+    /// recorded schedule is what makes one equality cover the tape's bytes.
+    fn refuse_another_schedule(&self, recorded: hermit::RecordedSchedule) -> Result<(), Error> {
+        if !self.chaos {
+            // Clap refuses --seed and --choice-tape without --chaos, so this
+            // command states no schedule option at all.
+            return Ok(());
         }
+        let stated = self.record_options()?.schedule;
+        if stated != recorded {
+            return Err(
+                Error::new(crate::app::container::PolicyRefusal).context(format!(
+                    "HERMIT_RECORDED_SCHEDULE_MISMATCH: this command states {stated:?}, \
+                     but the recording's metadata states {recorded:?}. The replay \
+                     schedules from the recording, so the options here would be \
+                     ignored; give both --verify-run halves the same --chaos, --seed \
+                     and --choice-tape, or state no schedule and let the recording's \
+                     stand."
+                )),
+            );
+        }
+        Ok(())
     }
 
     /// The network the recording (and an immediate replay of it) runs in.
@@ -876,6 +946,14 @@ impl StartOpts {
         // program is resolved through the mounts or anything is launched.
         // Then a bind the container could not make because of a host autofs
         // mount, which its container (`namespace_container`) makes unbindable.
+        // Where a container child's choice session leaves a fault of
+        // Hermit's own in the choice protocol it exits 125 with, as for
+        // `hermit run`. Armed before either container of a verify pair; a
+        // replay of a tape recording whose command named no tape arms it in
+        // `replay_from`.
+        if self.choice_tape.is_some() {
+            super::choice_internal_note::arm()?;
+        }
         refuse_mounts_landing_on_root(self.caller_mount_plan())?;
         refuse_binds_on_autofs(self.caller_mount_plan(), &host_mount_rows()?)?;
         // A `--verify-replay-of` run never execs the original program: it
@@ -1012,7 +1090,7 @@ impl StartOpts {
             self.admit_branch_counter(global, &mut crate::app::tracing::write_stderr_diagnostic)?;
             let hermit = HermitData::from(self.data_dir.as_ref());
             let record_timeout = self.record_timeout();
-            let record_options = self.record_options();
+            let record_options = self.record_options()?;
 
             let (mut container, identity_guard) = self.recording_container(global, preparation)?;
 
@@ -1046,14 +1124,14 @@ impl StartOpts {
                                 command,
                                 data.path(),
                                 mountinfo,
-                                record_options,
+                                record_options.clone(),
                             )
                         }),
                         None => hermit::record_to_with_mountinfo(
                             command,
                             data.path(),
                             mountinfo,
-                            record_options,
+                            record_options.clone(),
                         ),
                     })
                 },
@@ -1164,7 +1242,7 @@ impl StartOpts {
             temp_data_dir.path().display()
         );
         let record_timeout = self.record_timeout();
-        let record_options = self.record_options();
+        let record_options = self.record_options()?;
         let options = self.clone();
         let record_global = global1.clone();
         let (recording, (temp_data_dir, _record_identity, log1, log2)) =
@@ -1188,14 +1266,14 @@ impl StartOpts {
                                     command,
                                     data.path(),
                                     mountinfo,
-                                    record_options,
+                                    record_options.clone(),
                                 )
                             }),
                             None => hermit::record_with_output_with_mountinfo(
                                 command,
                                 data.path(),
                                 mountinfo,
-                                record_options,
+                                record_options.clone(),
                             ),
                         },
                     ))
@@ -1346,7 +1424,7 @@ impl StartOpts {
         let (mut container, identity_guard) = self.recording_container(global, preparation)?;
         eprintln!(":: {}", "Recording...".yellow().bold());
         let record_timeout = self.record_timeout();
-        let record_options = self.record_options();
+        let record_options = self.record_options()?;
         let options = self.clone();
         let record_global = global.clone();
         let data = data.to_owned();
@@ -1372,14 +1450,14 @@ impl StartOpts {
                             command,
                             &data,
                             mountinfo,
-                            record_options,
+                            record_options.clone(),
                         )
                     }),
                     None => hermit::record_with_output_with_mountinfo(
                         command,
                         &data,
                         mountinfo,
-                        record_options,
+                        record_options.clone(),
                     ),
                 })
             },
@@ -1394,6 +1472,11 @@ impl StartOpts {
         data: &Path,
         global: &GlobalOpts,
     ) -> Result<(reverie::process::Output, Option<detcore::TerminalOutcome>), Error> {
+        let recorded = hermit::Metadata::load(data)?.schedule;
+        self.refuse_another_schedule(recorded)?;
+        if recorded.has_choice_tape() {
+            super::choice_internal_note::arm()?;
+        }
         // A v3 recording's host qualification runs here, before the
         // container, as the recording's did: inside it, a cache miss would
         // put the probe's lines in the replay's log and its threads among the
@@ -1446,7 +1529,7 @@ impl StartOpts {
 
         let temp_data_dir = tempfile::tempdir()?;
         let record_timeout = self.record_timeout();
-        let record_options = self.record_options();
+        let record_options = self.record_options()?;
         let options = self.clone();
         let record_global = global.clone();
         let resources = format!(
@@ -1471,14 +1554,14 @@ impl StartOpts {
                             command,
                             data.path(),
                             mountinfo,
-                            record_options,
+                            record_options.clone(),
                         )
                     }),
                     None => hermit::record_to_with_mountinfo(
                         command,
                         data.path(),
                         mountinfo,
-                        record_options,
+                        record_options.clone(),
                     ),
                 })
                 .map(|(status, _)| status)
@@ -1827,6 +1910,7 @@ mod tests {
             no_pin_threads: false,
             proc: Default::default(),
             chaos: false,
+            choice_tape: None,
             seed: None,
             workdir: None,
             data_dir: None,
@@ -2237,7 +2321,7 @@ mod tests {
         }
         let parse = |args: &[&str]| {
             <Cli as clap::Parser>::try_parse_from(args)
-                .map(|cli| cli.start.record_options().schedule)
+                .map(|cli| cli.start.record_options().unwrap().schedule)
         };
         assert_eq!(
             parse(&["start", "/bin/true"]).unwrap(),
@@ -2256,6 +2340,34 @@ mod tests {
             hermit::RecordedSchedule::Chaos { seed: 3 }
         );
         assert!(parse(&["start", "--seed", "16", "/bin/true"]).is_err());
+
+        // A tape records the tape schedule and carries the bytes the command
+        // read; a tape without --chaos, and one that cannot be read, are
+        // refused before anything launches.
+        let dir = tempfile::tempdir().unwrap();
+        let tape = dir.path().join("tape.bin");
+        fs::write(&tape, [9, 0, 200]).unwrap();
+        let tape_arg = format!("--choice-tape={}", tape.display());
+        assert_eq!(
+            parse(&["start", "--chaos", "--seed=4", &tape_arg, "/bin/true"]).unwrap(),
+            hermit::RecordedSchedule::ChaosChoiceTape {
+                seed: 4,
+                tape: detcore::Digest::new(&[9, 0, 200]),
+            }
+        );
+        assert!(parse(&["start", &tape_arg, "/bin/true"]).is_err());
+        let missing = <Cli as clap::Parser>::try_parse_from([
+            "start",
+            "--chaos",
+            "--choice-tape=/nonexistent/tape.bin",
+            "/bin/true",
+        ])
+        .unwrap();
+        let refusal = missing.start.record_options().unwrap_err();
+        assert!(
+            format!("{refusal:#}").contains("cannot read the tape"),
+            "{refusal:#}"
+        );
     }
 
     #[test]
@@ -2445,6 +2557,7 @@ mod tests {
             no_pin_threads: false,
             proc: Default::default(),
             chaos: false,
+            choice_tape: None,
             seed: None,
             workdir: None,
             data_dir: None,

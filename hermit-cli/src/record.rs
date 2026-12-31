@@ -60,14 +60,42 @@ impl Record {
         // name (`RecordingInProgress`), and a start that fails later drops its
         // identity and clears nothing of another recording's.
         let recording = detcore::detlog::Recording::begin(dir)?;
-        let cpu_profile = options.unwrap_or_default().cpu_profile;
+        let local_networking = options.as_ref().map(|options| options.local_networking);
+        let options = options.unwrap_or_default();
+        // A tape schedule and its bytes travel together, checked once here:
+        // either alone would record one schedule and state another.
+        if let (crate::metadata::RecordedSchedule::ChaosChoiceTape { tape, .. }, Some(bytes)) =
+            (options.schedule, &options.choice_tape)
+            && detcore::Digest::new(bytes) != tape
+        {
+            anyhow::bail!(
+                "the schedule states tape {tape}, but the bytes given aren't that tape \
+                 (RecordOptions::choice_tape beside RecordedSchedule::ChaosChoiceTape)"
+            );
+        }
+        if options.schedule.has_choice_tape() != options.choice_tape.is_some() {
+            anyhow::bail!(
+                "a recording scheduled by a choice tape needs the tape's bytes, and tape \
+                 bytes need that schedule (RecordOptions::choice_tape beside \
+                 RecordedSchedule::ChaosChoiceTape)"
+            );
+        }
+        let cpu_profile = options.cpu_profile;
         crate::cpu_profile_admission::check_record(cpu_profile)?;
         let mut metadata = Metadata::new(&command)?;
-        metadata.local_networking = options.map(|options| options.local_networking);
+        metadata.local_networking = local_networking;
         // A recording always names its level, so its replay does not depend
         // on the replaying Hermit's default.
-        metadata.proc_level = Some(options.unwrap_or_default().proc_level);
-        metadata.schedule = options.unwrap_or_default().schedule;
+        metadata.proc_level = Some(options.proc_level);
+        metadata.schedule = options.schedule;
+        // The tape goes into the recording before its metadata states it and
+        // before any guest starts. Both phases answer choices from this
+        // copy, so a caller editing the file it named cannot move either.
+        if let Some(tape) = &options.choice_tape {
+            let path = dir.join(crate::consts::CHOICE_TAPE_NAME);
+            fs::write(&path, tape)
+                .with_context(|| format!("Failed to record the choice tape {:?}", path))?;
+        }
         // Under x86-64-v3 the host must qualify, and the recording binds the
         // host facts the guest's answers come from
         // (https://github.com/rrnewton/hermit/issues/4243).
@@ -133,7 +161,7 @@ impl Record {
         config.mount_id_assignment_order = metadata.mount_id_assignment_order.clone();
         config.container_mount_table = metadata.container_mount_table.clone();
         config.proc_level = metadata.proc_level.unwrap_or_default();
-        metadata.schedule.apply(&mut config);
+        metadata.schedule.apply(&mut config, dir)?;
 
         crate::cpu_profile_admission::refuse_unadmitted_launch(&config, true)?;
         crate::install_fatal_core_register_reader();

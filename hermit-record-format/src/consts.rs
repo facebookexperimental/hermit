@@ -25,6 +25,11 @@ pub const LAST_RUN: &str = "last-run";
 /// The name of the root executable.
 pub const EXE_NAME: &str = "exe";
 
+/// The choice tape a recording made with `record start --choice-tape` holds,
+/// byte for byte as the recorder read it. Replay answers the run's scheduling
+/// choices from this file, never from a path the replaying command names.
+pub const CHOICE_TAPE_NAME: &str = "choice-tape";
+
 /// Directory containing content-addressed executable snapshots referenced by
 /// successful exec events.
 pub const EXEC_FILES_NAME: &str = "exec_files";

@@ -7,8 +7,10 @@
  */
 
 //! Hermit's ptrace run with a choice source (`--choice-tape`,
-//! `--choice-controller`), and the one place Detcore's controlled run mode,
-//! `detcore::ControlledMode`, is instantiated.
+//! `--choice-controller`), and where Detcore's controlled run mode,
+//! `detcore::ControlledMode`, is instantiated for an ordinary run. The
+//! recorder and the replayer root their own, for a tape only, beside their
+//! seeded tools.
 //!
 //! An ordinary run is `hermit-run-ptrace`'s own, whose Detcore is statically
 //! the seeded run mode and carries no choice machinery. The controlled

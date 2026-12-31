@@ -29,7 +29,7 @@ pub const REQUIRED_ENV: &str = "HERMIT_PREPARED_NEXTEST_REQUIRED";
 pub const PACKAGE: &str = "hermetic_infra_hermit_tests";
 pub const C_FLAGS: [&str; 3] = ["-O0", "-g", "-pthread"];
 
-pub const C_SOURCES: [(&str, &str); 51] = [
+pub const C_SOURCES: [(&str, &str); 52] = [
     ("c_getpid", "tests/c/getpid.c"),
     ("c_getsockopt_null", "tests/c/getsockopt_null.c"),
     ("c_setsockopt_replay", "tests/c/record_replay_setsockopt.c"),
@@ -179,6 +179,10 @@ pub const C_SOURCES: [(&str, &str); 51] = [
     (
         "c_record_replay_thread_reopen_flock",
         "tests/c/record_replay_thread_reopen_flock.c",
+    ),
+    (
+        "c_record_replay_choice_tape_blocking",
+        "tests/c/record_replay_choice_tape_blocking.c",
     ),
 ];
 

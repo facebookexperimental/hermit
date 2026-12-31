@@ -9048,6 +9048,247 @@ fn record_chaos_schedule_replays_under_its_seed() {
     );
 }
 
+/// The tapes the choice-tape record tests run: an empty tape (the seeded
+/// recording), a mixed one, and mutations that answer every choice at one
+/// end of its range. Long enough that no choice of the chaos race guest
+/// falls off the end, so a mutation is never just the seeded tail.
+fn choice_tapes() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("empty", Vec::new()),
+        (
+            "mixed",
+            (0..512u32)
+                .map(|i| {
+                    if i.is_multiple_of(3) {
+                        0
+                    } else {
+                        (i * 37 + 11) as u8
+                    }
+                })
+                .collect(),
+        ),
+        ("low", vec![1; 512]),
+        ("high", vec![255; 512]),
+    ]
+}
+
+/// `hermit record start --chaos --choice-tape` records under the schedule
+/// the tape makes, and the recording holds its own copy of the tape, so its
+/// replay follows that schedule without being given the tape again. Before,
+/// `record start` had no such option at all and clap refused it, so a
+/// failure a fuzzing tape provoked could not be captured as a full recording
+/// and replayed under a debugger.
+///
+/// Each tape must first verify at the canonical policy (`--verify
+/// --verify-strict`, bitwise parity over the full INFO comparison; the
+/// comparator is the one every strict record test uses, unchanged). It must
+/// then record and replay as separate commands, with the file the caller
+/// named overwritten between them, which only passes while the replay reads
+/// the recording's copy. The tapes between them must record more than one
+/// interleaving of `tests/c/record_replay_chaos_race.c`, since one
+/// interleaving would also be what a tape nobody asked would print.
+#[test]
+fn record_choice_tape_replays_the_schedule_it_made() {
+    let _guard = hermit_record_lock();
+    let program = &workload("c_record_replay_chaos_race").path;
+    let dir = tempfile::tempdir().expect("failed to create tape directory");
+    let mut interleavings = std::collections::BTreeMap::new();
+    for (name, bytes) in choice_tapes() {
+        let tape = dir.path().join(format!("{name}.tape"));
+        fs::write(&tape, &bytes).unwrap();
+        let tape_arg = format!("--choice-tape={}", tape.display());
+        record_replay_command_with_policy(
+            &format!("choice tape {name}"),
+            program,
+            &[],
+            true,
+            &["--chaos", "--seed=3", &tape_arg],
+        );
+
+        let data_dir = tempfile::tempdir().expect("failed to create Hermit recording directory");
+        let mut record = Command::new("timeout");
+        record
+            .args(["--kill-after=5s", "45s"])
+            .arg(env!("CARGO_BIN_EXE_hermit"))
+            .args(["--log=off", "record", "start", "--record-timeout=30"])
+            .args(["--chaos", "--seed=3", &tape_arg])
+            .arg(format!("--data-dir={}", data_dir.path().display()))
+            .arg("--")
+            .arg(program);
+        let recorded = command_output(record, &format!("recording tape {name}"));
+        // The recording owns its tape now: the caller's file is another tape
+        // entirely before the replay runs.
+        fs::write(&tape, vec![128; 512]).unwrap();
+        let mut replay = Command::new("timeout");
+        replay
+            .args(["--kill-after=5s", "45s"])
+            .arg(env!("CARGO_BIN_EXE_hermit"))
+            .args(["--log=off", "replay", "--autopilot"])
+            .arg(format!("--data-dir={}", data_dir.path().display()));
+        let replayed = command_output(replay, &format!("replaying tape {name}"));
+        assert_eq!(
+            String::from_utf8_lossy(&replayed.stdout),
+            String::from_utf8_lossy(&recorded.stdout),
+            "tape {name}: the replay did not print its recording's interleaving"
+        );
+        interleavings.insert(name, String::from_utf8_lossy(&recorded.stdout).into_owned());
+    }
+    // Low against high, not just more than one: a high tape whose bytes
+    // never arrived would still pass the weaker bar while another tape moved
+    // the schedule.
+    assert_ne!(
+        interleavings["low"], interleavings["high"],
+        "the low and high tapes recorded one interleaving: {interleavings:?}"
+    );
+}
+
+/// The choice sites a yielding guest can't reach, under the recording
+/// configuration: a main thread out of its turn in a backgrounded
+/// `sigsuspend` and then in `waitpid`, a sibling yielding around the signal
+/// that wakes it, and a vfork child whose starting priority is a choice of
+/// its own (`tests/c/record_replay_choice_tape_blocking.c`). The run-mode
+/// proof doesn't transfer on its own, since record and replay block on real
+/// time with expiry and rejoin logs, and a draw outside its turn would stop
+/// either phase by name. Both tapes must verify at the canonical policy.
+#[test]
+fn record_choice_tape_around_backgrounded_calls_and_a_vfork() {
+    let _guard = hermit_record_lock();
+    let program = &workload("c_record_replay_choice_tape_blocking").path;
+    let dir = tempfile::tempdir().expect("failed to create tape directory");
+    for (name, bytes) in choice_tapes().into_iter().skip(1).take(2) {
+        let tape = dir.path().join(format!("{name}.tape"));
+        fs::write(&tape, &bytes).unwrap();
+        record_replay_command_with_policy(
+            &format!("blocking choice tape {name}"),
+            program,
+            &[],
+            true,
+            &[
+                "--chaos",
+                "--seed=3",
+                &format!("--choice-tape={}", tape.display()),
+            ],
+        );
+    }
+}
+
+/// A `--verify-replay-of` half that states another schedule is refused by
+/// name against the metadata, and so is a recording whose tape was emptied
+/// or removed. The replay schedules from the recording either way, so the
+/// first would otherwise ignore options the caller meant, while an emptied
+/// tape would replay seeded and print another schedule as if it were the
+/// recording's.
+#[test]
+fn a_replay_refuses_another_choice_tape_and_a_missing_one() {
+    let _guard = hermit_record_lock();
+    let program = &workload("c_record_replay_chaos_race").path;
+    let root = tempfile::tempdir().expect("failed to create verify-run directory");
+    let tape = root.path().join("tape.bin");
+    fs::write(&tape, vec![1; 512]).unwrap();
+    let other = root.path().join("other.bin");
+    fs::write(&other, vec![255; 512]).unwrap();
+    let recorded = root.path().join("record");
+
+    let half =
+        |verify_run: &Path, replay_of: Option<&Path>, schedule: &[&str], tape: Option<&Path>| {
+            let mut command = Command::new("timeout");
+            command
+                .args(["--kill-after=5s", "45s"])
+                .arg(env!("CARGO_BIN_EXE_hermit"))
+                .args(["record", "start", "--verify-strict", "--record-timeout=30"])
+                .args(schedule)
+                .arg("--verify-run")
+                .arg(verify_run);
+            if let Some(first) = replay_of {
+                command.arg("--verify-replay-of").arg(first);
+            }
+            if let Some(tape) = tape {
+                command.arg(format!("--choice-tape={}", tape.display()));
+            }
+            command.arg("--").arg(program);
+            let rendered = format!("{command:?}");
+            hermit_test::hermit_output(&rendered, &mut command)
+        };
+
+    let chaos = ["--chaos", "--seed=3"];
+    let output = half(&recorded, None, &chaos, Some(&tape));
+    assert!(
+        output.status.success(),
+        "the recording half failed: {}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read(recorded.join("recording").join(hermit::CHOICE_TAPE_NAME)).unwrap(),
+        vec![1; 512],
+        "the recording does not hold its tape"
+    );
+
+    // The same tape replays, so the refusals below are about the tape and
+    // not about a replay that never runs.
+    let output = half(
+        &root.path().join("replay"),
+        Some(&recorded),
+        &chaos,
+        Some(&tape),
+    );
+    assert!(
+        output.status.success(),
+        "the replay half with its own tape failed: {}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Another tape, and the right tape at another seed: one check against
+    // the metadata covers both, since the digest sits inside the schedule.
+    for (name, schedule, given) in [
+        ("other", &chaos[..], &other),
+        ("seed", &["--chaos", "--seed=4"][..], &tape),
+    ] {
+        let output = half(
+            &root.path().join(name),
+            Some(&recorded),
+            schedule,
+            Some(given),
+        );
+        assert!(
+            !output.status.success(),
+            "{name}: another schedule replayed"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("HERMIT_RECORDED_SCHEDULE_MISMATCH"),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // Stating no schedule lets the recording's stand, which is where its own
+    // tape has to be checked: emptied first, then gone.
+    let held = recorded.join("recording").join(hermit::CHOICE_TAPE_NAME);
+    fs::write(&held, []).unwrap();
+    let output = half(&root.path().join("altered"), Some(&recorded), &[], None);
+    assert!(
+        !output.status.success(),
+        "a recording with an emptied tape replayed"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("HERMIT_CHOICE_TAPE_ALTERED"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fs::remove_file(&held).unwrap();
+    let output = half(&root.path().join("missing"), Some(&recorded), &[], None);
+    assert!(
+        !output.status.success(),
+        "a recording without its tape replayed"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("HERMIT_CHOICE_TAPE_MISSING"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// Descriptors received over `SCM_RIGHTS` (see
 /// `tests/c/record_replay_scm_rights.c pipe`): pipe ends sent within the
 /// process and a memfd and pipe end sent by a forked child. Detcore records

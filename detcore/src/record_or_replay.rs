@@ -85,6 +85,44 @@ pub fn require_replay_configuration(config: &Config) -> Result<(), ReplayConfigu
     }
 }
 
+/// A record or replay launch whose configuration asks for choices nothing
+/// in a recording can answer: a controller, whose answers are not recording
+/// content, or a tape without chaos, which asks no choices at all. Before
+/// tapes reached the recorder and the replayer, the seeded policy refused a
+/// thread whose configuration had a choice source; the controlled mode is
+/// now reachable from both library spawn points, so the refusal lives here,
+/// where both of them check it before any tracee starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChoiceSourceRefusal(&'static str);
+
+impl std::fmt::Display for ChoiceSourceRefusal {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str(self.0)
+    }
+}
+
+impl std::error::Error for ChoiceSourceRefusal {}
+
+/// Whether `config`'s choice source, if any, is one a recording can hold:
+/// a chaos schedule answered from a tape, and nothing else.
+pub fn require_recordable_choice_source(config: &Config) -> Result<(), ChoiceSourceRefusal> {
+    if config.choice_controller.is_some() {
+        return Err(ChoiceSourceRefusal(
+            "HERMIT_CHOICE_CONTROLLER_RECORDING: a controller's answers are not recording \
+             content, so nothing could replay them; the guest has not started. Record from \
+             a choice tape, or capture a controller run with --record-preemptions-to.",
+        ));
+    }
+    if config.choice_tape.is_some() && !config.chaos {
+        return Err(ChoiceSourceRefusal(
+            "HERMIT_CHOICE_TAPE_WITHOUT_CHAOS: a choice tape answers the chaos scheduler's \
+             choices, and this configuration doesn't run it; the guest has not started. \
+             Turn chaos on, or drop the tape.",
+        ));
+    }
+    Ok(())
+}
+
 /// Operational pre-start admission for raw embedding entrypoints. These have
 /// no CLI error classifier, so retain the existing policy-refusal exit 122.
 /// Pure Tool queries must use neither this function nor another exit path.

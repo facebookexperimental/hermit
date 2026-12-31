@@ -544,12 +544,14 @@ use rand::RngExt as _;
 use raw_cpuid::CpuIdResult;
 #[cfg(target_arch = "x86_64")]
 use raw_cpuid::cpuid;
+pub use record_or_replay::ChoiceSourceRefusal;
 pub use record_or_replay::ChosenBinaryInputRefusal;
 pub use record_or_replay::NoopTool;
 pub use record_or_replay::RecordOrReplay;
 pub use record_or_replay::ReplayConfigurationRefusal;
 pub use record_or_replay::admit_chosen_input_stream;
 pub use record_or_replay::require_chosen_input_stream;
+pub use record_or_replay::require_recordable_choice_source;
 pub use record_or_replay::require_replay_configuration;
 use reverie::Error;
 use reverie::ExitStatus;

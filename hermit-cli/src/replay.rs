@@ -201,7 +201,7 @@ impl Replay {
         // saw.
         config.proc_level = metadata.proc_level.unwrap_or_default();
         // The recording's schedule: a chaos recording replays under its seed.
-        metadata.schedule.apply(&mut config);
+        metadata.schedule.apply(&mut config, dir)?;
         // The RCB coordinates the event stream counts: admit only this
         // replay's own identity, before the chroot or any guest exists.
         crate::metadata::admit_recorded_rcb_identity(

@@ -890,7 +890,9 @@ L2 (`--verify --verify-strict`). Hermit waits for a controller's answer without
 a deadline, so bound the run from outside.
 
 To reproduce a run, keep a record of its choices. A tape run is reproduced by
-its command line and its tape. A controller run is only as reproducible as the
+its command line and its tape, and `hermit record start --chaos
+--choice-tape` captures the same search as a full recording that holds its
+own copy of the tape. A controller run is only as reproducible as the
 controller, unless you keep one of two records: run with `--choice-record`
 and answer a rerun from it (a controller that replies to request `i` with the
 record's `"v"`), or run with `--record-preemptions-to FILE` and rerun with
@@ -1137,6 +1139,25 @@ spelled `--sched-seed`, as for `hermit run`) seeds only the scheduler; the
 guest's random numbers are recorded. Recording runs under a different
 configuration from `hermit run`, so a seed that fails under
 `hermit run --chaos` does not necessarily fail under `hermit record`.
+
+`hermit record start --chaos --choice-tape=tape.bin -- PROGRAM` records
+under the schedule a choice tape makes (see "Choice points for an external
+controller"), so a failure a fuzzing tape provokes can be replayed under
+GDB. Hermit reads the tape before the container starts and the recording
+holds its own copy in its `choice-tape` file; replay answers choices from
+that copy, so you don't give the tape again and editing the original
+changes nothing. The seed still draws every default the tape leaves alone.
+A `--verify-replay-of` half that states a different schedule, seed or tape,
+is refused by name against the recording's metadata
+(`HERMIT_RECORDED_SCHEDULE_MISMATCH`), as is a recording whose tape is gone
+(`HERMIT_CHOICE_TAPE_MISSING`), and so is one whose tape was altered or
+emptied (`HERMIT_CHOICE_TAPE_ALTERED`), since the metadata holds the tape's
+SHA-256. None of them replays seeded in silence. The
+recording's choices aren't the ones the same tape meets under `hermit run`,
+for the same reason a seed's interleaving differs. There's no
+`--choice-controller` for recording, because a controller's answers aren't
+recording content: record from a tape, or capture a controller run with
+`hermit run --record-preemptions-to`.
 
 Replay depends on the captured data and compatible Hermit behavior. Keep the
 recording directory intact and prefer the same Hermit revision for recording
