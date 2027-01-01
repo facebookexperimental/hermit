@@ -7585,7 +7585,7 @@ fn run_refuses_non_core_backends_at_dispatch() {
 /// that intends to cover DBT cannot silently stop covering it. That mirrors
 /// `sabre_examples.rs`, which panics when an explicitly configured artifact is
 /// missing and only skips when the default path is absent.
-fn dbt_unavailable(test: &str) -> bool {
+fn dbt_absent(test: &str) -> bool {
     if cfg!(feature = "dbt") {
         return false;
     }
@@ -7596,10 +7596,28 @@ fn dbt_unavailable(test: &str) -> bool {
          hermit-run no longer defines that feature (DBT runs from hermit-dynamorio); \
          unset HERMIT_REQUIRE_DBT to allow skipping."
     );
-    eprintln!(
-        "skipping {test}: built without the `dbt` feature, which hermit-run no longer \
-         defines; an absent backend is not a product failure. DBT runs from \
-         hermit-dynamorio."
+    true
+}
+
+fn dbt_unavailable(test: &str) -> bool {
+    if !dbt_absent(test) {
+        return false;
+    }
+    record_test_skip(
+        test,
+        "built without the dbt feature; DBT runs from hermit-dynamorio",
+    );
+    true
+}
+
+fn kvm_absent(test: &str) -> bool {
+    if Path::new("/dev/kvm").exists() {
+        return false;
+    }
+    assert!(
+        std::env::var_os("HERMIT_REQUIRE_KVM").is_none(),
+        "HERMIT_REQUIRE_KVM is set, but this host has no /dev/kvm, so {test} cannot \
+         exercise the backend it claims to cover."
     );
     true
 }
@@ -7651,14 +7669,9 @@ fn record_test_skip_to(sidecar: Option<&Path>, test: &str, reason: &str) {
 /// (see `record_test_skip`); callers that merely filter KVM out of a wider
 /// comparison must check `/dev/kvm` themselves instead of calling this.
 fn kvm_unavailable(test: &str) -> bool {
-    if Path::new("/dev/kvm").exists() {
+    if !kvm_absent(test) {
         return false;
     }
-    assert!(
-        std::env::var_os("HERMIT_REQUIRE_KVM").is_none(),
-        "HERMIT_REQUIRE_KVM is set, but this host has no /dev/kvm, so {test} cannot \
-         exercise the backend it claims to cover."
-    );
     record_test_skip(test, "no /dev/kvm on this host");
     true
 }
@@ -8520,7 +8533,7 @@ fn procfs_backends_among(test: &str, among: &[&str]) -> Vec<&'static str> {
                 return false;
             }
             let unavailable = match *backend {
-                "dbt" => dbt_unavailable(test),
+                "dbt" => dbt_absent(test),
                 // Filtering a backend out of a comparison is not the test
                 // skipping, so this must not record a skip marker the way
                 // `kvm_unavailable` does for an early return.
@@ -14877,11 +14890,12 @@ fn a_name_below_a_received_directory_is_looked_up_on_ptrace_dbt_and_kvm() {
     let mut outputs = Vec::new();
     for backend in ["ptrace", "dbt", "kvm"] {
         let unavailable = match backend {
-            "dbt" => dbt_unavailable(test),
-            "kvm" => kvm_unavailable(test),
+            "dbt" => dbt_absent(test),
+            "kvm" => kvm_absent(test),
             _ => false,
         };
         if unavailable {
+            eprintln!("{test}: NOT COMPARED: {backend} is not available here");
             continue;
         }
         let report = directory.path().join(format!("{backend}.json"));
@@ -16868,7 +16882,7 @@ fn detcore_renders_process_auxv_on_every_backend() {
     // warns of it once. A listed gap (`PROCFS_NOT_YET`), not a pass.
     for backend in AUXV_FROM_THE_KERNEL.split(", ") {
         let unavailable = match backend {
-            "dbt" => dbt_unavailable(test),
+            "dbt" => dbt_absent(test),
             "sabre" => !cfg!(feature = "sabre"),
             _ => !cfg!(feature = "liteinst"),
         };
@@ -49363,7 +49377,11 @@ int main(void) {
         String::from_utf8_lossy(&built.stderr)
     );
     let mut backends = vec![None];
-    if !dbt_unavailable("an_inherited_pipe_reads_the_same_capacity_whatever_the_host_gave_it") {
+    if dbt_absent("an_inherited_pipe_reads_the_same_capacity_whatever_the_host_gave_it") {
+        eprintln!(
+            "an_inherited_pipe_reads_the_same_capacity_whatever_the_host_gave_it: NOT COMPARED: dbt is not available here"
+        );
+    } else {
         backends.push(Some("--backend=dbt"));
     }
     let _guard = hermit_run_guard();
