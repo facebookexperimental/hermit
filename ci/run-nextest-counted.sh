@@ -239,14 +239,56 @@ function nextest_inventory_args {
     done
 }
 
-function report_in_flight { # $1: the typed event stream. Name the tests that started but
-    # never finished, on stderr. A CPU-cap kill cuts the stream before nextest prints any
-    # captured output, so without this the node log names neither the in-flight tests nor
+function report_in_flight { # $1: the typed event stream; $2: this selection's
+    # `nextest list` JSON. Name the listed tests that started but never finished,
+    # on stderr. A CPU-cap kill cuts the stream before nextest prints any captured
+    # output, so without this the node log names neither the in-flight tests nor
     # that they were cut (dh-for17). A truncated last line is ignored, never fatal.
-    python3 - "$1" <<'PYEOF'
+    #
+    # The inventory decides who could run, not the stream. Nextest's libtest-json
+    # producer emits a `started` event for every ignored case, even one this node
+    # filtered out, and no terminal event follows it, so a start alone can't tell
+    # a cut test from work that was never going to run: run 125's PMU 2 line named
+    # 27 such tests on a node that listed and finished exactly its 28. Only a
+    # case whose filter-match is `matches` counts here, which is the population
+    # listed_count counts and executed == listed enforces; an ignored test the
+    # node selected with --ignored is `matches`, so a cut one still gets named.
+    # An inventory this can't read names nobody and says so, because guessing
+    # from the stream is the defect. Event names don't carry the target kind, so
+    # a lib and a bin case with one package, binary and test name share a name
+    # here, as they already do in listed_identities.
+    python3 - "$1" "$2" <<'PYEOF'
 import json, re, sys
+
+def listed_names(path):
+    with open(path, encoding="utf-8") as source:
+        inventory = json.load(source)
+    listed = set()
+    for suite in inventory["rust-suites"].values():
+        for test, case in suite["testcases"].items():
+            status = case["filter-match"]["status"]
+            if status == "matches":
+                listed.add("%s::%s$%s" % (suite["package-name"],
+                                          suite["binary-name"], test))
+            elif status != "mismatch":
+                raise ValueError("unknown Nextest filter status %r" % status)
+    return listed
+
+try:
+    listed = listed_names(sys.argv[2])
+except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+    print("run-nextest-counted: which tests were in flight is unknown: this "
+          "selection's nextest inventory (%s) can't be read (%s), and the "
+          "event stream alone also names ignored tests the node filtered out"
+          % (sys.argv[2], error), file=sys.stderr)
+    sys.exit(0)
+# Counts per attempt-bearing name, not sets of bare names. A stress run
+# repeats one listed test under @stress-N on the binary part, so stripping
+# that suffix before pairing lets a finished iteration hide a later one
+# the kill cut, and a terminal event likewise can't be allowed to hide a
+# start that followed it. Only the inventory lookup strips anything.
 started = {}
-finished = set()
+finished = {}
 try:
     lines = open(sys.argv[1], encoding="utf-8", errors="replace")
 except OSError:
@@ -256,15 +298,22 @@ for line in lines:
         event = json.loads(line)
     except ValueError:
         continue
-    if event.get("type") != "test" or not event.get("name"):
+    if not isinstance(event, dict) or event.get("type") != "test" \
+            or not isinstance(event.get("name"), str) or not event["name"]:
         continue
+    # A retry's terminal appends #N, its attempt count, and a stress run
+    # @stress-N; the inventory names neither, so both come off for the
+    # lookup alone. The pairing key keeps @stress-N and drops only #N,
+    # since no start carries the count its terminal will report.
     name = re.sub(r"#\d+$", "", event["name"])
-    if event.get("event") == "started":
-        started.setdefault(name, 0)
-        started[name] += 1
-    elif event.get("event") in ("ok", "failed", "ignored"):
-        finished.add(name)
-in_flight = sorted(name for name in started if name not in finished)
+    if re.sub(r"@stress-\d+(?=\$)", "", name) not in listed:
+        continue
+    counts = started if event.get("event") == "started" else \
+        finished if event.get("event") in ("ok", "failed", "ignored") else None
+    if counts is not None:
+        counts[name] = counts.get(name, 0) + 1
+in_flight = sorted(name for name, starts in started.items()
+                   if starts > finished.get(name, 0))
 if in_flight:
     print("run-nextest-counted: %d test(s) still in flight when the run ended: %s"
           % (len(in_flight), ", ".join(in_flight)), file=sys.stderr)
@@ -702,7 +751,7 @@ function run_nextest {
             "$cpu_report" "$inventory") || count_status=$?
     fi
     if ((status != 0)); then
-        report_in_flight "$events_log"
+        report_in_flight "$events_log" "$inventory"
     fi
     if [[ -n $skip_file ]]; then
         rm -f "$skip_file"
@@ -785,17 +834,84 @@ with open(sys.argv[1], encoding="utf-8") as source:
     }
 PYEOF
 
-    # A cut stream names its in-flight tests (dh-for17): one finished, one
-    # started and never finished, and a truncated last line is ignored.
+    # A cut stream names its in-flight tests (dh-for17), and only the ones
+    # this selection listed. Nextest starts ignored cases it filtered out
+    # and never finishes them, so before the inventory joined this check
+    # the line below named four tests where two were cut, one of them an
+    # ignored test the node had selected. A truncated last line is ignored.
+    jq -nc '{
+        "rust-suites": {
+            "suite": {
+                "package-name": "suite",
+                "binary-id": "suite",
+                "binary-name": "suite",
+                "kind": "test",
+                "binary-path": "/tmp/suite-binary",
+                "testcases": {
+                    "passes": {"ignored": false, "filter-match": {"status": "matches"}},
+                    "recovers": {"ignored": false, "filter-match": {"status": "matches"}},
+                    "cut": {"ignored": false, "filter-match": {"status": "matches"}},
+                    "selected_ignored_cut": {"ignored": true, "filter-match": {"status": "matches"}},
+                    "filtered_ignored": {"ignored": true, "filter-match": {"status": "mismatch", "reason": "ignored"}},
+                    "filtered_plain": {"ignored": false, "filter-match": {"status": "mismatch", "reason": "expression"}}
+                }
+            }
+        }
+    }' >"$scratch/cut-inventory.json"
     printf '%s\n' \
         '{"type":"test","event":"started","name":"suite::suite$passes"}' \
-        '{"type":"test","event":"ok","name":"suite::suite$passes","exec_time":0.1}' \
+        '{"type":"test","event":"ok","name":"suite::suite$passes#2","exec_time":0.1}' \
         '{"type":"test","event":"started","name":"suite::suite$cut"}' \
+        '{"type":"test","event":"started","name":"suite::suite$selected_ignored_cut"}' \
+        '{"type":"test","event":"started","name":"suite::suite$filtered_ignored"}' \
+        '{"type":"test","event":"started","name":"suite::suite$filtered_plain"}' \
         '{"type":"test","event":"started","name":"suite::suite$cut' \
         >"$scratch/cut-events.jsonl"
-    got=$(report_in_flight "$scratch/cut-events.jsonl" 2>&1 >/dev/null)
+    got=$(report_in_flight "$scratch/cut-events.jsonl" "$scratch/cut-inventory.json" 2>&1 >/dev/null)
+    [[ $got == 'run-nextest-counted: 2 test(s) still in flight when the run ended: suite::suite$cut, suite::suite$selected_ignored_cut' ]] || { self_test_failed "$LINENO"; return 1; }
+    printf '%s\n' \
+        '{"type":"test","event":"started","name":"suite::suite$filtered_ignored"}' \
+        >"$scratch/filtered-events.jsonl"
+    got=$(report_in_flight "$scratch/filtered-events.jsonl" "$scratch/cut-inventory.json" 2>&1 >/dev/null)
+    [[ -z $got ]] || { self_test_failed "$LINENO"; return 1; }
+    # A finished stress iteration doesn't hide a cut later one, and two
+    # cut iterations aren't one test. Pairing on the stripped name called
+    # the first stream finished and the second a single test, although
+    # work really was cut in both, so the line keeps @stress-N.
+    printf '%s\n' \
+        '{"type":"test","event":"started","name":"suite::suite@stress-1$cut"}' \
+        '{"type":"test","event":"ok","name":"suite::suite@stress-1$cut","exec_time":0.1}' \
+        '{"type":"test","event":"started","name":"suite::suite@stress-2$cut"}' \
+        >"$scratch/stress-events.jsonl"
+    got=$(report_in_flight "$scratch/stress-events.jsonl" "$scratch/cut-inventory.json" 2>&1 >/dev/null)
+    [[ $got == 'run-nextest-counted: 1 test(s) still in flight when the run ended: suite::suite@stress-2$cut' ]] || { self_test_failed "$LINENO"; return 1; }
+    printf '%s\n' \
+        '{"type":"test","event":"started","name":"suite::suite@stress-1$cut"}' \
+        '{"type":"test","event":"started","name":"suite::suite@stress-2$cut"}' \
+        >"$scratch/stress-cut-events.jsonl"
+    got=$(report_in_flight "$scratch/stress-cut-events.jsonl" "$scratch/cut-inventory.json" 2>&1 >/dev/null)
+    [[ $got == 'run-nextest-counted: 2 test(s) still in flight when the run ended: suite::suite@stress-1$cut, suite::suite@stress-2$cut' ]] || { self_test_failed "$LINENO"; return 1; }
+    # A terminal doesn't hide a start that followed it either. Nextest
+    # itself reports one start and at most one terminal per test, with
+    # #N as that terminal's attempt count, so this stream guards the
+    # counting rather than a shape the producer is known to emit; the
+    # clean stream below carries its real retry shape.
+    printf '%s\n' \
+        '{"type":"test","event":"started","name":"suite::suite$cut"}' \
+        '{"type":"test","event":"failed","name":"suite::suite$cut","exec_time":0.1}' \
+        '{"type":"test","event":"started","name":"suite::suite$cut"}' \
+        >"$scratch/retry-events.jsonl"
+    got=$(report_in_flight "$scratch/retry-events.jsonl" "$scratch/cut-inventory.json" 2>&1 >/dev/null)
     [[ $got == 'run-nextest-counted: 1 test(s) still in flight when the run ended: suite::suite$cut' ]] || { self_test_failed "$LINENO"; return 1; }
-    got=$(report_in_flight "$scratch/events.jsonl" 2>&1 >/dev/null)
+    # An unreadable inventory names nobody, and an unknown filter status
+    # doesn't quietly become either side of the line.
+    got=$(report_in_flight "$scratch/cut-events.jsonl" "$scratch/absent-inventory.json" 2>&1 >/dev/null)
+    [[ $got == "run-nextest-counted: which tests were in flight is unknown:"*"can't be read"* && $got != *"suite::suite"* ]] || { self_test_failed "$LINENO"; return 1; }
+    jq '."rust-suites".suite.testcases.cut."filter-match".status = "surprise"' \
+        "$scratch/cut-inventory.json" >"$scratch/unknown-inventory.json"
+    got=$(report_in_flight "$scratch/cut-events.jsonl" "$scratch/unknown-inventory.json" 2>&1 >/dev/null)
+    [[ $got == *"unknown Nextest filter status 'surprise'"* && $got != *"still in flight"* ]] || { self_test_failed "$LINENO"; return 1; }
+    got=$(report_in_flight "$scratch/events.jsonl" "$scratch/cut-inventory.json" 2>&1 >/dev/null)
     [[ -z $got ]] || { self_test_failed "$LINENO"; return 1; }
 
     printf 'HERMIT-TEST-SKIP: passes\tno /dev/kvm on this host\n' \
