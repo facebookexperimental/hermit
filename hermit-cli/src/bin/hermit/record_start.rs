@@ -60,6 +60,7 @@ use super::record_envelope::RecordEnvelope;
 use super::run::BaseEnv;
 use super::run::NetworkingMode;
 use super::run::apply_base_environment;
+use super::run::mapped_path;
 use super::run::parse_assignment;
 use super::run::path_resolution_visits_prefix;
 use super::verify::ComparedRun;
@@ -466,17 +467,11 @@ impl StartOpts {
     /// mount, the path itself.
     fn mapped_launch_path(&self, guest: &Path) -> Option<PathBuf> {
         for mount in self.mount.iter().rev() {
-            if let Ok(suffix) = guest.strip_prefix(mount.get_target()) {
-                return mount.get_source().map(|source| {
-                    // An exact file bind has an empty suffix; joining it
-                    // would append a separator and name `SOURCE/`, which
-                    // no regular file can be read at.
-                    if suffix.as_os_str().is_empty() {
-                        source.to_path_buf()
-                    } else {
-                        source.join(suffix)
-                    }
-                });
+            let target = mount.get_target();
+            if guest.starts_with(target) {
+                return mount
+                    .get_source()
+                    .and_then(|source| mapped_path(guest, source, target));
             }
         }
         Some(guest.to_path_buf())

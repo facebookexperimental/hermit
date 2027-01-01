@@ -7277,6 +7277,32 @@ fn a_general_bind_suppresses_the_private_dev_shm_and_mqueue() {
 }
 
 #[test]
+fn exact_file_bind_maps_program_to_its_source() {
+    let tmp = tempfile::tempdir().unwrap();
+    let prog = tmp.path().join("prog");
+    fs::write(&prog, b"fixture").unwrap();
+    let mut permissions = fs::metadata(&prog).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&prog, permissions).unwrap();
+
+    for arg in [
+        format!("--bind={}:/tmp/prog:ro", prog.display()),
+        format!(
+            "--mount=type=bind,source={},target=/tmp/prog",
+            prog.display()
+        ),
+    ] {
+        let ro = run_opts_for(&["hermit", "run", &arg, "/tmp/prog"]);
+        let GuestPathMapping::Mapped(host) = ro.mapped_host_program(Path::new("/tmp/prog")) else {
+            panic!("{arg}: the bound program is not mapped");
+        };
+        // Path equality ignores a trailing slash, so compare the raw strings.
+        assert_eq!(host.as_os_str(), prog.as_os_str(), "{arg}");
+        ro.validate_program().unwrap();
+    }
+}
+
+#[test]
 fn mapped_guest_path_is_resolved_before_host_validation() {
     let tmp = tempfile::tempdir().unwrap();
     let tool = tmp.path().join("tool");
@@ -14734,10 +14760,16 @@ fn validate_executable(
     Ok(())
 }
 
-fn mapped_path(path: &Path, source: &Path, target: &Path) -> Option<PathBuf> {
-    path.strip_prefix(target)
-        .ok()
-        .map(|suffix| source.join(suffix))
+/// Where `path` is once `source` is mounted on `target`; `None` outside
+/// `target`. A mount of one file leaves an empty suffix, and joining that
+/// would name `SOURCE/`, which no regular file can be read at.
+pub(super) fn mapped_path(path: &Path, source: &Path, target: &Path) -> Option<PathBuf> {
+    let suffix = path.strip_prefix(target).ok()?;
+    Some(if suffix.as_os_str().is_empty() {
+        source.to_path_buf()
+    } else {
+        source.join(suffix)
+    })
 }
 
 fn normalize_guest_path(path: &Path) -> Result<PathBuf, Error> {
@@ -19804,11 +19836,11 @@ impl RunOpts {
         }
         for mount in self.mount.iter().rev() {
             let target = mount.get_target();
-            if let Ok(suffix) = program.strip_prefix(target) {
-                return match mount.get_source() {
-                    Some(source) => GuestPathMapping::Mapped(source.join(suffix)),
-                    None => GuestPathMapping::Hidden,
-                };
+            if program.starts_with(target) {
+                return mount
+                    .get_source()
+                    .and_then(|source| mapped_path(program, source, target))
+                    .map_or(GuestPathMapping::Hidden, GuestPathMapping::Mapped);
             }
         }
         if let Ok(suffix) = program.strip_prefix(TMP_DIR) {
