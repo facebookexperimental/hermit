@@ -274,28 +274,40 @@ impl RunClassification {
 }
 
 /// The manifest cells each node RAN and recorded HOST-INAPPLICABLE itself,
-/// by node tag: the schema-5 `skip` rows of its typed test results whose
-/// reason is test-harness's record of a host-image interpreter refusal it
-/// made under `--record-host-image-interpreter-refusals`
-/// (`hermit_manifest_plan::runner::is_recorded_host_inapplicable_skip`). A
-/// node that exits 0 with one did not cover that cell, exactly as a node run
-/// with cells withheld before dispatch did not, so [`classify_run`] counts it
-/// the same way. Any other runtime skip is not one.
+/// by node tag, each with the kind test-harness recorded it as: the
+/// schema-5 `skip` rows of its typed test results whose reason is the
+/// harness's record of either kind, a host-image interpreter refusal
+/// under `--record-host-image-interpreter-refusals` or a CPU-profile host
+/// fact (`hermit_manifest_plan::runner::recorded_host_inapplicable_skip_kind`,
+/// the one switch). A node that exits 0 with one did not cover that cell,
+/// exactly as a node run with cells withheld before dispatch did not, so
+/// [`classify_run`] counts it the same way. Any other runtime skip is not
+/// one.
+///
+/// What reaches it is narrow, and today nothing does. Only a node given
+/// `--record-host-image-interpreter-refusals` declares schema 5, and no
+/// node in the generated DAG is given it; a CPU-profile host fact beside
+/// such a node would be a skip row here, though that direct node still
+/// fails by name. Every direct node we have stays on schema 2 or 4, where
+/// a refused cell writes no counts row at all and the harness's named
+/// refusal, not this, is what the run reports. The branch stays because
+/// the schema-5 writer is real and a node may be given the opt-in, at
+/// which point a CPU fact must not read as coverage.
 pub(super) fn recorded_host_inapplicable_cells(
     outcomes: &[StepOutcome],
-) -> BTreeMap<String, Vec<String>> {
-    let mut cells = BTreeMap::<String, Vec<String>>::new();
+) -> BTreeMap<String, Vec<(String, &'static str)>> {
+    let mut cells = BTreeMap::<String, Vec<(String, &'static str)>>::new();
     for outcome in outcomes {
         for result in outcome.test_results.iter().flatten() {
-            if result
+            if let Some(kind) = result
                 .skip_reason
                 .as_deref()
-                .is_some_and(hermit_manifest_plan::runner::is_recorded_host_inapplicable_skip)
+                .and_then(hermit_manifest_plan::runner::recorded_host_inapplicable_skip_kind)
             {
                 cells
                     .entry(outcome.tag.clone())
                     .or_default()
-                    .push(result.id.clone());
+                    .push((result.id.clone(), kind));
             }
         }
     }
@@ -1131,11 +1143,11 @@ fn populations_bracket() -> Result<(), String> {
              completion: {withheld:?}"
         ));
     }
-    // A bucket node that RAN and passed while test-harness recorded one of its
-    // cells HOST-INAPPLICABLE (a host-image interpreter refusal, a schema-5
-    // skip with the harness's reason) is counted the same way as one whose
-    // cells were withheld before dispatch: product result kept, run
-    // incomplete. An ordinary runtime skip, with any other reason, is not.
+    // A bucket node that RAN and passed while test-harness recorded cells
+    // HOST-INAPPLICABLE, one of each kind (schema-5 skips with the harness's
+    // reasons), is counted the same way as one whose cells were withheld
+    // before dispatch: product result kept, run incomplete, and each cell
+    // keeps its kind. An ordinary runtime skip, with any other reason, is not.
     let skip_row = |id: &str, reason: String| {
         dagrun::TestResult::skipped(
             id.into(),
@@ -1152,13 +1164,22 @@ fn populations_bracket() -> Result<(), String> {
         .map_err(|error| format!("classification fixture: {error}"))
     };
     let mut recording = fixture_outcome("e2e.recording", 0);
-    recording.test_results = Some(vec![skip_row(
-        "loader/refused [ptrace/verify]",
-        format!(
-            "{}NOT RUN, NOT a pass, no coverage: fixture",
-            hermit_manifest_plan::runner::RECORDED_HOST_INAPPLICABLE_SKIP_PREFIX
-        ),
-    )?]);
+    recording.test_results = Some(vec![
+        skip_row(
+            "loader/refused [ptrace/verify]",
+            format!(
+                "{}NOT RUN, NOT a pass, no coverage: fixture",
+                hermit_manifest_plan::runner::RECORDED_HOST_INAPPLICABLE_SKIP_PREFIX
+            ),
+        )?,
+        skip_row(
+            "cpu/refused [ptrace/replay]",
+            format!(
+                "{}NOT RUN, NOT a pass, no coverage: fixture",
+                hermit_manifest_plan::runner::RECORDED_CPU_PROFILE_HOST_FACT_SKIP_PREFIX
+            ),
+        )?,
+    ]);
     let recording_attempts = [reported_attempt(&recording, 1)];
     let recording_plan = BTreeSet::from([recording.tag.clone()]);
     let recorded = classify_run(
@@ -1175,7 +1196,16 @@ fn populations_bracket() -> Result<(), String> {
         || recorded_host_inapplicable_cells(std::slice::from_ref(&recording))
             != BTreeMap::from([(
                 recording.tag.clone(),
-                vec!["loader/refused [ptrace/verify]".to_string()],
+                vec![
+                    (
+                        "loader/refused [ptrace/verify]".to_string(),
+                        hermit_manifest_plan::runner::HOST_IMAGE_INTERPRETER_REFUSAL,
+                    ),
+                    (
+                        "cpu/refused [ptrace/replay]".to_string(),
+                        hermit_manifest_plan::runner::CPU_PROFILE_HOST_FACT,
+                    ),
+                ],
             )])
     {
         return Err(format!(

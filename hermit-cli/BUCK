@@ -911,6 +911,7 @@ hermit_host_test(
     )
     for name, src in [
         ("canonical_verdict.rs", "src/canonical_verdict.rs"),
+        ("host_fact_v3.rs", "tests/common/host_fact_v3.rs"),
         ("logdiff_report.rs", "src/logdiff_report.rs"),
         ("verify_run_record.rs", "src/verify_run_record.rs"),
     ]

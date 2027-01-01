@@ -61,6 +61,16 @@ pub mod exec_safe_fs;
 pub mod executable_binding;
 mod git_environment;
 pub mod host_capability;
+/// The one x86-64-v3 host-fact predicate, included exactly as
+/// `ci/nextest-test-results.rs` includes it, so a manifest cell's
+/// counted skip is decided by the same code as every other path's.
+/// This crate links the real `detcore-model`, so no constant is pinned.
+#[cfg_attr(
+    not(buck_build),
+    path = "../../../hermit-cli/tests/common/host_fact_v3.rs"
+)]
+#[cfg_attr(buck_build, path = "../mapped/hermit-cli/host_fact_v3.rs")]
+pub mod host_fact_v3;
 pub mod imported_results;
 pub mod invocation_cgroup;
 pub mod known_gaps;

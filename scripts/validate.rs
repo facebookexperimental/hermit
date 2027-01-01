@@ -21350,39 +21350,81 @@ fn super_stress_verdict_lines(
 
 /// The verdict line naming the cells nodes RAN and recorded
 /// HOST-INAPPLICABLE themselves
-/// ([`validate_classification::recorded_host_inapplicable_cells`]).
-fn recorded_host_inapplicable_detail(recorded: &BTreeMap<String, Vec<String>>) -> String {
+/// ([`validate_classification::recorded_host_inapplicable_cells`], which
+/// says what can reach it: a schema-5 node given the interpreter opt-in,
+/// and no node in the generated DAG is).
+fn recorded_host_inapplicable_detail(
+    recorded: &BTreeMap<String, Vec<(String, &'static str)>>,
+) -> String {
+    // Each kind in its own words, and only where it happened: an interpreter
+    // refusal was recorded on request against a baseline, a CPU-profile
+    // host fact needed neither.
+    let clause = |kind: &str, why: String| {
+        let cells = recorded
+            .iter()
+            .filter_map(|(node, cells)| {
+                let mine = cells
+                    .iter()
+                    .filter(|(_, recorded_kind)| *recorded_kind == kind)
+                    .map(|(id, _)| id.as_str())
+                    .collect::<Vec<_>>();
+                (!mine.is_empty()).then(|| format!("{node} ({})", mine.join(", ")))
+            })
+            .collect::<Vec<_>>();
+        (!cells.is_empty()).then(|| format!("{why}: {}", cells.join("; ")))
+    };
+    let clauses = [
+        clause(
+            hermit_manifest_plan::runner::HOST_IMAGE_INTERPRETER_REFUSAL,
+            format!(
+                "this host's own program interpreter refused every run (test-harness {})",
+                hermit_manifest_plan::runner::RECORD_INTERPRETER_REFUSALS_ARG
+            ),
+        ),
+        clause(
+            hermit_manifest_plan::runner::CPU_PROFILE_HOST_FACT,
+            "this host does not qualify for the x86-64-v3 CPU profile Hermit chose, and \
+             Hermit refused every run before it started for the same decided host fact"
+                .to_owned(),
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
     format!(
-        "{} node(s) RAN and recorded {} manifest cell(s) HOST-INAPPLICABLE because this host's \
-         own program interpreter refused every run (test-harness {}): {}. Those cells are NOT a \
-         pass and NOT coverage, so this run is not complete.",
+        "{} node(s) RAN and recorded {} manifest cell(s) HOST-INAPPLICABLE because {}. Those \
+         cells are NOT a pass and NOT coverage, so this run is not complete.",
         recorded.len(),
         recorded.values().map(Vec::len).sum::<usize>(),
-        hermit_manifest_plan::runner::RECORD_INTERPRETER_REFUSALS_ARG,
-        recorded
-            .iter()
-            .map(|(node, cells)| format!("{node} ({})", cells.join(", ")))
-            .collect::<Vec<_>>()
-            .join("; ")
+        clauses.join("; and because ")
     )
 }
 
 #[cfg(test)]
 mod recorded_host_inapplicable_detail_tests {
-    /// The line counts nodes and cells and names each cell under its node.
+    /// The line counts nodes and cells and names each cell under its node,
+    /// each kind in its own words and only where it happened.
     #[test]
     fn the_verdict_line_names_every_recorded_cell_under_its_node() {
+        use hermit_manifest_plan::runner::CPU_PROFILE_HOST_FACT;
+        use hermit_manifest_plan::runner::HOST_IMAGE_INTERPRETER_REFUSAL;
         let recorded = std::collections::BTreeMap::from([
             (
                 "e2e.manifest_a_buck".to_string(),
                 vec![
-                    "a/x [ptrace/verify]".to_string(),
-                    "a/y [kvm/verify]".to_string(),
+                    (
+                        "a/x [ptrace/verify]".to_string(),
+                        HOST_IMAGE_INTERPRETER_REFUSAL,
+                    ),
+                    (
+                        "a/y [kvm/verify]".to_string(),
+                        HOST_IMAGE_INTERPRETER_REFUSAL,
+                    ),
                 ],
             ),
             (
                 "e2e.manifest_b".to_string(),
-                vec!["b/z [ptrace/chaos]".to_string()],
+                vec![("b/z [ptrace/replay]".to_string(), CPU_PROFILE_HOST_FACT)],
             ),
         ]);
         assert_eq!(
@@ -21390,9 +21432,19 @@ mod recorded_host_inapplicable_detail_tests {
             "2 node(s) RAN and recorded 3 manifest cell(s) HOST-INAPPLICABLE because this \
              host's own program interpreter refused every run (test-harness \
              --record-host-image-interpreter-refusals): e2e.manifest_a_buck (a/x [ptrace/verify], \
-             a/y [kvm/verify]); e2e.manifest_b (b/z [ptrace/chaos]). Those cells are NOT a pass \
-             and NOT coverage, so this run is not complete."
+             a/y [kvm/verify]); and because this host does not qualify for the x86-64-v3 CPU \
+             profile Hermit chose, and Hermit refused every run before it started for the same \
+             decided host fact: e2e.manifest_b (b/z [ptrace/replay]). Those cells are NOT a \
+             pass and NOT coverage, so this run is not complete."
         );
+        // One kind alone says only its own clause.
+        let only_cpu = std::collections::BTreeMap::from([(
+            "e2e.manifest_b".to_string(),
+            vec![("b/z [ptrace/replay]".to_string(), CPU_PROFILE_HOST_FACT)],
+        )]);
+        let line = super::recorded_host_inapplicable_detail(&only_cpu);
+        assert!(!line.contains("program interpreter"), "{line}");
+        assert!(line.contains("decided host fact: e2e.manifest_b"), "{line}");
     }
 }
 
@@ -37422,8 +37474,8 @@ fn run(
                 .join(", ")
         ));
     }
-    // Cells a node recorded HOST-INAPPLICABLE as it ran (test-harness under
-    // --record-host-image-interpreter-refusals): named here, and counted by
+    // Cells a node recorded HOST-INAPPLICABLE as it ran, of either kind:
+    // named here, and counted by
     // classify_run as cells withheld, so a node that exited 0 with one cannot
     // read as covering it.
     let recorded_inapplicable =

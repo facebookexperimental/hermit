@@ -36,7 +36,12 @@ host_image_interpreter_refusals, and checked against BASELINE: unless its final 
 is a FAIL with a run, it fails its bucket (a PASS there is PASS -> HOST-INAPPLICABLE). A
 recorded cell measured nothing about Hermit, so a run that counts one is INCOMPLETE: it
 does not pass even when every bucket does, as a validation run that holds one is not
-complete either.
+complete either. A cell Hermit refused before every run for the same decided x86-64-v3
+host fact is recorded the same way with no baseline at all: the harness accepts its row
+only against the producer's checked claim, each one is printed as HOST-INAPPLICABLE and
+counted in cpu_profile_host_facts, and it makes the run INCOMPLETE too. The summary also
+counts the replay cells that ran against the ones a host fact skipped, so the coverage a
+refusing host lost is a number and not an inference.
 
 A bucket passes only when the harness exits 0 and its summary.json reports an import of
 exactly the bucket's plan cells, with no ERROR and no FAIL beyond the excused diagnostic
@@ -58,7 +63,15 @@ import argparse, collections, json, os, subprocess, sys
 import xml.etree.ElementTree as ET
 
 COUNTS = ("cells", "passed", "failed", "errors", "diagnostic_failures", "host_inapplicable",
-          "host_image_interpreter_refusals")
+          "host_image_interpreter_refusals", "cpu_profile_host_facts", "replay_cells_ran",
+          "replay_cells_skipped_cpu_profile_host_fact")
+# The recorded kinds a bucket's summary can list, each with its count and its own words:
+# (count, cells, what recorded it). One switch, so no kind is counted and not printed,
+# or printed and not counted.
+RECORDED = (("host_image_interpreter_refusals", "host_image_interpreter_refusal_cells",
+             "host-image interpreter refusal"),
+            ("cpu_profile_host_facts", "cpu_profile_host_fact_cells",
+             "CPU-profile host fact"))
 IMPORTED = ("missing_cells", "dropped_retries")
 # DIAGNOSTIC_MANIFEST_BUCKETS in ci/manifest-plan/src/validation_dag.rs; a test pins the copy.
 DIAGNOSTIC_BUCKETS = ("compat",)
@@ -103,8 +116,11 @@ def no_verdict(rc, summary, planned):
     imported = summary["imported"] if isinstance(summary["imported"], dict) else {}
     counts = {key: summary.get(key) for key in COUNTS}
     counts["missing_cells"] = imported.get("missing_cells")
-    # Older harnesses write no host_image_interpreter_refusals; none of their cells is one.
-    counts.pop("host_image_interpreter_refusals", None)
+    # Older harnesses write neither recorded count nor the replay pair; none of
+    # their cells is recorded, and their replay coverage is not invented here.
+    for key in ("host_image_interpreter_refusals", "cpu_profile_host_facts", "replay_cells_ran",
+                "replay_cells_skipped_cpu_profile_host_fact"):
+        counts.pop(key, None)
     absent = [key for key, value in counts.items() if type(value) is not int]
     if absent:
         return (f"test-harness exited 0 but its summary.json has no integer {', '.join(absent)}; "
@@ -173,7 +189,7 @@ def main():
     env.pop("DAGRUN_TEST_COUNTS_PATH", None)
     totals = collections.Counter()
     failed = []
-    listed = 0  # the recorded refusals the buckets' summaries list
+    listed = {count: 0 for count, _, _ in RECORDED}  # the recorded cells the summaries list, by kind
     for (lane, category), (planned, diagnostic) in sorted(buckets.items()):
         if diagnostic and category not in DIAGNOSTIC_BUCKETS:
             failed.append(f"{lane}/{category}")
@@ -204,12 +220,13 @@ def main():
             totals[key] += counted.get(key) if type(counted.get(key)) is int else 0
         for key in IMPORTED:
             totals[key] += imported.get(key) if type(imported.get(key)) is int else 0
-        for cell in counted.get("host_image_interpreter_refusal_cells") or []:
-            if isinstance(cell, dict) and cell.get("recorded") is True:
-                listed += 1
-                print(f"verdict: HOST-INAPPLICABLE {lane}/{category} {junit_name(cell)}: recorded as a "
-                      f"host-image interpreter refusal, not a pass: {first_line(cell.get('reason'))}",
-                      file=sys.stderr)
+        for count, cells, what in RECORDED:
+            for cell in counted.get(cells) or []:
+                if isinstance(cell, dict) and cell.get("recorded") is True:
+                    listed[count] += 1
+                    print(f"verdict: HOST-INAPPLICABLE {lane}/{category} {junit_name(cell)}: recorded as "
+                          f"a {what}, not a pass: {first_line(cell.get('reason'))}",
+                          file=sys.stderr)
         excused = {junit_name(cell): cell for cell in counted.get("diagnostic_failure_cells") or []}
         for name, cell in sorted(excused.items()):
             print(f"verdict: DIAGNOSTIC {lane}/{category} {name}: a diagnostic cell's product failure "
@@ -231,12 +248,15 @@ def main():
             print(f"verdict:   no failing cell in junit.xml; the end of {d}/harness.log:", file=sys.stderr)
             for line in tail:
                 print(f"verdict:   | {line}", file=sys.stderr)
-    # Fail closed on either record of one: the count or a listed cell.
-    incomplete = max(listed, totals["host_image_interpreter_refusals"])
+    # Fail closed on either record of one, of either kind: the count or a listed cell.
+    by_kind = {count: max(listed[count], totals[count]) for count, _, _ in RECORDED}
+    incomplete = sum(by_kind.values())
     if incomplete:
-        print(f"verdict: INCOMPLETE: {incomplete} cell(s) recorded HOST-INAPPLICABLE as host-image "
-              "interpreter refusals, which measured nothing about Hermit, so this run is not a pass "
-              "whatever its buckets say (a validation run that holds one is not complete either)",
+        named = " and ".join(f"{by_kind[count]} as {what}s" for count, _, what in RECORDED
+                             if by_kind[count])
+        print(f"verdict: INCOMPLETE: {incomplete} cell(s) recorded HOST-INAPPLICABLE, {named}, "
+              "which measured nothing about Hermit, so this run is not a pass whatever its buckets "
+              "say (a validation run that holds one is not complete either)",
               file=sys.stderr)
     print(json.dumps({"buckets": len(buckets), "failed_buckets": failed, "incomplete": incomplete > 0,
                       **{k: totals[k] for k in COUNTS + IMPORTED}}))

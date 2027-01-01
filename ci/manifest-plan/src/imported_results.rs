@@ -45,16 +45,21 @@
 //!   same cell does not count.
 //! - A producer's host-inapplicable claim counts only if this machine lacks a
 //!   capability the cell requires, and the row carries this machine's reason.
-//! - The one HOST-INAPPLICABLE row a producer writes is a host-image
-//!   interpreter refusal it recorded under
-//!   `--record-host-image-interpreter-refusals`, as a cell's only row. It
-//!   counts only if this run was given that option too, and only with the
-//!   producer's `summary.json` claim for the cell, whose typed evidence must
-//!   be a refusal this run would record (`check_interpreter_refusal_claim`);
-//!   the cell is then this run's own such row, rebuilt from that evidence.
-//!   Without the option it is one `import-host-image-interpreter-refusal`
-//!   ERROR, never a HOST-INAPPLICABLE and never a pass. This run's own PASS
-//!   baseline check applies to it as to a refusal it recorded itself.
+//! - A producer writes a HOST-INAPPLICABLE row only for a history it
+//!   recorded, as a cell's only row, and the kind decides what licenses it.
+//!   A host-image interpreter refusal counts only if this run was given
+//!   `--record-host-image-interpreter-refusals` too; a CPU-profile host
+//!   fact needs no option and no baseline, because a decided host fact is
+//!   the refusing host's. Either counts only with the producer's
+//!   `summary.json` claim for the cell, whose typed evidence must be a
+//!   record this run would make (`check_interpreter_refusal_claim`,
+//!   `check_cpu_profile_host_fact_claim`); the cell is then this run's own
+//!   such row, rebuilt from that evidence. An interpreter row without the
+//!   option is one `import-host-image-interpreter-refusal` ERROR, and a
+//!   claim either check refuses is one `import-history` ERROR, never a
+//!   HOST-INAPPLICABLE and never a pass. This run's own PASS baseline check
+//!   applies to an interpreter refusal as to one it recorded itself, and
+//!   `HERMIT_E2E_REQUIRE_HOST_CAPS=1` fails a CPU-profile skip here too.
 //!
 //! An imported row is rebound to this run before publication: its `run_id`
 //! (and the run id its CPU observations are bound to) becomes this run's, and
@@ -73,14 +78,18 @@ use serde::Deserialize;
 
 use crate::runner::CELL_RESULT_SCHEMA;
 use crate::runner::CellResult;
+use crate::runner::CpuProfileHostFactEvidence;
 use crate::runner::InterpreterRefusalEvidence;
 use crate::runner::RunContext;
 use crate::runner::SelectedCell;
 use crate::runner::cell_timeouts;
+use crate::runner::check_cpu_profile_host_fact_claim;
 use crate::runner::check_interpreter_refusal_claim;
+use crate::runner::cpu_profile_host_fact_row;
 use crate::runner::host_image_interpreter_refusal_row;
 use crate::runner::host_inapplicable_result;
 use crate::runner::infrastructure_error_result;
+use crate::runner::is_cpu_profile_host_fact;
 use crate::runner::is_host_image_interpreter_refusal;
 use crate::runner::outcome_after_retries;
 use crate::runner::proc_level_mismatch;
@@ -121,6 +130,9 @@ pub struct ImportedCell {
     /// The checked evidence of a host-image interpreter refusal the producer
     /// recorded and this run accepted; `rows` is then that one row.
     pub refusal: Option<InterpreterRefusalEvidence>,
+    /// The checked evidence of a CPU-profile host fact the producer
+    /// recorded and this run accepted; `rows` is then that one row.
+    pub cpu_fact: Option<CpuProfileHostFactEvidence>,
 }
 
 /// The import of one `run`: one entry per selected cell, in selection order.
@@ -143,6 +155,20 @@ struct Summary {
     evidence_complete_executions: Vec<SummaryExecution>,
     #[serde(default)]
     host_image_interpreter_refusal_cells: Vec<RefusalClaim>,
+    #[serde(default)]
+    cpu_profile_host_fact_cells: Vec<CpuFactClaim>,
+}
+
+/// One entry of a producer's `cpu_profile_host_fact_cells`: a cell Hermit
+/// refused before every run for the same decided host fact, always
+/// recorded, with the typed evidence it decided from.
+#[derive(Deserialize)]
+struct CpuFactClaim {
+    test: String,
+    mode: String,
+    backend: Option<String>,
+    recorded: bool,
+    evidence: CpuProfileHostFactEvidence,
 }
 
 /// One entry of a producer's `host_image_interpreter_refusal_cells`: a cell
@@ -303,8 +329,8 @@ fn stale_reason(context: &RunContext, cell: &SelectedCell, row: &CellResult) -> 
 
 /// Why `rows`, in file order, are not a history a producer writes, if they
 /// are not. The executed path's own rule decides (`outcome_after_retries`),
-/// and a producer writes no HOST-INAPPLICABLE row except a recorded
-/// host-image interpreter refusal as a cell's only row, which `load` takes
+/// and a producer writes no HOST-INAPPLICABLE row except a recorded row
+/// of either kind as a cell's only row, which `load` takes
 /// before this, so here any is refused. `no_rows` names, by
 /// attempt, the cause the producer recorded for each execution that wrote no
 /// row; it only words the refusal and never decides it.
@@ -353,6 +379,7 @@ pub fn load(
     let mut inapplicable = BTreeMap::<Key, String>::new();
     let mut evidence_complete = BTreeSet::<(Key, String)>::new();
     let mut refusal_claims = BTreeMap::<Key, Vec<InterpreterRefusalEvidence>>::new();
+    let mut cpu_fact_claims = BTreeMap::<Key, Vec<CpuProfileHostFactEvidence>>::new();
     let mut no_rows = BTreeMap::<Key, BTreeMap<u64, String>>::new();
     for (lane, category) in &buckets {
         let dir = bucket_dir(root, lane, category);
@@ -448,6 +475,21 @@ pub fn load(
                         refusal_claims.entry(id).or_default().push(claim.evidence);
                     }
                 }
+                for claim in summary.cpu_profile_host_fact_cells {
+                    if !claim.recorded {
+                        continue;
+                    }
+                    let id = key(
+                        lane,
+                        category,
+                        &claim.test,
+                        &claim.mode,
+                        claim.backend.as_deref(),
+                    );
+                    if wanted.contains(&id) {
+                        cpu_fact_claims.entry(id).or_default().push(claim.evidence);
+                    }
+                }
                 evidence_complete.extend(summary.evidence_complete_executions.into_iter().map(
                     |execution| {
                         let id = key(
@@ -476,7 +518,9 @@ pub fn load(
             let found = rows.remove(&id);
             let claimed = inapplicable.remove(&id);
             let claims = refusal_claims.remove(&id).unwrap_or_default();
+            let cpu_claims = cpu_fact_claims.remove(&id).unwrap_or_default();
             let mut refusal = None;
+            let mut cpu_fact = None;
             let rows = match (found, claimed) {
                 (Some(_), Some(_)) => vec![error_row(
                     context,
@@ -556,6 +600,42 @@ pub fn load(
                         }
                     }
                 }
+                (Some(found), None)
+                    if found.len() == 1 && is_cpu_profile_host_fact(&found[0]) =>
+                {
+                    // A producer's recorded CPU-profile host fact. No option
+                    // licenses it, so the checked claim is the whole gate.
+                    let row = &found[0];
+                    if let Some(reason) = stale_reason(context, cell, row) {
+                        vec![error_row(context, cell, "import-stale", reason)]
+                    } else {
+                        let checked = match cpu_claims.as_slice() {
+                            [claim] => check_cpu_profile_host_fact_claim(cell, claim)
+                                .map(|()| claim.clone()),
+                            [] => Err("its summary.json has no recorded claim for it".into()),
+                            _ => Err(format!(
+                                "its summary.json has {} recorded claims for it",
+                                cpu_claims.len()
+                            )),
+                        };
+                        match checked {
+                            Ok(evidence) => {
+                                source_run_ids.insert(row.run_id.clone());
+                                let rebuilt = cpu_profile_host_fact_row(context, cell, &evidence);
+                                cpu_fact = Some(evidence);
+                                vec![rebuilt]
+                            }
+                            Err(error) => vec![error_row(
+                                context,
+                                cell,
+                                "import-history",
+                                format!(
+                                    "{IMPORT_RESULTS_ENV}'s producer recorded this cell as a CPU-profile host fact this run does not accept: {error}"
+                                ),
+                            )],
+                        }
+                    }
+                }
                 (Some(mut found), None) => {
                     if let Some(reason) = found.iter().find_map(|row| stale_reason(context, cell, row)) {
                         vec![error_row(context, cell, "import-stale", reason)]
@@ -613,7 +693,11 @@ pub fn load(
                     }
                 }
             };
-            ImportedCell { rows, refusal }
+            ImportedCell {
+                rows,
+                refusal,
+                cpu_fact,
+            }
         })
         .collect();
     Ok(ImportedRun {

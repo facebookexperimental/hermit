@@ -34,8 +34,11 @@ use hermit_manifest_plan::imported_results;
 use hermit_manifest_plan::imported_results::IMPORT_RESULTS_ENV;
 use hermit_manifest_plan::parity;
 use hermit_manifest_plan::parity::ParityCellId;
+use hermit_manifest_plan::runner::CPU_PROFILE_HOST_FACT;
+use hermit_manifest_plan::runner::CPU_PROFILE_HOST_FACT_ROWS_FILE;
 use hermit_manifest_plan::runner::CellId;
 use hermit_manifest_plan::runner::CellResult;
+use hermit_manifest_plan::runner::CpuProfileHostFactEvidence;
 use hermit_manifest_plan::runner::FailureClass;
 use hermit_manifest_plan::runner::INTERPRETER_REFUSAL_ROWS_FILE;
 use hermit_manifest_plan::runner::InterpreterRefusalEvidence;
@@ -45,6 +48,7 @@ use hermit_manifest_plan::runner::ManifestSet;
 use hermit_manifest_plan::runner::PassBaseline;
 use hermit_manifest_plan::runner::Population;
 use hermit_manifest_plan::runner::RECORD_INTERPRETER_REFUSALS_ARG;
+use hermit_manifest_plan::runner::RECORDED_CPU_PROFILE_HOST_FACT_SKIP_PREFIX;
 use hermit_manifest_plan::runner::RECORDED_HOST_INAPPLICABLE_SKIP_PREFIX;
 use hermit_manifest_plan::runner::RELAXED_LEVEL_ARGS;
 use hermit_manifest_plan::runner::RunContext;
@@ -61,6 +65,8 @@ use hermit_manifest_plan::runner::cell_expected_guest_exit;
 use hermit_manifest_plan::runner::cell_result_after_retries;
 use hermit_manifest_plan::runner::cell_result_and_attempts_after_retries;
 use hermit_manifest_plan::runner::checked_add_cpu_usage;
+use hermit_manifest_plan::runner::cpu_profile_host_fact_evidence;
+use hermit_manifest_plan::runner::cpu_profile_host_fact_row;
 use hermit_manifest_plan::runner::diagnostic_failure_reason;
 use hermit_manifest_plan::runner::host_image_interpreter_refusal_row;
 use hermit_manifest_plan::runner::host_inapplicable_result;
@@ -68,9 +74,11 @@ use hermit_manifest_plan::runner::host_input_change_only;
 use hermit_manifest_plan::runner::host_strictness;
 use hermit_manifest_plan::runner::interpreter_refusal_evidence;
 use hermit_manifest_plan::runner::is_diagnostic_cell;
+#[cfg(test)]
 use hermit_manifest_plan::runner::is_host_image_interpreter_refusal;
 use hermit_manifest_plan::runner::prepare_result_path;
 use hermit_manifest_plan::runner::ptrace_cell_capability;
+use hermit_manifest_plan::runner::recorded_host_inapplicable_kind;
 use hermit_manifest_plan::runner::refused_on_an_inexact_branch_counter;
 use hermit_manifest_plan::runner::requires_capability;
 use hermit_manifest_plan::runner::row_records_cell_relaxations;
@@ -209,6 +217,16 @@ const PUBLIC_EXECUTION_ENVIRONMENT: &str =
                                          ptrace) retries inside it once
   E2E_KEEP_VERIFY_LOGS=1                 Retain verify logs (one golden log after a match)
   E2E_CAPTURE_CUSTOM_RUNS=1             Opt in to canonical single-run custom captures (changes invocation)
+  HERMIT_E2E_REQUIRE_HOST_CAPS=<0|1>     1: this host must qualify, so a cell
+                                         recorded HOST-INAPPLICABLE as a
+                                         CPU-profile host fact fails the run by
+                                         name instead of reading as coverage
+                                         nobody got (ci/buck-e2e/cell.sh fails
+                                         every HOST-INAPPLICABLE cell the same
+                                         way); 0 or unset: counted incomplete,
+                                         except in a direct validation node,
+                                         which claims the whole suite ran and so
+                                         refuses it by name either way
   HERMIT_TEST_CPU_TIMEOUT_MULTIPLIER=<N> Positive finite CPU-time multiplier
   HERMIT_TEST_WALL_TIMEOUT_MULTIPLIER=<N> Positive finite wall-time multiplier";
 
@@ -813,12 +831,17 @@ fn structured_test_results(histories: &[Vec<CellResult>]) -> Result<TestResults,
 }
 
 /// The schema-5 structured report dagrun reads for a run under
-/// `--record-host-image-interpreter-refusals`: every row
-/// [`structured_test_results`] writes (a diagnostic failure as one only when
-/// the run declared `--diagnostic-results`), plus one `skip` row per cell the
-/// run recorded as a host-image interpreter refusal, so the cell is counted in
-/// `executed_tests` as neither a pass nor a failure and never vanishes from
-/// the counts. Its reason starts with [`RECORDED_HOST_INAPPLICABLE_SKIP_PREFIX`],
+/// `--record-host-image-interpreter-refusals`, the only run that declares
+/// it. A CPU-profile host fact beside one is a skip row here too, though
+/// the direct node still fails by name; on its own it never moves a node
+/// to this schema (the counts writer in `run`). The report holds every row
+/// [`structured_test_results`] writes (a diagnostic failure
+/// as one only when the run declared `--diagnostic-results`), plus one
+/// `skip` row per cell the run recorded HOST-INAPPLICABLE, of either kind,
+/// so the cell is counted in `executed_tests` as neither a pass nor a
+/// failure and never vanishes from the counts. Its reason starts with the
+/// prefix its kind names ([`RECORDED_HOST_INAPPLICABLE_SKIP_PREFIX`] or
+/// [`RECORDED_CPU_PROFILE_HOST_FACT_SKIP_PREFIX`]),
 /// by which validate tells it from any other skip; every attempt it ran
 /// (`refused`, by cell index; an imported record has none here) is a skipped
 /// attempt. A cell withheld before dispatch, or cancelled, has no row, as in
@@ -840,11 +863,13 @@ fn skipped_test_results(
             result.backend.as_deref().unwrap_or("native"),
             result.mode
         );
-        if is_host_image_interpreter_refusal(result) {
-            let reason = format!(
-                "{RECORDED_HOST_INAPPLICABLE_SKIP_PREFIX}{}",
-                result.reason_for_display().trim()
-            );
+        if let Some(kind) = recorded_host_inapplicable_kind(result) {
+            let prefix = if kind == CPU_PROFILE_HOST_FACT {
+                RECORDED_CPU_PROFILE_HOST_FACT_SKIP_PREFIX
+            } else {
+                RECORDED_HOST_INAPPLICABLE_SKIP_PREFIX
+            };
+            let reason = format!("{prefix}{}", result.reason_for_display().trim());
             let ran = refused.get(&index).map_or(1, Vec::len).max(1);
             let attempts = (1..=ran)
                 .map(|attempt| {
@@ -3792,9 +3817,7 @@ fn attempt_retry_cause(
     // and on ptrace alike: a ptrace host with CPUID faulting presents the
     // same v2 CPU. A replay cell records through `hermit record start`,
     // which takes no image, and a custom cell writes no verify report.
-    if matches!(cell.id.mode.as_str(), "verify" | "chaos")
-        && matches!(cell.id.backend.as_deref(), Some("kvm" | "ptrace"))
-        && cell.image.is_none()
+    if hermit_manifest_plan::runner::loader_v2_eligible(cell)
         && hermit_manifest_plan::runner::loader_v2_rejected(result)
     {
         return Some(RetryCause::LoaderV2);
@@ -3834,6 +3857,30 @@ fn attempt_retry_cause(
 /// [`attempt_retry_cause`].
 fn attempt_earns_retry(retries: Retries, cell: &SelectedCell, result: &CellResult) -> bool {
     attempt_retry_cause(retries, cell, result).is_some()
+}
+
+/// The CPU-profile host fact this run may record for `cell`'s history, if it
+/// may. A verify or chaos cell whose retry cause is [`RetryCause::LoaderV2`]
+/// has a cure the host fact doesn't: auto chose v3 from the host C library,
+/// and the v2 rootfs is where that cell runs. Where no v2 attempt ran --
+/// this run was given no rootfs, so the attempt loop launched none -- the
+/// cell keeps its ERROR rather than reading as a skip, because nothing here
+/// shows the cell couldn't run. The cause is classified with retries on,
+/// whatever this run chose, so `--no-retry` can't turn the same cell into a
+/// skip either. The LoaderV2 cause alone decides it: a history whose v2
+/// attempt did run holds that attempt beside the rejection, so its last row
+/// is the retry's own result and the evidence refuses it anyway.
+fn cpu_fact_to_record(
+    cell: &SelectedCell,
+    history: &[CellResult],
+) -> Option<CpuProfileHostFactEvidence> {
+    if history
+        .iter()
+        .any(|row| attempt_retry_cause(Retries::Framework, cell, row) == Some(RetryCause::LoaderV2))
+    {
+        return None;
+    }
+    cpu_profile_host_fact_evidence(cell, history)
 }
 
 /// The attempt cap for a history ending in its last row: the skid budget
@@ -4072,6 +4119,11 @@ fn run_cells(manifests: &ManifestSet, args: &Args) -> Result<Vec<SelectedCell>, 
 }
 
 fn run(root: &Path, manifests: &ManifestSet, args: &Args) -> ExitCode {
+    // A direct validation node is the run that reports its test counts to
+    // dagrun; Buck's verdict.py drops the variable, so its imported buckets
+    // are not one. Read it once, so the schema the counts keep and the
+    // CPU-profile refusal below decide from the same fact.
+    let dagrun_counts_path = std::env::var_os("DAGRUN_TEST_COUNTS_PATH").map(PathBuf::from);
     let mut cells = run_cells(manifests, args).unwrap_or_else(|e| fail(e));
     if !args.selection.exclude_backends.is_empty() {
         let unfiltered = manifests
@@ -4093,7 +4145,7 @@ fn run(root: &Path, manifests: &ManifestSet, args: &Args) -> ExitCode {
     if let Err(error) = require_declared_diagnostics(
         &cells,
         args.diagnostic_results,
-        std::env::var_os("DAGRUN_TEST_COUNTS_PATH").is_some(),
+        dagrun_counts_path.is_some(),
     ) {
         fail(error);
     }
@@ -4237,18 +4289,23 @@ fn run(root: &Path, manifests: &ManifestSet, args: &Args) -> ExitCode {
     });
     let mut indexed_results = Vec::new();
     let mut attempt_results = vec![Vec::new(); cells.len()];
-    // The histories a recorded host-image interpreter refusal replaced in
-    // `attempt_results`, by cell index: their rows are what ran (they are in
-    // INTERPRETER_REFUSAL_ROWS_FILE), so the post-passes below read them.
-    let mut interpreter_refused_histories = BTreeMap::new();
-    // Under --record-host-image-interpreter-refusals, the attempt rows held
-    // back from results.jsonl, by cell index, while every attempt of the cell
-    // so far is an interpreter refusal.
+    // The histories a recorded row replaced in `attempt_results`, of either
+    // kind, by cell index: their rows are what ran (they are in that kind's
+    // sidecar), so the post-passes below read them.
+    let mut recorded_histories = BTreeMap::new();
+    // The attempt rows held back from results.jsonl, by cell index, while
+    // every attempt of the cell so far is one recorded kind or the other. A
+    // history cannot be both: an interpreter refusal is FAIL rows and a
+    // CPU-profile host fact is ERROR rows.
     let mut held_refusals: BTreeMap<usize, Vec<CellResult>> = BTreeMap::new();
-    let refusal_rows_path = results_path
-        .parent()
-        .map(|dir| dir.join(INTERPRETER_REFUSAL_ROWS_FILE))
-        .unwrap_or_else(|| PathBuf::from(INTERPRETER_REFUSAL_ROWS_FILE));
+    let sidecar = |name: &str| {
+        results_path
+            .parent()
+            .map(|dir| dir.join(name))
+            .unwrap_or_else(|| PathBuf::from(name))
+    };
+    let refusal_rows_path = sidecar(INTERPRETER_REFUSAL_ROWS_FILE);
+    let cpu_fact_rows_path = sidecar(CPU_PROFILE_HOST_FACT_ROWS_FILE);
     // Every cell whose finished history is an interpreter refusal, recorded
     // (true) or kept as its FAIL, with its evidence, by cell index.
     let mut refusal_cells: BTreeMap<usize, (bool, InterpreterRefusalEvidence)> = BTreeMap::new();
@@ -4264,6 +4321,23 @@ fn run(root: &Path, manifests: &ManifestSet, args: &Args) -> ExitCode {
                 .collect::<BTreeMap<_, _>>()
         })
         .unwrap_or_default();
+    // Every cell whose finished history is a CPU-profile host fact, with its
+    // evidence, by cell index. Unlike an interpreter refusal it needs no
+    // baseline, so every one here was recorded.
+    let mut cpu_fact_cells: BTreeMap<usize, CpuProfileHostFactEvidence> = BTreeMap::new();
+    let imported_cpu_facts = imported
+        .as_ref()
+        .map(|imported| {
+            imported
+                .cells
+                .iter()
+                .enumerate()
+                .filter_map(|(index, cell)| Some((index, cell.cpu_fact.clone()?)))
+                .collect::<BTreeMap<_, _>>()
+        })
+        .unwrap_or_default();
+    let host_must_qualify = require_host_caps(std::env::var(REQUIRE_HOST_CAPS_ENV).ok().as_deref())
+        .unwrap_or_else(|error| fail(error));
     let mut failed = false;
     // Sum the producer-owned CPU measurement from EVERY executed observation,
     // including a failed row that is retried. This is specifically cell CPU;
@@ -4375,21 +4449,36 @@ fn run(root: &Path, manifests: &ManifestSet, args: &Args) -> ExitCode {
             // bucket is killed before its JUnit/summary epilogue. The worker
             // waits for this acknowledgement before starting a retry.
             //
-            // Under --record-host-image-interpreter-refusals, an attempt whose
-            // every run, like every earlier attempt's, is an interpreter
-            // refusal goes to INTERPRETER_REFUSAL_ROWS_FILE instead: if the
-            // cell ends that way, results.jsonl gets its one HOST-INAPPLICABLE
-            // row and no attempt row a reader could count as a measurement. An
-            // attempt that ends that streak publishes the held rows first, in
-            // order. A run that dies holding one leaves the cell without a row
-            // in results.jsonl, which fails the run, and the row in that file.
-            let refused_so_far = refusal_baseline.is_some() && imported.is_none() && {
-                let mut so_far = attempt_results[index].clone();
-                so_far.push(result.clone());
-                interpreter_refusal_evidence(&cells[index], &so_far).is_some()
-            };
-            let publication = if refused_so_far {
-                append_result(&refusal_rows_path, &result)
+            // An attempt whose every run, like every earlier attempt's, is a
+            // recorded kind goes to that kind's sidecar instead: an
+            // interpreter refusal under
+            // --record-host-image-interpreter-refusals, or a CPU-profile
+            // host fact, which needs no baseline. If the cell ends that way,
+            // results.jsonl gets its one HOST-INAPPLICABLE row and no attempt
+            // row a reader could count as a measurement. An attempt that ends
+            // that streak publishes the held rows first, in order, so one bad
+            // attempt keeps the whole history. A run that dies holding one
+            // leaves the cell without a row in results.jsonl, which fails the
+            // run, and the row in that file.
+            let held_sidecar = imported
+                .is_none()
+                .then(|| {
+                    let mut so_far = attempt_results[index].clone();
+                    so_far.push(result.clone());
+                    if refusal_baseline.is_some()
+                        && interpreter_refusal_evidence(&cells[index], &so_far).is_some()
+                    {
+                        Some(&refusal_rows_path)
+                    } else if cpu_fact_to_record(&cells[index], &so_far).is_some() {
+                        Some(&cpu_fact_rows_path)
+                    } else {
+                        None
+                    }
+                })
+                .flatten();
+            let refused_so_far = held_sidecar.is_some();
+            let publication = if let Some(sidecar) = held_sidecar {
+                append_result(sidecar, &result)
             } else {
                 held_refusals
                     .remove(&index)
@@ -4534,19 +4623,61 @@ fn run(root: &Path, manifests: &ManifestSet, args: &Args) -> ExitCode {
                 if let Some(evidence) =
                     interpreter_refusal_evidence(&cells[index], &attempt_results[index])
                 {
-                    let recorded = refusal_baseline.is_some() && imported.is_none();
-                    if recorded {
-                        let mut row =
+                    let mut recorded = false;
+                    if refusal_baseline.is_some() && imported.is_none() {
+                        let row =
                             host_image_interpreter_refusal_row(&context, &cells[index], &evidence);
+                        // Only a published row records the cell. A row the disk
+                        // refused leaves the history and its held attempts as
+                        // they are, so the attempts are published below and the
+                        // cell keeps the result it measured.
                         if let Err(error) = append_result(&results_path, &row) {
-                            row.outcome = "ERROR".into();
-                            row.result = None;
-                            row.failure_class = Some(FailureClass::UnderstoodInfrastructureFailure);
-                            row.error_kind = Some("result-publication".into());
-                            row.reason = Some(format!(
-                                "completed cell result could not be published: {error}"
-                            ));
+                            println!(
+                                "ERROR {} ({}/{}) completed cell result could not be published: {error}",
+                                row.test,
+                                row.mode,
+                                row.backend.as_deref().unwrap_or("native"),
+                            );
+                        } else {
+                            println!(
+                                "{} {} ({}/{}) {}",
+                                row.outcome,
+                                row.test,
+                                row.mode,
+                                row.backend.as_deref().unwrap_or("native"),
+                                row.reason_for_display()
+                            );
+                            held_refusals.remove(&index);
+                            let ran = std::mem::replace(&mut attempt_results[index], vec![row]);
+                            recorded_histories.insert(index, ran);
+                            recorded = true;
                         }
+                    }
+                    refusal_cells.insert(index, (recorded, evidence));
+                } else if let Some(evidence) = imported_refusals.get(&index) {
+                    refusal_cells.insert(index, (true, evidence.clone()));
+                } else if let Some(evidence) = imported
+                    .is_none()
+                    .then(|| cpu_fact_to_record(&cells[index], &attempt_results[index]))
+                    .flatten()
+                {
+                    // The same decided host fact refused every run before it
+                    // started, and no v2 cure went unrun (`cpu_fact_to_record`), so the
+                    // history becomes its one HOST-INAPPLICABLE row. No
+                    // baseline is asked for: the fact is the host's, and a
+                    // run that required v3 never reaches here.
+                    let row = cpu_profile_host_fact_row(&context, &cells[index], &evidence);
+                    // As above: neither map learns of a row that wasn't
+                    // published, so summary.json can't claim a skip
+                    // results.jsonl doesn't hold.
+                    if let Err(error) = append_result(&results_path, &row) {
+                        println!(
+                            "ERROR {} ({}/{}) completed cell result could not be published: {error}",
+                            row.test,
+                            row.mode,
+                            row.backend.as_deref().unwrap_or("native"),
+                        );
+                    } else {
                         println!(
                             "{} {} ({}/{}) {}",
                             row.outcome,
@@ -4557,11 +4688,11 @@ fn run(root: &Path, manifests: &ManifestSet, args: &Args) -> ExitCode {
                         );
                         held_refusals.remove(&index);
                         let ran = std::mem::replace(&mut attempt_results[index], vec![row]);
-                        interpreter_refused_histories.insert(index, ran);
+                        recorded_histories.insert(index, ran);
+                        cpu_fact_cells.insert(index, evidence);
                     }
-                    refusal_cells.insert(index, (recorded, evidence));
-                } else if let Some(evidence) = imported_refusals.get(&index) {
-                    refusal_cells.insert(index, (true, evidence.clone()));
+                } else if let Some(evidence) = imported_cpu_facts.get(&index) {
+                    cpu_fact_cells.insert(index, evidence.clone());
                 }
                 let result = match cell_result_after_retries(&attempt_results[index]) {
                     Ok(result) => result.clone(),
@@ -4643,6 +4774,20 @@ fn run(root: &Path, manifests: &ManifestSet, args: &Args) -> ExitCode {
                 }));
                 run_failures.push(reason);
             }
+        }
+    }
+    // A host that must qualify gets no CPU-profile skip, and neither does a
+    // direct validation node: each recorded host fact fails the run by name
+    // (`qualified_host_refusal`).
+    for (index, evidence) in &cpu_fact_cells {
+        if let Some(reason) = qualified_host_refusal(
+            host_must_qualify,
+            dagrun_counts_path.is_some(),
+            &cells[*index],
+            evidence,
+        ) {
+            eprintln!("test-harness: {reason}");
+            run_failures.push(reason);
         }
     }
     let returned = indexed_results
@@ -4880,30 +5025,59 @@ fn run(root: &Path, manifests: &ManifestSet, args: &Args) -> ExitCode {
             );
         }
     }
+    // Replay cells that ran, against the ones this host's CPU-profile fact
+    // skipped: record start is where a refusing host loses coverage first,
+    // and the pair says how much of it this run actually got. Only a PASS or
+    // a FAIL ran; an ERROR measured nothing wherever it ended, and a
+    // withheld replay cell is in `host_inapplicable`, so neither is here.
+    let replay_ran = results
+        .iter()
+        .filter(|result| {
+            result.mode == "replay" && matches!(result.outcome.as_str(), "PASS" | "FAIL")
+        })
+        .count();
+    let replay_skipped = cpu_fact_cells
+        .keys()
+        .filter(|index| cells[**index].id.mode == "replay")
+        .count();
+    if expected > 0 {
+        println!(
+            "test-harness: CPU-PROFILE-HOST-FACT count {} (recorded HOST-INAPPLICABLE: not run, \
+             not a pass, no coverage; no baseline is asked for); replay cells {} ran, \
+             {replay_skipped} skipped as a CPU-profile host fact",
+            cpu_fact_cells.len(),
+            replay_ran
+        );
+    }
     let cell_cpu_usage_usec = (cpu_measurements > 0)
         .then_some(cell_cpu_usage_usec)
         .flatten();
-    if let Some(path) = std::env::var_os("DAGRUN_TEST_COUNTS_PATH") {
-        let path = PathBuf::from(path);
+    if let Some(path) = &dagrun_counts_path {
+        // The declared schema, and no other: only a node that asked to record
+        // interpreter refusals declared schema 5. A CPU-profile host fact
+        // never moves a direct node to it, because its declaration would
+        // reject the counts as a bare mismatch; the refusal by name above is
+        // what such a node reports, and its counts keep the schema it
+        // declared (2, or 4 with `--diagnostic-results`).
         let written = if refusal_baseline.is_some() {
             skipped_test_results(
                 &attempt_results,
-                &interpreter_refused_histories,
+                &recorded_histories,
                 args.diagnostic_results,
             )
             .and_then(|report| {
                 report
-                    .write_skipped_typed(&path)
+                    .write_skipped_typed(path)
                     .map_err(|error| error.to_string())
             })
         } else if args.diagnostic_results {
             structured_test_results(&attempt_results).and_then(|report| {
                 report
-                    .write_diagnostic_typed(&path)
+                    .write_diagnostic_typed(path)
                     .map_err(|error| error.to_string())
             })
         } else {
-            terminal_test_results(&attempt_results).and_then(|report| report.write_current(&path))
+            terminal_test_results(&attempt_results).and_then(|report| report.write_current(path))
         };
         if let Err(error) = written {
             eprintln!("test-harness: {error}");
@@ -4977,12 +5151,13 @@ fn run(root: &Path, manifests: &ManifestSet, args: &Args) -> ExitCode {
         "cell_cpu_usage_usec": cell_cpu_usage_usec,
         // The cells withheld before dispatch, which wrote no row. Import mode
         // reads this list as the producer's claim for a cell without rows
-        // (`imported_results`), so a recorded host-image interpreter
-        // refusal, which has its row in results.jsonl, is listed only below.
+        // (`imported_results`), so a recorded row of either kind, which has
+        // its row in results.jsonl, is listed only below.
         "host_inapplicable_cells": results
             .iter()
             .filter(|result| {
-                result.outcome == "HOST-INAPPLICABLE" && !is_host_image_interpreter_refusal(result)
+                result.outcome == "HOST-INAPPLICABLE"
+                    && recorded_host_inapplicable_kind(result).is_none()
             })
             .map(|result| serde_json::json!({
                 "test": result.test,
@@ -5015,6 +5190,26 @@ fn run(root: &Path, manifests: &ManifestSet, args: &Args) -> ExitCode {
             .as_ref()
             .map(|baseline| baseline.path.display().to_string()),
         "host_image_interpreter_refusal_baseline_refusals": baseline_refusals,
+        // Cells Hermit refused before every run for the same decided
+        // x86-64-v3 host fact, recorded HOST-INAPPLICABLE with no baseline
+        // (each also counted in `host_inapplicable`; an import checks one
+        // against `evidence`, and ingest.py gives such a cell on RE its run
+        // on another machine).
+        "cpu_profile_host_facts": cpu_fact_cells.len(),
+        "cpu_profile_host_fact_cells": cpu_fact_cells
+            .iter()
+            .map(|(index, evidence)| serde_json::json!({
+                "test": cells[*index].id.test,
+                "mode": cells[*index].id.mode,
+                "backend": cells[*index].id.backend,
+                "recorded": true,
+                "reason": hermit_manifest_plan::runner::cpu_profile_host_fact_reason(evidence),
+                "evidence": evidence,
+            }))
+            .collect::<Vec<_>>(),
+        // Replay coverage this run got, against what the host fact skipped.
+        "replay_cells_ran": replay_ran,
+        "replay_cells_skipped_cpu_profile_host_fact": replay_skipped,
     });
     if let (Some(import_root), Some(imported)) = (&import_root, &imported) {
         summary["imported"] = serde_json::json!({
@@ -5044,9 +5239,9 @@ fn run(root: &Path, manifests: &ManifestSet, args: &Args) -> ExitCode {
     };
     // Every determinism output above is final. The parity post-pass only
     // reads it, and nothing it does reaches `exit`. The post-passes read what
-    // ran: a history a recorded host-image interpreter refusal replaced goes
-    // back to its attempts' rows, the ones INTERPRETER_REFUSAL_ROWS_FILE holds.
-    for (index, ran) in interpreter_refused_histories {
+    // ran: a history a recorded row replaced goes back to its attempts'
+    // rows, the ones that kind's sidecar holds.
+    for (index, ran) in recorded_histories {
         attempt_results[index] = ran;
     }
     report_parity(
@@ -5148,6 +5343,60 @@ fn report_cpu_profiles(
         }
     }
     print_best_effort(std::io::stdout(), &totals.summary(&image));
+}
+
+/// The variable that says this host must have the capability
+/// (ci/buck-e2e/cell.sh, which fails every HOST-INAPPLICABLE cell under it).
+const REQUIRE_HOST_CAPS_ENV: &str = "HERMIT_E2E_REQUIRE_HOST_CAPS";
+
+/// Whether this host must qualify, from [`REQUIRE_HOST_CAPS_ENV`]'s value:
+/// `1` requires it, `0` or unset does not, and anything else is refused by
+/// name rather than read as either.
+fn require_host_caps(value: Option<&str>) -> Result<bool, String> {
+    match value {
+        None | Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(other) => Err(format!(
+            "{REQUIRE_HOST_CAPS_ENV} must be 0 or 1, not {other:?}"
+        )),
+    }
+}
+
+/// Why a CPU-profile host fact fails a run that gets no such skip, if it
+/// does: a host that must qualify (`HERMIT_E2E_REQUIRE_HOST_CAPS=1`, as
+/// ci/buck-e2e/cell.sh already fails a cell), or a direct validation node,
+/// which claims the whole suite ran. The first arm reaches only a Buck
+/// cell: defs.bzl sets the variable on a local cell under
+/// `require_host_caps`, while no DAG node sets it and the pinned validation
+/// command doesn't forward it, so a direct node is refused by the second
+/// arm and never the first. The row stays the cell's record, as a
+/// baseline refusal leaves an interpreter row; the run fails by name,
+/// naming the cell and then the reason itself, which quotes Hermit's
+/// refusal and the model of the CPU that refused it. A direct node keeps
+/// the counts schema it declared, so this message is the whole of what it reports: never a
+/// schema its declaration would reject as a bare mismatch.
+fn qualified_host_refusal(
+    required: bool,
+    direct_node: bool,
+    cell: &SelectedCell,
+    evidence: &CpuProfileHostFactEvidence,
+) -> Option<String> {
+    let claim = if required {
+        format!("a host that must qualify ({REQUIRE_HOST_CAPS_ENV}=1)")
+    } else if direct_node {
+        "a direct validation node, which claims the whole suite ran \
+         (DAGRUN_TEST_COUNTS_PATH is set)"
+            .to_owned()
+    } else {
+        return None;
+    };
+    Some(format!(
+        "HOST-INAPPLICABLE ({CPU_PROFILE_HOST_FACT}) {} ({}/{}) on {claim}: {}",
+        cell.id.test,
+        cell.id.mode,
+        cell.id.backend.as_deref().unwrap_or("native"),
+        hermit_manifest_plan::runner::cpu_profile_host_fact_reason(evidence)
+    ))
 }
 
 /// The refusal of a run in which every selected cell was host-inapplicable:
@@ -13742,8 +13991,16 @@ sys.exit(1 if failed else 0)
     /// before the guest starts, recording the x86-64-v2 profile. In a cell
     /// whose name starts with `refused` the run then fails as an x86-64-v3
     /// loader refusing that CPU does: glibc's line on stderr, exit 127; and
-    /// `log-diff` reports `first_run_rejected` (refused.json) and exits 1.
-    /// Every other cell's runs match (matched.json).
+    /// `log-diff` reports `first_run_rejected` (refused.json) and exits 1. A
+    /// cell naming `xinuse` or `calibration` is refused before its run
+    /// starts instead, with XINUSE in the form a refusing host produces it
+    /// after its first boot decision (the decided-cached marker, admission's
+    /// host suffix, then run's C-library tail): no `--verify-run` record,
+    /// the policy-refusal class line and that refusal on stderr, exit 122, and `log-diff` stamps
+    /// `not_run` (not-run.json), as the paired program leaves it. A xinuse
+    /// cell also naming `second` executes its first run and refuses only the
+    /// second, which leaves that same report beside run 1's record. Every
+    /// other cell's runs match (matched.json).
     const REFUSAL_FAKE_HERMIT: &str = r#"#!/usr/bin/python3
 import json,os,pathlib,sys
 root=pathlib.Path(__file__).parent
@@ -13756,7 +14013,14 @@ if a and a[0]=='verify-inputs':
 if '--help' in a:
  print('--verify-strict');sys.exit(0)
 stage=os.environ.get('HERMIT_DATA_DIR','')
-if 'run' in a and '--verify-run' in a:
+def cell(p):
+ # The cell's own directory, as '/loader-refused' matches: the fixture path
+ # above it carries the test's name, which may itself say xinuse.
+ return next((x for x in str(p).split('/') if x.startswith('loader-')),'')
+if '--verify-run' in a and 'log-diff' not in a:
+ for name,reason in (('xinuse','XINUSE is not stable across a host FPU reload: XSTATE_BV 0x2e5 against 0x2e7, first difference at save-area byte 512 (case XrstorInit of component 1, peer DirtyPkruDiffers, MXCSR 0x3f80) (decided-cached: boot 8f3a1c2e-0000-4000-8000-000000000001) (host CPU GenuineIntel family 0x6 model 0x8f stepping 0x8, microcode 0x2b000620 on cpu0); auto chose x86-64-v3 because the C library at /lib64/libc.so.6 declares that it needs x86-64-v3 or above; pass --cpu-profile=x86-64-v2 if the guest really runs at x86-64-v2'),('calibration','the interrupt-counter calibration on CPU 0 did not finish in 100 spins: 0 clean spins saw 0 local-timer interrupts (need 190)')):
+  if name in cell(stage) and not ('second' in cell(stage) and not (pathlib.Path(a[a.index('--verify-run')+1]).parent/'run1').exists()):
+   sys.stderr.write('HERMIT_POLICY_REFUSAL class=policy-refusal\nError: --cpu-profile x86-64-v3 refused: '+reason+'\n     > Hermit refused the run: a fail-closed policy stopped it before completion. This is not a hermit failure; the refusal reason is above.\n');sys.exit(122)
  d=pathlib.Path(a[a.index('--verify-run')+1]);d.mkdir();(d/'verify-run.json').write_text('{}\n')
  m=pathlib.Path(stage)/str(os.getpid());m.mkdir(parents=True)
  (m/'manifest.json').write_text(json.dumps({'cpu_profile':{'profile':'x86-64-v2','reason':'qualification-refused'}}))
@@ -13770,8 +14034,9 @@ if '--verify-log-dir' in a:
  (logdir/'run1_log_fixture.log').write_text('INFO detcore: shared\nINFO detcore: complete\n')
 report=pathlib.Path(a[a.index('--verify-json')+1])
 refused='/loader-refused' in str(report)
-report.write_bytes((root/('refused.json' if refused else 'matched.json')).read_bytes())
-sys.exit(1 if refused else 0)
+not_run='xinuse' in cell(report) or 'calibration' in cell(report)
+report.write_bytes((root/('not-run.json' if not_run else 'refused.json' if refused else 'matched.json')).read_bytes())
+sys.exit(1 if refused or not_run else 0)
 "#;
 
     /// The variable naming the PASS baseline an interpreter-refusal child
@@ -13914,16 +14179,38 @@ sys.exit(1 if refused else 0)
         file
     }
 
-    /// Run test `test`'s child harness over the fixture `dir` with `env`.
+    /// Run test `test`'s child harness over the fixture `dir` with `env`, as a
+    /// direct validation node: it reports its test counts to dagrun.
     fn refusal_child_run(
         test: &str,
         dir: std::path::PathBuf,
         env: &[(&str, std::ffi::OsString)],
     ) -> RefusalRun {
+        refusal_child_run_where(test, dir, env, true)
+    }
+
+    /// The same run off a direct node, as Buck's verdict.py leaves it: no
+    /// DAGRUN_TEST_COUNTS_PATH, so a CPU-profile host fact is counted
+    /// incomplete instead of refused by name.
+    fn refusal_child_run_off_a_direct_node(
+        test: &str,
+        dir: std::path::PathBuf,
+        env: &[(&str, std::ffi::OsString)],
+    ) -> RefusalRun {
+        refusal_child_run_where(test, dir, env, false)
+    }
+
+    fn refusal_child_run_where(
+        test: &str,
+        dir: std::path::PathBuf,
+        env: &[(&str, std::ffi::OsString)],
+        direct: bool,
+    ) -> RefusalRun {
         use std::process::Command;
 
         let hermit = dir.join("fake-hermit");
-        let result = Command::new("timeout")
+        let mut command = Command::new("timeout");
+        command
             .args(["--kill-after=2s", "60s"])
             .arg(std::env::current_exe().unwrap())
             .args(["--exact", test, "--nocapture"])
@@ -13937,7 +14224,6 @@ sys.exit(1 if refused else 0)
             .env("E2E_MACHINE_SHORTNAME", "interpreter-refusal-control")
             .env("E2E_KERNEL_VERSION", "interpreter-refusal-control")
             .env("E2E_KEEP_VERIFY_LOGS", "1")
-            .env("DAGRUN_TEST_COUNTS_PATH", dir.join("counts.json"))
             // The strict level on any host: a verify cell at the relaxed
             // level runs with --no-virtualize-cpuid, which presents no
             // profile, so no refusal could be classified there.
@@ -13945,9 +14231,11 @@ sys.exit(1 if refused else 0)
                 hermit_manifest_plan::host_capability::ASSUME_PRESENT_ENV,
                 "cpuid-faulting",
             )
-            .envs(env.iter().map(|(key, value)| (*key, value)))
-            .output()
-            .unwrap();
+            .envs(env.iter().map(|(key, value)| (*key, value)));
+        if direct {
+            command.env("DAGRUN_TEST_COUNTS_PATH", dir.join("counts.json"));
+        }
+        let result = command.output().unwrap();
         RefusalRun {
             code: result.status.code(),
             stdout: String::from_utf8_lossy(&result.stdout).into_owned(),
@@ -13981,20 +14269,27 @@ sys.exit(1 if refused else 0)
             "liteinst": "Not selected by this control",
             "in-guest-trap": "Not selected by this control"
         }});
+        let enabled = json!({"ci": true, "backends_enabled": ["ptrace"],
+            "backends_disabled": {"kvm": "Not selected", "dbt": "Not selected", "sabre": "Not selected", "liteinst": "Not selected", "in-guest-trap": "Not selected"}});
         let tests = cells
             .iter()
             .map(|name| {
+                // A name starting `replay-` selects that cell's replay mode
+                // instead of its verify mode, so one fixture can count the
+                // replay coverage a host fact skipped.
+                let replay = name.starts_with("replay-");
                 json!({
                     "id": format!("loader/{name}"),
                     "description": format!("Host-image interpreter refusal control {name}"),
                     "lane": "portable", "occasional": false, "direct": ["/bin/true"],
                     "observation": {"status": true, "stdout": true, "stderr": true},
                     "modes": {
-                        "verify": {"ci": true, "backends_enabled": ["ptrace"],
-                            "backends_disabled": {"kvm": "Not selected", "dbt": "Not selected", "sabre": "Not selected", "liteinst": "Not selected", "in-guest-trap": "Not selected"}},
+                        "verify": if replay { disabled.clone() } else { enabled.clone() },
                         "naked": {"ci": false, "backends_enabled": [],
                             "backends_disabled": {"native": "Not selected by this CI control"}},
-                        "chaos": disabled, "replay": disabled, "custom": disabled
+                        "chaos": disabled,
+                        "replay": if replay { enabled.clone() } else { disabled.clone() },
+                        "custom": disabled
                     }
                 })
             })
@@ -14033,7 +14328,10 @@ sys.exit(1 if refused else 0)
             "first_divergent_record": null, "first_divergent_syscall": null,
             "first_divergent_left_message": null, "first_divergent_right_message": null
         });
+        let mut not_run = VerificationReport::no_result();
+        not_run.no_result_reason = Some(NoResultReason::NotRun);
         for (name, report) in [
+            ("not-run.json", serde_json::to_vec(&not_run).unwrap()),
             ("refused.json", serde_json::to_vec(&refused).unwrap()),
             ("matched.json", serde_json::to_vec(&matched).unwrap()),
         ] {
@@ -14520,6 +14818,522 @@ sys.exit(1 if refused else 0)
                 .all(|row| row["result"] == "skip"),
             "{counts:#}"
         );
+    }
+
+    /// A clean XINUSE replay cell off a direct node, with no opt-in and no
+    /// baseline anywhere: Hermit refused both attempts before they started,
+    /// so results.jsonl holds its one HOST-INAPPLICABLE row of kind
+    /// cpu-profile-host-fact, the attempts' ERROR rows are in
+    /// cpu-profile-host-facts.jsonl, and summary.json counts the replay cell
+    /// that ran against the one the host fact skipped. A calibration refusal
+    /// beside it stays red, rows and all, and a host that must qualify
+    /// refuses the same skip by name.
+    #[test]
+    fn a_xinuse_replay_cell_is_recorded_without_a_baseline_and_calibration_stays_red() {
+        use serde_json::json;
+
+        const TEST: &str =
+            "tests::a_xinuse_replay_cell_is_recorded_without_a_baseline_and_calibration_stays_red";
+        interpreter_refusal_child();
+        let run = refusal_child_run_off_a_direct_node(
+            TEST,
+            refusal_fixture(TEST, &["replay-xinuse", "replay-passing"]),
+            &[("HERMIT_E2E_FAIL_FAST", "0".into())],
+        );
+        assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+        let recorded = run
+            .rows()
+            .into_iter()
+            .find(|row| row.test == "loader/replay-xinuse")
+            .unwrap();
+        assert_eq!(recorded.outcome, "HOST-INAPPLICABLE");
+        assert_eq!(
+            recorded.error_kind.as_deref(),
+            Some(hermit_manifest_plan::runner::CPU_PROFILE_HOST_FACT)
+        );
+        assert!(recorded.attempts.is_empty(), "{recorded:#?}");
+        let reason = recorded.reason.as_deref().unwrap();
+        assert!(
+            reason.starts_with("NOT RUN, NOT a pass, no coverage: "),
+            "{reason}"
+        );
+        assert!(reason.contains("XINUSE is not stable"), "{reason}");
+        assert!(reason.contains("(decided-cached: boot "), "{reason}");
+        assert!(
+            reason.contains("auto chose x86-64-v3 because the C library at /lib64/libc.so.6"),
+            "{reason}"
+        );
+        let held = fs::read_to_string(
+            run.dir
+                .join(hermit_manifest_plan::runner::CPU_PROFILE_HOST_FACT_ROWS_FILE),
+        )
+        .unwrap();
+        let held = held
+            .lines()
+            .map(|line| serde_json::from_str::<CellResult>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            held.iter()
+                .map(|row| (row.attempt, row.outcome.as_str()))
+                .collect::<Vec<_>>(),
+            [(1, "ERROR"), (2, "ERROR")],
+            "the universal retry ran, and both attempts are in the sidecar only"
+        );
+        let summary = run.json("summary.json");
+        for (key, want) in [
+            ("cells", 2),
+            ("passed", 1),
+            ("errors", 0),
+            ("host_inapplicable", 1),
+            ("cpu_profile_host_facts", 1),
+            ("replay_cells_ran", 1),
+            ("replay_cells_skipped_cpu_profile_host_fact", 1),
+        ] {
+            assert_eq!(summary[key], json!(want), "{key}: {summary:#}");
+        }
+        assert_eq!(summary["host_inapplicable_cells"], json!([]), "{summary:#}");
+        let cells = summary["cpu_profile_host_fact_cells"].as_array().unwrap();
+        assert_eq!(cells.len(), 1, "{summary:#}");
+        assert_eq!(cells[0]["evidence"]["fact"], "xinuse-unstable");
+        assert_eq!(cells[0]["evidence"]["attempts"], json!(2));
+        // The model is this host's, whatever it is, and the row names it.
+        let model = cells[0]["evidence"]["host_cpu"].as_str().unwrap();
+        assert!(!model.is_empty(), "{summary:#}");
+        assert!(reason.contains(&format!("host CPU {model}")), "{reason}");
+        assert!(
+            !run.dir.join("counts.json").exists(),
+            "no counts off a direct node"
+        );
+        assert!(
+            run.stdout.contains(
+                "test-harness: CPU-PROFILE-HOST-FACT count 1 (recorded HOST-INAPPLICABLE: not \
+                 run, not a pass, no coverage; no baseline is asked for); replay cells 1 ran, \
+                 1 skipped as a CPU-profile host fact\n"
+            ),
+            "{}",
+            run.stdout
+        );
+        drop(run);
+
+        // Calibration is load-dependent, so the shared predicate never calls
+        // it a host fact: the cell keeps both ERROR rows and fails the run.
+        let red = refusal_child_run(
+            TEST,
+            refusal_fixture(&format!("{TEST}-calibration"), &["calibration", "passing"]),
+            &[("HERMIT_E2E_FAIL_FAST", "0".into())],
+        );
+        assert_eq!(red.code, Some(1), "{}\n{}", red.stdout, red.stderr);
+        assert_eq!(
+            red.rows()
+                .iter()
+                .filter(|row| row.test == "loader/calibration")
+                .map(|row| row.outcome.as_str())
+                .collect::<Vec<_>>(),
+            ["ERROR", "ERROR"]
+        );
+        assert_eq!(red.json("summary.json")["cpu_profile_host_facts"], json!(0));
+        drop(red);
+
+        // A host that must qualify gets no skip: the row stays the record and
+        // the run fails by name, in its exit status and its Tpx verdict alike.
+        let qualified = refusal_child_run_off_a_direct_node(
+            TEST,
+            refusal_fixture(&format!("{TEST}-qualified"), &["replay-xinuse", "passing"]),
+            &[
+                ("HERMIT_E2E_FAIL_FAST", "0".into()),
+                (super::REQUIRE_HOST_CAPS_ENV, "1".into()),
+            ],
+        );
+        assert_eq!(
+            qualified.code,
+            Some(1),
+            "{}\n{}",
+            qualified.stdout,
+            qualified.stderr
+        );
+        let records = read_tpx(&qualified.dir.join("tpx.jsonl"));
+        let verdict = records
+            .iter()
+            .find(|(test, _, _)| test == super::TPX_RUN_VERDICT_TEST)
+            .unwrap();
+        let failures = verdict.2["run_failures"].as_array().unwrap();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            failures[0].as_str().unwrap().contains(
+                "HOST-INAPPLICABLE (cpu-profile-host-fact) loader/replay-xinuse (replay/ptrace) \
+                 on a host that must qualify (HERMIT_E2E_REQUIRE_HOST_CAPS=1)"
+            ),
+            "{failures:?}"
+        );
+        assert!(
+            qualified
+                .rows()
+                .iter()
+                .any(|row| row.outcome == "HOST-INAPPLICABLE")
+        );
+    }
+
+    /// A verify cell the same refusal ended keeps its ERROR. Its retry cause
+    /// is LoaderV2, because auto chose v3 from the host C library and the v2
+    /// rootfs is where that cell runs; this run was given no rootfs, so no v2
+    /// attempt ran, and nothing here shows the cell couldn't run. It gets the
+    /// one attempt the loop gives a loader rejection without a rootfs, in
+    /// results.jsonl, with no sidecar and no claim.
+    #[test]
+    fn a_verify_cell_whose_v2_retry_never_ran_keeps_its_error() {
+        use serde_json::json;
+
+        const TEST: &str = "tests::a_verify_cell_whose_v2_retry_never_ran_keeps_its_error";
+        interpreter_refusal_child();
+        let run = refusal_child_run_off_a_direct_node(
+            TEST,
+            refusal_fixture(TEST, &["xinuse", "passing"]),
+            &[("HERMIT_E2E_FAIL_FAST", "0".into())],
+        );
+        assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
+        let rows = run
+            .rows()
+            .into_iter()
+            .filter(|row| row.test == "loader/xinuse")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.attempt, row.outcome.as_str(), row.mode.as_str()))
+                .collect::<Vec<_>>(),
+            [(1, "ERROR", "verify")],
+            "{rows:#?}"
+        );
+        assert!(
+            run.stdout.contains(
+                "[V2-RETRY NOT RUN: attempt 1 was refused over the host C library's x86-64 level"
+            ),
+            "{}",
+            run.stdout
+        );
+        let summary = run.json("summary.json");
+        assert_eq!(summary["cpu_profile_host_facts"], json!(0), "{summary:#}");
+        assert_eq!(summary["host_inapplicable"], json!(0), "{summary:#}");
+        assert!(
+            !run.dir
+                .join(hermit_manifest_plan::runner::CPU_PROFILE_HOST_FACT_ROWS_FILE)
+                .exists(),
+            "no sidecar for a cell that kept its ERROR"
+        );
+    }
+
+    /// Run 1 executes and run 2 is refused. The pair script stamps the same
+    /// not_run report it stamps a refusal before run 1, so the report alone
+    /// would record a skip for an attempt that measured Hermit; run 1's
+    /// verify-run.json is what keeps the ERROR, attempts and all.
+    #[test]
+    fn an_attempt_whose_first_run_executed_keeps_its_error() {
+        use serde_json::json;
+
+        const TEST: &str = "tests::an_attempt_whose_first_run_executed_keeps_its_error";
+        interpreter_refusal_child();
+        let run = refusal_child_run_off_a_direct_node(
+            TEST,
+            refusal_fixture(TEST, &["replay-xinuse-second", "passing"]),
+            &[("HERMIT_E2E_FAIL_FAST", "0".into())],
+        );
+        assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
+        let rows = run
+            .rows()
+            .into_iter()
+            .filter(|row| row.test == "loader/replay-xinuse-second")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.attempt, row.outcome.as_str()))
+                .collect::<Vec<_>>(),
+            [(1, "ERROR"), (2, "ERROR")],
+            "{rows:#?}"
+        );
+        for row in &rows {
+            assert!(
+                std::path::Path::new(&row.artifact_dir)
+                    .join("verify-runs/1/run1/verify-run.json")
+                    .exists(),
+                "run 1 really executed: {row:#?}"
+            );
+        }
+        let summary = run.json("summary.json");
+        assert_eq!(summary["cpu_profile_host_facts"], json!(0), "{summary:#}");
+        assert_eq!(summary["host_inapplicable"], json!(0), "{summary:#}");
+        assert!(
+            !run.dir
+                .join(hermit_manifest_plan::runner::CPU_PROFILE_HOST_FACT_ROWS_FILE)
+                .exists(),
+            "no sidecar for an attempt that ran"
+        );
+    }
+
+    /// A final row the disk refuses records nothing. results.jsonl is a
+    /// symlink to /dev/full here -- a directory would fail the preparation
+    /// before any cell ran -- so the held attempts reach their sidecar and the
+    /// HOST-INAPPLICABLE row reaches nothing: neither map learns of it,
+    /// summary.json claims no skip, and the cell keeps its ERROR, with its
+    /// held attempts named among the run's failures.
+    #[test]
+    fn a_failed_final_row_append_records_no_skip() {
+        use serde_json::json;
+
+        const TEST: &str = "tests::a_failed_final_row_append_records_no_skip";
+        interpreter_refusal_child();
+        let dir = refusal_fixture(TEST, &["replay-xinuse"]);
+        std::os::unix::fs::symlink("/dev/full", dir.join("results.jsonl")).unwrap();
+        let run =
+            refusal_child_run_off_a_direct_node(TEST, dir, &[("HERMIT_E2E_FAIL_FAST", "0".into())]);
+        assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
+        assert!(
+            run.stdout.contains(
+                "ERROR loader/replay-xinuse (replay/ptrace) completed cell result could not be published:"
+            ),
+            "{}",
+            run.stdout
+        );
+        let summary = run.json("summary.json");
+        for (key, want) in [
+            ("cells", 1),
+            ("errors", 1),
+            ("host_inapplicable", 0),
+            ("cpu_profile_host_facts", 0),
+            ("replay_cells_ran", 0),
+            ("replay_cells_skipped_cpu_profile_host_fact", 0),
+        ] {
+            assert_eq!(summary[key], json!(want), "{key}: {summary:#}");
+        }
+        assert_eq!(
+            summary["cpu_profile_host_fact_cells"],
+            json!([]),
+            "{summary:#}"
+        );
+        let held = fs::read_to_string(
+            run.dir
+                .join(hermit_manifest_plan::runner::CPU_PROFILE_HOST_FACT_ROWS_FILE),
+        )
+        .unwrap();
+        assert_eq!(held.lines().count(), 2, "the attempts stay held: {held}");
+        let records = read_tpx(&run.dir.join("tpx.jsonl"));
+        let verdict = records
+            .iter()
+            .find(|(test, _, _)| test == super::TPX_RUN_VERDICT_TEST)
+            .unwrap();
+        let failures = verdict.2["run_failures"].as_array().unwrap();
+        assert!(
+            failures.iter().all(|failure| failure.as_str().is_some_and(
+                |failure| failure.contains("a held attempt row could not be published")
+            )),
+            "{failures:?}"
+        );
+        assert_eq!(failures.len(), 2, "{failures:?}");
+    }
+
+    /// The planted refusing host, on a direct validation node. Direct
+    /// validation keeps its schemas, because a validate run claims the whole
+    /// suite ran: the counts stay the schema 2 this node declared, with no
+    /// row for a cell that executed nothing, and the run fails instead with
+    /// the qualified-host refusal for each refused cell. The message is
+    /// checked exactly, since it's the whole of what such a node reports: a
+    /// bare schema mismatch would name no cell, no refusal and no CPU.
+    #[test]
+    fn a_direct_node_on_a_refusing_host_keeps_its_schema_and_refuses_by_name() {
+        use serde_json::json;
+
+        const TEST: &str =
+            "tests::a_direct_node_on_a_refusing_host_keeps_its_schema_and_refuses_by_name";
+        const XINUSE: &str = "XINUSE is not stable across a host FPU reload: XSTATE_BV 0x2e5 \
+                              against 0x2e7, first difference at save-area byte 512 (case \
+                              XrstorInit of component 1, peer DirtyPkruDiffers, MXCSR 0x3f80) \
+                              (decided-cached: boot 8f3a1c2e-0000-4000-8000-000000000001) \
+                              (host CPU GenuineIntel family 0x6 model 0x8f stepping 0x8, \
+                              microcode 0x2b000620 on cpu0); auto chose x86-64-v3 because the \
+                              C library at /lib64/libc.so.6 declares that it needs x86-64-v3 \
+                              or above; pass --cpu-profile=x86-64-v2 if the guest really runs \
+                              at x86-64-v2";
+        interpreter_refusal_child();
+        let run = refusal_child_run(
+            TEST,
+            refusal_fixture(TEST, &["replay-xinuse", "replay-xinuse-b", "passing"]),
+            &[("HERMIT_E2E_FAIL_FAST", "0".into())],
+        );
+        assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
+        let summary = run.json("summary.json");
+        assert_eq!(summary["cpu_profile_host_facts"], json!(2), "{summary:#}");
+        // The artifact directories and this host's CPU model are the parts of
+        // the message the host chooses; everything else is spelled out here.
+        let claim = |test: &str| {
+            summary["cpu_profile_host_fact_cells"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|cell| cell["test"] == test)
+                .unwrap_or_else(|| panic!("no claim for {test}: {summary:#}"))["evidence"]
+                .clone()
+        };
+        let dirs = |test: &str| {
+            summary["cpu_profile_host_fact_cells"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|cell| cell["test"] == test)
+                .unwrap_or_else(|| panic!("no claim for {test}: {summary:#}"))["evidence"]
+                ["artifact_dirs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|dir| dir.as_str().unwrap())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let refusal = |test: &str, mode: &str| {
+            format!(
+                "HOST-INAPPLICABLE (cpu-profile-host-fact) {test} ({mode}/ptrace) on a direct \
+                 validation node, which claims the whole suite ran (DAGRUN_TEST_COUNTS_PATH is \
+                 set): NOT RUN, NOT a pass, no coverage: this host does not qualify for the \
+                 x86-64-v3 CPU profile Hermit chose, and Hermit refused every run before it \
+                 started: \"{XINUSE}\" (attempt 1; host CPU {}); the decided host fact is \
+                 xinuse-unstable, the same in every run, and 2 attempt(s) ran Hermit this way, \
+                 so nothing about Hermit was measured; the attempts' logs are in {}",
+                claim(test)["host_cpu"].as_str().unwrap(),
+                dirs(test)
+            )
+        };
+        let records = read_tpx(&run.dir.join("tpx.jsonl"));
+        let verdict = records
+            .iter()
+            .find(|(test, _, _)| test == super::TPX_RUN_VERDICT_TEST)
+            .unwrap();
+        let mut failures = verdict.2["run_failures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|failure| failure.as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        failures.sort();
+        let mut want = vec![
+            refusal("loader/replay-xinuse", "replay"),
+            refusal("loader/replay-xinuse-b", "replay"),
+        ];
+        want.sort();
+        assert_eq!(failures, want);
+        for failure in &want {
+            assert!(
+                run.stderr.contains(&format!("test-harness: {failure}\n")),
+                "{failure}\n{}",
+                run.stderr
+            );
+        }
+        // The rows stay the cells' record, and the counts keep the declared
+        // schema: the passing cell is their one row.
+        assert_eq!(
+            run.rows()
+                .iter()
+                .filter(|row| row.outcome == "HOST-INAPPLICABLE")
+                .count(),
+            2
+        );
+        let counts = run.json("counts.json");
+        assert_eq!(counts["schema"], json!(2), "{counts:#}");
+        assert_eq!(counts["executed_tests"], json!(1), "{counts:#}");
+        assert!(
+            counts["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("loader/passing "))),
+            "{counts:#}"
+        );
+    }
+
+    /// Import mode accepts a producer's CPU-profile host fact with no opt-in,
+    /// against its checked claim alone; no claim, or a claim quoting a
+    /// calibration refusal, is an ERROR, never a HOST-INAPPLICABLE.
+    #[test]
+    fn an_imported_cpu_profile_host_fact_needs_only_its_checked_claim() {
+        use serde_json::json;
+
+        const TEST: &str = "tests::an_imported_cpu_profile_host_fact_needs_only_its_checked_claim";
+        interpreter_refusal_child();
+        let producer = refusal_child_run_off_a_direct_node(
+            TEST,
+            refusal_fixture(TEST, &["replay-xinuse", "passing"]),
+            &[("HERMIT_E2E_FAIL_FAST", "0".into())],
+        );
+        assert_eq!(
+            producer.code,
+            Some(0),
+            "{}\n{}",
+            producer.stdout,
+            producer.stderr
+        );
+        let mut summary = producer.json("summary.json");
+        let passing = producer
+            .rows()
+            .into_iter()
+            .find(|row| row.test == "loader/passing")
+            .unwrap();
+        summary["evidence_complete_executions"] = json!([{"test": "loader/passing",
+            "mode": "verify", "backend": "ptrace", "run_id": passing.run_id}]);
+        let rows = fs::read(producer.dir.join("results.jsonl")).unwrap();
+        let claims = summary["cpu_profile_host_fact_cells"].clone();
+        let import = |label: &str, claims: &serde_json::Value| {
+            let dir = refusal_fixture(&format!("{TEST}-{label}"), &["replay-xinuse", "passing"]);
+            let bucket = hermit_manifest_plan::imported_results::bucket_dir(
+                &dir.join("import"),
+                "portable",
+                "loader",
+            );
+            fs::create_dir_all(&bucket).unwrap();
+            fs::write(bucket.join("results.jsonl"), &rows).unwrap();
+            let mut summary = summary.clone();
+            summary["cpu_profile_host_fact_cells"] = claims.clone();
+            fs::write(bucket.join("summary.json"), summary.to_string()).unwrap();
+            refusal_child_run_off_a_direct_node(
+                TEST,
+                dir.clone(),
+                &[
+                    ("HERMIT_E2E_FAIL_FAST", "0".into()),
+                    (
+                        hermit_manifest_plan::imported_results::IMPORT_RESULTS_ENV,
+                        dir.join("import").into_os_string(),
+                    ),
+                ],
+            )
+        };
+        let accepted = import("accepted", &claims);
+        assert_eq!(
+            accepted.code,
+            Some(0),
+            "{}\n{}",
+            accepted.stdout,
+            accepted.stderr
+        );
+        let summary = accepted.json("summary.json");
+        assert_eq!(summary["cpu_profile_host_facts"], json!(1), "{summary:#}");
+        assert_eq!(
+            summary["replay_cells_skipped_cpu_profile_host_fact"],
+            json!(1),
+            "{summary:#}"
+        );
+        drop(accepted);
+        let mut calibration = claims.clone();
+        calibration[0]["evidence"]["quoted"] =
+            json!("the interrupt-counter calibration on CPU 0 did not finish in 100 spins");
+        for (label, claims) in [("no-claim", json!([])), ("calibration", calibration)] {
+            let run = import(label, &claims);
+            assert_eq!(run.code, Some(1), "{label}\n{}\n{}", run.stdout, run.stderr);
+            let row = run
+                .rows()
+                .into_iter()
+                .find(|row| row.test == "loader/replay-xinuse")
+                .unwrap();
+            assert_eq!(row.outcome, "ERROR", "{label}: {row:#?}");
+            assert_eq!(row.error_kind.as_deref(), Some("import-history"), "{label}");
+            drop(run);
+        }
     }
 
     /// Import mode accepts a producer's recorded refusal only under the

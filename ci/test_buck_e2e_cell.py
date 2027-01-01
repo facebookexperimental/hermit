@@ -87,6 +87,12 @@ INTERPRETER_REFUSAL_REASON = (
     "NOT RUN, NOT a pass, no coverage: this host's own program interpreter refused the CPU Hermit "
     "presented: \"Fatal glibc error: CPU does not support x86-64-v3\" (attempt 1); it needs "
     "x86-64-v3, above the x86-64-v2 this cell presented (qualification-refused in its run manifests)")
+CPU_PROFILE_HOST_FACT = "cpu-profile-host-fact"
+CPU_PROFILE_HOST_FACT_REASON = (
+    "NOT RUN, NOT a pass, no coverage: this host does not qualify for the x86-64-v3 CPU profile "
+    "Hermit chose, and Hermit refused every run before it started: \"XINUSE is not stable across "
+    "a host FPU reload (host CPU GenuineIntel)\" (attempt 1; host CPU GenuineIntel); the decided "
+    "host fact is xinuse-unstable")
 
 # test-harness, for `run ... --results F --junit F --tpx-json F`: records its argv and
 # the environment cell.sh gives it, then writes one PASS row, its test_done and the
@@ -248,7 +254,16 @@ if outcome == "HOST-INAPPLICABLE":
     with open(host(flag("--junit")), "w") as f:
         f.write("<testsuite/>\n")
     claim = {"test": test, "mode": mode, "backend": None if backend == "native" else backend}
-    if error_kind == "host-image-interpreter-refusal":
+    if error_kind == "cpu-profile-host-fact":
+        # No opt-in and no baseline: summary.json names it, and the attempts' ERROR rows
+        # are in cpu-profile-host-facts.jsonl.
+        summary = {"schema": 1, "host_inapplicable_cells": [], "cpu_profile_host_facts": 1,
+                   "cpu_profile_host_fact_cells": [dict(claim, reason=reason, recorded=True,
+                                                        evidence={"fact": "xinuse-unstable"})]}
+        with open(os.path.join(os.path.dirname(results), "cpu-profile-host-facts.jsonl"), "w") as f:
+            f.write(json.dumps({"test": test, "mode": mode, "backend": backend, "outcome": "ERROR",
+                                "attempt": 1, "run_id": os.environ["E2E_RUN_ID"]}) + "\n")
+    elif error_kind == "host-image-interpreter-refusal":
         summary = {"schema": 1, "host_inapplicable_cells": [], "host_image_interpreter_refusals": 1,
                    "host_image_interpreter_refusal_cells": [dict(claim, reason=reason, recorded=True,
                                                                  evidence={"needs": 3})]}
@@ -1914,6 +1929,73 @@ class CellTest(unittest.TestCase):
                 with self.subTest(ingest=route):
                     self.assertNotEqual(proc.returncode, 0, proc.stdout)
                     self.assertIn("names it a host-image interpreter refusal, but its rows are ['PASS']", proc.stderr)
+
+    def test_a_cpu_profile_host_fact_by_route_and_requirement(self) -> None:
+        # No opt-in reaches the harness and no baseline exists, yet the recorded row is
+        # a skip locally, a failure where the host must qualify (the harness's own
+        # refusal of it travels with the record), and a failure on RE that ingest.py
+        # numbers as no attempt. A row of the other kind beside this record is invalid.
+        base = {"FAKE_OUTCOME": "HOST-INAPPLICABLE",
+                "FAKE_WITHHELD_ERROR_KIND": CPU_PROFILE_HOST_FACT,
+                "FAKE_WITHHELD_ROW": "HOST-INAPPLICABLE",
+                "FAKE_WITHHELD_ROW_KIND": CPU_PROFILE_HOST_FACT,
+                "FAKE_WITHHELD_REASON": CPU_PROFILE_HOST_FACT_REASON}
+        qualified = (f"HOST-INAPPLICABLE ({CPU_PROFILE_HOST_FACT}) {TEST} ({MODE}/{BACKEND}) on a "
+                     f"host that must qualify (HERMIT_E2E_REQUIRE_HOST_CAPS=1): "
+                     + CPU_PROFILE_HOST_FACT_REASON)
+        with self.subTest("local: a skip, with its sidecar"):
+            done, result = self.run_cell(HERMIT_E2E_ROUTE="local", **base)
+            self.assertEqual(done["status"], "skipped", done)
+            details = details_json(done)
+            self.assertEqual(details["error_kind"], CPU_PROFILE_HOST_FACT)
+            self.assertEqual(details["reason"], "SKIP: " + CPU_PROFILE_HOST_FACT_REASON)
+            self.assertNotIn("--record-host-image-interpreter-refusals",
+                             self.calls_by("harness")[-1]["argv"])
+            artifacts = self.tmp / "tpx" / "artifacts"
+            held = [json.loads(line) for line in
+                    (artifacts / "cpu-profile-host-facts.jsonl").read_text().splitlines()]
+            self.assertEqual([(r["test"], r["outcome"]) for r in held], [(TEST, "ERROR")])
+            self.assertIn("cpu-profile-host-facts.jsonl", result["artifact_sha256"])
+            self.assertTrue((self.tmp / "tpx" / "annotations"
+                             / "cpu-profile-host-facts.jsonl.annotation").exists())
+            for summary in self.assert_ingest_accepts().values():
+                self.assertEqual(summary["cpu_profile_host_fact_on_re_executions"], 0)
+                self.assertEqual(summary["final_outcomes"], {"HOST-INAPPLICABLE": 1})
+        with self.subTest("a host that must qualify: refused by name"):
+            done, result = self.run_cell(
+                HERMIT_E2E_ROUTE="local", HERMIT_E2E_REQUIRE_HOST_CAPS="1",
+                FAKE_RUN_FAILURES=json.dumps([qualified]), **base)
+            self.assertEqual(done["status"], "failed", done)
+            self.assertEqual(details_json(done)["reason"],
+                             "HOST-INAPPLICABLE on a local route with "
+                             "HERMIT_E2E_REQUIRE_HOST_CAPS=1, which requires the capability "
+                             "here: " + CPU_PROFILE_HOST_FACT_REASON)
+            self.assertEqual(result["producer_completion"],
+                             {"version": 1, "status": "valid", "reason": None})
+            # Another run failure beside that one is still invalid output.
+            done, _ = self.run_cell(
+                HERMIT_E2E_ROUTE="local", HERMIT_E2E_REQUIRE_HOST_CAPS="1",
+                FAKE_RUN_FAILURES=json.dumps([qualified, "cannot write the test-count file"]),
+                **base)
+            self.assertEqual(done["status"], "failed", done)
+            self.assertIn("failed its run for more than measuring no cell: "
+                          "cannot write the test-count file", details_json(done)["reason"])
+        with self.subTest("RE: a failure, and no attempt"):
+            done, _ = self.run_cell(HERMIT_E2E_ROUTE="re", **base)
+            self.assertEqual(done["status"], "failed", done)
+            self.assertIn(f"HOST-INAPPLICABLE ({CPU_PROFILE_HOST_FACT}) recorded off a local "
+                          "route", details_json(done)["reason"])
+            fact = self.snapshot("cpu-fact-on-re")
+            self.run_cell()
+            for summary in self.assert_ingest_accepts(
+                    2, [fact, self.snapshot("passed-after-cpu-fact")]).values():
+                self.assertEqual((summary["cpu_profile_host_fact_on_re_executions"],
+                                  summary["final_outcomes"], summary["attempts"]),
+                                 (1, {"PASS": 1}, {"1": 1}))
+        with self.subTest("the other kind's row beside this record"):
+            done, _ = self.run_cell(HERMIT_E2E_ROUTE="local",
+                                    **{**base, "FAKE_WITHHELD_ROW_KIND": INTERPRETER_REFUSAL})
+            self.assertEqual(done["status"], "failed", done)
 
     # The human summary at the head of the record's details, for
     # --print-passing-details and TestX; the harness's JSON stays the last line.

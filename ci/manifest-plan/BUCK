@@ -9,7 +9,7 @@ oncall("hermit")
 # ported from upstream's public Buck build of this package (ci/manifest-plan/BUCK):
 # the same library and the bins the fbsource e2e cells use (ci/buck-e2e). Buck and
 # Tpx schedule the cells; dagrun's library is linked (fb-only/dagrun), not its
-# scheduler. The library includes thirteen files verbatim via #[path] modules
+# scheduler. The library includes fourteen files verbatim via #[path] modules
 # from sibling packages; they arrive through mapped_srcs, as upstream maps them,
 # and lib.rs selects those paths under --cfg=buck_build.
 #
@@ -56,6 +56,7 @@ rust_library(
     mapped_srcs = {
         "//hermetic_infra/hermit/detcore-model:canonical_test_epoch.rs": "detcore-model/src/canonical_test_epoch.rs",
         "//hermetic_infra/hermit/hermit-cli:canonical_verdict.rs": "mapped/hermit-cli/canonical_verdict.rs",
+        "//hermetic_infra/hermit/hermit-cli:host_fact_v3.rs": "mapped/hermit-cli/host_fact_v3.rs",
         "//hermetic_infra/hermit/hermit-cli:logdiff_report.rs": "mapped/hermit-cli/logdiff_report.rs",
         "//hermetic_infra/hermit/hermit-cli:verify_run_record.rs": "mapped/hermit-cli/verify_run_record.rs",
         "//hermetic_infra/hermit/scripts:validate_corpus.rs": "mapped/scripts/validate_corpus.rs",

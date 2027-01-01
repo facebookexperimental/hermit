@@ -40,9 +40,11 @@
 #                                  a local route FAILS instead of being skipped (for a CI
 #                                  host that must have the capability: a skip there would
 #                                  read as coverage nobody got); "0" or unset: skipped, as
-#                                  before. Any other value fails the cell. A cell recorded
-#                                  as a host-image interpreter refusal (next) is such a
-#                                  cell too: the flag fails it, with no exemption.
+#                                  before. Any other value fails the cell. A cell the
+#                                  harness recorded, of either kind (next), is such a
+#                                  cell too: the flag fails it, with no exemption, and
+#                                  the harness itself fails a CPU-profile host fact
+#                                  under it by name.
 #        HERMIT_E2E_RECORD_HOST_IMAGE_INTERPRETER_REFUSALS
 #                                  optional opt-in, local routes only: the PASS baseline,
 #                                  an earlier run's results.jsonl or a directory holding
@@ -90,7 +92,12 @@
 #         withheld cell is on a local route: skipped with the harness's reason, failed
 #         under HERMIT_E2E_REQUIRE_HOST_CAPS=1. Off a local route it is never a skip, and
 #         on RE a refusal, recorded or a FAIL, is a failure that ingest.py numbers as no
-#         attempt, so the cell runs again on another machine, like a withheld one.
+#         attempt, so the cell runs again on another machine, like a withheld one. A cell
+#         Hermit refused before every run for the same decided x86-64-v3 host fact needs no
+#         opt-in and no baseline: the harness records it HOST-INAPPLICABLE of kind
+#         cpu-profile-host-fact (its attempts' ERROR rows are the cpu-profile-host-facts.jsonl
+#         artifact), and from there the route decides it exactly as it decides a recorded
+#         interpreter refusal.
 set -u
 TEST=$1 MODE=$2 BACKEND=$3
 shift 3
@@ -1003,9 +1010,9 @@ put() { # put SRC NAME: logs over 256 KiB are zstd'd
     fi
 }
 for f in harness.stdout harness.stderr; do put "$W/$f" "$f"; done
-# host-image-interpreter-refusals.jsonl: the attempt rows of a cell the harness recorded
-# as a host-image interpreter refusal, which results.jsonl does not hold.
-for f in results.jsonl junit.xml tpx.jsonl summary.json host-image-interpreter-refusals.jsonl; do
+# The two sidecars: the attempt rows of a cell the harness recorded, of either kind,
+# which results.jsonl does not hold.
+for f in results.jsonl junit.xml tpx.jsonl summary.json host-image-interpreter-refusals.jsonl cpu-profile-host-facts.jsonl; do
     [[ -f $out/$f ]] && put "$out/$f" "$f"
 done
 # The harness owns retries, and each attempt gets its own artifact directory:
@@ -1094,7 +1101,7 @@ json.dump({
                         for n in sorted(os.listdir(art)) if n != "result.json"},
 }, open(os.path.join(art, "result.json"), "w"), indent=1, sort_keys=True)
 PY
-for f in result.json tpx.jsonl summary.json results.jsonl host-image-interpreter-refusals.jsonl harness.stderr; do
+for f in result.json tpx.jsonl summary.json results.jsonl host-image-interpreter-refusals.jsonl cpu-profile-host-facts.jsonl harness.stderr; do
     [[ -f $A/$f ]] && printf '{"type": {"generic_text_log": {}}, "description": "%s"}\n' "$f" >"$N/$f.annotation"
 done
 # HERMIT_E2E_KEEP_ARTIFACTS=1: this one cell's artifact directory outlives the scratch
@@ -1170,6 +1177,8 @@ def read_rows():
     return seen["count"], seen["outcome"], seen["error_kind"]
 
 INTERPRETER_REFUSAL = "host-image-interpreter-refusal"
+CPU_PROFILE_HOST_FACT = "cpu-profile-host-fact"
+RECORDED_KINDS = (INTERPRETER_REFUSAL, CPU_PROFILE_HOST_FACT)
 
 def host_inapplicable_run(done):
     """(the cell's own record, its details, the run's other failures) when the harness
@@ -1198,38 +1207,43 @@ def withheld_pair(done, rows):
     """The cell's own record and details when the harness withheld this one cell as
     HOST-INAPPLICABLE and failed the run only because it executed nothing; else None. A
     withheld cell runs nothing, so it writes no row. This is valid output on any route;
-    withheld_here decides what the route makes of it. A recorded host-image interpreter
-    refusal is never one: it has its row (recorded_refusal_pair)."""
+    withheld_here decides what the route makes of it. A recorded row of either kind is
+    never one: it has its row (recorded_refusal_pair)."""
     if rows != 0:
         return None
     found = host_inapplicable_run(done)
-    if found is None or found[2] or found[1].get("error_kind") == INTERPRETER_REFUSAL:
+    if found is None or found[2] or found[1].get("error_kind") in RECORDED_KINDS:
         return None
     return found[:2]
 
 def recorded_refusal_pair(done, rows, row_outcome, row_kind):
-    """The cell's own record and details when the harness, run with
-    --record-host-image-interpreter-refusals, recorded this one cell HOST-INAPPLICABLE
-    because this host's own program interpreter refused every run; else None.
+    """The cell's own record and details when the harness recorded this one cell
+    HOST-INAPPLICABLE, of either kind; else None.
 
-    results.jsonl then holds that one row, of kind host-image-interpreter-refusal (the
-    attempts' rows went to host-image-interpreter-refusals.jsonl), the cell's record is
-    a skip of that kind with a reason, and the run failed, with a nonzero exit, because
-    it measured no cell. What that becomes depends on the route, exactly as for a
-    withheld cell (withheld_here, required_here); off a local route it is a failure. A
-    run that failed for anything else besides, such as the PASS baseline refusing the
-    record (PASS -> HOST-INAPPLICABLE), is output no route skips: Invalid, naming it."""
-    if rows != 1 or row_outcome != "HOST-INAPPLICABLE" or row_kind != INTERPRETER_REFUSAL or rc == "0":
+    results.jsonl then holds that one row, of that kind (the attempts' rows went to the
+    kind's sidecar), the cell's record is a skip of the same kind with a reason, and the
+    run failed, with a nonzero exit, because it measured no cell. What that becomes
+    depends on the route, exactly as for a withheld cell (withheld_here, required_here);
+    off a local route it is a failure. A run that failed for anything else besides, such
+    as the PASS baseline refusing the record (PASS -> HOST-INAPPLICABLE), is output no
+    route skips: Invalid, naming it. The one other failure that is this record's own is
+    the harness refusing a CPU-profile host fact on a host that must qualify
+    (HERMIT_E2E_REQUIRE_HOST_CAPS=1), which required_here then fails by name here too."""
+    if rows != 1 or row_outcome != "HOST-INAPPLICABLE" or row_kind not in RECORDED_KINDS or rc == "0":
         return None
     found = host_inapplicable_run(done)
     if found is None:
         return None
     record, details, others = found
     reason = details.get("reason")
-    if details.get("error_kind") != INTERPRETER_REFUSAL or not isinstance(reason, str) or not reason:
+    if details.get("error_kind") != row_kind or not isinstance(reason, str) or not reason:
         return None
+    if row_kind == CPU_PROFILE_HOST_FACT and require_host_caps == "1":
+        others = [f for f in others if not (
+            f.startswith(f"HOST-INAPPLICABLE ({CPU_PROFILE_HOST_FACT}) ")
+            and "(HERMIT_E2E_REQUIRE_HOST_CAPS=1)" in f)]
     if others:
-        raise Invalid(f"harness rc={rc} recorded this cell HOST-INAPPLICABLE ({INTERPRETER_REFUSAL}) and "
+        raise Invalid(f"harness rc={rc} recorded this cell HOST-INAPPLICABLE ({row_kind}) and "
                       f"failed its run for more than measuring no cell: {'; '.join(others)}")
     return record, details
 
@@ -1270,8 +1284,8 @@ def amd_speclockmap_label(pair):
 
 def required_here(pair):
     """A failure for the withheld or recorded cell on a local route whose host must have
-    the capability (HERMIT_E2E_REQUIRE_HOST_CAPS=1); else None. A recorded host-image
-    interpreter refusal has no exemption: this host cannot run the cell either."""
+    the capability (HERMIT_E2E_REQUIRE_HOST_CAPS=1); else None. A recorded row of
+    either kind has no exemption: this host cannot run the cell either."""
     if route != "local" or pair is None or require_host_caps != "1":
         return None
     reason = pair[1].get("reason")
@@ -1312,7 +1326,7 @@ def verdict():
     if refused:
         # Off a local route a recorded refusal is a failure, never a skip; on RE, ingest.py
         # numbers no such execution as an attempt, so the cell runs again on another machine.
-        return failed(f"HOST-INAPPLICABLE ({INTERPRETER_REFUSAL}) recorded off a local route (route {route!r}), "
+        return failed(f"HOST-INAPPLICABLE ({refused[1]['error_kind']}) recorded off a local route (route {route!r}), "
                       f"where a refusal is a failure and never a skip; on RE the cell runs again on another "
                       f"machine: {refused[1]['reason']}")
     if pair:

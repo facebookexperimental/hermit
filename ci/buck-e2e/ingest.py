@@ -62,7 +62,12 @@ It measured that worker's CPU and image, nothing about Hermit, so it is a failur
 but not an attempt: it takes no number, its rows are not imported, and the cell runs
 again on another machine, as a withheld one does (--withheld-on-re, --withheld-retries).
 On any route, such a claim whose rows are not all FAIL, or not the one HOST-INAPPLICABLE
-row of kind host-image-interpreter-refusal, refuses the ingest.
+row of kind host-image-interpreter-refusal, refuses the ingest. An execution Hermit
+refused before every run for the same decided x86-64-v3 host fact is the same exception
+again: its summary.json names the cell in cpu_profile_host_fact_cells, always recorded
+HOST-INAPPLICABLE of kind cpu-profile-host-fact, with no baseline asked for. On RE it
+takes no number and the cell runs again on another machine; on any route, such a claim
+whose row is not that one HOST-INAPPLICABLE row refuses the ingest.
 --event-log FILE (repeatable) and --buck2 PATH: the invocations' Buck event logs and the
 buck2 that reads them. When an execution wrote no row, ingest reads its own record from
 them (`buck2 log show`): Tpx's status, details and duration for the target (every
@@ -73,8 +78,8 @@ IMPORT_DIR/<lane>/manifest_<category>/no-row-executions.jsonl, which import mode
 when it refuses the cell's history. It is diagnostics only: the refusal is the same with
 or without it, and a missing or unreadable event log only makes the cause say so.
 --withheld-on-re FILE: write the Buck target name (the harness's slug) of each cell none
-of whose executions is an attempt (each withheld it on RE, or was refused by its RE
-worker's own program interpreter, above), one per line. Import mode would judge such a
+of whose executions is an attempt (each withheld it on RE, or was refused there by its RE
+worker's own program interpreter or for a CPU-profile host fact, above), one per line. Import mode would judge such a
 cell's claim against the machine that imports it, which did not make it, so
 ci/buck-e2e/run runs these cells again locally and ingests once more.
 --withheld-retries FILE: likewise, each cell whose last execution withheld it on RE, or
@@ -298,11 +303,17 @@ def claims_host_inapplicable(cell, summary):
     return any(cell_of(h) == cell for h in (summary or {}).get("host_inapplicable_cells", []))
 
 INTERPRETER_REFUSAL = "host-image-interpreter-refusal"  # runner.rs HOST_IMAGE_INTERPRETER_REFUSAL
+CPU_PROFILE_HOST_FACT = "cpu-profile-host-fact"  # runner.rs CPU_PROFILE_HOST_FACT
 
 def claims_interpreter_refusal(cell, summary):
     """Whether the execution's summary.json names CELL as a cell whose every run its host's
     own program interpreter refused, recorded HOST-INAPPLICABLE or kept as its FAIL."""
     return any(cell_of(h) == cell for h in (summary or {}).get("host_image_interpreter_refusal_cells", []))
+
+def claims_cpu_profile_host_fact(cell, summary):
+    """Whether the execution's summary.json names CELL as a cell Hermit refused before
+    every run for the same decided x86-64-v3 host fact, recorded HOST-INAPPLICABLE."""
+    return any(cell_of(h) == cell for h in (summary or {}).get("cpu_profile_host_fact_cells", []))
 
 def run1_log_name(name, prefix):
     """The name hermit gave the first-run log that cell.sh stored as artifact NAME,
@@ -804,8 +815,12 @@ def main():
     def refused_on_re(cell, rows, summary, route):
         return bool(rows) and route == "re" and claims_interpreter_refusal(cell, summary)
 
+    def cpu_fact_on_re(cell, rows, summary, route):
+        return bool(rows) and route == "re" and claims_cpu_profile_host_fact(cell, summary)
+
     def not_an_attempt(cell, rows, summary, route):
-        return withheld_on_re(cell, rows, summary, route) or refused_on_re(cell, rows, summary, route)
+        return (withheld_on_re(cell, rows, summary, route) or refused_on_re(cell, rows, summary, route)
+                or cpu_fact_on_re(cell, rows, summary, route))
 
     def failed_attempt(cell, rows, summary, route):
         if rows:
@@ -820,6 +835,11 @@ def main():
                 sys.exit(f"ingest: the execution of {cell} that ended at {end} names it a host-image interpreter "
                          f"refusal, but its rows are {outcomes}: neither its attempts' FAIL rows nor the one "
                          f"HOST-INAPPLICABLE row of kind {INTERPRETER_REFUSAL}")
+            if claims_cpu_profile_host_fact(cell, summary) and not (
+                    outcomes == ["HOST-INAPPLICABLE"] and rows[0].get("error_kind") == CPU_PROFILE_HOST_FACT):
+                sys.exit(f"ingest: the execution of {cell} that ended at {end} names it a CPU-profile host "
+                         f"fact, but its rows are {outcomes}: not the one HOST-INAPPLICABLE row of kind "
+                         f"{CPU_PROFILE_HOST_FACT} the harness records it as")
     missing = sorted(c for c in want if not covered(c))
     extra = sorted(set(per_cell) - set(want))
     if missing or extra:
@@ -834,6 +854,7 @@ def main():
     no_row_entries = collections.defaultdict(list)  # (lane, category) -> [(cell, attempt, testx end time)]
     withheld = 0  # executions that withheld their cell on an RE worker, which take no attempt number
     refused = 0  # executions an RE worker's own program interpreter refused, which take none either
+    cpu_facts = 0  # executions an RE worker's CPU-profile host fact refused, which take none either
     rerun_locally = []  # cells none of whose executions is an attempt
     retry_locally = []  # cells whose retry after an attempt was withheld or refused on RE
     for cell, runs in per_cell.items():
@@ -872,6 +893,9 @@ def main():
                 continue
             if refused_on_re(cell, rows, summary, route):
                 refused += 1
+                continue
+            if cpu_fact_on_re(cell, rows, summary, route):
+                cpu_facts += 1
                 continue
             if not rows:
                 attempt += 1
@@ -954,6 +978,7 @@ def main():
                       "attempts": dict(attempts), "final_outcomes": dict(final),
                       "no_row_executions": len(no_row), "no_row_examples": sorted(no_row)[:20],
                       "withheld_on_re_executions": withheld, "interpreter_refused_on_re_executions": refused,
+                      "cpu_profile_host_fact_on_re_executions": cpu_facts,
                       "withheld_on_re_every_execution": len(rerun_locally),
                       "withheld_retries_on_re": len(retry_locally),
                       "evidence_complete_executions": sum(len(v) for v in evidence_complete.values()),

@@ -191,6 +191,20 @@ def refused_on(route, cell, end, run_id, recorded=False):
     return execution(cell, end, None, run_id, rows=[refused_row], summary=summary, result=result)
 
 
+def cpu_fact_on(route, cell, end, run_id):
+    """An execution of CELL that Hermit refused before every run for the same decided
+    x86-64-v3 host fact, on ROUTE: always the one HOST-INAPPLICABLE row of kind
+    cpu-profile-host-fact, with no baseline asked for."""
+    fact_row = dict(row(cell, "HOST-INAPPLICABLE", run_id), error_kind="cpu-profile-host-fact")
+    summary = {"schema": 1, "host_inapplicable_cells": [], "cpu_profile_host_facts": 1,
+               "replay_cells_ran": 0, "replay_cells_skipped_cpu_profile_host_fact": 1,
+               "cpu_profile_host_fact_cells": [dict(claim(cell), recorded=True, reason="not run",
+                                                    evidence={"fact": "xinuse-unstable"})]}
+    result = {"cell": cell, "run_id": run_id, "evidence_complete": True,
+              "producer_completion": VALID, "route": route}
+    return execution(cell, end, None, run_id, rows=[fact_row], summary=summary, result=result)
+
+
 Y_PASSES = execution(Y, 150, "PASS", "ry1")
 HOST_INAPPLICABLE_X = {"schema": 1, "host_inapplicable_cells": [claim(X)]}
 X_SLUG = "t-x-custom-ptrace"
@@ -633,6 +647,37 @@ class IngestTest(unittest.TestCase):
                     self.refused({"RUN": [contradicted(route, rows), Y_PASSES]},
                                  f"ingest: the execution of {X} that ended at 100 names it a host-image interpreter "
                                  f"refusal, but its rows are {outcomes}")
+
+    def test_a_cpu_profile_host_fact_on_re_takes_no_attempt_number(self):
+        """That worker does not qualify for the CPU profile Hermit chose, which measured
+        nothing about Hermit, so the cell runs again elsewhere; locally its one row is
+        the attempt it was, and a claim its rows contradict refuses the ingest."""
+        fact = cpu_fact_on("re", X, 100, "rx1")
+        printed, rows, summary = self.accepted(
+            {"RUN": [fact, execution(X, 200, "PASS", "rx2"), Y_PASSES]})
+        self.assertEqual(rows, [(X, 1, "PASS", "rx2"), (Y, 1, "PASS", "ry1")])
+        self.assertEqual(summary.get("cpu_profile_host_fact_cells"), None)
+        self.assertEqual((printed["cpu_profile_host_fact_on_re_executions"],
+                          printed["final_outcomes"]), (1, {"PASS": 2}))
+        printed, rows, _ = self.accepted({"RUN": [fact, Y_PASSES]}, withheld_on_re=[X_SLUG])
+        self.assertEqual(rows, [(Y, 1, "PASS", "ry1")])
+        printed, rows, summary = self.accepted(
+            {"RUN": [cpu_fact_on("local", X, 100, "rx1"), Y_PASSES]})
+        self.assertEqual(rows, [(X, 1, "HOST-INAPPLICABLE", "rx1"), (Y, 1, "PASS", "ry1")])
+        self.assertEqual(summary["cpu_profile_host_facts"], 1)
+        self.assertEqual(summary["replay_cells_skipped_cpu_profile_host_fact"], 1)
+        self.assertEqual([c["evidence"]["fact"] for c in summary["cpu_profile_host_fact_cells"]],
+                         ["xinuse-unstable"])
+        for route in ("re", "local"):
+            for name, rows in [("a PASS row", [row(X, "PASS", "rx1")]),
+                               ("the attempts' ERROR rows", [row(X, "ERROR", "rx1")]),
+                               ("the other kind", [dict(row(X, "HOST-INAPPLICABLE", "rx1"),
+                                                         error_kind="host-image-interpreter-refusal")])]:
+                with self.subTest(name, route=route):
+                    bad = cpu_fact_on(route, X, 100, "rx1")
+                    bad["rows"] = rows
+                    self.refused({"RUN": [bad, Y_PASSES]},
+                                 "names it a CPU-profile host fact, but its rows are")
 
     def test_every_plan_cell_and_no_other_cell(self):
         self.refused(

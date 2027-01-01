@@ -351,9 +351,9 @@ class VerdictTest(unittest.TestCase):
             2, passed=1, host_inapplicable=1, host_image_interpreter_refusals=1,
             host_image_interpreter_refusal_cells=[refusal, kept])}
         relative = os.path.relpath(self.root / "baseline", Path.cwd())
-        incomplete = ("verdict: INCOMPLETE: 1 cell(s) recorded HOST-INAPPLICABLE as host-image interpreter "
-                      "refusals, which measured nothing about Hermit, so this run is not a pass whatever its "
-                      "buckets say (a validation run that holds one is not complete either)\n")
+        incomplete = ("verdict: INCOMPLETE: 1 cell(s) recorded HOST-INAPPLICABLE, 1 as host-image "
+                      "interpreter refusals, which measured nothing about Hermit, so this run is not a pass "
+                      "whatever its buckets say (a validation run that holds one is not complete either)\n")
         shutil.rmtree(self.out, ignore_errors=True)
         self.calls.unlink(missing_ok=True)
         process, calls = self.verdict({"portable/compat": report},
@@ -383,6 +383,45 @@ class VerdictTest(unittest.TestCase):
                 self.assertEqual(process.returncode, 1, process.stdout + process.stderr)
                 self.assertIn(incomplete, process.stderr)
                 self.assertIs(json.loads(process.stdout)["incomplete"], True)
+
+    def test_a_cpu_profile_host_fact_needs_no_baseline_and_makes_the_run_incomplete(self):
+        """Each kind is printed and counted in its own words, the replay pair says what
+        coverage the host lost, and either record of a CPU-profile cell alone (its count
+        or its listing) makes the run INCOMPLETE."""
+        fact = {"test": "t/x", "mode": "replay", "backend": "ptrace", "recorded": True,
+                "reason": "NOT RUN, NOT a pass, no coverage: this host does not qualify\nmore"}
+        refusal = {"test": "t/r", "mode": "verify", "backend": "ptrace", "recorded": True,
+                   "reason": "NOT RUN, NOT a pass, no coverage: the interpreter refused it"}
+        report = {"rc": 0, "junit": [], "summary": summary(
+            2, passed=0, host_inapplicable=2, cpu_profile_host_facts=1,
+            cpu_profile_host_fact_cells=[fact], replay_cells_ran=3,
+            replay_cells_skipped_cpu_profile_host_fact=1,
+            host_image_interpreter_refusals=1, host_image_interpreter_refusal_cells=[refusal])}
+        process, calls = self.verdict({"portable/compat": report})
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertTrue(all("--record-host-image-interpreter-refusals" not in c["argv"]
+                            for c in calls), calls)
+        self.assertIn("verdict: HOST-INAPPLICABLE portable/compat t/x/replay/ptrace: recorded as a "
+                      "CPU-profile host fact, not a pass: NOT RUN, NOT a pass, no coverage: this host "
+                      "does not qualify\n", process.stderr)
+        self.assertIn("verdict: INCOMPLETE: 2 cell(s) recorded HOST-INAPPLICABLE, 1 as host-image "
+                      "interpreter refusals and 1 as CPU-profile host facts,", process.stderr)
+        printed = json.loads(process.stdout)
+        self.assertEqual((printed["cpu_profile_host_facts"], printed["replay_cells_ran"],
+                          printed["replay_cells_skipped_cpu_profile_host_fact"]), (1, 3, 1))
+        for name, changes in [("counted only", {"cpu_profile_host_fact_cells": [],
+                                                 "host_image_interpreter_refusals": 0,
+                                                 "host_image_interpreter_refusal_cells": []}),
+                              ("listed only", {"cpu_profile_host_facts": 0,
+                                               "host_image_interpreter_refusals": 0,
+                                               "host_image_interpreter_refusal_cells": []})]:
+            with self.subTest(name):
+                shutil.rmtree(self.out, ignore_errors=True)
+                one = {**report, "summary": {**report["summary"], **changes}}
+                process, _ = self.verdict({"portable/compat": one})
+                self.assertEqual(process.returncode, 1, process.stdout + process.stderr)
+                self.assertIn("1 cell(s) recorded HOST-INAPPLICABLE, 1 as CPU-profile host facts,",
+                              process.stderr)
 
     def test_an_error_on_an_excused_diagnostic_cell_is_still_listed(self):
         erroring = {"rc": 1, "summary": summary(2, errors=1, failed=1, passed=0, diagnostic=[(E, "exit status 3")]),
