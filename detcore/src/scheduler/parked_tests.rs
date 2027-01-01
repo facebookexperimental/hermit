@@ -10445,6 +10445,197 @@ fn kvm_fixture() -> (Scheduler, Arc<Backend>) {
     (s, backend)
 }
 
+/// A process-directed `SIGTERM` with its default action, claimed for the
+/// only thread of a child process while that thread is parked in `pause`,
+/// ends the pause in the child's own turn. The same shared copy stays
+/// pending before and after the scheduler records the sender's choice, and
+/// only the committed choice selects the child: a pending copy alone wakes
+/// nothing, the claim audit doesn't refuse the parked receiver, and two
+/// selection passes leave exactly one wake for that copy.
+///
+/// A parked sleep isn't observed where the backend owns delivery
+/// (`end_parked_sleep_for_signal`), so there's no observation response and
+/// no delivery permit to require. What replaces them is the child's exact
+/// parked capability before the pass, its retirement by the wake, and the
+/// one `InboundSignal` request it holds at the front of the queue. This
+/// stops at the wake; it doesn't show the signal being taken or the process
+/// ending.
+#[test]
+fn a_committed_sigterm_selects_the_only_paused_child() {
+    use super::guest_send_admission::GuestSendClaim;
+
+    let (mut s, backend) = kvm_fixture();
+    let _ = add(&mut s, 100, 100);
+    let (child, mm, site) = add_process_child(&mut s, 100, 200);
+    let response = parked_pause(&mut s, child, mm, site);
+    let term = kernel_signal_bit(libc::SIGTERM);
+    let target = task(200, 200);
+    report_signal_sets(
+        &backend,
+        200,
+        200,
+        reverie::SignalSets::new(0, term, 0, 0, 0),
+    );
+    backend
+        .signal_recipient_list
+        .lock()
+        .unwrap()
+        .push((libc::SIGTERM, SignalRecipient { task: target }));
+    assert_eq!(
+        s.real_timers.task_identity(child, child),
+        Some((mm, target))
+    );
+    assert_eq!(
+        s.next_turns[&child].protocol.origin.unwrap().control,
+        ControlCapability::ParkedWait {
+            policy: ParkedWaitPolicy::PauseNoHandlerRestart,
+            site,
+        }
+    );
+
+    // A pending shared copy alone must not start a wake or an observation.
+    s.select_parked_alarm().unwrap();
+    assert!(!s.backend_failed());
+    assert!(response.try_read().is_none());
+    assert!(s.parked.permits.is_empty());
+    assert!(backend.permits.lock().unwrap().is_empty());
+    assert!(s.blocked.woken_sleeps.is_empty());
+    assert!(s.parked.woken_copies.is_empty());
+    assert!(s.run_queue.is_empty());
+    assert_eq!(
+        s.blocked.timed_waiters.thread_deadline(child),
+        Some(LogicalTime::INDEFINITE)
+    );
+
+    // Model the committed send, leaving the admission decision separate.
+    s.committed_time = at(10);
+    let due = s.committed_time;
+    s.guest_send_committed(child, SendScope::Process, libc::SIGTERM);
+    let mut claim = GuestSendClaim::default();
+    claim.insert(SendScope::Process, libc::SIGTERM, due);
+    assert_eq!(claim.shared(), term);
+    assert_eq!(claim.private(), 0);
+    assert_eq!(s.guest_send_claims.get(&child), Some(&claim));
+    // Check before selection, which would end the run on an audit refusal.
+    assert_eq!(
+        s.audit_guest_send_claims(),
+        None,
+        "paused_sigterm_claim_rejected"
+    );
+    assert_eq!(s.guest_send_claims.get(&child), Some(&claim));
+    s.committed_time = at(150);
+    s.select_parked_alarm().unwrap();
+    let check_wake = |s: &Scheduler| {
+        assert!(!s.backend_failed());
+        assert!(response.try_read().is_none(), "no observation of a sleep");
+        assert!(s.parked.permits.is_empty());
+        assert!(backend.permits.lock().unwrap().is_empty());
+        assert_eq!(
+            s.next_turns[&child].protocol.origin.unwrap().control,
+            ControlCapability::None,
+            "the wake retires the parked capability"
+        );
+        assert_eq!(
+            s.blocked.woken_sleeps.iter().copied().collect::<Vec<_>>(),
+            [child]
+        );
+        assert_eq!(s.parked.woken_copies.len(), 1);
+        assert_eq!(
+            s.parked.woken_copies.get(&child),
+            Some(&WokenCopy {
+                signo: libc::SIGTERM,
+                queue: CopyQueue::Process,
+                due: Some(at(10)),
+                committed_at: Some(at(150)),
+            })
+        );
+        assert_eq!(s.run_queue.tids().copied().collect::<Vec<_>>(), [child]);
+        assert_eq!(s.blocked.timed_waiters.thread_deadline(child), None);
+        let request = s.next_turns[&child].req.try_read().unwrap().unwrap();
+        assert_eq!(request.tid, child);
+        assert_eq!(request.resources.len(), 1);
+        assert_eq!(
+            request
+                .resources
+                .get(&ResourceID::InboundSignal(SigWrapper(libc::SIGTERM))),
+            Some(&Permission::W)
+        );
+        assert_eq!(s.guest_send_claims.get(&child), Some(&claim));
+    };
+    check_wake(&s);
+    s.select_parked_alarm().unwrap();
+    check_wake(&s);
+}
+
+/// The claims here are built by hand, in a state admission cannot
+/// produce; this is composition coverage for audit-before-selection.
+/// Selection starts with two stale copies still claimed beside the shared
+/// `SIGTERM`, one in each queue. The same pass has to prune both at its
+/// audit and then wake the paused child for the copy that remains, rather
+/// than refusing the claim or choosing a copy the backend no longer holds.
+#[test]
+fn paused_sigterm_selection_uses_the_claim_pruned_in_this_pass() {
+    use super::guest_send_admission::GuestSendClaim;
+
+    let (mut s, backend) = kvm_fixture();
+    let _ = add(&mut s, 100, 100);
+    let (child, mm, site) = add_process_child(&mut s, 100, 200);
+    let response = parked_pause(&mut s, child, mm, site);
+    let term = kernel_signal_bit(libc::SIGTERM);
+    report_signal_sets(
+        &backend,
+        200,
+        200,
+        reverie::SignalSets::new(0, term, 0, 0, 0),
+    );
+    s.committed_time = at(10);
+    let due = s.committed_time;
+    s.guest_send_committed(child, SendScope::Process, libc::SIGTERM);
+    // The other two sends have left the pending sets since commitment.
+    s.guest_send_committed(child, SendScope::Process, libc::SIGUSR1);
+    s.guest_send_committed(child, SendScope::Thread, libc::SIGUSR2);
+    let mut stale = GuestSendClaim::default();
+    stale.insert(SendScope::Process, libc::SIGTERM, due);
+    stale.insert(SendScope::Process, libc::SIGUSR1, due);
+    stale.insert(SendScope::Thread, libc::SIGUSR2, due);
+    assert_eq!(stale.shared(), term | kernel_signal_bit(libc::SIGUSR1));
+    assert_eq!(stale.private(), kernel_signal_bit(libc::SIGUSR2));
+    assert_eq!(s.guest_send_claims.get(&child), Some(&stale));
+
+    // Selection itself must audit and use the surviving copy in one pass.
+    s.committed_time = at(150);
+    s.select_parked_alarm().unwrap();
+    let mut claim = GuestSendClaim::default();
+    claim.insert(SendScope::Process, libc::SIGTERM, due);
+    assert_eq!(s.guest_send_claims.get(&child), Some(&claim));
+    assert!(!s.backend_failed());
+    assert!(response.try_read().is_none(), "no observation of a sleep");
+    assert!(s.parked.permits.is_empty());
+    assert!(backend.permits.lock().unwrap().is_empty());
+    assert_eq!(
+        s.blocked.woken_sleeps.iter().copied().collect::<Vec<_>>(),
+        [child]
+    );
+    assert_eq!(
+        s.parked.woken_copies.get(&child),
+        Some(&WokenCopy {
+            signo: libc::SIGTERM,
+            queue: CopyQueue::Process,
+            due: Some(at(10)),
+            committed_at: Some(at(150)),
+        })
+    );
+    assert_eq!(s.run_queue.tids().copied().collect::<Vec<_>>(), [child]);
+    let request = s.next_turns[&child].req.try_read().unwrap().unwrap();
+    assert_eq!(request.resources.len(), 1);
+    assert_eq!(
+        request
+            .resources
+            .get(&ResourceID::InboundSignal(SigWrapper(libc::SIGTERM))),
+        Some(&Permission::W)
+    );
+}
+
 /// SIGSHARE S3b, fix 2 (`Scheduler::signal_sleep`): where the backend owns
 /// signal delivery (KVM's installed control) and the scheduler models signal
 /// targets, a filed `pause` or `nanosleep` is not a sleep the drain ends: the
