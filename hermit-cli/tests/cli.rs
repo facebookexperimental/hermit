@@ -66479,6 +66479,60 @@ fn sysfs_links(root: &Path) -> PathBuf {
     links
 }
 
+/// `name`, a file of the ordinary directory `bound`, is listed and found in
+/// `target` on sysfs once `bound` is mounted there, as on Linux.
+fn assert_bound_directory_keeps_entry(guest: &str, bound: &Path, target: &str, name: &str) {
+    let expected = format!("bound listing {name}: 1\nbound openat: ok\n");
+    let native = Command::new(guest)
+        .args(["bound", bound.to_str().unwrap(), name])
+        .output()
+        .expect("failed to run the native directory control");
+    assert_success(&native, &["native", guest, "bound"]);
+    assert_eq!(stdout(&native), expected);
+    let mount = format!(
+        "--mount=type=bind,source={},target={target}",
+        bound.display()
+    );
+    let args = [
+        "run", "--strict", &mount, "--", guest, "bound", target, name,
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_eq!(stdout(&output), expected, "{target}: {}", stderr(&output));
+}
+
+/// A memory block's directory loses its links to NUMA nodes, but a directory
+/// bound over it keeps an entry with such a name. The block is the host's
+/// first: its number is not always 0, and a host whose kernel has no memory
+/// blocks has no path to bind over.
+#[test]
+fn a_directory_bound_over_a_memory_block_keeps_its_node_entry() {
+    let blocks = Path::new("/sys/devices/system/memory");
+    let first = fs::read_dir(blocks).ok().and_then(|entries| {
+        entries
+            .filter_map(|entry| {
+                let name = entry.ok()?.file_name();
+                name.to_str()?.strip_prefix("memory")?.parse::<u64>().ok()
+            })
+            .min()
+    });
+    let Some(first) = first else {
+        record_test_skip(
+            "a_directory_bound_over_a_memory_block_keeps_its_node_entry",
+            "this host has no memory block in /sys/devices/system/memory",
+        );
+        return;
+    };
+    let guest = futex_c_guest(&ABSENT_CPU_LOOKUPS_GUEST, "absent_cpu_lookups")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let bound = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    fs::write(bound.path().join("node1"), "guest-owned node name").unwrap();
+    let target = blocks.join(format!("memory{first}"));
+    assert_bound_directory_keeps_entry(&guest, bound.path(), target.to_str().unwrap(), "node1");
+}
+
 /// The CPUs other than number 0 that the sysfs listings leave out, and
 /// every NUMA node — Hermit presents a kernel without NUMA, so the node
 /// directory itself does not exist
@@ -66626,7 +66680,6 @@ fn absent_cpus_and_nodes_are_not_found_and_rseq_is_refused() {
     fs::create_dir(&bound).unwrap();
     fs::write(bound.join("cpu1"), "guest-owned CPU name").unwrap();
     fs::write(bound.join("node0"), "guest-owned node name").unwrap();
-    fs::write(bound.join("node1"), "guest-owned node name").unwrap();
     // (Not /sys/devices/system/node/node0, the original first target: on
     // the kernel without NUMA that Hermit presents the node directory
     // does not exist, so there is no sysfs path there to bind over, as
@@ -66634,26 +66687,9 @@ fn absent_cpus_and_nodes_are_not_found_and_rseq_is_refused() {
     for (target, name) in [
         ("/sys/devices/system/cpu/cpu0", "cpu1"),
         ("/sys/bus/cpu/drivers/processor", "cpu1"),
-        ("/sys/devices/system/memory/memory0", "node1"),
         ("/sys/devices/system/cpu/cpu0", "node0"),
     ] {
-        let expected = format!("bound listing {name}: 1\nbound openat: ok\n");
-        let native = Command::new(&guest)
-            .args(["bound", bound.to_str().unwrap(), name])
-            .output()
-            .expect("failed to run the native directory control");
-        assert_success(&native, &["native", guest.as_str(), "bound"]);
-        assert_eq!(stdout(&native), expected);
-        let mount = format!(
-            "--mount=type=bind,source={},target={target}",
-            bound.display()
-        );
-        let args = [
-            "run", "--strict", &mount, "--", &guest, "bound", target, name,
-        ];
-        let output = hermit(&args);
-        assert_success(&output, &args);
-        assert_eq!(stdout(&output), expected, "{target}: {}", stderr(&output));
+        assert_bound_directory_keeps_entry(&guest, &bound, target, name);
     }
 
     // A guest-owned `numa_node` in an ordinary directory bound over a PCI
