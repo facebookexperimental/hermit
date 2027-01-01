@@ -1809,9 +1809,37 @@ pub(crate) fn refresh_pinned_root_environment(tag: &str, command: &str) -> Resul
 /// earlier 1 GiB cap OOM-killed every cold fetch, which is every
 /// `--frozen-validate` run, because such a run starts with an empty Cargo home.
 /// 1.5x the higher peak is 1,713,764,352 bytes, rounded up to 7 x 256 MiB.
+///
+/// MEM-CAP RE-DERIVATION 2027-01-01: that 1.75-GiB cap held the node in a
+/// full validate of c61a11cd, with 42,440 memory.events max, and in 94 of
+/// 98 retained runs, so the node first ran under a temporary 32-GiB cap.
+/// That selected run (`--only full
+/// lint.clippy,doc.rustdoc,setup.pinned_root_fetch`, cold build cache)
+/// passed 11 of 11 nodes, and the fetch exited 0 with cgroup memory.peak
+/// 6,447,661,056 bytes (6.005 GiB) and memory.events low/high/max/oom/
+/// oom_kill all 0. Its sampled anonymous maximum was only 923,783,168 bytes
+/// (0.860 GiB), so the rest isn't anonymous memory; it's probably page
+/// cache from writing the Cargo home, though only the total and the
+/// anonymous sample were recorded. A hard cap counts cache either way, and
+/// a cap below the peak just censors it again: a 4-GiB cap tried in a full
+/// validate on the same day was reached 20,948 times while the node passed
+/// in 101 s, about what the uncensored run took. So this node takes the same
+/// rule as the other two. The hard cap is 1.5 times the measured peak
+/// (9,671,491,584 bytes, 9.01 GiB) rounded up to 10 GiB, 10,737,418,240
+/// bytes, and rss_baseline_bytes records the measured peak. A cap reserves
+/// nothing, since validate doesn't reserve memory at step start.
+///
+/// The fetch itself has grown, for a reason nobody has found yet. Its own
+/// comment above puts the uncapped peak at 1.14 GB on 2026-10-08, and
+/// retained profiles show the work stepping up between 2026-12-22 23:10 and
+/// 2026-12-23 03:50 UTC, from about 7 to 81 CPU-seconds, 23 to 98 s of wall
+/// time and 0.08 to 0.87 GiB anonymous; it has stayed there. That doesn't
+/// hold up the cap, which needs to clear today's peak either way, but the
+/// next look-back should name the cause. One cold run also doesn't prove
+/// this margin for every input.
 fn pinned_root_fetch() -> Result<Step, String> {
     let text = format!(
-        r#"{{"description":"Pinned-root fetch node","steps":[{{"group":"setup","job":"pinned_root_fetch","desc":"Fetch locked Cargo inputs","description":"Fetch locked Cargo inputs before network-disabled pinned-root commands.","cmd":{},"deps":[],"env":{{"VALIDATE_VERBOSITY":"1"}},"labels":[],"result_manifests":[],"timeout":600,"cpu_timeout":600,"hint":{{"rss_baseline_bytes":1879048192,"hard_mem_max_bytes":1879048192}},"fail_fast_family":"setup.pinned_root_fetch"}}]}}"#,
+        r#"{{"description":"Pinned-root fetch node","steps":[{{"group":"setup","job":"pinned_root_fetch","desc":"Fetch locked Cargo inputs","description":"Fetch locked Cargo inputs before network-disabled pinned-root commands.","cmd":{},"deps":[],"env":{{"VALIDATE_VERBOSITY":"1"}},"labels":[],"result_manifests":[],"timeout":600,"cpu_timeout":600,"hint":{{"rss_baseline_bytes":6447661056,"hard_mem_max_bytes":10737418240}},"fail_fast_family":"setup.pinned_root_fetch"}}]}}"#,
         serde_json::to_string(PINNED_ROOT_FETCH_COMMAND).expect("constant is serializable")
     );
     let mut step = dag_from_json(&text)
