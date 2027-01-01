@@ -343,6 +343,15 @@ fn hermit_command(
         .arg("--")
         .arg(guest)
         .args(guest_arguments);
+    // The shared harness's CPU-profile pin, which the rest of this binary
+    // gets through `hermit_output`. Without it the first network test in a
+    // container pays the x86-64-v3 host qualification probe while its
+    // neighbors queue on the probe lock, and a slow probe alone can spend
+    // the holder's per-test CPU budget; the pin still leaves a guest that
+    // declares more than x86-64-v2 to auto. The skid retry in
+    // `hermit_output` doesn't belong here, because a recording's one-shot
+    // controller may already be consumed.
+    super::hermit_test::pin_test_cpu_profile(&mut command);
     let output = command
         .output()
         .unwrap_or_else(|error| panic!("failed to start {label}: {error}"));
