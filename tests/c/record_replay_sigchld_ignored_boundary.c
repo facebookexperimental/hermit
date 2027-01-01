@@ -13,12 +13,21 @@
  * record/replay test checks that the replay receives it at the same point.
  *
  * Phase 1: the main thread is already blocked in read() on a pipe when the
- * child exits (the child sleeps first), and the process keeps the write end,
- * so the exit cannot produce EOF. A reaper thread waits for the child, sleeps,
- * then opens a futex gate; only then does a writer thread write one byte.
+ * child exits, and the process keeps the write end, so the exit cannot
+ * produce EOF. A reaper thread waits for the child, sleeps, then opens a
+ * futex gate; only then does a writer thread write one byte.
  *
  * Phase 2: the main thread waits for a second child in waitpid() itself (a
- * managed wait). */
+ * managed wait).
+ *
+ * Each child waits for a byte on a release pipe instead of sleeping, and the
+ * main thread writes that byte immediately before the read or the waitpid.
+ * Hermit's scheduler cannot grant another thread a turn until the main
+ * thread has filed its next request, so the child cannot exit before the
+ * parent is parked in the call under test. A sleep only made that likely:
+ * the first child could wake while the parent was still creating its
+ * threads, and the scheduler then took the synthetic SIGCHLD path that a
+ * parent outside a read poll or a child wait is meant to take. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <linux/futex.h>
@@ -33,6 +42,7 @@
 #include <unistd.h>
 
 static int fds[2];
+static int release_fds[2];
 static atomic_int gate;
 static atomic_int reaped;
 static pid_t child;
@@ -62,6 +72,15 @@ static void *writer(void *arg) {
   return NULL;
 }
 
+/* Wait for the parent to release this child. */
+static void await_release(void) {
+  char byte;
+  ssize_t got;
+  while ((got = read(release_fds[0], &byte, 1)) < 0 && errno == EINTR) {
+  }
+  if (got != 1) _exit(9);
+}
+
 static int sigchld_pending(void) {
   sigset_t pending;
   sigpending(&pending);
@@ -69,16 +88,17 @@ static int sigchld_pending(void) {
 }
 
 int main(void) {
-  if (pipe(fds) != 0) return 2;
+  if (pipe(fds) != 0 || pipe(release_fds) != 0) return 2;
   child = fork();
   if (child < 0) return 3;
   if (child == 0) {
-    nap(10000000);
+    await_release();
     _exit(0);
   }
   pthread_t r, w;
   if (pthread_create(&w, NULL, writer, NULL) != 0) return 4;
   if (pthread_create(&r, NULL, reaper, NULL) != 0) return 5;
+  if (write(release_fds[1], "r", 1) != 1) return 7;
   char byte = 0;
   ssize_t got = read(fds[0], &byte, 1);
   int saved = errno;
@@ -92,9 +112,10 @@ int main(void) {
   pid_t second = fork();
   if (second < 0) return 6;
   if (second == 0) {
-    nap(10000000);
+    await_release();
     _exit(3);
   }
+  if (write(release_fds[1], "r", 1) != 1) return 8;
   int status = 0;
   pid_t waited = waitpid(second, &status, 0);
   printf("waitpid=%s status=%d sigchld_pending=%d\n",
