@@ -7,7 +7,7 @@
  */
 
 //! The gitless LiteInst Reverie inventory at this pin:
-//! `be34da882c48bb38e789db750568863220070d4d`
+//! `b59708679efa6491266bc6566e52ec5f33d8d7b1`
 //!
 //! It's every path the artifact crate's producer declares for the
 //! standalone image over a gitless Reverie tree, as a count and as
@@ -17,6 +17,6 @@
 //! Don't edit it by hand; a pin move regenerates it in the same change
 //! as the pin record.
 
-pub(crate) const GITLESS_REVERIE_INVENTORY_COUNT: usize = 1513;
+pub(crate) const GITLESS_REVERIE_INVENTORY_COUNT: usize = 1515;
 pub(crate) const GITLESS_REVERIE_INVENTORY_SHA256: &str =
-    "0c0c68f1ab27f44d600849a86dbcc018f73a7834515b52238dd67c422f5a54c4";
+    "ef3509a7a0634600469b10e8684520f71f16e8044a19c6e06bb49af3e1f05047";

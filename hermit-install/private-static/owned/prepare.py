@@ -1241,7 +1241,7 @@ def main():
                 result['ordinary_gate_trap_shape'] = ordinary_trap_source(provider['cohort'], trap_value, c)
                 need(Path(fixed_value['path']).is_absolute() and
                      fixed_value['path'].endswith('/reverie-inguest/src/trap/fixed_gates.rs') and
-                     fixed_value['sha256'] == '7ec28e822fee9384a79971803f7e66c0a3bc108b3e134e0ac37cfe69a92acedd',
+                     fixed_value['sha256'] == '64893e7df13bc8e5c975de66d391fe80fe2009313692302b33f670f844d403b6',
                      'ordinary source role differs from actual factory source')
                 for value in [provider['runtime_archive'],provider['artifact'],provider['link_map'],*provider['sources']]:
                     ordinary_identity_files[value['path']] = value['sha256']

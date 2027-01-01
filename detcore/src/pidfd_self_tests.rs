@@ -286,6 +286,44 @@ impl<T: RunMode<RecordReplay: reverie::Tool<ThreadState = ()>>> Guest<Detcore<T>
     fn held_signal_reportable(&mut self, prospective_ret: Option<i64>) -> bool {
         prospective_ret == Some(4242)
     }
+    fn task_umask(&self, tid: Pid) -> Result<u16, reverie::FactError> {
+        if tid.as_raw() == TID {
+            Ok(0o027)
+        } else {
+            Err(reverie::FactError::Errno(Errno::ESRCH))
+        }
+    }
+    fn exec_handoff_supported(&self) -> Option<reverie::ExecHandoffSite> {
+        Some(reverie::ExecHandoffSite::new(Pid::from_raw(5151)))
+    }
+    fn set_exec_handoff(&mut self, bytes: Vec<u8>) -> Result<(), Errno> {
+        self.guest_calls
+            .lock()
+            .unwrap()
+            .push(format!("set_exec_handoff {bytes:?}"));
+        Ok(())
+    }
+    fn set_exec_filter_install_answer(
+        &mut self,
+        answer: reverie::FilterInstallAnswer,
+    ) -> Result<(), Errno> {
+        let answer = match answer {
+            reverie::FilterInstallAnswer::Undeclared => "undeclared".to_owned(),
+            reverie::FilterInstallAnswer::Declared(declared) => format!(
+                "declared {:#x} {} {} {} {}",
+                declared.flags_admitted(),
+                declared.flags_errno().into_raw(),
+                declared.null_errno().into_raw(),
+                declared.seccomp_errno().into_raw(),
+                declared.prctl_errno().into_raw()
+            ),
+        };
+        self.guest_calls
+            .lock()
+            .unwrap()
+            .push(format!("set_exec_filter_install_answer {answer}"));
+        Ok(())
+    }
     fn descriptor_provider(&self) -> Option<Arc<dyn reverie::DescriptorProvider>> {
         Some(self.provider.clone())
     }
@@ -632,6 +670,73 @@ fn the_adapter_forwards_held_signal_reportable() {
     assert!(adapter.held_signal_reportable(Some(4242)));
     assert!(!adapter.held_signal_reportable(Some(-4)));
     assert!(!adapter.held_signal_reportable(None));
+}
+
+/// The adapter returns the wrapped thread's mask for the task it's asked
+/// about, and its refusal for a task that isn't there. The trait default
+/// is `NotProvided` for every task, so a body that kept it would fail both.
+#[test]
+fn the_adapter_forwards_the_task_umask() {
+    let respelled = respelling(pidfd_send_signal(register(GROUP), 0, 0, 0));
+    let mut inner = ScriptGuest::<crate::SeededMode>::new(PidfdSelfSpelling::Legacy);
+    let adapter = PhysicalSpelling::<_, Detcore>::new(&mut inner, respelled);
+    assert_eq!(adapter.task_umask(Pid::from_raw(TID)), Ok(0o027));
+    assert_eq!(
+        adapter.task_umask(Pid::from_raw(TID + 1)),
+        Err(reverie::FactError::Errno(Errno::ESRCH))
+    );
+}
+
+/// The exec handoff reaches the wrapped thread whole. The adapter reports
+/// its site rather than the `None` default, and the bytes and the declared
+/// filter-install answer arrive unchanged, since the defaults refuse with
+/// `ENOSYS` and keep nothing.
+#[test]
+fn the_adapter_forwards_the_exec_handoff() {
+    let respelled = respelling(pidfd_send_signal(register(GROUP), 0, 0, 0));
+    let mut inner = ScriptGuest::<crate::SeededMode>::new(PidfdSelfSpelling::Legacy);
+    {
+        let mut adapter = PhysicalSpelling::<_, Detcore>::new(&mut inner, respelled);
+        assert_eq!(
+            adapter.exec_handoff_supported(),
+            Some(reverie::ExecHandoffSite::new(Pid::from_raw(5151)))
+        );
+        assert_eq!(
+            adapter.set_exec_handoff(vec![0xde, 0xad, 0xbe, 0xef]),
+            Ok(())
+        );
+        let declared = reverie::DeclaredFilterInstallAnswer::new(
+            0x6,
+            Errno::EINVAL,
+            Errno::EFAULT,
+            Errno::EACCES,
+            Errno::EPERM,
+        )
+        .expect("every errno is in Linux's range");
+        assert_eq!(
+            adapter
+                .set_exec_filter_install_answer(reverie::FilterInstallAnswer::Declared(declared)),
+            Ok(())
+        );
+        assert_eq!(
+            adapter.set_exec_filter_install_answer(reverie::FilterInstallAnswer::Undeclared),
+            Ok(())
+        );
+    }
+    assert_eq!(
+        inner.guest_calls.lock().unwrap().clone(),
+        vec![
+            "set_exec_handoff [222, 173, 190, 239]".to_owned(),
+            format!(
+                "set_exec_filter_install_answer declared 0x6 {} {} {} {}",
+                Errno::EINVAL.into_raw(),
+                Errno::EFAULT.into_raw(),
+                Errno::EACCES.into_raw(),
+                Errno::EPERM.into_raw()
+            ),
+            "set_exec_filter_install_answer undeclared".to_owned(),
+        ]
+    );
 }
 
 /// Through Detcore's forwarding, with the slot armed: the record tool

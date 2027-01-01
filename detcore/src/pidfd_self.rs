@@ -488,6 +488,23 @@ where
         self.inner.take_unsupported_refusal()
     }
 
+    // The exec handoff (attach-around-exec) is the backend's: forwarded, or
+    // Detcore below this wrapper would see the defaults (no route).
+    fn exec_handoff_supported(&self) -> Option<reverie::ExecHandoffSite> {
+        self.inner.exec_handoff_supported()
+    }
+
+    fn set_exec_handoff(&mut self, bytes: Vec<u8>) -> Result<(), reverie::syscalls::Errno> {
+        self.inner.set_exec_handoff(bytes)
+    }
+
+    fn set_exec_filter_install_answer(
+        &mut self,
+        answer: reverie::FilterInstallAnswer,
+    ) -> Result<(), reverie::syscalls::Errno> {
+        self.inner.set_exec_filter_install_answer(answer)
+    }
+
     fn injected_syscalls(&self) -> Option<u64> {
         self.inner.injected_syscalls()
     }
@@ -629,6 +646,10 @@ where
 
     fn descriptor_status(&self, fd: i32) -> Result<reverie::DescriptorStatus, reverie::FactError> {
         self.inner.descriptor_status(fd)
+    }
+
+    fn task_umask(&self, tid: Pid) -> Result<u16, reverie::FactError> {
+        self.inner.task_umask(tid)
     }
 
     fn signal_sets(&self, tid: Pid) -> Result<reverie::SignalSets, reverie::FactError> {
