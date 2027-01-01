@@ -1285,6 +1285,23 @@ fn emit_compared_guest_output_to(
     Ok(())
 }
 
+/// What a guest wrote before a policy refusal, from whichever typed
+/// failure in `error`'s chain captured it. Ptrace and the in-guest
+/// backends carry it on different types; a finalization failure wrapping
+/// either one keeps it in the chain, since only its primary is the source.
+fn refused_guest_output(error: &Error) -> Option<(&[u8], &[u8])> {
+    error.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<hermit::HermitPtraceFailure>()
+            .and_then(|failure| failure.policy_refusal_output())
+            .or_else(|| {
+                cause
+                    .downcast_ref::<hermit::LiteinstInGuestRefusal>()
+                    .and_then(|refusal| refusal.policy_refusal_output())
+            })
+    })
+}
+
 /// Forward what a guest wrote before a fail-closed policy refused its run,
 /// keeping the refusal itself as the error. A refused `--verify` therefore
 /// shows the guest's output exactly as an unverified run would, while its
@@ -1298,10 +1315,7 @@ fn emit_compared_guest_output_to(
 /// refusal, which is the run's own outcome.
 pub(crate) fn emit_refused_guest_output<T>(result: Result<T, Error>) -> Result<T, Error> {
     if let Err(error) = &result
-        && let Some((stdout, stderr)) = error
-            .chain()
-            .find_map(|cause| cause.downcast_ref::<hermit::HermitPtraceFailure>())
-            .and_then(|failure| failure.policy_refusal_output())
+        && let Some((stdout, stderr)) = refused_guest_output(error)
     {
         use std::io::Write;
         // A guest stderr without its own newline mustn't run into the

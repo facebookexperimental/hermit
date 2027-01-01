@@ -1418,15 +1418,40 @@ fn validate_liteinst_tool_runtime_library(path: &Path) -> io::Result<PathBuf> {
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-3635): Review the in-guest LiteInst library refusals.
-/// In-guest LiteInst refused a run before starting its guest, because the
-/// runtime cannot honour the request or could not monitor the program.
+/// In-guest LiteInst refused a run, because the runtime cannot honour the
+/// request or could not monitor the program. Most of these refusals happen
+/// before the guest starts; a policy refusal the guest filed and the
+/// in-guest-trap statistics postcondition happen after it ends.
 ///
 /// A type rather than a message, because it crosses the container error
 /// boundary as [`error::FailureKind::PolicyRefusal`] (exit 122).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LiteinstInGuestRefusal {
     backend: Backend,
     reason: String,
+    /// What a guest that did run wrote before the refusal, where the
+    /// operation captured it. The runtime's own fatal diagnostic travels
+    /// on the guest's stderr, so dropping these bytes would leave a
+    /// refusal that can't say why the guest died.
+    output: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+impl std::fmt::Debug for LiteinstInGuestRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Lengths, never the guest's bytes: a diagnostic that prints this
+        // error shouldn't also print whatever the program wrote.
+        f.debug_struct("LiteinstInGuestRefusal")
+            .field("backend", &self.backend)
+            .field("reason", &self.reason)
+            .field(
+                "output",
+                &self
+                    .output
+                    .as_ref()
+                    .map(|(stdout, stderr)| (stdout.len(), stderr.len())),
+            )
+            .finish()
+    }
 }
 
 impl LiteinstInGuestRefusal {
@@ -1443,7 +1468,53 @@ impl LiteinstInGuestRefusal {
         Self {
             backend,
             reason: reason.into(),
+            output: None,
         }
+    }
+
+    /// What the guest wrote before this refusal, where the operation
+    /// captured output. `None` for a refusal before the guest started, and
+    /// for one whose caller captured nothing, exactly as
+    /// `HermitPtraceFailure::policy_refusal_output` answers for ptrace.
+    pub fn policy_refusal_output(&self) -> Option<(&[u8], &[u8])> {
+        self.output
+            .as_ref()
+            .map(|(stdout, stderr)| (stdout.as_slice(), stderr.as_slice()))
+    }
+}
+
+/// Keeps a captured guest's output on `error` when it's an in-guest policy
+/// refusal, so the caller that captured it can still forward what the guest
+/// wrote before the refusal. The refusal stays the error's own type rather
+/// than gaining a context around it, because classification downcasts to it
+/// directly. Every other error passes through untouched: captured bytes
+/// from an ordinary failure aren't a guest's finished word on anything.
+#[cfg(feature = "liteinst")]
+fn preserve_refused_guest_output(
+    mut error: Error,
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+) -> Error {
+    if let Some(refusal) = error.downcast_mut::<LiteinstInGuestRefusal>() {
+        refusal.output = Some((stdout, stderr));
+        // A named runtime exit prints its diagnostic and ends 125 or 126;
+        // a crash prints nothing and ends by signal. Carrying the status
+        // keeps the two apart even when the guest wrote nothing at all.
+        refusal
+            .reason
+            .push_str(&format!(" (the guest {})", guest_status_phrase(status)));
+    }
+    error
+}
+
+/// How a guest ended, in the words a refusal reason uses: an exit status,
+/// or the signal that killed it.
+fn guest_status_phrase(status: ExitStatus) -> String {
+    match (status.code(), status.signal()) {
+        (Some(code), _) => format!("exited with status {code}"),
+        (None, Some(signal)) => format!("was killed by signal {signal}"),
+        (None, None) => format!("ended as {status:?}"),
     }
 }
 
@@ -3001,11 +3072,7 @@ pub struct DeterminismLossRefusal {
 impl DeterminismLossRefusal {
     pub fn new(total: u64, guest_status: ExitStatus) -> Self {
         debug_assert!(total > 0, "a determinism-loss refusal requires a loss");
-        let guest_status = match (guest_status.code(), guest_status.signal()) {
-            (Some(code), _) => format!("exited with status {code}"),
-            (None, Some(signal)) => format!("was killed by signal {signal}"),
-            (None, None) => format!("{guest_status:?}"),
-        };
+        let guest_status = guest_status_phrase(guest_status);
         Self {
             total,
             guest_status,
@@ -5510,6 +5577,18 @@ async fn dispatch_output_backend(
                 settled?;
                 refuse_in_guest_trap_patching(backend, patched)
             })();
+            // A refusal here ends a guest that already ran, and its stderr
+            // may hold the only name for why it died. Keep the captured
+            // bytes on the typed refusal before finalization can wrap it,
+            // so the caller that captured them still forwards them.
+            let result = result.map_err(|error| {
+                preserve_refused_guest_output(
+                    error,
+                    status,
+                    output.stdout.clone(),
+                    output.stderr.clone(),
+                )
+            });
             detcore::combine_finalization(result, finalized)?;
             return Ok(Output {
                 status,
@@ -7994,6 +8073,92 @@ mod tests {
         assert!(
             detcore::detlog::determinism_loss().is_some_and(|loss| loss.contains("3 patched")),
             "the refusal must record a determinism loss"
+        );
+    }
+
+    /// A captured in-guest run that ends in a policy refusal keeps what the
+    /// guest wrote on the typed refusal itself, so classification still
+    /// downcasts to it directly and a finalization failure wrapping it
+    /// keeps it in the chain. Other errors don't gain output they didn't
+    /// earn, and a refusal before the guest started carries none.
+    #[test]
+    #[cfg(feature = "liteinst")]
+    fn a_captured_in_guest_refusal_keeps_the_guest_output() {
+        let refusal = |reason: &str| {
+            Error::new(LiteinstInGuestRefusal::for_backend(
+                Backend::InGuestTrap,
+                reason.to_owned(),
+            ))
+        };
+        assert_eq!(
+            refusal("before the guest")
+                .downcast_ref::<LiteinstInGuestRefusal>()
+                .unwrap()
+                .policy_refusal_output(),
+            None
+        );
+
+        let error = preserve_refused_guest_output(
+            refusal("no guest process reported"),
+            ExitStatus::Exited(126),
+            b"thread 1\n".to_vec(),
+            b"reverie-liteinst tool error: birth failed\n".to_vec(),
+        );
+        assert_eq!(
+            error
+                .downcast_ref::<LiteinstInGuestRefusal>()
+                .unwrap()
+                .policy_refusal_output(),
+            Some((
+                b"thread 1\n".as_slice(),
+                b"reverie-liteinst tool error: birth failed\n".as_slice()
+            ))
+        );
+        // The guest's bytes aren't a diagnostic's to print.
+        let debug = format!("{:?}", error.downcast_ref::<LiteinstInGuestRefusal>());
+        assert!(!debug.contains("birth failed"), "{debug}");
+
+        // Finalization failing too doesn't lose them: only the primary is
+        // the chain's source.
+        let wrapped =
+            detcore::combine_finalization::<()>(Err(error), Err(Error::msg("cleanup failed")))
+                .unwrap_err();
+        assert_eq!(
+            wrapped
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<LiteinstInGuestRefusal>())
+                .and_then(|refusal| refusal.policy_refusal_output()),
+            Some((
+                b"thread 1\n".as_slice(),
+                b"reverie-liteinst tool error: birth failed\n".as_slice()
+            ))
+        );
+
+        let ordinary = preserve_refused_guest_output(
+            Error::msg("exit drain failed"),
+            ExitStatus::Exited(1),
+            b"out".to_vec(),
+            b"err".to_vec(),
+        );
+        assert!(ordinary.downcast_ref::<LiteinstInGuestRefusal>().is_none());
+        assert_eq!(ordinary.to_string(), "exit drain failed");
+
+        // A crash that wrote nothing still isn't a named exit: the reason
+        // names its signal, where a named runtime exit names 125 or 126
+        // beside its own diagnostic on stderr.
+        let crashed = preserve_refused_guest_output(
+            refusal("no guest process reported"),
+            ExitStatus::signaled(libc::SIGSEGV, false),
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(
+            crashed.to_string().contains("was killed by signal"),
+            "{crashed}"
+        );
+        assert!(
+            wrapped.to_string().contains("exited with status 126"),
+            "{wrapped}"
         );
     }
 
