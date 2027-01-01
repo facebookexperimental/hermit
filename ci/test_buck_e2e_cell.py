@@ -3216,7 +3216,8 @@ def defs_source() -> str:
 
 
 def evaluate_cells(routing: str, pmu_on_re: str | None = "true", cpuid_on_re: str | None = None,
-                   plan: dict | None = None, **cells_kwargs) -> dict[str, dict]:
+                   plan: dict | None = None, stock_runner: bool = False,
+                   **cells_kwargs) -> dict[str, dict]:
     """Runs defs.bzl's hermit_e2e_cells over the real plan, or PLAN if given; returns each
     target's attrs by name.
 
@@ -3234,7 +3235,8 @@ def evaluate_cells(routing: str, pmu_on_re: str | None = "true", cpuid_on_re: st
             return lambda **kwargs: targets.__setitem__(kwargs["name"], kwargs)
         return _Anything()
 
-    config = {("hermit_e2e", "routing"): routing}
+    config = {("hermit_e2e", "routing"): routing,
+              ("hermit_e2e", "stock_runner"): "true" if stock_runner else "false"}
     if pmu_on_re is not None:
         config[("hermit_e2e", "pmu_on_re")] = pmu_on_re
     if cpuid_on_re is not None:
@@ -3843,6 +3845,20 @@ class PmuOnReDefaultTest(unittest.TestCase):
         self.assertIsNotNone(match, "runner.rs strict_run_arms_the_preemption_timer")
         backends = sorted(part.strip().strip('"') for part in match.group(1).split("|"))
         self.assertEqual(sorted(defs["PMU_TIMER_BACKENDS"]), backends)
+
+
+    def test_no_cell_carries_a_label_that_picks_another_ci_job(self) -> None:
+        # CI reads "heavyweight" as job selection: on 2026-12-26 it moved
+        # these cells to hosts many of them can't run on. Read the labels the
+        # rule really gets, in every routing, stock twins included.
+        for routing in ("local", "hybrid"):
+            targets = evaluate_cells(routing, stock_runner=True)
+            self.assertTrue(any(name.endswith("-stock") for name in targets))
+            for name, target in targets.items():
+                picked = [label for label in target.get("labels", []) if label.startswith("heavyweight")]
+                self.assertEqual(picked, [], name)
+                if name.endswith("-stock"):
+                    self.assertIn("hermit_e2e_route_local", target["labels"], name)
 
 
 if __name__ == "__main__":

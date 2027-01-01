@@ -447,11 +447,8 @@ def hermit_e2e_cells(plan, re_exclusions, bundle = ":bundle", runner = "cell.sh"
             ]
             + (["hermit_e2e_container_" + container.replace("-", "_")] if container else [])
             + (["hermit_e2e_re_cpuid_faulting"] if re_properties else [])
-            # A local cell holds a tracing slot while it runs (cell.sh);
-            # four Buck permits keep most waiting in Buck, where it
-            # doesn't touch the cell's deadline. The label is inert
-            # outside TPX.
-            + (["heavyweight"] if where == "local" else [])
+            # No "heavyweight" here: CI reads it as job selection. A local
+            # cell waits for its tracing slot in cell.sh instead.
             + labels,
             re_properties = re_properties,
             route = where,
@@ -491,7 +488,6 @@ def hermit_e2e_cells(plan, re_exclusions, bundle = ":bundle", runner = "cell.sh"
                     "hermit_e2e",
                     "hermit_e2e_stock",
                     "hermit_e2e_route_local",
-                    "heavyweight",
                     "hermit_e2e_backend_" + cell["backend"],
                 ] + (["hermit_e2e_container_" + container.replace("-", "_")] if container else []) + labels,
                 test_rule_timeout_ms = 900000,
