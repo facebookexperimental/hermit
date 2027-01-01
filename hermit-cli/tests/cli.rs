@@ -29109,8 +29109,8 @@ fn assert_admitted_sends_match_linux(test: &str, on: AdmittedOn, cases: &[(&str,
             log.contains(":: Success: deterministic. Determinism verified."),
             "--verify on kvm, {mode} {call}: verification failed:\n{log}"
         );
-        // A match of two empty logs is no parity
-        // (`empty_log_comparison_matches_but_is_never_parity`).
+        // Two empty logs don't match at all now, let alone as parity
+        // (`an_empty_side_refuses_the_comparison_by_name`).
         assert_bitwise_parity(report, &format!("--verify on kvm, {mode} {call}"));
     }
 }

@@ -1740,13 +1740,15 @@ pub fn setup_double_run(
     let path2 = PathBuf::from(file2.path());
 
     // Override global settings.  Unfortunately we lose the log output to the
-    // screen.
+    // screen, and to a `--log-file` the user named: each leg's tracing has
+    // to land in the log the comparison reads, which is what
+    // `redirect_log_to` guarantees.
     let mut global = global.clone();
-    global.log_file = Some(path1);
+    global.redirect_log_to(path1);
     global.log = Some(verification_log_level(global.log, strictness, false));
 
     let mut global2 = global.clone();
-    global2.log_file = Some(path2);
+    global2.redirect_log_to(path2);
     Ok(((global, file1), (global2, file2)))
 }
 
@@ -2237,6 +2239,30 @@ pub(crate) fn lock_failed_verification_logs_for_read(
     Ok(locks)
 }
 
+/// Why a comparison that counted no records on a side can't be believed,
+/// naming that side, or `None` when both sides contributed records.
+///
+/// Zero records never means the guest did nothing worth comparing. It means
+/// the log the comparison read wasn't the log the run wrote, or the record
+/// envelope filtered everything the run produced, and either way an equal
+/// pair of empty streams says nothing about the guest.
+fn empty_comparison_refusal(
+    label1: &str,
+    left: usize,
+    label2: &str,
+    right: usize,
+) -> Option<String> {
+    let empty = match (left, right) {
+        (0, 0) => format!("{label1} and {label2} each contributed no compared log records"),
+        (0, _) => format!("{label1} contributed no compared log records"),
+        (_, 0) => format!("{label2} contributed no compared log records"),
+        _ => return None,
+    };
+    Some(format!(
+        "{empty} ({left} vs {right}), so the log comparison has nothing to certify."
+    ))
+}
+
 pub fn compare_two_runs(
     first: ComparedRun<'_>,
     second: ComparedRun<'_>,
@@ -2417,20 +2443,52 @@ fn compare_two_runs_with_unsupported_scan(
                     unobserved[0], unobserved[1]
                 );
             }
-            if summary.diff_found {
+            // A comparison with nothing on a side certifies nothing, however
+            // equal the two empty streams are. This is the guard that was
+            // missing when `record start --verify --log-file` sent both legs'
+            // tracing to the user's file and reported "replay matched
+            // recording" over 0 versus 0 records; the scorecard already
+            // refused such a cell, but the command a person runs did not.
+            // The comparator's own refusal is more specific when it has one.
+            let empty_side = empty_comparison_refusal(
+                label1,
+                summary.compared_left,
+                label2,
+                summary.compared_right,
+            );
+            if let Some(reason) = &empty_side
+                && summary.refusal_reason.is_none()
+            {
+                eprintln!(
+                    "REFUSING to compare: {reason} This is a NO-RESULT, not a difference and not a match."
+                );
+            }
+            if summary.diff_found || empty_side.is_some() {
                 failed = true;
-                if let Some(refusal_reason) = summary.refusal_reason.clone() {
+                if let Some(refusal_reason) = summary.refusal_reason.clone().or(empty_side.clone())
+                {
                     comparison_refusal_reason = Some(refusal_reason);
                 } else {
                     observed_divergence = true;
                 }
-                first_divergent_scheduler_turn = summary.first_divergent_scheduler_turn;
-                first_divergent_record_positions = summary.first_divergent_record_positions;
-                first_divergent_virtual_nanoseconds = summary.first_divergent_virtual_nanoseconds;
-                // Set inside this `diff_found` arm, matching its two siblings
-                // above.
-                //
-                // The arm is DEFENCE, not the source of the guarantee, and the
+                // A refused comparison names no first difference. For N
+                // versus 0 the comparator does report one (record 1, with a
+                // left message), and publishing it beside `no_result` would
+                // claim an observed difference nothing observed; the
+                // scorecard reader rejects that contradiction by name. The
+                // comparator's own refusal already leaves these None.
+                if comparison_refusal_reason.is_none() {
+                    first_divergent_scheduler_turn = summary.first_divergent_scheduler_turn;
+                    first_divergent_record_positions = summary.first_divergent_record_positions;
+                    first_divergent_virtual_nanoseconds =
+                        summary.first_divergent_virtual_nanoseconds;
+                    first_divergent_record = summary.first_divergent_record;
+                    first_divergent_syscall = summary.first_divergent_syscall;
+                    first_divergent_left_message = summary.first_divergent_left_message.clone();
+                    first_divergent_right_message = summary.first_divergent_right_message.clone();
+                }
+                // The position fields above are set inside this arm, which
+                // is DEFENCE, not the source of the guarantee, and the
                 // difference matters to whoever edits this next: a matching pair
                 // already yields `None` from the comparator, because
                 // `first_divergent_record` is computed from `first_different`,
@@ -2443,11 +2501,7 @@ fn compare_two_runs_with_unsupported_scan(
                 // It is kept because it costs nothing and it is what holds the
                 // invariant if the comparator ever starts reporting a position
                 // on a match.
-                first_divergent_record = summary.first_divergent_record;
-                first_divergent_syscall = summary.first_divergent_syscall;
-                first_divergent_left_message = summary.first_divergent_left_message.clone();
-                first_divergent_right_message = summary.first_divergent_right_message.clone();
-                if summary.refusal_reason.is_none() {
+                if comparison_refusal_reason.is_none() {
                     eprintln!(
                         ":: {}",
                         format!("Log differences found between {label1} and {label2}.")
@@ -4328,7 +4382,7 @@ mod tests {
     fn identical_outputs_verify_successfully() {
         let left = output(0, b"hello\n", b"");
         let right = left.clone();
-        let (log1, log2) = empty_logs();
+        let (log1, log2) = logs_with_identical_detlog();
 
         let outcome = compare(&left, log1, &right, log2).unwrap();
         assert_eq!(outcome.verdict, Verdict::Matched);
@@ -4352,7 +4406,7 @@ mod tests {
     fn nonzero_exit_with_matching_outputs_reports_verified() {
         let left = output(3, b"hello\n", b"oops\n");
         let right = left.clone();
-        let (log1, log2) = empty_logs();
+        let (log1, log2) = logs_with_identical_detlog();
 
         let outcome = compare(&left, log1, &right, log2).unwrap();
         assert_eq!(outcome.verdict, Verdict::Matched);
@@ -5491,34 +5545,93 @@ mod tests {
 
     // The `--verify-json` payload names the comparison in the JSON itself, so a
     // downstream ratchet can gate on bitwise parity without out-of-band knowledge.
-    /// FINDING 2, NEGATIVE BRACKET. A comparison that consumed ZERO log
-    /// messages must never certify bitwise parity, even though every
-    /// configuration field qualifies and the runs "matched": `diff_vecs`
-    /// returns "no difference" for two empty selections, so configuration
-    /// strictness alone would hand back a green over no work at all.
+    /// A comparison that counted no records on a side is refused by name,
+    /// under either comparator, and never certifies a match -- let alone
+    /// parity. `record start --verify --log-file` reported "replay matched
+    /// recording" over 0 versus 0 records until this guard existed, and the
+    /// scorecard's own zero-count refusal never protected the command a
+    /// person runs.
     #[test]
-    fn empty_log_comparison_matches_but_is_never_parity() {
+    fn an_empty_side_refuses_the_comparison_by_name() {
         let out = output(0, b"hello\n", b"");
+        for strictness in [
+            LogCompareStrictness::Stripped,
+            LogCompareStrictness::Canonical,
+        ] {
+            for (label, left_records, right_records, named) in [
+                ("both empty", 0, 0, "run 1 and run 2 each contributed no"),
+                ("left empty", 0, 1, "run 1 contributed no"),
+                ("right empty", 1, 0, "run 2 contributed no"),
+            ] {
+                let (log1, log2) = empty_logs();
+                let paths = [log1.to_path_buf(), log2.to_path_buf()];
+                if left_records > 0 {
+                    fs::write(&paths[0], detlog_with_value(1)).unwrap();
+                }
+                if right_records > 0 {
+                    fs::write(&paths[1], detlog_with_value(1)).unwrap();
+                }
+                let outcome = compare_with(&out, log1, &out, log2, strictness).unwrap();
+                assert_eq!(outcome.verdict, Verdict::NoResult, "{label} {strictness:?}");
+                assert!(!outcome.verified(), "{label} {strictness:?}");
+                assert_eq!(
+                    outcome.compared_log_messages,
+                    Some(ComparedLogCounts {
+                        left: left_records,
+                        right: right_records
+                    }),
+                    "{label} {strictness:?}"
+                );
+                let report = verification_report(&outcome);
+                assert!(!report.verified, "{label} {strictness:?}");
+                assert!(!report.bitwise_parity, "{label} {strictness:?}");
+                assert!(
+                    matches!(
+                        report.no_result_reason.as_ref(),
+                        Some(NoResultReason::ComparisonRefused { detail })
+                            if detail.contains(named)
+                                && detail.contains(&format!("({left_records} vs {right_records})"))
+                    ),
+                    "{label} {strictness:?}: the refusal must name the empty side: {report:?}"
+                );
+                assert_eq!(report.first_divergent_scheduler_turn, None, "{label}");
+                assert_eq!(report.first_divergent_virtual_nanoseconds, None, "{label}");
+                assert_eq!(report.first_divergent_record, None, "{label}");
+                assert_eq!(report.first_divergent_syscall, None, "{label}");
+                assert_eq!(report.first_divergent_left_message, None, "{label}");
+                assert_eq!(report.first_divergent_right_message, None, "{label}");
+                let error = outcome.into_exit_status().unwrap_err();
+                assert!(
+                    error.to_string().contains(named),
+                    "{label} {strictness:?}: the process error must carry the refusal: {error}"
+                );
+                for path in paths {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+
+        // An observed output difference still outranks the refusal, as it
+        // does for a truncated log: the guest really did differ.
         let (log1, log2) = empty_logs();
+        let paths = [log1.to_path_buf(), log2.to_path_buf()];
+        let outcome = compare(&out, log1, &output(0, b"goodbye\n", b""), log2).unwrap();
+        assert_eq!(outcome.verdict, Verdict::Diverged);
+        assert!(
+            outcome.refused_log_comparison.is_some(),
+            "the refused log comparison stays on the record beside the divergence"
+        );
+        for path in paths {
+            let _ = fs::remove_file(path);
+        }
+
+        // The control: the same outputs over real records still match, so
+        // the guard refuses emptiness rather than comparisons in general.
+        let (log1, log2) = logs_with_identical_detlog();
         let outcome =
             compare_with(&out, log1, &out, log2, LogCompareStrictness::Canonical).unwrap();
-
-        // The verdict itself is legitimately Matched: stdout, stderr and exit
-        // status all agree. Only the PARITY claim is refused.
         assert_eq!(outcome.verdict, Verdict::Matched);
-        assert_eq!(
-            outcome.compared_log_messages,
-            Some(ComparedLogCounts { left: 0, right: 0 })
-        );
-        // The spec still reports a fully-qualifying policy...
-        assert!(outcome.comparison.is_bitwise_parity());
-        // ...and that is exactly why the count is load-bearing.
-        let report = verification_report(&outcome);
-        assert!(report.verified);
-        assert!(
-            !report.bitwise_parity,
-            "zero compared log messages must never certify bitwise parity"
-        );
+        assert!(verification_report(&outcome).bitwise_parity);
     }
 
     /// FINDING 1. Every early exit must leave an invocation-bound record: the
@@ -5787,7 +5900,7 @@ mod tests {
         }
 
         let file = NamedTempFile::new().unwrap();
-        let (log1, log2) = empty_logs();
+        let (log1, log2) = logs_with_identical_detlog();
         let outcome = compare(&same, log1, &output(0, b"goodbye\n", b""), log2).unwrap();
         assert_eq!(outcome.verdict, Verdict::Diverged);
         assert_eq!(outcome.refused_log_comparison, None);
@@ -5835,7 +5948,7 @@ mod tests {
         // NONEMPTY logs: parity may only be claimed when the comparison had
         // data. This test previously used `empty_logs()` and asserted
         // bitwise_parity = true, which codified a green over ZERO compared
-        // events -- see `empty_log_comparison_matches_but_is_never_parity`.
+        // events -- see `an_empty_side_refuses_the_comparison_by_name`.
         let (log1, log2) = logs_with_identical_detlog();
         let outcome =
             compare_with(&out, log1, &out, log2, LogCompareStrictness::Canonical).unwrap();
@@ -6423,7 +6536,9 @@ mod tests {
         .unwrap();
         let report = verification_report(&outcome);
 
-        assert_eq!(outcome.verdict, Verdict::Matched);
+        // An envelope that filtered everything the runs produced refuses,
+        // rather than matching over nothing.
+        assert_eq!(outcome.verdict, Verdict::NoResult);
         assert_eq!(
             outcome.compared_log_messages,
             Some(ComparedLogCounts { left: 0, right: 0 })

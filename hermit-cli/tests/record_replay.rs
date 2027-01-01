@@ -3273,6 +3273,204 @@ fn replay_rejects_an_unsupported_syscall_by_name() {
     );
 }
 
+/// A `--log-file` (or a `--log-ring`) beside a record verification must not
+/// take the legs' tracing away from the logs the comparison reads, and a
+/// comparison with nothing on a side must refuse by name. Both forms used to
+/// report "replay matched recording" over 0 versus 0 records: the open
+/// `--log-file` handle survived the path replacement, and the ring's file
+/// side looked only at that handle.
+#[test]
+fn record_verification_compares_real_records_beside_a_user_log() {
+    let _guard = hermit_record_lock();
+    let guest = &workload("c_getpid").path;
+    let root = tempfile::tempdir().expect("failed to create verification directory");
+    let checked = |label: &str, report_path: &Path| -> serde_json::Value {
+        let report: serde_json::Value = serde_json::from_slice(
+            &fs::read(report_path)
+                .unwrap_or_else(|error| panic!("{label}: no verify JSON: {error}")),
+        )
+        .unwrap_or_else(|error| panic!("{label}: invalid verify JSON: {error}"));
+        assert_eq!(
+            report["verdict"],
+            serde_json::json!("matched"),
+            "{label}: {report}"
+        );
+        assert_eq!(
+            report["bitwise_parity"],
+            serde_json::json!(true),
+            "{label}: {report}"
+        );
+        for side in ["left", "right"] {
+            assert!(
+                report["compared_log_messages"][side]
+                    .as_u64()
+                    .is_some_and(|count| count > 0),
+                "{label}: no {side} records were compared: {report}"
+            );
+        }
+        report
+    };
+    let record = |label: &str, global: &[String], start: &[String]| {
+        let mut command = Command::new("timeout");
+        command
+            .env("HERMIT_MODE", "record")
+            .args(["--kill-after=5s", "45s"])
+            .arg(env!("CARGO_BIN_EXE_hermit"))
+            .args(global)
+            .args([
+                "--log=info",
+                "--backend=ptrace",
+                "record",
+                "start",
+                "--strict",
+                "--verify-strict",
+                "--record-timeout=30",
+            ])
+            .args(start)
+            .arg("--")
+            .arg(guest);
+        command_output(command, label)
+    };
+
+    for (label, global) in [
+        (
+            "log-file",
+            vec![format!(
+                "--log-file={}",
+                root.path().join("user.log").display()
+            )],
+        ),
+        (
+            "log-ring",
+            vec![
+                "--log-ring=1M".to_owned(),
+                format!("--log-ring-file={}", root.path().join("ring.log").display()),
+            ],
+        ),
+    ] {
+        let report_path = root.path().join(format!("{label}.json"));
+        let output = record(
+            &format!("record --verify beside a {label}"),
+            &global,
+            &[
+                "--verify".to_owned(),
+                format!("--verify-json={}", report_path.display()),
+                format!(
+                    "--data-dir={}",
+                    root.path().join(format!("{label}-data")).display()
+                ),
+            ],
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("Success: replay matched recording."),
+            "{label}: {output:?}"
+        );
+        checked(label, &report_path);
+    }
+    // The user's file takes Hermit's notices, never the legs' tracing: the
+    // compared records are in the logs the verification kept for itself.
+    let user_log =
+        fs::read_to_string(root.path().join("user.log")).expect("the user log file must exist");
+    assert!(
+        !user_log.contains("DETLOG"),
+        "the recording's tracing landed in the user's log file:\n{user_log}"
+    );
+
+    // The saved halves, each given a `--log-file` of its own, then compared.
+    let recorded = root.path().join("recorded");
+    let replayed = root.path().join("replayed");
+    for (label, directory, extra) in [
+        ("recording half", &recorded, Vec::new()),
+        (
+            "replay half",
+            &replayed,
+            vec![format!("--verify-replay-of={}", recorded.display())],
+        ),
+    ] {
+        let mut start = vec![format!("--verify-run={}", directory.display())];
+        start.extend(extra);
+        record(
+            label,
+            &[format!(
+                "--log-file={}",
+                root.path().join(format!("{label}.log")).display()
+            )],
+            &start,
+        );
+        let saved = directory.join(hermit::verify_run_record::LOG);
+        assert!(
+            fs::metadata(&saved).is_ok_and(|metadata| metadata.len() > 0),
+            "{label}: the saved log {saved:?} is empty"
+        );
+    }
+    let compare = |label: &str, report_path: &Path| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hermit"));
+        command
+            .arg("log-diff")
+            .arg("--verify-json")
+            .arg(report_path)
+            .arg(&recorded)
+            .arg(&replayed);
+        let rendered = format!("{command:?}");
+        let output = hermit_test::hermit_output(&rendered, &mut command);
+        assert_ne!(output.status.code(), Some(124), "{label} hung: {rendered}");
+        output
+    };
+    let report_path = root.path().join("pair.json");
+    let output = compare("saved pair", &report_path);
+    assert!(output.status.success(), "saved pair: {output:?}");
+    checked("saved pair", &report_path);
+
+    // Empty one side and the same comparison refuses, naming that side,
+    // rather than matching or diverging over nothing.
+    fs::write(replayed.join(hermit::verify_run_record::LOG), "").unwrap();
+    let report_path = root.path().join("empty.json");
+    let output = compare("emptied replay", &report_path);
+    assert!(
+        !output.status.success(),
+        "an emptied replay log must not verify: {output:?}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("the replay contributed no compared log records"),
+        "the refusal must name the empty side:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("Success: replay matched recording."),
+        "{stderr}"
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report_path).expect("no verify JSON")).unwrap();
+    assert_eq!(
+        report["verdict"],
+        serde_json::json!("no_result"),
+        "{report}"
+    );
+    assert_eq!(report["verified"], serde_json::json!(false), "{report}");
+    // A refused comparison publishes no counts; the detail carries them.
+    assert_eq!(
+        report["compared_log_messages"],
+        serde_json::Value::Null,
+        "{report}"
+    );
+    for field in [
+        "first_divergent_scheduler_turn",
+        "first_divergent_virtual_nanoseconds",
+        "first_divergent_record",
+        "first_divergent_syscall",
+        "first_divergent_left_message",
+        "first_divergent_right_message",
+    ] {
+        assert_eq!(report[field], serde_json::Value::Null, "{field}: {report}");
+    }
+    assert!(
+        report["no_result_reason"]["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("the replay contributed no")),
+        "{report}"
+    );
+}
+
 /// Records and replays each of `names` (`record start --verify`), under one
 /// hold of the record lock.
 fn record_replay_baseline_workloads(names: &[&str]) {

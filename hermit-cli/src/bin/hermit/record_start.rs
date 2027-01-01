@@ -1339,7 +1339,9 @@ impl StartOpts {
         fs::File::create_new(&log_path)
             .with_context(|| format!("creating the verification log {}", log_path.display()))?;
         let mut run_global = global.clone();
-        run_global.log_file = Some(log_path);
+        // Not a plain path replacement: the saved log has to win over an
+        // open `--log-file`, or the pair compares two empty files.
+        run_global.redirect_log_to(log_path);
         run_global.log = Some(super::verify::verification_log_level(
             global.log, strictness, false,
         ));

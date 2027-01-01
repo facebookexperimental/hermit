@@ -19,6 +19,7 @@ use clap::Parser;
 use hermit::Backend;
 use tracing::metadata::LevelFilter;
 
+use super::tracing::BoundedWriter;
 use super::tracing::CappedWriter;
 use super::tracing::LogBudget;
 use super::tracing::TracingGuard;
@@ -71,6 +72,9 @@ pub struct GlobalOpts {
 
     /// Log to a file instead of the terminal. The path is resolved on the HOST,
     /// exactly like a shell redirect, not inside the container the guest runs in.
+    /// A verification keeps its own log for each run, so under `--verify` or
+    /// `--verify-run` this file takes only Hermit's notices, not the runs'
+    /// tracing.
     #[clap(long, value_name = "FILE", env = "HERMIT_LOG_FILE", group = HOST_OUTPUTS)]
     pub log_file: Option<PathBuf>,
 
@@ -292,6 +296,23 @@ impl GlobalOpts {
         Ok(())
     }
 
+    /// Send this copy's tracing to `path`, an internal log Hermit chose
+    /// itself, instead of wherever the user asked.
+    ///
+    /// The open `--log-file` handle goes with the old path. Tracing prefers
+    /// the handle, because only it still names the host's file from inside
+    /// the container, so a copy that kept it would go on writing to the
+    /// user's file however the path was replaced. That is exactly what
+    /// `record start --verify --log-file` did: both legs wrote to the user's
+    /// file, the two temporary logs the comparison reads stayed empty, and
+    /// the empty comparison read as a match over zero records. Hermit's
+    /// notices still go to the user's file, through the sink `main`
+    /// installed from that handle.
+    pub(crate) fn redirect_log_to(&mut self, path: PathBuf) {
+        self.log_file = Some(path);
+        self.log_file_handle = None;
+    }
+
     /// Send Hermit's notices to the host log file, when the run has one.
     /// Call from `main` right after `open_log_file` and before any container
     /// exists, so a forked child inherits the sink with the descriptor
@@ -442,52 +463,55 @@ impl GlobalOpts {
         guard
     }
 
+    /// The file this copy's tracing goes to, when it has one.
+    ///
+    /// One resolution for every subscriber, the ring's file side included.
+    /// The ring used to look only at the open `--log-file` handle, so a
+    /// verification under `--log-ring` sent its legs' tracing to the ring
+    /// and stderr while the logs the comparison reads stayed empty -- the
+    /// same vacuous match `--log-file` produced, by the other door.
+    fn log_file_writer(
+        &self,
+        limit: impl FnOnce() -> u64,
+    ) -> Option<CappedWriter<BoundedWriter<File>>> {
+        let file = if let Some(handle) = &self.log_file_handle {
+            // Each subscriber needs an owned File; `try_clone` dups the
+            // descriptor, so every run writes through the same host-side
+            // open file.
+            handle
+                .try_clone()
+                .expect("cannot duplicate the host log file descriptor")
+        } else {
+            // An internal caller set the path directly rather than going
+            // through `open_log_file` -- verify's double-run setup and
+            // `record --verify-run`, which create their own files and are
+            // measured NOT to hit the namespace problem.
+            File::create(self.log_file.as_ref()?).expect("Failed to open log file")
+        };
+        // Bounded so a run that makes no progress cannot fill the disk: a
+        // livelocked guest logged 928.8 GiB over 11.7 hours before this.
+        // The bound is on the LOG only; the run is unaffected.
+        Some(CappedWriter::file(file, limit(), self.log_budget()))
+    }
+
     fn install_tracing_for_backend(&self, backend: Backend) -> Option<TracingGuard> {
         if let (Some(ring_file), Some(capacity)) = (&self.log_ring_handle, self.log_ring) {
             let ring = super::log_ring::LogRing::create(ring_file, capacity)
                 .unwrap_or_else(|e| panic!("cannot map the --log-ring file: {e}"));
-            let file = self.log_file_handle.as_ref().map(|handle| {
-                let limit = log_max_bytes().unwrap_or_else(|e| panic!("{e}"));
-                CappedWriter::file(
-                    handle
-                        .try_clone()
-                        .expect("cannot duplicate the host log file descriptor"),
-                    limit,
-                    self.log_budget(),
-                )
-            });
             return Some(super::tracing::init_ring_tracing(
                 self.log,
                 super::log_ring::RingWriter::new(ring),
-                file,
+                // A malformed bound is fatal rather than silently defaulted,
+                // so a typo in the value meant to DISABLE the bound cannot
+                // quietly re-enable it.
+                self.log_file_writer(|| log_max_bytes().unwrap_or_else(|e| panic!("{e}"))),
                 self.log_budget(),
                 backend,
             ));
         }
-        if let Some(handle) = &self.log_file_handle {
-            // Each subscriber needs an owned File; `try_clone` dups the descriptor,
-            // so every run writes through the same host-side open file.
-            let file_writer = handle
-                .try_clone()
-                .expect("cannot duplicate the host log file descriptor");
-            let limit = self.file_log_limit().unwrap_or_else(|e| panic!("{e}"));
-            let file_writer = CappedWriter::file(file_writer, limit, self.log_budget());
-            Some(init_sync_file_tracing(self.log, file_writer, backend))
-        } else if let Some(path) = &self.log_file {
-            // An internal caller set the path directly rather than going through
-            // `open_log_file` -- today that is verify's double-run setup, which
-            // creates its own temp files and is measured NOT to hit the namespace
-            // problem. Keep the historical behaviour for those, rather than changing
-            // a path this task did not investigate.
-            let file_writer = File::create(path).expect("Failed to open log file");
-            // Bounded so a run that makes no progress cannot fill the disk: a
-            // livelocked guest logged 928.8 GiB over 11.7 hours before this.
-            // The bound is on the LOG only; the run is unaffected.
-            // A malformed bound is fatal rather than silently defaulted, so a
-            // typo in the value meant to DISABLE the bound cannot quietly
-            // re-enable it.
-            let limit = self.file_log_limit().unwrap_or_else(|e| panic!("{e}"));
-            let file_writer = CappedWriter::file(file_writer, limit, self.log_budget());
+        if let Some(file_writer) =
+            self.log_file_writer(|| self.file_log_limit().unwrap_or_else(|e| panic!("{e}")))
+        {
             Some(init_sync_file_tracing(self.log, file_writer, backend))
         } else {
             init_stderr_tracing(self.log, backend, self.log_budget());
@@ -691,6 +715,37 @@ mod tests {
         assert_eq!(tighter_log_limit(1 << 20, Some(64 << 20)), 1 << 20);
         assert_eq!(tighter_log_limit(0, Some(64 << 20)), 0);
         assert_eq!(tighter_log_limit(0, None), 0);
+    }
+
+    /// Redirecting a copy to an internal log must take its tracing there,
+    /// even when the user named a `--log-file` whose handle is already open.
+    /// Keeping the handle is what made `record start --verify --log-file`
+    /// compare two empty temporary logs.
+    #[test]
+    fn a_redirected_log_wins_over_the_open_user_log_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let user = directory.path().join("user.log");
+        let internal = directory.path().join("internal.log");
+        let mut options = log_options(user.clone());
+        options.open_log_file().unwrap();
+
+        // The control: before the redirect, tracing goes to the user's file.
+        let mut writer = options.log_file_writer(|| 0).unwrap();
+        writer.write_all(b"before\n").unwrap();
+        drop(writer);
+
+        let mut copy = options.clone();
+        copy.redirect_log_to(internal.clone());
+        let mut writer = copy.log_file_writer(|| 0).unwrap();
+        writer.write_all(b"after\n").unwrap();
+        drop(writer);
+
+        assert_eq!(std::fs::read_to_string(&user).unwrap(), "before\n");
+        assert_eq!(std::fs::read_to_string(&internal).unwrap(), "after\n");
+        assert!(
+            options.log_file_handle.is_some(),
+            "the original keeps the user's file; only the copy was redirected"
+        );
     }
 
     /// A reported event is a real tracing record in the run's log file, at
