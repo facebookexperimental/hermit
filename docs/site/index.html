@@ -144,7 +144,7 @@
     <section id="try-hermit" class="section try-section" aria-labelledby="try-title">
       <div class="section-heading">
         <h2 id="try-title">Try Hermit</h2>
-        <p><a href="https://github.com/rrnewton/hermit#install-from-source">Install Hermit on x86-64 Linux</a>, then try reading random bytes:</p>
+        <p><a href="https://github.com/facebookexperimental/hermit#install-from-source">Install Hermit on x86-64 Linux</a>, then try reading random bytes:</p>
       </div>
       <div class="command-example">
         <span class="command-label">In your terminal</span>
@@ -152,7 +152,7 @@
       </div>
       <div class="reading-width">
         <p>Run the command twice. With the same Hermit build and random seed, it prints the same bytes. Hermit supplies repeatable data when the program asks Linux for randomness.</p>
-        <p>To run your own program, place <code>hermit run --</code> before its command. The <a href="https://github.com/rrnewton/hermit/blob/main/docs/USER_GUIDE.md">user guide</a> explains host requirements, clock settings, and schedule exploration.</p>
+        <p>To run your own program, place <code>hermit run --</code> before its command. The <a href="https://github.com/facebookexperimental/hermit/blob/main/docs/USER_GUIDE.md">user guide</a> explains host requirements, clock settings, and schedule exploration.</p>
       </div>
       <article class="replay-panel" aria-labelledby="replay-title">
         <div>
@@ -163,8 +163,8 @@
           <p>Record a program execution, then replay it to investigate a failure. Hermit offers a workflow similar to <a href="https://rr-project.org/">Mozilla's rr</a>, with GDB debugging. Its experimental Debug Adapter Protocol (DAP) adapter is tested end to end with GDB 17.2, including reverse stepping through a recording; other GDB versions are not tested. See the instructions below for details.</p>
           <p>Record/replay supports fewer workloads than deterministic execution.</p>
           <div class="text-links">
-            <a href="https://github.com/rrnewton/hermit/blob/main/docs/USER_GUIDE.md#record-and-replay">Record/replay guide <span aria-hidden="true">&rarr;</span></a>
-            <a href="https://github.com/rrnewton/hermit#debug-adapter-protocol">DAP status and instructions <span aria-hidden="true">&rarr;</span></a>
+            <a href="https://github.com/facebookexperimental/hermit/blob/main/docs/USER_GUIDE.md#record-and-replay">Record/replay guide <span aria-hidden="true">&rarr;</span></a>
+            <a href="https://github.com/facebookexperimental/hermit#debug-adapter-protocol">DAP status and instructions <span aria-hidden="true">&rarr;</span></a>
           </div>
         </div>
       </article>
@@ -181,7 +181,7 @@
           <h3>Hermit</h3>
           <p>A command-line tool for repeatable execution and concurrency testing of x86-64 Linux programs. Hermit uses Reverie to intercept system calls and processor events, then controls scheduling, time, and other inputs to the program.</p>
           <div class="card-links">
-            <a href="https://github.com/rrnewton/hermit">Source <span aria-hidden="true">&nearr;</span></a>
+            <a href="https://github.com/facebookexperimental/hermit">Source <span aria-hidden="true">&nearr;</span></a>
             <a href="hermit/index.html">Rust API <span aria-hidden="true">&rarr;</span></a>
           </div>
         </article>
@@ -202,7 +202,7 @@
             <a href="https://github.com/iu-parfunc/liteinst">Original LiteInst <span aria-hidden="true">&nearr;</span></a>
             <a href="https://doi.org/10.1145/2908080.2908084">PLDI '16 &mdash; Living on the edge <span aria-hidden="true">&nearr;</span></a>
             <a href="https://doi.org/10.1145/3062341.3062344">PLDI '17 &mdash; Instruction punning <span aria-hidden="true">&nearr;</span></a>
-            <a href="https://github.com/rrnewton/hermit#execution-backends">Hermit integration <span aria-hidden="true">&rarr;</span></a>
+            <a href="https://github.com/facebookexperimental/hermit#execution-backends">Hermit integration <span aria-hidden="true">&rarr;</span></a>
           </div>
         </article>
       </div>
@@ -239,14 +239,14 @@
           <h3>Boot and inspect Linux under QEMU</h3>
           <p>A minimal Linux guest boots under QEMU with Hermit's controlled thread scheduling and QEMU's instruction-based clock. Repeated boots matched after log normalization. Separate experiments with the drgn kernel debugger reproduced kernel task lists at chosen stopping points.</p>
           <div class="card-links">
-            <a href="https://github.com/rrnewton/hermit/blob/main/docs/QEMU_BOOT.md">QEMU boot guide <span aria-hidden="true">&rarr;</span></a>
+            <a href="https://github.com/facebookexperimental/hermit/blob/main/docs/QEMU_BOOT.md">QEMU boot guide <span aria-hidden="true">&rarr;</span></a>
           </div>
         </article>
         <article class="example-card accent-blue">
           <h3>Reproduce a btrfs concurrency bug</h3>
           <p>With a historical bug restored in an instrumented btrfs-convert and its progress timer replaced by a pipe, Hermit's chaos scheduler triggered a use-after-free. Repeating the seed reproduced the same failure report; the fixed version had no such crashes in the same sweep.</p>
           <div class="card-links">
-            <a href="https://github.com/rrnewton/hermit/blob/main/docs/USER_GUIDE.md#chaos-mode">Explore thread schedules <span aria-hidden="true">&rarr;</span></a>
+            <a href="https://github.com/facebookexperimental/hermit/blob/main/docs/USER_GUIDE.md#chaos-mode">Explore thread schedules <span aria-hidden="true">&rarr;</span></a>
           </div>
         </article>
         <article class="example-card accent-gold">
@@ -260,11 +260,11 @@
   <footer>
     <a class="footer-brand" href="#top">Hermetic Infra</a>
     <nav aria-label="Project links">
-      <a href="https://github.com/rrnewton/hermit">Source</a>
-      <a href="https://github.com/rrnewton/hermit#more-documentation">Documentation</a>
-      <a href="https://github.com/rrnewton/hermit/tree/main/examples">Examples</a>
-      <a href="https://github.com/rrnewton/hermit/issues">Report an issue</a>
-      <a href="https://github.com/rrnewton/hermit/tree/main/docs/site">Page source</a>
+      <a href="https://github.com/facebookexperimental/hermit">Source</a>
+      <a href="https://github.com/facebookexperimental/hermit#more-documentation">Documentation</a>
+      <a href="https://github.com/facebookexperimental/hermit/tree/main/examples">Examples</a>
+      <a href="https://github.com/facebookexperimental/hermit/issues">Report an issue</a>
+      <a href="https://github.com/facebookexperimental/hermit/tree/main/docs/site">Page source</a>
     </nav>
   </footer>
 </body>
