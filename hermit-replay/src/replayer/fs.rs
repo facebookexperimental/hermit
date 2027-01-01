@@ -309,8 +309,8 @@ fn write_replay_output_once(
 async fn emit_replay_output_with<W>(
     output_fd: RawFd,
     bytes: &[u8],
-    file_offset: Option<i64>,
-    advances_output_offset: bool,
+    mut file_offset: Option<i64>,
+    mut advances_output_offset: bool,
     write_once: &mut W,
 ) -> std::io::Result<()>
 where
@@ -368,6 +368,14 @@ where
             }
             Err(error) => {
                 if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                // A pipe, a socket or a terminal has no offsets, so a
+                // positioned write to it fails before it writes anything.
+                // Those take the recorded bytes in the order of the writes.
+                if error.raw_os_error() == Some(libc::ESPIPE) && file_offset.is_some() {
+                    file_offset = None;
+                    advances_output_offset = false;
                     continue;
                 }
                 if error.kind() == std::io::ErrorKind::WouldBlock {
@@ -1931,6 +1939,34 @@ mod tests {
             unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_APPEND,
             0
         );
+    }
+
+    /// A recording made with its output in a file has an offset for each
+    /// write. An output that cannot seek takes the bytes in write order, also
+    /// where the guest went back and wrote over an earlier byte.
+    #[tokio::test]
+    async fn positioned_replay_output_streams_where_it_cannot_seek() {
+        async fn emit(output: RawFd) {
+            emit_replay_output(output, b"AB", Some(5), true)
+                .await
+                .unwrap();
+            emit_replay_output(output, b"C", Some(0), false)
+                .await
+                .unwrap();
+        }
+
+        let (mut reader, pipe) = std::io::pipe().unwrap();
+        emit(pipe.as_raw_fd()).await;
+        drop(pipe);
+        let mut received = Vec::new();
+        reader.read_to_end(&mut received).unwrap();
+        assert_eq!(received, b"ABC");
+
+        let (output, mut peer) = UnixStream::pair().unwrap();
+        emit(output.as_raw_fd()).await;
+        let mut received = [0; 3];
+        peer.read_exact(&mut received).unwrap();
+        assert_eq!(&received, b"ABC");
     }
 
     #[tokio::test]
