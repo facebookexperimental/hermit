@@ -10730,7 +10730,7 @@ pub struct CpuProfileHostFactEvidence {
     /// The attempt number of the row whose run is quoted.
     pub quoted_attempt: u64,
     /// The refusing host's CPU model, from its `/proc/cpuinfo`
-    /// ([`host_cpu_model`]). Every skip row names one: only an FPU-reload
+    /// (`host_cpu_model`). Every skip row names one: only an FPU-reload
     /// refusal carries a CPU in its own suffix, so the XCR0 and
     /// kernel-floor facts would otherwise say nothing about the machine
     /// that refused, which is the one thing a reader needs to reproduce it.

@@ -9,7 +9,7 @@
 //! The typed x86-64-v3 host-fact refusal of one finished Hermit run,
 //! shared by the integration-test harnesses that convert it into a
 //! counted skip. A host fact is a refusal Hermit itself treats as a
-//! fact of the host (the forms [`is_host_fact_reason`] accepts): the FPU-reload XINUSE
+//! fact of the host (the forms [`crate::host_fact_v3::is_host_fact_reason`] accepts): the FPU-reload XINUSE
 //! instability and the XCR0 coverage/pairing sentences, plus the
 //! kernel floor checked before the probe. Load- or timing-dependent
 //! refusals (interrupt-counter calibration, an inconclusive cell,
