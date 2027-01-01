@@ -761,7 +761,7 @@ pub fn self_test(root: &Path) -> Result<String, String> {
 /// shell itself is exercised and not only inspected: each repetition's row and
 /// result line with its cause, the node's exit status, the per-repetition log,
 /// the width bound, and a malformed width. A `timeout` shim first on PATH runs
-/// the real GNU timeout with a 1 s bound and 1 s kill grace, so the causes are
+/// the real GNU timeout with a 30 s bound and a short kill grace, so the causes are
 /// matched against timeout's own messages.
 fn stress_standin_bracket(root: &Path) -> Result<String, String> {
     let dir = std::env::temp_dir().join(format!(
@@ -795,17 +795,18 @@ fn run_stress_standin(root: &Path, dir: &Path) -> Result<String, String> {
     // bound is measured rather than assumed. Repetition 3 ends its output
     // without a newline; 5 outlives the bound; 6 also ignores SIGTERM; 7 prints
     // timeout's KILL message itself; 8 and 9 exit 137 and 124 themselves.
-    // Repetition 6 ignores SIGTERM on its first line, before the bookkeeping:
-    // installed after it, a loaded host could let timeout's TERM arrive first,
-    // and the repetition exited 124 instead of waiting for the KILL
-    // (https://github.com/rrnewton/hermit/issues/4226).
+    // Repetition 6 ignores SIGTERM through a small shell that the timeout shim
+    // puts between the real timeout and the stand-in. Ignoring it outside
+    // timeout doesn't work: timeout installs its own SIGTERM handler, and its
+    // program then starts with the default again.
     let standin = dir.join("hermit");
     write_executable(
         &standin,
         &format!(
             "#!/usr/bin/env bash\n\
              rep=${{!#}}; rep=${{rep##*-}}; d={dir}\n\
-             [ \"$rep\" = 6 ] && trap '' TERM\n\
+             [ \"$rep\" = 6 ] && : >\"$d/handler-ready.6\"\n\
+             grep -E '^(State|SigBlk|SigIgn):' /proc/$$/status | tee \"$d/signals.$rep\"\n\
              mkdir \"$d/running.$rep\"\n\
              ls -d \"$d\"/running.* | wc -l >\"$d/peak.$rep\"\n\
              sleep 0.2\n\
@@ -814,8 +815,8 @@ fn run_stress_standin(root: &Path, dir: &Path) -> Result<String, String> {
              2) exit 7;;\n\
              3) printf 'hermit-super-3'; exit 0;;\n\
              4) echo \"stand-in diagnostic $rep\" >&2; exit 3;;\n\
-             5) sleep 5;;\n\
-             6) sleep 10;;\n\
+             5) sleep 120;;\n\
+             6) sleep 120;;\n\
              7) echo \"timeout: sending signal KILL to command 'x'\"; exit 5;;\n\
              8) exit 137;;\n\
              9) exit 124;;\n\
@@ -825,13 +826,14 @@ fn run_stress_standin(root: &Path, dir: &Path) -> Result<String, String> {
         ),
     )?;
     // The node calls `timeout --verbose --kill-after=G T <command...>`; the
-    // shim drops its own directory from PATH and keeps only the command. Only
-    // repetitions 5 and 6 are meant to outlive the bound, so only they get a
-    // short one; the rest get 30 s, so a loaded host cannot time out a
-    // repetition that should exit on its own (9's own 124 then read as
-    // timeout's, at load average 300 on 2026-10-07). Repetition 6 gets 3 s, so
-    // its bash has that long to reach its first line, where it ignores TERM,
-    // and it sleeps 10 s, longer than the bound and the 1 s grace together.
+    // shim drops its own directory from PATH and keeps only the command. The
+    // bound is 30 s for all, because each shell has to start within it: 6 to
+    // ignore SIGTERM, 5 and 6 to record that they ran, and the rest to exit on
+    // their own (at load average 300 on 2026-10-07, 9's own 124 read as
+    // timeout's). That makes the window smaller, not gone. Repetition 5 also
+    // gets a 30 s grace, so a slow death by SIGTERM isn't taken for SIGKILL.
+    // The shim's own times go to timing.<repetition>, not to the repetition's
+    // log: repetition 3 ends its output without a newline.
     let shim_dir = dir.join("bin");
     std::fs::create_dir_all(&shim_dir)
         .map_err(|error| format!("cannot create super stand-in shim dir: {error}"))?;
@@ -839,8 +841,12 @@ fn run_stress_standin(root: &Path, dir: &Path) -> Result<String, String> {
         &shim_dir.join("timeout"),
         "#!/usr/bin/env bash\n\
          rep=${!#}; rep=${rep##*-}\n\
-         case $rep in 5) bound=1;; 6) bound=3;; *) bound=30;; esac\n\
-         PATH=${PATH#*:} exec timeout --verbose --kill-after=1 \"$bound\" \"${@:4}\"\n",
+         grace=1\n\
+         bound=30; [ \"$rep\" = 5 ] && grace=30\n\
+         if [ \"$rep\" = 6 ]; then set -- \"${@:1:3}\" bash -c 'trap \"\" TERM; exec \"$@\"' stand-in-wrapper \"${@:4}\"; fi\n\
+         echo \"stand-in timeout rep=$rep bound=$bound grace=$grace start=$(date +%s.%N)\" >\"${0%/*}/../timing.$rep\"\n\
+         PATH=${PATH#*:} timeout --verbose --kill-after=$grace \"$bound\" \"${@:4}\"; rc=$?\n\
+         echo \"stand-in timeout rep=$rep rc=$rc end=$(date +%s.%N)\" >>\"${0%/*}/../timing.$rep\"; exit $rc\n",
     )?;
     let path = format!(
         "{}:{}",
@@ -937,6 +943,9 @@ fn run_stress_standin(root: &Path, dir: &Path) -> Result<String, String> {
         return Err(format!(
             "super stand-in rows are not passes 01 and 03 with the rest failed: {text}"
         ));
+    }
+    if !dir.join("handler-ready.6").exists() {
+        return Err("super stand-in repetition 6 never signalled its first line".into());
     }
     let mut peak = 0;
     for rep in 1..=REPS {
