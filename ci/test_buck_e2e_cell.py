@@ -1510,7 +1510,13 @@ class CellTest(unittest.TestCase):
         env = self.slot_env(1)
         self.hold_slot(0)
         done, _ = self.run_cell("kvm", CELL_DEADLINE_S="10", **env)
-        self.assert_error(done, "no KVM slot came free within the shared 5s admission budget")
+        self.assertEqual(done["status"], "failed", done)
+        details = details_json(done)
+        self.assertEqual(details["outcome"], "NOT-RUN", details)
+        self.assertTrue(details["reason"].startswith("NOT RUN (slot admission): "), details)
+        # Every reader looks for the marker at the start of the details.
+        self.assertTrue(done["details"].startswith("NOT RUN (slot admission): "), done)
+        self.assertIn("no KVM slot came free within the shared 5s admission budget", details["reason"])
         self.assertEqual(len(self.calls_by("harness")), 0)
 
     def test_local_ptrace_cell_takes_a_tracing_slot(self) -> None:
@@ -1560,8 +1566,8 @@ class CellTest(unittest.TestCase):
 
     def test_a_broken_slot_pool_is_an_error_not_a_denial(self) -> None:
         # Only the poller's own "none" is a denial. A queue lock nobody
-        # can open is a harness failure, and it has to say so apart from
-        # a pool that was merely full.
+        # can open is a harness failure, and calling it not run would
+        # hide a broken pool behind a scheduling story.
         env = self.slot_env(1)
         (self.slot_dir / "queue.lock").mkdir()
         done, _ = self.run_cell("kvm", CELL_DEADLINE_S="10", **env)

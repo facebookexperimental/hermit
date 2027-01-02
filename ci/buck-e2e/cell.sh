@@ -109,6 +109,18 @@ emit_fatal() {
     exit "${2:-0}"
 }
 
+# A cell whose slots were never granted never started, so it says so with the
+# marker every runner uses (result_file.NOT_RUN_MARKER; a test holds the two
+# equal) and the sweep counts it not run. The marker opens the details, where
+# every reader looks for it (run_gated.classify, the sweep), and the JSON object
+# is their last line, as in any cell's record. It stays failed here, though: this
+# script reports exactly one case and has no run failure to carry beside a
+# skip, so a skip would be a green target that ran nothing.
+emit_not_run() {
+    python3 -c 'import json,sys; print(json.dumps({"op":"test_done","test":sys.argv[1],"status":"failed","details":sys.argv[2]+"\n"+json.dumps({"outcome":"NOT-RUN","reason":sys.argv[2]})})); print(json.dumps({"op":"all_done"}))' "$CELL" "NOT RUN (slot admission): $1; the case never started, so this is neither a product failure nor coverage"
+    exit 0
+}
+
 # Exit nonzero for this one: without the artifact protocol there is no runner
 # reading the JSON claim, so exit 0 would be recorded as a pass.
 [[ -n ${TEST_RESULT_ARTIFACTS_DIR:-} && -n ${TEST_RESULT_ARTIFACT_ANNOTATIONS_DIR:-} ]] ||
@@ -421,7 +433,7 @@ PY
         emit_fatal "tracing admission: the $kind slot poller gave no answer ('$SLOT') for $dir"
     fi
     if [[ $SLOT == none ]]; then
-        emit_fatal "tracing admission: no $kind slot came free within the shared $((deadline / 2))s admission budget ($slots slots in $dir); refusing to run unadmitted"
+        emit_not_run "no $kind slot came free within the shared $((deadline / 2))s admission budget ($slots slots in $dir); refusing to run unadmitted"
     fi
     eval "exec $hold>&\${fds[$SLOT]}"
     for fd in "${fds[@]}"; do exec {fd}>&-; done
