@@ -509,9 +509,11 @@ pub fn refused_on_an_inexact_branch_counter(cell: &SelectedCell) -> bool {
             .backend
             .as_deref()
             .is_some_and(strict_run_arms_the_preemption_timer)
-        && cell
-            .strictness()
-            .is_some_and(|strictness| strictness.max_timeslice != MaxTimeslice::Disabled)
+        && ((cell.id.backend.as_deref() == Some("kvm")
+            && !cell.hermit_flags().iter().any(|f| f == "--no-rcb-time"))
+            || cell
+                .strictness()
+                .is_some_and(|strictness| strictness.max_timeslice != MaxTimeslice::Disabled))
 }
 
 pub fn requires_capability(token: &str) -> Result<Option<HostCapability>, String> {
@@ -2480,10 +2482,9 @@ impl SelectedCell {
     /// cell's recipe flags, level flags and probe flag, or a custom cell's
     /// arguments. Chaos and replay cells pass none. The timeslice is the one
     /// hermit resolves from them ([`MaxTimeslice::from_options`]).
-    pub fn strictness(&self) -> Option<CellStrictness> {
-        let level = self.strictness_level()?;
+    pub fn hermit_flags(&self) -> Vec<String> {
         let recipe = &self.test.modes[&self.id.mode];
-        let flags: Vec<String> = match (self.id.mode.as_str(), self.id.backend.as_deref()) {
+        match (self.id.mode.as_str(), self.id.backend.as_deref()) {
             ("verify", Some(backend)) => cell_hermit_args(recipe, backend)
                 .iter()
                 .cloned()
@@ -2496,7 +2497,13 @@ impl SelectedCell {
                 .collect(),
             ("custom", _) => recipe.args.clone(),
             _ => Vec::new(),
-        };
+        }
+    }
+
+    pub fn strictness(&self) -> Option<CellStrictness> {
+        let level = self.strictness_level()?;
+        let recipe = &self.test.modes[&self.id.mode];
+        let flags = self.hermit_flags();
         // The timeslice hermit resolves from these flags. Manifest validation
         // refuses timeslice flags hermit would refuse, so the default stands
         // in only where no flag names one, or for a cell built without that

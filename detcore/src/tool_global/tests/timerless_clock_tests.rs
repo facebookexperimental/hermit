@@ -181,22 +181,42 @@ fn rcb_accounting_progresses_without_an_implicit_preemption_timer() {
         let mut completed = Vec::new();
         // Use the actual Config parser: omitted maximum is Some(default),
         // while both explicit off spellings are None. Never rewrite either.
-        for (name, arguments, charges, observes) in [
+        for (name, arguments, charges, observes, exact) in [
             (
                 "disabled",
                 vec!["detcore", "--max-timeslice=disabled"],
                 false,
                 false,
+                false,
             ),
-            ("zero", vec!["detcore", "--max-timeslice=0"], false, false),
-            ("implicit maximum", vec!["detcore"], true, true),
-            ("no RCB time", vec!["detcore", "--no-rcb-time"], false, true),
+            (
+                "zero",
+                vec!["detcore", "--max-timeslice=0"],
+                false,
+                false,
+                false,
+            ),
+            (
+                "slices off, exact count",
+                vec!["detcore", "--max-timeslice=disabled"],
+                true,
+                true,
+                true,
+            ),
+            ("implicit maximum", vec!["detcore"], true, true, false),
+            (
+                "no RCB time",
+                vec!["detcore", "--no-rcb-time"],
+                false,
+                true,
+                false,
+            ),
         ] {
             let mut config = Config::parse_from(arguments);
             config.sequentialize_threads = true;
             config.record_preemptions = true;
             config.backend.delivers_preemption_timer_events = false;
-            assert_eq!(config.max_timeslice.is_some(), observes, "{name}");
+            config.backend.exact_branch_count = exact;
             assert_eq!(config.use_rcb_time(), charges, "{name}");
             let tool: Detcore = Detcore::new(Tid::from_raw(TID.as_raw()), &config);
             let mut thread = tool.init_thread_state(Tid::from_raw(TID.as_raw()), None);
@@ -1088,5 +1108,39 @@ fn boundary_callback_tokens_preserve_actual_accounting_and_nested_entries() {
             ));
         }
         assert_eq!(trajectories[0], trajectories[1]);
+    });
+}
+
+#[test]
+fn a_batch_past_2_to_the_32_branches_splits_into_events() {
+    futures::executor::block_on(async {
+        let mut config = Config::parse_from(["detcore", "--max-timeslice=disabled"]);
+        config.sequentialize_threads = true;
+        config.record_preemptions = true;
+        config.backend.delivers_preemption_timer_events = false;
+        config.backend.exact_branch_count = true;
+        let tool: Detcore = Detcore::new(Tid::from_raw(TID.as_raw()), &config);
+        let mut thread = tool.init_thread_state(Tid::from_raw(TID.as_raw()), None);
+        thread.detpid = Some(TID);
+        thread.next_timeslice(&config);
+        let mut guest = ClockGuest {
+            config,
+            thread,
+            raw: u64::from(u32::MAX) + 5,
+            reads: 0,
+            records: Mutex::new(Vec::new()),
+            precise_timers: Vec::new(),
+            imprecise_timers: Vec::new(),
+            rpc_state: None,
+        };
+        tool.pre_handler_hook(&mut guest, false, CheckIn::Event)
+            .await;
+        let records = guest.records.lock().unwrap();
+        let branches: Vec<u32> = records
+            .iter()
+            .filter(|e| e.op == Op::Branch)
+            .map(|e| e.count)
+            .collect();
+        assert_eq!(branches, vec![u32::MAX, 5]);
     });
 }

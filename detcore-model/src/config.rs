@@ -2867,10 +2867,12 @@ impl Config {
 
     /// Should we use RCB in computing logical time?
     ///
-    /// The answer is NO either if `--no-rcb-time` is specified or if HW counters are disabled by
-    /// setting `--max-timeslice=disabled`.
+    /// The answer is NO if `--no-rcb-time` is specified. Otherwise a backend
+    /// whose count is exact counts whether or not slices are on, since time
+    /// must move while a guest computes; a backend without one keeps the old
+    /// rule, where only a slice asks for the counter.
     pub fn use_rcb_time(&self) -> bool {
-        self.max_timeslice.is_some() && !self.no_rcb_time
+        !self.no_rcb_time && (self.backend.exact_branch_count || self.max_timeslice.is_some())
     }
 
     /// Whether every chaos timeslice end needs the guest really stopped at
@@ -4922,6 +4924,9 @@ impl LegacyBackendKeys {
         // reports true, is preserved exactly only by the versioned
         // envelope of `encode_backend_config_json`, never by these keys.
         backend.global_rpc_carries_live_tables = false;
+        // Added after the legacy form froze: false, DBT's value; KVM's true
+        // travels only in the versioned envelope.
+        backend.exact_branch_count = false;
         backend
     }
 }
@@ -6257,6 +6262,7 @@ mod tests {
         // Added after the legacy form froze: it reads back as false (see
         // `LegacyBackendKeys::capabilities`).
         backend.global_rpc_carries_live_tables = false;
+        backend.exact_branch_count = false;
         backend
     }
 

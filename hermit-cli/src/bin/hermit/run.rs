@@ -18504,6 +18504,9 @@ impl RunOpts {
         if let Some(notice) = self.small_max_timeslice_notice(installed_skid_margin) {
             crate::app::tracing::write_stderr_diagnostic(&notice);
         }
+        if let Some(notice) = self.no_exact_branch_count_notice() {
+            crate::app::tracing::write_stderr_diagnostic(&notice);
+        }
         // With the notices above, before every check below that can still
         // refuse the run, so an unmonitored startup is stated once whatever
         // happens next (the verdict itself was recorded above, before the
@@ -25843,11 +25846,39 @@ impl RunOpts {
         Ok(())
     }
 
+    /// Whether Detcore builds virtual time from the branch counter here.
+    /// The config doesn't carry the backend yet at validation, so ask the
+    /// selected one, as `Config::use_rcb_time` will once it's set.
+    fn counts_branches_exactly(&self) -> bool {
+        let config = &self.det_opts.det_config;
+        let exact = self.application_backend.map_or_else(
+            || hermit::backend_capabilities(self.selected_backend()).exact_branch_count,
+            |_| {
+                self.adapter_capabilities
+                    .is_some_and(|c| c.exact_branch_count)
+            },
+        );
+        !config.no_rcb_time && exact
+    }
+
     /// Whether this run reads the retired-conditional-branch counter that
-    /// [`Self::refuse_strict_with_inexact_branch_counter`] guards: on a
-    /// backend that arms a PMU preemption timer, with a timeslice.
+    /// [`Self::refuse_strict_with_inexact_branch_counter`] guards.
+    fn no_exact_branch_count_notice(&self) -> Option<String> {
+        (!self.namespace_only
+            && self.det_opts.det_config.max_timeslice.is_none()
+            && !self.det_opts.det_config.no_rcb_time
+            && !self.counts_branches_exactly())
+        .then(|| {
+            "NOTICE: this backend has no exact branch count, so with \
+             --max-timeslice=disabled virtual time moves at system calls, not while a \
+             guest computes.\n"
+                .to_owned()
+        })
+    }
+
     fn reads_the_branch_counter(&self) -> bool {
-        self.arms_pmu_preemption_timer() && self.det_opts.det_config.max_timeslice.is_some()
+        (self.arms_pmu_preemption_timer() && self.det_opts.det_config.max_timeslice.is_some())
+            || (!self.namespace_only && self.counts_branches_exactly())
     }
 
     /// [`Self::reads_the_branch_counter`] for an `analyze` or `bisect` trial.
@@ -25856,7 +25887,9 @@ impl RunOpts {
     /// (alias `--lite`) does not reach `run_with_namespace_only`: the trial
     /// still runs on the backend's runtime and its counter, and is not exempt.
     fn trial_reads_the_branch_counter(&self) -> bool {
-        self.backend_arms_pmu_preemption_timer() && self.det_opts.det_config.max_timeslice.is_some()
+        (self.backend_arms_pmu_preemption_timer()
+            && self.det_opts.det_config.max_timeslice.is_some())
+            || self.counts_branches_exactly()
     }
 
     /// [`Self::refuse_strict_with_inexact_branch_counter`] for an `analyze` or

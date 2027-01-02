@@ -10344,6 +10344,7 @@ mod tests {
         serde_json::json!({
             "tool_shares_guest_descriptor_table": sabre || dbt,
             "global_rpc_carries_live_tables": kvm,
+            "exact_branch_count": kvm,
             "rediscovers_descriptors_after_exec": sabre || dbt,
             "loopback_pollers_yield_to_peers": sabre,
             "guest_clock_reads_bypass_backend": sabre,

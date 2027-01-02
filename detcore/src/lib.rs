@@ -2894,7 +2894,7 @@ impl<T: RunMode> Detcore<T> {
         precise_branch: bool,
         timer_event: bool,
     ) -> Option<Vec<SchedEvent>> {
-        if self.cfg.max_timeslice.is_some() {
+        if self.cfg.max_timeslice.is_some() || self.cfg.use_rcb_time() {
             let precise_timers = !guest.config().imprecise_timers_apply();
             // TODO(T86591083): we might need to not always increment as a hack fix
             // for deterministic virtual time without sequentialize threads.
@@ -2953,7 +2953,7 @@ impl<T: RunMode> Detcore<T> {
                     // re-arm an overshot `interrupt_at` timer.
                 }
                 // Otherwise we're very early, at the prehook of handle_thread_start.
-            } else {
+            } else if self.cfg.max_timeslice.is_some() {
                 panic!(
                     "Invariant violation: end_of_timeslice is None during update_logical_time_rcbs..."
                 )
@@ -2982,15 +2982,21 @@ impl<T: RunMode> Detcore<T> {
                     .then_some(guest.thread_state().armed_instruction_offset)
                     .flatten()
                     .filter(|offset| clock_value >= offset.rcb_target);
+                // Without slices a guest can run more than 2^32 branches
+                // between events, so record full batches first and let the
+                // last one carry the timer and RIP details.
+                let mut remaining = delta_rcbs;
+                while remaining > u64::from(u32::MAX) {
+                    vec.push(with_guest_time(
+                        guest,
+                        SchedEvent::branches(dettid, u32::MAX),
+                    ));
+                    remaining -= u64::from(u32::MAX);
+                }
                 let ev = with_guest_time(
                     guest,
-                    SchedEvent::branches(
-                        dettid,
-                        delta_rcbs
-                            .try_into()
-                            .expect("should not have more than 2^32 branches at once"),
-                    )
-                    .with_instruction_offset(instruction_offset),
+                    SchedEvent::branches(dettid, remaining as u32)
+                        .with_instruction_offset(instruction_offset),
                 );
                 let ev = if guest.thread_state().replaying_lone_slice_end.is_some()
                     && guest.thread_state().lone_slice_end_at_check_in
