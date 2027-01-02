@@ -10,7 +10,10 @@ base: an unknown outcome value fails naming the ID, an omitted outcome
 needs a reason, and a skipped outcome is accepted ONLY with a typed
 host-capability label record beside it (see candidate_labels): the
 capability check decided it up front, by test and host fact. A reason
-alone never accepts a skip. Totals are reported, never asserted.
+alone never accepts a skip. Totals are reported, never asserted. For a
+candidate listed-ids file in particular, the passed total counts listed
+IDs, not tests that executed; only the test runner's own summary can say
+how many tests ran.
 
 Usage:
   ci/census-diff --base DIR --candidate DIR [--dropped FILE] [--report-only]
