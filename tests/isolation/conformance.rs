@@ -2,6 +2,8 @@
 //! ```cargo
 //! [package]
 //! edition = "2024"
+//! [lints.rust]
+//! unexpected_cfgs = { level = "warn", check-cfg = ['cfg(buck_build)'] }
 //! [dependencies]
 //! hermit-manifest-plan = { path = "../../ci/manifest-plan" }
 //! detcore-model = { path = "../../detcore-model" }
