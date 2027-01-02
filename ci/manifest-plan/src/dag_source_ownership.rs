@@ -80,6 +80,12 @@ pub const POST_SPLIT_CORE_NODES: &[ExtensionNode] = &[
         populations: &[],
     },
     ExtensionNode {
+        tag: "check.probe_sharing",
+        labels: &["full"],
+        deps: &["build.workspace_in_pinned_root", "setup.pinned_root_fetch"],
+        populations: &[],
+    },
+    ExtensionNode {
         tag: "check.gvisor_vendoring",
         labels: &["full", "hosted-portable", "portable"],
         deps: &[],

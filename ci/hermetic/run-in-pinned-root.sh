@@ -901,6 +901,55 @@ for name in "${pass_env[@]}"; do
 done
 
 
+# The xstate probe's lock, calibration and decided verdict are shared by
+# every container of one host user, in a private directory used only for
+# that. Without it each container measures the full matrix again, and
+# containers side by side switch each other out of its quiet windows.
+probe_dir=$(python3 - <<'PY2'
+import os, stat
+uid = os.geteuid()
+runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+base = runtime if runtime else f"/run/user/{uid}"
+def unshared(why):
+    print(f"run-in-pinned-root: probe verdict unshared, {why}", file=__import__("sys").stderr)
+    raise SystemExit(0)
+if not os.path.isabs(base) or any(c in base for c in ",\t\r\n"):
+    unshared("runtime path cannot be represented exactly")
+try:
+    base_fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+except FileNotFoundError:
+    if not runtime:
+        raise SystemExit(0)
+    unshared("no runtime directory")
+except OSError:
+    unshared("runtime directory cannot be opened")
+st = os.fstat(base_fd)
+if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or st.st_mode & 0o077:
+    unshared("runtime directory not private")
+try:
+    os.mkdir("hermit-xstate-probe", 0o700, dir_fd=base_fd)
+except FileExistsError:
+    pass
+except OSError:
+    unshared("probe directory cannot be created")
+try:
+    fd = os.open("hermit-xstate-probe", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=base_fd)
+except OSError:
+    unshared("probe directory is not a directory")
+path = os.path.join(base, "hermit-xstate-probe")
+st = os.fstat(fd)
+if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or st.st_mode & 0o077:
+    print("run-in-pinned-root: probe verdict unshared, directory not private", file=__import__("sys").stderr); raise SystemExit(0)
+if not os.access(path, os.W_OK | os.X_OK):
+    print("run-in-pinned-root: probe verdict unshared, directory not writable", file=__import__("sys").stderr); raise SystemExit(0)
+print(path)
+PY2
+) || exit 2
+if [[ -n "$probe_dir" ]]; then
+    extra_mounts+=(--mount "type=bind,source=$probe_dir,destination=/run/hermit-runtime,rw=true,nosuid=true,nodev=true,noexec=true")
+    env_args+=(-e XDG_RUNTIME_DIR=/run/hermit-runtime)
+fi
+
 # Only nodes selecting proc-locks fixtures opt in. Native tests and containers
 # must flock this same host inode: a per-container lock cannot serialize OFD
 # observations across PID namespaces. Never mount the rest of the host runtime.
@@ -952,9 +1001,11 @@ PY
         echo "run-in-pinned-root: invalid proc-locks mount identity" >&2
         exit 2
     }
-    extra_mounts+=(--tmpfs "/run/hermit-proc-locks:rw,nosuid,nodev,noexec,mode=0700")
-    extra_mounts+=(--mount "type=bind,source=$proc_locks_file,destination=/run/hermit-proc-locks/hermit-proc-locks-determinism.lock")
-    env_args+=(-e XDG_RUNTIME_DIR=/run/hermit-proc-locks)
+    if [[ -z "$probe_dir" ]]; then
+        extra_mounts+=(--tmpfs "/run/hermit-runtime:rw,nosuid,nodev,noexec,mode=0700")
+        env_args+=(-e XDG_RUNTIME_DIR=/run/hermit-runtime)
+    fi
+    extra_mounts+=(--mount "type=bind,source=$proc_locks_file,destination=/run/hermit-runtime/hermit-proc-locks-determinism.lock")
     env_args+=(-e "HERMIT_PROC_LOCKS_LEASE_ID=$proc_locks_identity")
 fi
 

@@ -98,6 +98,10 @@ class CargoCacheMounts(unittest.TestCase):
         (self.root / "cargo/bin/cargo-clippy").write_text(
             "host executable must not be imported\n"
         )
+        # The wrapper makes its probe directory in the caller's runtime
+        # directory, so no case may inherit this process's real one.
+        self.runtime = self.root / "default-runtime"
+        self.runtime.mkdir(mode=0o700)
         self.capture = self.root / "podman.jsonl"
         fake = self.root / "tools/podman"
         fake.write_text(
@@ -152,6 +156,7 @@ class CargoCacheMounts(unittest.TestCase):
             env.update(git_location)
         env["PATH"] = str(self.root / "tools") + os.pathsep + env["PATH"]
         env["PINNED_ROOT_CAPTURE"] = str(self.capture)
+        env["XDG_RUNTIME_DIR"] = str(self.runtime)
         forwarded = ["--nextest-calibration"] if calibration else []
         if project is not None:
             forwarded += project
@@ -781,13 +786,14 @@ class CargoCacheMounts(unittest.TestCase):
             self.assertEqual(len(calls), 2)
             argv = calls[1]
             self.assertIn(
-                "/run/hermit-proc-locks:rw,nosuid,nodev,noexec,mode=0700", argv
-            )
-            self.assertIn(
-                f"type=bind,source={lease},destination=/run/hermit-proc-locks/hermit-proc-locks-determinism.lock",
+                f"type=bind,source={runtime / 'hermit-xstate-probe'},destination=/run/hermit-runtime,rw=true,nosuid=true,nodev=true,noexec=true",
                 argv,
             )
-            self.assertIn("XDG_RUNTIME_DIR=/run/hermit-proc-locks", argv)
+            self.assertIn(
+                f"type=bind,source={lease},destination=/run/hermit-runtime/hermit-proc-locks-determinism.lock",
+                argv,
+            )
+            self.assertIn("XDG_RUNTIME_DIR=/run/hermit-runtime", argv)
             self.assertIn(
                 f"HERMIT_PROC_LOCKS_LEASE_ID={before.st_dev}:{before.st_ino}", argv
             )
@@ -812,6 +818,79 @@ class CargoCacheMounts(unittest.TestCase):
             )
         # The real wrapper and host file opens executed above; Podman was a
         # recorder. This is not a container UID-mapping or flock experiment.
+
+    def test_probe_directory_fallbacks_are_named_and_still_run(self):
+        # Every way the shared directory can be unusable: the run starts, the
+        # reason is named, and no half of the mount and variable pair is left.
+        # A lease step gets its private tmpfs instead, hardened as before.
+        unusable_child = {
+            "file": "probe directory is not a directory",
+            "symlink": "probe directory is not a directory",
+            "public-child": "directory not private",
+            "read-only-child": "directory not writable",
+        }
+        cases = {
+            "missing": "no runtime directory",
+            "public": "runtime directory not private",
+            "read-only": "probe directory cannot be created",
+            "mount,delimiter": "runtime path cannot be represented exactly",
+            **unusable_child,
+        }
+        for case, why in cases.items():
+            runtime = self.root / case
+            runtime.mkdir(mode=0o700)
+            child = runtime / "hermit-xstate-probe"
+            if case == "missing":
+                runtime.rmdir()
+            elif case == "public":
+                runtime.chmod(0o755)
+            elif case == "read-only":
+                runtime.chmod(0o500)
+            elif case == "file":
+                child.write_text("not a directory\n")
+            elif case == "symlink":
+                child.symlink_to(self.runtime, target_is_directory=True)
+            elif case == "public-child":
+                child.mkdir(mode=0o755)
+            elif case == "read-only-child":
+                child.mkdir(mode=0o500)
+            for lease in [False, True] if case in unusable_child else [False]:
+                with self.subTest(case=case, lease=lease):
+                    self.capture.unlink(missing_ok=True)
+                    result, calls = self.invoke(
+                        extra_env={"XDG_RUNTIME_DIR": str(runtime)},
+                        proc_locks_runtime=runtime if lease else None,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(f"probe verdict unshared, {why}\n", result.stderr)
+                    lock = "hermit-proc-locks-determinism.lock"
+                    self.assertEqual(
+                        [arg for arg in calls[1] if "/run/hermit-runtime" in arg],
+                        [
+                            "/run/hermit-runtime:rw,nosuid,nodev,noexec,mode=0700",
+                            f"type=bind,source={runtime / lock},"
+                            f"destination=/run/hermit-runtime/{lock}",
+                            "XDG_RUNTIME_DIR=/run/hermit-runtime",
+                        ]
+                        if lease
+                        else [],
+                    )
+
+    def test_shared_probe_directory_is_the_runtime_directory(self):
+        result, calls = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("probe verdict unshared", result.stderr)
+        # One mount and one assignment, and no probe-specific variable: a test
+        # that sets its own XDG_RUNTIME_DIR for its Hermit replaces this one.
+        self.assertEqual(
+            [arg for arg in calls[1] if "hermit-runtime" in arg],
+            [
+                f"type=bind,source={self.runtime / 'hermit-xstate-probe'},"
+                "destination=/run/hermit-runtime,"
+                "rw=true,nosuid=true,nodev=true,noexec=true",
+                "XDG_RUNTIME_DIR=/run/hermit-runtime",
+            ],
+        )
 
     def test_proc_locks_mount_refuses_unsafe_inputs_before_podman_run(self):
         for case in [
