@@ -2125,6 +2125,31 @@ fn modeled_fscreds_access_allowed(access: ModeledAccess) -> bool {
         && subset_allowed
 }
 
+/// Linux's answer for Hermit's init, from the reader's effective set and
+/// where its credentials live. The init is root in the guest's own user
+/// namespace, as every guest is, and it's dumpable with every capability
+/// permitted, so an ordinary guest reads its `io`: it holds
+/// `CAP_SYS_PTRACE` there, and refusing it outright broke the activity
+/// counters `pidstat` reads. A guest that dropped that capability fails
+/// commoncap's subset rule against a fully permitted init, and one in a
+/// child user namespace has no authority here at all. Nothing asks the
+/// kernel, since the supervisor isn't the process this models and its
+/// working directory mustn't enter guest scratch.
+fn hermit_init_access_allowed(
+    same_user_namespace: bool,
+    caller_capable: bool,
+    caller_effective: u64,
+) -> bool {
+    modeled_fscreds_access_allowed(ModeledAccess {
+        same_user_namespace,
+        target_dumpable: true,
+        target_exited: false,
+        caller_capable,
+        caller_effective,
+        target_permitted: (1 << 41) - 1,
+    })
+}
+
 /// Which file Detcore's model of the access check is for
 /// ([`Detcore::modeled_ptrace_read_answer`]), so a set that cannot be read
 /// names it.
@@ -3266,17 +3291,10 @@ impl<T: RunMode> Detcore<T> {
         // the caller owns nothing and no capability of its namespace applies,
         // so it reads an owner-only file (`auxv` or `io`, 0400) no more than it
         // writes any (EACCES).
-        // Hermit's init isn't the caller's task, and no capability of the
-        // guest's namespace reaches it: its comm is 0644 and still isn't
-        // writable, as its write open already says.
-        if let Some(task) = ProcfsFile::from_rendered_path(path).and_then(|f| f.bound_task())
-            && Self::is_hermit_init(guest, task).await
-        {
-            return Ok(FileAccess {
-                readable: !rendered_path_is_owner_only(path),
-                ..FileAccess::GLOBAL_ROOT
-            });
-        }
+        // Hermit's init takes the live task's answer below. It's root in
+        // the guest's namespace, which is every guest's own identity, so
+        // its 0400 io opens for its owner and the read check decides it;
+        // a comm write open is refused for every rendered comm already.
         match self.rendered_task_state(guest, path).await {
             Some((answer, true)) if !answer.without_mm => {}
             _ => {
@@ -3848,14 +3866,48 @@ impl<T: RunMode> Detcore<T> {
         guest: &mut G,
         task: crate::procfs::BoundTask,
     ) -> Result<Result<(), Errno>, Error> {
-        // No guest may trace Hermit's init, so Linux's check refuses its
-        // io outright, and Detcore never probes the supervisor to learn
-        // what it already knows: the readlink below would read its working
-        // directory into guest stack scratch, and under record and replay
-        // the recorder captures the memory an injected call writes
-        // (<https://github.com/rrnewton/hermit/issues/4071>).
+        // Hermit's init is decided from its model, never by probing the
+        // supervisor: the readlink below would read its working directory
+        // into guest stack scratch, and under record and replay the
+        // recorder captures the memory an injected call writes
+        // (<https://github.com/rrnewton/hermit/issues/4071>). The reader's
+        // own capability set is the only thing asked, as the modeled check
+        // asks it where no kernel serves /proc.
         if Self::is_hermit_init(guest, task).await {
-            return Ok(Err(Errno::EACCES));
+            let caller = match Self::inject_capget_of(guest, 0).await? {
+                Some(Ok(sets)) => sets,
+                Some(Err(_)) | None => {
+                    return Err(Self::scratch_failure(
+                        guest,
+                        reverie::syscalls::Sysno::read,
+                        "the caller's capabilities, which decide Hermit's init's \
+                         /proc/1/io, could not be read"
+                            .to_owned(),
+                    )
+                    .await);
+                }
+            };
+            let caller_facts =
+                crate::tool_global::task_access_facts_or_initial(self.own_detpid(guest));
+            let init_facts = crate::tool_global::task_access_facts_or_initial(
+                detcore_model::pid::DetPid::from_raw(1),
+            );
+            let capable = crate::tool_global::pidfd_namespace_authority(
+                caller_facts.user_namespace,
+                init_facts.user_namespace,
+                caller.effective & (1 << CAP_SYS_PTRACE) != 0,
+            );
+            return Ok(
+                if hermit_init_access_allowed(
+                    caller_facts.user_namespace == init_facts.user_namespace,
+                    capable,
+                    caller.effective,
+                ) {
+                    Ok(())
+                } else {
+                    Err(Errno::EACCES)
+                },
+            );
         }
         let named = task.thread.unwrap_or(task.process);
         if guest
@@ -5488,14 +5540,12 @@ impl<T: RunMode> Detcore<T> {
         };
         // `proc_pid_status` asks no permission for any line (fs/proc/array.c
         // in 6.17), so a `status` never asks the model.
-        // No guest may trace Hermit's init, which is also why its
-        // supervisor state is EACCES, so its stat prints Linux's 1 for the
-        // code bounds and the probe below never asks the kernel about it.
-        let permitted = !init
-            && (own
-                || file.is_task_comm()
-                || file.is_task_status()
-                || self.io_read_allowed(guest, task).await?.is_ok());
+        // The init's stat takes the same modeled check as its io, which
+        // never asks the kernel about the supervisor.
+        let permitted = own
+            || file.is_task_comm()
+            || file.is_task_status()
+            || self.io_read_allowed(guest, task).await?.is_ok();
         // Only a `stat` shows the start (field 22): a `comm` or a `status`
         // shows none, so a start beyond field 22's range refuses the `stat`
         // alone (`EOVERFLOW`, [`Self::stat_start_ticks`]).
@@ -11055,6 +11105,20 @@ mod tests {
                 "same {same}, dumpable {dumpable}, exited {exited}, capable {capable}"
             );
         }
+    }
+
+    /// Hermit's init reads as Linux's pid 1 does for root in its own user
+    /// namespace: an ordinary guest holds CAP_SYS_PTRACE there and reads
+    /// the zero counters, a guest that dropped it fails commoncap's subset
+    /// rule against a fully permitted init, and a child namespace has no
+    /// authority however much it holds.
+    #[test]
+    fn hermits_init_io_follows_the_modeled_ptrace_check() {
+        let all = (1_u64 << 41) - 1;
+        assert!(hermit_init_access_allowed(true, true, all));
+        assert!(!hermit_init_access_allowed(true, false, all & !(1 << 19)));
+        assert!(!hermit_init_access_allowed(true, false, 0));
+        assert!(!hermit_init_access_allowed(false, false, all));
     }
 
     /// What decides another thread group's read of a rendered `io`, from the
