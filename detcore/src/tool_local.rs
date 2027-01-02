@@ -7462,6 +7462,33 @@ pub(crate) struct WalkedCall {
 )]
 pub(crate) type SignalfdCapture = (Vec<(usize, usize)>, usize, Vec<u8>);
 
+/// The open descriptor without a model that a syscall's lookup failed on
+/// (`ThreadState::note_lookup`): the first one, if any. Lookups take
+/// `&ThreadState`, hence the mutex; only the owning thread uses it.
+#[derive(Debug, Default)]
+pub(crate) struct UnmodelledLookup(Mutex<Option<RawFd>>);
+
+impl Clone for UnmodelledLookup {
+    /// A copied thread state (a new thread, a migration) has no call in
+    /// progress.
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl UnmodelledLookup {
+    fn note(&self, fd: RawFd) {
+        self.0
+            .lock()
+            .expect("unmodelled lookup mutex poisoned")
+            .get_or_insert(fd);
+    }
+
+    fn get(&self) -> Option<RawFd> {
+        *self.0.lock().expect("unmodelled lookup mutex poisoned")
+    }
+}
+
 /// The Detcore per-thread state, in run mode `T` ([`crate::RunMode`]).
 ///
 /// `Clone` is implemented below, by hand, only because a derive cannot state
@@ -7577,6 +7604,12 @@ pub struct ThreadState<T: RunMode = SeededMode> {
     /// (`crate::access_trace`). Never carried across a fork or a migration.
     #[serde(skip)]
     pub(crate) traced_call: crate::access_trace::TracedCall,
+
+    /// The open descriptor Detcore keeps no model of that a lookup of the
+    /// syscall in progress failed on. Never carried across a fork or a
+    /// migration.
+    #[serde(skip)]
+    pub(crate) unmodelled_lookup: UnmodelledLookup,
 
     /// The thread's hardware watchpoints (`--watch`, `crate::watch`). Never
     /// carried to another thread: debug registers are not inherited.
@@ -8532,6 +8565,7 @@ where
             call_parts: Clone::clone(&self.call_parts),
             pty_read: Clone::clone(&self.pty_read),
             traced_call: Clone::clone(&self.traced_call),
+            unmodelled_lookup: Clone::clone(&self.unmodelled_lookup),
             watch: Clone::clone(&self.watch),
             mm_id: self.mm_id,
             published_runtime_private_memory: Clone::clone(&self.published_runtime_private_memory),
@@ -9426,6 +9460,7 @@ impl<T: crate::RunMode> ThreadState<T> {
             call_parts: None,
             pty_read: None,
             traced_call: Default::default(),
+            unmodelled_lookup: Default::default(),
             watch: Default::default(),
             mm_id: MmId::initial(pid),
             memory_metadata: Arc::new(Mutex::new(MemoryMetadata::new())),
@@ -10445,7 +10480,37 @@ impl<T: crate::RunMode> ThreadState<T> {
                 fd,
             )?;
         }
-        metadata.with_detfd(fd, f)
+        let found = metadata.with_detfd(fd, f);
+        self.note_lookup(&metadata, fd, found)
+    }
+
+    /// What a lookup of `fd` in `metadata`, this thread's table, found, after
+    /// noting whether it failed on a descriptor the guest holds open and
+    /// Detcore only lists (`FileMetadata::present_unmodelled`). Linux would
+    /// not answer `EBADF` for that one, so a call that returns this lookup's
+    /// errno must not reach the guest with it
+    /// (`Detcore::refuse_unmodelled_descriptor`).
+    fn note_lookup<U>(
+        &self,
+        metadata: &FileMetadata,
+        fd: RawFd,
+        found: Result<U, Errno>,
+    ) -> Result<U, Errno> {
+        if found.is_err() && metadata.present_unmodelled.contains_key(&fd) {
+            self.unmodelled_lookup.note(fd);
+        }
+        found
+    }
+
+    /// Forget what earlier lookups failed on: a syscall's own begin here.
+    pub(crate) fn begin_lookups(&mut self) {
+        self.unmodelled_lookup = UnmodelledLookup::default();
+    }
+
+    /// The open descriptor without a model that a lookup since
+    /// [`Self::begin_lookups`] failed on, if one did.
+    pub(crate) fn failed_unmodelled_lookup(&self) -> Option<RawFd> {
+        self.unmodelled_lookup.get()
     }
 
     /// Preserve logical blocking for scheduler-managed descriptors when exec
@@ -11037,9 +11102,10 @@ impl<T: crate::RunMode> ThreadState<T> {
                 pidfd,
             )?;
         }
-        let (is_pidfd, target) = metadata.with_detfd(pidfd, |detfd| {
+        let found = metadata.with_detfd(pidfd, |detfd| {
             (matches!(detfd.ty(), FdType::Pidfd), detfd.pidfd_target())
-        })?;
+        });
+        let (is_pidfd, target) = self.note_lookup(&metadata, pidfd, found)?;
         if !is_pidfd {
             return Err(Errno::EBADF);
         }
@@ -11059,12 +11125,13 @@ impl<T: crate::RunMode> ThreadState<T> {
                 pidfd,
             )?;
         }
-        let (is_pidfd, target) = metadata.with_detfd(pidfd, |detfd| {
+        let found = metadata.with_detfd(pidfd, |detfd| {
             (
                 matches!(detfd.ty(), FdType::Pidfd),
                 detfd.pidfd_target().map(|_| detfd.pidfd_incarnation()),
             )
-        })?;
+        });
+        let (is_pidfd, target) = self.note_lookup(&metadata, pidfd, found)?;
         if !is_pidfd {
             return Err(Errno::EBADF);
         }
@@ -11090,9 +11157,10 @@ impl<T: crate::RunMode> ThreadState<T> {
                 pidfd,
             )?;
         }
-        let (is_pidfd, target) = metadata.with_detfd(pidfd, |detfd| {
+        let found = metadata.with_detfd(pidfd, |detfd| {
             (matches!(detfd.ty(), FdType::Pidfd), detfd.pidfd_target())
-        })?;
+        });
+        let (is_pidfd, target) = self.note_lookup(&metadata, pidfd, found)?;
         if !is_pidfd {
             return Err(Errno::EBADF);
         }
@@ -11105,7 +11173,8 @@ impl<T: crate::RunMode> ThreadState<T> {
                 targetfd,
             )?;
         }
-        metadata.capture_fd(targetfd)
+        let found = metadata.capture_fd(targetfd);
+        self.note_lookup(&metadata, targetfd, found)
     }
 
     /// Install an alias from a pre-syscall capture without resolving the source

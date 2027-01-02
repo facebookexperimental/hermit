@@ -51,10 +51,21 @@
 //! inode (eventfd, signalfd, timerfd, epoll, pidfd, userfaultfd, ...), which
 //! an ordinary record would mishandle
 //! (<https://github.com/rrnewton/hermit/issues/4107>'s signalfd mode), and
-//! one whose link cannot be read; every receive on the background path; and
-//! a receive whose layout cannot be trusted (its buffers overlap so that the
-//! call may have overwritten its own inputs, its vector cannot be read in
-//! full, or its inputs changed before the attempt that succeeded), where
+//! one whose link cannot be read. The table lists such a descriptor as open
+//! (`ThreadState::note_unmodelled_descriptor`), so what needs no record of it
+//! works (`close`, `dup`, `poll`), and a call that would fail for want of one
+//! ends the run by name instead of answering `EBADF`
+//! (`Detcore::refuse_unmodelled_descriptor`). This is the ordinary case where
+//! Detcore runs in each guest process and the sender was another one. A model
+//! there needs what only the sender's table knows: whether the guest asked
+//! for `O_NONBLOCK`, which Detcore itself adds to the kernel's descriptor
+//! (`Detcore::handle_eventfd2`), so the receiver cannot read it back.
+//!
+//! Not recorded either, also each named in a warning: every receive on the
+//! background path; and a receive whose layout cannot be trusted (its buffers
+//! overlap so that the call may have overwritten its own inputs, its vector
+//! cannot be read in full, or its inputs changed before the attempt that
+//! succeeded), where
 //! unsupported operations are allowed or the receive ran on the background
 //! path. In the caller's turn, a fail-closed run ends at such a receive
 //! that names a control buffer (or whose geometry cannot say), through a

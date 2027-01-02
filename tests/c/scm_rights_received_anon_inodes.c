@@ -27,6 +27,10 @@
  * 16 bytes from the semaphore eventfd (natively 8 bytes, one count), clears
  * O_NONBLOCK on the nonblocking eventfd through its received descriptor, and
  * reads and writes the counting eventfd.
+ *
+ * Each of these is checked against what Linux answers, so a backend that
+ * fails one (an EBADF for a descriptor that is open) fails the program:
+ * each wrong answer is named on stderr, and the exit status is 1.
  */
 
 #ifndef _GNU_SOURCE
@@ -130,8 +134,19 @@ static void sender(int sock) {
   _exit(0);
 }
 
-static void result(const char* what, ssize_t ret) {
+static int wrong_answers = 0;
+
+/* Count `got`, unless it is what Linux answers. */
+static void check(const char* what, long long got, long long linux_answer) {
+  if (got != linux_answer) {
+    fprintf(stderr, "WRONG %s: %lld, not %lld\n", what, got, linux_answer);
+    wrong_answers++;
+  }
+}
+
+static void result(const char* what, ssize_t ret, ssize_t linux_answer) {
   printf("%s=%zd errno=%d\n", what, ret, ret < 0 ? errno : 0);
+  check(what, ret, linux_answer);
 }
 
 int main(void) {
@@ -172,19 +187,24 @@ int main(void) {
       signals >= 0);
 
   uint64_t value = 0;
-  result("eventfd read", read(counting, &value, sizeof(value)));
+  result("eventfd read", read(counting, &value, sizeof(value)), 8);
   printf("eventfd value=%llu\n", (unsigned long long)value);
+  check("eventfd value", (long long)value, 5);
   uint64_t two = 2;
-  result("eventfd write", write(counting, &two, sizeof(two)));
+  result("eventfd write", write(counting, &two, sizeof(two)), 8);
 
   uint64_t counts[2] = {0, 0};
-  result("semaphore read 16", read(semaphore, counts, sizeof(counts)));
+  result("semaphore read 16", read(semaphore, counts, sizeof(counts)), 8);
   printf("semaphore value=%llu\n", (unsigned long long)counts[0]);
+  check("semaphore value", (long long)counts[0], 1);
 
-  result("nonblocking F_GETFL", fcntl(nonblocking, F_GETFL));
-  result("nonblocking F_SETFL 0", fcntl(nonblocking, F_SETFL, 0));
+  result(
+      "nonblocking F_GETFL", fcntl(nonblocking, F_GETFL), O_RDWR | O_NONBLOCK);
+  result("nonblocking F_SETFL 0", fcntl(nonblocking, F_SETFL, 0), 0);
   int flags = fcntl(nonblocking, F_GETFL);
-  printf("nonblocking now=%d\n", flags < 0 ? -1 : (flags & O_NONBLOCK) != 0);
+  int now = flags < 0 ? -1 : (flags & O_NONBLOCK) != 0;
+  printf("nonblocking now=%d\n", now);
+  check("nonblocking now", now, 0);
 
   if (signals >= 0) {
     if (raise(SIGUSR1) != 0) {
@@ -192,11 +212,15 @@ int main(void) {
     }
     struct signalfd_siginfo records[2];
     memset(records, 0, sizeof(records));
-    result("signalfd read 2 records", read(signals, records, sizeof(records)));
+    result(
+        "signalfd read 2 records",
+        read(signals, records, sizeof(records)),
+        sizeof(records[0]));
     printf("signalfd signo=%u\n", records[0].ssi_signo);
+    check("signalfd signo", records[0].ssi_signo, SIGUSR1);
   } else {
     printf("signalfd not received\n");
   }
   printf("done\n");
-  return 0;
+  return wrong_answers == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

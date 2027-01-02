@@ -126,6 +126,40 @@ impl<T: RunMode> Detcore<T> {
         .await
     }
 
+    /// The end of a call whose lookup of `fd` failed though the guest holds
+    /// `fd` open: one Detcore lists without a model of it, such as an eventfd
+    /// or a signalfd received over `SCM_RIGHTS` from a process whose table it
+    /// cannot see (`FileMetadata::present_unmodelled`). Linux would have served
+    /// the call, so `EBADF` is a wrong answer, and the program that believed
+    /// it would go on from there. Every such call comes here from the one
+    /// place its result is known, whichever handler looked `fd` up; a call
+    /// the kernel serves without that lookup (a close, a `dup`, a `poll`)
+    /// never does.
+    ///
+    /// Under record and replay the `EBADF` stands, as before: the recording
+    /// holds it, and both phases give the guest the same one.
+    pub(crate) async fn refuse_unmodelled_descriptor<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        sysno: Sysno,
+        fd: std::os::fd::RawFd,
+    ) -> Result<i64, Error> {
+        if self.cfg.recordreplay_modes {
+            return Err(Errno::EBADF.into());
+        }
+        self.refuse_unserviceable_operation_because(
+            guest,
+            sysno,
+            Errno::EBADF,
+            &format!(
+                "descriptor {fd} is open, but Hermit has no model of it: it was received from \
+                 another process (SCM_RIGHTS), as an eventfd or signalfd whose state this \
+                 process cannot learn, for example"
+            ),
+        )
+        .await
+    }
+
     /// A backend that does not implement a guest's call declines it with an
     /// errno and the typed refusal `operation` (`reverie::UnsupportedRefusal`),
     /// as for `flock` and for a signal it cannot deliver. Report that refusal

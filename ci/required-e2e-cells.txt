@@ -1223,9 +1223,7 @@ c-programs/scheduler-policy-queries verify in-guest-trap
 c-programs/scheduler-policy-queries verify kvm
 c-programs/scheduler-policy-queries verify liteinst
 c-programs/scheduler-policy-queries verify ptrace
-c-programs/scm-rights-received-anon-inodes verify in-guest-trap
 c-programs/scm-rights-received-anon-inodes verify kvm
-c-programs/scm-rights-received-anon-inodes verify liteinst
 c-programs/scm-rights-received-anon-inodes verify ptrace
 c-programs/scm-rights-received-descriptors verify dbt
 c-programs/scm-rights-received-descriptors verify in-guest-trap

@@ -9,12 +9,12 @@
   "counts": {
     "all": {
       "cells": 1540,
-      "applicable": 1261,
-      "selectable": 1021,
+      "applicable": 1259,
+      "selectable": 1019,
       "population": 1530,
-      "population_candidate_selected": 1021,
+      "population_candidate_selected": 1019,
       "population_candidate_not_selected": 240,
-      "population_candidate_disabled": 269
+      "population_candidate_disabled": 271
     },
     "by_backend": {
       "dbt": {
@@ -28,12 +28,12 @@
       },
       "in-guest-trap": {
         "cells": 308,
-        "applicable": 229,
-        "selectable": 229,
+        "applicable": 228,
+        "selectable": 228,
         "population": 306,
-        "population_candidate_selected": 229,
+        "population_candidate_selected": 228,
         "population_candidate_not_selected": 0,
-        "population_candidate_disabled": 77
+        "population_candidate_disabled": 78
       },
       "kvm": {
         "cells": 308,
@@ -46,12 +46,12 @@
       },
       "liteinst": {
         "cells": 308,
-        "applicable": 228,
-        "selectable": 228,
+        "applicable": 227,
+        "selectable": 227,
         "population": 306,
-        "population_candidate_selected": 228,
+        "population_candidate_selected": 227,
         "population_candidate_not_selected": 0,
-        "population_candidate_disabled": 78
+        "population_candidate_disabled": 79
       },
       "sabre": {
         "cells": 308,
@@ -1186,9 +1186,9 @@
     {"test_id":"c-programs/scheduler-policy-queries","backend":"liteinst","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"c-programs/scheduler-policy-queries","backend":"sabre","category":"c-programs","applicable":true,"selectable":false,"selected":true,"reason":"in the population, scored 0 unless run: sabre verify is not selected by full validation: Only the archived-nightly run type selects this cell, by its manifest label; full validation does not."},
     {"test_id":"c-programs/scm-rights-received-anon-inodes","backend":"dbt","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: dbt verify is disabled: The in-guest discovery records an anonymous inode as an ordinary file, so the received signalfd's blocking read would hang (the defect the ptrace and KVM receipt path fails closed on)"},
-    {"test_id":"c-programs/scm-rights-received-anon-inodes","backend":"in-guest-trap","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
+    {"test_id":"c-programs/scm-rights-received-anon-inodes","backend":"in-guest-trap","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: in-guest-trap verify is disabled: Each in-guest process has its own Detcore, which cannot learn whether the sender asked for a received eventfd to be nonblocking, so the first read or flag change through it ends the run by name. The cell was enabled before without an expected output and passed while the program printed EBADF for each of those calls"},
     {"test_id":"c-programs/scm-rights-received-anon-inodes","backend":"kvm","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
-    {"test_id":"c-programs/scm-rights-received-anon-inodes","backend":"liteinst","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
+    {"test_id":"c-programs/scm-rights-received-anon-inodes","backend":"liteinst","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: liteinst verify is disabled: Each in-guest process has its own Detcore, which cannot learn whether the sender asked for a received eventfd to be nonblocking, so the first read or flag change through it ends the run by name. The cell was enabled before without an expected output and passed while the program printed EBADF for each of those calls"},
     {"test_id":"c-programs/scm-rights-received-anon-inodes","backend":"sabre","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: sabre verify is disabled: The in-guest discovery records an anonymous inode as an ordinary file, so the received signalfd's blocking read would hang (the defect the ptrace and KVM receipt path fails closed on)"},
     {"test_id":"c-programs/scm-rights-received-descriptors","backend":"dbt","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"c-programs/scm-rights-received-descriptors","backend":"in-guest-trap","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},

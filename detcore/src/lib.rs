@@ -226,6 +226,8 @@ pub fn needs_directory_placeholder(backend: &reverie::BackendCapabilities) -> bo
     !procfs_inode::tool_can_name_guest_descriptors(backend)
 }
 mod tool_local;
+#[cfg(test)]
+mod unmodelled_descriptor_tests;
 pub mod util;
 mod wait_signal_end;
 pub mod watch;
@@ -6741,6 +6743,7 @@ impl<T: RunMode> Tool for Detcore<T> {
                     call_parts: None,
                     pty_read: None,
                     traced_call: Default::default(),
+                    unmodelled_lookup: Default::default(),
                     // Debug registers are not inherited.
                     watch: Default::default(),
                     mm_id: MmId::for_clone(
@@ -8149,6 +8152,9 @@ impl<T: RunMode> Tool for Detcore<T> {
             } else {
                 None
             };
+            // What the handler looks up from here on decides whether an `EBADF`
+            // is Detcore's own (`Self::refuse_unmodelled_descriptor`, below).
+            guest.thread_state_mut().begin_lookups();
             // This handler's future is as large as the largest future it awaits,
             // and every syscall moves the whole of it once, into the box the Tool
             // trait returns it in, whichever arm runs. `handle_openat`'s future is
@@ -9527,6 +9533,18 @@ impl<T: RunMode> Tool for Detcore<T> {
                     )
                     .await
                 }
+            };
+            // An `EBADF` from Detcore's own table for a descriptor the guest does
+            // hold open never reaches it. Boxed: a rare path, kept out of every
+            // syscall's future (`hot_path_futures_stay_small`).
+            let unmodelled = matches!(res, Err(Error::Errno(Errno::EBADF)))
+                .then(|| guest.thread_state().failed_unmodelled_lookup())
+                .flatten();
+            let res = match unmodelled {
+                Some(fd) => {
+                    Box::pin(self.refuse_unmodelled_descriptor(guest, call.number(), fd)).await
+                }
+                None => res,
             };
             // A Tool error/cancellation deliberately retains an unresolved import.
             // The restart checkpoint (A5 step 3c.1c, design D40, placed by IR-2):

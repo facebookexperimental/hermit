@@ -8386,21 +8386,7 @@
           "category": "c-programs",
           "test": "c-programs/scm-rights-received-anon-inodes",
           "mode": "verify",
-          "backend": "in-guest-trap"
-        },
-        {
-          "lane": "portable",
-          "category": "c-programs",
-          "test": "c-programs/scm-rights-received-anon-inodes",
-          "mode": "verify",
           "backend": "kvm"
-        },
-        {
-          "lane": "portable",
-          "category": "c-programs",
-          "test": "c-programs/scm-rights-received-anon-inodes",
-          "mode": "verify",
-          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -52840,21 +52826,7 @@
           "category": "c-programs",
           "test": "c-programs/scm-rights-received-anon-inodes",
           "mode": "verify",
-          "backend": "in-guest-trap"
-        },
-        {
-          "lane": "portable",
-          "category": "c-programs",
-          "test": "c-programs/scm-rights-received-anon-inodes",
-          "mode": "verify",
           "backend": "kvm"
-        },
-        {
-          "lane": "portable",
-          "category": "c-programs",
-          "test": "c-programs/scm-rights-received-anon-inodes",
-          "mode": "verify",
-          "backend": "liteinst"
         },
         {
           "lane": "portable",
