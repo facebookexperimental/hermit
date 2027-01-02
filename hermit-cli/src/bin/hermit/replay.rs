@@ -177,18 +177,15 @@ impl ReplayOpts {
             let policy = |refusal: hermit::cpu_profile_admission::CpuProfileRefusal| {
                 Error::new(super::container::PolicyRefusal).context(refusal.to_string())
             };
-            hermit::cpu_profile_admission::precheck_replay(
+            let gdb_served = !self.autopilot;
+            let request = hermit::cpu_profile_admission::record_or_replay_request(gdb_served);
+            hermit::cpu_profile_admission::admit_recorded_replay(
+                &request,
                 metadata.cpu_profile,
                 metadata.cpu_profile_host.as_ref(),
                 metadata.cpu_table_digest.as_deref(),
             )
             .map_err(policy)?;
-            let gdb_served = !self.autopilot;
-            let request = hermit::cpu_profile_admission::record_or_replay_request(gdb_served);
-            hermit::cpu_profile_admission::admit(&request).map_err(|refusal| {
-                Error::new(super::container::PolicyRefusal)
-                    .context(format!("--cpu-profile x86-64-v3 refused: {refusal}"))
-            })?;
         }
         let network = replay_network(metadata.local_networking);
         // Bound here, in the host's network namespace, before the container

@@ -344,6 +344,11 @@ fn args_from_matches_with_schema(
     // x86-64-v2 psABI split; resolution maps its v2 back to the
     // legacy table. Taken here, once, whether or not this command
     // is a run, so no later expansion in this process inherits it.
+    if let Some(recorded) = run_config::take_recorded_cpu()
+        && let Subcommand::Run(run) = &mut args.command
+    {
+        run.note_recorded_cpu(recorded);
+    }
     if run_config::take_pre_psabi_era() {
         match &mut args.command {
             Subcommand::Run(run) => run.note_pre_psabi_document(),

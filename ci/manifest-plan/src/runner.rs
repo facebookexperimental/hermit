@@ -5935,6 +5935,20 @@ fn verify_selector_attempt_invocation_error<'a>(
              presents no profile"
         ));
     }
+    // Written since split pairs share one CPU profile decision; absent
+    // from earlier rows. Where present it is the pair's own file, beside
+    // the two run directories the comparison names.
+    if let Some(profile) = tokens.value("--verify-cpu-profile")? {
+        let expected = comparison
+            .get(comparison.len().saturating_sub(2))
+            .and_then(|directory| Path::new(directory).parent())
+            .map(|directory| directory.join("cpu-profile.json"));
+        if expected.as_deref() != Some(Path::new(profile)) {
+            return Err(format!(
+                "shares its CPU profile through {profile}, not the pair's own file"
+            ));
+        }
+    }
     if tokens.value("--verify-run")? != Some(VERIFY_RUN_DIR_PLACEHOLDER) {
         return Err(format!(
             "lacks `--verify-run {VERIFY_RUN_DIR_PLACEHOLDER}` where the executor writes it"
@@ -7157,10 +7171,26 @@ fn verified_invocation_argv(args: VerifiedInvocationArgs<'_>) -> Vec<String> {
             ]);
         }
         VerifiedInvocation::Verify => {
+            argv.extend([
+                "--verify-cpu-profile".into(),
+                verify_runs
+                    .expect("a verified attempt has its verify-run directories")
+                    .join("cpu-profile.json")
+                    .to_string_lossy()
+                    .into_owned(),
+            ]);
             argv.extend(["--verify-run".into(), VERIFY_RUN_DIR_PLACEHOLDER.into()]);
             argv.extend(shares_ld_so_cache.then(|| SHARED_INPUTS_FLAG.to_owned()));
         }
         VerifiedInvocation::Chaos { seed } => {
+            argv.extend([
+                "--verify-cpu-profile".into(),
+                verify_runs
+                    .expect("a verified attempt has its verify-run directories")
+                    .join("cpu-profile.json")
+                    .to_string_lossy()
+                    .into_owned(),
+            ]);
             argv.extend(["--verify-run".into(), VERIFY_RUN_DIR_PLACEHOLDER.into()]);
             argv.extend(shares_ld_so_cache.then(|| SHARED_INPUTS_FLAG.to_owned()));
             argv.extend([

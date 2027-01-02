@@ -2820,6 +2820,14 @@ pub struct RunOpts {
     )]
     verify_run: Option<PathBuf>,
 
+    /// Share one automatic CPU profile decision through PATH with the other
+    /// `--verify-run` process. Give both runs the same new path for their
+    /// pair: the first decision published there stands for both, even if host
+    /// qualification would answer differently by the second run. A process
+    /// presenting x86-64-v3 still qualifies the host for itself.
+    #[clap(long, value_name = "PATH", requires = "verify_run")]
+    verify_cpu_profile: Option<PathBuf>,
+
     /// INTERNAL, the native-exec pairing seam: adopt the sealed input set that
     /// `hermit verify-inputs` left at this descriptor, the same one in both
     /// runs of the pair (see `verify_inputs`). Hidden until a native-exec
@@ -3058,6 +3066,8 @@ pub struct RunOpts {
     /// where the debug log line alone would not survive.
     #[clap(skip)]
     cpu_profile_migrated: bool,
+    #[clap(skip)]
+    recorded_cpu: Option<(detcore_model::cpu_profile::HostXstate, String)>,
 
     /// Why this host's retired-branch counter is inexact, if it is. Only the
     /// `--strict` refusal and the warning without `--strict` consult it; tests
@@ -16771,6 +16781,22 @@ impl RunOpts {
         // log, with auto's other lines (`log_auto_resolution`), for one auto
         // resolved: on a default run's stderr it would make two runs of one
         // command differ.
+        if let Some((host, digest)) = &self.recorded_cpu {
+            let host = hermit::cpu_profile_admission::admit_recorded_replay(
+                &request,
+                config.cpu_profile,
+                Some(host),
+                Some(digest),
+            )
+            .map_err(|refusal| Error::new(PolicyRefusal).context(refusal.to_string()))?;
+            self.det_opts.det_config.cpu_profile_host = Some(host);
+            if !self.cpu_profile_choice.as_ref().is_some_and(|choice| {
+                choice.reason == hermit::cpu_profile_admission::ProfileReason::Admitted
+            }) {
+                super::verify::CPU_PROFILE_V3_RAN.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            return Ok(());
+        }
         let named = self.cpu_profile_choice.as_ref().is_none_or(|choice| {
             choice.reason == hermit::cpu_profile_admission::ProfileReason::Explicit
         });
@@ -16821,9 +16847,7 @@ impl RunOpts {
     /// trial replayed the record as x86-64-v2, where the strict
     /// checkpoint rightly refused a guest that had taken different
     /// libc branches. The choice is made once for the invocation
-    /// rather than once per trial, because an undecided qualification
-    /// is not pinned in this process and a later trial could
-    /// otherwise present another CPU from an earlier one.
+    /// rather than once per trial, because every trial should present the one CPU this invocation settled.
     ///
     /// `None` where auto could not resolve, as for a program it
     /// cannot read: the run's own checks keep their place and their
@@ -17084,11 +17108,19 @@ impl RunOpts {
             .then(|| hermit::cpu_profile_admission::v3_libc_path(&program, to_host))
             .flatten();
         self.auto_libc_path = libc_path.clone();
-        let auto = hermit::cpu_profile_admission::choose_auto(
-            needs,
-            libc_path.is_some(),
-            &self.cpu_profile_request(),
-        )
+        let auto = match &self.verify_cpu_profile {
+            Some(path) => hermit::cpu_profile_admission::choose_auto_shared(
+                path,
+                needs,
+                libc_path.is_some(),
+                &self.cpu_profile_request(),
+            ),
+            None => hermit::cpu_profile_admission::choose_auto(
+                needs,
+                libc_path.is_some(),
+                &self.cpu_profile_request(),
+            ),
+        }
         .map_err(Error::msg)?;
         // A v2 an old document's auto resolves to is the legacy
         // table it saved, resolved the pre-split way.
@@ -24306,6 +24338,12 @@ impl RunOpts {
     pub(crate) fn note_pre_psabi_document(&mut self) {
         self.pre_psabi_v2 = true;
     }
+    pub(crate) fn note_recorded_cpu(
+        &mut self,
+        recorded: (detcore_model::cpu_profile::HostXstate, String),
+    ) {
+        self.recorded_cpu = Some(recorded);
+    }
 
     /// The profile a resolved x86-64-v2 means for this run: the
     /// legacy table when the loaded document predates the split.
@@ -24992,6 +25030,11 @@ impl RunOpts {
             document = document.with_image(image);
         }
         document.cpu_profile = self.cpu_profile_choice.clone();
+        document.cpu_profile_host = self.det_opts.det_config.cpu_profile_host.clone();
+        document.cpu_table_digest = document
+            .cpu_profile_host
+            .as_ref()
+            .map(|_| hermit::cpu_profile_admission::cpu_table_digest(&self.det_opts.det_config));
         if self.cpu_profile_migrated {
             document.cpu_profile_migration = Some(
                 "pre-psabi-document: the loaded document predates the x86-64-v2 psABI \

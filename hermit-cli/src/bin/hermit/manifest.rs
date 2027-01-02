@@ -642,6 +642,12 @@ pub(crate) struct Manifest {
     /// asked for x86-64-v3; this is where an auto run's copy is kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cpu_profile_residual: Option<String>,
+    /// Host facts and CPUID table digest for an admitted x86-64-v3 run,
+    /// so a rerun can use the recorded admission after rechecking them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cpu_profile_host: Option<detcore_model::cpu_profile::HostXstate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cpu_table_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) exit: Option<Exit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -666,6 +672,8 @@ impl Manifest {
             cpu_profile: None,
             cpu_profile_migration: None,
             cpu_profile_residual: None,
+            cpu_profile_host: None,
+            cpu_table_digest: None,
             exit: None,
             artifacts: None,
         }

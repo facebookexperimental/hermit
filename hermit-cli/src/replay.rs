@@ -47,8 +47,7 @@ type Tracer = reverie_ptrace::Tracer<detcore::GlobalState>;
 /// a recording qualify: `Replay::spawn`'s own qualification then reuses this
 /// process's ([`crate::cpu_profile_admission::admit`] qualifies once per
 /// process). Without it a host qualification cache miss runs the XINUSE probe
-/// inside the replay, whose log then holds the probe's lines and whose guest
-/// thread ids move by the probe's threads
+/// inside the replay, whose log and guest thread ids stay as recorded
 /// (<https://github.com/facebookexperimental/hermit/issues/118>).
 pub fn qualify_host_for_replay(dir: &Path, gdbserver: bool) -> Result<(), Error> {
     qualified_host_facts(&Metadata::load(dir)?, gdbserver).map(drop)
@@ -88,23 +87,13 @@ fn qualified_host_facts(
     if metadata.cpu_profile != detcore_model::cpu_profile::CpuProfile::X86_64V3 {
         return Ok(None);
     }
-    let refuse = |why: String| {
-        crate::cpu_profile_admission::CpuProfileRefusal::new(metadata.cpu_profile, why)
-    };
-    let recorded = crate::cpu_profile_admission::precheck_replay(
+    let request = crate::cpu_profile_admission::record_or_replay_request(gdbserver);
+    let recorded = crate::cpu_profile_admission::admit_recorded_replay(
+        &request,
         metadata.cpu_profile,
         metadata.cpu_profile_host.as_ref(),
         metadata.cpu_table_digest.as_deref(),
     )?;
-    let request = crate::cpu_profile_admission::record_or_replay_request(gdbserver);
-    let (_probe, host) = crate::cpu_profile_admission::admit(&request).map_err(refuse)?;
-    if let Some(fact) = crate::cpu_profile_admission::first_difference(&recorded, &host) {
-        return Err(refuse(format!(
-            "this host differs from the recording's in {fact}, so the guest would see a \
-             different CPU"
-        ))
-        .into());
-    }
     Ok(Some(recorded))
 }
 

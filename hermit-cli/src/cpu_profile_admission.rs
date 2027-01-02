@@ -1090,25 +1090,27 @@ enum AutoHost {
         undecided: bool,
     },
     /// The calibration reached no verdict (did not finish) even
-    /// after one retry: load-dependent, never pinned, and its
-    /// fallback is named and recorded, never silent.
+    /// after one retry. This process keeps that answer, and its
+    /// fallback is named and recorded, never silent; it isn't a
+    /// host fact and never enters the decided cache.
     Undecided {
         why: AdmissionRefusal,
     },
 }
 
-/// This process's [`AutoHost`], pinned at first use - a decided
-/// refusal included - so every program in this process (a verify
-/// run's two halves included) sees the same profile. An
-/// undecided outcome is never pinned: the next process decides
-/// afresh. The pin never outlives the process; across
-/// processes only a decided verdict is shared per boot through
-/// the decided cache, keyed on every verdict input.
+/// This process's [`AutoHost`], pinned at first use, undecided
+/// included, so every program in this process sees the same
+/// profile even if a cached decision arrives later. The pin
+/// never outlives the process; across processes only a decided
+/// verdict is shared per boot through the decided cache, keyed
+/// on every verdict input. Split verification carries its own
+/// pair decision for the undecided case.
 static AUTO_HOST: std::sync::OnceLock<AutoHost> = std::sync::OnceLock::new();
 
 /// The process's auto answer through `cell`: a pinned answer
-/// stands without measuring; otherwise measure once and pin
-/// unless undecided. This is choose_auto's production path.
+/// stands without measuring; otherwise measure and pin it.
+/// Racing callers may both measure, but both receive the one
+/// answer that won the cell. This is choose_auto's production path.
 fn pinned_auto_host(
     cell: &std::sync::OnceLock<AutoHost>,
     measure: impl FnOnce() -> AutoHost,
@@ -1116,18 +1118,11 @@ fn pinned_auto_host(
     if let Some(host) = cell.get() {
         return host.clone();
     }
-    pin_unless_undecided(cell, measure())
+    pin_auto_host(cell, measure())
 }
 
-/// `host`, pinned in `cell` unless it is undecided: an undecided
-/// outcome must not stand in for a later measure in this process
-/// either - it is returned unpinned, and the cell stays empty.
-/// Removing this split (pinning every answer) fails the
-/// not-pinned assertion in the tests below.
-fn pin_unless_undecided(cell: &std::sync::OnceLock<AutoHost>, host: AutoHost) -> AutoHost {
-    if matches!(host, AutoHost::Undecided { .. }) {
-        return host;
-    }
+/// `host` pinned in `cell`, or the answer already there.
+fn pin_auto_host(cell: &std::sync::OnceLock<AutoHost>, host: AutoHost) -> AutoHost {
     cell.get_or_init(|| host).clone()
 }
 
@@ -1182,6 +1177,153 @@ pub fn choose_auto(
     })?;
     auto.log.splice(0..0, announced);
     Ok(auto)
+}
+
+/// [`choose_auto`] shared by the processes of one split verification.
+///
+/// The first process to publish `path` decides for the pair. Later processes
+/// adopt that exact choice and log, even if the host's decided cache has since
+/// gained a different answer; racing publishers likewise adopt the winner.
+/// This doesn't admit x86-64-v3: every process that presents it still runs
+/// [`admit`] for itself, so the file can't stand in for host qualification.
+/// It also doesn't make an undecided answer a host fact. The pair owns the
+/// file, and a new pair gets a new path.
+pub fn choose_auto_shared(
+    path: &std::path::Path,
+    needs: CpuProfile,
+    libc_v3: bool,
+    request: &AdmissionRequest<'_>,
+) -> Result<AutoChoice, String> {
+    choose_auto_shared_with(path, needs, libc_v3, request, || {
+        choose_auto(needs, libc_v3, request)
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SharedAutoChoice {
+    schema: u32,
+    needs: CpuProfile,
+    libc_v3: bool,
+    backend: String,
+    ptrace: bool,
+    virtualize_cpuid: bool,
+    virtualize_time: bool,
+    strace_only: bool,
+    gdbserver: bool,
+    namespace_only: bool,
+    choice: ProfileChoice,
+    log: Vec<String>,
+}
+
+fn choose_auto_shared_with(
+    path: &std::path::Path,
+    needs: CpuProfile,
+    libc_v3: bool,
+    request: &AdmissionRequest<'_>,
+    choose: impl FnOnce() -> Result<AutoChoice, String>,
+) -> Result<AutoChoice, String> {
+    let read = |path: &std::path::Path| -> Result<Option<AutoChoice>, String> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(format!(
+                    "cannot read the verification pair's CPU profile decision {}: {error}",
+                    path.display()
+                ));
+            }
+        };
+        let shared: SharedAutoChoice = serde_json::from_slice(&bytes).map_err(|error| {
+            format!(
+                "the verification pair's CPU profile decision {} is malformed: {error}",
+                path.display()
+            )
+        })?;
+        let expected = SharedAutoChoice {
+            schema: 1,
+            needs,
+            libc_v3,
+            backend: request.backend.to_owned(),
+            ptrace: request.ptrace,
+            virtualize_cpuid: request.virtualize_cpuid,
+            virtualize_time: request.virtualize_time,
+            strace_only: request.strace_only,
+            gdbserver: request.gdbserver,
+            namespace_only: request.namespace_only,
+            choice: shared.choice.clone(),
+            log: shared.log.clone(),
+        };
+        if shared != expected {
+            return Err(format!(
+                "the verification pair's CPU profile decision {} was made for another program or request",
+                path.display()
+            ));
+        }
+        let plausible = match (shared.choice.profile, shared.choice.reason) {
+            (CpuProfile::X86_64V3, ProfileReason::Declared | ProfileReason::Admitted) => true,
+            (
+                CpuProfile::X86_64V2,
+                ProfileReason::Declared
+                | ProfileReason::Hypervisor
+                | ProfileReason::QualificationRefused
+                | ProfileReason::QualificationUndecided
+                | ProfileReason::RequestNotAdmissible,
+            ) => needs != CpuProfile::X86_64V3,
+            _ => false,
+        };
+        if !plausible {
+            return Err(format!(
+                "the verification pair's CPU profile decision {} doesn't hold a choice auto can make",
+                path.display()
+            ));
+        }
+        Ok(Some(AutoChoice {
+            choice: shared.choice,
+            log: shared.log,
+        }))
+    };
+    if let Some(choice) = read(path)? {
+        return Ok(choice);
+    }
+    let auto = choose()?;
+    let shared = SharedAutoChoice {
+        schema: 1,
+        needs,
+        libc_v3,
+        backend: request.backend.to_owned(),
+        ptrace: request.ptrace,
+        virtualize_cpuid: request.virtualize_cpuid,
+        virtualize_time: request.virtualize_time,
+        strace_only: request.strace_only,
+        gdbserver: request.gdbserver,
+        namespace_only: request.namespace_only,
+        choice: auto.choice,
+        log: auto.log,
+    };
+    let bytes = serde_json::to_vec(&shared).expect("a shared CPU profile decision serializes");
+    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+    let publish = (|| -> std::io::Result<bool> {
+        std::fs::write(&temporary, bytes)?;
+        match std::fs::hard_link(&temporary, path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error),
+        }
+    })();
+    let _ = std::fs::remove_file(&temporary);
+    match publish {
+        Ok(_) => read(path)?.ok_or_else(|| {
+            format!(
+                "the verification pair's CPU profile decision {} vanished as it was published",
+                path.display()
+            )
+        }),
+        Err(error) => Err(format!(
+            "cannot publish the verification pair's CPU profile decision {}: {error}",
+            path.display()
+        )),
+    }
 }
 
 /// A line of the qualification's announcement as auto keeps it in the run's
@@ -1706,7 +1848,12 @@ pub fn precheck_replay(
         refuse("the recording names the profile but carries no host facts".into())
     })?;
     check_host_cpuid(&NativeCpuid, &detcore::v3_feature_words()).map_err(refuse)?;
-    let host = host_facts(recorded.probe_cases, recorded.probe_forced_exit).map_err(refuse)?;
+    let xcr0 = fixed_host_checks().map_err(refuse)?;
+    let host = host_facts(
+        xstate_probe::expected_case_count(xcr0) as u32,
+        under_hypervisor(),
+    )
+    .map_err(refuse)?;
     if let Some(fact) = first_difference(&recorded, &host) {
         return Err(refuse(format!(
             "this host differs from the recording's in {fact}, so the guest would see a \
@@ -1728,7 +1875,7 @@ pub fn precheck_replay(
     Ok(recorded)
 }
 
-/// This process's successful qualification. A recording or replay qualifies
+/// This process's successful qualification. A run or recording qualifies
 /// in the CLI process, before its container child is forked, so the child
 /// reuses this result instead of probing again from inside the container,
 /// whose CPU affinity can be one busy CPU. This is the one attempt
@@ -1742,6 +1889,68 @@ pub fn precheck_replay(
 /// cannot change under a running process, which is why keeping
 /// them for this process's life is safe.
 static ADMITTED: std::sync::OnceLock<Qualification> = std::sync::OnceLock::new();
+
+/// Host facts this process admitted from a recording. The recording's
+/// process measured the XINUSE probe; replay rechecks every fixed host
+/// fact and the recorded table, but load can't make it measure again.
+static REPLAY_ADMITTED: std::sync::OnceLock<HostXstate> = std::sync::OnceLock::new();
+
+/// Admit a v3 replay whose recorded facts [`precheck_replay`] has already
+/// matched against this host. This runs the fixed kernel and CPUID checks
+/// and sets the ptrace floating-point write ban, without running the probe
+/// that the recording already passed.
+/// Precheck and admit a recorded v3 run or replay.
+pub fn admit_recorded_replay(
+    request: &AdmissionRequest<'_>,
+    profile: CpuProfile,
+    recorded: Option<&HostXstate>,
+    digest: Option<&str>,
+) -> Result<HostXstate, CpuProfileRefusal> {
+    let recorded = precheck_replay(profile, recorded, digest)?;
+    admit_recorded(request, &recorded).map_err(|why| CpuProfileRefusal::new(profile, why))?;
+    Ok(recorded)
+}
+
+pub fn cpu_table_digest(config: &detcore::Config) -> String {
+    crate::record::hex_digest(&detcore::virtual_cpuid_digest(config))
+}
+
+pub(crate) fn admit_recorded(
+    request: &AdmissionRequest<'_>,
+    recorded: &HostXstate,
+) -> Result<(), AdmissionRefusal> {
+    admit_recorded_with(
+        &REPLAY_ADMITTED,
+        request,
+        recorded,
+        fixed_host_checks,
+        safeptrace::forbid_fpu_register_writes,
+    )
+}
+
+fn admit_recorded_with(
+    cell: &std::sync::OnceLock<HostXstate>,
+    request: &AdmissionRequest<'_>,
+    recorded: &HostXstate,
+    fixed_checks: impl FnOnce() -> Result<u64, AdmissionRefusal>,
+    forbid_fpu_writes: impl FnOnce(),
+) -> Result<(), AdmissionRefusal> {
+    check_request(request)?;
+    let xcr0 = fixed_checks()?;
+    if xcr0 != recorded.xcr0 {
+        return Err(format!(
+            "this host differs from the recording's in XCR0 ({xcr0:#x}, recorded {:#x}), so the guest would see a different CPU",
+            recorded.xcr0
+        ));
+    }
+    forbid_fpu_writes();
+    if cell.get_or_init(|| recorded.clone()) != recorded {
+        return Err(
+            "this process already admitted a recording with different host facts".to_owned(),
+        );
+    }
+    Ok(())
+}
 
 /// Admits a v3 run on this host, or names why not. On success the probe report
 /// and the host facts to bind are returned, and this process's ptrace
@@ -1855,6 +2064,14 @@ fn admit_with(
     })
 }
 
+fn facts_admitted(
+    facts: &HostXstate,
+    admitted: Option<&HostXstate>,
+    replay: Option<&HostXstate>,
+) -> bool {
+    admitted == Some(facts) || replay == Some(facts)
+}
+
 /// Refuses a nondefault profile launch that this process did not admit.
 /// Hermit's library launch functions call this before any backend starts.
 /// Host mode requires its faulting proof and interception options; v3 also
@@ -1910,15 +2127,18 @@ pub fn refuse_unadmitted_launch(
     if !config.virtualize_cpuid || config.gdbserver {
         return refuse("the launch does not virtualize CPUID, or serves a gdbserver");
     }
-    match (&config.cpu_profile_host, ADMITTED.get()) {
-        (None, _) => return refuse("the configuration carries no qualified host facts"),
-        (Some(_), None) => return refuse("this process did not qualify the host"),
-        (Some(facts), Some((_, admitted))) if facts != admitted => {
-            return refuse(
-                "the configuration's host facts are not the ones this process qualified",
-            );
-        }
-        _ => {}
+    let Some(facts) = &config.cpu_profile_host else {
+        return refuse("the configuration carries no qualified host facts");
+    };
+    if ADMITTED.get().is_none() && REPLAY_ADMITTED.get().is_none() {
+        return refuse("this process did not qualify the host");
+    }
+    if !facts_admitted(
+        facts,
+        ADMITTED.get().map(|(_, host)| host),
+        REPLAY_ADMITTED.get(),
+    ) {
+        return refuse("the configuration's host facts are not the ones this process qualified");
     }
     if !safeptrace::fpu_register_writes_forbidden() {
         return refuse("ptrace floating-point register writes are not forbidden");
@@ -3297,9 +3517,9 @@ pub(crate) mod tests {
 
     /// The auto answer is pinned at first use for the process -
     /// a decided dynamic refusal included - through the production
-    /// pin path: a second answer never replaces it. Undecided
-    /// through the same path measures every time and pins
-    /// nothing: a pin-everything mutant fails both assertions.
+    /// pin path: a second answer never replaces it. An undecided
+    /// answer through the same path also stands, even when the
+    /// next measure would find a cached admission.
     #[test]
     fn a_dynamic_auto_refusal_is_pinned_for_the_process() {
         let cell = std::sync::OnceLock::new();
@@ -3324,17 +3544,26 @@ pub(crate) mod tests {
 
         let cell = std::sync::OnceLock::new();
         let measures = std::cell::Cell::new(0usize);
-        for _ in 0..2 {
-            let answer = pinned_auto_host(&cell, || {
+        let undecided = AutoHost::Undecided {
+            why: "planted undecided".to_owned(),
+        };
+        assert_eq!(
+            pinned_auto_host(&cell, || {
                 measures.set(measures.get() + 1);
-                AutoHost::Undecided {
-                    why: "planted undecided".to_owned(),
-                }
-            });
-            assert!(matches!(answer, AutoHost::Undecided { .. }), "{answer:?}");
-        }
-        assert_eq!(measures.get(), 2, "undecided measures every time");
-        assert!(cell.get().is_none(), "undecided pins nothing");
+                undecided.clone()
+            }),
+            undecided
+        );
+        assert_eq!(
+            pinned_auto_host(&cell, || {
+                measures.set(measures.get() + 1);
+                AutoHost::Admitted { cached: true }
+            }),
+            undecided,
+            "a cached admission arriving later can't change this process"
+        );
+        assert_eq!(measures.get(), 1, "undecided is measured once");
+        assert_eq!(cell.get(), Some(&undecided));
     }
 
     /// An undecided (did-not-finish) qualification retries once:
@@ -3486,22 +3715,21 @@ pub(crate) mod tests {
         assert_eq!(calls.get(), 2, "exactly two qualification calls");
     }
 
-    /// An undecided outcome is never pinned: the cell stays empty
-    /// and the next caller measures again. Pinning it (the split
-    /// removed) fails the second assertion.
+    /// Racing callers receive the first answer that won the cell,
+    /// including when that answer was undecided and the loser found
+    /// a cached admission.
     #[test]
-    fn an_undecided_outcome_is_never_pinned() {
+    fn an_undecided_outcome_is_pinned_for_the_process() {
         let cell = std::sync::OnceLock::new();
         let undecided = AutoHost::Undecided {
             why: "planted undecided".to_owned(),
         };
-        assert_eq!(pin_unless_undecided(&cell, undecided.clone()), undecided);
-        assert!(cell.get().is_none(), "undecided must not pin");
+        assert_eq!(pin_auto_host(&cell, undecided.clone()), undecided);
         assert_eq!(
-            pin_unless_undecided(&cell, AutoHost::Admitted { cached: false }),
-            AutoHost::Admitted { cached: false }
+            pin_auto_host(&cell, AutoHost::Admitted { cached: true }),
+            undecided
         );
-        assert_eq!(cell.get(), Some(&AutoHost::Admitted { cached: false }));
+        assert_eq!(cell.get(), Some(&undecided));
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -5230,6 +5458,48 @@ pub(crate) mod tests {
         }
     }
 
+    /// A split verification keeps its first profile decision even when the
+    /// host cache gains another answer between its processes.
+    #[test]
+    fn a_verification_pair_keeps_an_undecided_first_decision() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("cpu-profile.json");
+        let request = request("ptrace");
+        let undecided = AutoChoice {
+            choice: ProfileChoice {
+                profile: CpuProfile::X86_64V2,
+                reason: ProfileReason::QualificationUndecided,
+                detail: Some("the qualification did not finish: planted".to_owned()),
+            },
+            log: vec!["x86-64-v3 undecided for this run".to_owned()],
+        };
+        assert_eq!(
+            choose_auto_shared_with(&path, CpuProfile::X86_64V2, false, &request, || {
+                Ok(undecided.clone())
+            }),
+            Ok(undecided.clone())
+        );
+        assert_eq!(
+            choose_auto_shared_with(&path, CpuProfile::X86_64V2, false, &request, || {
+                Ok(AutoChoice {
+                    choice: ProfileChoice {
+                        profile: CpuProfile::X86_64V3,
+                        reason: ProfileReason::Admitted,
+                        detail: Some("decided-cached".to_owned()),
+                    },
+                    log: Vec::new(),
+                })
+            }),
+            Ok(undecided),
+            "the cached admission must not split the pair"
+        );
+        let error = choose_auto_shared_with(&path, CpuProfile::X86_64V3, false, &request, || {
+            panic!("another request must not be resolved from this pair")
+        })
+        .unwrap_err();
+        assert!(error.contains("another program or request"), "{error}");
+    }
+
     #[test]
     fn only_a_ptrace_run_with_virtual_cpuid_and_no_gdbserver_is_considered() {
         assert_eq!(check_request(&request("ptrace")), Ok(()));
@@ -5921,6 +6191,96 @@ pub(crate) mod tests {
         );
         config.cpu_profile_host = None;
         assert!(refuse_unadmitted_launch(&config, true).is_err());
+    }
+
+    /// Replay admission rechecks fixed facts and sets the write ban,
+    /// without a probe step that load could leave unfinished.
+    #[test]
+    fn a_busy_replay_uses_the_recorded_admission() {
+        let recorded = HostXstate {
+            vendor: [1, 2, 3],
+            signature: 0x00b1_0f11,
+            xcr0: 0x2e7,
+            xsave_leaves: vec![[0, 0x2e7, 0x988, 0x988, 0]],
+            xcomp_supp: 0x2e7,
+            xcomp_perm: 0x2e7,
+            xcomp_guest_perm: 0x2e7,
+            xfeature_max: 20,
+            probe_cases: 33,
+            probe_forced_exit: false,
+        };
+        let cell = std::sync::OnceLock::new();
+        let banned = std::cell::Cell::new(false);
+        assert_eq!(
+            admit_recorded_with(
+                &cell,
+                &request("ptrace"),
+                &recorded,
+                || Ok(recorded.xcr0),
+                || banned.set(true),
+            ),
+            Ok(())
+        );
+        assert!(banned.get());
+        let mut other = recorded.clone();
+        other.signature = 9;
+        assert!(
+            admit_recorded_with(&cell, &request("ptrace"), &other, || Ok(other.xcr0), || {})
+                .unwrap_err()
+                .contains("different host facts")
+        );
+        let mut vm = recorded.clone();
+        vm.probe_forced_exit = true;
+        assert_eq!(
+            first_difference(&recorded, &vm),
+            Some("the qualification it passed")
+        );
+        let mut fewer = recorded.clone();
+        fewer.probe_cases = 32;
+        assert_eq!(
+            first_difference(&fewer, &recorded),
+            Some("the qualification it passed")
+        );
+        assert!(facts_admitted(&recorded, None, Some(&recorded)));
+        assert!(!facts_admitted(&other, None, Some(&recorded)));
+        if let Ok(xcr0) = fixed_host_checks() {
+            let host = host_facts(
+                xstate_probe::expected_case_count(xcr0) as u32,
+                under_hypervisor(),
+            )
+            .unwrap();
+            let config = detcore::Config {
+                cpu_profile: CpuProfile::X86_64V3,
+                cpu_profile_host: Some(host.clone()),
+                ..Default::default()
+            };
+            let digest = cpu_table_digest(&config);
+            assert!(precheck_replay(CpuProfile::X86_64V3, Some(&host), Some(&digest)).is_ok());
+            let mut changed = host.clone();
+            changed.probe_forced_exit = !changed.probe_forced_exit;
+            {
+                assert!(
+                    precheck_replay(CpuProfile::X86_64V3, Some(&changed), Some(&digest))
+                        .unwrap_err()
+                        .to_string()
+                        .contains("the qualification it passed")
+                );
+                let mut fewer = host.clone();
+                fewer.probe_cases -= 1;
+                assert!(
+                    precheck_replay(CpuProfile::X86_64V3, Some(&fewer), Some(&digest))
+                        .unwrap_err()
+                        .to_string()
+                        .contains("the qualification it passed")
+                );
+            }
+        }
+        let fresh = std::sync::OnceLock::new();
+        assert!(
+            admit_recorded_with(&fresh, &request("ptrace"), &recorded, || Ok(0x207), || {})
+                .unwrap_err()
+                .contains("differs from the recording's in XCR0")
+        );
     }
 
     #[test]

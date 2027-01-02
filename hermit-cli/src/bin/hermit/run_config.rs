@@ -338,6 +338,9 @@ pub(crate) fn from_manifest(manifest: &crate::app::manifest::Manifest) -> Result
     {
         note_pre_psabi_era();
     }
+    if let (Some(host), Some(digest)) = (&manifest.cpu_profile_host, &manifest.cpu_table_digest) {
+        RECORDED_CPU.with(|recorded| *recorded.borrow_mut() = Some((host.clone(), digest.clone())));
+    }
     config.program = manifest.command.program.clone();
     config.args = manifest.command.args.clone();
     Ok(config)
@@ -599,6 +602,7 @@ fn scalar(text: &str) -> Value {
 std::thread_local! {
     static PRE_PSABI_ERA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CLI_CPU_PROFILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RECORDED_CPU: std::cell::RefCell<Option<(detcore_model::cpu_profile::HostXstate, String)>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Note that the document being expanded was written before the
@@ -618,6 +622,12 @@ fn note_cli_cpu_profile() {
 /// Take the era noted by the last expansion, if any: a
 /// pre-psABI document whose profile the command line did not
 /// itself name.
+pub(crate) fn take_recorded_cpu() -> Option<(detcore_model::cpu_profile::HostXstate, String)> {
+    let recorded = RECORDED_CPU.with(|recorded| recorded.borrow_mut().take());
+    let cli = CLI_CPU_PROFILE.with(|given| given.get());
+    recorded.filter(|_| !cli)
+}
+
 pub(crate) fn take_pre_psabi_era() -> bool {
     let era = PRE_PSABI_ERA.with(|era| era.take());
     let cli = CLI_CPU_PROFILE.with(|given| given.take());
@@ -654,6 +664,7 @@ pub(super) fn expand_argv_for_application(
     // Each expansion notes its own document's era from a clean slate.
     PRE_PSABI_ERA.with(|era| era.set(false));
     CLI_CPU_PROFILE.with(|given| given.set(false));
+    RECORDED_CPU.with(|recorded| *recorded.borrow_mut() = None);
     expand_argv_with_selection(command, argv, application_backend)
 }
 
@@ -1781,6 +1792,10 @@ mod tests {
         ),
         ("verify-json", &["--verify", "--verify-json=/tmp/v.json"]),
         ("verify-run", &["--verify-run=/tmp/vr"]),
+        (
+            "verify-cpu-profile",
+            &["--verify-run=/tmp/vr", "--verify-cpu-profile=/tmp/vr-cpu"],
+        ),
         // Saved as given; a run loaded from a file refuses it, as its
         // descriptor is adopted only from the command line at entry.
         (
@@ -2283,6 +2298,49 @@ mod tests {
             !take_pre_psabi_era(),
             "the command line's own auto resolves the current way"
         );
+    }
+
+    #[test]
+    fn a_manifest_hands_its_recorded_cpu_to_the_run() {
+        use crate::app::manifest;
+        let mut document = manifest::Manifest::new(
+            hermit::Id::unique(),
+            manifest::Kind::InputsOnly,
+            manifest::Command {
+                program: Some("/bin/true".into()),
+                args: Vec::new(),
+                cwd: None,
+            },
+            manifest::Inputs {
+                global: BTreeMap::new(),
+                run: BTreeMap::new(),
+                host_drawn: BTreeMap::new(),
+            },
+        );
+        let host = detcore_model::cpu_profile::HostXstate {
+            vendor: [1, 2, 3],
+            signature: 4,
+            xcr0: 0x2e7,
+            xsave_leaves: Vec::new(),
+            xcomp_supp: 0x2e7,
+            xcomp_perm: 0x2e7,
+            xcomp_guest_perm: 0x2e7,
+            xfeature_max: 20,
+            probe_cases: 33,
+            probe_forced_exit: false,
+        };
+        document.cpu_profile_host = Some(host.clone());
+        document.cpu_table_digest = Some("digest".into());
+        assert!(from_manifest(&document).is_ok());
+        assert_eq!(take_recorded_cpu(), Some((host.clone(), "digest".into())));
+        assert!(from_manifest(&document).is_ok());
+        note_cli_cpu_profile();
+        assert_eq!(
+            take_recorded_cpu(),
+            None,
+            "a named profile drops recorded facts"
+        );
+        CLI_CPU_PROFILE.with(|given| given.set(false));
     }
 
     /// `--from` and `--config` together are refused, as two sources for one
