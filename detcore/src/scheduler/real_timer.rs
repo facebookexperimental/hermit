@@ -20,6 +20,7 @@
 //! (<https://github.com/rrnewton/hermit/issues/4929>).
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 
 use reverie::CallbackSignalSite;
@@ -130,6 +131,11 @@ pub struct RealTimers {
     next_expiry: u64,
     processes: BTreeMap<DetPid, ProcessTimer>,
     retired: Vec<ProcessTimer>,
+    // The scheduler asks for both lists at quiesced boundaries, while
+    // `processes` keeps every process the run ever bound. Scanning it made
+    // a configure pay for thousands of dead compilers on every pass.
+    live: BTreeSet<DetPid>,
+    dequeued: BTreeSet<DetPid>,
 }
 
 pub fn active_remaining(deadline: LogicalTime, now: LogicalTime) -> LogicalTime {
@@ -198,6 +204,8 @@ impl RealTimers {
                 // A numeric PID can be reused, but its old effects remain tied
                 // to the old backend generation, never to the replacement.
                 let old = self.processes.remove(&detpid).expect("checked process");
+                self.live.remove(&detpid);
+                self.dequeued.remove(&detpid);
                 self.retired.push(old);
             } else if old.retired {
                 return Err(TimerFailure::Identity);
@@ -225,6 +233,7 @@ impl RealTimers {
                 },
             );
         }
+        self.live.insert(detpid);
         let process = self.processes.get_mut(&detpid).expect("bound process");
         if let Some((old_mm, old_task)) = process.tasks.get(&dettid)
             && (old_task.process != identity.process || (old_mm == &mm && old_task != &identity))
@@ -283,22 +292,13 @@ impl RealTimers {
     }
 
     pub fn live_processes(&self) -> Vec<DetPid> {
-        self.processes
-            .iter()
-            .filter_map(|(pid, p)| (!p.retired).then_some(*pid))
-            .collect()
+        self.live.iter().copied().collect()
     }
 
     /// The live processes whose timer waits for its next reconcile point
     /// to restart (`Dequeued`), in pid order.
     pub fn dequeued_processes(&self) -> Vec<DetPid> {
-        self.processes
-            .iter()
-            .filter_map(|(pid, p)| {
-                (!p.retired && matches!(p.timer.phase, RealTimerPhase::Dequeued { .. }))
-                    .then_some(*pid)
-            })
-            .collect()
+        self.dequeued.iter().copied().collect()
     }
 
     /// The interval of the live process's current arm, when it is periodic:
@@ -440,6 +440,7 @@ impl RealTimers {
             Some(deadline) => RealTimerPhase::Active { deadline },
             None => RealTimerPhase::Disarmed,
         };
+        self.dequeued.remove(&detpid);
         Ok((old, deadline))
     }
 
@@ -557,6 +558,7 @@ impl RealTimers {
                 _ => p.timer.last_publication.map(|(expiry, _)| expiry),
             };
             p.timer.phase = RealTimerPhase::TerminalFailure { expiry, failure };
+            self.dequeued.remove(&detpid);
         }
     }
 
@@ -569,6 +571,8 @@ impl RealTimers {
     }
 
     pub fn retire_process(&mut self, detpid: DetPid) {
+        self.live.remove(&detpid);
+        self.dequeued.remove(&detpid);
         if let Some(p) = self.processes.get_mut(&detpid) {
             p.retired = true;
             if matches!(p.timer.phase, RealTimerPhase::Publishing { .. }) {
@@ -620,6 +624,7 @@ impl RealTimers {
             && let RealTimerPhase::Inactive { last_deadline } = p.timer.phase
         {
             p.timer.phase = RealTimerPhase::Dequeued { last_deadline };
+            self.dequeued.insert(detpid);
         }
         let ack = if p.retired {
             DequeueAck::Retired {
@@ -669,6 +674,7 @@ impl RealTimers {
             .filter(|deadline| !deadline.is_indefinite())
             .ok_or(TimerFailure::Overflow)?;
         p.timer.phase = RealTimerPhase::Active { deadline };
+        self.dequeued.remove(&detpid);
         Ok(Some(deadline))
     }
 }
