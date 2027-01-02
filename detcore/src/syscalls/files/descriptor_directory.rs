@@ -5007,7 +5007,8 @@ impl<T: RunMode> Detcore<T> {
             _ => match sysno {
                 Sysno::syncfs => Ok(0),
                 Sysno::fadvise64 => {
-                    fadvise_answer(args.arg2 as i64, args.arg3 as i32).map_err(Into::into)
+                    fadvise_answer(args.arg1 as i64, args.arg2 as i64, args.arg3 as i32)
+                        .map_err(Into::into)
                 }
                 #[cfg(target_arch = "x86_64")]
                 Sysno::sync_file_range => {
@@ -8242,11 +8243,11 @@ fn fallocate_answer(mode: i32, offset: i64, length: i64) -> Errno {
     Errno::EBADF
 }
 
-/// `fadvise64` of a procfs directory (`generic_fadvise`): a negative length
+/// `fadvise64` of a procfs directory (`generic_fadvise`): a negative offset or length
 /// is `EINVAL`; procfs has no backing device, so any of the six advices is
 /// taken and ignored, and any other value is `EINVAL`.
-fn fadvise_answer(length: i64, advice: i32) -> Result<i64, Errno> {
-    if length < 0 {
+fn fadvise_answer(offset: i64, length: i64, advice: i32) -> Result<i64, Errno> {
+    if offset < 0 || length < 0 {
         return Err(Errno::EINVAL);
     }
     match advice {
@@ -9853,9 +9854,10 @@ mod tests {
         assert_eq!(fallocate_answer(0x08, 0, 1), Errno::EBADF);
         assert_eq!(fallocate_answer(0x0a, 0, 1), Errno::EOPNOTSUPP);
         assert_eq!(fallocate_answer(0, 0, 1), Errno::EBADF);
-        assert_eq!(fadvise_answer(-1, 0), Err(Errno::EINVAL));
-        assert_eq!(fadvise_answer(0, libc::POSIX_FADV_DONTNEED), Ok(0));
-        assert_eq!(fadvise_answer(0, 99), Err(Errno::EINVAL));
+        assert_eq!(fadvise_answer(0, -1, 0), Err(Errno::EINVAL));
+        assert_eq!(fadvise_answer(0, 0, libc::POSIX_FADV_DONTNEED), Ok(0));
+        assert_eq!(fadvise_answer(0, 0, 99), Err(Errno::EINVAL));
+        assert_eq!(fadvise_answer(-1, 0, 0), Err(Errno::EINVAL));
         assert_eq!(sync_file_range_answer(0, 0, 8), Err(Errno::EINVAL));
         assert_eq!(sync_file_range_answer(-1, 0, 0), Err(Errno::EINVAL));
         assert_eq!(sync_file_range_answer(i64::MAX, 1, 0), Err(Errno::EINVAL));

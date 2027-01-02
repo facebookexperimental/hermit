@@ -6,10 +6,11 @@
  * deterministically accepted. posix_fadvise returns 0 on success or a positive
  * errno directly (it does not set errno). Advice is a pure hint with no
  * observable side effect on file contents, so acceptance must be identical
- * across ptrace, DBT, and KVM. The fixture deliberately avoids the
- * invalid-advice edge case, whose refusal semantics are a backend modeling
- * choice rather than a cross-backend contract.
+ * across ptrace, DBT, and KVM. It also pins the refusals Linux gives, in
+ * Linux's order: a pipe, an O_PATH or closed descriptor, bad advice, and
+ * negative offsets and lengths.
  */
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,16 +51,34 @@ int main(void) {
   int random_hint = posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM) == 0;
   ok = normal + sequential + willneed + dontneed + random_hint;
 
+  int pipe_fds[2];
+  int pipe_case = pipe(pipe_fds) == 0 &&
+      posix_fadvise(pipe_fds[0], 0, -1, 99) == ESPIPE;
+  if (pipe_case) {
+    close(pipe_fds[0]);
+    close(pipe_fds[1]);
+  }
+  int path_fd = open(path, O_PATH);
+  int opath = path_fd >= 0 && posix_fadvise(path_fd, 0, 0, 99) == EBADF;
+  if (path_fd >= 0) {
+    close(path_fd);
+  }
+  int bad_advice = posix_fadvise(fd, 0, 0, 99) == EINVAL;
+  int neglen = posix_fadvise(fd, 0, -1, POSIX_FADV_NORMAL);
+  int negoff = posix_fadvise(fd, -1, 0, POSIX_FADV_NORMAL);
+  int negative = neglen == EINVAL && negoff == EINVAL;
   close(fd);
+  int closed = posix_fadvise(fd, 0, 0, 99) == EBADF;
   unlink(path);
+  ok += pipe_case + opath + bad_advice + negative + closed;
   printf(
       "fadvise ok=%d normal=%d sequential=%d willneed=%d dontneed=%d "
-      "random=%d\n",
+      "random=%d pipe=%d opath=%d bad=%d negative=%d closed=%d neglen=%d negoff=%d\n",
       ok,
       normal,
       sequential,
       willneed,
       dontneed,
-      random_hint);
-  return ok == 5 ? 0 : 1;
+      random_hint, pipe_case, opath, bad_advice, negative, closed, neglen, negoff);
+  return ok == 10 ? 0 : 1;
 }

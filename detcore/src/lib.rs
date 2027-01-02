@@ -259,6 +259,41 @@ pub use config::encode_backend_config_json;
 pub use config::from_legacy_backend_json;
 pub use config::set_kernel_signal_facts;
 pub use config::to_legacy_backend_json;
+// Today's Linux refuses a negative fadvise offset, while older kernels
+// accept it. The call goes to the backend first, so EBADF and ESPIPE keep
+// Linux's order, and only a success for a negative offset becomes EINVAL.
+fn normalize_fadvise_answer(
+    offset: i64,
+    answer: Result<i64, reverie::Error>,
+) -> Result<i64, reverie::Error> {
+    match answer {
+        Ok(0) if offset < 0 => Err(reverie::Error::Errno(reverie::Errno::EINVAL)),
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod fadvise_normalization_tests {
+    use super::*;
+
+    #[test]
+    fn both_host_answers_for_a_negative_offset_become_einval() {
+        assert!(matches!(
+            normalize_fadvise_answer(-1, Ok(0)),
+            Err(reverie::Error::Errno(reverie::Errno::EINVAL))
+        ));
+        assert!(matches!(
+            normalize_fadvise_answer(-1, Err(reverie::Error::Errno(reverie::Errno::EINVAL))),
+            Err(reverie::Error::Errno(reverie::Errno::EINVAL))
+        ));
+        assert!(matches!(
+            normalize_fadvise_answer(-1, Err(reverie::Error::Errno(reverie::Errno::ESPIPE))),
+            Err(reverie::Error::Errno(reverie::Errno::ESPIPE))
+        ));
+        assert!(matches!(normalize_fadvise_answer(0, Ok(0)), Ok(0)));
+    }
+}
+
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-1120): Review the public canonical Detcore root identity.
 pub use consts::DEFAULT_DOMAINNAME;
@@ -8816,8 +8851,12 @@ impl<T: RunMode> Tool for Detcore<T> {
                     // AUTONOMOUS-BOT-IMPLEMENTED
                     // TODO-HUMAN-REVIEW(#683)
                     Syscall::Pwrite64(s) => self.handle_pwrite64(guest, s).await,
-                    // This syscall is advisory; fixed success preserves its API contract.
-                    Syscall::Fadvise64(_) => Ok(0),
+                    // Advisory, but not always successful. The backend checks
+                    // the descriptor, then the pipe, then the arguments, and
+                    // passthrough keeps record and replay seeing the call.
+                    Syscall::Fadvise64(s) => {
+                        normalize_fadvise_answer(s.offset(), self.passthrough(guest, call).await)
+                    }
                     Syscall::Mmap(s) => self.handle_mmap(guest, s).await,
                     Syscall::Madvise(s) => self.handle_madvise(guest, s).await,
                     // AUTONOMOUS-BOT-IMPLEMENTED
