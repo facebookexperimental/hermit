@@ -65,6 +65,8 @@ use hermit::host_input_change::explains_divergence;
 use hermit::host_input_change::find_pattern_difference;
 use hermit::host_input_change::open_position;
 use hermit::host_input_change::read_host_inputs;
+use hermit::kvm_processor::KvmAddresses;
+use hermit::kvm_processor::KvmProcessor;
 use reverie::process::Bind;
 use reverie::process::Command;
 use reverie::process::Container;
@@ -1858,6 +1860,25 @@ pub struct RunOpts {
     #[clap(long)]
     in_guest_exec_stop: bool,
 
+    /// Which processor runs the guests of --backend=kvm. `window` runs them
+    /// inside Hermit's own process, without a virtual machine. It needs
+    /// --max-timeslice=disabled, since such a guest has no branch counter, and a
+    /// Hermit binary that is linked above its guests' addresses. Virtual time
+    /// then stands still while a guest computes, as it does with that option on
+    /// KVM, and a guest that waits for another one by spinning never ends. The
+    /// guests aren't confined: one that writes to a wrong address can damage
+    /// Hermit's own memory. A few instructions, like RDPID, show them the host's
+    /// processor.
+    #[clap(long, value_name = "PROCESSOR", default_value = "kvm", hide = true)]
+    kvm_processor: KvmProcessor,
+
+    /// At which addresses the guests of --backend=kvm run. `window` gives them
+    /// the addresses they have with --kvm-processor=window, so that the two
+    /// runs can be compared. `machine`, the addresses of a machine of their own,
+    /// is what KVM's guests have without this option.
+    #[clap(long, value_name = "ADDRESSES", hide = true)]
+    kvm_addresses: Option<KvmAddresses>,
+
     /// Refuse to run unless the guest is intercepted from its first
     /// instruction. Without the exec-stop loader route, the in-guest
     /// backends (`liteinst`, `in-guest-trap`) start the guest through
@@ -3466,6 +3487,14 @@ impl fmt::Display for RunOpts {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         if self.in_guest_exec_stop {
             write!(f, " --in-guest-exec-stop")?;
+        }
+        if self.kvm_processor == KvmProcessor::Window {
+            write!(f, " --kvm-processor=window")?;
+        }
+        match self.kvm_addresses {
+            Some(KvmAddresses::Window) => write!(f, " --kvm-addresses=window")?,
+            Some(KvmAddresses::Machine) => write!(f, " --kvm-addresses=machine")?,
+            None => {}
         }
         if self.require_first_instruction {
             write!(f, " --require-first-instruction")?;
@@ -10666,6 +10695,134 @@ fn watch_refusal(config: &DetConfig, slots: u8, backend: &str) -> Option<String>
     }
 }
 
+/// The KVM backend's guests run inside Hermit's process only where that gives
+/// what the other options ask for, and where the program has room for them, which
+/// this test's has not.
+#[test]
+fn the_window_is_refused_where_it_could_not_do_what_a_run_asks_for() {
+    for (backend, arguments, refused_with) in [
+        (
+            None,
+            &["--kvm-processor=window", "--max-timeslice=disabled"][..],
+            "--backend=kvm",
+        ),
+        (
+            None,
+            &["--kvm-addresses=window", "--max-timeslice=disabled"],
+            "--backend=kvm",
+        ),
+        (
+            Some(Backend::Kvm),
+            &["--kvm-processor=window"],
+            "--max-timeslice=disabled",
+        ),
+        (
+            Some(Backend::Kvm),
+            &["--kvm-processor=window", "--max-timeslice=5000000"],
+            "--max-timeslice=disabled",
+        ),
+        (
+            Some(Backend::Kvm),
+            &[
+                "--kvm-processor=window",
+                "--max-timeslice=disabled",
+                "--interrupt-at=3:1000",
+            ],
+            "refuses --interrupt-at",
+        ),
+        (
+            Some(Backend::Kvm),
+            &[
+                "--kvm-processor=window",
+                "--max-timeslice=disabled",
+                "--skid-margin=100",
+            ],
+            "refuses --skid-margin",
+        ),
+        (
+            Some(Backend::Kvm),
+            &[
+                "--kvm-processor=window",
+                "--max-timeslice=disabled",
+                "--kvm-addresses=machine",
+            ],
+            "drop --kvm-addresses=machine",
+        ),
+        (
+            Some(Backend::Kvm),
+            &[
+                "--kvm-processor=window",
+                "--max-timeslice=disabled",
+                "--no-virtualize-cpuid",
+            ],
+            "drop --no-virtualize-cpuid",
+        ),
+        (
+            Some(Backend::Kvm),
+            &["--kvm-processor=window", "--max-timeslice=disabled"],
+            "hermit-fused",
+        ),
+        (
+            Some(Backend::Kvm),
+            &["--kvm-addresses=window", "--max-timeslice=disabled"],
+            "hermit-fused",
+        ),
+    ] {
+        let mut opts =
+            RunOpts::parse_from(["fakehermit"].iter().chain(arguments).chain(&["fakeprog"]));
+        opts.set_backend(backend);
+        let error = opts
+            .validate_args_with_perf_support(true)
+            .expect_err("refused");
+        assert!(error.is::<PolicyRefusal>(), "{error:#}");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("--kvm-processor") && message.contains(refused_with),
+            "{backend:?} {arguments:?}: {message}"
+        );
+    }
+}
+
+/// A run's record names the processor and the guests' addresses where they
+/// aren't what KVM has by itself. Without KVM's processor a run claims no branch
+/// counter.
+#[test]
+fn a_run_says_that_its_guests_ran_in_the_window() {
+    let options = |arguments: &[&str]| {
+        let mut options =
+            RunOpts::parse_from(["fakehermit"].iter().chain(arguments).chain(&["fakeprog"]));
+        options.set_backend(Some(Backend::Kvm));
+        options
+    };
+    let recorded = |options: &RunOpts| {
+        let comparison = verify_run::RecordedComparison {
+            strictness: hermit::canonical_verdict::LogCompareStrictness::Canonical,
+            diagnostic_full_trace: false,
+            compare_io_buffers: false,
+            virtualize_time: true,
+        };
+        let outcome = verify_run::VerifyRunOutcome::RunFailed {
+            failure: hermit::canonical_verdict::RunFailure::BackendFailure,
+            detail: String::new(),
+        };
+        let record = options.verify_run_record(comparison, None, outcome, None);
+        serde_json::to_value(record).unwrap()
+    };
+    let kvm = options(&[]);
+    assert!(kvm.arms_pmu_preemption_timer());
+    assert_eq!(recorded(&kvm).get("kvm_processor"), None);
+    assert_eq!(recorded(&kvm).get("kvm_addresses"), None);
+    let placed = options(&["--kvm-addresses=window"]);
+    assert!(placed.arms_pmu_preemption_timer());
+    assert_eq!(recorded(&placed).get("kvm_processor"), None);
+    assert_eq!(recorded(&placed)["kvm_addresses"], "window");
+    let window = options(&["--kvm-processor=window"]);
+    assert!(!window.arms_pmu_preemption_timer());
+    assert_eq!(recorded(&window)["kvm_processor"], "window");
+    assert_eq!(recorded(&window)["kvm_addresses"], "window");
+    assert_eq!(recorded(&window)["backend"], "kvm");
+}
+
 /// `--watch` is refused where it would watch nothing or could not arm: without
 /// the access trace its hits go to, beyond the backend's watchpoint count, on
 /// a backend without watchpoints, and `--watch-from` without a watch.
@@ -17572,6 +17729,53 @@ impl RunOpts {
         self.refuse_unready_exec_stop_with_availability(package_available)
     }
 
+    /// Whether this run's guests run inside Hermit's own process, where no timer
+    /// can stop them.
+    fn runs_in_the_window(&self) -> bool {
+        self.application_backend.is_none()
+            && self.runtime_backend() == Backend::Kvm
+            && self.kvm_processor == KvmProcessor::Window
+    }
+
+    /// The addresses of this run's guests, if the KVM backend runs them.
+    fn guest_addresses(&self) -> KvmAddresses {
+        match self.kvm_processor {
+            KvmProcessor::Kvm => self.kvm_addresses.unwrap_or_default(),
+            KvmProcessor::Window => KvmAddresses::Window,
+        }
+    }
+
+    /// Refuses `--kvm-processor` and `--kvm-addresses` where they mean nothing
+    /// or this hermit can't do what they say.
+    fn refuse_unusable_kvm_processor(&self) -> Result<(), Error> {
+        let in_the_window = self.kvm_processor == KvmProcessor::Window;
+        let addresses = self.kvm_addresses.unwrap_or_default();
+        if !in_the_window && addresses == KvmAddresses::Machine {
+            return Ok(());
+        }
+        let refusal = if self.namespace_only || self.runtime_backend() != Backend::Kvm {
+            "they choose how --backend=kvm runs its guests; add that".to_owned()
+        } else if in_the_window && self.kvm_addresses == Some(KvmAddresses::Machine) {
+            "a guest inside this process can only have the window's addresses; drop \
+             --kvm-addresses=machine"
+                .to_owned()
+        } else if in_the_window && self.det_opts.det_config.max_timeslice.is_some() {
+            "a guest inside this process has no branch counter that could end its timeslice; add \
+             --max-timeslice=disabled"
+                .to_owned()
+        } else if in_the_window && !self.det_opts.det_config.virtualize_cpuid {
+            "a guest inside this process that learns what the host's processor has uses registers \
+             that it can't keep across a fork or a signal; drop --no-virtualize-cpuid"
+                .to_owned()
+        } else if let Some(reason) = hermit::kvm_processor::refusal(self.kvm_processor, addresses) {
+            reason
+        } else {
+            return Ok(());
+        };
+        Err(Error::new(PolicyRefusal)
+            .context(format!("--kvm-processor and --kvm-addresses: {refusal}")))
+    }
+
     // Availability DATA cannot bypass the sticky epoch refusal or real options.
     fn refuse_unready_exec_stop_with_availability(
         &self,
@@ -18526,7 +18730,10 @@ impl RunOpts {
     /// flag to `run_with_namespace_only`.
     fn backend_arms_pmu_preemption_timer(&self) -> bool {
         self.application_backend.map_or_else(
-            || hermit::backend_delivers_preemption_timer(self.selected_backend()),
+            || {
+                !self.runs_in_the_window()
+                    && hermit::backend_delivers_preemption_timer(self.selected_backend())
+            },
             |_| {
                 self.adapter_capabilities
                     .is_some_and(|capabilities| capabilities.delivers_preemption_timer_events)
@@ -18568,6 +18775,7 @@ impl RunOpts {
         // Before the timer settings are checked, which read the timeslice.
         self.resolve_chaos_timeslice_range()?;
         self.resolve_preemption_settings()?;
+        self.refuse_unusable_kvm_processor()?;
         let backend = self.selected_backend();
         // The margin configures the PMU preemption timer of every backend that
         // delivers its events (reverie-ptrace's, which e9patch preprocessing
@@ -21841,8 +22049,16 @@ impl RunOpts {
         // and the sink it serves are inherited by the container child,
         // whose KVM backends then hand their VM destruction to it.
         // Starting it cannot fail the run (see vm_teardown_helper).
+        // Guests inside this process have no VM to destroy.
         if self.runtime_backend() == Backend::Kvm {
-            super::vm_teardown_helper::ensure_installed();
+            hermit::kvm_processor::choose(hermit::kvm_processor::Choice {
+                processor: self.kvm_processor,
+                addresses: self.guest_addresses(),
+                one_guest_at_a_time: self.det_opts.det_config.sequentialize_threads,
+            });
+            if self.kvm_processor == KvmProcessor::Kvm {
+                super::vm_teardown_helper::ensure_installed();
+            }
         }
         let result = super::owned_container::run(
             &mut container,
@@ -21852,6 +22068,7 @@ impl RunOpts {
             "with_container",
             timeout,
             move |(_, identity, guards, native_plan, gdbserver_port)| {
+                hermit::kvm_processor::reserve()?;
                 // What the mount plan made, before anything else uses the
                 // container's mounts (a no-op for a plan with no record), and
                 // whether the placeholder directory is still where the guest
@@ -22398,8 +22615,8 @@ impl RunOpts {
         verify_run::VerifyRunRecord {
             schema: verify_run::SCHEMA,
             backend: self.execution_backend_name().to_string(),
-            kvm_processor: None,
-            kvm_addresses: None,
+            kvm_processor: self.kvm_processor.recorded(),
+            kvm_addresses: self.guest_addresses().recorded(),
             comparison,
             passthru_opt: self.det_opts.det_config.passthru_opt,
             epoch: self.epoch_rfc3339(),
@@ -23253,7 +23470,7 @@ impl RunOpts {
         let status = outcome.guest_status;
 
         let backend_banner = match self.selected_backend() {
-            Backend::Kvm => Some("KVM (reverie-kvm KvmGuest<Detcore>)"),
+            Backend::Kvm => Some(self.kvm_processor.banner()),
             Backend::Liteinst | Backend::InGuestTrap | Backend::Ptrace => None,
         };
         if let Some(backend_banner) = backend_banner {
@@ -24601,6 +24818,18 @@ impl RunOpts {
                         "executable-selected backend is missing immutable physical capabilities",
                     )
                 })?,
+                self.max_timeslice_explicit,
+                self.skid_margin.is_some(),
+            )
+            .map_err(|refusal| Error::new(PolicyRefusal).context(refusal));
+        }
+        if self.runs_in_the_window() {
+            let mut capabilities = hermit::backend_capabilities(Backend::Kvm);
+            capabilities.delivers_preemption_timer_events = false;
+            return hermit::preemption_admission::refuse_unsupported_preemption_with_capabilities(
+                &self.det_opts.det_config,
+                "kvm --kvm-processor=window",
+                capabilities,
                 self.max_timeslice_explicit,
                 self.skid_margin.is_some(),
             )

@@ -1430,6 +1430,8 @@ mod tests {
     /// The `run` rows of the sample table; see [`GLOBAL_SAMPLES`].
     const RUN_SAMPLES: &[(&str, &[&str])] = &[
         ("in-guest-exec-stop", &["--in-guest-exec-stop"]),
+        ("kvm-processor", &["--kvm-processor=window"]),
+        ("kvm-addresses", &["--kvm-addresses=window"]),
         (
             "require-first-instruction",
             &["--require-first-instruction"],

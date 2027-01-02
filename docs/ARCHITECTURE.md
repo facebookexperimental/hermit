@@ -933,7 +933,9 @@ migrate. glibc and the dynamic loader do not run them; they reach the CPU
 number through `getcpu`.
 Closing it needs the instruction rewritten before it runs (e9patch
 preprocessing) or a backend that owns the guest's segment table and `TSC_AUX`
-(KVM). Memory blocks under `/sys/devices/system/memory` that belong to other
+(KVM). With `--kvm-processor=window` the KVM backend doesn't own them: its
+guests run on the host's processor, and both instructions show it there too.
+Memory blocks under `/sys/devices/system/memory` that belong to other
 nodes are still listed, and their own files name the node.
 
 ### Futexes
