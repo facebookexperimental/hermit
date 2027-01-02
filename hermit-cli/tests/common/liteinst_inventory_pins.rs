@@ -7,7 +7,7 @@
  */
 
 //! The gitless LiteInst Reverie inventory at this pin:
-//! `8786f95f334afc10b2c6db8a0acbb4ec970c75fe`
+//! `9b70a8af29c417becd487165a58e395b3b72b3b9`
 //!
 //! It's every path the artifact crate's producer declares for the
 //! standalone image over a gitless Reverie tree, as a count and as
