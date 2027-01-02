@@ -300,27 +300,127 @@ acquire_slot() {
     # flock(2) locks the open file description, which this shell shares with the poller,
     # so a slot the poller locks stays locked after it exits. It polls in-process: one
     # flock command per try would fork hundreds of processes a second across the waiters.
-    SLOT=$(python3 - "$SLOT_BUDGET_S" "${fds[@]}" <<'PY'
-import fcntl, os, random, sys, time
+    # The queue is tracing_slots.py's, exactly: a numbered ticket registered under the
+    # pool's queue.lock, dead tickets pruned by their own locks, and a waiter may take
+    # only the slots left over once every earlier live waiter could still be satisfied.
+    # This cell always weighs one, which is the point -- it must not keep taking the
+    # slots a four-slot case ahead of it is assembling. The ticket and the pool lock
+    # belong to the poller alone, and a poller that's killed leaves a ticket nobody
+    # holds, which the next waiter prunes.
+    SLOT=$(python3 - "$SLOT_BUDGET_S" "$dir" 1 "${fds[@]}" <<'PY'
+import fcntl, os, random, re, sys, time
 give_up = time.monotonic() + int(sys.argv[1])
-fds = [int(fd) for fd in sys.argv[2:]]
-while True:
-    for i in random.sample(range(len(fds)), len(fds)):
-        try:
-            fcntl.flock(fds[i], fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+directory, count = sys.argv[2], int(sys.argv[3])
+fds = [int(fd) for fd in sys.argv[4:]]
+TICKET = re.compile(r"ticket\.([1-9][0-9]*)\.([1-9][0-9]*)")
+lock_fd = os.open(f"{directory}/queue.lock", os.O_CREAT | os.O_RDWR, 0o644)
+
+def live_tickets(own):
+    live = []
+    # A failed read raises: an empty queue would jump live waiters.
+    for name in os.listdir(directory):
+        found = TICKET.fullmatch(name)
+        if found is None:
             continue
-        os.utime(fds[i])  # the host's daily tmp cleaner deletes files untouched for 4 days
-        print(i)
-        sys.exit(0)
-    if time.monotonic() >= give_up:
-        print("none")
-        sys.exit(0)
-    time.sleep(random.uniform(0.1, 0.4))
+        arrival, weight = int(found.group(1)), int(found.group(2))
+        if arrival == own:
+            live.append((arrival, weight))
+            continue
+        try:
+            fd = os.open(f"{directory}/{name}", os.O_RDWR)
+        except OSError:
+            continue
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                live.append((arrival, weight))
+            else:
+                try:
+                    os.unlink(f"{directory}/{name}")
+                except OSError:
+                    pass
+        finally:
+            os.close(fd)
+    return sorted(live)
+
+STUCK_LOCK_SECONDS = 10.0  # tracing_slots.py's
+
+def pool_lock(deadline, since):
+    """Take the lock, or say False when it was only busy at the deadline."""
+    while True:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            now = time.monotonic()
+            if now >= deadline:
+                if now - since < STUCK_LOCK_SECONDS:
+                    return False
+                # A stuck lock is a broken pool, not a denial: no answer
+                # at all, which the shell reports as an error.
+                sys.exit(3)
+            time.sleep(0.02)
+
+began = time.monotonic()
+pool_lock(max(give_up, began + STUCK_LOCK_SECONDS), began)
+live = live_tickets(0)
+arrival = live[-1][0] + 1 if live else 1
+ticket = f"{directory}/ticket.{arrival}.{count}"
+ticket_fd = os.open(ticket, os.O_CREAT | os.O_RDWR, 0o644)
+fcntl.flock(ticket_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+os.utime(ticket_fd)
+os.utime(lock_fd)
+fcntl.flock(lock_fd, fcntl.LOCK_UN)
+locked_at = time.monotonic()
+try:
+    while True:
+        if not pool_lock(give_up, locked_at):
+            print("none")
+            sys.exit(0)
+        locked_at = time.monotonic()
+        earlier = sum(w for other, w in live_tickets(arrival) if other < arrival)
+        free = []
+        for i in range(len(fds)):
+            try:
+                fcntl.flock(fds[i], fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            free.append(i)
+        held = free[:count] if len(free) >= earlier + count else []
+        for i in free:
+            if i not in held:
+                fcntl.flock(fds[i], fcntl.LOCK_UN)
+        if held:
+            try:
+                os.unlink(ticket)
+            except OSError:
+                pass
+            ticket = ""
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        if held:
+            os.utime(fds[held[0]])  # the host's daily tmp cleaner deletes files untouched for 4 days
+            print(held[0])
+            sys.exit(0)
+        if time.monotonic() >= give_up:
+            print("none")
+            sys.exit(0)
+        time.sleep(random.uniform(0.1, 0.4))
+finally:
+    if ticket:
+        try:
+            os.unlink(ticket)
+        except OSError:
+            pass
 PY
     )
     SLOT_WAIT_MS=$((($(date +%s%N) - t) / 1000000))
-    if [[ ! $SLOT =~ ^[0-9]+$ ]] || ((SLOT >= slots)); then
+    # Only the poller's own "none" is a denial. No answer, or a strange one, is a broken
+    # pool or a dead poller: a harness failure, which keeps failing by name.
+    if [[ $SLOT != none ]] && { [[ ! $SLOT =~ ^[0-9]+$ ]] || ((SLOT >= slots)); }; then
+        emit_fatal "tracing admission: the $kind slot poller gave no answer ('$SLOT') for $dir"
+    fi
+    if [[ $SLOT == none ]]; then
         emit_fatal "tracing admission: no $kind slot came free within the shared $((deadline / 2))s admission budget ($slots slots in $dir); refusing to run unadmitted"
     fi
     eval "exec $hold>&\${fds[$SLOT]}"

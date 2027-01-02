@@ -125,6 +125,8 @@ if os.environ.get("FAKE_KVM_SLOT_DIR"):
     import fcntl
     slots = {}
     for n in sorted(os.listdir(os.environ["FAKE_KVM_SLOT_DIR"])):
+        if not n.startswith("slot."):
+            continue  # queue.lock and tickets aren't slots
         with open(os.path.join(os.environ["FAKE_KVM_SLOT_DIR"], n), "a") as f:
             try:
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1536,12 +1538,34 @@ class CellTest(unittest.TestCase):
                 if (backend, route) == ("kvm", "local"):
                     self.assertEqual(result["kvm_slot"], "1", result)
                     self.assertEqual(harness["slots"], {"slot.0": "locked", "slot.1": "locked"})
-                    self.assertEqual(slot_files, ["slot.0", "slot.1"])
+                    self.assertEqual(slot_files, ["queue.lock", "slot.0", "slot.1"])
                 else:
                     self.assertEqual((result["kvm_slot"], result["kvm_slot_wait_ms"]), ("", 0), result)
                     self.assertEqual(harness["slots"], {"slot.0": "locked"})
                     self.assertEqual(slot_files, ["slot.0"],
                                      "a cell that takes no slot must not try for one")
+
+    def test_a_cell_leaves_a_free_slot_to_a_heavier_waiter_ahead(self) -> None:
+        # The slot is free the whole time, and a four-slot waiter that came
+        # first is still alive. Once it's gone, its ticket reserves nothing.
+        env = self.slot_env(1)
+        with open(self.slot_dir / "ticket.1.4", "w") as ahead:
+            fcntl.flock(ahead, fcntl.LOCK_EX)
+            done, _ = self.run_cell("kvm", CELL_DEADLINE_S="10", **env)
+            self.assertEqual(done["status"], "failed", done)
+            self.assertIn("no KVM slot came free", done["details"])
+            self.assertEqual(len(self.calls_by("harness")), 0)
+        done, _ = self.run_cell("kvm", CELL_DEADLINE_S="10", **env)
+        self.assertEqual(done["status"], "passed", done)
+
+    def test_a_broken_slot_pool_is_an_error_not_a_denial(self) -> None:
+        # Only the poller's own "none" is a denial. A queue lock nobody
+        # can open is a harness failure, and it has to say so apart from
+        # a pool that was merely full.
+        env = self.slot_env(1)
+        (self.slot_dir / "queue.lock").mkdir()
+        done, _ = self.run_cell("kvm", CELL_DEADLINE_S="10", **env)
+        self.assert_error(done, "slot poller gave no answer")
 
     def test_bad_kvm_slot_count_is_an_error(self) -> None:
         done, _ = self.run_cell("kvm", **dict(self.slot_env(1), HERMIT_E2E_KVM_SLOTS="0"))
