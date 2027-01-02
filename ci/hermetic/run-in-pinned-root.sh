@@ -810,7 +810,7 @@ if [[ -n $kache_wrapper$kache_store$kache_shims && ${HERMIT_KACHE_COMPILE:-} == 
         --mount "type=bind,source=$kache_store,destination=$kache_store"
         --mount "type=bind,source=$kache_shims,destination=$kache_shims,ro=true"
     )
-    if [[ -n ${CI_HUB_KACHE_READONLY:-} ]] && { [[ $CI_HUB_KACHE_READONLY != /* || $CI_HUB_KACHE_READONLY == *[,$'\t\r\n']* ]] || [[ ! -d $CI_HUB_KACHE_READONLY ]]; }; then
+    if [[ -n ${CI_HUB_KACHE_READONLY:-} ]] && { [[ $CI_HUB_KACHE_READONLY != /* || $CI_HUB_KACHE_READONLY == *[,$'\t\r\n']* ]] || [[ ! -d $CI_HUB_KACHE_READONLY/run ]]; }; then
         # A missing shared store means a slower run, not a red one.
         echo "run-in-pinned-root: kache read-only store '$CI_HUB_KACHE_READONLY' is missing or unrepresentable; compiling with only the private store" >&2
         CI_HUB_KACHE_READONLY=""
