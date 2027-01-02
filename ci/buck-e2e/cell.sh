@@ -236,6 +236,15 @@ elif [[ ! -f $B/v2-rootfs/NO-V2-ROOTFS ]]; then
     emit_fatal "the bundle's v2-rootfs/ holds no oci-layout (issue 5476's v2 rootfs) and no NO-V2-ROOTFS (a bundle that ships none, ci/buck-e2e/BUCK :empty-v2-rootfs), so a loader-rejected cell would lose its v2 retry without a word"
 fi
 [[ -n $v2_rootfs ]] && bundle_env+=(HERMIT_E2E_V2_OCI_DIR="$v2_rootfs")
+# Direct v2: the target decides, the bundle supplies, exactly as the
+# mini-crypto seam below. A bundle without the rootfs fails the cell by
+# name rather than running its programs from the host image.
+if [[ ${HERMIT_E2E_V2_DIRECT:-} == 1 ]]; then
+    [[ -n $v2_rootfs ]] || emit_fatal "this cell runs in the bundle's v2 rootfs from the start but the bundle declares it ships none (NO-V2-ROOTFS)"
+    bundle_env+=(HERMIT_E2E_V2_DIRECT=1)
+elif [[ -n ${HERMIT_E2E_V2_DIRECT:-} ]]; then
+    emit_fatal "HERMIT_E2E_V2_DIRECT must be 1 or empty, got '$HERMIT_E2E_V2_DIRECT'"
+fi
 # The mini-crypto seam: the TARGET decides (HERMIT_E2E_GUEST_IMAGE, set by
 # defs.bzl for guest-image cells), the bundle supplies. A cell that needs
 # the mini-crypto image gets the harness's per-category bucket-image
@@ -896,7 +905,7 @@ case $container in
     # cell's own one-cell plan holds no comparison and it ran auto (x86-64-v3).
     # The setsid bash -c script is in single quotes on purpose (SC2016): its $s, $1 and $@ are that shell's.
     env -u HERMIT_E2E_EMPTY_WORKDIR -u HERMIT_E2E_BUNDLE_RECORD -u HERMIT_E2E_DIGEST_CACHE_DIR \
-        -u HERMIT_E2E_SESSION_CENSUS -u HERMIT_E2E_SNAPSHOT_GIT -u HERMIT_E2E_V2_OCI_DIR "${bucket_image_unsets[@]}" \
+        -u HERMIT_E2E_SESSION_CENSUS -u HERMIT_E2E_SNAPSHOT_GIT -u HERMIT_E2E_V2_OCI_DIR -u HERMIT_E2E_V2_DIRECT "${bucket_image_unsets[@]}" \
         "${cpu_scan_env[@]}" ${workdir:+"$workdir"} VALIDATE_RUN_STATE="$W/run-state" \
         E2E_RESULT_ROOT="$W/results" E2E_BUILD_ROOT="$B/build" E2E_RUN_ID="$run_id" \
         E2E_KEEP_VERIFY_LOGS=1 E2E_PARITY_POST_PASS=0 \
@@ -1081,7 +1090,7 @@ exec "$@"'
         inner_refusal_args=(--record-host-image-interpreter-refusals /src/refusal-baseline)
     fi
     env -u HERMIT_E2E_EMPTY_WORKDIR -u HERMIT_E2E_BUNDLE_RECORD -u HERMIT_E2E_DIGEST_CACHE_DIR \
-        -u HERMIT_E2E_SESSION_CENSUS -u HERMIT_E2E_SNAPSHOT_GIT -u HERMIT_E2E_V2_OCI_DIR "${bucket_image_unsets[@]}" \
+        -u HERMIT_E2E_SESSION_CENSUS -u HERMIT_E2E_SNAPSHOT_GIT -u HERMIT_E2E_V2_OCI_DIR -u HERMIT_E2E_V2_DIRECT "${bucket_image_unsets[@]}" \
         "${cpu_scan_env[@]}" ${workdir:+"$workdir"} VALIDATE_RUN_STATE="$W/run-state" \
         E2E_RESULT_ROOT="$W/results" E2E_RUN_ID="$run_id" \
         E2E_KEEP_VERIFY_LOGS=1 E2E_PARITY_POST_PASS=0 \

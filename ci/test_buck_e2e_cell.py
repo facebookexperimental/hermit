@@ -113,7 +113,8 @@ keys = ("HERMIT_E2E_EMPTY_WORKDIR", "E2E_RESULT_ROOT", "E2E_BUILD_ROOT", "VALIDA
         "E2E_RUN_ID", "HERMIT_BIN", "HERMIT_INSTALL_DIR", "E2E_KEEP_VERIFY_LOGS", "E2E_PARITY_POST_PASS",
         "HERMIT_E2E_ALLOW_PROCESS_GROUP_CPU_SCAN", "HERMIT_EPOCH", "HERMIT_E2E_BUNDLE_RECORD",
         "HERMIT_E2E_DIGEST_CACHE_DIR", "HERMIT_E2E_SESSION_CENSUS", "HERMIT_E2E_SNAPSHOT_GIT",
-        "HERMIT_E2E_V2_OCI_DIR", "HERMIT_E2E_BUCKET_IMAGE_SYSTEM_UTILS")
+        "HERMIT_E2E_V2_OCI_DIR", "HERMIT_E2E_V2_DIRECT",
+        "HERMIT_E2E_BUCKET_IMAGE_SYSTEM_UTILS")
 # The client directory the DBT backend would load from: name -> link target, or None.
 rsrcs = os.path.join(host(os.environ.get("HERMIT_INSTALL_DIR", "/nonexistent")), "rsrcs")
 links = {n: os.readlink(os.path.join(rsrcs, n)) if os.path.islink(os.path.join(rsrcs, n)) else None
@@ -1416,6 +1417,26 @@ class CellTest(unittest.TestCase):
         [harness] = self.calls_by("harness")
         self.assertEqual(harness["env"]["HERMIT_E2E_BUCKET_IMAGE_SYSTEM_UTILS"],
                          "oci-dir:/src/bundle/mini-crypto")
+
+    def test_a_direct_v2_cell_gets_the_decision_and_the_rootfs(self) -> None:
+        (self.bundle / "v2-rootfs" / "NO-V2-ROOTFS").unlink()
+        (self.bundle / "v2-rootfs" / "oci-layout").write_text('{"imageLayoutVersion": "1.0.0"}\n')
+        done, _ = self.run_cell(
+            backend="kvm", cell_test="data-handling/jq-json-transform",
+            HERMIT_E2E_V2_DIRECT="1")
+        self.assertEqual(done["status"], "passed", done)
+        [harness] = self.calls_by("harness")
+        self.assertEqual(harness["env"]["HERMIT_E2E_V2_DIRECT"], "1")
+        self.assertEqual(harness["env"]["HERMIT_E2E_V2_OCI_DIR"], str(self.bundle / "v2-rootfs"))
+
+    def test_a_direct_v2_cell_fails_when_the_bundle_ships_none(self) -> None:
+        done, result = self.run_cell(
+            backend="ptrace", cell_test="data-handling/jq-json-transform",
+            HERMIT_E2E_V2_DIRECT="1")
+        self.assertEqual(done["status"], "failed", done)
+        self.assertIn("runs in the bundle's v2 rootfs from the start", details_json(done)["reason"])
+        self.assertIsNone(result)
+        self.assertEqual(self.calls_by("harness"), [])
 
     def test_a_bundle_without_a_record_names_none(self) -> None:
         done, _ = self.run_cell(HERMIT_E2E_BUNDLE_RECORD=str(self.tmp / "elsewhere.json"))
@@ -3495,6 +3516,26 @@ class GuestImageCategoriesTest(unittest.TestCase):
             self.assertEqual(env["HERMIT_E2E_GUEST_IMAGE"], "mini-crypto", name)
             self.assertIn("guest image", env["HERMIT_E2E_CONTAINER_REASON"], name)
             self.assertNotIn("hermit_e2e_container_pinned_root", on[name][2], name)
+
+
+class DirectV2Test(unittest.TestCase):
+    """Data-handling and determinism-stress verify and chaos cells carry
+    the direct decision on both backends, and replay never does."""
+
+    plan = json.loads(PLAN.read_text())["cells"]
+
+    def test_exactly_the_named_cells_run_direct(self) -> None:
+        targets = evaluate_cells("local")
+        direct = {name for name, t in targets.items()
+                  if (t.get("env") or {}).get("HERMIT_E2E_V2_DIRECT") == "1"}
+        expected = {
+            cell_slug(c) for c in self.plan
+            if c.get("category") in ("data-handling", "determinism-stress")
+            and c["mode"] in ("verify", "chaos")
+            and c["backend"] in ("kvm", "ptrace")
+            and c.get("lane") != "privileged"}
+        self.assertTrue(expected)
+        self.assertEqual(direct, expected)
 
 
 class ParityRouteTest(unittest.TestCase):

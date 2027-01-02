@@ -4321,6 +4321,12 @@ pub use detcore_model::config::CANONICAL_TEST_EPOCH;
 /// v2 retry is launched.
 pub const V2_OCI_DIR_ENV: &str = "HERMIT_E2E_V2_OCI_DIR";
 
+/// The target's decision that this cell runs in the bundle's v2 rootfs
+/// from the start, because its programs are the rootfs's own and no host
+/// userspace should decide whether it can run at all. `cell.sh` sets it
+/// only from the target's env, beside [`V2_OCI_DIR_ENV`].
+pub const V2_DIRECT_ENV: &str = "HERMIT_E2E_V2_DIRECT";
+
 /// The v2 rootfs a run may retry loader-rejected verify and chaos cells under,
 /// from [`V2_OCI_DIR_ENV`]: `None` when unset, else the absolute path it
 /// names, which must hold an OCI layout (`oci-layout` file) as
@@ -4344,6 +4350,23 @@ pub fn v2_oci_dir_from_env(value: Option<std::ffi::OsString>) -> Result<Option<P
         ));
     }
     Ok(Some(dir))
+}
+
+/// Whether this run's cells start in the v2 rootfs, from [`V2_DIRECT_ENV`]:
+/// unset means no, and exactly `1` means yes, which needs the rootfs
+/// [`V2_OCI_DIR_ENV`] names. Anything else refuses the run by name rather
+/// than silently running the cell's programs from the host image.
+pub fn v2_direct_from_env(value: Option<&OsStr>, oci_dir: Option<&Path>) -> Result<bool, String> {
+    match value {
+        None => Ok(false),
+        Some(value) if value != "1" => Err(format!(
+            "{V2_DIRECT_ENV} must be unset or exactly 1, got {value:?}"
+        )),
+        Some(_) if oci_dir.is_none() => Err(format!(
+            "{V2_DIRECT_ENV}=1 runs the cell in the v2 rootfs from the start, but {V2_OCI_DIR_ENV} names none"
+        )),
+        Some(_) => Ok(true),
+    }
 }
 
 fn capture_custom_runs_from_env(value: Option<&OsStr>) -> Result<bool, String> {
@@ -27725,6 +27748,21 @@ backends_disabled:
             Some(dir.clone())
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_direct_v2_start_needs_exactly_1_and_a_rootfs() {
+        let rootfs = Path::new("/bundle/v2-rootfs");
+        let direct = |value: Option<&str>, dir| v2_direct_from_env(value.map(OsStr::new), dir);
+        assert_eq!(direct(None, None), Ok(false));
+        assert_eq!(direct(None, Some(rootfs)), Ok(false));
+        assert_eq!(direct(Some("1"), Some(rootfs)), Ok(true));
+        let error = direct(Some("1"), None).unwrap_err();
+        assert!(error.contains(V2_OCI_DIR_ENV), "{error}");
+        for other in ["", "0", "true", "1 "] {
+            let error = direct(Some(other), Some(rootfs)).unwrap_err();
+            assert!(error.contains("exactly 1"), "{other:?}: {error}");
+        }
     }
 
     /// glibc's fatal ISA line for an x86-64-v3 loader, as CentOS Stream 10's

@@ -57,6 +57,7 @@ use hermit_manifest_plan::runner::STRICTNESS_LEVEL_ENV;
 use hermit_manifest_plan::runner::ScheduledWorkerCapacity;
 use hermit_manifest_plan::runner::SelectedCell;
 use hermit_manifest_plan::runner::Selection;
+use hermit_manifest_plan::runner::V2_DIRECT_ENV;
 use hermit_manifest_plan::runner::V2_OCI_DIR_ENV;
 use hermit_manifest_plan::runner::append_result;
 use hermit_manifest_plan::runner::backend_capability;
@@ -85,6 +86,7 @@ use hermit_manifest_plan::runner::row_records_cell_relaxations;
 use hermit_manifest_plan::runner::run_cell;
 use hermit_manifest_plan::runner::skid_infra_reports;
 use hermit_manifest_plan::runner::skid_overshoot_only_reports;
+use hermit_manifest_plan::runner::v2_direct_from_env;
 use hermit_manifest_plan::runner::v2_oci_dir_from_env;
 use hermit_manifest_plan::runner::validate_source_snapshot;
 use hermit_manifest_plan::runner::write_junit;
@@ -4185,9 +4187,21 @@ fn run(root: &Path, manifests: &ManifestSet, args: &Args) -> ExitCode {
     } else {
         v2_oci_dir_from_env(std::env::var_os(V2_OCI_DIR_ENV)).unwrap_or_else(|e| fail(e))
     };
+    // Whether every attempt runs in it, rather than only such a retry.
+    let v2_direct = import_root.is_none()
+        && v2_direct_from_env(
+            std::env::var_os(V2_DIRECT_ENV).as_deref(),
+            v2_oci_dir.as_deref(),
+        )
+        .unwrap_or_else(|e| fail(e));
     if let Some(dir) = &v2_oci_dir {
         eprintln!(
-            "test-harness: v2 rootfs for loader-rejected retries: {}",
+            "test-harness: v2 rootfs for {}: {}",
+            if v2_direct {
+                "every attempt"
+            } else {
+                "loader-rejected retries"
+            },
             dir.display()
         );
     }
@@ -4381,7 +4395,9 @@ fn run(root: &Path, manifests: &ManifestSet, args: &Args) -> ExitCode {
             // Set by the retryable closure when the finished attempt is a
             // loader rejection: the next attempt runs inside the v2 rootfs.
             // A Cell because both closures below share it.
-            let v2_next = std::cell::Cell::new(false);
+            // A direct-v2 cell starts in the rootfs: its programs are
+            // the rootfs's own, so no host userspace gets a say.
+            let v2_next = std::cell::Cell::new(v2_direct);
             run_with_retry(
                 context.attempt,
                 MAX_SKID_ATTEMPTS_PER_CELL,

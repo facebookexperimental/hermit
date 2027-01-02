@@ -408,6 +408,26 @@ def hermit_e2e_cells(plan, re_exclusions, bundle = ":bundle", runner = "cell.sh"
             re_properties = {"cpuid_faulting": "true"}
         container, container_reason = _container(cell, where)
         guest_image = cell["category"] in guest_image_categories and cell["backend"] == "ptrace" and cell.get("lane") != "privileged"
+        # Categories whose guests are shell scripts over system programs
+        # run in the bundle's v2 rootfs from the start, on the backends
+        # and modes an image can serve. The host image decided these
+        # cells before: its /usr/bin/env declares x86-64-v3, ptrace
+        # refused the executable under the v2 profile, and KVM refused
+        # the v3 auto had chosen before any loader ran, so neither
+        # refusal matched a retry shape. Replay takes no image and
+        # stays on the host.
+        v2_direct = (
+            cell["category"] in ["data-handling", "determinism-stress"] and
+            cell["mode"] in ["verify", "chaos"] and
+            cell["backend"] in ["kvm", "ptrace"] and
+            cell.get("lane") != "privileged"
+        )
+        if v2_direct:
+            if where != "local":
+                fail("direct v2 cells route only locally for now: {} is {}".format(cell_id(cell), where))
+            container = ""
+            container_reason = ""
+            reason = "runs in the bundle's v2 rootfs from the start, not on a host or RE worker"
         if guest_image:
             if where != "local":
                 fail("guest_image_categories routes only local cells for now: {} is {}".format(cell_id(cell), where))
@@ -427,6 +447,8 @@ def hermit_e2e_cells(plan, re_exclusions, bundle = ":bundle", runner = "cell.sh"
             if cell["category"] != "system-utils":
                 fail("guest_image_categories has no image wired for category {} (only system-utils -> mini-crypto)".format(cell["category"]))
             env["HERMIT_E2E_GUEST_IMAGE"] = "mini-crypto"
+        if v2_direct:
+            env["HERMIT_E2E_V2_DIRECT"] = "1"
         if where == "local" and _requires_host_caps_here(cell, require_host_caps, require_host_caps_for):
             env["HERMIT_E2E_REQUIRE_HOST_CAPS"] = "1"
         if nonce:
