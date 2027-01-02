@@ -113,6 +113,15 @@ pub trait GuestWindow: Sync {
     ) -> Result<KvmBackend, Error>;
 }
 
+/// The first line of `maps`, a process's `/proc/self/maps`, whose mapping starts
+/// below `end`.
+pub fn mapping_below(maps: &str, end: u64) -> Option<&str> {
+    maps.lines().find(|line| {
+        line.split_once('-')
+            .is_some_and(|(start, _)| u64::from_str_radix(start, 16).is_ok_and(|start| start < end))
+    })
+}
+
 /// The window this program has, if it has one.
 static WINDOW: OnceLock<&'static dyn GuestWindow> = OnceLock::new();
 
@@ -204,5 +213,16 @@ mod tests {
             );
         }
         assert!(KvmProcessor::from_record(Some("abacus")).is_err());
+    }
+
+    #[test]
+    fn the_first_mapping_among_the_guests_addresses_is_found() {
+        let high = "7e0000000000-7e0000001000 r--p 00000000 00:1b 7 /usr/bin/hermit\n\
+                    7ffff7fc1000-7ffff7fc3000 r-xp 00000000 00:00 0 [vdso]\n\
+                    ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0 [vsyscall]\n";
+        let end = 0x7d00_0000_0000;
+        assert_eq!(mapping_below(high, end), None);
+        let low = "555555554000-555555555000 r--p 00000000 00:1b 7 /usr/bin/hermit";
+        assert_eq!(mapping_below(&format!("{low}\n{high}"), end), Some(low));
     }
 }

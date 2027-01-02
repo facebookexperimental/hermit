@@ -405,6 +405,44 @@ rust_binary(
     ],
 )
 
+# hermit for `--kvm-processor=window`, which runs guests inside Hermit's own
+# process. It has to lie above every address they use, so it's a fixed-address
+# program there. Its code stays position-independent, which reaches any
+# address. The linker itself is told, since the compiler driver's -pie comes
+# later. fbsource-only until the open-source build's Reverie has
+# reverie-window-core.
+rust_binary(
+    name = "hermit-fused",
+    srcs = [
+        "src/bin/hermit/fused.rs",
+        "src/bin/hermit/main.rs",
+    ],
+    allocator = "malloc",
+    autocargo = {"ignore_rule": True},
+    crate_root = "src/bin/hermit/main.rs",
+    link_group_map = [],
+    link_style = "static_pic",
+    linker_flags = [
+        "-Wl,--no-export-dynamic",
+        "-Wl,--no-pie",
+        "-Wl,--image-base=0x7e0000000000",
+    ],
+    modifiers = _HERMIT_COMPAT_MODIFIERS,
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS + ["--cfg=hermit_fused"],
+    target_compatible_with = [
+        "fbcode//opensource/macros:broken-in-oss",
+        "ovr_config//cpu:x86_64",
+    ],
+    unittests = False,
+    deps = [
+        "fbsource//third-party/rust:anyhow",
+        ":libhermit",
+        "//common/rust/shed/fbinit:fbinit",
+        "//hermetic_infra/reverie:reverie-kvm",
+        "//hermetic_infra/reverie:reverie-window-core",
+    ],
+)
+
 # libhermit and hermit as the release build compiles them, :_libhermit-release
 # and :_hermit-release (release_alias.bzl). The open-source build selects them
 # as :libhermit-release and :hermit-release.

@@ -14,6 +14,9 @@
     reason = "`fbcode_build` is supplied by the internal Buck build"
 )]
 
+#[cfg(hermit_fused)]
+mod fused;
+
 // The preinit section belongs to executable images, never to the shared rlib:
 // hermit-cdylib also links the library and must not acquire a preinit array.
 #[used]
@@ -21,6 +24,8 @@
 static CAPTURE_STARTUP_STDIN: unsafe extern "C" fn() = hermit::app::capture_startup_stdin;
 
 fn main() {
+    #[cfg(hermit_fused)]
+    hermit::kvm_processor::offer(&fused::WINDOW);
     if let Some(status) = hermit::app::executable_entry() {
         std::process::exit(status);
     }
