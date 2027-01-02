@@ -162,6 +162,13 @@ buck_export_file(
     visibility = ["//hermetic_infra/hermit/fb-only/integration_tests/tests:"],
 )
 
+# strict_run_arms_the_preemption_timer, whose backend list
+# ci:test_buck_e2e_cell checks defs.bzl's PMU_TIMER_BACKENDS against.
+buck_export_file(
+    name = "src/runner.rs",
+    visibility = ["//hermetic_infra/hermit/ci:"],
+)
+
 # This package's Cargo manifest, for the tree check.backend_abstraction runs
 # on (//hermetic_infra/hermit:backend-abstraction-repository).
 buck_export_file(

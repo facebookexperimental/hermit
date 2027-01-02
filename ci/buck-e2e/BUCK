@@ -33,7 +33,32 @@ oncall("hermit")
 buck_export_file(
     name = "cell.sh",
     src = "cell.sh",
-    visibility = ["//hermetic_infra/hermit/fb-only/gated_tests/tests:"],
+    visibility = [
+        "//hermetic_infra/hermit/ci:",
+        "//hermetic_infra/hermit/fb-only/gated_tests/tests:",
+    ],
+)
+
+# The rest of what ci:test_buck_e2e_cell reads from this package: the
+# rules it evaluates over the real plan, the exclusions that
+# evaluation takes, and the ingester a diverging cell's artifacts
+# round-trip through.
+buck_export_file(
+    name = "defs.bzl",
+    src = "defs.bzl",
+    visibility = ["//hermetic_infra/hermit/ci:"],
+)
+
+buck_export_file(
+    name = "ingest.py",
+    src = "ingest.py",
+    visibility = ["//hermetic_infra/hermit/ci:"],
+)
+
+buck_export_file(
+    name = "re_exclusions.json",
+    src = "re_exclusions.json",
+    visibility = ["//hermetic_infra/hermit/ci:"],
 )
 
 # bin/: the harness and the planner it finds beside its own executable, under

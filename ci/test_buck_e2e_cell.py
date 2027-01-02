@@ -49,11 +49,20 @@ CpuidOnReRouteTest evaluates the same plan with that switch on.
 Every test that execs defs.bzl (those classes, and one CellTest case) reads it
 through defs_source(). The GitHub export, facebookexperimental/hermit, carries
 defs.bzl, so these tests run everywhere, and a checkout missing it fails.
+
+In fbsource, ci:test_buck_e2e_cell also runs this file with every file it
+reads staged as resources, so a diff that regenerates the plan selects it
+and a stale routing pin fails there. Under Buck the inputs come only from
+that resources tree; run as a script, they're this file's own directory.
 """
 
 from __future__ import annotations
 
+import atexit
+import contextlib
 import fcntl
+import importlib
+import importlib.resources
 import json
 import os
 import re
@@ -67,11 +76,38 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from typing import Any
 
-import test_buck_e2e_ingest as ingest_test
+if __package__:
+    from . import test_buck_e2e_ingest as ingest_test
+else:
+    ingest_test = importlib.import_module("test_buck_e2e_ingest")
 
 
-CI = Path(__file__).resolve().parent
+def _ci_dir() -> Path:
+    """The ci/ tree these tests read, at its repository paths.
+
+    Under Buck, which runs the module in its package, the files are the
+    test's resources, laid out as hermit/ci/, and are read only there:
+    an absent resources tree fails rather than falling back to the
+    source tree, which on a test worker holds only the test's own
+    inputs. The tree stays materialized for the process, because
+    cell.sh and ingest.py run as subprocesses. Run as a script, in a
+    source checkout or the GitHub export, it's this file's directory.
+    """
+    if not __package__:
+        return Path(__file__).resolve().parent
+    resources = importlib.resources.files(__package__) / "hermit" / "ci"
+    if not resources.is_dir():
+        raise FileNotFoundError(
+            f"the test's resources tree {resources} is absent: ci/BUCK "
+            "stages the files these tests read there")
+    stack = contextlib.ExitStack()
+    atexit.register(stack.close)
+    return stack.enter_context(importlib.resources.as_file(resources))
+
+
+CI = _ci_dir()
 CELL_SH = CI / "buck-e2e" / "cell.sh"
 DEFS = CI / "buck-e2e" / "defs.bzl"
 PLAN = CI / "expected-e2e-plan.json"
@@ -973,6 +1009,7 @@ class CellTest(unittest.TestCase):
     def test_pinned_root_runs_the_harness_only_through_the_wrapper(self) -> None:
         done, result = self.run_cell(HERMIT_E2E_CONTAINER="pinned-root",
                                      HERMIT_E2E_CONTAINER_REASON="privileged lane")
+        self.assertIsNotNone(result)
         self.assertEqual(done["status"], "passed", done)
         self.assertEqual(details_json(done)["outcome"], "PASS")
         self.assertEqual(len(self.calls_by("check-image")), 1)
@@ -1026,6 +1063,7 @@ class CellTest(unittest.TestCase):
 
     def test_shared_bundle_prep_is_journaled_and_never_writes_the_bundle(self) -> None:
         done, result = self.run_cell(HERMIT_E2E_CONTAINER="pinned-root")
+        self.assertIsNotNone(result)
         self.assertEqual(done["status"], "passed", done)
         self.assertEqual(result["bundle_mode"], "shared")
         self.assertIsInstance(result["bundle_prep_ns"], int)
@@ -1051,6 +1089,7 @@ class CellTest(unittest.TestCase):
 
     def test_copy_bundle_mode_keeps_the_reflink_copy_and_journals_it(self) -> None:
         done, result = self.run_cell(HERMIT_E2E_CONTAINER="pinned-root", CELL_BUNDLE_MODE="copy")
+        self.assertIsNotNone(result)
         self.assertEqual(done["status"], "passed", done)
         [wrapper] = self.calls_by("wrapper")
         self.assertEqual(wrapper["command"][3:6],
@@ -1087,6 +1126,7 @@ class CellTest(unittest.TestCase):
     def test_library_missing_from_the_image_is_an_error(self) -> None:
         done, result = self.run_cell(HERMIT_E2E_CONTAINER="pinned-root",
                                      FAKE_LDD_EXTRA="libzstd.so.1 => not found")
+        self.assertIsNotNone(result)
         self.assert_error(done, "harness rc=125")
         stderr = (self.tmp / "tpx" / "artifacts" / "harness.stderr").read_text()
         self.assertIn("the pinned-root image has no libzstd.so.1, which the DBT client needs", stderr)
@@ -1103,6 +1143,7 @@ class CellTest(unittest.TestCase):
         for lib in ("libreverie_dbt_client.so", "libdetcore_dbt.so"):
             (self.bundle / "hermit" / "install" / "rsrcs" / lib).unlink()
         done, result = self.run_cell("ptrace", HERMIT_E2E_CONTAINER="pinned-root", FAKE_LDD_RC="1")
+        self.assertIsNotNone(result)
         self.assertEqual(done["status"], "passed", done)
         [wrapper] = self.calls_by("wrapper")
         self.assertEqual(wrapper["command"][:2], ["sh", "-c"], wrapper["command"])
@@ -1113,11 +1154,13 @@ class CellTest(unittest.TestCase):
 
     def test_ldd_failure_is_an_error(self) -> None:
         done, result = self.run_cell(HERMIT_E2E_CONTAINER="pinned-root", FAKE_LDD_RC="1")
+        self.assertIsNotNone(result)
         self.assert_error(done)
         self.assertNotEqual(result["harness_rc"], 0)
 
     def test_harness_deadline_leaves_the_wrapper_time_to_stop(self) -> None:
         done, result = self.run_cell(HERMIT_E2E_CONTAINER="pinned-root", CELL_DEADLINE_S="100")
+        self.assertIsNotNone(result)
         self.assertEqual(done["status"], "passed", done)
         # The first bounds the wrapper, the second, run in the container, the harness.
         wrapper_timeout, harness_timeout = [c["argv"] for c in self.calls_by("timeout")]
@@ -1131,6 +1174,7 @@ class CellTest(unittest.TestCase):
 
     def test_pinned_root_failure_is_reported(self) -> None:
         done, result = self.run_cell(HERMIT_E2E_CONTAINER="pinned-root", FAKE_OUTCOME="FAIL")
+        self.assertIsNotNone(result)
         self.assertEqual(done["status"], "failed")
         self.assertEqual(details_json(done)["outcome"], "FAIL")
         self.assertEqual(result["outcome"], "FAIL")
@@ -1170,6 +1214,7 @@ class CellTest(unittest.TestCase):
         # Backend parity compares a local candidate (kvm) with a ptrace reference that may
         # have run on RE, where /test cannot be mounted: both must use the bound /tmp/test.
         done, result = self.run_cell(HERMIT_E2E_ROUTE="local")
+        self.assertIsNotNone(result)
         self.assertEqual(done["status"], "passed", done)
         [harness] = self.calls_by("harness")
         self.assertIsNone(harness["env"]["HERMIT_E2E_EMPTY_WORKDIR"], "local cells use the bound /tmp/test")
@@ -1183,6 +1228,7 @@ class CellTest(unittest.TestCase):
                 self.calls.write_text("")
                 done, result = self.run_cell(backend, TEST, mode, HERMIT_E2E_CONTAINER="pinned-root",
                                              HERMIT_E2E_CONTAINER_REASON="privileged lane")
+                self.assertIsNotNone(result)
                 self.assertEqual(done["status"], "passed", done)
                 [wrapper] = self.calls_by("wrapper")
                 self.assertEqual(wrapper["forwarded"]["HERMIT_E2E_EMPTY_WORKDIR"], "/test")
@@ -1223,6 +1269,7 @@ class CellTest(unittest.TestCase):
 
     def test_no_container_runs_the_harness_on_the_host(self) -> None:
         done, result = self.run_cell(HERMIT_E2E_ROUTE="re")
+        self.assertIsNotNone(result)
         self.assertEqual(done["status"], "passed", done)
         self.assertEqual(self.calls_by("check-image") + self.calls_by("wrapper"), [])
         [harness] = self.calls_by("harness")
@@ -1512,6 +1559,7 @@ class CellTest(unittest.TestCase):
                 threading.Timer(1.0, busy.close).start()
                 done, result = self.run_cell("kvm", HERMIT_E2E_CONTAINER=container, CELL_DEADLINE_S="100",
                                              **env)
+                self.assertIsNotNone(result)
                 self.assertEqual(done["status"], "passed", done)
                 # Slot 0 is held throughout and slot 1 only frees after 1 s, so holding slot 1
                 # means the cell waited for it.
@@ -1542,6 +1590,7 @@ class CellTest(unittest.TestCase):
 
     def test_local_ptrace_cell_takes_a_tracing_slot(self) -> None:
         done, result = self.run_cell("ptrace", CELL_DEADLINE_S="100")
+        self.assertIsNotNone(result)
         self.assertEqual(done["status"], "passed", done)
         self.assertNotEqual(result["tracing_slot"], "", result)
         self.assertEqual(result["kvm_slot"], "", result)
@@ -1558,6 +1607,7 @@ class CellTest(unittest.TestCase):
                 self.hold_slot(0)
                 done, result = self.run_cell(backend, HERMIT_E2E_ROUTE=route, CELL_DEADLINE_S="100",
                                              **env)
+                self.assertIsNotNone(result)
                 self.assertEqual(done["status"], "passed", done)
                 [harness] = self.calls_by("harness")
                 self.assert_no_slot_descriptor(harness)
@@ -1601,6 +1651,7 @@ class CellTest(unittest.TestCase):
 
     def assert_evidence(self, complete: bool, missing: str = "detlogs", **env: str) -> None:
         done, result = self.run_cell(**env)
+        self.assertIsNotNone(result)
         details = details_json(done)
         if complete:
             self.assertEqual(done["status"], "passed", done)
@@ -1653,6 +1704,7 @@ class CellTest(unittest.TestCase):
         self.assert_evidence(False, "verify-1.json", FAKE_VERDICT="", FAKE_DETLOGS="12")
     def test_local_host_inapplicable_cell_is_a_skip_with_the_harness_reason(self) -> None:
         done, result = self.run_cell(FAKE_OUTCOME="HOST-INAPPLICABLE", HERMIT_E2E_ROUTE="local")
+        self.assertIsNotNone(result)
         self.assertEqual(done["test"], CELL)
         self.assertEqual(done["status"], "skipped", done)
         details = details_json(done)
@@ -1682,6 +1734,7 @@ class CellTest(unittest.TestCase):
         # test_an_amd_speclockmap_re_withholding_is_rerun_locally_and_judged_there ingests that.
         done, result = self.run_cell(FAKE_OUTCOME="HOST-INAPPLICABLE", HERMIT_E2E_ROUTE="re",
                                      FAKE_WITHHELD_REASON=self.AMD_SPECLOCKMAP_REASON)
+        self.assertIsNotNone(result)
         self.assertEqual(done["status"], "failed", done)
         reason = details_json(done)["reason"]
         self.assertTrue(reason.startswith("worker lacks a validated PMU (AMD SpecLockMap): "), reason)
@@ -1712,6 +1765,7 @@ class CellTest(unittest.TestCase):
     def test_required_host_capability_turns_the_local_skip_into_a_failure(self) -> None:
         done, result = self.run_cell(FAKE_OUTCOME="HOST-INAPPLICABLE", HERMIT_E2E_ROUTE="local",
                                      HERMIT_E2E_REQUIRE_HOST_CAPS="1")
+        self.assertIsNotNone(result)
         self.assertEqual(done["test"], CELL)
         self.assertEqual(done["status"], "failed", done)
         details = details_json(done)
@@ -1780,6 +1834,7 @@ class CellTest(unittest.TestCase):
                 with self.subTest(route=route, require_host_caps=require):
                     done, result = self.run_cell(FAKE_OUTCOME="FAIL", FAKE_REFUSAL_CLAIM="kept",
                                                  HERMIT_E2E_ROUTE=route, HERMIT_E2E_REQUIRE_HOST_CAPS=require)
+                    self.assertIsNotNone(result)
                     self.assertEqual((done["status"], details_json(done)["outcome"]), ("failed", "FAIL"))
                     self.assertEqual((result["outcome"], result["harness_rc"]), ("FAIL", 1))
                     harness = self.calls_by("harness")[-1]
@@ -1833,6 +1888,7 @@ class CellTest(unittest.TestCase):
         self.assertEqual(done["status"], "passed", done)
 
     def assert_recorded_skip(self, done: dict, result: dict | None) -> None:
+        self.assertIsNotNone(result)
         self.assertEqual(done["test"], CELL)
         self.assertEqual(done["status"], "skipped", done)
         details = details_json(done)
@@ -1847,6 +1903,7 @@ class CellTest(unittest.TestCase):
         for require in ("", "0"):
             with self.subTest(require_host_caps=require):
                 done, result = self.recorded(HERMIT_E2E_ROUTE="local", HERMIT_E2E_REQUIRE_HOST_CAPS=require)
+                self.assertIsNotNone(result)
                 self.assert_recorded_skip(done, result)
                 artifacts = self.tmp / "tpx" / "artifacts"
                 held = [json.loads(line) for line in
@@ -1859,6 +1916,7 @@ class CellTest(unittest.TestCase):
 
     def test_require_host_caps_fails_a_recorded_refusal_with_no_exemption(self) -> None:
         done, result = self.recorded(HERMIT_E2E_ROUTE="local", HERMIT_E2E_REQUIRE_HOST_CAPS="1")
+        self.assertIsNotNone(result)
         self.assertEqual(done["test"], CELL)
         self.assertEqual(done["status"], "failed", done)
         details = details_json(done)
@@ -1874,6 +1932,7 @@ class CellTest(unittest.TestCase):
         for require in ("", "0", "1"):
             with self.subTest(require_host_caps=require):
                 done, result = self.recorded(HERMIT_E2E_ROUTE="re", HERMIT_E2E_REQUIRE_HOST_CAPS=require)
+                self.assertIsNotNone(result)
                 self.assertEqual(done["status"], "failed", done)
                 details = details_json(done)
                 self.assertEqual(details["outcome"], "ERROR")
@@ -1996,6 +2055,7 @@ class CellTest(unittest.TestCase):
                      + CPU_PROFILE_HOST_FACT_REASON)
         with self.subTest("local: a skip, with its sidecar"):
             done, result = self.run_cell(HERMIT_E2E_ROUTE="local", **base)
+            self.assertIsNotNone(result)
             self.assertEqual(done["status"], "skipped", done)
             details = details_json(done)
             self.assertEqual(details["error_kind"], CPU_PROFILE_HOST_FACT)
@@ -2016,6 +2076,7 @@ class CellTest(unittest.TestCase):
             done, result = self.run_cell(
                 HERMIT_E2E_ROUTE="local", HERMIT_E2E_REQUIRE_HOST_CAPS="1",
                 FAKE_RUN_FAILURES=json.dumps([qualified]), **base)
+            self.assertIsNotNone(result)
             self.assertEqual(done["status"], "failed", done)
             self.assertEqual(details_json(done)["reason"],
                              "HOST-INAPPLICABLE on a local route with "
@@ -2089,6 +2150,7 @@ class CellTest(unittest.TestCase):
         keep = self.tmp / "kept"
         done, result = self.run_cell(FAKE_RUN_ARTIFACTS="1", HERMIT_E2E_KEEP_ARTIFACTS="1",
                                      HERMIT_E2E_KEEP_DIR=str(keep))
+        self.assertIsNotNone(result)
         self.assertEqual(done["status"], "passed", done)
         kept = keep / result["run_id"] / SLUG
         self.assertEqual(sorted(p.name for p in keep.iterdir()), [result["run_id"]])
@@ -2145,6 +2207,7 @@ class CellTest(unittest.TestCase):
         details = details_json(done)
         self.assertEqual(details["outcome"], "ERROR")
         self.assertIn(needle, details["reason"])
+        self.assertIsNotNone(result)
         return result
 
     def test_a_passing_record_from_a_failed_harness_exit_fails(self) -> None:
@@ -2197,6 +2260,7 @@ class CellTest(unittest.TestCase):
 
     def test_a_guest_failure_with_valid_details_stays_a_failure(self) -> None:
         done, result = self.run_cell(FAKE_OUTCOME="FAIL")
+        self.assertIsNotNone(result)
         self.assertEqual(done["status"], "failed")
         self.assertEqual(details_json(done)["outcome"], "FAIL")
         self.assertEqual(result["harness_rc"], 1)
@@ -2205,6 +2269,7 @@ class CellTest(unittest.TestCase):
         pid_file = self.tmp / "hang.pid"
         deadline_s = 11
         done, result = self.run_cell(FAKE_HANG_PID_FILE=str(pid_file), CELL_DEADLINE_S=str(deadline_s))
+        self.assertIsNotNone(result)
         self.assertEqual(done["status"], "failed")
         # timeout(1) exits 124 when its SIGTERM ended the harness's process group and 137
         # when the SIGKILL after --kill-after did; either is the deadline.
@@ -2237,6 +2302,7 @@ class CellTest(unittest.TestCase):
         deadline_s = 11
         done, result = self.run_cell(FAKE_HANG_PID_FILE=str(pid_file), FAKE_HANG_CHILD=kind,
                                      CELL_DEADLINE_S=str(deadline_s))
+        self.assertIsNotNone(result)
         self.assertEqual(done["status"], "failed")
         self.assertIn(result["harness_rc"], (124, 137))
         (harness_timeout,) = [c["argv"] for c in self.calls_by("timeout")
@@ -2274,6 +2340,7 @@ class CellTest(unittest.TestCase):
         deadline_s = 11
         done, result = self.run_cell(FAKE_HANG_PID_FILE=str(pid_file), FAKE_HANG_CHILD="leader-exited",
                                      CELL_DEADLINE_S=str(deadline_s))
+        self.assertIsNotNone(result)
         self.assertEqual(done["status"], "failed")
         self.assertIn(result["harness_rc"], (124, 137))
         backstop_s = deadline_s + KILL_AFTER_S
@@ -2294,6 +2361,7 @@ class CellTest(unittest.TestCase):
         pid_file = self.tmp / "hang.pid"
         done, result = self.run_cell(FAKE_HANG_PID_FILE=str(pid_file), FAKE_HANG_CHILD="new-session",
                                      CELL_DEADLINE_S="11")
+        self.assertIsNotNone(result)
         self.assertEqual(done["status"], "failed")
         self.assertIn(result["harness_rc"], (124, 137))
         child, started = hung_child(pid_file)
@@ -2323,10 +2391,12 @@ class CellTest(unittest.TestCase):
         env = {"PATH": f"{bin_dir}:{self.tmp / 'image-bin'}:{os.environ['PATH']}", "REAL_PYTHON": sys.executable}
         with self.subTest("the stand-in alone changes nothing"):
             done, result = self.run_cell(**env)
+            self.assertIsNotNone(result)
             self.assertEqual(done["status"], "passed", done)
             self.assertEqual(result["missing"], [])
         with self.subTest("a sweep that exits non-zero"):
             done, result = self.run_cell(FAKE_SWEEP="crash", **env)
+            self.assertIsNotNone(result)
             self.assertEqual(done["status"], "failed", "a failed session sweep left a passing cell")
             self.assertEqual(details_json(done)["reason"], "evidence incomplete: session-sweep", done)
             self.assertEqual(result["missing"], ["session-sweep"])
@@ -2402,7 +2472,7 @@ class CellTest(unittest.TestCase):
         self.assertEqual(swept.returncode, 0, swept.stdout + swept.stderr)
         self.assertRegex(swept.stdout, rf"cell\.sh: SIGKILLed 2 process\(es\) the harness left in its session "
                                        rf"{member.pid}: .*\b{child} \(")
-        self.assertTrue(states[child] is None or states[child][0] in ("Z", "X"),
+        self.assertTrue((state := states[child]) is None or state[0] in ("Z", "X"),
                         f"the child {child}, forked just before its parent's kill, was left alive: {states[child]}")
 
     def start_reaped_forking_member(self, where: Path) -> tuple[subprocess.Popen, int, Path, Path]:
@@ -2473,7 +2543,7 @@ class CellTest(unittest.TestCase):
                 self.assertEqual((reused, len(children), children[0], children[-1]), (member, 3, member, child),
                                  swept.stdout)
                 self.assertNotEqual(member, leader)
-                self.assertTrue(states[child] is None or states[child][0] in ("Z", "X"),
+                self.assertTrue((state := states[child]) is None or state[0] in ("Z", "X"),
                                 f"the member shown at the reused pid {member} (really {child}) was left alive: "
                                 f"{states[child]}; {swept.stdout}")
                 if refuse:
@@ -2536,7 +2606,7 @@ class CellTest(unittest.TestCase):
         self.assertTrue(missed.exists(), f"the double did not plant the missed member: {swept.stdout}{swept.stderr}")
         child = int(missed.read_text())
         self.assertEqual((len(children), children[-1]), (2, child), swept.stdout)
-        self.assertTrue(states[child] is None or states[child][0] in ("Z", "X"),
+        self.assertTrue((state := states[child]) is None or state[0] in ("Z", "X"),
                         f"the member a scan missed ({child}) was left alive: {states[child]}; {swept.stdout}")
         self.assertEqual(swept.returncode, 0, swept.stdout + swept.stderr)
         self.assertRegex(swept.stdout, rf"cell\.sh: SIGKILLed 2 process\(es\) the harness left in its session "
@@ -2578,9 +2648,10 @@ class CellTest(unittest.TestCase):
         # The double plants each: the NSpid line of /proc/self/status names two numbers (the /proc
         # of an outer namespace); opening /proc/loadavg fails EACCES; or its fd reports a device
         # other than /proc/self's.
-        for knobs, reason in (({"nspid": "4242 7"}, "the /proc it scans belongs to another pid namespace (NSpid 4242 7 "),
+        cases: tuple[tuple[dict[str, Any], str], ...] = (({"nspid": "4242 7"}, "the /proc it scans belongs to another pid namespace (NSpid 4242 7 "),
                               ({"lastpid_eacces": "1"}, "cannot read the pid counter in /proc/loadavg ("),
-                              ({"loadavg_foreign": "1"}, "/proc/loadavg is not procfs's own file (its device is ")):
+                              ({"loadavg_foreign": "1"}, "/proc/loadavg is not procfs's own file (its device is "))
+        for knobs, reason in cases:
             with self.subTest(knobs=knobs):
                 child = subprocess.Popen(["sleep", "1000"], start_new_session=True)
                 try:
@@ -2834,6 +2905,7 @@ class CellTest(unittest.TestCase):
         for tpx_timeout_s, floor in ((600, False), (15, True)):
             with self.subTest(tpx_timeout_s=tpx_timeout_s):
                 done, result = self.run_cell(TPX_TIMEOUT_SEC=str(tpx_timeout_s))
+                self.assertIsNotNone(result)
                 self.assertEqual(done["status"], "passed", done)
                 stderr = (self.tmp / "tpx" / "artifacts" / "harness.stderr").read_text()
                 backstops = re.findall(r"^cell\.sh: session-sweep backstop (\d+) s$", stderr, re.M)
@@ -3008,11 +3080,13 @@ class CellTest(unittest.TestCase):
                                   "details": json.dumps({"run_failures": list(failures)})}) + "\n" + extra)
         with self.subTest("the harness's own pair: a valid failure"):
             done, result = self.run_cell(FAKE_OUTCOME="NO-RESULT")
+            self.assertIsNotNone(result)
             self.assertEqual(done["status"], "failed", done)
             self.assertEqual(details_json(done), {"outcome": None, "reason": "the selected cell returned no result"})
             self.assertEqual(result["producer_completion"], {"version": 1, "status": "valid", "reason": None})
         with self.subTest("the same pair from the raw payload: a valid failure"):
             done, result = self.run_cell(FAKE_TPX_RAW=pair(), FAKE_RESULTS_RAW="", FAKE_EXIT="1")
+            self.assertIsNotNone(result)
             self.assertEqual((done["status"], result["producer_completion"]["status"]), ("failed", "valid"))
         no_row = {"FAKE_RESULTS_RAW": "", "FAKE_EXIT": "1"}
         cases = [
@@ -3048,12 +3122,14 @@ class CellTest(unittest.TestCase):
 
     def test_control_3_a_valid_diagnostic_skip_survives_and_a_malformed_one_does_not(self) -> None:
         done, result = self.run_cell(FAKE_OUTCOME="FAIL", FAKE_EXIT="0", FAKE_TPX_RAW=self.diagnostic_skip())
+        self.assertIsNotNone(result)
         self.assertEqual(done["status"], "skipped", done)
         self.assertEqual(details_json(done)["outcome"], "FAIL")
         self.assertEqual(result["producer_completion"], {"version": 1, "status": "valid", "reason": None})
         self.assert_ingest_accepts()
         with self.subTest("a failed ERROR with its ERROR row stays a valid failure"):
             done, result = self.run_cell(FAKE_OUTCOME="ERROR")
+            self.assertIsNotNone(result)
             self.assertEqual((done["status"], details_json(done)["outcome"]), ("failed", "ERROR"))
             self.assertEqual(result["producer_completion"], {"version": 1, "status": "valid", "reason": None})
             self.assert_ingest_accepts()
@@ -3080,22 +3156,26 @@ class CellTest(unittest.TestCase):
         valid = {"version": 1, "status": "valid", "reason": None}
         with self.subTest("PASS, rc 0"):
             done, result = self.run_cell()
+            self.assertIsNotNone(result)
             self.assertEqual(done["status"], "passed", done)
             self.assertEqual(result["producer_completion"], valid)
             self.assertEqual(self.assert_ingest_accepts()["remote"]["evidence_complete_executions"], 1)
         with self.subTest("a guest FAIL, rc 1"):
             done, result = self.run_cell(FAKE_OUTCOME="FAIL")
+            self.assertIsNotNone(result)
             self.assertEqual((done["status"], details_json(done)["outcome"]), ("failed", "FAIL"))
             self.assertEqual((result["harness_rc"], result["producer_completion"]), (1, valid))
             self.assert_ingest_accepts()
         with self.subTest("withheld locally, rc 1"):
             done, result = self.run_cell(FAKE_OUTCOME="HOST-INAPPLICABLE", HERMIT_E2E_ROUTE="local")
+            self.assertIsNotNone(result)
             self.assertEqual(done["status"], "skipped", done)
             self.assertEqual((result["harness_rc"], result["producer_completion"]), (1, valid))
             self.assert_ingest_accepts()
         with self.subTest("withheld on RE, rc 1"):
             # Failed, never skipped; ingest.py names it for the local rerun (Tpx retries are off).
             done, result = self.run_cell(FAKE_OUTCOME="HOST-INAPPLICABLE", HERMIT_E2E_ROUTE="re")
+            self.assertIsNotNone(result)
             self.assertEqual(done["status"], "failed", done)
             self.assertIn("produced 2 test_done records", details_json(done)["reason"])
             self.assertEqual((result["harness_rc"], result["producer_completion"]), (1, valid))
@@ -3114,6 +3194,7 @@ class CellTest(unittest.TestCase):
         with self.subTest("a deadline kill, then a pass"):
             pid_file = self.tmp / "hang.pid"
             done, result = self.run_cell(FAKE_HANG_PID_FILE=str(pid_file), CELL_DEADLINE_S="11")
+            self.assertIsNotNone(result)
             child, started = hung_child(pid_file)
             if child_alive(child, started):
                 os.kill(child, 9)
@@ -3127,6 +3208,7 @@ class CellTest(unittest.TestCase):
                 self.assertEqual(summary["attempts"], {"2": 1}, "the pass shows the attempt before it")
         with self.subTest("no result, then a pass"):
             done, result = self.run_cell(FAKE_OUTCOME="NO-RESULT")
+            self.assertIsNotNone(result)
             self.assertEqual((done["status"], result["producer_completion"]), ("failed", valid))
             lost = self.snapshot("no-result")
             self.run_cell()
@@ -3149,6 +3231,7 @@ class CellTest(unittest.TestCase):
         artifacts = self.tmp / "tpx" / "artifacts"
         with self.subTest("the stand-ins alone change nothing"):
             done, result = self.run_cell(**env)
+            self.assertIsNotNone(result)
             self.assertEqual(done["status"], "passed", done)
             self.assertEqual(result["producer_completion"], {"version": 1, "status": "valid", "reason": None})
             self.assert_ingest_accepts()
@@ -3197,6 +3280,7 @@ class CellTest(unittest.TestCase):
         for name, needle, mutate in mutations:
             with self.subTest(name):
                 done, result = self.run_cell()
+                self.assertIsNotNone(result)
                 self.assertEqual(done["status"], "passed", done)
                 self.assertTrue(result["evidence_complete"], "evidence_complete never stands in for it")
                 mutate(result)
@@ -3210,6 +3294,7 @@ class CellTest(unittest.TestCase):
     def test_a_diverged_cells_run_logs_come_back_through_ingest(self) -> None:
         # Run 2's log is over cell.sh's 256 KiB compression threshold, as a real DETLOG is.
         done, result = self.run_cell(FAKE_OUTCOME="FAIL", FAKE_VERDICT="diverged", FAKE_DETLOG_LINES="20000")
+        self.assertIsNotNone(result)
         self.assertEqual(done["status"], "failed", done)
         artifacts = sorted(p.name for p in (self.tmp / "tpx" / "artifacts").iterdir())
         self.assertIn("cell__verify-logs__verify-1__run2_log_detlog.zst", artifacts)
@@ -3267,7 +3352,7 @@ def defs_source() -> str:
 
 
 def evaluate_cells(routing: str, pmu_on_re: str | None = "true", cpuid_on_re: str | None = None,
-                   plan: dict | None = None, stock_runner: bool = False,
+                   *, plan: dict | None = None, stock_runner: bool = False,
                    **cells_kwargs) -> dict[str, dict]:
     """Runs defs.bzl's hermit_e2e_cells over the real plan, or PLAN if given; returns each
     target's attrs by name.
@@ -3292,7 +3377,7 @@ def evaluate_cells(routing: str, pmu_on_re: str | None = "true", cpuid_on_re: st
         config[("hermit_e2e", "pmu_on_re")] = pmu_on_re
     if cpuid_on_re is not None:
         config[("hermit_e2e", "cpuid_on_re")] = cpuid_on_re
-    namespace = {
+    namespace: dict[str, Any] = {
         "rule": rule,
         "attrs": _Anything(),
         "load": _defs_load,
@@ -3317,7 +3402,7 @@ def load_defs() -> tuple[dict, list[str]]:
             attr_names.extend(attrs)
         return _Anything()
 
-    namespace = {
+    namespace: dict[str, Any] = {
         "rule": rule,
         "attrs": _Anything(),
         "load": _defs_load,
@@ -3410,9 +3495,10 @@ class RequireHostCapsTest(unittest.TestCase):
     def test_a_list_is_never_read_as_the_bool(self) -> None:
         # A list passed to require_host_caps would read as True and flag every local
         # cell; it is refused instead, as are an unknown capability and both at once.
-        for kwargs in ({"require_host_caps": ["kvm"]},
-                       {"require_host_caps_for": ["kvmm"]},
-                       {"require_host_caps": True, "require_host_caps_for": ["kvm"]}):
+        cases: tuple[dict[str, Any], ...] = ({"require_host_caps": ["kvm"]},
+                                             {"require_host_caps_for": ["kvmm"]},
+                                             {"require_host_caps": True, "require_host_caps_for": ["kvm"]})
+        for kwargs in cases:
             with self.assertRaises(StarlarkFail, msg=kwargs):
                 evaluate_cells("hybrid", **kwargs)
 
@@ -3546,11 +3632,11 @@ class ParityRouteTest(unittest.TestCase):
     # Every routing configuration defs.bzl accepts with cpuid_on_re at its default
     # (off): hybrid with the PMU allowed on RE or not (-c hermit_e2e.pmu_on_re), and
     # all-local. Each tuple is (routing, pmu_on_re[, cpuid_on_re]) for evaluate_cells.
-    CONFIGS = (("hybrid", "true"), ("hybrid", "false"), ("local", "true"))
+    CONFIGS: tuple[tuple[str, str], ...] = (("hybrid", "true"), ("hybrid", "false"), ("local", "true"))
     # The same configurations with -c hermit_e2e.cpuid_on_re=true.
-    CPUID_ON_CONFIGS = (("hybrid", "true", "true"), ("hybrid", "false", "true"), ("local", "true", "true"))
+    CPUID_ON_CONFIGS: tuple[tuple[str, str, str], ...] = (("hybrid", "true", "true"), ("hybrid", "false", "true"), ("local", "true", "true"))
 
-    def routes(self, routing: tuple[str, ...]) -> dict[tuple[str, str], tuple[str, str]]:
+    def routes(self, routing: tuple[str, str] | tuple[str, str, str]) -> dict[tuple[str, str], tuple[str, str]]:
         targets = evaluate_cells(*routing)
         return {(t["args"][0], t["args"][2]): (t["route"], t["env"]["HERMIT_E2E_CONTAINER"])
                 for t in targets.values() if t["args"][1] == "verify"}
@@ -3735,7 +3821,8 @@ class CpuidOnReRouteTest(unittest.TestCase):
     def test_cpuid_off_is_todays_routing_and_carries_no_cpuid_property(self) -> None:
         # Unset exercises defs.bzl's default; explicit "false" must agree with it. At
         # the current plan every cell runs locally under either.
-        for config in (("hybrid", "true"), ("hybrid", "true", "false"), ("hybrid", "false", "false")):
+        configs: tuple[tuple[str, str] | tuple[str, str, str], ...] = (("hybrid", "true"), ("hybrid", "true", "false"), ("hybrid", "false", "false"))
+        for config in configs:
             self.assert_no_re_and_no_cpuid_property(evaluate_cells(*config), config)
 
     def test_cpuid_on_moves_the_same_cells_whatever_pmu_on_re(self) -> None:
