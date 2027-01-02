@@ -36,6 +36,9 @@ use hermit::canonical_verdict::LogCompareStrictness;
 use hermit::canonical_verdict::RunFailure;
 use hermit::canonical_verdict::VerificationRun;
 use hermit::host_input_change::read_host_inputs;
+#[cfg(test)]
+use hermit::kvm_processor::KvmAddresses;
+use hermit::kvm_processor::KvmProcessor;
 pub(crate) use hermit::verify_run_record::DBT_STATS;
 pub(crate) use hermit::verify_run_record::DbtRunRecord;
 pub(crate) use hermit::verify_run_record::HOST_INPUTS;
@@ -454,6 +457,7 @@ fn compare_with_application(
             None,
         ),
     };
+    let kvm_processor = KvmProcessor::from_record(record1.kvm_processor.as_deref())?;
     if let Some(verdict) = record1.exact_branch_counter.clone() {
         record_exact_branch_counter(verdict);
         // The pending stamp predates the verdict; restamp it with the verdict,
@@ -549,19 +553,31 @@ fn compare_with_application(
         );
     }
     if record1.backend != record2.backend
+        || record1.kvm_processor != record2.kvm_processor
+        || record1.kvm_addresses != record2.kvm_addresses
         || record1.comparison != record2.comparison
         || record1.passthru_opt != record2.passthru_opt
         || record2.role != RunRole::Run
     {
+        let backend = |record: &VerifyRunRecord| {
+            let mut backend = record.backend.clone();
+            if let Some(processor) = &record.kvm_processor {
+                backend += &format!(" on --kvm-processor={processor}");
+            }
+            if let Some(addresses) = &record.kvm_addresses {
+                backend += &format!(" with --kvm-addresses={addresses}");
+            }
+            backend
+        };
         anyhow::bail!(
             "the two --verify-run directories were not run alike, so they are not compared: \
              {} ran {} with {:?} and passthru_opt={}; {} ran {} with {:?} and passthru_opt={}",
             directories[0].display(),
-            record1.backend,
+            backend(record1),
             record1.comparison,
             record1.passthru_opt,
             directories[1].display(),
-            record2.backend,
+            backend(record2),
             record2.comparison,
             record2.passthru_opt,
         );
@@ -724,7 +740,7 @@ fn compare_with_application(
     }
     signal_reports.verified();
     if backend == Backend::Kvm {
-        eprintln!(":: Backend: KVM (reverie-kvm KvmGuest<Detcore>)");
+        eprintln!(":: Backend: {}", kvm_processor.banner());
     }
     emit_compared_guest_output(true, &out1, &out2)?;
     // Compared runs (an explicit `--verify-allow` of failure or both) that
@@ -986,6 +1002,8 @@ mod tests {
         VerifyRunRecord {
             schema: SCHEMA,
             backend: name.to_owned(),
+            kvm_processor: None,
+            kvm_addresses: None,
             comparison: RecordedComparison {
                 strictness: LogCompareStrictness::Canonical,
                 diagnostic_full_trace: false,
@@ -1128,6 +1146,8 @@ mod tests {
             Some("first_name"),
             Some("missing_name"),
             Some("second_name"),
+            Some("second_processor"),
+            Some("second_addresses"),
             Some("first_role"),
             Some("second_role"),
             Some("epoch"),
@@ -1149,6 +1169,12 @@ mod tests {
                 Some("first_name") => first.backend = "ptrace".to_owned(),
                 Some("missing_name") => first.backend.clear(),
                 Some("second_name") => second.backend = "ptrace".to_owned(),
+                Some("second_processor") => {
+                    second.kvm_processor = KvmProcessor::Window.recorded();
+                }
+                Some("second_addresses") => {
+                    second.kvm_addresses = KvmAddresses::Window.recorded();
+                }
                 Some("first_role") => first.role = RunRole::Record,
                 Some("second_role") => second.role = RunRole::Replay,
                 Some("epoch") => second.epoch = "2026-01-02T00:00:00Z".to_owned(),
@@ -1240,6 +1266,8 @@ mod tests {
         let record = VerifyRunRecord {
             schema: SCHEMA,
             backend: "ptrace".into(),
+            kvm_processor: None,
+            kvm_addresses: None,
             comparison: RecordedComparison {
                 strictness: LogCompareStrictness::Canonical,
                 diagnostic_full_trace: false,
@@ -1283,6 +1311,8 @@ mod tests {
             .commit(&VerifyRunRecord {
                 schema: SCHEMA,
                 backend: "ptrace".into(),
+                kvm_processor: None,
+                kvm_addresses: None,
                 comparison: RecordedComparison {
                     strictness: LogCompareStrictness::Stripped,
                     diagnostic_full_trace: false,

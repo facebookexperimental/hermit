@@ -58,6 +58,7 @@ mod id;
 pub mod in_guest_exits;
 pub mod instruction_map;
 pub mod kvm_address_space;
+pub mod kvm_processor;
 #[cfg(feature = "liteinst")]
 use hermit_record_format::interp;
 pub mod liteinst_bootstrap;

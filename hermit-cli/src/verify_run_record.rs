@@ -57,6 +57,16 @@ pub struct VerifyRunRecord {
     pub schema: u32,
     /// The backend, as `--backend` spells it.
     pub backend: String,
+    /// The processor of a run on the KVM backend, as `--kvm-processor` spells
+    /// it. Absent for KVM itself, for any other backend, and in records written
+    /// before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kvm_processor: Option<String>,
+    /// The addresses of the guests of a run on the KVM backend, as
+    /// `--kvm-addresses` spells them. Absent for those of a machine of their
+    /// own, for any other backend, and in records written before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kvm_addresses: Option<String>,
     pub comparison: RecordedComparison,
     /// Whether the run used `--passthru-opt`, which decides whether a host
     /// file change can be named as a divergence's cause.

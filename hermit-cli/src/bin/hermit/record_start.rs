@@ -1387,6 +1387,8 @@ impl StartOpts {
         writer.commit(&verify_run::VerifyRunRecord {
             schema: verify_run::SCHEMA,
             backend: preparation.backend_name.to_string(),
+            kvm_processor: None,
+            kvm_addresses: None,
             comparison: verify_run::RecordedComparison {
                 strictness,
                 diagnostic_full_trace: false,

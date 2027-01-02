@@ -22398,6 +22398,8 @@ impl RunOpts {
         verify_run::VerifyRunRecord {
             schema: verify_run::SCHEMA,
             backend: self.execution_backend_name().to_string(),
+            kvm_processor: None,
+            kvm_addresses: None,
             comparison,
             passthru_opt: self.det_opts.det_config.passthru_opt,
             epoch: self.epoch_rfc3339(),
