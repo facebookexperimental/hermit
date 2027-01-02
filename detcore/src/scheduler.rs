@@ -4399,6 +4399,73 @@ fn backoff_sleep_micros(round: u64) -> u64 {
     if round > 13 { 10_000 } else { 1 << round }
 }
 
+/// Which pollers have had a fruitless retry in the current pacing round,
+/// under a recording that runs on the host clock.
+///
+/// A lone poller alternates a skip with a grant, so resetting the loop's
+/// `Backoff` on every completed turn keeps its count in the yield rounds and
+/// the sleep rounds never arrive: a pipe read waiting out a child's real
+/// three-second sleep was retried 22,261 times. A grant that only retries a
+/// poll after an attempt that moved nothing therefore doesn't reset the
+/// count. It records its thread here instead, and the loop backs off only
+/// once every queued poller has tried (`Scheduler::pacing_round_complete`),
+/// so many waiting readers each get an attempt before any sleep and the
+/// backoff advances once per round rather than once per poller. Any other
+/// completed turn is progress, and resets both.
+#[derive(Default)]
+struct RecordPollerPacing {
+    tried: BTreeSet<DetTid>,
+}
+
+impl RecordPollerPacing {
+    /// Note a completed turn: an eligible fruitless poll joins this round,
+    /// and anything else starts the backoff over.
+    fn note_completed(&mut self, host_clock_record: bool, rs: &Resources, backoff: &mut Backoff) {
+        if host_clock_record && Scheduler::paces_in_record(rs) {
+            self.tried.insert(rs.tid);
+        } else {
+            backoff.reset();
+            self.tried.clear();
+        }
+    }
+
+    /// Whether the loop should advance its backoff after a skip, updating
+    /// the round for what the skip revealed.
+    ///
+    /// `selected` says the pass chose a thread: `skip_turn` advances the
+    /// scheduler's turn and a barrier in `step2_drain_prefix` doesn't, so the
+    /// loop compares the turn across the pass. Only a selected skip can be
+    /// held, because no poller can be tried while a barrier stands, and a
+    /// parent reading a pipe while its child exits would otherwise yield
+    /// through the whole barrier.
+    ///
+    /// A granted request describes the attempt before it, so a retry that
+    /// finally moved bytes was noted here as fruitless. By the time a skip is
+    /// judged every thread has parked again, and a tried thread with no
+    /// eligible retry filed is the proof its attempt made progress: reset
+    /// and clear, then back off from the first yield as the base did.
+    fn should_backoff(
+        &mut self,
+        scheduler: &Scheduler,
+        selected: bool,
+        backoff: &mut Backoff,
+    ) -> bool {
+        if self
+            .tried
+            .iter()
+            .any(|tid| !scheduler.queued_paces_in_record(*tid))
+        {
+            backoff.reset();
+            self.tried.clear();
+            return true;
+        }
+        // A skip that selected a thread sleeps only on a complete round,
+        // whatever else is queued, so a virtual-only timeout beside the
+        // readers can't make their rounds sleep early either.
+        !(selected && !scheduler.pacing_round_complete(&self.tried))
+    }
+}
+
 /// Whether a recording's expiry log fits its rejoin log: a crash can cut one
 /// log short and not the other, and an expiry ordered after more
 /// readmissions than the rejoin log holds (`Expiry::rejoins`) could never be
@@ -4641,6 +4708,13 @@ async fn sched_loop_inner(
     // We keep track of whether the last turn was a SKIP:
     let mut last_res = Err(SkipTurn);
     let mut backoff = Backoff::new();
+    // Fixed when the scheduler was built. Only a recording with real time
+    // paces its pollers, `record start --chaos` included; replay must
+    // reproduce the recorded turns without reading a clock, and a run
+    // jumps virtual time for idle guest pollers instead.
+    let host_clock_record = sched.lock().unwrap().host_clock_record;
+    let mut pacing = RecordPollerPacing::default();
+    let mut last_skip_selected = false;
     let mut observed_turn = false;
 
     loop {
@@ -4650,13 +4724,33 @@ async fn sched_loop_inner(
         // TODO (T137183027, T137184765): as part of the current strategy for blocking IO ops (see
         // SPINNING below), we need to make sure that other threads can progress so we don't
         // busy-wait too tightly.
-        if last_res.is_err() {
-            let cap = sched.lock().unwrap().host_wait_backoff_cap();
-            if backoff.further(blocking_backoff, cap).await {
-                sched.lock().unwrap().capped_sleeps += 1;
+        match &last_res {
+            Ok(rs) => pacing.note_completed(host_clock_record, rs, &mut backoff),
+            Err(_) => {
+                // A selected skip sleeps only on a complete round; every
+                // other skip keeps the old backoff, barriers included.
+                let cap = {
+                    let mut sched = sched.lock().unwrap();
+                    (!host_clock_record
+                        || pacing.should_backoff(&sched, last_skip_selected, &mut backoff))
+                    .then(|| sched.host_wait_backoff_cap())
+                };
+                match cap {
+                    Some(cap) => {
+                        // The sleep happens outside the scheduler lock, and
+                        // the cap stops it at the earliest filed host
+                        // deadline, to within the timer's tick.
+                        if backoff.further(blocking_backoff, cap).await {
+                            sched.lock().unwrap().capped_sleeps += 1;
+                        }
+                        pacing.tried.clear();
+                    }
+                    // Pollers remain untried, so the loop selects rather
+                    // than sleeps. It still yields, as every skip did before.
+                    None if blocking_backoff => std::thread::yield_now(),
+                    None => tokio::task::yield_now().await,
+                }
             }
-        } else {
-            backoff.reset();
         }
 
         trace!("[scheduler] loop iteration {}", iter);
@@ -4753,7 +4847,9 @@ async fn sched_loop_inner(
 
         // Otherwise we trust the turn function to either choose a runnable thread or wait
         // until something blocked is ready to run again.
+        let turn_before = sched.lock().unwrap().turn;
         last_res = do_a_turn_blocking(sched.clone(), timer.clone(), &last_res).await;
+        last_skip_selected = last_res.is_err() && sched.lock().unwrap().turn != turn_before;
 
         // A vfork barrier whose backend event never arrived. Taken here, after
         // either turn function, because both run step2a: the ordinary one
@@ -24574,6 +24670,50 @@ impl Scheduler {
     /// another must do.
     fn waits_after_a_failed_attempt(rs: &Resources) -> bool {
         Self::retry_number(rs) > 0 && !rs.previous_attempt_made_progress
+    }
+
+    /// A poll retry the scheduler loop may pace in real time under a
+    /// host-clock recording (`RecordPollerPacing`): an internal poll after
+    /// an attempt that moved nothing, whose wait the host clock can end.
+    ///
+    /// A timeout on virtual time alone (`poll_expires` with no
+    /// `host_deadline`) keeps its grants, because each one adds its turn
+    /// charge and nothing else can bring the timeout nearer. The retry
+    /// helper draws the same line when it decides what ended a wait, and
+    /// `host_deadline` is the field to read: record/replay suppresses
+    /// `poll_deadline` entirely, while socket, accept and sigtimedwait
+    /// waits carry a host deadline beside their virtual one, which also
+    /// caps the sleep.
+    fn paces_in_record(rs: &Resources) -> bool {
+        Self::is_polling_turn(rs)
+            && Self::waits_after_a_failed_attempt(rs)
+            && !(rs.poll_expires && rs.host_deadline.is_none())
+    }
+
+    /// Whether every queued poller has had a fruitless retry in the current
+    /// pacing round, so the loop may sleep without delaying a reader whose
+    /// data has already arrived.
+    ///
+    /// True with an empty queue, which leaves the wait for the host clock as
+    /// it was, or when every queued thread's filed request is an eligible
+    /// fruitless poll whose thread is in `tried`. Anything else keeps the
+    /// loop selecting: a poller nobody has tried yet in this round, runnable
+    /// work, a first poll attempt, a retry whose previous attempt moved
+    /// bytes, and a virtual-only timeout. A thread that exits or changes its
+    /// request leaves the queue or stops matching, and a new poller isn't in
+    /// `tried`, so stale entries can't complete a round that didn't happen.
+    fn pacing_round_complete(&self, tried: &BTreeSet<DetTid>) -> bool {
+        self.run_queue
+            .tids()
+            .all(|tid| tried.contains(tid) && self.queued_paces_in_record(*tid))
+    }
+
+    /// Whether `tid`'s filed request is a poll the loop may pace.
+    fn queued_paces_in_record(&self, tid: DetTid) -> bool {
+        self.next_turns
+            .get(&tid)
+            .and_then(|turn| turn.req.try_read())
+            .is_some_and(|req| matches!(req, Ok(rs) if Self::paces_in_record(&rs)))
     }
 
     /// A second or later retry of one call after an attempt that moved
@@ -67800,6 +67940,373 @@ mod test {
                 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 10_000, 10_000
             ]
         );
+    }
+
+    /// Queue `tid` with `request` filed, as a poller at its retry number.
+    fn queue_pacing_request(scheduler: &mut Scheduler, request: Resources) {
+        let tid = request.tid;
+        let attempt = Scheduler::retry_number(&request);
+        register_known_thread(scheduler, tid);
+        scheduler.next_turns[&tid].req.put(Ok(request));
+        scheduler
+            .run_queue
+            .push_poller(tid, DEFAULT_PRIORITY, attempt);
+    }
+
+    /// The loop's pacing step after a skip, with the sleep capped to nothing
+    /// so the test counts rounds rather than waiting them out.
+    async fn pace_once(
+        scheduler: &Scheduler,
+        pacing: &mut RecordPollerPacing,
+        backoff: &mut Backoff,
+    ) -> bool {
+        pace_selected(scheduler, pacing, backoff, true).await
+    }
+
+    async fn pace_selected(
+        scheduler: &Scheduler,
+        pacing: &mut RecordPollerPacing,
+        backoff: &mut Backoff,
+        selected: bool,
+    ) -> bool {
+        if !pacing.should_backoff(scheduler, selected, backoff) {
+            tokio::task::yield_now().await;
+            return false;
+        }
+        backoff.further(false, Some(Duration::ZERO)).await;
+        pacing.tried.clear();
+        true
+    }
+
+    /// A lone poller under a host-clock recording reaches the sleep rounds:
+    /// its fruitless grants don't reset the count, while progress of any
+    /// kind does. Replay keeps today's reset, since it has to reproduce the
+    /// recorded turns without reading a clock.
+    #[tokio::test]
+    async fn a_fruitless_poll_grant_does_not_reset_the_record_backoff() {
+        let reader = DetTid::from_raw(3);
+        let mut scheduler = Scheduler::new(&Config::default());
+        scheduler.host_clock_record = true;
+        queue_pacing_request(&mut scheduler, guest_poll_request(reader, 1));
+        let mut pacing = RecordPollerPacing::default();
+        let mut backoff = Backoff::new();
+
+        // Nobody has tried yet, so the loop selects rather than sleeps.
+        assert!(!pace_once(&scheduler, &mut pacing, &mut backoff).await);
+        for attempt in 1..=30 {
+            pacing.note_completed(true, &guest_poll_request(reader, attempt), &mut backoff);
+            assert!(
+                pace_once(&scheduler, &mut pacing, &mut backoff).await,
+                "attempt {attempt}"
+            );
+        }
+        assert_eq!(backoff.count, 30, "the count reaches the 10 ms rounds");
+
+        // Each kind of progress starts it over.
+        let mut moved = guest_poll_request(reader, 4);
+        moved.previous_attempt_made_progress = true;
+        for (case, record, request) in [
+            ("an ordinary turn", true, Resources::new(reader)),
+            ("a first poll attempt", true, guest_poll_request(reader, 0)),
+            ("a retry after progress", true, moved),
+            ("replay", false, guest_poll_request(reader, 4)),
+        ] {
+            backoff.count = 30;
+            pacing.tried.insert(reader);
+            pacing.note_completed(record, &request, &mut backoff);
+            assert_eq!(backoff.count, 0, "{case}");
+            assert!(pacing.tried.is_empty(), "{case}");
+        }
+    }
+
+    /// Many waiting readers each get an attempt before any sleep, so a
+    /// reader whose data has arrived isn't reached a backoff later than it
+    /// would be today. The backoff advances once for the round, however
+    /// many pollers it held.
+    #[tokio::test]
+    async fn the_record_backoff_waits_until_every_poller_has_tried() {
+        let readers: Vec<DetTid> = (0..32).map(|i| DetTid::from_raw(3 + i * 2)).collect();
+        let mut scheduler = Scheduler::new(&Config::default());
+        scheduler.host_clock_record = true;
+        for &reader in &readers {
+            queue_pacing_request(&mut scheduler, guest_poll_request(reader, 1));
+        }
+        let mut pacing = RecordPollerPacing::default();
+        let mut backoff = Backoff::new();
+        backoff.count = 30;
+
+        for (i, &reader) in readers.iter().enumerate() {
+            assert!(
+                !pace_once(&scheduler, &mut pacing, &mut backoff).await,
+                "{i} of {} readers have tried",
+                readers.len()
+            );
+            assert_eq!(backoff.count, 30, "no sleep before reader {i} tries");
+            pacing.note_completed(true, &guest_poll_request(reader, 1), &mut backoff);
+        }
+        assert!(pace_once(&scheduler, &mut pacing, &mut backoff).await);
+        assert_eq!(backoff.count, 31, "one backoff step for the whole round");
+        assert!(pacing.tried.is_empty(), "the next round starts fresh");
+
+        // A poller joining mid-round, and runnable work beside the pollers,
+        // both keep the loop selecting.
+        for &reader in &readers {
+            pacing.tried.insert(reader);
+        }
+        assert!(scheduler.pacing_round_complete(&pacing.tried));
+        let late = DetTid::from_raw(99);
+        queue_pacing_request(&mut scheduler, guest_poll_request(late, 1));
+        assert!(
+            !scheduler.pacing_round_complete(&pacing.tried),
+            "a late poller"
+        );
+        pacing.tried.insert(late);
+        assert!(scheduler.pacing_round_complete(&pacing.tried));
+        // One leaving doesn't strand the round.
+        scheduler.run_queue.remove_tid(late);
+        assert!(scheduler.pacing_round_complete(&pacing.tried));
+        queue_worker(&mut scheduler, DetTid::from_raw(101));
+        assert!(
+            !scheduler.pacing_round_complete(&pacing.tried),
+            "runnable work"
+        );
+        // A selected skip beside runnable work yields, since the round
+        // isn't complete; a barrier beside it still climbs to a sleep.
+        assert!(!pacing.should_backoff(&scheduler, true, &mut backoff));
+        assert!(pacing.should_backoff(&scheduler, false, &mut backoff));
+
+        // An empty queue is complete, which leaves the wait for the host
+        // clock exactly as it was.
+        let empty = Scheduler::new(&Config::default());
+        assert!(empty.pacing_round_complete(&BTreeSet::new()));
+    }
+
+    /// A timeout on virtual time alone needs its grants, since each one adds
+    /// its turn charge, so it keeps today's reset. The same wait with a host
+    /// deadline beside its virtual one is paced, and capped at that deadline.
+    #[tokio::test]
+    async fn a_virtual_only_poll_timeout_keeps_the_backoff_reset() {
+        let reader = DetTid::from_raw(3);
+        let mut virtual_only = guest_poll_request(reader, 1);
+        virtual_only.poll_expires = true;
+        assert_eq!(virtual_only.host_deadline, None);
+        let mut host_timed = virtual_only.clone();
+        host_timed.host_deadline = Some(host_monotonic_ns() + 3_600_000_000_000);
+
+        for (case, request, paced) in [
+            ("virtual only", virtual_only, false),
+            ("host deadline", host_timed, true),
+        ] {
+            let mut scheduler = Scheduler::new(&Config::default());
+            scheduler.host_clock_record = true;
+            queue_pacing_request(&mut scheduler, request.clone());
+            let mut pacing = RecordPollerPacing::default();
+            let mut backoff = Backoff::new();
+            for _ in 0..30 {
+                pacing.note_completed(true, &request, &mut backoff);
+                pace_once(&scheduler, &mut pacing, &mut backoff).await;
+            }
+            if paced {
+                assert_eq!(backoff.count, 30, "{case}: the count climbs");
+            } else {
+                assert_eq!(
+                    backoff.count, 0,
+                    "{case}: every grant resets and the skip only yields, so it never sleeps"
+                );
+            }
+        }
+    }
+
+    /// A barrier beside only untried pollers still climbs to a sleep. The
+    /// step2 barriers skip before any thread is selected, so no poller can
+    /// be tried while one stands, and a parent reading a pipe while its
+    /// child exits is exactly that shape.
+    #[tokio::test]
+    async fn a_barrier_beside_untried_pollers_still_backs_off() {
+        let reader = DetTid::from_raw(3);
+        let mut scheduler = Scheduler::new(&Config::default());
+        scheduler.host_clock_record = true;
+        queue_pacing_request(&mut scheduler, guest_poll_request(reader, 1));
+        scheduler.install_test_child_exit_publication_hold(DetPid::from_raw(200));
+        let mut pacing = RecordPollerPacing::default();
+        let mut backoff = Backoff::new();
+        for _ in 0..30 {
+            assert!(pace_selected(&scheduler, &mut pacing, &mut backoff, false).await);
+        }
+        assert_eq!(backoff.count, 30, "barrier passes reach the sleep rounds");
+        // A selected skip with the poller still untried is the one pacing
+        // holds back, so the loop reaches the reader instead of sleeping.
+        assert!(!pace_selected(&scheduler, &mut pacing, &mut backoff, true).await);
+        assert_eq!(backoff.count, 30);
+    }
+
+    /// A retry that moves bytes resets the backoff at its next skip. The
+    /// granted request described the attempt before it, so the loop learns
+    /// of the progress from the request the thread files afterwards, and a
+    /// partial transfer's retry isn't eligible.
+    #[tokio::test]
+    async fn a_retry_that_moves_bytes_resets_the_backoff_at_its_skip() {
+        let reader = DetTid::from_raw(3);
+        let mut scheduler = Scheduler::new(&Config::default());
+        scheduler.host_clock_record = true;
+        queue_pacing_request(&mut scheduler, guest_poll_request(reader, 1));
+        let mut pacing = RecordPollerPacing::default();
+        let mut backoff = Backoff::new();
+        for attempt in 1..=30 {
+            pacing.note_completed(true, &guest_poll_request(reader, attempt), &mut backoff);
+            assert!(pace_once(&scheduler, &mut pacing, &mut backoff).await);
+        }
+        assert_eq!(backoff.count, 30);
+        // The next attempt gets data. It was noted as fruitless, and the
+        // thread then files a retry whose previous attempt made progress.
+        pacing.note_completed(true, &guest_poll_request(reader, 31), &mut backoff);
+        let mut moved = guest_poll_request(reader, 32);
+        moved.previous_attempt_made_progress = true;
+        scheduler.next_turns.get_mut(&reader).unwrap().req = Ivar::full(Ok(moved));
+        assert!(pace_once(&scheduler, &mut pacing, &mut backoff).await);
+        assert_eq!(backoff.count, 1, "the skip yields once, as the base did");
+        assert!(pacing.tried.is_empty());
+    }
+
+    /// An alarm and a child exit that fall due in one sleep share the next
+    /// pass beside a paced poller, in record and in replay. The pass orders
+    /// them by host time and logs each, so replay applies the log rather
+    /// than racing the clock again.
+    #[test]
+    fn an_alarm_and_a_child_exit_due_in_one_sleep_share_a_pass() {
+        let reader = DetTid::from_raw(3);
+        let sleeper = DetTid::from_raw(5);
+        let parent = DetPid::from_raw(100);
+        let creator = DetTid::from_raw(101);
+        let child = DetPid::from_raw(200);
+        for replay in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+            let start = global_time.lock().unwrap().as_nanos();
+            let due = start + LogicalTime::from_nanos(5_000_000);
+            global_time
+                .lock()
+                .unwrap()
+                .add_extra_time(std::time::Duration::from_nanos(10_000_000));
+            let mut scheduler = if replay {
+                host_clock_replayer(
+                    &[
+                        mark(9, 0, 0, 0),
+                        sigchld(9, 0, 0, 0, child),
+                        LogLine::Expiry(Expiry {
+                            turn: 9,
+                            wakes: 0,
+                            rejoins: 0,
+                            pass: 0,
+                            kind: ExpiryKind::Timer,
+                            thread: reader,
+                            sequence: 1,
+                            steps: 0,
+                        }),
+                        expiry(9, 0, 0, 0, sleeper, 1),
+                    ],
+                    &[],
+                )
+            } else {
+                host_clock_recorder(dir.path())
+            };
+            queue_pacing_request(&mut scheduler, guest_poll_request(reader, 30));
+            queue_worker(&mut scheduler, sleeper);
+            assert!(scheduler.run_queue.remove_tid(sleeper));
+            let host_deadline = host_monotonic_ns().saturating_sub(1);
+            park_host_sleep(&mut scheduler, sleeper, start, host_deadline);
+            scheduler
+                .blocked
+                .timed_waiters
+                .insert_child_exit(due, child, parent, creator);
+            scheduler
+                .blocked
+                .timed_waiters
+                .note_child_exit_commit(child, host_deadline.saturating_sub(100));
+            scheduler.blocked.timed_waiters.insert_alarm(
+                due,
+                DetPid::from_raw(3),
+                reader,
+                nix::sys::signal::Signal::SIGALRM,
+                LogicalTime::ZERO,
+                Some(host_deadline.saturating_sub(50)),
+                1,
+            );
+            scheduler.turn = 9;
+            scheduler.committed_time = start;
+            assert!(
+                scheduler.step2b_process_timed(&global_time),
+                "replay {replay}"
+            );
+            assert_eq!(
+                scheduler.blocked.timed_waiters.child_exit_count(),
+                0,
+                "replay {replay}: the child exit pops"
+            );
+            assert!(
+                scheduler
+                    .blocked
+                    .timed_waiters
+                    .alarm_state(DetPid::from_raw(3))
+                    .is_none(),
+                "replay {replay}: the alarm pops in the same pass"
+            );
+            if !replay {
+                assert_eq!(
+                    expiry_log::read(dir.path()).unwrap().lines,
+                    std::collections::VecDeque::from([
+                        mark(9, 0, 0, 0),
+                        sigchld(9, 0, 0, 0, child),
+                        LogLine::Expiry(Expiry {
+                            turn: 9,
+                            wakes: 0,
+                            rejoins: 0,
+                            pass: 0,
+                            kind: ExpiryKind::Timer,
+                            thread: reader,
+                            sequence: 1,
+                            steps: 0,
+                        }),
+                        expiry(9, 0, 0, 0, sleeper, 1),
+                    ])
+                );
+            }
+        }
+    }
+
+    /// A backgrounded call that finishes while a poller is being paced runs
+    /// on the next pass. Readmission happens inside the turn, before
+    /// selection, so no sleep can come between it and the run; pacing also
+    /// stops holding the backoff back once the call is queued.
+    #[tokio::test]
+    async fn an_external_call_finishing_beside_a_paced_poller_runs_next() {
+        let server = DetTid::from_raw(3);
+        let op_id = ExternalOpId::new(DetTid::from_raw(21), 9);
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler = rejoin_fixture(op_id, None, true);
+        scheduler.host_clock_record = true;
+        // Record readmits a finished call only where it can log the turn.
+        scheduler.rejoin_writer = Some(RejoinWriter::create(dir.path()).unwrap());
+        queue_pacing_request(&mut scheduler, guest_poll_request(server, 1));
+        let mut pacing = RecordPollerPacing::default();
+        let mut backoff = Backoff::new();
+        backoff.count = 30;
+        pacing.note_completed(true, &guest_poll_request(server, 1), &mut backoff);
+        assert!(
+            scheduler.pacing_round_complete(&pacing.tried),
+            "the poller is alone in the queue"
+        );
+
+        assert!(scheduler.step2c_process_io_blockers().is_ok());
+        assert!(
+            scheduler.run_queue.contains_tid(op_id.tid),
+            "the call rejoins"
+        );
+        assert!(
+            pacing.should_backoff(&scheduler, false, &mut backoff),
+            "a barrier beside the readmitted call still backs off"
+        );
+        assert_eq!(backoff.count, 30);
     }
     /// File the exact owner-turn snapshot without registering a real host PID.
     fn in_guest_alarm_sleep(

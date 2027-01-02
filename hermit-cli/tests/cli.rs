@@ -54995,6 +54995,125 @@ fn replay_timed_waits(data: &Path) -> (std::process::ExitStatus, String) {
     (output.status, stderr(&output))
 }
 
+/// A lone poller under `hermit record` backs off in real time instead of
+/// spinning. Record keeps a real host clock, so the fixture's
+/// child really sleeps three seconds while the parent's pipe read waits, and
+/// the scheduler used to retry that read as fast as the host let it: 22,261
+/// polls and over 16 MiB of `--log=info` stderr in one run, 3,085 polls in
+/// the attempt beside it that host scheduling happened to stall. The bound
+/// below comes from the backoff itself rather than from either run. Ten
+/// yields and a doubling ramp leave the scheduler sleeping 10 ms between
+/// rounds, which can't fit more than a few hundred rounds into three
+/// seconds, and load only lowers the count because sleeps stretch. Nothing
+/// here asserts how close a sleep stops to a host deadline, since the timer
+/// rounds up.
+///
+/// Replay must make the same number of retries without reading a clock. That
+/// equality is the only cover for pacing record alone, so it stays exact.
+/// The case lives here rather than beside the SIGALRM fixture's other cases
+/// because that module needs the `liteinst` feature, which the Buck CLI
+/// binary doesn't carry, and a pacing test nobody runs is no cover at all.
+#[test]
+fn a_lone_record_poller_backs_off_instead_of_spinning() {
+    use kvm_cancellation::bounded_command_with_timeout;
+    use kvm_cancellation::bounded_read;
+
+    let _guard = hermit_run_guard();
+    let build_root = process_build_root("liteinst-liteinst_sigalrm_pipe_read");
+    fs::create_dir_all(&build_root).expect("SIGALRM guest directory");
+    let guest = build_root.join("liteinst_sigalrm_pipe_read");
+    let compiled = Command::new("cc")
+        .args(["-O2", "-g", "-Wall", "-Wextra", "-Werror"])
+        .arg(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/liteinst_sigalrm_pipe_read.c"),
+        )
+        .arg("-o")
+        .arg(&guest)
+        .output()
+        .expect("failed to compile the SIGALRM guest");
+    assert!(compiled.status.success(), "{compiled:?}");
+    // The polling form alone: the scheduler also logs NONCOMMIT for priority
+    // changes, parking and blocking requests, and a replay-only one of those
+    // shouldn't break the equality below.
+    let polls = |stderr: &str| stderr.matches(" polling resource Resources").count();
+    let counters = |stderr: &str, role: &str| -> String {
+        stderr
+            .lines()
+            .find(|line| line.contains(&format!("host-clock waits: role={role} ")))
+            .unwrap_or_else(|| panic!("no host-clock counters for {role}: {stderr}"))
+            .to_owned()
+    };
+
+    // `eintr` waits out the alarm and then the child's write; `childexit`
+    // puts a child exit and a later alarm beside the same paced read. Those
+    // two are half a second apart, so they never share a sleep: the shared
+    // pass is the scheduler unit test
+    // `an_alarm_and_a_child_exit_due_in_one_sleep_share_a_pass`.
+    for mode in ["eintr", "childexit"] {
+        let directory = process_build_root(&format!("record-poller-pacing-{mode}"));
+        fs::create_dir_all(&directory).expect("pacing record directory");
+        let data = directory.join("data");
+        let mut command = Command::new(hermit_test::hermit_binary());
+        command
+            .args(["--log=debug", "record", "start"])
+            .arg(format!("--data-dir={}", data.display()))
+            .arg("--")
+            .arg(&guest)
+            .arg(mode)
+            .env_remove("RUST_LOG")
+            .env_remove("HERMIT_LOG")
+            .env_remove("HERMIT_LOG_FILE")
+            .stdin(Stdio::null());
+        let status =
+            bounded_command_with_timeout(&mut command, &directory, Duration::from_secs(57));
+        let stdout = bounded_read(&directory.join("stdout"), 1024 * 1024);
+        let stdout = String::from_utf8_lossy(&stdout).into_owned();
+        let stderr = bounded_read(&directory.join("stderr"), 64 * 1024 * 1024);
+        let stderr = String::from_utf8_lossy(&stderr).into_owned();
+        assert_eq!(status.code(), Some(0), "{mode} record: {stderr}");
+        let recorded_polls = polls(&stderr);
+        assert!(
+            recorded_polls > 0 && recorded_polls < 1_000,
+            "{mode}: {recorded_polls} poll records for a three-second wait"
+        );
+        let record_counters = counters(&stderr, "record");
+        assert!(
+            !record_counters.contains("host_clock_reads=0 "),
+            "{mode}: {record_counters}"
+        );
+
+        let directory = process_build_root(&format!("record-poller-pacing-{mode}-replay"));
+        fs::create_dir_all(&directory).expect("pacing replay directory");
+        let mut command = Command::new(hermit_test::hermit_binary());
+        command
+            .args(["--log=debug", "replay", "--autopilot"])
+            .arg(format!("--data-dir={}", data.display()))
+            .env_remove("RUST_LOG")
+            .env_remove("HERMIT_LOG")
+            .env_remove("HERMIT_LOG_FILE")
+            .stdin(Stdio::null());
+        let status =
+            bounded_command_with_timeout(&mut command, &directory, Duration::from_secs(57));
+        let replayed = bounded_read(&directory.join("stdout"), 1024 * 1024);
+        let replayed = String::from_utf8_lossy(&replayed).into_owned();
+        let stderr = bounded_read(&directory.join("stderr"), 64 * 1024 * 1024);
+        let stderr = String::from_utf8_lossy(&stderr).into_owned();
+        assert_eq!(status.code(), Some(0), "{mode} replay: {stderr}");
+        assert_eq!(replayed, stdout, "{mode} replay output");
+        assert_eq!(
+            polls(&stderr),
+            recorded_polls,
+            "{mode}: replay retries as often as the recording did"
+        );
+        let replay_counters = counters(&stderr, "replay");
+        assert!(
+            replay_counters.contains("host_clock_reads=0 capped_sleeps=0 "),
+            "{mode}: {replay_counters}"
+        );
+    }
+}
+
 /// The structural check of the host-clock waits, not one by wall time: the
 /// recording's expiry log holds one line per host-clock wait the record
 /// ended (a sleep, a timed futex wait), each at its (turn, wakes, rejoins)
