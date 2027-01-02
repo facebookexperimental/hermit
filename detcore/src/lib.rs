@@ -6783,6 +6783,18 @@ impl<T: RunMode> Tool for Detcore<T> {
                             pts.1.changed_root.load(std::sync::atomic::Ordering::SeqCst),
                         ))
                     },
+                    // The directories themselves are shared on the same terms,
+                    // so what the walk proved about them is too.
+                    walked_cwd: if clone_flags.contains(CloneFlags::CLONE_FS) {
+                        Arc::clone(&pts.1.walked_cwd)
+                    } else {
+                        crate::tool_local::copy_walked_directory(&pts.1.walked_cwd)
+                    },
+                    walked_root: if clone_flags.contains(CloneFlags::CLONE_FS) {
+                        Arc::clone(&pts.1.walked_root)
+                    } else {
+                        crate::tool_local::copy_walked_directory(&pts.1.walked_root)
+                    },
                     // A thread shares its leader's filesystem information
                     // where it and every thread before it in its line were
                     // created with CLONE_FS; a new process leads its own.
@@ -6855,6 +6867,7 @@ impl<T: RunMode> Tool for Detcore<T> {
                     restart_block: None,
                     woken_wait: Default::default(),
                     syscall_cwd: None,
+                    walked_call: None,
                     // A fork child inherits its parent's signal dispositions.
                     sigalrm_handled: pts.1.sigalrm_handled,
                     signal_shadow: child_signal_shadow.clone(),
@@ -7796,6 +7809,8 @@ impl<T: RunMode> Tool for Detcore<T> {
             // A working directory read for the previous syscall may be stale by
             // now (`ThreadState::syscall_cwd`).
             guest.thread_state_mut().syscall_cwd = None;
+            // Nor may the previous call's walk verdicts stamp this one.
+            guest.thread_state_mut().walked_call = None;
 
             let dettid = guest.thread_state().dettid;
 

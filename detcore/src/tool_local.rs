@@ -7356,6 +7356,104 @@ mod live_tasks_tests {
     }
 }
 
+/// Where the foreign-task walk proved a working or root directory is
+/// (`crate::procfs::WalkedIdentity`), shared exactly as the directory
+/// itself is: every task that shares the creator's filesystem information
+/// (`CLONE_FS`) shares this, and a task that doesn't starts with a copy of
+/// the value. `None` means unproved, never ordinary.
+pub(crate) type WalkedDirectory = Arc<Mutex<Option<WalkedStamp>>>;
+
+/// A walked identity and the device and inode the probe that proved it
+/// reported, where one ran. The identity lets a later walk refuse a stamp
+/// a `CLONE_FS` sibling has since moved, rather than naming the directory
+/// it probed by where the stamp says the old one was. A directory the
+/// guest entered is probed again after the call and compared with the
+/// walk, so even a logical walk over the model leaves an identity where
+/// the kernel names the same directory, and no stamp at all where it
+/// doesn't or can't say; only a placeholder's binding and a
+/// replayed identity carry none, since neither object behind them is
+/// the directory they name.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct WalkedStamp {
+    pub(crate) at: crate::procfs::WalkedIdentity,
+    pub(crate) identity: Option<(u64, u64)>,
+}
+
+impl WalkedStamp {
+    #[allow(
+        dead_code,
+        reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+    )]
+    pub(crate) fn unprobed(at: crate::procfs::WalkedIdentity) -> Self {
+        Self { at, identity: None }
+    }
+}
+
+/// A directory identity of a task's own, holding `directory`'s value now:
+/// what a clone without `CLONE_FS` gives the task. An exec doesn't
+/// unshare `fs_struct`, so it keeps the shared identity.
+pub(crate) fn copy_walked_directory(directory: &WalkedDirectory) -> WalkedDirectory {
+    Arc::new(Mutex::new(
+        directory
+            .lock()
+            .expect("walked directory mutex poisoned")
+            .clone(),
+    ))
+}
+
+/// What the foreign-task walk found for one path a call looks up, where it
+/// decided no refusal (`syscalls::files::foreign_walk`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(
+    dead_code,
+    reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+)]
+pub(crate) enum WalkVerdict {
+    /// The lookup reaches this object, with the device and inode a probe
+    /// of it reported where one ran. The identity is what lets an open's
+    /// backstop prove an unnameable procfs descriptor is the object the
+    /// walk decided, rather than trusting that the walk decided some
+    /// procfs object; a logical walk over the model has nothing real to
+    /// probe, so it carries none. The verdicts aren't serialized, so this
+    /// costs no format anything.
+    Reached {
+        at: crate::procfs::WalkedIdentity,
+        identity: Option<(u64, u64)>,
+    },
+    /// The last name is missing in this directory, which is where a call
+    /// that creates it would make it. A procfs name the model doesn't have is
+    /// missing here too, since the absence itself travels beside the verdicts
+    /// as a mask the level check reads. Whether a later operand was walked at
+    /// all is Linux's order for the call, which the walk's drivers decide.
+    Missing(crate::procfs::WalkedIdentity),
+    /// The walk ended where Linux's would fail too: a regular file with more
+    /// names below it, a missing name on the way, a directory it may not
+    /// search, a component past `NAME_MAX`, too many links. Nothing foreign
+    /// is reachable from there, so the kernel's own error stands.
+    Failed,
+}
+
+/// The foreign-task walk's verdicts for the call in flight, in operand
+/// order: the open backstop reads them in the middle of dispatch, and the
+/// post-dispatch hook stamps a successful open, `chdir` or `chroot` from
+/// them. The syscall number travels with them so a verdict can't be taken
+/// for another call's.
+#[derive(Clone, Debug)]
+#[allow(
+    dead_code,
+    reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+)]
+pub(crate) struct WalkedCall {
+    pub(crate) sysno: Sysno,
+    pub(crate) verdicts: Vec<WalkVerdict>,
+}
+/// See `ThreadState::signalfd_capture`.
+#[allow(
+    dead_code,
+    reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+)]
+pub(crate) type SignalfdCapture = (Vec<(usize, usize)>, usize, Vec<u8>);
+
 /// The Detcore per-thread state, in run mode `T` ([`crate::RunMode`]).
 ///
 /// `Clone` is implemented below, by hand, only because a derive cannot state
@@ -7583,6 +7681,20 @@ pub struct ThreadState<T: RunMode = SeededMode> {
     #[serde(default)]
     pub(crate) changed_root: Arc<std::sync::atomic::AtomicBool>,
 
+    /// Where this task's working directory is, as the foreign-task walk
+    /// proved it when the guest last entered one, and the same for its root
+    /// ([`WalkedDirectory`]). Shared and copied in exactly the places
+    /// `changed_root` is, exec included, because Linux shares the
+    /// directories themselves on those terms. Both start unproved rather
+    /// than ordinary, since a replaced tool after an in-guest exec may well
+    /// be standing in procfs; the walk identifies an anchor on demand where
+    /// it can and refuses one it can't.
+    #[serde(default)]
+    pub(crate) walked_cwd: WalkedDirectory,
+    /// This task's root, as `walked_cwd` is its working directory.
+    #[serde(default)]
+    pub(crate) walked_root: WalkedDirectory,
+
     /// This thread's working and root directories may not be its
     /// thread-group leader's: it, or the thread it was created by, was
     /// created as a thread without `CLONE_FS`, so it holds filesystem
@@ -7743,6 +7855,12 @@ pub struct ThreadState<T: RunMode = SeededMode> {
     /// a migration.
     #[serde(skip)]
     pub(crate) syscall_cwd: Option<crate::syscalls::SyscallCwd>,
+
+    /// The foreign-task walk's verdicts for the call in flight
+    /// ([`WalkedCall`]), cleared at the start of every syscall. Never
+    /// carried across a fork or a migration.
+    #[serde(skip)]
+    pub(crate) walked_call: Option<WalkedCall>,
 
     /// Whether this thread's process has a guest handler for SIGALRM, so that
     /// signal phase 1's table (`sigalrm_phase1`) gates its syscalls. Set by the
@@ -8417,6 +8535,8 @@ where
             default_timer_slack_ns: self.default_timer_slack_ns,
             nested_pid_namespace: self.nested_pid_namespace,
             changed_root: Clone::clone(&self.changed_root),
+            walked_cwd: Clone::clone(&self.walked_cwd),
+            walked_root: Clone::clone(&self.walked_root),
             fs_apart_from_leader: self.fs_apart_from_leader,
             exe: Clone::clone(&self.exe),
             exec_effective_ids: self.exec_effective_ids,
@@ -8438,6 +8558,7 @@ where
             staged_clone3_under: Clone::clone(&self.staged_clone3_under),
             woken_wait: self.woken_wait,
             syscall_cwd: Clone::clone(&self.syscall_cwd),
+            walked_call: Clone::clone(&self.walked_call),
             sigalrm_handled: self.sigalrm_handled,
             signal_shadow: Clone::clone(&self.signal_shadow),
             signal_shadow_lost: self.signal_shadow_lost,
@@ -9280,6 +9401,8 @@ impl<T: crate::RunMode> ThreadState<T> {
             default_timer_slack_ns: DEFAULT_TIMER_SLACK_NS,
             nested_pid_namespace: false,
             changed_root: Default::default(),
+            walked_cwd: Default::default(),
+            walked_root: Default::default(),
             fs_apart_from_leader: false,
             exe: None,
             exec_effective_ids: None,
@@ -9300,6 +9423,7 @@ impl<T: crate::RunMode> ThreadState<T> {
             restart_block: None,
             woken_wait: Default::default(),
             syscall_cwd: None,
+            walked_call: None,
             sigalrm_handled: false,
             signal_shadow: None,
             signal_shadow_lost: false,
