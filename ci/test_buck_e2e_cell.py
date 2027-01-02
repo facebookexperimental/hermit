@@ -3623,7 +3623,7 @@ class ParityRouteTest(unittest.TestCase):
                 elif (test, "ptrace") in routes:
                     self.assertEqual(routes[(test, "ptrace")], routes[(test, backend)],
                                      (backend, test))
-        self.assertEqual(moved, 471)
+        self.assertEqual(moved, 473)
 
 
 # The two backends that run the in-guest LiteInst runtime.
@@ -3740,12 +3740,12 @@ class CpuidOnReRouteTest(unittest.TestCase):
 
     def test_cpuid_on_moves_the_same_cells_whatever_pmu_on_re(self) -> None:
         # The in-guest backends arm no preemption timer, so pmu_armed does not count
-        # their cells and pmu_on_re, unset or false, holds none of the 471 back: the
+        # their cells and pmu_on_re, unset or false, holds none of the 473 back: the
         # cpuid opt-in alone moves them, with the RE properties and labels they get
         # under pmu_on_re=true (test_cpuid_on_moves_exactly_the_eligible_in_guest_verify_cells).
         opted_in = evaluate_cells("hybrid", "true", "true")
         expected = self.expected_re_slugs()
-        self.assertEqual(len(expected), 471)
+        self.assertEqual(len(expected), 473)
         for pmu_on_re in (None, "false"):
             config = ("hybrid", pmu_on_re, "true")
             targets = evaluate_cells(*config)
@@ -3761,7 +3761,7 @@ class CpuidOnReRouteTest(unittest.TestCase):
 
     def test_cpuid_on_with_routing_local_routes_nothing_to_re(self) -> None:
         expected = self.expected_re_slugs()
-        self.assertEqual(len(expected), 471)
+        self.assertEqual(len(expected), 473)
         for pmu_on_re in ("true", None):
             config = ("local", pmu_on_re, "true")
             targets = evaluate_cells(*config)
@@ -3780,17 +3780,23 @@ class CpuidOnReRouteTest(unittest.TestCase):
     def test_cpuid_on_moves_exactly_the_eligible_in_guest_verify_cells(self) -> None:
         targets = evaluate_cells("hybrid", "true", "true")
         expected = self.expected_re_slugs()
-        self.assertEqual(len(expected), 471, "derived RE set at the current plan")
+        self.assertEqual(len(expected), 473, "derived RE set at the current plan")
         # 471 since c-programs/pty-gptpeer was selected in-guest on 2026-12-27:
         # its liteinst and in-guest-trap verify cells are the whole difference
         # from the 469 before it, and the compat cells the same change added
         # don't count here, because the category veto drops them.
+        # 473 since D141887729 added c-programs/directory-exec-inherit on
+        # 2027-01-01: comparing this derived set at c8577d8c2e60's parent
+        # and at c8577d8c2e60, its liteinst and in-guest-trap verify cells
+        # are the whole difference, with nothing removed.
         self.assertTrue(
             {"c-programs-pty-gptpeer-verify-liteinst",
-             "c-programs-pty-gptpeer-verify-in-guest-trap"} <= expected)
+             "c-programs-pty-gptpeer-verify-in-guest-trap",
+             "c-programs-directory-exec-inherit-verify-liteinst",
+             "c-programs-directory-exec-inherit-verify-in-guest-trap"} <= expected)
         remote = {n for n, t in targets.items() if t["route"] == "re"}
         self.assertEqual(remote, expected)
-        self.assertEqual(len(remote), 471)
+        self.assertEqual(len(remote), 473)
         by_slug = {self.slug(c): c for c in self.plan}
         for name, target in targets.items():
             cell = by_slug[name]
@@ -3839,14 +3845,14 @@ class PmuOnReDefaultTest(unittest.TestCase):
         return {name: target["route"] for name, target in evaluate_cells(*config).items()}
 
     def test_an_unset_pmu_on_re_routes_like_false(self) -> None:
-        # The cpuid opt-in alone moves the 471 eligible in-guest verify cells
+        # The cpuid opt-in alone moves the 473 eligible in-guest verify cells
         # (CpuidOnReRouteTest), which arm no preemption timer, and pmu_on_re changes
         # nothing more at the current plan: every PMU-armed cell meets an earlier local
         # rule. So unset, false and true route alike here, and this test cannot tell a
         # default of false from one of true:
         # test_the_default_keeps_a_synthetic_re_eligible_pmu_armed_cell_local is the pin
         # for the pmu_on_re default.
-        for cpuid_on_re, moved in ((None, 0), ("true", 471)):
+        for cpuid_on_re, moved in ((None, 0), ("true", 473)):
             unset = self.routes("hybrid", None, cpuid_on_re)
             self.assertEqual(unset, self.routes("hybrid", "false", cpuid_on_re), cpuid_on_re)
             self.assertEqual(len([n for n, route in unset.items() if route == "re"]), moved,
@@ -3872,7 +3878,7 @@ class PmuOnReDefaultTest(unittest.TestCase):
 
     def test_an_in_guest_cell_needs_only_the_cpuid_opt_in(self) -> None:
         # Under the cpuid opt-in with pmu_on_re unset, no in-guest cell is held back by
-        # the PMU: it arms no preemption timer. The 471 eligible verify cells route to RE
+        # the PMU: it arms no preemption timer. The 473 eligible verify cells route to RE
         # on the cpuid reason.
         targets = evaluate_cells("hybrid", None, "true")
         held = [n for n, t in targets.items() if t["args"][2] in IN_GUEST_BACKENDS
@@ -3880,7 +3886,7 @@ class PmuOnReDefaultTest(unittest.TestCase):
         self.assertEqual(held, [])
         moved = [n for n, t in targets.items() if t["args"][2] in IN_GUEST_BACKENDS
                  and t["route"] == "re"]
-        self.assertEqual(len(moved), 471)
+        self.assertEqual(len(moved), 473)
         self.assertEqual(
             {targets[n]["env"]["HERMIT_E2E_ROUTE_REASON"] for n in moved},
             {"needs host capability cpuid-faulting; routes to RE workers advertising "
