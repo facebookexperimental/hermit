@@ -1861,7 +1861,7 @@ fn cohort_pinned_step(spec: CohortPinnedStep) -> Result<Step, String> {
     // dag_from_json refuses a dependency no step in its own document
     // declares, and these producers depend on nodes of the full graph.
     let text = format!(
-        r#"{{"description":"{name} pinned producer","steps":[{{"group":"build","job":{job},"desc":{desc},"description":{description},"cmd":{cmd},"deps":[],"env":{{"HERMIT_E2E_EMPTY_WORKDIR":"/test",{cohort_env}:{slug},"CARGO_TARGET_DIR":{target_dir}}},"labels":{labels},"result_manifests":[],"timeout":{timeout},"cpu_timeout":{cpu_timeout},"jobs_flag":"","jobs_env":"CARGO_BUILD_JOBS","hint":{{"est_duration_s":{est_duration_s},"rss_baseline_bytes":15032385536,"hard_mem_max_bytes":19327352832,"classification":"cpu-bound","preferred_inner_jobs":32}},"fail_fast_family":{family}}}]}}"#,
+        r#"{{"description":"{name} pinned producer","steps":[{{"group":"build","job":{job},"desc":{desc},"description":{description},"cmd":{cmd},"deps":[],"env":{{"HERMIT_E2E_EMPTY_WORKDIR":"/test","HERMIT_KACHE_COMPILE":"1",{cohort_env}:{slug},"CARGO_TARGET_DIR":{target_dir}}},"labels":{labels},"result_manifests":[],"timeout":{timeout},"cpu_timeout":{cpu_timeout},"jobs_flag":"","jobs_env":"CARGO_BUILD_JOBS","hint":{{"est_duration_s":{est_duration_s},"rss_baseline_bytes":15032385536,"hard_mem_max_bytes":19327352832,"classification":"cpu-bound","preferred_inner_jobs":32}},"fail_fast_family":{family}}}]}}"#,
         job = serde_json::to_string(job).expect("constant is serializable"),
         desc = serde_json::to_string(desc).expect("constant is serializable"),
         description = serde_json::to_string(description).expect("constant is serializable"),
@@ -3890,7 +3890,7 @@ fn materialize_pinned_root(cfg: &mut DagConfig) -> Result<(), String> {
         if matches!(
             step.group.as_str(),
             "build" | "privileged-build" | "setup" | "lint" | "doc" | "compatprep"
-        ) || step.tag() == "quick.build"
+        ) && step.tag() != "doc.doctests" || step.tag() == "quick.build"
         {
             step.env.insert("HERMIT_KACHE_COMPILE".into(), "1".into());
         }

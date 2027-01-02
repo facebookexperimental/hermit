@@ -710,9 +710,13 @@ if [[ -n $kache_wrapper$kache_store$kache_shims && ${HERMIT_KACHE_COMPILE:-} == 
             exit 2
         }
     fi
-    if [[ ! -S $kache_store/run/daemon.sock ]]; then
+    # A killed daemon leaves its socket file, so ask it for an answer.
+    if ! KACHE_CACHE_DIR=$kache_store KACHE_RUNTIME_DIR=$kache_store/run \
+            KACHE_CONFIG=$kache_store/kache.toml \
+            timeout 5 "$kache_wrapper" daemon status 2>/dev/null \
+            | grep -q 'Daemon.*running'; then
         # A missing cache means a slower run, not a red one.
-        echo "run-in-pinned-root: kache off for this node (no daemon socket at $kache_store/run); compiling uncached" >&2
+        echo "run-in-pinned-root: kache off for this node (daemon at $kache_store/run didn't answer); compiling uncached" >&2
         kache_wrapper=""
     fi
     if [[ -n $kache_wrapper ]]; then
