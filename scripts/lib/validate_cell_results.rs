@@ -458,7 +458,7 @@ fn cell_verdict(row: &Value) -> Result<CellVerdict, String> {
 /// retained row (`history_past_generic_bound_is_skid_qualified`). The
 /// outcome-string selector cannot make that distinction, so both retain
 /// paths apply this before selecting.
-fn require_skid_qualified_history(rows: &[(u64, &Value)]) -> Result<(), String> {
+pub fn require_skid_qualified_history(rows: &[(u64, &Value)]) -> Result<(), String> {
     if rows.iter().map(|(attempt, _)| *attempt).max().unwrap_or(0) <= MAX_ATTEMPTS_PER_CELL {
         return Ok(());
     }

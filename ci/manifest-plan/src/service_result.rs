@@ -248,6 +248,54 @@ pub struct TestCaseResultV1 {
     /// outcome is malformed, so it can never relabel a failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_reason: Option<String>,
+    /// Every attempt's own outcome, in order, present exactly when this
+    /// case needed more than one attempt. The words are the runner's
+    /// classified attempt vocabulary, plus `error` for an e2e cell with
+    /// no product verdict and `unknown` for an attempt whose producer
+    /// retained only a count. ci-hub's strict reader accepted the field
+    /// before this producer wrote it; on an older record, absence
+    /// doesn't prove the case ran once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_outcomes: Option<Vec<String>>,
+}
+
+/// Hold one retried case's attempts to its terminal outcome, in the one
+/// place both the service result and the history row's attempt records use.
+pub fn validate_attempt_outcomes(attempts: &[String], final_outcome: &str) -> Result<(), String> {
+    if attempts.len() < 2 {
+        return Err("attempt_outcomes must list at least two attempts".into());
+    }
+    if attempts.iter().any(|attempt| {
+        !matches!(
+            attempt.as_str(),
+            "passed"
+                | "failed"
+                | "cpu_timeout"
+                | "wall_timeout"
+                | "cancelled"
+                | "infrastructure_error"
+                | "no_result"
+                | "skipped"
+                | "error"
+                | "unknown"
+        )
+    }) {
+        return Err(format!(
+            "attempt_outcomes carries an unsupported outcome: {attempts:?}"
+        ));
+    }
+    let last = attempts.last().map(String::as_str).unwrap_or_default();
+    let agrees = match final_outcome {
+        "pass" => last == "passed",
+        "skip" => last == "skipped",
+        _ => last != "passed",
+    };
+    if !agrees {
+        return Err(format!(
+            "attempt_outcomes {attempts:?} disagrees with a {final_outcome:?} case"
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -689,6 +737,14 @@ impl ValidationServiceResult {
                     case.outcome, case.id
                 ));
             }
+            if let Some(attempts) = &case.attempt_outcomes {
+                validate_attempt_outcomes(attempts, &case.outcome).map_err(|error| {
+                    format!(
+                        "validation-service-result-test_cases: {:?}: {error}",
+                        case.id
+                    )
+                })?;
+            }
         }
         Ok(())
     }
@@ -825,12 +881,15 @@ mod tests {
                 outcome: "fail".into(),
                 duration_s: None,
                 skip_reason: None,
+                attempt_outcomes: None,
             },
             TestCaseResultV1 {
                 id: "e2e.manifest_compat::compat/java [ptrace/verify]".into(),
                 outcome: "pass".into(),
                 duration_s: Some(12.5),
                 skip_reason: None,
+                // A pass on the second try never reads as a plain pass.
+                attempt_outcomes: Some(vec!["error".into(), "passed".into()]),
             },
         ]);
         let encoded = serde_json::to_vec(&result).unwrap();
@@ -845,6 +904,15 @@ mod tests {
             ValidationServiceResult::from_json_slice(&serde_json::to_vec(&valid()).unwrap())
                 .unwrap();
         assert_eq!(without.test_cases, None);
+        for planted in [
+            vec!["passed".to_string()],
+            vec!["failed".to_string(), "failed".to_string()],
+            vec!["exploded".to_string(), "passed".to_string()],
+        ] {
+            let mut bad = result.clone();
+            bad.test_cases.as_mut().unwrap()[1].attempt_outcomes = Some(planted);
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -854,6 +922,7 @@ mod tests {
             outcome: outcome.into(),
             duration_s: None,
             skip_reason: skip_reason.map(str::to_string),
+            attempt_outcomes: None,
         };
         let mut result = valid();
         result.test_cases = Some(vec![case(

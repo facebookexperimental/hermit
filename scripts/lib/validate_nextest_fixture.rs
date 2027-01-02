@@ -966,7 +966,12 @@ fn actual_nextest_results_and_publication_failures() {
             assert!(observation_errors.is_empty(), "{observation_errors:?}");
         }
         if name == "publish-after-failure" {
-            let summary = test_id_summary(observations, &result.attempts, &fixture_node);
+            let summary = test_id_summary(
+                observations,
+                &result.attempts,
+                &fixture_node,
+                &observation_errors,
+            );
             assert_eq!(summary.failed.len(), 1);
             assert_eq!(summary.failed[0].id, "hermit-run$fails");
             assert!(summary.failed_nodes_without_test_ids.is_empty());

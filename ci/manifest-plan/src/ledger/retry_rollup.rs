@@ -3,8 +3,10 @@
 //! harness; classification labels attempts but does not gate the retry.
 //!
 //! This module only defines and derives the record. It changes no retry
-//! behaviour: producers emit [`RetryRecordV1`], and the ledger carries
-//! [`RetryRollupV1`] beside `framework_retries_v1`.
+//! behaviour: the e2e census emits [`RetryRecordV1`] for diagnosis, and
+//! [`TestAttemptRecordsV1`] is the one attempt record every durable
+//! surface reads — the history row, the typed service result's cases,
+//! and the landing-signal line.
 
 use super::*;
 use crate::runner::MAX_ATTEMPTS_PER_CELL;
@@ -258,47 +260,130 @@ impl RetryRollupV1 {
     }
 }
 
+/// One test that needed more than one attempt, whatever harness ran it.
+///
+/// This is the record run 117 was missing (dh-q0re00): the log's FLAKY
+/// block named two nextest tests that passed only after retries, while
+/// the e2e-only rollup, the typed cases and a red landing signal each
+/// dropped them in their own way. Validate builds these records once,
+/// from the same observations behind its final summary, so no surface
+/// can recount a retry another surface already counted.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestAttemptRecordV1 {
+    /// The DAG node that executed the test. An id is only unique inside
+    /// its node, so the node travels with it.
+    pub node: String,
+    pub test: String,
+    /// Every attempt's own outcome, in order, in the service result's
+    /// attempt vocabulary.
+    pub attempt_outcomes: Vec<String>,
+    /// Retries this test spent, as the final summary counts them for it.
+    pub retries: u64,
+    /// pass | fail | skip | error | diagnostic, the case vector's words.
+    pub final_outcome: String,
+    pub flaky_pass: bool,
+}
+
+impl TestAttemptRecordV1 {
+    /// The node-qualified name the case vector and `--tests` use.
+    pub fn service_id(&self) -> String {
+        format!("{}::{}", self.node, self.test)
+    }
+}
+
+/// Every retried test in one run, with the run's retry occurrences.
+///
+/// `retry_occurrences` is the final summary's count, carried rather
+/// than re-summed here: a granted outer node retry is one occurrence
+/// however many tests it reran, so the per-test retries don't always
+/// add up to it, and the landing-signal line must print the number the
+/// summary prints.
+///
+/// `complete` says whether every individual result could be read. It
+/// sits inside the records, and the type won't decode without it,
+/// because a count beside a separate error field still read as an
+/// answer: a missing nextest result file printed `0 retries; flaky:
+/// none` over a retry the raw events contained. When it is false the
+/// run's retries are unknown; the count and names are only what was
+/// read, which is a floor and never a total.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestAttemptRecordsV1 {
+    pub schema: u32,
+    pub complete: bool,
+    pub retry_occurrences: u64,
+    pub records: Vec<TestAttemptRecordV1>,
+}
+
+impl Default for TestAttemptRecordsV1 {
+    fn default() -> Self {
+        // Nothing was read, so nothing is known. A complete empty
+        // record would claim a clean run nobody observed.
+        Self::new(false, 0, Vec::new())
+    }
+}
+
+impl TestAttemptRecordsV1 {
+    pub fn new(
+        complete: bool,
+        retry_occurrences: u64,
+        mut records: Vec<TestAttemptRecordV1>,
+    ) -> Self {
+        records.sort_by(|a, b| (&a.node, &a.test).cmp(&(&b.node, &b.test)));
+        Self {
+            schema: 1,
+            complete,
+            retry_occurrences,
+            records,
+        }
+    }
+
+    /// Anything that passed only after a retry, by name, with no cap.
+    /// The older `flaky_tests` kept a top ten and went empty on a red
+    /// run, which is how a reader came to say a run had no flakes.
+    pub fn flaky_tests(&self) -> Vec<String> {
+        let mut flaky: Vec<&TestAttemptRecordV1> = self
+            .records
+            .iter()
+            .filter(|record| record.flaky_pass && record.retries > 0)
+            .collect();
+        flaky.sort_by(|a, b| {
+            b.retries
+                .cmp(&a.retries)
+                .then_with(|| a.service_id().cmp(&b.service_id()))
+        });
+        flaky
+            .iter()
+            .map(|record| format!("{} ({} retries)", record.service_id(), record.retries))
+            .collect()
+    }
+}
+
 /// The landing signal for a validate run (Step 4): red on any product
-/// failure or an incomplete run; otherwise green-clean when no retry ran,
-/// green-flaky (still landing-eligible) with the top flaky tests named.
+/// failure, an incomplete run, or attempt records that couldn't all be
+/// read; otherwise green-clean when no retry ran, green-flaky (still
+/// landing-eligible) with every flaky test named.
+///
+/// The names come back on a red run too. They didn't before, so a red
+/// run whose own summary listed recovered tests printed `flaky: none`
+/// and wrote an empty `flaky_tests` beside it (dh-q0re00). Names read
+/// from partial records come back as well, because the caller labels
+/// them partial; dropping them would hide a retry twice.
 pub fn landing_signal(
     product_failures: usize,
     validation_complete: bool,
     run_succeeded: bool,
-    rollup: &RetryRollupV1,
-    extra_retries: u64,
-    extra_flaky_tests: Vec<String>,
+    attempts: &TestAttemptRecordsV1,
 ) -> (&'static str, Vec<String>) {
-    if product_failures > 0 || !validation_complete || !run_succeeded {
-        return ("red", Vec::new());
+    let flaky = attempts.flaky_tests();
+    if product_failures > 0 || !validation_complete || !run_succeeded || !attempts.complete {
+        return ("red", flaky);
     }
-    if rollup.total_retries == 0 && extra_retries == 0 {
-        return ("green-clean", Vec::new());
+    if attempts.retry_occurrences == 0 && attempts.records.is_empty() {
+        return ("green-clean", flaky);
     }
-    let mut flaky: Vec<&RetryRecordV1> = rollup
-        .tests
-        .iter()
-        .filter(|t| t.flaky_pass && t.retries > 0)
-        .collect();
-    flaky.sort_by(|a, b| b.retries.cmp(&a.retries).then_with(|| a.test.cmp(&b.test)));
-    let mut top: Vec<String> = flaky
-        .iter()
-        .map(|t| format!("{} ({} retries)", t.test, t.retries))
-        .collect();
-    top.extend(extra_flaky_tests);
-    // Global top by retries, parsed back out of the "(N retries)" suffix.
-    top.sort_by(|a, b| {
-        let n = |s: &str| {
-            s.rsplit('(')
-                .next()
-                .and_then(|r| r.split(' ').next())
-                .and_then(|n| n.parse::<u64>().ok())
-                .unwrap_or(0)
-        };
-        n(b).cmp(&n(a)).then_with(|| a.cmp(b))
-    });
-    top.truncate(10);
-    ("green-flaky", top)
+    ("green-flaky", flaky)
 }
 
 #[cfg(test)]
@@ -377,9 +462,8 @@ mod tests {
             Some(&1)
         );
         assert_eq!(rollup.retries_by_class.get("product_failure"), Some(&1));
-        // Diagnosis only: an infra-only recovered run is still green-flaky.
-        let (signal, _) = landing_signal(0, true, true, &rollup, 0, vec![]);
-        assert_eq!(signal, "green-flaky");
+        // Diagnosis only: the rollup doesn't decide the signal at all,
+        // because it covers e2e cells alone. The attempt records do.
         // Round-trip, and a pre-existing record without the new fields parses.
         let value = serde_json::to_value(&rollup).unwrap();
         assert_eq!(
@@ -455,41 +539,84 @@ mod tests {
 
     #[test]
     fn landing_signal_distinguishes_clean_flaky_and_red() {
-        let clean = RetryRollupV1::from_records(vec![]);
+        let clean = TestAttemptRecordsV1::new(true, 0, vec![]);
         assert_eq!(
-            landing_signal(0, true, true, &clean, 0, vec![]),
+            landing_signal(0, true, true, &clean),
             ("green-clean", vec![])
         );
-        assert_eq!(landing_signal(1, true, true, &clean, 0, vec![]).0, "red");
-        assert_eq!(landing_signal(0, false, true, &clean, 0, vec![]).0, "red");
-        assert_eq!(landing_signal(0, true, false, &clean, 0, vec![]).0, "red");
-        let flaky = RetryRollupV1::from_records(vec![RetryRecordV1 {
-            test: "fixture/x".into(),
-            mode: "verify".into(),
-            backend: None,
-            attempts: 2,
-            retries: 1,
-            attempt_outcomes: vec!["FAIL".into(), "PASS".into()],
-            attempt_classes: vec![None, None],
-            attempt_error_kinds: vec![None, None],
-            attempt_signatures: vec![None, None],
-            final_outcome: "PASS".into(),
-            flaky_pass: true,
-        }]);
-        let (signal, top) = landing_signal(0, true, true, &flaky, 0, vec![]);
-        assert_eq!(
-            landing_signal(
-                0,
-                true,
-                true,
-                &clean,
-                2,
-                vec!["nextest/x (1 retries)".into()]
-            )
-            .0,
-            "green-flaky"
+        assert_eq!(landing_signal(1, true, true, &clean).0, "red");
+        assert_eq!(landing_signal(0, false, true, &clean).0, "red");
+        assert_eq!(landing_signal(0, true, false, &clean).0, "red");
+        // Run 117 in miniature: a nextest test that passed on its second
+        // try beside a retried e2e cell that never recovered.
+        let attempts = TestAttemptRecordsV1::new(
+            true,
+            2,
+            vec![
+                TestAttemptRecordV1 {
+                    node: "test.cli".into(),
+                    test: "hermit-run::cli$sigalrm".into(),
+                    attempt_outcomes: vec!["failed".into(), "passed".into()],
+                    retries: 1,
+                    final_outcome: "pass".into(),
+                    flaky_pass: true,
+                },
+                TestAttemptRecordV1 {
+                    node: "e2e.manifest_c".into(),
+                    test: "c-programs/sigqueue [ptrace/replay]".into(),
+                    attempt_outcomes: vec!["error".into(), "error".into()],
+                    retries: 1,
+                    final_outcome: "error".into(),
+                    flaky_pass: false,
+                },
+            ],
         );
-        assert_eq!(signal, "green-flaky");
-        assert_eq!(top, ["fixture/x (1 retries)"]);
+        let named = vec!["test.cli::hermit-run::cli$sigalrm (1 retries)".to_string()];
+        assert_eq!(
+            landing_signal(0, true, true, &attempts),
+            ("green-flaky", named.clone())
+        );
+        // The regression itself: a red run used to return no names, so
+        // its landing line said `flaky: none` under a FLAKY block.
+        assert_eq!(
+            landing_signal(1, true, false, &attempts),
+            ("red", named.clone())
+        );
+        // Partial records are never green, whatever else the run did,
+        // and an empty partial record is not a clean run. What was read
+        // still comes back by name for the caller to label partial.
+        let mut partial = attempts.clone();
+        partial.complete = false;
+        assert_eq!(landing_signal(0, true, true, &partial), ("red", named));
+        assert_eq!(
+            landing_signal(0, true, true, &TestAttemptRecordsV1::default()).0,
+            "red"
+        );
+        // No cap: eleven recovered tests are eleven names.
+        let many = TestAttemptRecordsV1::new(
+            true,
+            11,
+            (0..11)
+                .map(|i| TestAttemptRecordV1 {
+                    node: "test.cli".into(),
+                    test: format!("case{i:02}"),
+                    attempt_outcomes: vec!["failed".into(), "passed".into()],
+                    retries: 1,
+                    final_outcome: "pass".into(),
+                    flaky_pass: true,
+                })
+                .collect(),
+        );
+        assert_eq!(many.flaky_tests().len(), 11);
+        let value = serde_json::to_value(&attempts).unwrap();
+        assert_eq!(
+            serde_json::from_value::<TestAttemptRecordsV1>(value.clone()).unwrap(),
+            attempts
+        );
+        // The flag travels inside the records, so a reader can't take
+        // the count and leave the completeness behind.
+        let mut without_flag = value;
+        without_flag.as_object_mut().unwrap().remove("complete");
+        assert!(serde_json::from_value::<TestAttemptRecordsV1>(without_flag).is_err());
     }
 }

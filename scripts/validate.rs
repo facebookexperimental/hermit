@@ -16725,8 +16725,9 @@ mod case_selection_tests {
                     TestOutcome::Fail
                 },
                 inner_attempts: 1,
+                attempt_outcomes: vec![if passed { "passed" } else { "failed" }.into()],
             };
-        let vector = test_case_vector(&[
+        let observations = vec![
             observation("test.cli", 1, "hermit-run::cli$flaky", false),
             observation("test.cli", 2, "hermit-run::cli$flaky", true),
             observation("test.cli", 1, "hermit-run::cli$red", false),
@@ -16736,7 +16737,9 @@ mod case_selection_tests {
                 "compat/java [ptrace/verify]",
                 true,
             ),
-        ]);
+        ];
+        let summary = test_id_summary(observations.clone(), &[], &BTreeSet::new(), &[]);
+        let vector = test_case_vector(&observations, &summary.attempt_records);
         assert_eq!(
             vector,
             vec![
@@ -16745,18 +16748,21 @@ mod case_selection_tests {
                     outcome: "pass".into(),
                     duration_s: None,
                     skip_reason: None,
+                    attempt_outcomes: None,
                 },
                 TestCaseResultV1 {
                     id: "test.cli::hermit-run::cli$flaky".into(),
                     outcome: "pass".into(),
                     duration_s: None,
                     skip_reason: None,
+                    attempt_outcomes: Some(vec!["failed".into(), "passed".into()]),
                 },
                 TestCaseResultV1 {
                     id: "test.cli::hermit-run::cli$red".into(),
                     outcome: "fail".into(),
                     duration_s: None,
                     skip_reason: None,
+                    attempt_outcomes: None,
                 },
             ]
         );
@@ -16780,6 +16786,7 @@ mod case_selection_tests {
             node: node.into(),
             attempt: 1,
             id: id.into(),
+            attempt_outcomes: vec![outcome.attempt_word().into()],
             outcome,
             inner_attempts: 1,
         };
@@ -16791,7 +16798,7 @@ mod case_selection_tests {
             observation("test.unit", "autofs", TestOutcome::Skip(reason.into())),
             observation("test.unit", "green", TestOutcome::Pass),
         ];
-        let vector = test_case_vector(&observations);
+        let vector = test_case_vector(&observations, &Default::default());
         assert_eq!(
             vector
                 .iter()
@@ -16817,7 +16824,12 @@ mod case_selection_tests {
                 .filter(|c| c.outcome != "skip")
                 .all(|c| c.skip_reason.is_none())
         );
-        let summary = test_id_summary(observations, &[], &BTreeSet::from(["test.cli".to_string()]));
+        let summary = test_id_summary(
+            observations,
+            &[],
+            &BTreeSet::from(["test.cli".to_string()]),
+            &[],
+        );
         assert_eq!(summary.failed.len(), 1);
         assert_eq!(summary.failed[0].id, "red");
         assert_eq!(summary.skipped.len(), 2);
@@ -16829,20 +16841,21 @@ mod case_selection_tests {
             ],
             &[],
             &BTreeSet::new(),
+            &[],
         );
         assert_eq!(stray.other_failed.len(), 2);
         let mut first = observation("e2e.x", "cell", TestOutcome::Error);
         first.attempt = 1;
         let mut second = observation("e2e.x", "cell", TestOutcome::Pass);
         second.attempt = 2;
-        let recovered = test_id_summary(vec![first, second], &[], &BTreeSet::new());
+        let recovered = test_id_summary(vec![first, second], &[], &BTreeSet::new(), &[]);
         assert_eq!(recovered.recovered.len(), 1);
         let mut skip_first = observation("test.unit", "autofs", TestOutcome::Skip(reason.into()));
         skip_first.attempt = 1;
         let mut skip_second = observation("test.unit", "autofs", TestOutcome::Pass);
         skip_second.attempt = 2;
         assert!(
-            test_id_summary(vec![skip_first, skip_second], &[], &BTreeSet::new())
+            test_id_summary(vec![skip_first, skip_second], &[], &BTreeSet::new(), &[])
                 .recovered
                 .is_empty()
         );
@@ -26736,7 +26749,8 @@ fn scheduler_accounting_bracket() -> Result<String, String> {
             let inner_nodes = BTreeSet::from([inner_retry.tag.clone()]);
             let (inner_observations, inner_errors) =
                 nextest_test_observations(std::slice::from_ref(&inner_retry), &inner_nodes);
-            let inner_summary = test_id_summary(inner_observations, &[], &BTreeSet::new());
+            let inner_summary =
+                test_id_summary(inner_observations, &[], &BTreeSet::new(), &inner_errors);
             if !inner_errors.is_empty()
                 || inner_summary.recovered.len() != 1
                 || inner_summary.recovered[0].inner_retry_occurrences != 1
@@ -26755,6 +26769,7 @@ fn scheduler_accounting_bracket() -> Result<String, String> {
                 Vec::new(),
                 &[],
                 &BTreeSet::from(["fixture.died_before_results".to_string()]),
+                &["fixture.died_before_results produced no individual result".to_string()],
             );
             if pre_result_death.failed_nodes_without_test_ids != ["fixture.died_before_results"]
                 || !pre_result_death.failed.is_empty()
@@ -26773,8 +26788,9 @@ fn scheduler_accounting_bracket() -> Result<String, String> {
 {\"attempt\":2,\"test\":\"applications/example\",\"category\":\"applications\",\"lane\":\"portable\",\"mode\":\"verify\",\"backend\":\"ptrace\",\"outcome\":\"PASS\"}\n",
         )
         .map_err(|e| format!("end-of-run summary: cannot write E2E fixture: {e}"))?;
-            let e2e = e2e_test_observations(&e2e_root)?;
-            if e2e.len() != 2
+            let (e2e, e2e_errors) = e2e_test_observations(&e2e_root);
+            if !e2e_errors.is_empty()
+                || e2e.len() != 2
                 || e2e[0].node != "e2e.manifest_applications"
                 || e2e[0].id != "applications/example [ptrace/verify]"
                 || e2e[0].outcome != TestOutcome::Fail
@@ -26785,7 +26801,7 @@ fn scheduler_accounting_bracket() -> Result<String, String> {
                 node, and verdict: {e2e:?}"
                 ));
             }
-            let e2e_retry_summary = test_id_summary(e2e, &[], &BTreeSet::new());
+            let e2e_retry_summary = test_id_summary(e2e, &[], &BTreeSet::new(), &e2e_errors);
             if e2e_retry_summary.recovered.len() != 1
                 || e2e_retry_summary.recovered[0].id != "applications/example [ptrace/verify]"
                 || !e2e_retry_summary.recovered[0].retry_classes.is_empty()
@@ -26813,7 +26829,12 @@ fn scheduler_accounting_bracket() -> Result<String, String> {
                 ));
             }
             let failed_nodes = BTreeSet::from(["fixture.environmental".to_string()]);
-            let split = test_id_summary(observations, &nextest_attempts, &failed_nodes);
+            let split = test_id_summary(
+                observations,
+                &nextest_attempts,
+                &failed_nodes,
+                &typed_errors,
+            );
             if split.recovered.len() != 1
                 || split.recovered[0].id != "hermit::fixture$recovered_on_retry"
                 || split.recovered[0].retry_classes != [RetryClass::BpfjailerBanner]
@@ -26844,6 +26865,7 @@ fn scheduler_accounting_bracket() -> Result<String, String> {
                             id: shared_id.into(),
                             outcome: TestOutcome::Fail,
                             inner_attempts: 1,
+                            attempt_outcomes: vec!["failed".into()],
                         },
                         TestAttemptObservation {
                             node: passing_node.into(),
@@ -26851,10 +26873,12 @@ fn scheduler_accounting_bracket() -> Result<String, String> {
                             id: shared_id.into(),
                             outcome: TestOutcome::Pass,
                             inner_attempts: 1,
+                            attempt_outcomes: vec!["passed".into()],
                         },
                     ],
                     &[],
                     &BTreeSet::from([failing_node.to_string()]),
+                    &[],
                 );
                 if peer_summary.failed.len() != 1
                     || peer_summary.failed[0].node != failing_node
@@ -31827,6 +31851,11 @@ struct LedgerPublication<'a> {
     coverage: serde_json::Value,
     cell_results: Option<&'a validate_cell_results::RetainedCellResults>,
     cumulative_evidence: Option<&'a validate_evidence::RetainedEvidence>,
+    /// The run's attempt records, with the reasons any part of them is
+    /// unknown carried in the summary itself, built once before this
+    /// write. `None` is a caller that ran no graph, as the stop fixture
+    /// doesn't.
+    test_attempts: Option<&'a TestIdSummary>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -31865,6 +31894,7 @@ fn write_ledger(
             coverage,
             cell_results,
             cumulative_evidence,
+            test_attempts: None,
         },
         None,
     )
@@ -31901,6 +31931,102 @@ mod canonical_retained_history_root_tests {
     }
 }
 
+/// The landing-signal line, from the same records the row carries, so
+/// it can't say `flaky: none` on a run whose summary lists recovered
+/// tests or print a count the summary doesn't.
+///
+/// Records that couldn't all be read make the retries unknown here,
+/// the way the final summary already says UNKNOWN. The count and the
+/// names that were read stay on the line, marked partial, because
+/// dropping them would hide a retry the run did record; presenting
+/// them as the total hid one the run couldn't read.
+fn landing_signal_line(
+    signal: &str,
+    records: &hermit_manifest_plan::ledger::TestAttemptRecordsV1,
+    flaky: &[String],
+) -> String {
+    if !records.complete {
+        return format!(
+            "validate: landing signal: {signal} (retries unknown, partial: {} retries read; \
+             flaky unknown, partial: {})",
+            records.retry_occurrences,
+            if flaky.is_empty() {
+                "none read".to_string()
+            } else {
+                flaky.join(", ")
+            }
+        );
+    }
+    format!(
+        "validate: landing signal: {signal} ({} retries; flaky: {})",
+        records.retry_occurrences,
+        if flaky.is_empty() {
+            "none".to_string()
+        } else {
+            flaky.join(", ")
+        }
+    )
+}
+
+/// The attempt records, the signal they decide and the line that
+/// announces it, stamped onto the row together.
+///
+/// One attempt record decides the signal, the names and the count. The
+/// old code added the e2e census rollup to every outcome's test
+/// results, which counted each retried e2e cell twice — five retries
+/// on run 117 against four occurrences in its own summary — and a red
+/// signal returned no flaky names at all. Fail closed stays: no
+/// census (`census_ok` false), or individual results that couldn't be
+/// read, means no green claim. It no longer erases what the run did
+/// record, so the names and the error text reach the row either way,
+/// and the records themselves carry `complete: false` so the partial
+/// count can't be read as a total. The row's own `flaky_tests` is
+/// null on partial records, though: that field can't mark a list
+/// partial, so an empty or short list there would say "none" or name
+/// a floor as the whole set, which is what misled the validate page.
+/// The names that were read stay in the records and on the line. A
+/// missing census alone doesn't make the retries unknown, because
+/// every individual result was still read; it only takes the green
+/// claim away, and the list stays. A caller with no records at all
+/// gets the red signal, a null `flaky_tests` and no line.
+fn add_test_attempt_records(
+    record: &mut serde_json::Value,
+    test_attempts: Option<&TestIdSummary>,
+    census_ok: bool,
+    failures: usize,
+    validation_complete: bool,
+    run_succeeded: bool,
+) -> Option<String> {
+    let Some(summary) = test_attempts else {
+        record["landing_signal"] = serde_json::json!("red");
+        record["flaky_tests"] = serde_json::Value::Null;
+        return None;
+    };
+    let records = &summary.attempt_records;
+    record["test_attempt_records_v1"] =
+        serde_json::to_value(records).expect("typed attempt records");
+    if !summary.individual_result_errors.is_empty() {
+        record["test_attempt_records_errors"] = serde_json::json!(summary.individual_result_errors);
+    }
+    // Partial records are already red here, from their own flag.
+    let (signal, flaky) = hermit_manifest_plan::ledger::landing_signal(
+        failures,
+        validation_complete,
+        run_succeeded,
+        records,
+    );
+    let signal = if census_ok { signal } else { "red" };
+    record["landing_signal"] = serde_json::json!(signal);
+    // Keyed to the records' own flag, not the signal or the census: a
+    // red run that read everything still names its flakes here.
+    record["flaky_tests"] = if records.complete {
+        serde_json::json!(&flaky)
+    } else {
+        serde_json::Value::Null
+    };
+    Some(landing_signal_line(signal, records, &flaky))
+}
+
 fn write_ledger_with_snapshot(
     publication: LedgerPublication<'_>,
     raw_inputs: Option<(
@@ -31923,6 +32049,7 @@ fn write_ledger_with_snapshot(
         coverage,
         cell_results,
         cumulative_evidence,
+        test_attempts,
     } = publication;
     let repo = match &ctx.repo {
         Ok(repo) => *repo,
@@ -32269,54 +32396,29 @@ fn write_ledger_with_snapshot(
         &mut record,
         census_not_compared_reason(&ctx.selection_mode, |name| std::env::var_os(name)),
     );
-    // Fail closed: no census, no green claim — an explicit red signal.
-    if !matches!(&retries, Some(Ok(_))) {
-        record["landing_signal"] = serde_json::json!("red");
-        record["flaky_tests"] = serde_json::json!(Vec::<String>::new());
+    // A census that didn't come back good can't support a green claim,
+    // whatever the attempt records say.
+    let census_ok = matches!(&retries, Some(Ok(_)));
+    if let Some(line) = add_test_attempt_records(
+        &mut record,
+        test_attempts,
+        census_ok,
+        failures,
+        validation_complete,
+        result == "pass",
+    ) {
+        eprintln!("{line}");
     }
     if let Some(Ok(framework)) = &retries {
         let rollup = hermit_manifest_plan::ledger::RetryRollupV1::from_framework_retries(framework);
-        // Nextest/test-runner retries live on the outcomes' test results,
-        // not in the manifest-cell census; count them before claiming clean.
-        let mut extra_retries = 0u64;
-        let mut extra_flaky = Vec::new();
-        for outcome in outcomes {
-            let Some(results) = &outcome.test_results else {
-                continue;
-            };
-            for test in results.iter() {
-                let retries = test.attempts.saturating_sub(1);
-                extra_retries += retries;
-                if retries > 0 && test.passed {
-                    extra_flaky.push(format!("{} ({} retries)", test.id, retries));
-                }
-            }
-        }
-        let (signal, top_flaky) = hermit_manifest_plan::ledger::landing_signal(
-            failures,
-            validation_complete,
-            result == "pass",
-            &rollup,
-            extra_retries,
-            extra_flaky,
-        );
-        record["landing_signal"] = serde_json::json!(signal);
-        record["flaky_tests"] = serde_json::json!(top_flaky);
-        // Diagnosis beside the signal (owner follow-up, 2026-10-31): retries
-        // by failed-attempt class and the infra-recovered count, so the
-        // infra classifier's trustworthiness can be judged before any
-        // clean-green rule keys on it. The signal above is unchanged.
+        // Diagnosis beside the signal (owner follow-up, 2026-10-31): e2e
+        // retries by failed-attempt class and the infra-recovered count,
+        // so the infra classifier's trustworthiness can be judged before
+        // any clean-green rule keys on it. These two cover manifest cells
+        // alone, as they always have; the attempt records above are the
+        // run-wide count.
         record["retries_by_class"] = serde_json::json!(rollup.retries_by_class);
         record["infra_recovered"] = serde_json::json!(rollup.infra_recovered);
-        eprintln!(
-            "validate: landing signal: {signal} ({} retries; flaky: {})",
-            rollup.total_retries + extra_retries,
-            if top_flaky.is_empty() {
-                "none".to_string()
-            } else {
-                top_flaky.join(", ")
-            }
-        );
     }
     add_framework_retries(&mut record, retries);
     eprintln!(
@@ -32959,6 +33061,28 @@ impl TestOutcome {
     fn is_retryable_failure(&self) -> bool {
         matches!(self, Self::Fail | Self::Error | Self::Diagnostic)
     }
+
+    /// The case vector's word for this terminal outcome, and its skip reason.
+    fn case_outcome(&self) -> (&'static str, Option<String>) {
+        match self {
+            Self::Pass => ("pass", None),
+            Self::Fail => ("fail", None),
+            Self::Diagnostic => ("diagnostic", None),
+            Self::Error => ("error", None),
+            Self::Skip(reason) => ("skip", Some(reason.clone())),
+        }
+    }
+
+    /// One attempt's word where the producer recorded no classified
+    /// attempt of its own, as an e2e row doesn't.
+    fn attempt_word(&self) -> &'static str {
+        match self {
+            Self::Pass => "passed",
+            Self::Fail | Self::Diagnostic => "failed",
+            Self::Error => "error",
+            Self::Skip(_) => "skipped",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -32976,6 +33100,10 @@ struct TestAttemptObservation {
     outcome: TestOutcome,
     /// Attempts made inside the test runner before this terminal result.
     inner_attempts: usize,
+    /// Each of those attempts' own outcome, in order. The count above
+    /// once travelled alone, which is why no durable record could say
+    /// what a retry had recovered from.
+    attempt_outcomes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -32987,6 +33115,14 @@ struct TestIdSummary {
     other_failed: Vec<TestIdRetry>,
     failed_nodes_without_test_ids: Vec<String>,
     retry_occurrences: usize,
+    /// Why any individual result couldn't be read, by node or cell.
+    /// The summary carries these rather than leaving them beside it,
+    /// so the records' `complete` flag, the error text on the row and
+    /// the landing-signal line can't be built from different answers.
+    individual_result_errors: Vec<String>,
+    /// Every retried test, built here so the history row, the typed
+    /// cases and the landing-signal line can't recount one another.
+    attempt_records: hermit_manifest_plan::ledger::TestAttemptRecordsV1,
 }
 
 /// Render the complete id list. Failure output is complete by contract, and a
@@ -33063,6 +33199,17 @@ fn inner_retry_occurrences_for_test(
 /// A completed nextest step with no structured result is an error, not an empty
 /// test population. Human output remains presentation and cannot manufacture a
 /// functional test result.
+///
+/// A nextest attempt that never produced a completed execution is an
+/// error too. Skipping it silently was the same hole one step earlier:
+/// a node killed before it reports, aborted beside a peer, or lost to
+/// a spawn or supervisor failure contributed no observations and no
+/// error, so the records could still call themselves complete. Only
+/// non-intentional planned nodes reach `attempts` without an outcome,
+/// and dependency-skipped nodes aren't there at all, so nothing that
+/// legitimately didn't run is named here. Typed rows an uncompleted
+/// attempt may carry aren't read, because a partial population from a
+/// node that didn't finish isn't its terminal result.
 fn nextest_test_observations(
     attempts: &[NodeAttempt],
     nextest_nodes: &BTreeSet<String>,
@@ -33070,10 +33217,21 @@ fn nextest_test_observations(
     let mut observations = Vec::new();
     let mut errors = Vec::new();
     for attempt in attempts {
-        if !nextest_nodes.contains(&attempt.tag)
-            || !attempt.reported
-            || attempt.execution != AttemptExecution::Completed
-        {
+        if !nextest_nodes.contains(&attempt.tag) {
+            continue;
+        }
+        if !attempt.reported || attempt.execution != AttemptExecution::Completed {
+            let detail = if !attempt.reported {
+                "no completion payload was reported for this node"
+            } else if attempt.aborted {
+                "the scheduler aborted this attempt before it completed"
+            } else {
+                "the scheduler reported no completed execution for this attempt"
+            };
+            errors.push(format!(
+                "individual nextest results are UNKNOWN for node {} attempt {}: {detail}",
+                attempt.tag, attempt.attempt
+            ));
             continue;
         }
         let Some(results) = &attempt.test_results else {
@@ -33097,8 +33255,7 @@ fn nextest_test_observations(
                 id,
                 passed,
                 attempts: inner_attempts,
-                // This terminal summary does not consume schema-3 attempt causes.
-                attempt_results: _,
+                attempt_results,
                 diagnostic,
                 skip_reason,
             } = result;
@@ -33109,35 +33266,154 @@ fn nextest_test_observations(
                 ));
                 continue;
             };
+            // dagrun's own classification, in its order: a skip or a
+            // declared diagnostic is never a blocking failure.
+            let outcome = if *passed {
+                TestOutcome::Pass
+            } else if let Some(reason) = skip_reason {
+                TestOutcome::Skip(reason.clone())
+            } else if diagnostic.is_some() {
+                TestOutcome::Diagnostic
+            } else {
+                TestOutcome::Fail
+            };
+            // The runner's classified attempts, kept as it wrote them.
+            // A retained schema-2 row has only a count, so its earlier
+            // attempts stay `unknown` rather than becoming failures
+            // nobody recorded; the terminal one is the result itself.
+            let attempt_outcomes = match attempt_results {
+                Some(results) if results.len() == inner_attempts => results
+                    .iter()
+                    .map(|result| result.outcome.value().to_string())
+                    .collect(),
+                _ if inner_attempts == 0 => Vec::new(),
+                _ => {
+                    let mut outcomes =
+                        vec!["unknown".to_string(); inner_attempts.saturating_sub(1)];
+                    outcomes.push(outcome.attempt_word().to_string());
+                    outcomes
+                }
+            };
             observations.push(TestAttemptObservation {
                 node: attempt.tag.clone(),
                 attempt: attempt.attempt,
                 id: id.clone(),
-                // dagrun's own classification, in its order: a skip or a
-                // declared diagnostic is never a blocking failure.
-                outcome: if *passed {
-                    TestOutcome::Pass
-                } else if let Some(reason) = skip_reason {
-                    TestOutcome::Skip(reason.clone())
-                } else if diagnostic.is_some() {
-                    TestOutcome::Diagnostic
-                } else {
-                    TestOutcome::Fail
-                },
+                outcome,
                 inner_attempts,
+                attempt_outcomes,
             });
         }
     }
     (observations, errors)
 }
 
-fn e2e_test_observations(root: &Path) -> Result<Vec<TestAttemptObservation>, String> {
+fn e2e_test_observations(root: &Path) -> (Vec<TestAttemptObservation>, Vec<String>) {
     e2e_test_observations_snapshot(&validate_cell_results::CapturedResults::capture(root))
 }
 
+/// The e2e observations, with every cell whose recorded history the
+/// producer's own selector refuses named as unknown instead.
+///
+/// `outcome_after_retries` is that selector, so this doesn't restate
+/// its rules: attempts run from 1 without a gap, and nothing follows a
+/// terminal outcome. The framework census applies it only to cells
+/// with more than one row, which is why a cell left with only a passing
+/// attempt 2 used to read here as a clean first-time pass. Every cell
+/// is judged, singletons included. A refused cell contributes no
+/// observation, because its terminal row can't say what it recovered
+/// from, while the cells that were read stay for the partial records.
+/// A snapshot that won't parse still loses the whole e2e population,
+/// as it did before, and says so in the one error it returns.
 fn e2e_test_observations_snapshot(
     snapshot: &validate_cell_results::CapturedResults,
-) -> Result<Vec<TestAttemptObservation>, String> {
+) -> (Vec<TestAttemptObservation>, Vec<String>) {
+    let observations = match e2e_test_observations_parsed(snapshot) {
+        Ok(observations) => observations,
+        Err(error) => {
+            return (
+                Vec::new(),
+                vec![format!(
+                    "individual E2E test ids could not be read from the per-cell results: \
+                     {error}; failed DAG nodes are listed separately below rather than \
+                     mislabeled as test ids"
+                )],
+            );
+        }
+    };
+    let mut by_cell: BTreeMap<(String, String), Vec<(TestAttemptObservation, serde_json::Value)>> =
+        BTreeMap::new();
+    for (observation, row) in observations {
+        by_cell
+            .entry((observation.node.clone(), observation.id.clone()))
+            .or_default()
+            .push((observation, row));
+    }
+    let mut observations = Vec::new();
+    let mut errors = Vec::new();
+    for ((node, id), mut history) in by_cell {
+        history.sort_by_key(|(observation, _)| observation.attempt);
+        let history_is_sound = hermit_manifest_plan::runner::outcome_after_retries(
+            history.iter().map(|(observation, _)| {
+                (
+                    u64::try_from(observation.attempt).unwrap_or(u64::MAX),
+                    match &observation.outcome {
+                        TestOutcome::Pass => "PASS",
+                        TestOutcome::Fail => "FAIL",
+                        TestOutcome::Error => "ERROR",
+                        TestOutcome::Skip(_) => "HOST-INAPPLICABLE",
+                        // The parser never builds this for an e2e row;
+                        // the selector refuses the word if it ever does.
+                        TestOutcome::Diagnostic => "DIAGNOSTIC",
+                    },
+                )
+            }),
+        );
+        // The selector's companion rule, once the history is sound:
+        // past the generic bound, only skid-only evidence admits it,
+        // exactly as the census requires. The selected verdict then
+        // decides the terminal observation, so a cell that failed
+        // before it errored stays a failure here just as it does in
+        // the framework-retries block, while its attempt outcomes
+        // keep each row's own word.
+        let history_is_sound = history_is_sound.and_then(|selected| {
+            let rows: Vec<(u64, &serde_json::Value)> = history
+                .iter()
+                .map(|(observation, row)| {
+                    (u64::try_from(observation.attempt).unwrap_or(u64::MAX), row)
+                })
+                .collect();
+            validate_cell_results::require_skid_qualified_history(&rows).map(|()| selected)
+        });
+        match history_is_sound {
+            Ok(selected) => {
+                let mut history: Vec<TestAttemptObservation> = history
+                    .into_iter()
+                    .map(|(observation, _)| observation)
+                    .collect();
+                if let Some(last) = history.last_mut() {
+                    last.outcome = match selected {
+                        "PASS" => TestOutcome::Pass,
+                        "FAIL" => TestOutcome::Fail,
+                        "ERROR" => TestOutcome::Error,
+                        _ => last.outcome.clone(),
+                    };
+                }
+                observations.append(&mut history);
+            }
+            Err(error) => errors.push(format!(
+                "individual E2E results are UNKNOWN for cell {node}::{id}: {error}"
+            )),
+        }
+    }
+    observations.sort_by(|left, right| {
+        (&left.id, left.attempt, &left.node).cmp(&(&right.id, right.attempt, &right.node))
+    });
+    (observations, errors)
+}
+
+fn e2e_test_observations_parsed(
+    snapshot: &validate_cell_results::CapturedResults,
+) -> Result<Vec<(TestAttemptObservation, serde_json::Value)>, String> {
     let mut seen = BTreeSet::new();
     let mut observations = Vec::new();
     for (file, line_number, row) in snapshot.rows(false)? {
@@ -33191,34 +33467,43 @@ fn e2e_test_observations_snapshot(
             }
         };
         let category = category.replace('-', "_");
-        observations.push(TestAttemptObservation {
-            node: format!("{group}.manifest_{category}"),
-            attempt,
-            id,
-            outcome: match outcome {
-                "PASS" => TestOutcome::Pass,
-                "FAIL" => TestOutcome::Fail,
-                "ERROR" => TestOutcome::Error,
-                "HOST-INAPPLICABLE" => TestOutcome::Skip(
-                    row.get("reason")
-                        .and_then(serde_json::Value::as_str)
-                        .filter(|reason| !reason.trim().is_empty())
-                        .unwrap_or("host-inapplicable cell with no recorded reason")
-                        .to_string(),
-                ),
-                other => {
-                    return Err(format!(
-                        "{}:{} has unrecognized outcome {other}",
-                        file.display(),
-                        line_number
-                    ));
-                }
+        let outcome = match outcome {
+            "PASS" => TestOutcome::Pass,
+            "FAIL" => TestOutcome::Fail,
+            "ERROR" => TestOutcome::Error,
+            "HOST-INAPPLICABLE" => TestOutcome::Skip(
+                row.get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|reason| !reason.trim().is_empty())
+                    .unwrap_or("host-inapplicable cell with no recorded reason")
+                    .to_string(),
+            ),
+            other => {
+                return Err(format!(
+                    "{}:{} has unrecognized outcome {other}",
+                    file.display(),
+                    line_number
+                ));
+            }
+        };
+        observations.push((
+            TestAttemptObservation {
+                node: format!("{group}.manifest_{category}"),
+                attempt,
+                id,
+                attempt_outcomes: vec![outcome.attempt_word().to_string()],
+                outcome,
+                inner_attempts: 1,
             },
-            inner_attempts: 1,
-        });
+            row,
+        ));
     }
     observations.sort_by(|left, right| {
-        (&left.id, left.attempt, &left.node).cmp(&(&right.id, right.attempt, &right.node))
+        (&left.0.id, left.0.attempt, &left.0.node).cmp(&(
+            &right.0.id,
+            right.0.attempt,
+            &right.0.node,
+        ))
     });
     Ok(observations)
 }
@@ -33227,10 +33512,24 @@ fn e2e_test_observations_snapshot(
 /// (node, case), terminal attempt only. IDs are `node::case` — exactly the
 /// IDs `--tests` accepts — so `--rerun-failed-from` can rerun precisely the
 /// failed cases. A case whose terminal observation passed after a retry is
-/// `pass` (the retry itself stays in the retry rollup, not erased here).
+/// `pass`, and its attempt outcomes ride on the case from the same records
+/// the history row carries, so it never reads as a plain pass.
 /// Producers that surface no per-case duration through this path record
 /// `duration_s: None` rather than inventing one.
-fn test_case_vector(observations: &[TestAttemptObservation]) -> Vec<TestCaseResultV1> {
+fn test_case_vector(
+    observations: &[TestAttemptObservation],
+    records: &hermit_manifest_plan::ledger::TestAttemptRecordsV1,
+) -> Vec<TestCaseResultV1> {
+    let retried: BTreeMap<(&str, &str), &Vec<String>> = records
+        .records
+        .iter()
+        .map(|record| {
+            (
+                (record.node.as_str(), record.test.as_str()),
+                &record.attempt_outcomes,
+            )
+        })
+        .collect();
     let mut terminal: BTreeMap<(&str, &str), &TestAttemptObservation> = BTreeMap::new();
     for observation in observations {
         let key = (observation.node.as_str(), observation.id.as_str());
@@ -33244,18 +33543,13 @@ fn test_case_vector(observations: &[TestAttemptObservation]) -> Vec<TestCaseResu
     terminal
         .into_iter()
         .map(|((node, id), observation)| {
-            let (outcome, skip_reason) = match &observation.outcome {
-                TestOutcome::Pass => ("pass", None),
-                TestOutcome::Fail => ("fail", None),
-                TestOutcome::Diagnostic => ("diagnostic", None),
-                TestOutcome::Error => ("error", None),
-                TestOutcome::Skip(reason) => ("skip", Some(reason.clone())),
-            };
+            let (outcome, skip_reason) = observation.outcome.case_outcome();
             TestCaseResultV1 {
                 id: format!("{node}::{id}"),
                 outcome: outcome.to_string(),
                 duration_s: None,
                 skip_reason,
+                attempt_outcomes: retried.get(&(node, id)).map(|outcomes| (*outcomes).clone()),
             }
         })
         .collect()
@@ -33265,6 +33559,7 @@ fn test_id_summary(
     mut observations: Vec<TestAttemptObservation>,
     attempts: &[NodeAttempt],
     failed_nodes: &BTreeSet<String>,
+    individual_result_errors: &[String],
 ) -> TestIdSummary {
     observations.sort_by(|left, right| {
         (&left.node, &left.id, left.attempt).cmp(&(&right.node, &right.id, right.attempt))
@@ -33289,6 +33584,8 @@ fn test_id_summary(
     let mut failed_nodes_with_test_ids = BTreeSet::new();
     let mut unclassified_outer_retry_occurrences = 0;
     let mut test_runner_retry_occurrences = 0;
+    let mut attempt_records = Vec::new();
+    let mut individual_result_errors = individual_result_errors.to_vec();
     for ((node, id), observations) in by_node_and_id {
         let Some(last) = observations.last() else {
             continue;
@@ -33303,6 +33600,67 @@ fn test_id_summary(
         let retry_classes = retry_classes_for_test(&observations, attempts);
         let was_retried =
             !retry_classes.is_empty() || inner_retry_occurrences > 0 || unclassified > 0;
+        if was_retried {
+            // The summary's own retry definition decides the record, so
+            // a skip that later passed doesn't become a flake here while
+            // the FLAKY block says it isn't one.
+            let retries = retry_classes.len() + inner_retry_occurrences + unclassified;
+            // A granted retry can leave no result for this test: the
+            // later attempt never reports, reports without the test, or
+            // never runs at all. Each grant whose next attempt has no
+            // observation therefore contributes `no_result` where it
+            // belongs in the history, counted from the grants rather
+            // than inferred from the list's length -- a whole-lane
+            // rerun puts passes and skips in the list that no retry
+            // explains, and a gap can otherwise read as a clean
+            // recovery. A short list isn't just a silent retry, either:
+            // the typed writer refuses a case with under two attempts,
+            // so one such test used to lose the whole run's records.
+            let mut attempt_outcomes = Vec::new();
+            let mut missing_grants = 0usize;
+            for observation in &observations {
+                if observation.attempt_outcomes.is_empty() {
+                    attempt_outcomes.extend(
+                        std::iter::repeat_n(
+                            "unknown".to_string(),
+                            observation.inner_attempts.saturating_sub(1),
+                        )
+                        .chain([observation.outcome.attempt_word().to_string()]),
+                    );
+                } else {
+                    attempt_outcomes.extend(observation.attempt_outcomes.iter().cloned());
+                }
+                let granted = observation.outcome.is_retryable_failure()
+                    && attempts.iter().any(|attempt| {
+                        attempt.tag == observation.node
+                            && attempt.attempt == observation.attempt
+                            && attempt.retry_class.is_some()
+                    });
+                if granted
+                    && !observations
+                        .iter()
+                        .any(|later| later.attempt == observation.attempt + 1)
+                {
+                    missing_grants += 1;
+                    attempt_outcomes.push("no_result".to_string());
+                }
+            }
+            if missing_grants > 0 {
+                individual_result_errors.push(format!(
+                    "individual results are UNKNOWN for {node}::{id}: \
+                     {missing_grants} granted retr{} left no result for this test",
+                    if missing_grants == 1 { "y" } else { "ies" },
+                ));
+            }
+            attempt_records.push(hermit_manifest_plan::ledger::TestAttemptRecordV1 {
+                node: node.clone(),
+                test: id.clone(),
+                attempt_outcomes,
+                retries: u64::try_from(retries).unwrap_or(u64::MAX),
+                final_outcome: last.outcome.case_outcome().0.to_string(),
+                flaky_pass: last.outcome == TestOutcome::Pass,
+            });
+        }
         let item = TestIdRetry {
             node,
             id,
@@ -33328,6 +33686,12 @@ fn test_id_summary(
             TestOutcome::Fail | TestOutcome::Error => other_failed.push(item),
         }
     }
+    let retry_occurrences = attempts
+        .iter()
+        .filter(|attempt| attempt.retry_class.is_some())
+        .count()
+        + unclassified_outer_retry_occurrences
+        + test_runner_retry_occurrences;
     TestIdSummary {
         recovered,
         failed,
@@ -33338,12 +33702,13 @@ fn test_id_summary(
             .difference(&failed_nodes_with_test_ids)
             .cloned()
             .collect(),
-        retry_occurrences: attempts
-            .iter()
-            .filter(|attempt| attempt.retry_class.is_some())
-            .count()
-            + unclassified_outer_retry_occurrences
-            + test_runner_retry_occurrences,
+        retry_occurrences,
+        attempt_records: hermit_manifest_plan::ledger::TestAttemptRecordsV1::new(
+            individual_result_errors.is_empty(),
+            u64::try_from(retry_occurrences).unwrap_or(u64::MAX),
+            attempt_records,
+        ),
+        individual_result_errors,
     }
 }
 
@@ -36717,6 +37082,35 @@ fn run(
              dirtiness is diagnostic and no pathname was exempted."
         );
     }
+    // The individual results, read once and before the ledger write:
+    // the history row, the typed service cases, the landing-signal line
+    // and the final summary all come from this one summary, so a retry
+    // can't appear in the log and vanish from the records (dh-q0re00).
+    // The snapshot's bytes don't change after capture, and reading them
+    // here also keeps the results ahead of the disposable build root's
+    // removal, where a caller may deliberately place E2E_RESULT_ROOT.
+    let failed_finally = classification.product_failure_nodes.clone();
+    let nextest_nodes = plan
+        .cfg
+        .steps
+        .iter()
+        .chain(plan.second.iter().flat_map(|config| config.steps.iter()))
+        .filter(|step| step.cmd.contains("run-nextest-counted.sh"))
+        .map(Step::tag)
+        .collect::<BTreeSet<_>>();
+    let (mut test_observations, mut test_summary_errors) =
+        nextest_test_observations(&attempts, &nextest_nodes);
+    let (mut e2e_observations, e2e_errors) = e2e_test_observations_snapshot(&raw_snapshot);
+    test_observations.append(&mut e2e_observations);
+    test_summary_errors.extend(e2e_errors);
+    let test_summary = test_id_summary(
+        test_observations.clone(),
+        &attempts,
+        &failed_finally,
+        &test_summary_errors,
+    );
+    let test_cases = test_case_vector(&test_observations, &test_summary.attempt_records);
+
     let ctx = LedgerCtx {
         run_id: Some(run_id),
         repo: row_repository.clone(),
@@ -36839,6 +37233,7 @@ fn run(
                     coverage: coverage.clone(),
                     cell_results: None,
                     cumulative_evidence: None,
+                    test_attempts: Some(&test_summary),
                 },
                 Some((&raw_snapshot, &mut raw_census)),
             )
@@ -37257,6 +37652,7 @@ fn run(
                 coverage,
                 cell_results: retained_cell_results,
                 cumulative_evidence: retained_evidence.as_ref(),
+                test_attempts: Some(&test_summary),
             },
             Some((&raw_snapshot, &mut raw_census)),
         )
@@ -37335,30 +37731,6 @@ fn run(
     );
 
     after_graph.mark("the scorecard write-back");
-    // Read the individual results before removing the disposable build root: a
-    // caller may deliberately place E2E_RESULT_ROOT there. The scheduler is
-    // finished, and `read_log_since_settled` flushes the live tee before reading.
-    let failed_finally = classification.product_failure_nodes.clone();
-    let nextest_nodes = plan
-        .cfg
-        .steps
-        .iter()
-        .chain(plan.second.iter().flat_map(|config| config.steps.iter()))
-        .filter(|step| step.cmd.contains("run-nextest-counted.sh"))
-        .map(Step::tag)
-        .collect::<BTreeSet<_>>();
-    let (mut test_observations, mut test_summary_errors) =
-        nextest_test_observations(&attempts, &nextest_nodes);
-    match e2e_test_observations_snapshot(&raw_snapshot) {
-        Ok(mut observations) => test_observations.append(&mut observations),
-        Err(error) => test_summary_errors.push(format!(
-            "individual E2E test ids could not be read from the per-cell results: {error}; \
-             failed DAG nodes are listed separately below rather than mislabeled as test ids"
-        )),
-    }
-    let test_cases = test_case_vector(&test_observations);
-    let test_summary = test_id_summary(test_observations, &attempts, &failed_finally);
-
     drop(run_record);
     let _ = std::fs::remove_dir_all(&tmp);
 
@@ -37515,8 +37887,8 @@ fn run(
                 .into(),
         },
     );
-    let individual_test_results_complete = test_summary_errors.is_empty();
-    detail.extend(test_summary_errors);
+    let individual_test_results_complete = test_summary.attempt_records.complete;
+    detail.extend(test_summary.individual_result_errors);
     if args.allow_local_off_the_record_run {
         detail.push(
             "this was local iterative testing off the record: no ledger row or receipt was \
@@ -40741,12 +41113,45 @@ mod typed_termination_tests {
         assert_eq!(observations[0].outcome, TestOutcome::Pass);
         assert_eq!(observations[0].inner_attempts, 2);
 
+        // A node outside this population stays outside it, whatever
+        // happened to it.
         let mut foreign = refused;
         foreign.tag = "test.unrelated-nextest".into();
         let (observations, errors) =
-            nextest_test_observations(&[unreported_attempt(tag, 5), foreign], &nodes);
+            nextest_test_observations(std::slice::from_ref(&foreign), &nodes);
         assert!(observations.is_empty());
         assert!(errors.is_empty());
+
+        // A nextest node killed before it reports used to leave no
+        // error here, so the records could still call themselves
+        // complete. The aborted and spawn-failure shapes are the same
+        // hole: reported, but with no completed execution behind them.
+        // The aborted attempt even carries typed rows, and they aren't
+        // read, because a partial population isn't a terminal result.
+        outcome.aborted = true;
+        let aborted = reported_attempt(&outcome, 6);
+        outcome.aborted = false;
+        outcome.returncode = None;
+        let uncompleted = reported_attempt(&outcome, 7);
+        let (observations, errors) = nextest_test_observations(
+            &[unreported_attempt(tag.clone(), 5), aborted, uncompleted],
+            &nodes,
+        );
+        assert!(observations.is_empty());
+        assert_eq!(
+            errors,
+            vec![
+                format!(
+                    "individual nextest results are UNKNOWN for node {tag} attempt 5: no completion payload was reported for this node"
+                ),
+                format!(
+                    "individual nextest results are UNKNOWN for node {tag} attempt 6: the scheduler aborted this attempt before it completed"
+                ),
+                format!(
+                    "individual nextest results are UNKNOWN for node {tag} attempt 7: the scheduler reported no completed execution for this attempt"
+                ),
+            ]
+        );
     }
 
     #[test]
@@ -42118,6 +42523,505 @@ mod scorecard_cutover_tests {
         }
     }
 
+    #[test]
+    fn a_nextest_case_that_passed_on_its_second_try_reaches_every_record_by_name() {
+        // dh-q0re00, in the shape that vanished: a nextest record whose
+        // attempt_results say failed then passed, on a run that isn't
+        // green. The log's FLAKY block always named it; the history row
+        // said flaky_tests [], the typed case said plain pass, and the
+        // landing line said `flaky: none` beside a doubled count.
+        let temp = tempfile::tempdir().unwrap();
+        let mut outcome =
+            StepOutcome::passed("test.cli".into(), 1.0, String::new(), Some(0), None, None);
+        outcome.test_results = Some(vec![
+            dagrun::TestResult::with_attempt_results(
+                "hermit-run::cli$sigalrm".into(),
+                true,
+                vec![
+                    dagrun::TestAttemptResult::new(
+                        1,
+                        dagrun::TestAttemptOutcome::Failed,
+                        Some("nextest attempt 1 of 2 failed".into()),
+                    )
+                    .unwrap(),
+                    dagrun::TestAttemptResult::new(2, dagrun::TestAttemptOutcome::Passed, None)
+                        .unwrap(),
+                ],
+            )
+            .unwrap(),
+        ]);
+        let attempt = reported_attempt(&outcome, 1);
+        let (mut observations, errors) = nextest_test_observations(
+            std::slice::from_ref(&attempt),
+            &BTreeSet::from(["test.cli".to_string()]),
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        // A retried e2e cell that never recovered, so the count has two
+        // sources to double-count if anyone recounts.
+        for attempt in [1, 2] {
+            observations.push(TestAttemptObservation {
+                node: "e2e.manifest_c_programs".into(),
+                attempt,
+                id: "c-programs/sigqueue [ptrace/replay]".into(),
+                outcome: TestOutcome::Error,
+                inner_attempts: 1,
+                attempt_outcomes: vec!["error".into()],
+            });
+        }
+        let summary = test_id_summary(observations.clone(), &[], &BTreeSet::new(), &[]);
+        let cases = test_case_vector(&observations, &summary.attempt_records);
+        assert_eq!(summary.retry_occurrences, 2);
+        let name = "test.cli::hermit-run::cli$sigalrm";
+
+        // The history row, through the real writer. No census here, so
+        // the signal fails closed to red and still keeps the names.
+        let mut ctx = context(
+            temp.path(),
+            "full",
+            "attempt-records-fixture",
+            HEAD.into(),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+        );
+        ctx.selection_mode = "full".into();
+        ctx.executed_tests = Some(2);
+        ctx.passed_tests = Some(1);
+        let ledger = temp.path().join("rows.jsonl");
+        let row = write_ledger_with_snapshot(
+            LedgerPublication {
+                ledger: &ledger,
+                ctx: &ctx,
+                outcomes: &[],
+                attempts: &[],
+                skipped: &[],
+                host_inapplicable: &[],
+                planned_tags: &BTreeSet::new(),
+                wall_s: 0.0,
+                exit_code: 1,
+                log_file: "",
+                execution_complete: true,
+                coverage: serde_json::json!({}),
+                cell_results: None,
+                cumulative_evidence: None,
+                test_attempts: Some(&summary),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(row["landing_signal"], "red", "{row}");
+        assert_eq!(
+            row["flaky_tests"],
+            serde_json::json!([format!("{name} (1 retries)")])
+        );
+        assert_eq!(row["test_attempt_records_v1"]["retry_occurrences"], 2);
+        // No census, but every individual result was read, so the
+        // records are complete and the count is a total.
+        assert_eq!(row["test_attempt_records_v1"]["complete"], true);
+        let records = row["test_attempt_records_v1"]["records"]
+            .as_array()
+            .unwrap();
+        assert_eq!(records.len(), 2, "{row}");
+        let record = records
+            .iter()
+            .find(|record| record["test"] == "hermit-run::cli$sigalrm")
+            .unwrap();
+        assert_eq!(record["node"], "test.cli");
+        assert_eq!(
+            record["attempt_outcomes"],
+            serde_json::json!(["failed", "passed"])
+        );
+        assert_eq!(record["flaky_pass"], true);
+
+        // The landing-signal line prints the summary's count and name.
+        let flaky = summary.attempt_records.flaky_tests();
+        assert_eq!(
+            landing_signal_line("red", &summary.attempt_records, &flaky),
+            format!("validate: landing signal: red (2 retries; flaky: {name} (1 retries))")
+        );
+
+        // The typed service result, through its real writer and reader.
+        let mut run = RunSummary::new(Verdict::Fail, 1, "full", Vec::new());
+        run.commit = HEAD.into();
+        run.selection_mode = Some("full".into());
+        run.nodes_executed = 2;
+        run.executed_tests = Some(2);
+        run.passed_tests = Some(1);
+        run.diagnostic_failed_tests = Some(0);
+        run.skipped_tests = Some(0);
+        run.test_cases = cases;
+        let path = temp.path().join("run.service-result.json");
+        write_validation_service_result(&path, &run).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let case = written["test_cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["id"] == name)
+            .unwrap();
+        assert_eq!(case["outcome"], "pass");
+        assert_eq!(
+            case["attempt_outcomes"],
+            serde_json::json!(["failed", "passed"])
+        );
+    }
+
+    #[test]
+    fn unreadable_individual_results_redden_a_run_whose_census_was_good() {
+        // The writer test above has no census, so it's red for the older
+        // reason and can't see this rule at all. Here the census is good
+        // and the run otherwise passed, so the green case proves the
+        // fixture can reach green and the one error is the only thing
+        // that takes it away.
+        let recovered = TestAttemptObservation {
+            node: "test.cli".into(),
+            attempt: 1,
+            id: "hermit-run::cli$sigalrm".into(),
+            outcome: TestOutcome::Pass,
+            inner_attempts: 2,
+            attempt_outcomes: vec!["failed".into(), "passed".into()],
+        };
+        let name = "test.cli::hermit-run::cli$sigalrm (1 retries)";
+        let stamp = |census_ok, observations: Vec<TestAttemptObservation>, errors: &[String]| {
+            let summary = test_id_summary(observations, &[], &BTreeSet::new(), errors);
+            let mut record = serde_json::json!({});
+            let line =
+                add_test_attempt_records(&mut record, Some(&summary), census_ok, 0, true, true);
+            (record, line)
+        };
+
+        let (record, line) = stamp(true, vec![recovered.clone()], &[]);
+        assert_eq!(record["landing_signal"], "green-flaky", "{record}");
+        assert_eq!(record["flaky_tests"], serde_json::json!([name]));
+        assert_eq!(record["test_attempt_records_v1"]["complete"], true);
+        assert!(
+            record.get("test_attempt_records_errors").is_none(),
+            "{record}"
+        );
+        assert_eq!(
+            line,
+            Some(format!(
+                "validate: landing signal: green-flaky (1 retries; flaky: {name})"
+            ))
+        );
+
+        let error = "individual nextest results are UNKNOWN for node test.cli \
+                     attempt 1: the controlled runner published no typed \
+                     test-result rows"
+            .to_string();
+        let (record, line) = stamp(true, vec![recovered.clone()], std::slice::from_ref(&error));
+        assert_eq!(record["landing_signal"], "red", "{record}");
+        // Present and null, not a short list and not missing: the name
+        // stays in the partial records and on the line below.
+        assert_eq!(record.get("flaky_tests"), Some(&serde_json::Value::Null));
+        assert_eq!(record["test_attempt_records_v1"]["complete"], false);
+        assert_eq!(record["test_attempt_records_v1"]["retry_occurrences"], 1);
+        assert_eq!(
+            record["test_attempt_records_errors"],
+            serde_json::json!([error.clone()])
+        );
+        assert_eq!(
+            record["test_attempt_records_v1"]["records"][0]["test"],
+            "hermit-run::cli$sigalrm"
+        );
+        // What was read stays on the line, marked partial rather than
+        // presented as the run's total.
+        assert_eq!(
+            line,
+            Some(format!(
+                "validate: landing signal: red (retries unknown, partial: 1 retries read; \
+                 flaky unknown, partial: {name})"
+            ))
+        );
+
+        // The case a recovered test can't show, and the one real runs
+        // hit: one error, nothing retried among what was read. This
+        // line used to say `0 retries; flaky: none` over a retry the
+        // missing node's raw events contained.
+        let clean = TestAttemptObservation {
+            inner_attempts: 1,
+            attempt_outcomes: vec!["passed".into()],
+            ..recovered.clone()
+        };
+        let (record, line) = stamp(true, vec![clean], std::slice::from_ref(&error));
+        assert_eq!(record["landing_signal"], "red", "{record}");
+        assert_eq!(record.get("flaky_tests"), Some(&serde_json::Value::Null));
+        assert_eq!(record["test_attempt_records_v1"]["complete"], false);
+        assert_eq!(record["test_attempt_records_v1"]["retry_occurrences"], 0);
+        assert_eq!(
+            record["test_attempt_records_errors"],
+            serde_json::json!([error])
+        );
+        let line = line.unwrap();
+        assert!(!line.contains("flaky: none"), "{line}");
+        assert_eq!(
+            line,
+            "validate: landing signal: red (retries unknown, partial: 0 retries read; \
+             flaky unknown, partial: none read)"
+        );
+
+        // The older half of the rule, which no green fixture held. A
+        // missing census alone takes the green claim away without
+        // making retries that were all read unknown.
+        let (record, line) = stamp(false, vec![recovered], &[]);
+        assert_eq!(record["landing_signal"], "red", "{record}");
+        assert_eq!(record["flaky_tests"], serde_json::json!([name]));
+        assert_eq!(record["test_attempt_records_v1"]["complete"], true);
+        assert_eq!(
+            line,
+            Some(format!(
+                "validate: landing signal: red (1 retries; flaky: {name})"
+            ))
+        );
+
+        // No records at all: nothing was read, so the field is null
+        // rather than an empty list claiming a clean run.
+        let mut record = serde_json::json!({});
+        let line = add_test_attempt_records(&mut record, None, true, 0, true, true);
+        assert_eq!(record["landing_signal"], "red", "{record}");
+        assert_eq!(record.get("flaky_tests"), Some(&serde_json::Value::Null));
+        assert_eq!(line, None);
+    }
+
+    #[test]
+    fn a_granted_retry_that_never_reports_cant_lose_the_runs_records() {
+        // Phabricator's reviewer found this one on D141945390. A retry
+        // granted on a failed attempt 1, whose attempt 2 never reports,
+        // made a record with one attempt outcome; the typed writer
+        // refuses that case, so the whole run's retries and flakes went
+        // unrecorded. The missing attempts now read `no_result`, the
+        // records stay partial, and the other tests keep theirs.
+        let observation = |attempt: usize, id: &str, outcomes: &[&str]| TestAttemptObservation {
+            node: "test.cli".into(),
+            attempt,
+            id: id.into(),
+            outcome: if outcomes.last() == Some(&"passed") {
+                TestOutcome::Pass
+            } else {
+                TestOutcome::Fail
+            },
+            inner_attempts: outcomes.len(),
+            attempt_outcomes: outcomes.iter().map(|word| word.to_string()).collect(),
+        };
+        let grant = |attempt: usize| {
+            let mut granted = unreported_attempt("test.cli".into(), attempt);
+            granted.retry_class = Some(RetryClass::AlwaysEligible);
+            granted
+        };
+        let observations = vec![
+            observation(1, "lost", &["failed"]),
+            observation(1, "recovered", &["failed", "passed"]),
+        ];
+        let summary = test_id_summary(observations.clone(), &[grant(1)], &BTreeSet::new(), &[]);
+        let record = summary
+            .attempt_records
+            .records
+            .iter()
+            .find(|record| record.test == "lost")
+            .unwrap();
+        assert_eq!(record.attempt_outcomes, ["failed", "no_result"]);
+        assert_eq!(record.retries, 1);
+        assert!(!summary.attempt_records.complete);
+        assert_eq!(
+            summary.individual_result_errors,
+            ["individual results are UNKNOWN for test.cli::lost: \
+              1 granted retry left no result for this test"]
+        );
+
+        // The typed writer is the one that used to refuse, so it gets
+        // the real cases: the lost test keeps its retry, and the
+        // recovered one's flake survives beside it.
+        let temp = tempfile::tempdir().unwrap();
+        let mut run = RunSummary::new(Verdict::Fail, 1, "full", Vec::new());
+        run.commit = HEAD.into();
+        run.selection_mode = Some("full".into());
+        run.nodes_executed = 1;
+        run.executed_tests = Some(2);
+        run.passed_tests = Some(1);
+        run.diagnostic_failed_tests = Some(0);
+        run.skipped_tests = Some(0);
+        run.test_cases = test_case_vector(&observations, &summary.attempt_records);
+        let path = temp.path().join("run.service-result.json");
+        write_validation_service_result(&path, &run).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let cases = written["test_cases"].as_array().unwrap();
+        let case = |id: &str| cases.iter().find(|case| case["id"] == id).unwrap();
+        assert_eq!(case("test.cli::lost")["outcome"], "fail");
+        assert_eq!(
+            case("test.cli::lost")["attempt_outcomes"],
+            serde_json::json!(["failed", "no_result"])
+        );
+        assert_eq!(
+            case("test.cli::recovered")["attempt_outcomes"],
+            serde_json::json!(["failed", "passed"])
+        );
+
+        // Two grants, with only the two failures read, is the same hole
+        // one step later: a two-entry list passes the writer while
+        // hiding the third attempt entirely.
+        let twice = test_id_summary(
+            vec![
+                observation(1, "lost", &["failed"]),
+                observation(2, "lost", &["failed"]),
+            ],
+            &[grant(1), grant(2)],
+            &BTreeSet::new(),
+            &[],
+        );
+        assert_eq!(
+            twice.attempt_records.records[0].attempt_outcomes,
+            ["failed", "failed", "no_result"]
+        );
+        assert_eq!(twice.attempt_records.records[0].retries, 2);
+        assert!(!twice.attempt_records.complete);
+
+        // The shapes a length check can't see, from review: a
+        // whole-lane rerun puts a pass no retry explains before the
+        // granted failure, and a gap would otherwise read as a clean
+        // recovery. The grant itself says what's missing, and where.
+        for (observations, grants, expected) in [
+            (
+                vec![
+                    observation(1, "lost", &["passed"]),
+                    observation(2, "lost", &["failed"]),
+                ],
+                vec![grant(2)],
+                vec!["passed", "failed", "no_result"],
+            ),
+            (
+                vec![
+                    observation(1, "lost", &["failed"]),
+                    observation(3, "lost", &["passed"]),
+                ],
+                vec![grant(1)],
+                vec!["failed", "no_result", "passed"],
+            ),
+            (
+                vec![
+                    observation(1, "lost", &["failed"]),
+                    observation(3, "lost", &["failed"]),
+                ],
+                vec![grant(1), grant(3)],
+                vec!["failed", "no_result", "failed", "no_result"],
+            ),
+        ] {
+            let summary = test_id_summary(observations, &grants, &BTreeSet::new(), &[]);
+            assert_eq!(
+                summary.attempt_records.records[0].attempt_outcomes, expected,
+                "{summary:?}"
+            );
+            assert!(!summary.attempt_records.complete, "{summary:?}");
+            assert_eq!(summary.individual_result_errors.len(), 1, "{summary:?}");
+        }
+    }
+
+    #[test]
+    fn an_e2e_cell_whose_first_attempt_is_missing_is_unknown_not_a_clean_pass() {
+        // Only the attempt 2 row survived, and it passed. The framework
+        // census judges cells with more than one row, so nothing refused
+        // this file and the records called it a clean first-time pass.
+        // A gap in the middle is the same unsound history, while the
+        // cells that were read keep their observations.
+        let temp = tempfile::tempdir().unwrap();
+        let row = |test: &str, attempt: u64, outcome: &str| {
+            serde_json::json!({
+                "attempt": attempt,
+                "test": test,
+                "category": "applications",
+                "lane": "portable",
+                "mode": "verify",
+                "backend": "ptrace",
+                "outcome": outcome,
+                "reason": "this host cannot run it",
+            })
+            .to_string()
+        };
+        std::fs::write(
+            temp.path().join("results.jsonl"),
+            [
+                row("applications/lost", 2, "PASS"),
+                row("applications/gap", 1, "FAIL"),
+                row("applications/gap", 3, "PASS"),
+                row("applications/recovered", 1, "FAIL"),
+                row("applications/recovered", 2, "PASS"),
+                row("applications/inapplicable", 1, "HOST-INAPPLICABLE"),
+                row("applications/errored", 1, "FAIL"),
+                row("applications/errored", 2, "ERROR"),
+                row("applications/long", 1, "FAIL"),
+                row("applications/long", 2, "FAIL"),
+                row("applications/long", 3, "FAIL"),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let (observations, errors) = e2e_test_observations(temp.path());
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(
+            errors[1].contains("applications/long") && errors[1].contains("skid"),
+            "{errors:?}"
+        );
+        assert_eq!(
+            vec![errors[0].clone(), errors[2].clone()],
+            vec![
+                "individual E2E results are UNKNOWN for cell \
+                 e2e.manifest_applications::applications/gap [ptrace/verify]: cell result \
+                 attempt 3 does not follow the preceding attempts; expected 2"
+                    .to_string(),
+                "individual E2E results are UNKNOWN for cell \
+                 e2e.manifest_applications::applications/lost [ptrace/verify]: cell result \
+                 attempt 2 does not follow the preceding attempts; expected 1"
+                    .to_string(),
+            ]
+        );
+        assert_eq!(
+            observations
+                .iter()
+                .map(|observation| (observation.id.as_str(), observation.attempt))
+                .collect::<Vec<_>>(),
+            vec![
+                ("applications/errored [ptrace/verify]", 1),
+                ("applications/errored [ptrace/verify]", 2),
+                ("applications/inapplicable [ptrace/verify]", 1),
+                ("applications/recovered [ptrace/verify]", 1),
+                ("applications/recovered [ptrace/verify]", 2),
+            ]
+        );
+
+        // Through the records: partial, red, the recovered cell still
+        // named, and no typed case claiming the lost cell passed.
+        let summary = test_id_summary(observations.clone(), &[], &BTreeSet::new(), &errors);
+        let cases = test_case_vector(&observations, &summary.attempt_records);
+        assert!(
+            cases.iter().all(|case| !case.id.contains("lost")),
+            "{cases:?}"
+        );
+        // The producer's selector keeps a product failure failed even
+        // when the retry errors, and three ordinary failures without
+        // skid evidence are unknown above rather than complete.
+        let errored = cases
+            .iter()
+            .find(|case| case.id.contains("errored"))
+            .unwrap();
+        assert_eq!(errored.outcome, "fail");
+        assert_eq!(
+            errored.attempt_outcomes,
+            Some(vec!["failed".to_string(), "error".to_string()])
+        );
+        let mut record = serde_json::json!({});
+        let line = add_test_attempt_records(&mut record, Some(&summary), true, 0, true, true);
+        assert_eq!(record["landing_signal"], "red", "{record}");
+        assert_eq!(record["test_attempt_records_v1"]["complete"], false);
+        assert_eq!(
+            line,
+            Some(
+                "validate: landing signal: red (retries unknown, partial: 2 retries read; \
+                 flaky unknown, partial: e2e.manifest_applications::applications/recovered \
+                 [ptrace/verify] (1 retries))"
+                    .to_string()
+            )
+        );
+    }
+
     /// The census predicate over the run's own inputs, with a fake
     /// environment: no process environment is read or changed.
     #[test]
@@ -43369,6 +44273,7 @@ raise SystemExit(0 if result.wasSuccessful() else 1)
                             coverage: serde_json::json!({}),
                             cell_results: Some(&evidence.cells),
                             cumulative_evidence: Some(&evidence),
+                            test_attempts: None,
                         },
                         Some((snapshot, authority)),
                     )
