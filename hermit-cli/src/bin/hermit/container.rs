@@ -1710,14 +1710,16 @@ fn remove_abandoned_etc_stages(temp: &Path) {
 /// [`remove_abandoned_etc_stages`] where `temp`'s filesystem type is `kind`,
 /// which the tests give for filesystems they cannot mount.
 fn remove_abandoned_etc_stages_on(temp: &Path, kind: &io::Result<libc::c_long>) {
-    sweep_etc_stages(temp, kind, |_| {});
+    sweep_etc_stages(temp, kind, |_| {}, |_| {});
 }
 
-/// Run the test hook at the last identity check before retiring an abandoned stage.
+/// Run test hooks after locking a stage and at the last identity check
+/// before retiring it.
 fn sweep_etc_stages(
     temp: &Path,
     kind: &io::Result<libc::c_long>,
     mut after_check: impl FnMut(&Path),
+    mut after_lock: impl FnMut(&Path),
 ) {
     if let Some(note) = stage_sweep_skipped(temp, kind) {
         // The outer process prepares the guest here, where a capped run's
@@ -1799,6 +1801,7 @@ fn sweep_etc_stages(
                 continue;
             }
         }
+        after_lock(&path);
         let _ = remove_etc_stage(&path, &dir, IfGone::Quiet, &mut after_check);
     }
 }
@@ -11071,13 +11074,18 @@ mod tests {
         let orphan = abandoned_stage(temp.path());
         let moved = temp.path().join("moved");
         let mut replaced = false;
-        sweep_etc_stages(temp.path(), &filesystem_type(temp.path()), |path| {
-            if path == orphan.as_path() && !replaced {
-                fs::rename(path, &moved).unwrap();
-                plant_unrelated_directory(path);
-                replaced = true;
-            }
-        });
+        sweep_etc_stages(
+            temp.path(),
+            &filesystem_type(temp.path()),
+            |path| {
+                if path == orphan.as_path() && !replaced {
+                    fs::rename(path, &moved).unwrap();
+                    plant_unrelated_directory(path);
+                    replaced = true;
+                }
+            },
+            |_| {},
+        );
         assert!(replaced, "the sweep never reached the checked stage");
         assert_unrelated_directory_intact(&orphan);
     }
@@ -11356,45 +11364,71 @@ mod tests {
         assert!(left.is_empty(), "stages were left behind: {left:?}");
     }
 
-    // (l) How often a new stage's directory is lost to another run's removal
-    // in the moment before its lock, measured where it happens most: 32 runs
-    // at once in one temp directory, each removing the abandoned stages
-    // there and then taking a new directory, 200 times. No attempt may come
-    // near the bound ([`ETC_STAGE_ATTEMPTS`]); the count is printed for the
-    // bound's record.
+    // (l) A cooperating run's removal loses a new stage no attempt at all,
+    // which the order of the two sides settles rather than any count of
+    // samples. The creator locks the wrapper before it makes `etc` and holds
+    // that lock until its own removal is done, while a sweeper skips a
+    // wrapper with no `etc` and only then tries the lock. So a sweeper that
+    // sees `etc` either finds the lock held, or locks an inode whose name is
+    // already gone or remade, which the identity check in the removal
+    // refuses; wrapper names come from an exclusive create, so no other
+    // creator shares one. The bound ([`ETC_STAGE_ATTEMPTS`]) is for a
+    // process outside this protocol, and the planted tests below cover each
+    // way such a process can take an attempt.
+    //
+    // The test holds that order with one sweep per stage and no threads.
+    // The creator's `Opened` hook runs the sweep itself, after the wrapper
+    // exists and before the creator locks it, and the sweep's after-lock
+    // hook records any wrapper it locks. Waiting for finished sweeps would
+    // prove nothing, since a sweeper without the skip only holds the lock
+    // for a moment and deletes nothing. A control with an abandoned stage
+    // comes first, so the check is known to fire. The work is fixed whatever
+    // the host load, and nothing can hang: there are no sweepers to stop and
+    // no counter to wait for.
     #[test]
     fn lost_stage_attempts_stay_far_below_the_bound() {
         let temp = tempfile::tempdir().unwrap();
-        let worst = std::sync::atomic::AtomicUsize::new(0);
-        let total = std::sync::atomic::AtomicUsize::new(0);
-        std::thread::scope(|scope| {
-            for _ in 0..32 {
-                scope.spawn(|| {
-                    for _ in 0..200 {
-                        remove_abandoned_etc_stages(temp.path());
-                        let (dir, lock, lost) = locked_etc_stage_dir_planted(
+        let orphan = abandoned_stage(temp.path());
+        let mut locked = Vec::new();
+        sweep_etc_stages(
+            temp.path(),
+            &filesystem_type(temp.path()),
+            |_| {},
+            |path| locked.push(path.to_path_buf()),
+        );
+        assert_eq!(locked, [orphan], "the after-lock check never fired");
+
+        let mut total = 0;
+        for _ in 0..25 {
+            let mut locked = Vec::new();
+            let (dir, lock, lost) =
+                locked_etc_stage_dir_planted(temp.path(), ETC_STAGE_PREFIX, &mut |step, _| {
+                    if step == AttemptStep::Opened {
+                        sweep_etc_stages(
                             temp.path(),
-                            ETC_STAGE_PREFIX,
-                            &mut |_, _| {},
-                        )
-                        .unwrap();
-                        worst.fetch_max(lost, Ordering::Relaxed);
-                        total.fetch_add(lost, Ordering::Relaxed);
-                        drop(EtcStage {
-                            stage: dir.path().join("etc"),
-                            _dir: dir,
-                            _frozen: Vec::new(),
-                            _lock: lock,
-                        });
+                            &filesystem_type(temp.path()),
+                            |_| {},
+                            |path| locked.push(path.to_path_buf()),
+                        );
                     }
-                });
-            }
-        });
-        let (worst, total) = (worst.into_inner(), total.into_inner());
-        eprintln!("lost stage attempts: {total} in 6400 stages, at most {worst} for one stage");
-        assert!(
-            worst < ETC_STAGE_ATTEMPTS / 2,
-            "a stage lost {worst} attempts of its {ETC_STAGE_ATTEMPTS}"
+                })
+                .unwrap();
+            assert!(
+                locked.is_empty(),
+                "a cooperating sweep locked a new stage: {locked:?}"
+            );
+            total += lost;
+            drop(EtcStage {
+                stage: dir.path().join("etc"),
+                _dir: dir,
+                _frozen: Vec::new(),
+                _lock: lock,
+            });
+        }
+        eprintln!("lost stage attempts: {total} in 25 stages");
+        assert_eq!(
+            total, 0,
+            "a cooperating sweep took a new stage, so the order above no longer holds"
         );
     }
 
