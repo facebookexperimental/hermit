@@ -7,6 +7,10 @@ repository = "https://github.com/facebookexperimental/hermit"
 license = "BSD-3-Clause"
 publish = false
 
+[lints.rust]
+# Set only by the Buck target that maps isolation/driver.rs in.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(buck_build)'] }
+
 [[bin]]
 name = "chaos_cas_sequence_bin"
 path = "chaos/cas_sequence.rs"

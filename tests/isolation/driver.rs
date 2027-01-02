@@ -3469,7 +3469,8 @@ mod fdinfo_tail_tests {
     fn planted_shortfalls_are_mismatches() {
         let stopped =
             format!("{REQUIRED}FDINFO_READ pid1/5\nFILE pid1/5 rc=1\nFDINFO_READ pid1/7\n");
-        let cases: [(&str, String, &[u8], (i128, i128)); 18] = [
+        type PlantedCase<'a> = (&'a str, String, &'a [u8], (i128, i128));
+        let cases: [PlantedCase; 18] = [
             (
                 "a different refusal",
                 stopped.clone(),
