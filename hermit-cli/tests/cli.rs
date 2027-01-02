@@ -24272,6 +24272,89 @@ fn run_kvm_names_the_execve_filename_in_at_execfn_as_ptrace_does() {
     assert_eq!(execfns[3], "./sub/inner.sh");
 }
 
+/// A `#!` script starts under KVM as Linux starts it, which ptrace shows: the
+/// rest of the line is one argument, its spaces kept, five scripts may follow
+/// one another, and an interpreter may be of any size. What Linux refuses to
+/// start, KVM refuses too: a sixth script, and an interpreter that isn't
+/// executable. That one stands behind a second script, because `hermit run`
+/// itself looks at the first interpreter.
+#[test]
+fn run_kvm_starts_a_script_as_ptrace_does() {
+    if kvm_unavailable("run_kvm_starts_a_script_as_ptrace_does") {
+        eprintln!("skipping KVM scripts: /dev/kvm is unavailable");
+        return;
+    }
+    let _guard = hermit_run_guard();
+    let root = process_build_root("kvm-script-start");
+    fs::create_dir_all(&root).expect("failed to create the script directory");
+    let write_script = |name: &str, line: &str, mode: u32| {
+        let path = root.join(name);
+        fs::write(&path, format!("#!{line}\n")).expect("failed to write a script");
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))
+            .expect("failed to set a script's mode");
+    };
+    write_script("spaces", "/bin/echo one  two", 0o755);
+    write_script("chain-1", "/bin/echo end", 0o755);
+    for level in 2..=6 {
+        let below = root.join(format!("chain-{}", level - 1));
+        write_script(
+            &format!("chain-{level}"),
+            &format!("{} {level}", below.display()),
+            0o755,
+        );
+    }
+    write_script("closed", "/bin/echo closed", 0o644);
+    let path = |name: &str| root.join(name).display().to_string();
+    write_script("over-closed", &path("closed"), 0o755);
+    write_script("twice-over-closed", &path("over-closed"), 0o755);
+    // More than the 16 MiB that Reverie's loader reads of a dynamic loader.
+    fs::copy("/bin/echo", root.join("large")).expect("failed to copy /bin/echo");
+    fs::File::options()
+        .write(true)
+        .open(root.join("large"))
+        .and_then(|file| file.set_len(17 << 20))
+        .expect("failed to extend the copy");
+    write_script("over-large", &path("large"), 0o755);
+
+    let start = |backend: &str, name: &str| {
+        let output = hermit(&[backend, "run", "--strict", "--", &path(name), "last"]);
+        (output.status.success(), stdout(&output), stderr(&output))
+    };
+    let cases = [
+        (
+            "spaces",
+            Some(format!("one  two {} last\n", path("spaces"))),
+        ),
+        (
+            "chain-5",
+            Some(format!(
+                "end {} 2 {} 3 {} 4 {} 5 {} last\n",
+                path("chain-1"),
+                path("chain-2"),
+                path("chain-3"),
+                path("chain-4"),
+                path("chain-5"),
+            )),
+        ),
+        ("over-large", Some(format!("{} last\n", path("over-large")))),
+        ("chain-6", None),
+        ("twice-over-closed", None),
+    ];
+    for (name, expected) in cases {
+        for backend in ["--backend=ptrace", "--backend=kvm"] {
+            let (success, stdout, stderr) = start(backend, name);
+            assert_eq!(
+                success.then_some(stdout),
+                expected,
+                "{backend} {name}:\n{stderr}"
+            );
+            if (backend, name) == ("--backend=kvm", "twice-over-closed") {
+                assert!(stderr.contains("Permission denied"), "{stderr}");
+            }
+        }
+    }
+}
+
 /// A schedule replay that has run out of its schedule ends slices as a run
 /// without a schedule does, which `hermit analyze` assumes of the
 /// continuation after a replayed prefix. A 5 ms sleep requested while a
