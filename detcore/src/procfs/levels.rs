@@ -296,6 +296,19 @@ pub(crate) fn process_entry_rank(thread: bool, name: &[u8]) -> Option<usize> {
     order.iter().position(|entry| entry.as_bytes() == name)
 }
 
+/// Every name Linux's table has in a process's directory, or a thread's
+/// (`thread`), in Linux's order: [`PROCESS_ORDER`] or [`THREAD_ORDER`]. A
+/// check that has to be total over those names, rather than over the ones a
+/// level keeps, enumerates them here.
+#[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+)]
+pub(crate) fn process_order(thread: bool) -> &'static [&'static str] {
+    if thread { THREAD_ORDER } else { PROCESS_ORDER }
+}
+
 /// Whether the entry `name` of a thread's directory is, for its process's
 /// thread group leader, the file of that name in the process's directory: an
 /// entry of both tables ([`PROCESS_ORDER`], [`THREAD_ORDER`]) whose answer

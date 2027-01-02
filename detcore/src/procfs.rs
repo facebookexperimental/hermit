@@ -1248,6 +1248,162 @@ pub(crate) struct BoundTask {
     pub(crate) thread: Option<i32>,
 }
 
+/// Proven launch-time mount identity for a bind-mounted container procfs
+/// directory observed directly from `container_mount_table` with no chroot.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[allow(
+    dead_code,
+    reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+)]
+pub(crate) struct BoundProcfsMount {
+    /// Raw kernel mount ID (`statx.stx_mnt_id` / `ContainerMount::raw_mount_id`)
+    /// re-checked (along with `STATX_ATTR_MOUNT_ROOT`) before trusting
+    /// `mountpoint`, so a renamed or replaced ancestor fails closed.
+    pub(crate) mount_id: u64,
+    /// Guest mountpoint path where the procfs bind was mounted at launch.
+    pub(crate) mountpoint: PathBuf,
+    /// Internal procfs root path (`ContainerMount::root`) exposed at `mountpoint`.
+    pub(crate) mount_root: PathBuf,
+}
+
+impl BoundProcfsMount {
+    /// Map an internal procfs path inside this bind mount to its guest path
+    /// below `mountpoint` (`mountpoint + (internal - mount_root)`), or `None`
+    /// if `internal` does not lie at or below `mount_root`.
+    #[allow(
+        dead_code,
+        reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+    )]
+    pub(crate) fn guest_path_for(&self, internal: &Path) -> Option<PathBuf> {
+        let rel = internal.strip_prefix(&self.mount_root).ok()?;
+        Some(if rel.as_os_str().is_empty() {
+            self.mountpoint.clone()
+        } else {
+            self.mountpoint.join(rel)
+        })
+    }
+}
+
+/// Where a component-wise walk proved an object is, as the foreign-task
+/// boundary needs it (`syscalls::files::foreign_walk`): not on procfs at
+/// all, or at one internal procfs path (`/` for its root, `/1/task` below
+/// it, with the guest's task numbers). A descriptor, a working directory
+/// and a root each carry the identity the walk proved when the guest
+/// acquired them, so a later lookup, listing or read decides by the
+/// object itself rather than by the spelling that reached it, the
+/// caller's current root, or a path a received descriptor never had
+/// (<https://github.com/rrnewton/hermit/issues/4071>). `None` wherever
+/// this is held means the walk has not proved the object yet, which the
+/// boundary treats as unproven and refuses where it cannot prove it,
+/// never as ordinary.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[allow(
+    dead_code,
+    reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+)]
+pub(crate) enum WalkedIdentity {
+    Ordinary,
+    /// An object on the container's canonical top-level `/proc` mount
+    /// (`mountpoint == "/proc"`, `root == "/"`, reached without a chroot).
+    Procfs(PathBuf),
+    /// An object on the container's `proc` superblock reached through a bind
+    /// mount (e.g. `/proc/sys/net` bound outside `/proc`, or `/proc/sys/vm`
+    /// bound over `/proc/sys/kernel`), after a chroot, or from an unproved
+    /// mount id. `mount` carries the proven launch-time [`BoundProcfsMount`]
+    /// when observed directly from `container_mount_table` with no chroot, so
+    /// logical `..` at `mount_root` verifies `mount_id` at `mountpoint` before
+    /// climbing to its parent; when `mount` is `None` (hidden/unlisted mount,
+    /// chroot, or missing mount id), logical `..` fails closed.
+    BoundProcfs {
+        internal: PathBuf,
+        mount: Option<BoundProcfsMount>,
+    },
+    /// An object on a pre-existing outer (non-container) `proc` superblock
+    /// bind-mounted before Hermit launched (`dev == outer_proc_root_dev`),
+    /// carrying its superblock device and internal path so every walk step,
+    /// stamp, descriptor authentication, and post-open backstop classifies it
+    /// uniformly and refuses Hermit's own supervisor threads in that outer PID
+    /// namespace.
+    OuterProcfs {
+        dev: u64,
+        internal: PathBuf,
+    },
+}
+
+#[allow(
+    dead_code,
+    reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+)]
+impl WalkedIdentity {
+    /// Construct a container procfs identity carrying whether its mount
+    /// provenance was proved canonical top-level `/proc` (`canonical == true`)
+    /// or bind-mounted / post-chroot / unproved (`canonical == false`).
+    pub(crate) fn container_procfs(path: PathBuf, canonical: bool) -> Self {
+        if canonical {
+            WalkedIdentity::Procfs(path)
+        } else {
+            WalkedIdentity::BoundProcfs {
+                internal: path,
+                mount: None,
+            }
+        }
+    }
+
+    /// Construct a container procfs identity at `internal`, preserving only
+    /// provenance already proved on `self` (when `!changed_root`). Unproved
+    /// or non-container-procfs inputs (`Ordinary`, `OuterProcfs`) never mint
+    /// canonical `Procfs`; they yield `BoundProcfs { internal, mount: None }`.
+    pub(crate) fn with_container_internal(&self, internal: PathBuf, changed_root: bool) -> Self {
+        if changed_root {
+            return WalkedIdentity::BoundProcfs {
+                internal,
+                mount: None,
+            };
+        }
+        match self {
+            WalkedIdentity::Procfs(_) => WalkedIdentity::Procfs(internal),
+            WalkedIdentity::BoundProcfs { mount, .. } => WalkedIdentity::BoundProcfs {
+                internal,
+                mount: mount.clone(),
+            },
+            WalkedIdentity::Ordinary | WalkedIdentity::OuterProcfs { .. } => {
+                WalkedIdentity::BoundProcfs {
+                    internal,
+                    mount: None,
+                }
+            }
+        }
+    }
+
+    /// The internal procfs path, where the object is on the container's procfs
+    /// (whether canonical `/proc` or bind-mounted / post-chroot).
+    pub(crate) fn procfs_path(&self) -> Option<&Path> {
+        match self {
+            WalkedIdentity::Ordinary | WalkedIdentity::OuterProcfs { .. } => None,
+            WalkedIdentity::Procfs(path) | WalkedIdentity::BoundProcfs { internal: path, .. } => {
+                Some(path)
+            }
+        }
+    }
+
+    /// Whether the object is proved to sit on canonical top-level `/proc`
+    /// (`mountpoint == "/proc"`, `root == "/"` with no chroot).
+    pub(crate) fn is_canonical_procfs(&self) -> bool {
+        matches!(self, WalkedIdentity::Procfs(_))
+    }
+
+    /// The superblock device and internal path, where the object is on a
+    /// pre-existing outer host procfs superblock.
+    pub(crate) fn outer_procfs(&self) -> Option<(u64, &Path)> {
+        match self {
+            WalkedIdentity::OuterProcfs { dev, internal } => Some((*dev, internal)),
+            WalkedIdentity::Ordinary
+            | WalkedIdentity::Procfs(_)
+            | WalkedIdentity::BoundProcfs { .. } => None,
+        }
+    }
+}
+
 /// The task a `/proc/self` or `/proc/thread-self` spelling named at an open,
 /// which Linux resolves then (`proc_self_get_link`,
 /// `proc_thread_self_get_link`), so that a file opened by it, or below a
@@ -3936,7 +4092,10 @@ impl ProcfsFile {
 
     /// The view a process's `uid_map` or `gid_map` was bound to at its open,
     /// or `None` for any other file.
-    #[cfg(test)]
+    #[allow(
+        dead_code,
+        reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+    )]
     pub(crate) fn id_map_view(&self) -> Option<IdMapView> {
         match self.kind {
             ProcfsKind::IdMap(_, view) => Some(view),

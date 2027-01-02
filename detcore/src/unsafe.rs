@@ -43,11 +43,28 @@
 //! A guest `sigevent` is read as [`GuestSigevent`], a Detcore-owned mirror of
 //! the kernel's record, not as `libc::sigevent`, whose private union storage
 //! libc may change.
+//!
+//! The bottom of this module also holds safe wrappers around tool-side kernel
+//! system calls (`ToolDescriptor`, `open_path_cloexec`,
+//! `raw_fstatfs_type`, `raw_statx`, `raw_readlinkat`, `raw_openat`,
+//! `raw_pread64`, `raw_faccessat2`, `raw_openat2`, `process_is_gone`),
+//! keeping production `unsafe` inside `detcore`'s
+//! unsafe module. The `raw_*` wrappers issue syscalls directly through
+//! `crate::util::raw_syscall` because under in-guest backends the tool shares
+//! the guest's C library.
+
+use std::ffi::CStr;
+use std::os::fd::AsRawFd;
+use std::os::fd::FromRawFd;
+use std::os::fd::IntoRawFd;
+use std::os::fd::OwnedFd;
+use std::os::fd::RawFd;
 
 use reverie::syscalls::Addr;
 use reverie::syscalls::AddrMut;
 use reverie::syscalls::Errno;
 use reverie::syscalls::MemoryAccess;
+use reverie::syscalls::Sysno;
 use reverie::syscalls::linux_abi::Mmsghdr;
 use reverie::syscalls::linux_abi::Msghdr;
 use reverie::syscalls::linux_abi::Statx;
@@ -675,3 +692,487 @@ const _: fn() = || {
     guest_write::<[libc::pollfd; 2]>();
     let _ = Seals::<u8>(core::marker::PhantomData);
 };
+
+/// A descriptor this module opened in the tool process, and the only
+/// handle that can close it.
+///
+/// The distinction from a plain `RawFd` is the point. A number says
+/// nothing about who owns it, so a safe function that closed one could
+/// close a descriptor an `OwnedFd` still held, or a number the kernel
+/// had since reused for something else. Only the opens in this module
+/// construct this type, it isn't `Clone`, and [`ToolDescriptor::close`]
+/// consumes it, so safe code elsewhere in the crate can't spell a close
+/// it doesn't own. A descriptor in another process, such as one a probe
+/// opened in the guest through the recording, never takes this type.
+///
+/// Dropping it closes the descriptor with a raw `SYS_close` rather than
+/// `OwnedFd`'s own drop, because under the in-guest backends the C
+/// library is the guest's. The `Option` is what keeps that from closing
+/// the number twice: whichever path closes it takes the `OwnedFd` out
+/// first.
+pub(crate) struct ToolDescriptor {
+    fd: Option<OwnedFd>,
+}
+
+impl ToolDescriptor {
+    /// The descriptor a successful open in this module just returned.
+    fn from_open(fd: RawFd) -> Self {
+        // SAFETY: `fd` is the non-negative result of an open in this
+        // module, so it's a new descriptor in this process and nothing
+        // else owns it yet. This is the one constructor.
+        Self {
+            fd: Some(unsafe { OwnedFd::from_raw_fd(fd) }),
+        }
+    }
+
+    /// What a raw open returned: the descriptor it opened, or the
+    /// kernel's negative errno where it opened nothing.
+    fn opened(result: i64) -> Result<Self, i64> {
+        if (-4095..0).contains(&result) {
+            return Err(result);
+        }
+        // A descriptor is an `int`, so a success past that range isn't
+        // one the kernel gave, and it mustn't wrap into a number this
+        // type would then close.
+        RawFd::try_from(result)
+            .map(Self::from_open)
+            .map_err(|_| -i64::from(libc::EIO))
+    }
+
+    /// Close this descriptor, surfacing any OS error. The caller that
+    /// doesn't care about the error just drops it.
+    pub(crate) fn close(mut self) -> std::io::Result<()> {
+        let fd = self.fd.take().expect("a tool descriptor closes once");
+        close_number(fd.into_raw_fd())
+    }
+}
+
+impl AsRawFd for ToolDescriptor {
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd
+            .as_ref()
+            .expect("a tool descriptor holds its descriptor until it closes")
+            .as_raw_fd()
+    }
+}
+
+impl Drop for ToolDescriptor {
+    fn drop(&mut self) {
+        if let Some(fd) = self.fd.take() {
+            let _ = close_number(fd.into_raw_fd());
+        }
+    }
+}
+
+/// Close `fd` with a raw `SYS_close`. Private, and called only with a
+/// number a [`ToolDescriptor`] has just given up, which is what makes
+/// the close the owner's rather than any caller's.
+fn close_number(fd: RawFd) -> std::io::Result<()> {
+    // SAFETY: `close` reads only the descriptor number it's given.
+    let result = unsafe { crate::util::raw_syscall(libc::SYS_close, [fd as u64, 0, 0, 0, 0, 0]) };
+    crate::util::raw_zero_result(result)
+}
+
+/// Open `path` with `O_PATH | O_CLOEXEC` in the tool process, by the raw
+/// syscall like every other probe here. The C library's `open` isn't an
+/// option: under the in-guest backends it's the guest's, so an interposed
+/// one could hand this module a descriptor the guest chose, and
+/// `mount_root_below_task_root` would then judge a mount below it.
+pub(crate) fn open_path_cloexec(path: &CStr) -> std::io::Result<ToolDescriptor> {
+    raw_openat(libc::AT_FDCWD, path, libc::O_PATH)
+        .map_err(|raw| std::io::Error::from_raw_os_error(-raw as i32))
+}
+
+/// A raw `statfs`/`fstatfs` result as an answer or its errno, so no caller
+/// can take a failure for a filesystem.
+#[allow(
+    dead_code,
+    reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+)]
+pub(crate) fn statfs_answer(result: i64) -> Result<(), Errno> {
+    crate::util::raw_result(result)
+        .map(|_| ())
+        .map_err(|error| Errno::new(error.raw_os_error().expect("a raw result is an errno")))
+}
+
+/// Issue raw `SYS_fstatfs(fd)` in the tool process, returning the kernel's
+/// result and the buffer's filesystem magic (`f_type`), which the caller
+/// reads only where the result is a success.
+// GNU declares this kernel word as i64, musl as u64; retain its bits in
+// the common signed result, including filesystem magic values with bit 63 set.
+#[allow(clippy::unnecessary_cast)]
+#[allow(
+    dead_code,
+    reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+)]
+fn raw_fstatfs(fd: RawFd) -> (i64, i64) {
+    let mut found = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: the buffer is writable and as large as the kernel's `statfs`,
+    // and is initialized by `SYS_fstatfs` when it returns 0. It started
+    // zeroed, so the record is valid even where the call failed.
+    unsafe {
+        let result = crate::util::raw_syscall(
+            libc::SYS_fstatfs,
+            [fd as u64, found.as_mut_ptr() as u64, 0, 0, 0, 0],
+        );
+        (result, found.assume_init().f_type as i64)
+    }
+}
+
+/// Read the filesystem magic (`f_type`) of `fd` via raw `SYS_fstatfs`,
+/// returning `None` on failure.
+#[allow(
+    dead_code,
+    reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+)]
+pub(crate) fn raw_fstatfs_type(fd: RawFd) -> Option<i64> {
+    let (result, f_type) = raw_fstatfs(fd);
+    (result == 0).then_some(f_type)
+}
+
+/// [`raw_fstatfs_type`], keeping a failed probe's errno for a caller that
+/// must refuse it rather than read it as another filesystem.
+#[allow(
+    dead_code,
+    reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+)]
+pub(crate) fn raw_fstatfs_type_answer(fd: RawFd) -> Result<i64, Errno> {
+    let (result, f_type) = raw_fstatfs(fd);
+    statfs_answer(result).map(|()| f_type)
+}
+
+/// Issue raw `SYS_statfs(path)` in the tool process, returning the kernel's
+/// result and the buffer's filesystem magic (`f_type`), which the caller
+/// reads only where the result is a success.
+#[allow(clippy::unnecessary_cast)]
+#[allow(
+    dead_code,
+    reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+)]
+fn raw_statfs(path: &CStr) -> (i64, i64) {
+    let mut found = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: `path` is NUL-terminated, `found` is writable for `statfs`,
+    // and is initialized by `SYS_statfs` when it returns 0. It started
+    // zeroed, so the record is valid even where the call failed.
+    unsafe {
+        let result = crate::util::raw_syscall(
+            Sysno::statfs as i64,
+            [path.as_ptr() as u64, found.as_mut_ptr() as u64, 0, 0, 0, 0],
+        );
+        (result, found.assume_init().f_type as i64)
+    }
+}
+
+/// Read the filesystem magic (`f_type`) of `path` via raw `SYS_statfs` without
+/// allocating a descriptor (used by the in-guest `EMFILE` fallback walk).
+#[allow(
+    dead_code,
+    reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+)]
+pub(crate) fn raw_statfs_type(path: &CStr) -> Option<i64> {
+    let (result, f_type) = raw_statfs(path);
+    (result == 0).then_some(f_type)
+}
+
+/// [`raw_statfs_type`], keeping a failed probe's errno for a caller that
+/// must tell an absent path from a probe that wouldn't answer.
+#[allow(
+    dead_code,
+    reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+)]
+pub(crate) fn raw_statfs_type_answer(path: &CStr) -> Result<i64, Errno> {
+    let (result, f_type) = raw_statfs(path);
+    statfs_answer(result).map(|()| f_type)
+}
+
+/// Issue raw `SYS_statx(dirfd, path, flags, mask)` in the tool process,
+/// returning either the initialized `Statx` record or the raw negative kernel
+/// return value.
+#[allow(
+    dead_code,
+    reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+)]
+pub(crate) fn raw_statx(dirfd: RawFd, path: &CStr, flags: i32, mask: u32) -> Result<Statx, i64> {
+    let mut found = std::mem::MaybeUninit::<Statx>::zeroed();
+    // SAFETY: `path` is NUL-terminated, `found` is writable for `Statx`, and is
+    // initialized by `SYS_statx` on non-negative return.
+    unsafe {
+        let result = crate::util::raw_syscall(
+            libc::SYS_statx,
+            [
+                dirfd as u64,
+                path.as_ptr() as u64,
+                flags as u64,
+                u64::from(mask),
+                found.as_mut_ptr() as u64,
+                0,
+            ],
+        );
+        if result < 0 {
+            Err(result)
+        } else {
+            Ok(found.assume_init())
+        }
+    }
+}
+
+/// Issue raw `newfstatat`/`fstatat(dirfd, path, flags)` in the tool process
+/// (fallback when an inherited host seccomp filter denies `statx` with
+/// `ENOSYS`/`EPERM`).
+#[allow(
+    dead_code,
+    reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+)]
+pub(crate) fn raw_fstatat(dirfd: RawFd, path: &CStr, flags: i32) -> Result<libc::stat, i64> {
+    let mut found = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `path` is NUL-terminated, `found` is writable for `libc::stat`,
+    // and is initialized on non-negative return.
+    unsafe {
+        let result = crate::util::raw_syscall(
+            crate::arch::FSTATAT as i64,
+            [
+                dirfd as u64,
+                path.as_ptr() as u64,
+                found.as_mut_ptr() as u64,
+                flags as u64,
+                0,
+                0,
+            ],
+        );
+        if result < 0 {
+            Err(result)
+        } else {
+            Ok(found.assume_init())
+        }
+    }
+}
+
+/// Issue raw `SYS_read(fd, buf)` in the tool process.
+pub(crate) fn raw_read(fd: RawFd, buf: &mut [u8]) -> i64 {
+    // SAFETY: `buf` is writable for `buf.len()`.
+    unsafe {
+        crate::util::raw_syscall(
+            libc::SYS_read,
+            [
+                fd as u64,
+                buf.as_mut_ptr() as u64,
+                buf.len() as u64,
+                0,
+                0,
+                0,
+            ],
+        )
+    }
+}
+
+/// Issue raw `SYS_readlinkat(dirfd, path, buf)` in the tool process.
+#[allow(
+    dead_code,
+    reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+)]
+pub(crate) fn raw_readlinkat(dirfd: RawFd, path: &CStr, buf: &mut [u8]) -> i64 {
+    // SAFETY: `path` is NUL-terminated and `buf` is writable for `buf.len()`.
+    unsafe {
+        crate::util::raw_syscall(
+            libc::SYS_readlinkat,
+            [
+                dirfd as u64,
+                path.as_ptr() as u64,
+                buf.as_mut_ptr() as u64,
+                buf.len() as u64,
+                0,
+                0,
+            ],
+        )
+    }
+}
+
+/// Issue raw `SYS_openat(dirfd, path, flags | O_CLOEXEC, 0)` in the tool
+/// process, as the descriptor it opened or the kernel's negative errno.
+#[allow(
+    dead_code,
+    reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+)]
+pub(crate) fn raw_openat(dirfd: RawFd, path: &CStr, flags: i32) -> Result<ToolDescriptor, i64> {
+    // SAFETY: `path` is NUL-terminated; the result is a descriptor or -errno.
+    ToolDescriptor::opened(unsafe {
+        crate::util::raw_syscall(
+            libc::SYS_openat,
+            [
+                dirfd as u64,
+                path.as_ptr() as u64,
+                (flags | libc::O_CLOEXEC) as u64,
+                0,
+                0,
+                0,
+            ],
+        )
+    })
+}
+
+/// Issue raw `SYS_pread64(fd, buf, offset)` in the tool process.
+#[allow(
+    dead_code,
+    reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+)]
+pub(crate) fn raw_pread64(fd: RawFd, buf: &mut [u8], offset: u64) -> i64 {
+    // SAFETY: `buf` is writable for `buf.len()`.
+    unsafe {
+        crate::util::raw_syscall(
+            libc::SYS_pread64,
+            [
+                fd as u64,
+                buf.as_mut_ptr() as u64,
+                buf.len() as u64,
+                offset,
+                0,
+                0,
+            ],
+        )
+    }
+}
+
+/// Issue raw `SYS_faccessat2(dirfd, path, mode, flags)` in the tool process.
+#[allow(
+    dead_code,
+    reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+)]
+pub(crate) fn raw_faccessat2(dirfd: RawFd, path: &CStr, mode: i32, flags: i32) -> i64 {
+    // SAFETY: `path` is NUL-terminated.
+    unsafe {
+        crate::util::raw_syscall(
+            Sysno::faccessat2 as i64,
+            [
+                dirfd as u64,
+                path.as_ptr() as u64,
+                mode as u64,
+                flags as u64,
+                0,
+                0,
+            ],
+        )
+    }
+}
+
+/// Issue raw `SYS_openat2(dirfd, path, how, 24)` in the tool process, as
+/// the descriptor it opened or the kernel's negative errno.
+#[allow(
+    dead_code,
+    reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+)]
+pub(crate) fn raw_openat2(
+    dirfd: RawFd,
+    path: &CStr,
+    how: &[u8; 24],
+) -> Result<ToolDescriptor, i64> {
+    // SAFETY: `path` is NUL-terminated and `how` is 24 readable bytes.
+    ToolDescriptor::opened(unsafe {
+        crate::util::raw_syscall(
+            libc::SYS_openat2,
+            [
+                dirfd as u64,
+                path.as_ptr() as u64,
+                how.as_ptr() as u64,
+                how.len() as u64,
+                0,
+                0,
+            ],
+        )
+    })
+}
+
+/// A `stat` with every field zero, for a caller that sets the fields it
+/// knows and invents nothing else.
+#[allow(
+    dead_code,
+    reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+)]
+pub(crate) fn zeroed_stat() -> libc::stat {
+    // SAFETY: `libc::stat` is plain data, so an all-zero value is valid.
+    unsafe { std::mem::zeroed() }
+}
+
+/// The kernel's `stat` for descriptor `fd`, by the raw syscall rather
+/// than libc's interposable wrapper, or `None` where it fails.
+#[allow(
+    dead_code,
+    reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+)]
+pub(crate) fn raw_fstat(fd: u64) -> Option<libc::stat> {
+    let mut stat = zeroed_stat();
+    // SAFETY: fstat writes only into `stat`.
+    let status = unsafe {
+        crate::util::raw_syscall(libc::SYS_fstat, [fd, (&raw mut stat) as u64, 0, 0, 0, 0])
+    };
+    crate::util::raw_zero_result(status).ok().map(|_| stat)
+}
+
+/// Whether process `pid` no longer exists, by signal 0 to the process
+/// rather than to its leader, which can be gone beside live siblings.
+#[allow(
+    dead_code,
+    reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+)]
+pub(crate) fn process_is_gone(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists and may be
+    // signalled. Raw, since the C library under the in-guest backends is
+    // the guest's and its answer could be the guest's too.
+    let result = unsafe { crate::util::raw_syscall(libc::SYS_kill, [pid as u64, 0, 0, 0, 0, 0]) };
+    result == -i64::from(libc::ESRCH)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An open hands back the owner of what it opened, and closing that
+    /// owner is what closes the descriptor. The compile-time half matters
+    /// as much as the run: there's no public constructor and no number
+    /// this test could pass to a close, which is what keeps safe code from
+    /// closing a descriptor somebody else holds.
+    #[test]
+    fn only_an_open_makes_a_descriptor_its_caller_can_close() {
+        let root = open_path_cloexec(c"/").expect("the root opens O_PATH");
+        assert!(root.as_raw_fd() >= 0);
+        assert!(raw_fstat(root.as_raw_fd() as u64).is_some());
+        root.close().expect("closing the owner closes it");
+
+        let opened = raw_openat(libc::AT_FDCWD, c"/", libc::O_PATH)
+            .expect("the root opens through openat too");
+        assert!(raw_fstat(opened.as_raw_fd() as u64).is_some());
+        drop(opened);
+    }
+
+    /// A failed open owns nothing, and a result no descriptor fits in
+    /// doesn't wrap into a number the owner would later close.
+    #[test]
+    fn a_failed_open_owns_no_descriptor() {
+        let missing = c"/hermit-tool-descriptor-no-such-name";
+        assert_eq!(
+            open_path_cloexec(missing)
+                .err()
+                .and_then(|e| e.raw_os_error()),
+            Some(libc::ENOENT)
+        );
+        assert_eq!(
+            raw_openat(libc::AT_FDCWD, missing, libc::O_PATH).err(),
+            Some(-i64::from(libc::ENOENT))
+        );
+        assert_eq!(
+            ToolDescriptor::opened(-i64::from(libc::EINTR)).err(),
+            Some(-i64::from(libc::EINTR))
+        );
+        assert_eq!(
+            ToolDescriptor::opened(i64::from(RawFd::MAX) + 1).err(),
+            Some(-i64::from(libc::EIO))
+        );
+    }
+    /// Signal 0 by the raw syscall: this process exists, and a pid no
+    /// process holds doesn't.
+    #[test]
+    fn a_gone_process_is_gone_by_the_raw_syscall() {
+        assert!(!process_is_gone(std::process::id() as i32));
+        // Past every pid_max Linux allows, so nothing holds it.
+        assert!(process_is_gone(i32::MAX));
+    }
+}

@@ -73,9 +73,11 @@ use std::ffi::CString;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::ffi::OsStringExt;
+#[cfg(test)]
 use std::os::unix::fs::MetadataExt;
 use std::path::Component;
 use std::path::Path;
@@ -514,12 +516,12 @@ fn procfs_mounts_at(
     // the device.
     type Key = (u64, Option<u64>, u64, u64, PathBuf, u64);
     static PROCFS_DEVICES: OnceLock<Mutex<HashMap<Key, Arc<[ProcfsMount]>>>> = OnceLock::new();
-    let namespace = std::fs::metadata(task.join("ns/mnt"))?;
+    let namespace = identify(&task.join("ns/mnt"), true)?;
     let root_link = task.join("root");
     let root = identify(&root_link, true)?;
-    let root_path = std::fs::read_link(&root_link)?;
+    let root_path = read_link(&root_link)?;
     let key = (
-        namespace.ino(),
+        namespace.inode,
         root.mount_id,
         root.device,
         root.inode,
@@ -556,11 +558,31 @@ pub(crate) fn descriptor_procfs_path(
     device: u64,
     inode: u64,
 ) -> Result<Option<PathBuf>, String> {
-    let link = task.join("fd").join(fd.to_string());
+    descriptor_procfs_path_in(task, task, fd, device, inode)
+}
+
+/// [`descriptor_procfs_path`] where the descriptor and the mount table
+/// belong to different tasks: `link_task` holds descriptor `fd`, and
+/// `table_task` is the guest whose mount namespace and root name the
+/// mount it was reached through. A tool that opened the object itself
+/// needs both, because its own `/proc/thread-self` is right for the
+/// link and wrong for the table -- a guest in a fresh mount namespace
+/// (`CLONE_NEWNS`) has fresh mount IDs for the very same mounts, and
+/// the tool's table lists none of them. The mount-root check resolves
+/// below the guest's root for the same reason: the guest's `/proc` is a
+/// different mount from the tool's, however alike their paths look.
+pub(crate) fn descriptor_procfs_path_in(
+    link_task: &Path,
+    table_task: &Path,
+    fd: i32,
+    device: u64,
+    inode: u64,
+) -> Result<Option<PathBuf>, String> {
+    let link = link_task.join("fd").join(fd.to_string());
     if !is_on_procfs(&link, device, inode)? {
         return Ok(None);
     }
-    let mounts = procfs_mounts_at(task, device, false)
+    let mounts = procfs_mounts_at(table_task, device, false)
         .map_err(|error| {
             format!(
                 "cannot read task mount table: {}",
@@ -573,8 +595,8 @@ pub(crate) fn descriptor_procfs_path(
         &mounts,
         mount_id,
         &canonical,
-        || procfs_mounts_at(task, device, true),
-        mount_root,
+        || procfs_mounts_at(table_task, device, true),
+        |point| mount_root_below_task_root(table_task, point),
     )
     .map(Some)
 }
@@ -600,20 +622,15 @@ const INTERRUPTED_ATTEMPTS: usize = 8;
 fn read_checking_close(path: &str) -> io::Result<Vec<u8>> {
     let c_path = c_path(Path::new(path))?;
     let fd = retrying_interrupted("open", path, || {
-        // SAFETY: `c_path` is NUL-terminated.
-        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-        if fd < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(fd)
-        }
+        crate::r#unsafe::raw_openat(libc::AT_FDCWD, &c_path, libc::O_RDONLY)
+            .map_err(|raw| io::Error::from_raw_os_error(-raw as i32))
     })?;
-    let read = read_to_end(fd, path);
-    // SAFETY: `fd` is the descriptor open returned, and nothing else uses it.
-    if unsafe { libc::close(fd) } != 0 {
+    let number = fd.as_raw_fd();
+    let read = read_to_end(number, path);
+    if let Err(error) = fd.close() {
         return Err(io::Error::other(format!(
-            "cannot close descriptor {fd} of {path}: {}",
-            describe_io_error(&io::Error::last_os_error())
+            "cannot close descriptor {number} of {path}: {}",
+            describe_io_error(&error)
         )));
     }
     read
@@ -627,9 +644,8 @@ fn read_to_end(fd: RawFd, path: &str) -> io::Result<Vec<u8>> {
     let mut chunk = [0u8; 4096];
     loop {
         let count = retrying_interrupted("read", path, || {
-            // SAFETY: `chunk` is writable for its whole length.
-            let count = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
-            usize::try_from(count).map_err(|_| io::Error::last_os_error())
+            let count = crate::r#unsafe::raw_read(fd, &mut chunk);
+            usize::try_from(count).map_err(|_| io::Error::from_raw_os_error(-count as i32))
         })?;
         if count == 0 {
             return Ok(contents);
@@ -878,7 +894,7 @@ fn within_table(
 pub(crate) fn inspect_link(link: &Path, device: u64, inode: u64) -> Result<(PathBuf, u64), String> {
     let mount_id = check_link_object(link, device, inode)?
         .ok_or_else(|| format!("the kernel does not report the mount of {}", link.display()))?;
-    let canonical = std::fs::read_link(link).map_err(|error| {
+    let canonical = read_link(link).map_err(|error| {
         format!(
             "cannot read the link {}: {}",
             link.display(),
@@ -909,18 +925,9 @@ pub(crate) fn is_on_procfs(link: &Path, device: u64, inode: u64) -> Result<bool,
     check_link_object(link, device, inode)?;
     let path = CString::new(link.as_os_str().as_bytes())
         .map_err(|_| format!("{} contains a NUL byte", link.display()))?;
-    let mut buf = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: `path` is NUL-terminated and `buf` is large enough for statfs.
-    if unsafe { libc::statfs(path.as_ptr(), buf.as_mut_ptr()) } != 0 {
-        return Err(format!(
-            "cannot statfs {}: {}",
-            link.display(),
-            describe_io_error(&io::Error::last_os_error())
-        ));
-    }
-    // SAFETY: statfs succeeded, so it filled `buf`.
-    Ok(unsafe { buf.assume_init() }.f_type as u64
-        == reverie::syscalls::linux_abi::PROC_SUPER_MAGIC as u64)
+    let f_type = crate::r#unsafe::raw_statfs_type_answer(&path)
+        .map_err(|errno| format!("cannot statfs {}: {}", link.display(), errno))?;
+    Ok(f_type as u64 == reverie::syscalls::linux_abi::PROC_SUPER_MAGIC as u64)
 }
 
 /// Requires that the magic link `link` lead to inode `inode` on `device`, and
@@ -975,20 +982,39 @@ fn c_path(path: &Path) -> io::Result<CString> {
         .map_err(|_| io::Error::other(format!("{} contains a NUL byte", path.display())))
 }
 
+/// What the link at `path` names, by the raw syscall. Every probe in this
+/// file goes that way, since under the in-guest backends the C library is
+/// the guest's: an interposed `readlink` could forge a task's root, and
+/// the mount check below it would then resolve where the guest chose.
+fn read_link(path: &Path) -> io::Result<PathBuf> {
+    let path = c_path(path)?;
+    let mut buf = [0_u8; 4096];
+    for _ in 0..INTERRUPTED_ATTEMPTS {
+        let count = crate::r#unsafe::raw_readlinkat(libc::AT_FDCWD, &path, &mut buf);
+        if count == -i64::from(libc::EINTR) {
+            continue;
+        }
+        if count < 0 {
+            return Err(io::Error::from_raw_os_error(-count as i32));
+        }
+        if count as usize == buf.len() {
+            return Err(io::Error::other("a procfs link names more than 4096 bytes"));
+        }
+        return Ok(PathBuf::from(OsString::from_vec(
+            buf[..count as usize].to_vec(),
+        )));
+    }
+    Err(io::Error::other(format!(
+        "the readlink was interrupted in each of {INTERRUPTED_ATTEMPTS} attempts"
+    )))
+}
+
 /// The identity of the file at `path`, looked up from the directory `dirfd`
 /// with the statx flags `flags`.
 fn identify_at(dirfd: RawFd, path: &CStr, flags: i32) -> io::Result<FileIdentity> {
-    let mut buf = std::mem::MaybeUninit::<reverie::syscalls::linux_abi::Statx>::zeroed();
     let mask = reverie::syscalls::linux_abi::STATX_INO | reverie::syscalls::linux_abi::STATX_MNT_ID;
-    // SAFETY: `path` is NUL-terminated and `buf` is large enough for statx.
-    if unsafe {
-        reverie::syscalls::linux_abi::statx(dirfd, path.as_ptr(), flags, mask, buf.as_mut_ptr())
-    } != 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: statx succeeded, so it filled `buf`.
-    let found = unsafe { buf.assume_init() };
+    let found = crate::r#unsafe::raw_statx(dirfd, path, flags, mask)
+        .map_err(|raw| io::Error::from_raw_os_error(-raw as i32))?;
     if found.stx_mask & reverie::syscalls::linux_abi::STATX_INO == 0 {
         return Err(io::Error::other("statx reported no inode number"));
     }
@@ -1017,34 +1043,59 @@ fn identify_at(dirfd: RawFd, path: &CStr, flags: i32) -> io::Result<FileIdentity
 /// (the lookup of an earlier component can, as any lookup's can), and must
 /// close, as for [`read_checking_close`].
 pub(crate) fn mount_root(path: &Path) -> io::Result<Option<u64>> {
-    let path = c_path(path)?;
-    // SAFETY: `open_how` holds only integers, and zero is the value the
-    // kernel requires of every field this call does not set.
-    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-    how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
-    how.resolve = libc::RESOLVE_NO_SYMLINKS;
-    // SAFETY: `path` is NUL-terminated, and `how` is an `open_how` of the
-    // size passed. glibc has no wrapper for openat2.
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            libc::AT_FDCWD,
-            path.as_ptr(),
-            &how as *const libc::open_how,
-            std::mem::size_of::<libc::open_how>(),
-        )
+    mount_root_at(libc::AT_FDCWD, path)
+}
+
+/// The ID of the mount whose root `point` leads to in `task`'s mount
+/// namespace, where `point` is a mount point in the frame
+/// [`procfs_mounts_at`] gives it: below the path the task's root reads
+/// as. The check opens the point below a descriptor on that root, so a
+/// task in a fresh mount namespace is judged by its own mounts rather
+/// than by the calling thread's, whose `/proc` sits at the same path
+/// and is another mount. A point outside the root's frame keeps the
+/// calling thread's resolution, which is all anyone can say about it.
+pub(crate) fn mount_root_below_task_root(task: &Path, point: &Path) -> io::Result<Option<u64>> {
+    let root_link = task.join("root");
+    let root_path = read_link(&root_link)?;
+    let Some(relative) = point.strip_prefix(&root_path).ok() else {
+        return mount_root(point);
     };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let fd = RawFd::try_from(fd)
-        .map_err(|_| io::Error::other(format!("openat2 returned {fd}, which is no descriptor")))?;
-    let found = identify_at(fd, c"", libc::AT_EMPTY_PATH | libc::AT_NO_AUTOMOUNT);
-    // SAFETY: `fd` is the descriptor openat2 opened, and nothing else uses it.
-    if unsafe { libc::close(fd) } != 0 {
+    let root = c_path(&root_link)?;
+    let fd = crate::r#unsafe::open_path_cloexec(&root)?;
+    let number = fd.as_raw_fd();
+    let found = mount_root_at(
+        number,
+        if relative.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            relative
+        },
+    );
+    if let Err(err) = fd.close() {
         return Err(io::Error::other(format!(
-            "cannot close descriptor {fd}: {}",
-            describe_io_error(&io::Error::last_os_error())
+            "cannot close descriptor {number}: {}",
+            describe_io_error(&err)
+        )));
+    }
+    found
+}
+
+/// [`mount_root`] below the directory descriptor `dirfd`.
+fn mount_root_at(dirfd: RawFd, path: &Path) -> io::Result<Option<u64>> {
+    let path = c_path(path)?;
+    // `open_how`: flags, mode, resolve, each a u64 the kernel requires
+    // zero where this call doesn't set it.
+    let mut how = [0_u8; 24];
+    how[..8].copy_from_slice(&((libc::O_PATH | libc::O_CLOEXEC) as u64).to_ne_bytes());
+    how[16..].copy_from_slice(&libc::RESOLVE_NO_SYMLINKS.to_ne_bytes());
+    let fd = crate::r#unsafe::raw_openat2(dirfd, &path, &how)
+        .map_err(|raw| io::Error::from_raw_os_error(-raw as i32))?;
+    let number = fd.as_raw_fd();
+    let found = identify_at(number, c"", libc::AT_EMPTY_PATH | libc::AT_NO_AUTOMOUNT);
+    if let Err(error) = fd.close() {
+        return Err(io::Error::other(format!(
+            "cannot close descriptor {number}: {}",
+            describe_io_error(&error)
         )));
     }
     let found = found?;

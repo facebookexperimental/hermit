@@ -22,11 +22,11 @@
 # scope, verified: test-package detcore-testutils: no normal or build dependency chain from a production package reaches it
 # scope, verified: test-package hermit-test-workdir: no normal or build dependency chain from a production package reaches it
 # scope, verified: test-package test-allocator: no normal or build dependency chain from a production package reaches it
-total 1888
+total 1893
 total-allow 1
 total-test-only 3
 total-unreached 436
-total-outside 1840
+total-outside 1830
 total-external-root 1
 ci/manifest-plan/src/bin/nextest-cpu-wrapper.rs 61
 ci/manifest-plan/src/invocation_cgroup.rs 24
@@ -59,7 +59,6 @@ detcore/src/nonwaiting_write.rs 16
 detcore/src/page.rs 1
 detcore/src/pidfd_self.rs 2
 detcore/src/preemptions/reserved_input.rs 1
-detcore/src/procfs_inode.rs 10
 detcore/src/random.rs 1
 detcore/src/scheduler.rs 10
 detcore/src/scheduler/discarded_at_send.rs 4
@@ -89,7 +88,7 @@ detcore/src/tool_global.rs 15
 detcore/src/tool_global/mapping_capture.rs 8
 detcore/src/tool_global/native_exec.rs 2
 detcore/src/tool_local.rs 23
-detcore/src/unsafe.rs 37
+detcore/src/unsafe.rs 52
 detcore/src/util.rs 27
 detcore/tests/lit/child_should_inherit_fds/main.rs 4
 detcore/tests/lit/close_on_exec/main.rs 3
@@ -331,7 +330,7 @@ unreached tests/isolation/conformance.rs 4
 unreached tests/manifest-cli.rs 0
 outside . 20
 outside ci/manifest-plan 164
-outside detcore 313
+outside detcore 303
 outside detcore-liteinst 145
 outside detcore/tests 37
 outside flaky-tests 2
@@ -343,6 +342,7 @@ outside inguest-engine 254
 outside tests 54
 external-root reverie 1
 justify detcore-model/src/unsafe.rs 4 P3H moves detcore-model's CPUID-faulting probe (fork, arch_prctl, _exit, waitpid) from src/host_capability.rs into src/unsafe.rs behind the safe arch_prctl_set_cpuid_off(); the /dev/kvm probe moves to std, removing 4 more; the crate's outside count falls from 8 to 0
+justify detcore/src/unsafe.rs 52 adds the safe tool-side syscall wrappers (ToolDescriptor, whose opens are its one FromRawFd and whose private raw close only its owner reaches, open_path_cloexec, raw_fstatfs_type, raw_statfs_type, raw_statx, raw_fstatat, raw_read, raw_readlinkat, raw_openat, raw_pread64, raw_faccessat2, raw_openat2) for the init-boundary foreign-task walk, statx seccomp fallback, EMFILE path walk, task-root mount probe, and procfs fstatfs discovery, and D141231958 moves setup_stdio fstat into src/unsafe.rs behind raw_fstat(), shared by stdin and the per-stream anonymous checks; the stack tip also moves its signal-0 process probe here behind process_is_gone() (the token past 51), while its SO_DOMAIN listener-family read goes through the recording instead of a tool-side copy, while its errno-keeping statfs and fstatfs probes share the wrappers above, its replayed stat shares zeroed_stat() with raw_fstat(), and its aarch64 ppoll timeout is reserved as a writable stack cell instead of converted with into_mut; procfs_inode gives up its ten tokens to the same wrappers, since its probes must not go through a C library the guest may own, and detcore outside falls to 303
 justify hermit-cli/src/unsafe.rs 7 the KVM launch asks each standard stream for its filesystem and status flags, so Detcore can settle an ordinary launch descriptor without injecting a call into the guest; fstatfs and F_GETFL went into the crate's unsafe module behind the safe descriptor_filesystem_and_status_flags(), so the crate's outside count doesn't move
 justify-allow detcore-model/src/lib.rs 1 the crate root's expect(unsafe_code) on mod r#unsafe, the only unsafe-admitting attribute in detcore-model, which is otherwise under deny(unsafe_code)
 justify-unreached scripts/changelog.rs 0 a rust-script (one file per unreleased changelog entry) that a Buck contract check builds by path; no Cargo target reaches it, and it holds no unsafe (D140687269 landed it after this diff's original base)
