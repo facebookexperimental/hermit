@@ -10,21 +10,21 @@
 //!
 //! reverie-kvm reserves host address space for guest memory (its README,
 //! "Host address space"): the guest memory size Hermit gives it for every
-//! live guest process, once more while an exec validates its new image, and,
-//! for an exited child, until the child's host thread releases it, which can
-//! be after the parent has gone on. `RLIMIT_AS` counts every reserved byte,
-//! though only the pages a guest touches use memory. The peak therefore
-//! follows the guest's process tree and the host's thread scheduling, and a
-//! run under a finite limit stops wherever those put it: on the same command
-//! one run completes and the next does not
+//! live guest process, and, for an exited child, until the child's host thread
+//! releases it, which can be after the parent has gone on. `RLIMIT_AS` counts
+//! every reserved byte, though only the pages a guest touches use memory. The
+//! peak therefore follows the guest's process tree and the host's thread
+//! scheduling, and a run under a finite limit stops wherever those put it: on
+//! the same command one run completes and the next does not
 //! (<https://github.com/rrnewton/reverie/issues/1225>). Hermit refuses such a
 //! run before the guest starts instead, by name and on every run.
 //!
 //! This is launch policy, about Hermit's own process. It never raises the
 //! limit, and it does not touch the guest's view of `RLIMIT_AS`, which
-//! Detcore models as before. The backend still refuses, by name, an exec
-//! whose memory a host refuses for another reason (a limit lowered after
-//! launch, `vm.max_map_count`), and the run ends on that refusal.
+//! Detcore models as before. An exec reserves no guest memory, but the backend
+//! reads the new program's whole file into this process. Should the host
+//! refuse that memory (under a limit lowered after launch, say), the backend
+//! refuses the exec by name, and the run ends on that refusal.
 
 use std::fmt;
 
@@ -78,14 +78,14 @@ impl fmt::Display for KvmAddressSpaceRefusal {
             f,
             "kvm_address_space_limit: --backend=kvm refuses to start under a finite RLIMIT_AS \
              (soft {}, hard {}): the KVM backend reserves {guest_memory} of host address space \
-             for every guest process, plus {guest_memory} more for each exec in flight, and \
-             RLIMIT_AS counts every reserved byte although only the pages a guest touches use \
-             memory, so no finite limit fits every process tree, and under one a run would stop \
-             wherever the guest's process tree and host thread scheduling put the peak; Hermit \
-             does not raise the limit itself; run Hermit with an unlimited address-space limit \
-             (`ulimit -v unlimited`, which needs an unlimited hard limit or privilege) and bound \
-             its memory with a cgroup instead (memory.max, which charges the memory the run \
-             uses, not the address space it reserves); the guest has not started",
+             for every guest process, and RLIMIT_AS counts every reserved byte although only the \
+             pages a guest touches use memory, so no finite limit fits every process tree, and \
+             under one a run would stop wherever the guest's process tree and host thread \
+             scheduling put the peak; Hermit does not raise the limit itself; run Hermit with an \
+             unlimited address-space limit (`ulimit -v unlimited`, which needs an unlimited hard \
+             limit or privilege) and bound its memory with a cgroup instead (memory.max, which \
+             charges the memory the run uses, not the address space it reserves); the guest has \
+             not started",
             limit_text(self.soft),
             limit_text(self.hard),
         )
@@ -171,12 +171,11 @@ mod tests {
                 )),
                 "{text}"
             );
-            // The reason, in GiB: 3 GiB per guest process, plus 3 GiB per
-            // exec in flight.
+            // The reason, in GiB: 3 GiB per guest process, and no more.
             assert!(
                 text.contains(
                     "reserves 3 GiB (3221225472 bytes) of host address space for every guest \
-                     process, plus 3 GiB (3221225472 bytes) more for each exec in flight"
+                     process, and RLIMIT_AS counts every reserved byte"
                 ),
                 "{text}"
             );

@@ -385,8 +385,8 @@ shares the caller's network and remains incompatible with `--strict`.
 SaBRe and e9patch use their patching repository's static frontends. Core KVM
 requires read-write `/dev/kvm` access plus a guest-kernel ABI, and an unlimited
 address-space limit: it reserves 3 GiB of host address space for every guest
-process, plus 3 GiB for each exec in flight, so Hermit refuses to start it under a finite
-`RLIMIT_AS` (`kvm_address_space_limit`, exit 122; see
+process, so Hermit refuses to start it under a finite `RLIMIT_AS`
+(`kvm_address_space_limit`, exit 122; see
 [ERROR_CATALOG.md](ERROR_CATALOG.md)). Bound its memory with a cgroup instead.
 
 On KVM, Detcore decides a guest's `flock(2)` locks inside the run and does not

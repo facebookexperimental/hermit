@@ -36322,16 +36322,17 @@ fn run_kvm_nonleader_exec_is_policy_refusal() {
 
 /// Under a finite soft `RLIMIT_AS`, `hermit --backend=kvm run` refuses to
 /// start (exit 122), naming both limits, the reason no finite limit fits (3 GiB
-/// reserved per guest process plus 3 GiB per exec in flight) and the remedy,
-/// before the guest runs; the same command unlimited runs the guest.
+/// reserved per guest process) and the remedy, before the guest runs; the same
+/// command unlimited runs the guest.
 #[test]
 fn run_kvm_refuses_a_finite_soft_address_space_limit_before_the_guest_starts() {
     kvm_host_resources::launch_refusal();
 }
 
-/// An exec whose validation memory the host refuses (the supervisor's soft
-/// `RLIMIT_AS` lowered from outside once the guest runs) ends the run with the
-/// backend's named refusal (exit 122); the guest never sees ENOMEM.
+/// An exec whose program the host refuses the memory to read (the supervisor's
+/// soft `RLIMIT_AS` lowered from outside once the guest runs) ends the run with
+/// the backend's named refusal (exit 122); the guest never sees ENOMEM. An
+/// exec of an ordinary program under that limit runs.
 #[test]
 fn run_kvm_an_exec_the_host_refuses_memory_for_is_a_policy_refusal_not_a_guest_enomem() {
     kvm_host_resources::exec_refusal();

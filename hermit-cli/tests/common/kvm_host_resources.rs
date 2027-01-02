@@ -21,16 +21,19 @@ const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
 
 /// The KVM backend's guest memory size under Hermit, which it reserves for
-/// every guest process and once more for each exec in flight.
+/// every guest process.
 const GUEST_MEMORY: u64 = 3 * GIB;
+
+/// How long the exec test makes its large program ([`exec_refusal`]).
+const LARGE_PROGRAM: u64 = 256 * MIB;
 
 /// The launch test's smallest limit lies below one reservation
 /// ([`launch_refusal`]).
 const _: () = assert!(2 * GIB < GUEST_MEMORY);
 
 /// The launch refusal's reason, as it names it.
-const RESERVATIONS: &str = "reserves 3 GiB (3221225472 bytes) of host address space for every \
-     guest process, plus 3 GiB (3221225472 bytes) more for each exec in flight";
+const RESERVATIONS: &str =
+    "reserves 3 GiB (3221225472 bytes) of host address space for every guest process, and";
 
 /// This process's soft and hard `RLIMIT_AS`.
 fn address_space_limit() -> libc::rlimit {
@@ -267,17 +270,18 @@ fn kvm_supervisor() -> u32 {
 }
 
 /// An exec whose memory the host refuses ends the run as a policy refusal,
-/// and the guest never sees an ENOMEM. A KVM exec first loads the new image
-/// into a validation memory as large as the guest's (3 GiB), a reservation of
-/// Hermit's own process. Launch refuses any finite `RLIMIT_AS`, so this
-/// lowers the supervisor's soft limit from outside once the guest is
-/// running, to 1 GiB above what the supervisor uses: room for anything it
-/// allocates in the meantime, but not for the reservation. The guest, a bash
-/// with `execfail` set so that a failed exec would let it go on, then execs
-/// /bin/true. The run must exit 122 with the backend's diagnostic naming the
-/// reservation and the lowered limit; the guest must print neither bash's
-/// "Cannot allocate memory" nor its line after the exec. The same run left
-/// unlimited execs /bin/true and exits 0.
+/// and the guest never sees an ENOMEM. That memory is the buffer in which
+/// Hermit's own process reads the new program, as large as the program's
+/// file. Launch refuses any finite `RLIMIT_AS`, so this lowers the
+/// supervisor's soft limit from outside once the guest is running, to a room
+/// above what the supervisor uses. The guest, a bash with `execfail` set so
+/// that a failed exec would let it go on, then execs a program:
+/// - /bin/true, with room for anything that Hermit allocates in the meantime
+///   but not for another guest memory. It runs, because an exec reserves none.
+/// - A /bin/true made longer than the room that is left. The run must exit
+///   122 with the backend's diagnostic naming the buffer and the lowered
+///   limit; the guest must print neither bash's "Cannot allocate memory" nor
+///   its line after the exec. Left unlimited, the same program runs.
 pub(super) fn exec_refusal() {
     const CALLER_TEST: &str =
         "run_kvm_an_exec_the_host_refuses_memory_for_is_a_policy_refusal_not_a_guest_enomem";
@@ -302,13 +306,26 @@ pub(super) fn exec_refusal() {
         "KVM exec host-resources refusal artifacts: {}",
         root.display()
     );
-    for lowered in [false, true] {
-        let directory = root.join(if lowered { "lowered" } else { "unlimited" });
+    // Named `true`, because a program of many names goes by its own.
+    let large = root.join("large/true");
+    fs::create_dir_all(large.parent().unwrap()).unwrap();
+    fs::copy("/bin/true", &large).unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&large).unwrap();
+    // The end is a hole, which takes no space on the disk.
+    file.set_len(LARGE_PROGRAM).unwrap();
+    drop(file);
+    let large = large.to_str().expect("the fixture's path is UTF-8");
+    for (name, program, room, refused) in [
+        ("unlimited-large", large, None, false),
+        ("lowered", "/bin/true", Some(GIB), false),
+        ("lowered-large", large, Some(LARGE_PROGRAM / 2), true),
+    ] {
+        let directory = root.join(name);
         fs::create_dir_all(&directory).unwrap();
         let gate = directory.join("gate");
         let script = format!(
             "printf 'READY\\n'; while [ ! -e '{}' ]; do :; done; shopt -s execfail; \
-             exec /bin/true; echo \"exec-returned $?\"",
+             exec '{program}'; echo \"exec-returned $?\"",
             gate.display()
         );
         let args = [
@@ -335,7 +352,7 @@ pub(super) fn exec_refusal() {
                 {
                     return;
                 }
-                if lowered {
+                if let Some(room) = room {
                     let supervisor = kvm_supervisor();
                     let before = address_space_limits_line(supervisor);
                     let mut limit = libc::rlimit {
@@ -352,7 +369,7 @@ pub(super) fn exec_refusal() {
                         )
                     };
                     assert_eq!(current, 0, "{}", std::io::Error::last_os_error());
-                    let soft = (address_space_bytes(supervisor) + GIB).min(limit.rlim_max);
+                    let soft = (address_space_bytes(supervisor) + room).min(limit.rlim_max);
                     limit.rlim_cur = soft;
                     // SAFETY: as above; only the soft limit drops.
                     let set = unsafe {
@@ -382,27 +399,37 @@ pub(super) fn exec_refusal() {
         let stdout = String::from_utf8(bounded_read(&directory.join("stdout"), MIB)).unwrap();
         let stderr = String::from_utf8(bounded_read(&directory.join("stderr"), 16 * MIB)).unwrap();
         // Neither a guest that saw the exec fail nor one that ran on after it.
-        assert_eq!(stdout, "READY\n", "{stderr}");
+        assert_eq!(stdout, "READY\n", "{name}: {stderr}");
         assert!(
-            !stderr.contains("/bin/true: Cannot allocate memory"),
-            "the guest saw ENOMEM: {stderr}"
+            !stderr.contains(&format!("{program}: Cannot allocate memory")),
+            "{name}: the guest saw ENOMEM: {stderr}"
         );
-        let Some(soft) = lowered_limit else {
+        assert_eq!(lowered_limit.is_some(), room.is_some(), "{name}");
+        if !refused {
             // EXIT-CLASS: guest
-            assert_eq!(status.code(), Some(0), "{stderr}");
-            assert!(!stderr.contains("HERMIT_POLICY_REFUSAL"), "{stderr}");
+            assert_eq!(status.code(), Some(0), "{name}: {stderr}");
+            assert!(
+                !stderr.contains("HERMIT_POLICY_REFUSAL"),
+                "{name}: {stderr}"
+            );
             continue;
-        };
+        }
+        let soft = lowered_limit.expect("only a lowered limit refuses an exec");
         // EXIT-CLASS: hermit
-        assert_eq!(status.code(), Some(HERMIT_POLICY_REFUSAL_EXIT), "{stderr}");
+        assert_eq!(
+            status.code(),
+            Some(HERMIT_POLICY_REFUSAL_EXIT),
+            "{name}: {stderr}"
+        );
         assert!(
             stderr.contains("HERMIT_POLICY_REFUSAL class=policy-refusal"),
             "{stderr}"
         );
         for named in [
-            "KVM exec: host address space ran out: reserving 3221225472 bytes of host address \
-             space for the guest memory that validates the new image failed"
-                .to_owned(),
+            format!(
+                "KVM exec: host memory ran out: allocating {LARGE_PROGRAM} bytes for the new \
+                 program's image failed"
+            ),
             format!("under this process's RLIMIT_AS (soft {soft} bytes, "),
         ] {
             assert!(stderr.contains(&named), "{named:?} missing: {stderr}");

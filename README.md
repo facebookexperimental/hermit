@@ -308,9 +308,8 @@ backends are unavailable in the core CLI and installer; the core never
 substitutes a different runtime for an explicit backend request. KVM requires
 read-write `/dev/kvm` access plus its guest-kernel Linux ABI, and an unlimited
 address-space limit (`ulimit -v`): it reserves 3 GiB of host address space for
-every guest process, plus 3 GiB for each exec in flight, and Hermit refuses to
-start it (exit 122) under a finite `RLIMIT_AS`. Bound its memory with a cgroup
-(`memory.max`) instead.
+every guest process, and Hermit refuses to start it (exit 122) under a finite
+`RLIMIT_AS`. Bound its memory with a cgroup (`memory.max`) instead.
 
 SaBRe and e9patch preprocessing are **archived** since 2026-10-25. Their
 compatibility corpus and packaging belong to the patching repository.
