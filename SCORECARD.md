@@ -12,7 +12,7 @@ The headline counts sum **all modes** for each backend. For ptrace, **1198** sel
 
 **Selected by full** means included in the full regression suite. **Not selected by full** means an applicable combination outside that suite. **Not applicable** means the test configuration does not enable that program, mode, and backend combination. Selection is not a test result: an unselected cell may have passed, failed, or never run.
 
-Of **17860** total cells, **2504** are selected by full, **1846** are not selected by full, and **13510** are **Not applicable**.
+Of **17860** total cells, **2562** are selected by full, **1846** are not selected by full, and **13452** are **Not applicable**.
 
 | Backend | Selected by full | Not selected by full | Not applicable | Total cells |
 | --- | ---: | ---: | ---: | ---: |
@@ -20,10 +20,10 @@ Of **17860** total cells, **2504** are selected by full, **1846** are not select
 | `dbt` | 0 | 561 | 2259 | 2820 |
 | `kvm` | 617 | 141 | 2062 | 2820 |
 | `sabre` | 0 | 480 | 2340 | 2820 |
-| `liteinst` | 345 | 136 | 2339 | 2820 |
-| `in-guest-trap` | 344 | 136 | 2340 | 2820 |
+| `liteinst` | 374 | 136 | 2310 | 2820 |
+| `in-guest-trap` | 373 | 136 | 2311 | 2820 |
 | `native` | 0 | 33 | 907 | 940 |
-| **Total** | **2504** | **1846** | **13510** | **17860** |
+| **Total** | **2562** | **1846** | **13452** | **17860** |
 
 `dbt` (dynamic binary translation) retains the test catalogue for the [separately developed DynamoRIO implementation](https://github.com/rrnewton/hermit-dynamorio): **561** applicable cells, **0** selected by full. This is not a current Hermit command-line backend choice.
 
@@ -35,11 +35,11 @@ Each backend entry is `selected by full / total cells`, including not-applicable
 
 | Mode | `ptrace` | `dbt` | `kvm` | `sabre` | `liteinst` | `in-guest-trap` | `native` | Selected by full | Not selected by full | Not applicable | Total cells |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `verify` | 617 / 940 | 0 / 940 | 610 / 940 | 0 / 940 | 345 / 940 | 344 / 940 | — | 1916 | 1776 | 1948 | 5640 |
+| `verify` | 617 / 940 | 0 / 940 | 610 / 940 | 0 / 940 | 374 / 940 | 373 / 940 | — | 1974 | 1776 | 1890 | 5640 |
 | `replay` | 574 / 940 | 0 / 940 | 0 / 940 | 0 / 940 | 0 / 940 | 0 / 940 | — | 574 | 37 | 5029 | 5640 |
 | `chaos` | 7 / 940 | 0 / 940 | 7 / 940 | 0 / 940 | 0 / 940 | 0 / 940 | — | 14 | 0 | 5626 | 5640 |
 | `naked` | — | — | — | — | — | — | 0 / 940 | 0 | 33 | 907 | 940 |
-| **Total** | | | | | | | | **2504** | **1846** | **13510** | **17860** |
+| **Total** | | | | | | | | **2562** | **1846** | **13452** | **17860** |
 
 ## Ptrace workloads
 
@@ -63,7 +63,7 @@ The reference backend's tests span small syscall exercises, applications, and la
 | `system-utils` | 41 / 41 | 40 / 41 | 0 / 41 | 81 | 123 |
 | `util-c` | 1 / 1 | 0 / 1 | 0 / 1 | 1 | 3 |
 
-The full compatibility suite runs 2509 checks: the 2504 selected matrix cells above (including 14 chaos tests), plus 5 additional commands listed below. All must produce a fresh passing result for the validation run to succeed.
+The full compatibility suite runs 2567 checks: the 2562 selected matrix cells above (including 14 chaos tests), plus 5 additional commands listed below. All must produce a fresh passing result for the validation run to succeed.
 
 ### Additional regression tests
 
@@ -100,11 +100,11 @@ The matrix retains these backend names and modes; catalogue membership does not 
 - Baseline: `native`
 - Modes: `chaos`, `naked`, `replay`, `verify`
 
-The full regression suite selects **2504 / 17860** cells (**14.02%**). Of the total, **13510** are not applicable. Excluding those gives **2504 / 4350** applicable cells (**57.56%**). These describe the same selection with different denominators; neither is a pass rate. Adding programs, backends, or modes changes the denominator, so comparisons over time must use the same population.
+The full regression suite selects **2562 / 17860** cells (**14.34%**). Of the total, **13452** are not applicable. Excluding those gives **2562 / 4408** applicable cells (**58.12%**). These describe the same selection with different denominators; neither is a pass rate. Adding programs, backends, or modes changes the denominator, so comparisons over time must use the same population.
 
 ### What the tests check
 
-Full `verify` comparisons run the same backend twice and compare exit status, standard output, standard error, and nonempty INFO event logs. Log comparison removes host wall-clock prefixes and consistently renames host addresses while preserving their identity and order; virtual time, branch counts, syscall values, and other event details must match. All **1916** selected `verify` cells require this full comparison.
+Full `verify` comparisons run the same backend twice and compare exit status, standard output, standard error, and nonempty INFO event logs. Log comparison removes host wall-clock prefixes and consistently renames host addresses while preserving their identity and order; virtual time, branch counts, syscall values, and other event details must match. All **1974** selected `verify` cells require this full comparison.
 
 `replay` checks a recording against its replay. `chaos` checks repeatability for each selected scheduling seed. Repeated runs on one backend do not establish agreement with another backend; the tracker reports [cross-backend agreement](https://hermetic-infra.org/compatibility/latest/#parity) separately.
 

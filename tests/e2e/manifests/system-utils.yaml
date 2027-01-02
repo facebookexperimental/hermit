@@ -123,14 +123,22 @@ test:
           ptrace: true
           kvm: true
           dbt: true
+          liteinst: true
+          in-guest-trap: true
         backends_enabled:
           - ptrace
           - kvm
           - dbt
+          - liteinst
+          - in-guest-trap
         backends_disabled:
-          liteinst: LiteInst coverage is owned by its backend compatibility partition
-          in-guest-trap: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)
           sabre: The exec socket is fixed, but required date/clock virtual-time support remains owner-gated for SaBRe
+        hermit_args:
+          liteinst:
+            - --max-timeslice=disabled
+          in-guest-trap:
+            - --max-timeslice=disabled
+        hermit_args_reason: In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption timer, so these cells run with the maximum timeslice disabled; each passed 20 of 20 verify runs that way under load on 2027-01-02
       replay:
         ci: true
         backends_enabled: [ptrace]
@@ -187,14 +195,22 @@ test:
           ptrace: true
           kvm: true
           dbt: true
+          liteinst: true
+          in-guest-trap: true
         backends_enabled:
           - ptrace
           - kvm
           - dbt
+          - liteinst
+          - in-guest-trap
         backends_disabled:
           sabre: Required date/clock virtual-time support remains owner-gated for SaBRe
-          liteinst: The preload runtime cannot survive the date script's post-start exec
-          in-guest-trap: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)
+        hermit_args:
+          liteinst:
+            - --max-timeslice=disabled
+          in-guest-trap:
+            - --max-timeslice=disabled
+        hermit_args_reason: In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption timer, so these cells run with the maximum timeslice disabled; each passed 20 of 20 verify runs that way under load on 2027-01-02
       replay:
         ci: true
         backends_enabled: [ptrace]
@@ -252,16 +268,24 @@ test:
           dbt: true
           kvm: true
           sabre: false
+          liteinst: true
+          in-guest-trap: true
         backends_enabled:
           - ptrace
           - dbt
           - kvm
           - sabre
-        backends_disabled:
-          liteinst: The preload runtime cannot survive the hexdump script's post-start exec
-          in-guest-trap: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)
+          - liteinst
+          - in-guest-trap
+        backends_disabled: {}
         ci_disabled_reason:
           sabre: {"evidence": "TaskGraph list-the-never-measured-red-cells-by-test-id-mode-backend; Hermit 5b811757980b9cab599206c047560a7962176a6b; repeated canonical verification summary sha256 944bf8af55c1102757a068818e840ee7f8e083f9855f9e302b1eddfd363e4cb4", "reason": "Repeated canonical verification retained a crash error; this cell did not pass every repetition cleanly. Retained detail: SaBRe execution path is incomplete or used fallback/native sites", "result": "crash-error"}
+        hermit_args:
+          liteinst:
+            - --max-timeslice=disabled
+          in-guest-trap:
+            - --max-timeslice=disabled
+        hermit_args_reason: In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption timer, so these cells run with the maximum timeslice disabled; each passed 20 of 20 verify runs that way under load on 2027-01-02
       replay:
         ci: true
         backends_enabled: [ptrace]
@@ -321,14 +345,22 @@ test:
           ptrace: true
           kvm: true
           dbt: true
+          liteinst: true
+          in-guest-trap: true
         backends_enabled:
           - ptrace
           - kvm
           - dbt
+          - liteinst
+          - in-guest-trap
         backends_disabled:
           sabre: SaBRe requires its external runtime
-          liteinst: LiteInst coverage is owned by its backend compatibility partition
-          in-guest-trap: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)
+        hermit_args:
+          liteinst:
+            - --max-timeslice=disabled
+          in-guest-trap:
+            - --max-timeslice=disabled
+        hermit_args_reason: In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption timer, so these cells run with the maximum timeslice disabled; each passed 20 of 20 verify runs that way under load on 2027-01-02
       replay:
         ci: true
         backends_enabled: [ptrace]
@@ -388,16 +420,24 @@ test:
           ptrace: true
           dbt: true
           kvm: true
+          liteinst: true
+          in-guest-trap: true
         backends_enabled:
           - ptrace
           - dbt
           - kvm
+          - liteinst
+          - in-guest-trap
         assert:
           bitwise_parity: true
         backends_disabled:
           sabre: Ptrace and SaBRe each reach L2, but coreutils mktemp consumes different deterministic entropy positions and emits different name suffixes
-          liteinst: LiteInst coverage is owned by its backend compatibility partition
-          in-guest-trap: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)
+        hermit_args:
+          liteinst:
+            - --max-timeslice=disabled
+          in-guest-trap:
+            - --max-timeslice=disabled
+        hermit_args_reason: In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption timer, so these cells run with the maximum timeslice disabled; each passed 20 of 20 verify runs that way under load on 2027-01-02
       replay:
         ci: true
         backends_enabled: [ptrace]
@@ -458,14 +498,22 @@ test:
           ptrace: true
           kvm: true
           dbt: true
+          liteinst: true
+          in-guest-trap: true
         backends_enabled:
           - ptrace
           - kvm
           - dbt
+          - liteinst
+          - in-guest-trap
         backends_disabled:
           sabre: SaBRe requires its external runtime
-          liteinst: LiteInst coverage is owned by its backend compatibility partition
-          in-guest-trap: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)
+        hermit_args:
+          liteinst:
+            - --max-timeslice=disabled
+          in-guest-trap:
+            - --max-timeslice=disabled
+        hermit_args_reason: In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption timer, so these cells run with the maximum timeslice disabled; each passed 20 of 20 verify runs that way under load on 2027-01-02
       replay:
         ci: true
         backends_enabled: [ptrace]
@@ -526,14 +574,22 @@ test:
           ptrace: true
           dbt: true
           kvm: true
+          liteinst: true
+          in-guest-trap: true
         backends_enabled:
           - ptrace
           - dbt
           - kvm
+          - liteinst
+          - in-guest-trap
         backends_disabled:
           sabre: SaBRe requires its external runtime
-          liteinst: LiteInst coverage is owned by its backend compatibility partition
-          in-guest-trap: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)
+        hermit_args:
+          liteinst:
+            - --max-timeslice=disabled
+          in-guest-trap:
+            - --max-timeslice=disabled
+        hermit_args_reason: In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption timer, so these cells run with the maximum timeslice disabled; each passed 20 of 20 verify runs that way under load on 2027-01-02
       replay:
         ci: true
         backends_enabled: [ptrace]
@@ -593,14 +649,22 @@ test:
           ptrace: true
           dbt: true
           kvm: true
+          liteinst: true
+          in-guest-trap: true
         backends_enabled:
           - ptrace
           - dbt
           - kvm
+          - liteinst
+          - in-guest-trap
         backends_disabled:
           sabre: SaBRe requires its external runtime
-          liteinst: LiteInst coverage is owned by its backend compatibility partition
-          in-guest-trap: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)
+        hermit_args:
+          liteinst:
+            - --max-timeslice=disabled
+          in-guest-trap:
+            - --max-timeslice=disabled
+        hermit_args_reason: In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption timer, so these cells run with the maximum timeslice disabled; each passed 20 of 20 verify runs that way under load on 2027-01-02
       replay:
         ci: true
         backends_enabled: [ptrace]
@@ -661,16 +725,24 @@ test:
           ptrace: true
           dbt: true
           kvm: true
+          liteinst: true
+          in-guest-trap: true
         backends_enabled:
           - ptrace
           - dbt
           - kvm
+          - liteinst
+          - in-guest-trap
         assert:
           bitwise_parity: true
         backends_disabled:
           sabre: SaBRe and ptrace each reach L2, but libcrypto consumes different deterministic entropy positions and emits different hex stdout
-          liteinst: LiteInst coverage is owned by its backend compatibility partition
-          in-guest-trap: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)
+        hermit_args:
+          liteinst:
+            - --max-timeslice=disabled
+          in-guest-trap:
+            - --max-timeslice=disabled
+        hermit_args_reason: In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption timer, so these cells run with the maximum timeslice disabled; each passed 20 of 20 verify runs that way under load on 2027-01-02
       replay:
         ci: true
         backends_enabled: [ptrace]
@@ -730,14 +802,22 @@ test:
           ptrace: true
           dbt: true
           kvm: true
+          liteinst: true
+          in-guest-trap: true
         backends_enabled:
           - ptrace
           - dbt
           - kvm
+          - liteinst
+          - in-guest-trap
         backends_disabled:
           sabre: Certificate issuance combines wall-clock validity with multiple entropy draws; clock, random-stream, and full-trace support remain unqualified
-          liteinst: LiteInst coverage is owned by its backend compatibility partition
-          in-guest-trap: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)
+        hermit_args:
+          liteinst:
+            - --max-timeslice=disabled
+          in-guest-trap:
+            - --max-timeslice=disabled
+        hermit_args_reason: In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption timer, so these cells run with the maximum timeslice disabled; each passed 20 of 20 verify runs that way under load on 2027-01-02
       replay:
         ci: true
         backends_enabled: [ptrace]
@@ -795,14 +875,22 @@ test:
         # no longer held: this manifest's portable KVM verify cells run in the
         # portable lane's own nodes (34 of them, all PASS, in the full validation
         # of 6090709d), and the hosted portable node passes --exclude-backend kvm.
+          liteinst: true
+          in-guest-trap: true
         backends_enabled:
           - ptrace
           - dbt
           - kvm
+          - liteinst
+          - in-guest-trap
         backends_disabled:
-          liteinst: LiteInst coverage is owned by its backend compatibility partition
-          in-guest-trap: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)
           sabre: SaBRe coverage is owned by its backend compatibility partition
+        hermit_args:
+          liteinst:
+            - --max-timeslice=disabled
+          in-guest-trap:
+            - --max-timeslice=disabled
+        hermit_args_reason: In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption timer, so these cells run with the maximum timeslice disabled; each passed 20 of 20 verify runs that way under load on 2027-01-02
       naked:
         ci: false
         ci_disabled_reason: A native arm would observe the host /etc/group, which is the state this control replaces; it would assert the control's absence rather than its presence.
@@ -870,14 +958,22 @@ test:
           ptrace: true
           dbt: true
           kvm: true
+          liteinst: true
+          in-guest-trap: true
         backends_enabled:
           - ptrace
           - dbt
           - kvm
+          - liteinst
+          - in-guest-trap
         backends_disabled:
           sabre: Under SaBRe this guest's verify matches, but the harness refuses the run because SaBRe used fallback or native sites for bash and the utilities it runs (https://github.com/rrnewton/hermit/issues/4477)
-          liteinst: Under in-guest LiteInst, /usr/bin/env cannot exec bash (EOPNOTSUPP), so the guest never starts (https://github.com/rrnewton/hermit/issues/4476)
-          in-guest-trap: Under in-guest-trap, /usr/bin/env cannot exec bash (EOPNOTSUPP), so the guest never starts (https://github.com/rrnewton/hermit/issues/4476)
+        hermit_args:
+          liteinst:
+            - --max-timeslice=disabled
+          in-guest-trap:
+            - --max-timeslice=disabled
+        hermit_args_reason: In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption timer, so these cells run with the maximum timeslice disabled; each passed 20 of 20 verify runs that way under load on 2027-01-02
       replay:
         ci: true
         backends_enabled: [ptrace]
@@ -937,14 +1033,22 @@ test:
           ptrace: true
           dbt: true
           kvm: true
+          liteinst: true
+          in-guest-trap: true
         backends_enabled:
           - ptrace
           - dbt
           - kvm
+          - liteinst
+          - in-guest-trap
         backends_disabled:
-          liteinst: LiteInst coverage is owned by its backend compatibility partition
-          in-guest-trap: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)
           sabre: Path evidence found 33 raw syscall sites per execution in ld-linux and libc; trusted shared-object native execution is not SaBRe support
+        hermit_args:
+          liteinst:
+            - --max-timeslice=disabled
+          in-guest-trap:
+            - --max-timeslice=disabled
+        hermit_args_reason: In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption timer, so these cells run with the maximum timeslice disabled; each passed 20 of 20 verify runs that way under load on 2027-01-02
       replay:
         ci: true
         backends_enabled: [ptrace]
@@ -1080,14 +1184,22 @@ test:
           ptrace: true
           dbt: true
           kvm: true
+          liteinst: true
+          in-guest-trap: true
         backends_enabled:
           - ptrace
           - dbt
           - kvm
+          - liteinst
+          - in-guest-trap
         backends_disabled:
           sabre: SaBRe requires its external runtime
-          liteinst: LiteInst coverage is owned by its backend compatibility partition
-          in-guest-trap: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)
+        hermit_args:
+          liteinst:
+            - --max-timeslice=disabled
+          in-guest-trap:
+            - --max-timeslice=disabled
+        hermit_args_reason: In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption timer, so these cells run with the maximum timeslice disabled; each passed 20 of 20 verify runs that way under load on 2027-01-02
       replay:
         ci: true
         backends_enabled: [ptrace]
@@ -1147,14 +1259,22 @@ test:
           ptrace: true
           dbt: true
           kvm: true
+          liteinst: true
+          in-guest-trap: true
         backends_enabled:
           - ptrace
           - dbt
           - kvm
+          - liteinst
+          - in-guest-trap
         backends_disabled:
           sabre: SaBRe requires its external runtime
-          liteinst: LiteInst coverage is owned by its backend compatibility partition
-          in-guest-trap: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)
+        hermit_args:
+          liteinst:
+            - --max-timeslice=disabled
+          in-guest-trap:
+            - --max-timeslice=disabled
+        hermit_args_reason: In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption timer, so these cells run with the maximum timeslice disabled; each passed 20 of 20 verify runs that way under load on 2027-01-02
       replay:
         ci: true
         backends_enabled: [ptrace]
@@ -1214,14 +1334,22 @@ test:
           ptrace: true
           dbt: true
           kvm: true
+          liteinst: true
+          in-guest-trap: true
         backends_enabled:
           - ptrace
           - dbt
           - kvm
+          - liteinst
+          - in-guest-trap
         backends_disabled:
           sabre: SaBRe requires its external runtime
-          liteinst: LiteInst coverage is owned by its backend compatibility partition
-          in-guest-trap: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)
+        hermit_args:
+          liteinst:
+            - --max-timeslice=disabled
+          in-guest-trap:
+            - --max-timeslice=disabled
+        hermit_args_reason: In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption timer, so these cells run with the maximum timeslice disabled; each passed 20 of 20 verify runs that way under load on 2027-01-02
       replay:
         ci: true
         backends_enabled: [ptrace]
@@ -1281,16 +1409,24 @@ test:
           ptrace: true
           dbt: true
           kvm: true
+          liteinst: true
+          in-guest-trap: true
         backends_enabled:
           - ptrace
           - dbt
           - kvm
+          - liteinst
+          - in-guest-trap
         assert:
           bitwise_parity: true
         backends_disabled:
           sabre: SaBRe requires its external runtime
-          liteinst: LiteInst coverage is owned by its backend compatibility partition
-          in-guest-trap: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)
+        hermit_args:
+          liteinst:
+            - --max-timeslice=disabled
+          in-guest-trap:
+            - --max-timeslice=disabled
+        hermit_args_reason: In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption timer, so these cells run with the maximum timeslice disabled; each passed 20 of 20 verify runs that way under load on 2027-01-02
       replay:
         ci: true
         backends_enabled: [ptrace]
@@ -1357,14 +1493,22 @@ test:
         # no longer held: this manifest's portable KVM verify cells run in the
         # portable lane's own nodes (34 of them, all PASS, in the full validation
         # of 6090709d), and the hosted portable node passes --exclude-backend kvm.
+          liteinst: true
+          in-guest-trap: true
         backends_enabled:
           - ptrace
           - dbt
           - kvm
+          - liteinst
+          - in-guest-trap
         backends_disabled:
           sabre: SaBRe requires its external runtime
-          liteinst: LiteInst coverage is owned by its backend compatibility partition
-          in-guest-trap: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)
+        hermit_args:
+          liteinst:
+            - --max-timeslice=disabled
+          in-guest-trap:
+            - --max-timeslice=disabled
+        hermit_args_reason: In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption timer, so these cells run with the maximum timeslice disabled; each passed 20 of 20 verify runs that way under load on 2027-01-02
       replay:
         ci: true
         backends_enabled: [ptrace]
@@ -1428,17 +1572,25 @@ test:
         # each side); stdout identical to ptrace's. The guest's numa_maps check
         # now asserts the file's absence (no-NUMA platform, issue 5269). KVM is disabled under
         # dh-9j8ue below since Reverie #1319 made the KVM memory map complete.
+          liteinst: true
+          in-guest-trap: true
         compare_io_buffers: true
         rcb_time: false
         rcb_time_disabled_reason: The guest intentionally parses sanitizer outputs whose non-sanitized fields may vary; RCB-derived virtual time would turn legitimate data-dependent assertion work into unrelated INFO timestamp divergence.
         backends_enabled:
           - ptrace
           - dbt
+          - liteinst
+          - in-guest-trap
         backends_disabled:
           kvm: 'known failure: Detcore refuses smaps flags it cannot source for non-stack mappings (capability gap, minibeads dh-9j8ue, kvm lane re-enables); Reverie #1319 made the KVM memory map complete, so the old pass was not Linux-faithful'
           sabre: Under SaBRe this guest's verify matches, but the harness refuses the run because SaBRe used fallback or native sites for bash and the utilities it runs (https://github.com/rrnewton/hermit/issues/4477)
-          liteinst: Under in-guest LiteInst, /usr/bin/env cannot exec bash (EOPNOTSUPP), so the guest never starts (https://github.com/rrnewton/hermit/issues/4476)
-          in-guest-trap: Under in-guest-trap, /usr/bin/env cannot exec bash (EOPNOTSUPP), so the guest never starts (https://github.com/rrnewton/hermit/issues/4476)
+        hermit_args:
+          liteinst:
+            - --max-timeslice=disabled
+          in-guest-trap:
+            - --max-timeslice=disabled
+        hermit_args_reason: In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption timer, so these cells run with the maximum timeslice disabled; each passed 20 of 20 verify runs that way under load on 2027-01-02
       replay:
         ci: true
         backends_enabled: [ptrace]
@@ -2114,14 +2266,22 @@ test:
           ptrace: true
           kvm: true
           dbt: true
+          liteinst: true
+          in-guest-trap: true
         backends_enabled:
           - ptrace
           - kvm
           - dbt
+          - liteinst
+          - in-guest-trap
         backends_disabled:
           sabre: Established on ptrace first; other backends ratchet against this shared entry
-          liteinst: Established on ptrace first; other backends ratchet against this shared entry
-          in-guest-trap: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)
+        hermit_args:
+          liteinst:
+            - --max-timeslice=disabled
+          in-guest-trap:
+            - --max-timeslice=disabled
+        hermit_args_reason: In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption timer, so these cells run with the maximum timeslice disabled; each passed 20 of 20 verify runs that way under load on 2027-01-02
       replay:
         ci: true
         backends_enabled: [ptrace]
@@ -2185,14 +2345,22 @@ test:
         # ps lists pid 1 as on ptrace; 3/3 strict verify runs in the pinned
         # root at bitwise parity. KVM's ps row says R where ptrace's says S:
         # the reader's own status is the kernel's, sanitized, on ptrace.
+          liteinst: true
+          in-guest-trap: true
         backends_enabled:
           - ptrace
           - dbt
           - kvm
+          - liteinst
+          - in-guest-trap
         backends_disabled:
           sabre: Under SaBRe this guest's verify matches, but the harness refuses the run because SaBRe used fallback or native sites for bash and the utilities it runs (https://github.com/rrnewton/hermit/issues/4477)
-          liteinst: Under in-guest LiteInst, /usr/bin/env cannot exec bash (EOPNOTSUPP), so the guest never starts (https://github.com/rrnewton/hermit/issues/4476)
-          in-guest-trap: Under in-guest-trap, /usr/bin/env cannot exec bash (EOPNOTSUPP), so the guest never starts (https://github.com/rrnewton/hermit/issues/4476)
+        hermit_args:
+          liteinst:
+            - --max-timeslice=disabled
+          in-guest-trap:
+            - --max-timeslice=disabled
+        hermit_args_reason: In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption timer, so these cells run with the maximum timeslice disabled; each passed 20 of 20 verify runs that way under load on 2027-01-02
       replay:
         ci: true
         backends_enabled: [ptrace]
@@ -2252,14 +2420,22 @@ test:
           ptrace: true
           kvm: true
           dbt: true
+          liteinst: true
+          in-guest-trap: true
         backends_enabled:
           - ptrace
           - kvm
           - dbt
+          - liteinst
+          - in-guest-trap
         backends_disabled:
           sabre: The mount is container setup and backend-independent; ptrace is the canonical required witness
-          liteinst: The mount is container setup and backend-independent; ptrace is the canonical required witness
-          in-guest-trap: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)
+        hermit_args:
+          liteinst:
+            - --max-timeslice=disabled
+          in-guest-trap:
+            - --max-timeslice=disabled
+        hermit_args_reason: In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption timer, so these cells run with the maximum timeslice disabled; each passed 20 of 20 verify runs that way under load on 2027-01-02
       replay:
         ci: true
         backends_enabled: [ptrace]
@@ -2320,10 +2496,16 @@ test:
           - ptrace
           - dbt
           - kvm
+          - liteinst
+          - in-guest-trap
         backends_disabled:
           sabre: The sysfs read sanitizers are backend-independent; ptrace is the canonical required witness
-          liteinst: The sysfs read sanitizers are backend-independent; ptrace is the canonical required witness
-          in-guest-trap: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)
+        hermit_args:
+          liteinst:
+            - --max-timeslice=disabled
+          in-guest-trap:
+            - --max-timeslice=disabled
+        hermit_args_reason: In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption timer, so these cells run with the maximum timeslice disabled; each passed 20 of 20 verify runs that way under load on 2027-01-02
       replay:
         ci: true
         backends_enabled: [ptrace]
@@ -2383,14 +2565,22 @@ test:
           ptrace: true
           dbt: true
           kvm: true
+          liteinst: true
+          in-guest-trap: true
         backends_enabled:
           - ptrace
           - dbt
           - kvm
+          - liteinst
+          - in-guest-trap
         backends_disabled:
           sabre: The harness control is backend-independent; ptrace is the canonical required witness
-          liteinst: The harness control is backend-independent; ptrace is the canonical required witness
-          in-guest-trap: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)
+        hermit_args:
+          liteinst:
+            - --max-timeslice=disabled
+          in-guest-trap:
+            - --max-timeslice=disabled
+        hermit_args_reason: In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption timer, so these cells run with the maximum timeslice disabled; each passed 20 of 20 verify runs that way under load on 2027-01-02
       replay:
         ci: true
         backends_enabled: [ptrace]

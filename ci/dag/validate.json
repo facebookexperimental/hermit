@@ -24040,7 +24040,21 @@
           "category": "language-runtimes",
           "test": "language-runtimes/perl-random",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/perl-random",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/perl-random",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -24082,7 +24096,21 @@
           "category": "language-runtimes",
           "test": "language-runtimes/python-hash-determinism",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/python-hash-determinism",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/python-hash-determinism",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -24103,7 +24131,21 @@
           "category": "language-runtimes",
           "test": "language-runtimes/python-hashseed",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/python-hashseed",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/python-hashseed",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -24145,7 +24187,21 @@
           "category": "language-runtimes",
           "test": "language-runtimes/python-random",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/python-random",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/python-random",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -24250,7 +24306,21 @@
           "category": "language-runtimes",
           "test": "language-runtimes/tcl-rand-clock",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/tcl-rand-clock",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/tcl-rand-clock",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -24409,7 +24479,21 @@
           "category": "system-utils",
           "test": "system-utils/auxv-loader-dump",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/auxv-loader-dump",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/auxv-loader-dump",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -24528,7 +24612,21 @@
           "category": "system-utils",
           "test": "system-utils/date-nanoseconds",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/date-nanoseconds",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/date-nanoseconds",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -24619,7 +24717,21 @@
           "category": "system-utils",
           "test": "system-utils/example-date",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/example-date",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/example-date",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -24640,7 +24752,21 @@
           "category": "system-utils",
           "test": "system-utils/example-devrand",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/example-devrand",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/example-devrand",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -24752,7 +24878,21 @@
           "category": "system-utils",
           "test": "system-utils/harness-width-contract",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/harness-width-contract",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/harness-width-contract",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -24773,7 +24913,21 @@
           "category": "system-utils",
           "test": "system-utils/mcookie-random",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/mcookie-random",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/mcookie-random",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -24794,7 +24948,21 @@
           "category": "system-utils",
           "test": "system-utils/mktemp-name",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/mktemp-name",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/mktemp-name",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -24815,7 +24983,21 @@
           "category": "system-utils",
           "test": "system-utils/nscd-neutralised",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/nscd-neutralised",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/nscd-neutralised",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -24836,7 +25018,21 @@
           "category": "system-utils",
           "test": "system-utils/openssl-enc",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/openssl-enc",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/openssl-enc",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -24857,7 +25053,21 @@
           "category": "system-utils",
           "test": "system-utils/openssl-genpkey",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/openssl-genpkey",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/openssl-genpkey",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -24878,7 +25088,21 @@
           "category": "system-utils",
           "test": "system-utils/openssl-passwd",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/openssl-passwd",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/openssl-passwd",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -24899,7 +25123,21 @@
           "category": "system-utils",
           "test": "system-utils/openssl-rand",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/openssl-rand",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/openssl-rand",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -24920,7 +25158,21 @@
           "category": "system-utils",
           "test": "system-utils/openssl-x509",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/openssl-x509",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/openssl-x509",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -24941,7 +25193,21 @@
           "category": "system-utils",
           "test": "system-utils/overflow-gid-resolves",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/overflow-gid-resolves",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/overflow-gid-resolves",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -24997,7 +25263,21 @@
           "category": "system-utils",
           "test": "system-utils/proc-random-uuid",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/proc-random-uuid",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/proc-random-uuid",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -25018,7 +25298,21 @@
           "category": "system-utils",
           "test": "system-utils/proc-uptime",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/proc-uptime",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/proc-uptime",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -25039,6 +25333,20 @@
           "category": "system-utils",
           "test": "system-utils/procfs-sanitized-paths",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/procfs-sanitized-paths",
+          "mode": "verify",
+          "backend": "liteinst"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/procfs-sanitized-paths",
+          "mode": "verify",
           "backend": "ptrace"
         },
         {
@@ -25053,7 +25361,21 @@
           "category": "system-utils",
           "test": "system-utils/ps-proc-table",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/ps-proc-table",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/ps-proc-table",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -25074,7 +25396,21 @@
           "category": "system-utils",
           "test": "system-utils/random-device",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/random-device",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/random-device",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -25193,7 +25529,21 @@
           "category": "system-utils",
           "test": "system-utils/shuf-permutation",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/shuf-permutation",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/shuf-permutation",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -25214,7 +25564,21 @@
           "category": "system-utils",
           "test": "system-utils/sort-random",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/sort-random",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/sort-random",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -25235,7 +25599,21 @@
           "category": "system-utils",
           "test": "system-utils/ssh-keygen-ed25519",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/ssh-keygen-ed25519",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/ssh-keygen-ed25519",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -25417,7 +25795,21 @@
           "category": "system-utils",
           "test": "system-utils/uuidgen-random",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/uuidgen-random",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/uuidgen-random",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -28859,7 +29251,21 @@
           "category": "system-utils",
           "test": "system-utils/sysfs-sanitized-prefixes",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "privileged",
+          "category": "system-utils",
+          "test": "system-utils/sysfs-sanitized-prefixes",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "privileged",
+          "category": "system-utils",
+          "test": "system-utils/sysfs-sanitized-prefixes",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "privileged",
@@ -33813,7 +34219,21 @@
           "category": "system-utils",
           "test": "system-utils/sysfs-sanitized-prefixes",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "privileged",
+          "category": "system-utils",
+          "test": "system-utils/sysfs-sanitized-prefixes",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "privileged",
+          "category": "system-utils",
+          "test": "system-utils/sysfs-sanitized-prefixes",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "privileged",
@@ -44252,7 +44672,21 @@
           "category": "system-utils",
           "test": "system-utils/sysfs-sanitized-prefixes",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "privileged",
+          "category": "system-utils",
+          "test": "system-utils/sysfs-sanitized-prefixes",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "privileged",
+          "category": "system-utils",
+          "test": "system-utils/sysfs-sanitized-prefixes",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "privileged",
@@ -62647,7 +63081,21 @@
           "category": "language-runtimes",
           "test": "language-runtimes/perl-random",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/perl-random",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/perl-random",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -62689,7 +63137,21 @@
           "category": "language-runtimes",
           "test": "language-runtimes/python-hash-determinism",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/python-hash-determinism",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/python-hash-determinism",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -62710,7 +63172,21 @@
           "category": "language-runtimes",
           "test": "language-runtimes/python-hashseed",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/python-hashseed",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/python-hashseed",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -62752,7 +63228,21 @@
           "category": "language-runtimes",
           "test": "language-runtimes/python-random",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/python-random",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/python-random",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -62857,7 +63347,21 @@
           "category": "language-runtimes",
           "test": "language-runtimes/tcl-rand-clock",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/tcl-rand-clock",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/tcl-rand-clock",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -63000,7 +63504,21 @@
           "category": "system-utils",
           "test": "system-utils/auxv-loader-dump",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/auxv-loader-dump",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/auxv-loader-dump",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -63119,7 +63637,21 @@
           "category": "system-utils",
           "test": "system-utils/date-nanoseconds",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/date-nanoseconds",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/date-nanoseconds",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -63210,7 +63742,21 @@
           "category": "system-utils",
           "test": "system-utils/example-date",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/example-date",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/example-date",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -63231,7 +63777,21 @@
           "category": "system-utils",
           "test": "system-utils/example-devrand",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/example-devrand",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/example-devrand",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -63343,7 +63903,21 @@
           "category": "system-utils",
           "test": "system-utils/harness-width-contract",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/harness-width-contract",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/harness-width-contract",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -63364,7 +63938,21 @@
           "category": "system-utils",
           "test": "system-utils/mcookie-random",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/mcookie-random",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/mcookie-random",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -63385,7 +63973,21 @@
           "category": "system-utils",
           "test": "system-utils/mktemp-name",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/mktemp-name",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/mktemp-name",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -63406,7 +64008,21 @@
           "category": "system-utils",
           "test": "system-utils/nscd-neutralised",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/nscd-neutralised",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/nscd-neutralised",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -63427,7 +64043,21 @@
           "category": "system-utils",
           "test": "system-utils/openssl-enc",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/openssl-enc",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/openssl-enc",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -63448,7 +64078,21 @@
           "category": "system-utils",
           "test": "system-utils/openssl-genpkey",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/openssl-genpkey",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/openssl-genpkey",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -63469,7 +64113,21 @@
           "category": "system-utils",
           "test": "system-utils/openssl-passwd",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/openssl-passwd",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/openssl-passwd",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -63490,7 +64148,21 @@
           "category": "system-utils",
           "test": "system-utils/openssl-rand",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/openssl-rand",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/openssl-rand",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -63511,7 +64183,21 @@
           "category": "system-utils",
           "test": "system-utils/openssl-x509",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/openssl-x509",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/openssl-x509",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -63532,7 +64218,21 @@
           "category": "system-utils",
           "test": "system-utils/overflow-gid-resolves",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/overflow-gid-resolves",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/overflow-gid-resolves",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -63588,7 +64288,21 @@
           "category": "system-utils",
           "test": "system-utils/proc-random-uuid",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/proc-random-uuid",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/proc-random-uuid",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -63609,7 +64323,21 @@
           "category": "system-utils",
           "test": "system-utils/proc-uptime",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/proc-uptime",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/proc-uptime",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -63630,6 +64358,20 @@
           "category": "system-utils",
           "test": "system-utils/procfs-sanitized-paths",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/procfs-sanitized-paths",
+          "mode": "verify",
+          "backend": "liteinst"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/procfs-sanitized-paths",
+          "mode": "verify",
           "backend": "ptrace"
         },
         {
@@ -63644,7 +64386,21 @@
           "category": "system-utils",
           "test": "system-utils/ps-proc-table",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/ps-proc-table",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/ps-proc-table",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -63665,7 +64421,21 @@
           "category": "system-utils",
           "test": "system-utils/random-device",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/random-device",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/random-device",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -63784,7 +64554,21 @@
           "category": "system-utils",
           "test": "system-utils/shuf-permutation",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/shuf-permutation",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/shuf-permutation",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -63805,7 +64589,21 @@
           "category": "system-utils",
           "test": "system-utils/sort-random",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/sort-random",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/sort-random",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -63826,7 +64624,21 @@
           "category": "system-utils",
           "test": "system-utils/ssh-keygen-ed25519",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/ssh-keygen-ed25519",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/ssh-keygen-ed25519",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -64008,7 +64820,21 @@
           "category": "system-utils",
           "test": "system-utils/uuidgen-random",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/uuidgen-random",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "system-utils",
+          "test": "system-utils/uuidgen-random",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -64397,7 +65223,21 @@
           "category": "system-utils",
           "test": "system-utils/sysfs-sanitized-prefixes",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "privileged",
+          "category": "system-utils",
+          "test": "system-utils/sysfs-sanitized-prefixes",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "privileged",
+          "category": "system-utils",
+          "test": "system-utils/sysfs-sanitized-prefixes",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "privileged",

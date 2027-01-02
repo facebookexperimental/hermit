@@ -9,12 +9,12 @@
   "counts": {
     "all": {
       "cells": 110,
-      "applicable": 61,
-      "selectable": 58,
+      "applicable": 71,
+      "selectable": 68,
       "population": 110,
-      "population_candidate_selected": 58,
+      "population_candidate_selected": 68,
       "population_candidate_not_selected": 3,
-      "population_candidate_disabled": 49
+      "population_candidate_disabled": 39
     },
     "by_backend": {
       "dbt": {
@@ -28,12 +28,12 @@
       },
       "in-guest-trap": {
         "cells": 22,
-        "applicable": 10,
-        "selectable": 10,
+        "applicable": 15,
+        "selectable": 15,
         "population": 22,
-        "population_candidate_selected": 10,
+        "population_candidate_selected": 15,
         "population_candidate_not_selected": 0,
-        "population_candidate_disabled": 12
+        "population_candidate_disabled": 7
       },
       "kvm": {
         "cells": 22,
@@ -46,12 +46,12 @@
       },
       "liteinst": {
         "cells": 22,
-        "applicable": 10,
-        "selectable": 10,
+        "applicable": 15,
+        "selectable": 15,
         "population": 22,
-        "population_candidate_selected": 10,
+        "population_candidate_selected": 15,
         "population_candidate_not_selected": 0,
-        "population_candidate_disabled": 12
+        "population_candidate_disabled": 7
       },
       "sabre": {
         "cells": 22,
@@ -121,9 +121,9 @@
     {"test_id":"language-runtimes/perl-io-subprocess-time","backend":"liteinst","category":"language-runtimes","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"language-runtimes/perl-io-subprocess-time","backend":"sabre","category":"language-runtimes","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: sabre verify is disabled: SaBRe path ineligible - the measured verify pair recorded 132 trusted shared-object sites (33 libc/ld-linux syscall instructions x Perl and tr x two runs; clock_gettime, getrandom, file I/O, memory mapping, and signal operations); forcing the first through the SaBRe marker caused SIGILL, so qualification requires zero trusted or fallback sites"},
     {"test_id":"language-runtimes/perl-random","backend":"dbt","category":"language-runtimes","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
-    {"test_id":"language-runtimes/perl-random","backend":"in-guest-trap","category":"language-runtimes","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: in-guest-trap verify is disabled: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)"},
+    {"test_id":"language-runtimes/perl-random","backend":"in-guest-trap","category":"language-runtimes","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"language-runtimes/perl-random","backend":"kvm","category":"language-runtimes","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
-    {"test_id":"language-runtimes/perl-random","backend":"liteinst","category":"language-runtimes","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: liteinst verify is disabled: LiteInst Perl support is tracked by backend compatibility"},
+    {"test_id":"language-runtimes/perl-random","backend":"liteinst","category":"language-runtimes","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"language-runtimes/perl-random","backend":"sabre","category":"language-runtimes","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: sabre verify is disabled: SaBRe requires its external runtime"},
     {"test_id":"language-runtimes/python-dict-hash-iteration","backend":"dbt","category":"language-runtimes","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: dbt verify is disabled: Deselected from the blocking validate on 2026-10-31 (owner deselect-and-fix-forward rule); solo runs complete at 18-19 CPU seconds, but inside full validates the cell burns 2-2.6x that CPU time even at load average 46-72 on 316 CPUs and was stopped at 22, 33/34 and 50 CPU-second bounds across the validations of 2026-10-31 (root cause https://github.com/rrnewton/hermit/issues/4996). The cell stays in the nightly sweep, where it is CLEAN; this is a recorded loss, not a pass."},
     {"test_id":"language-runtimes/python-dict-hash-iteration","backend":"in-guest-trap","category":"language-runtimes","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: in-guest-trap verify is disabled: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)"},
@@ -131,14 +131,14 @@
     {"test_id":"language-runtimes/python-dict-hash-iteration","backend":"liteinst","category":"language-runtimes","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: liteinst verify is disabled: LiteInst Python qualification is tracked by backend compatibility"},
     {"test_id":"language-runtimes/python-dict-hash-iteration","backend":"sabre","category":"language-runtimes","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: sabre verify is disabled: SaBRe requires its external runtime"},
     {"test_id":"language-runtimes/python-hash-determinism","backend":"dbt","category":"language-runtimes","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
-    {"test_id":"language-runtimes/python-hash-determinism","backend":"in-guest-trap","category":"language-runtimes","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: in-guest-trap verify is disabled: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)"},
+    {"test_id":"language-runtimes/python-hash-determinism","backend":"in-guest-trap","category":"language-runtimes","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"language-runtimes/python-hash-determinism","backend":"kvm","category":"language-runtimes","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
-    {"test_id":"language-runtimes/python-hash-determinism","backend":"liteinst","category":"language-runtimes","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: liteinst verify is disabled: LiteInst Python support is tracked by backend compatibility"},
+    {"test_id":"language-runtimes/python-hash-determinism","backend":"liteinst","category":"language-runtimes","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"language-runtimes/python-hash-determinism","backend":"sabre","category":"language-runtimes","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: sabre verify is disabled: SaBRe and ptrace each reach L2, but consume different deterministic entropy positions at Python exec and produce different hash seeds and stdout"},
     {"test_id":"language-runtimes/python-hashseed","backend":"dbt","category":"language-runtimes","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
-    {"test_id":"language-runtimes/python-hashseed","backend":"in-guest-trap","category":"language-runtimes","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: in-guest-trap verify is disabled: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)"},
+    {"test_id":"language-runtimes/python-hashseed","backend":"in-guest-trap","category":"language-runtimes","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"language-runtimes/python-hashseed","backend":"kvm","category":"language-runtimes","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
-    {"test_id":"language-runtimes/python-hashseed","backend":"liteinst","category":"language-runtimes","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: liteinst verify is disabled: LiteInst Python support is tracked by backend compatibility"},
+    {"test_id":"language-runtimes/python-hashseed","backend":"liteinst","category":"language-runtimes","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"language-runtimes/python-hashseed","backend":"sabre","category":"language-runtimes","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: sabre verify is disabled: SaBRe requires its external runtime"},
     {"test_id":"language-runtimes/python-io-subprocess-time","backend":"dbt","category":"language-runtimes","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: dbt verify is disabled: Deselected from the blocking validate on 2026-10-31 (owner deselect-and-fix-forward rule); solo runs complete at 18-19 CPU seconds, but inside full validates the cell burns 2-2.6x that CPU time even at load average 46-72 on 316 CPUs and was stopped at 22, 33/34 and 50 CPU-second bounds across the validations of 2026-10-31 (root cause https://github.com/rrnewton/hermit/issues/4996). The cell stays in the nightly sweep, where it is CLEAN; this is a recorded loss, not a pass."},
     {"test_id":"language-runtimes/python-io-subprocess-time","backend":"in-guest-trap","category":"language-runtimes","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: in-guest-trap verify is disabled: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)"},
@@ -146,9 +146,9 @@
     {"test_id":"language-runtimes/python-io-subprocess-time","backend":"liteinst","category":"language-runtimes","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: liteinst verify is disabled: LiteInst Python qualification is tracked by backend compatibility"},
     {"test_id":"language-runtimes/python-io-subprocess-time","backend":"sabre","category":"language-runtimes","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: sabre verify is disabled: SaBRe requires its external runtime"},
     {"test_id":"language-runtimes/python-random","backend":"dbt","category":"language-runtimes","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
-    {"test_id":"language-runtimes/python-random","backend":"in-guest-trap","category":"language-runtimes","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: in-guest-trap verify is disabled: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)"},
+    {"test_id":"language-runtimes/python-random","backend":"in-guest-trap","category":"language-runtimes","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"language-runtimes/python-random","backend":"kvm","category":"language-runtimes","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
-    {"test_id":"language-runtimes/python-random","backend":"liteinst","category":"language-runtimes","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: liteinst verify is disabled: LiteInst Python support is tracked by backend compatibility"},
+    {"test_id":"language-runtimes/python-random","backend":"liteinst","category":"language-runtimes","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"language-runtimes/python-random","backend":"sabre","category":"language-runtimes","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: sabre verify is disabled: SaBRe requires its external runtime"},
     {"test_id":"language-runtimes/python-subprocess-capture","backend":"dbt","category":"language-runtimes","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: dbt verify is disabled: New coverage of a KVM descriptor-table defect is established on KVM and the ptrace reference first; DBT ratchets against it separately"},
     {"test_id":"language-runtimes/python-subprocess-capture","backend":"in-guest-trap","category":"language-runtimes","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: in-guest-trap verify is disabled: The in-guest runtime runs one thread of the guest and refuses execve; this guest spawns children from several threads"},
@@ -171,9 +171,9 @@
     {"test_id":"language-runtimes/rustc-hello","backend":"liteinst","category":"language-runtimes","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: liteinst verify is disabled: LiteInst multi-exec toolchain qualification must ratchet after the ptrace reference path"},
     {"test_id":"language-runtimes/rustc-hello","backend":"sabre","category":"language-runtimes","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: sabre verify is disabled: SaBRe multi-exec toolchain qualification must ratchet after the ptrace reference path"},
     {"test_id":"language-runtimes/tcl-rand-clock","backend":"dbt","category":"language-runtimes","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
-    {"test_id":"language-runtimes/tcl-rand-clock","backend":"in-guest-trap","category":"language-runtimes","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: in-guest-trap verify is disabled: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)"},
+    {"test_id":"language-runtimes/tcl-rand-clock","backend":"in-guest-trap","category":"language-runtimes","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"language-runtimes/tcl-rand-clock","backend":"kvm","category":"language-runtimes","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
-    {"test_id":"language-runtimes/tcl-rand-clock","backend":"liteinst","category":"language-runtimes","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: liteinst verify is disabled: LiteInst Tcl qualification is tracked by backend compatibility"},
+    {"test_id":"language-runtimes/tcl-rand-clock","backend":"liteinst","category":"language-runtimes","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"language-runtimes/tcl-rand-clock","backend":"sabre","category":"language-runtimes","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: sabre verify is disabled: SaBRe requires its external runtime"}
   ]
 }
