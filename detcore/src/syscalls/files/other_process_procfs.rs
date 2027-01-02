@@ -113,23 +113,20 @@
 //! for a task the table does not hold are refused by name there instead.
 //!
 //! The one task Linux's lookup finds that no guest process holds is Hermit's
-//! own init, pid 1 where no guest holds it (`procfs::listing::task_exists`).
-//! Its `stat` and `comm` Detcore renders itself where the name's source is
-//! its record (KVM), from a fixed model of that process
-//! (`procfs::task_stat::with_hermit_init`), so procps lists it as on ptrace;
-//! the rest of its files this module leaves to the backend, as before,
-//! apart from a descriptor's
-//! fdinfo (`/proc/1[/task/1]/fdinfo/<N>`), which is refused by name: the
-//! backend has no fdinfo of its own any more, and its procfs would answer
-//! from the supervisor's descriptor table. The rest is a KNOWN LIMITATION,
-//! not a determinism guarantee: on KVM pid 1 is the supervisor, whose
-//! descriptor table also holds each child VM's descriptors, so which of its
-//! descriptor entries exist changes with host timing, right after a child is
-//! reaped, until the host tears the child's VM down. The backend isolation
-//! matrix pins the backend's answers for pid 1's entries, so no fixed answer
-//! Detcore could give leaves them unchanged. Hermit's init is owned by D-PID1
-//! (<https://github.com/rrnewton/hermit/issues/4071>).
-
+//! own init, pid 1 where no guest holds it (`procfs::listing::task_exists`),
+//! and it is decided before this module's own check, on every backend
+//! (`Detcore::foreign_task_procfs_answer`, D-PID1,
+//! <https://github.com/rrnewton/hermit/issues/4071>). Detcore renders its
+//! `stat`, `comm`, `status` and `cmdline` from a fixed model of that process
+//! (`procfs::task_stat::with_hermit_init`); the supervisor's state below it,
+//! its environment and address space, its descriptors and its memory, is
+//! EACCES; and a numeric task the table does not hold does not exist, which
+//! covers the supervisor's tracer threads, as `/proc/1/task/<tid>` and as
+//! `/proc/<tid>`. That guard walks every path a call looks up rather than
+//! reading its spelling (`foreign_walk`), with a backstop at the open for a
+//! lookup a sibling changed in between. That leaves this module's check
+//! the guest tasks it was written for, and the init's fdinfo refusal below
+//! is reached only where the guard is not.
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Component;

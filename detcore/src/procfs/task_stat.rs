@@ -362,13 +362,23 @@ pub(crate) fn renders_task_comm(facts: &TaskStatFacts, source: CommSource) -> bo
 /// `dbt_guest_runs_in_the_common_container`).
 pub(crate) const HERMIT_INIT_COMM: &[u8] = b"hermit";
 
-/// The facts of the task `task` names for its `stat` and `comm`
+/// Whether `task`, whose process-table facts are `facts`, is Hermit's own
+/// init: pid 1 or its one thread, where no guest holds the number. The one
+/// predicate every init answer reads, so a guest that holds pid 1 keeps
+/// Linux's files and no other number gets a model.
+pub(crate) fn is_hermit_init(task: crate::procfs::BoundTask, facts: &TaskStatFacts) -> bool {
+    facts.process.is_none() && task.process == 1 && task.thread.is_none_or(|thread| thread == 1)
+}
+
+/// The facts of the task `task` names for its `stat`, `comm` and `status`
 /// (package K item 2b, pid 1): Detcore's process table's (`facts`), except
-/// for Hermit's own init where the name's source is Detcore's record
-/// (`source`, KVM's capability), whose files Detcore then renders from a
-/// fixed model of that process instead of leaving them to the kernel
-/// beneath, whose `/proc/1` there is not Hermit's init (KVM's provider
-/// refuses every procfs object, so procps left pid 1 out of its table).
+/// for Hermit's own init, whose files Detcore renders from a fixed model of
+/// that process on every backend. Where the kernel beneath's `/proc/1` is
+/// not the init (KVM), procps otherwise leaves pid 1 out of its table; where
+/// it is the init itself (ptrace and the in-guest backends), the kernel's
+/// file is the supervisor's, and even sanitized it held the supervisor's
+/// thread count, flags and capability sets
+/// (<https://github.com/rrnewton/hermit/issues/4071>).
 ///
 /// Hermit's init is the task `procfs::listing::task_exists` finds for pid 1
 /// and its one thread 1 where no process of the table holds the number
@@ -387,17 +397,11 @@ pub(crate) const HERMIT_INIT_COMM: &[u8] = b"hermit";
 /// - started at the virtual boot instant (start time 0), the
 ///   `--sysinfo-uptime-offset` seconds before the run's first guest task,
 ///   as the kernel's own file sanitized on ptrace shows it.
-///
-/// Where the source is the kernel's (ptrace, DBT, SaBRe, LiteInst) the
-/// kernel beneath's `/proc/1` is Hermit's init itself, whose sanitized file
-/// stays as before: `facts` unchanged.
 pub(crate) fn with_hermit_init(
     task: crate::procfs::BoundTask,
     facts: TaskStatFacts,
-    source: CommSource,
 ) -> TaskStatFacts {
-    let names_init = task.process == 1 && task.thread.is_none_or(|thread| thread == 1);
-    if source != CommSource::Record || facts.process.is_some() || !names_init {
+    if !is_hermit_init(task, &facts) {
         return facts;
     }
     TaskStatFacts {
@@ -686,12 +690,43 @@ mod tests {
     /// values elsewhere.
     /// Hermit's own init (pid 1, which no process of the table holds) is
     /// rendered from its fixed model where the name's source is Detcore's
-    /// record, as `/proc/1/stat` and `/proc/1/task/1/stat` show it on ptrace
-    /// in every field ps reads (`1 (hermit) S 0 0 0 0 -1`); any other number
-    /// no process holds, a thread of pid 1 but 1, a guest that holds pid 1,
-    /// and every task where the source is the kernel keep the table's facts.
+    /// record (`CommSource::Record`), as well as on kernel-named backends
+    /// (covered in [`hermit_init_is_rendered_from_its_model_on_every_backend`]).
     #[test]
     fn hermit_init_is_rendered_from_its_model_where_the_record_names_tasks() {
+        use crate::procfs::BoundTask;
+        let absent = TaskStatFacts {
+            comm: None,
+            process: None,
+            parent: None,
+            num_threads: 0,
+            ..facts()
+        };
+        for task in [
+            BoundTask {
+                process: 1,
+                thread: None,
+            },
+            BoundTask {
+                process: 1,
+                thread: Some(1),
+            },
+        ] {
+            let modeled = with_hermit_init(task, absent);
+            assert!(renders_task_stat(&modeled, CommSource::Record), "{task:?}");
+            assert!(renders_task_comm(&modeled, CommSource::Record), "{task:?}");
+            assert_eq!(render_comm(&modeled.comm.unwrap()), b"hermit\n");
+        }
+    }
+
+    /// Hermit's own init (pid 1, which no process of the table holds) is
+    /// rendered from its fixed model on every backend, in every field ps
+    /// reads (`1 (hermit) S 0 0 0 0 -1`): where the kernel's `/proc/1` is
+    /// the supervisor itself, its file is the supervisor's. Any other
+    /// number no process holds, a thread of pid 1 but 1, and a guest that
+    /// holds pid 1 keep the table's facts.
+    #[test]
+    fn hermit_init_is_rendered_from_its_model_on_every_backend() {
         use crate::procfs::BoundTask;
         let absent = TaskStatFacts {
             comm: None,
@@ -709,7 +744,7 @@ mod tests {
             thread: Some(1),
         };
         for task in [init, init_thread] {
-            let modeled = with_hermit_init(task, absent, CommSource::Record);
+            let modeled = with_hermit_init(task, absent);
             assert!(renders_task_stat(&modeled, CommSource::Record), "{task:?}");
             assert!(renders_task_comm(&modeled, CommSource::Record), "{task:?}");
             let stat = TaskStat {
@@ -732,11 +767,8 @@ mod tests {
                 "{task:?}"
             );
             assert_eq!(render_comm(&modeled.comm.unwrap()), b"hermit\n");
-            assert_eq!(
-                with_hermit_init(task, absent, CommSource::Kernel),
-                absent,
-                "the kernel's own init stays the kernel's: {task:?}"
-            );
+            assert!(is_hermit_init(task, &absent), "{task:?}");
+            assert!(renders_task_stat(&modeled, CommSource::Kernel), "{task:?}");
         }
         for other in [
             BoundTask {
@@ -748,18 +780,14 @@ mod tests {
                 thread: Some(2),
             },
         ] {
-            assert_eq!(
-                with_hermit_init(other, absent, CommSource::Record),
-                absent,
-                "{other:?}"
-            );
+            assert_eq!(with_hermit_init(other, absent), absent, "{other:?}");
         }
         let guest_init = TaskStatFacts {
             process: Some(1),
             ..facts()
         };
         assert_eq!(
-            with_hermit_init(init, guest_init, CommSource::Record),
+            with_hermit_init(init, guest_init),
             guest_init,
             "a guest holding pid 1 is the table's"
         );

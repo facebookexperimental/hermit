@@ -3266,6 +3266,17 @@ impl<T: RunMode> Detcore<T> {
         // the caller owns nothing and no capability of its namespace applies,
         // so it reads an owner-only file (`auxv` or `io`, 0400) no more than it
         // writes any (EACCES).
+        // Hermit's init isn't the caller's task, and no capability of the
+        // guest's namespace reaches it: its comm is 0644 and still isn't
+        // writable, as its write open already says.
+        if let Some(task) = ProcfsFile::from_rendered_path(path).and_then(|f| f.bound_task())
+            && Self::is_hermit_init(guest, task).await
+        {
+            return Ok(FileAccess {
+                readable: !rendered_path_is_owner_only(path),
+                ..FileAccess::GLOBAL_ROOT
+            });
+        }
         match self.rendered_task_state(guest, path).await {
             Some((answer, true)) if !answer.without_mm => {}
             _ => {
@@ -3837,6 +3848,15 @@ impl<T: RunMode> Detcore<T> {
         guest: &mut G,
         task: crate::procfs::BoundTask,
     ) -> Result<Result<(), Errno>, Error> {
+        // No guest may trace Hermit's init, so Linux's check refuses its
+        // io outright, and Detcore never probes the supervisor to learn
+        // what it already knows: the readlink below would read its working
+        // directory into guest stack scratch, and under record and replay
+        // the recorder captures the memory an injected call writes
+        // (<https://github.com/rrnewton/hermit/issues/4071>).
+        if Self::is_hermit_init(guest, task).await {
+            return Ok(Err(Errno::EACCES));
+        }
         let named = task.thread.unwrap_or(task.process);
         if guest
             .thread_state()
@@ -4874,6 +4894,14 @@ impl<T: RunMode> Detcore<T> {
             if self.kernel_serves_every_comm(file) {
                 return true;
             }
+            // Hermit's init is rendered from its model even where the
+            // kernel names every guest task.
+            if Self::is_hermit_init(guest, task).await {
+                return false;
+            }
+            if self.comm_source() == crate::procfs::task_stat::CommSource::Kernel {
+                return true;
+            }
             let facts = self.task_stat_facts_of(guest, task).await;
             return !crate::procfs::task_stat::renders_task_comm(&facts, self.comm_source());
         }
@@ -4884,6 +4912,12 @@ impl<T: RunMode> Detcore<T> {
         // before (`procfs::task_status::renders_task_status`).
         if file.is_task_status() {
             if self.kernel_serves_every_status(file) {
+                return true;
+            }
+            if Self::is_hermit_init(guest, task).await {
+                return false;
+            }
+            if !self.renders_any_status() {
                 return true;
             }
             let facts = crate::tool_global::task_stat_facts(guest, task).await;
@@ -4927,6 +4961,11 @@ impl<T: RunMode> Detcore<T> {
         }
         let process = detcore_model::pid::DetPid::from_raw(task.process);
         if file.reads_exec_strings() {
+            // The init's cmdline is its model's; its environ never reaches
+            // here, because the foreign-task guard refuses it.
+            if Self::is_hermit_init(guest, task).await {
+                return false;
+            }
             let (process, area) = crate::tool_global::process_cmdline(guest, process).await;
             if process == self.own_detpid(guest) {
                 return area.is_none();
@@ -4968,15 +5007,18 @@ impl<T: RunMode> Detcore<T> {
     /// record (`procfs::task_stat::with_hermit_init`): there the kernel
     /// beneath's `/proc/1` is not Hermit's init, so a reader of
     /// `/proc/1/stat` and `/proc/1/comm` gets the pid, name, state and parent
-    /// the kernel's own file gives where it is. A `status` keeps the table's
-    /// facts: Detcore renders no `status` of Hermit's init.
+    /// the kernel's own file gives where it is. A guest task's `status`
+    /// keeps the table's facts where it's rendered
+    /// ([`Self::rendered_task_stat`]); the init's come from this same
+    /// model, with no groups, signals or capabilities
+    /// ([`Self::rendered_task_status`]).
     async fn task_stat_facts_of<G: Guest<Self>>(
         &self,
         guest: &mut G,
         task: crate::procfs::BoundTask,
     ) -> crate::procfs::task_stat::TaskStatFacts {
         let facts = crate::tool_global::task_stat_facts(guest, task).await;
-        crate::procfs::task_stat::with_hermit_init(task, facts, self.comm_source())
+        crate::procfs::task_stat::with_hermit_init(task, facts)
     }
 
     /// Whether `file` is a task's `comm` and the name's source on this
@@ -4986,7 +5028,29 @@ impl<T: RunMode> Detcore<T> {
     /// rendered any (package K slice A+), decided before any request to the
     /// global tool, so those backends pay nothing for the file.
     pub(super) fn kernel_serves_every_comm(&self, file: &ProcfsFile) -> bool {
-        file.is_task_comm() && self.comm_source() == crate::procfs::task_stat::CommSource::Kernel
+        file.is_task_comm()
+            && !Self::names_init_numbers(file)
+            && self.comm_source() == crate::procfs::task_stat::CommSource::Kernel
+    }
+
+    /// Whether `file` names pid 1 or its one thread by number. Detcore
+    /// renders Hermit's init from its fixed model whatever the backend can
+    /// read, so the kernel-serves-every checks let those numbers through to
+    /// [`Self::kept_by_kernel`], which asks the process table whether a
+    /// guest holds them and leaves a guest's own file where it was
+    /// (<https://github.com/rrnewton/hermit/issues/4071>).
+    fn names_init_numbers(file: &ProcfsFile) -> bool {
+        file.bound_task()
+            .is_some_and(|task| task.process == 1 && task.thread.is_none_or(|thread| thread == 1))
+    }
+
+    /// Whether `task` is Hermit's own init, as the process table says.
+    async fn is_hermit_init<G: Guest<Self>>(guest: &mut G, task: crate::procfs::BoundTask) -> bool {
+        (task.process == 1 && task.thread.is_none_or(|thread| thread == 1))
+            && crate::procfs::task_stat::is_hermit_init(
+                task,
+                &crate::tool_global::task_stat_facts(guest, task).await,
+            )
     }
 
     /// Whether Detcore renders any task's `status` on this backend (package
@@ -5009,7 +5073,7 @@ impl<T: RunMode> Detcore<T> {
     /// kernel's, sanitized, exactly as before Detcore rendered any (package
     /// K item 2b slice 2b-2), decided before any request to the global tool.
     pub(super) fn kernel_serves_every_status(&self, file: &ProcfsFile) -> bool {
-        file.is_task_status() && !self.renders_any_status()
+        file.is_task_status() && !Self::names_init_numbers(file) && !self.renders_any_status()
     }
 
     /// Whether Detcore serves another process's `cmdline` and `environ`, and
@@ -5370,18 +5434,29 @@ impl<T: RunMode> Detcore<T> {
             Some((_, true)) => {}
             _ => return Err(Errno::ESRCH.into()),
         }
-        let facts = if file.is_task_status() {
-            crate::tool_global::task_stat_facts(guest, task).await
+        let table = crate::tool_global::task_stat_facts(guest, task).await;
+        let init = crate::procfs::task_stat::is_hermit_init(task, &table);
+        // A guest task's status keeps the table's facts; the init's are its
+        // model's, and nothing below asks the kernel or the backend about it.
+        let facts = if file.is_task_status() && !init {
+            table
         } else {
-            self.task_stat_facts_of(guest, task).await
+            crate::procfs::task_stat::with_hermit_init(task, table)
         };
         let source = self.comm_source();
-        let kernel = if source == crate::procfs::task_stat::CommSource::Kernel {
+        let kernel = if init {
+            Err("Hermit's init is rendered from its model, not read from the kernel")
+        } else if source == crate::procfs::task_stat::CommSource::Kernel {
             self.kernel_task_comm(guest, task).await
         } else {
             Err("the backend's tasks have no kernel comm the tool can read")
         };
-        let comm = match crate::procfs::task_stat::stat_comm(source, kernel, facts.comm) {
+        let named = if init {
+            facts.comm.ok_or("Hermit's init has no modeled name")
+        } else {
+            crate::procfs::task_stat::stat_comm(source, kernel, facts.comm)
+        };
+        let comm = match named {
             Ok(comm) => comm,
             Err(why) => {
                 let file_name = if file.is_task_comm() {
@@ -5413,10 +5488,14 @@ impl<T: RunMode> Detcore<T> {
         };
         // `proc_pid_status` asks no permission for any line (fs/proc/array.c
         // in 6.17), so a `status` never asks the model.
-        let permitted = own
-            || file.is_task_comm()
-            || file.is_task_status()
-            || self.io_read_allowed(guest, task).await?.is_ok();
+        // No guest may trace Hermit's init, which is also why its
+        // supervisor state is EACCES, so its stat prints Linux's 1 for the
+        // code bounds and the probe below never asks the kernel about it.
+        let permitted = !init
+            && (own
+                || file.is_task_comm()
+                || file.is_task_status()
+                || self.io_read_allowed(guest, task).await?.is_ok());
         // Only a `stat` shows the start (field 22): a `comm` or a `status`
         // shows none, so a start beyond field 22's range refuses the `stat`
         // alone (`EOVERFLOW`, [`Self::stat_start_ticks`]).
@@ -5471,6 +5550,34 @@ impl<T: RunMode> Detcore<T> {
         use crate::procfs::task_status::StatusCapabilities;
         use crate::procfs::task_status::StatusSignals;
         let described = stat.pid;
+        // Hermit's init: no source of Detcore's answers for its groups,
+        // signal sets or capabilities, and the kernel's are the
+        // supervisor's, so those lines are left out as a line whose source
+        // does not answer is.
+        let init = Self::is_hermit_init(
+            guest,
+            crate::procfs::BoundTask {
+                process: stat.facts.process.unwrap_or(described),
+                thread: (stat.facts.process != Some(described)).then_some(described),
+            },
+        )
+        .await;
+        if init {
+            return Ok(crate::procfs::task_status::TaskStatus {
+                groups: Vec::new(),
+                signals: None,
+                capabilities: StatusCapabilities {
+                    inheritable_permitted_effective: None,
+                    bounding: None,
+                    ambient: None,
+                },
+                cpus_allowed: self
+                    .cfg
+                    .virtual_cpus
+                    .map(|cpus| (stat.facts.cpus.allowed(cpus.get()), cpus.get())),
+                stat,
+            });
+        }
         let groups = Box::pin(Self::inject_reader_groups(guest)).await?;
         let signals = if stat.facts.exited {
             None
@@ -5782,6 +5889,35 @@ impl<T: RunMode> Detcore<T> {
         // and no injection.
         if count == 0 {
             return Ok(0);
+        }
+        // Hermit's init, whose command line is its model's one argument:
+        // the supervisor's argv names Hermit's flags, the guest's program
+        // and the host paths between them, and no guest may read it. Its
+        // environ is refused at the open, so only a cmdline reaches here.
+        if Self::is_hermit_init(guest, task).await {
+            if environ {
+                return Err(Errno::EACCES.into());
+            }
+            let mut memory = guest.memory();
+            let mut adapter = GuestCmdlineMemory {
+                memory: &mut memory,
+                destination,
+                failure: None,
+            };
+            let argv = b"hermit\0";
+            let mut recorded = crate::procfs::RecordedStrings {
+                argv,
+                envp: b"",
+                copy_out: |offset: usize, bytes: &[u8]| {
+                    crate::procfs::CmdlineMemory::copy_out(&mut adapter, offset, bytes)
+                },
+            };
+            let area = recorded.area();
+            let read = crate::procfs::read_exec_strings(false, &area, pos, count, &mut recorded);
+            if let Some(failure) = adapter.failure {
+                return Err(failure.into());
+            }
+            return Ok(read?);
         }
         // The image an `environ`'s open pinned, which an exec since has
         // replaced where the process's current record names another
