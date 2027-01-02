@@ -52,11 +52,11 @@ use crate::run_mode::RunMode;
 use crate::tool_local::Detcore;
 
 /// The longest path the kernel accepts, with its NUL (`PATH_MAX`).
-const PATH_MAX: usize = libc::PATH_MAX as usize;
+pub(super) const PATH_MAX: usize = libc::PATH_MAX as usize;
 /// The longest name a path component may have (`NAME_MAX`).
-const NAME_MAX: usize = 255;
+pub(super) const NAME_MAX: usize = 255;
 /// The most symbolic links one resolution follows (`MAXSYMLINKS`).
-const MAXSYMLINKS: usize = 40;
+pub(super) const MAXSYMLINKS: usize = 40;
 /// The size of `struct msghdr`, whose first two fields are `msg_name` and
 /// `msg_namelen`.
 const MSGHDR_SIZE: usize = std::mem::size_of::<reverie::syscalls::linux_abi::Msghdr>();

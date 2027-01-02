@@ -93,6 +93,7 @@ pub(crate) mod descriptor_directory;
 mod determinize_stat_tests;
 pub(crate) mod entry_mtime;
 pub(crate) mod flock_model;
+pub(crate) mod foreign_walk;
 pub(crate) mod other_process_procfs;
 #[cfg(test)]
 mod prefilter_tests;

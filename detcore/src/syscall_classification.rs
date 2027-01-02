@@ -1769,8 +1769,9 @@ pub(crate) const fn is_deterministically_refused_syscall(sysno: Sysno) -> bool {
 /// says less than it might. Dispatch answers it from its flags alone, with `0`
 /// for a mask of nothing and `EINVAL` for a bit no flag uses, so it isn't
 /// refused in every form; it still never reaches the host, which is the
-/// property the census wants.
-#[cfg(test)]
+/// property the census wants, and the descriptor-authentication gate
+/// wants the same one: a call in here needs no authentication either,
+/// however many descriptors its arguments carry.
 pub(crate) const fn is_unconditionally_refused_syscall(sysno: Sysno) -> bool {
     is_deterministically_refused_syscall(sysno)
         && !is_strict_only_deterministic_refusal_syscall(sysno)
