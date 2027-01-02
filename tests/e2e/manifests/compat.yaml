@@ -141,6 +141,9 @@ corpus:
   # attempts each, again at Hermit f46ca0e180d3 with Reverie 6978e7aa6ac5.
   # October doesn't qualify either row: `file` refused exec there, and
   # python3 stayed off by ruling until December re-measured it.
+  # Rows that start another program joined from 2027-01-02, once a guest on
+  # both backends could execute one: each passed 20 of 20 verify runs per
+  # backend under load in the pinned image, on the tree that enabled exec.
   additional:
     - backend: liteinst
       hermit_args: [--max-timeslice=disabled]
@@ -151,19 +154,25 @@ corpus:
         2026-10-08 (https://github.com/rrnewton/hermit/issues/3745), while
         file and python3 passed 10 of 10 first attempts in the December
         pressure campaign, again at Hermit f46ca0e180d3 with Reverie
-        6978e7aa6ac5. The
+        6978e7aa6ac5. Rows that start another program passed 20 of 20 on
+        2027-01-02. The
         mpstat-softirqs and pidstat-disk cells additionally select the existing
         in-guest SIGALRM handler path with site patching off through row_env
         below (https://github.com/rrnewton/hermit/issues/3520)
       rows:
         [
-          arch, b2sum, base32, base64, basename, bash, bracket, cal, cat, cksum, curl,
-          date, df-direct, dirname, du, echo, expr, file, findmnt, free, getopt, groups,
-          head, hostname, id, kill, ls, lsirq, lsmod, lua-direct, md5sum, mpstat-softirqs,
-          nproc, numactl-hardware, numastat, numfmt, openssl, perl-direct, pidstat-disk,
-          pinky, pr, printf, ps, pwd, python3, readlink, realpath, sha1sum, sha224sum,
-          sha256sum, sha384sum, sha512sum, sleep, stat, sum, sysctl-random-uuid, test,
-          "true", uname, uptime, users, vmstat, vmstat-disk, wc, wc-lines, whoami
+          addr2line, ar, arch, as, awk, b2sum, base32, base64, basename, basenc, bash, bc,
+          bracket, bzip2, bzip2-roundtrip, c++filt, cal, cargo, cat, chmod, chown, chrt,
+          cksum, cmake, cmp, col, colrm, column, comm, cp, cpio-roundtrip, cpp, crc32,
+          csplit, curl, curl-localhost, cut, date, dc, dd, df, df-direct, diff, diff3,
+          dirname, dos2unix, du, echo, egrep, elfedit, env, envsubst, expand, expr,
+          factor, fallocate, fgrep, file, find, findmnt, flex, flock, fmt, free, getopt,
+          groups, head, hostname, id, kill, ls, lsirq, lsmod, lua-direct, md5sum,
+          mpstat-softirqs, nproc, numactl-hardware, numastat, numfmt, openssl,
+          perl-direct, pidstat-disk, pinky, pr, printf, ps, pwd, python3, readlink,
+          realpath, sha1sum, sha224sum, sha256sum, sha384sum, sha512sum, sleep, stat, sum,
+          sysctl-random-uuid, test, "true", uname, uptime, users, vmstat, vmstat-disk, wc,
+          wc-lines, whoami
         ]
       # These settings belong to exactly these two LiteInst cells. Other rows
       # and backends retain their existing environments and interception
@@ -204,22 +213,7 @@ corpus:
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
           execve of a further program image returned EOPNOTSUPP (exec refused)
           (https://github.com/rrnewton/hermit/issues/3745)
-        bc: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
         tcl: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
-        dc: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
-        awk: >-
           Its first verify run on liteinst failed in the second local survey
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
           execve of a further program image returned EOPNOTSUPP (exec refused)
@@ -244,11 +238,6 @@ corpus:
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
           execve of a further program image returned EOPNOTSUPP (exec refused)
           (https://github.com/rrnewton/hermit/issues/3745)
-        cargo: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
         clang: >-
           Its first verify run on liteinst failed in the second local survey
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
@@ -260,11 +249,6 @@ corpus:
           guest process exited without deregistering from the in-guest runtime
           (determinism loss) (https://github.com/rrnewton/hermit/issues/3745)
         git: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
-        cmake: >-
           Its first verify run on liteinst failed in the second local survey
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
           execve of a further program image returned EOPNOTSUPP (exec refused)
@@ -290,16 +274,6 @@ corpus:
           execve of a further program image returned EOPNOTSUPP (exec refused)
           (https://github.com/rrnewton/hermit/issues/3745)
         make: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
-        ar: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
-        as: >-
           Its first verify run on liteinst failed in the second local survey
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
           execve of a further program image returned EOPNOTSUPP (exec refused)
@@ -344,37 +318,12 @@ corpus:
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
           execve of a further program image returned EOPNOTSUPP (exec refused)
           (https://github.com/rrnewton/hermit/issues/3745)
-        addr2line: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
-        "c++filt": >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
-        elfedit: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
         gprof: >-
           Its first verify run on liteinst failed in the second local survey
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
           execve of a further program image returned EOPNOTSUPP (exec refused)
           (https://github.com/rrnewton/hermit/issues/3745)
-        cpp: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
         gcov: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
-        bzip2: >-
           Its first verify run on liteinst failed in the second local survey
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
           execve of a further program image returned EOPNOTSUPP (exec refused)
@@ -399,11 +348,6 @@ corpus:
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
           execve of a further program image returned EOPNOTSUPP (exec refused)
           (https://github.com/rrnewton/hermit/issues/3745)
-        bzip2-roundtrip: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
         xz-roundtrip: >-
           Its first verify run on liteinst failed in the second local survey
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
@@ -419,17 +363,7 @@ corpus:
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
           execve of a further program image returned EOPNOTSUPP (exec refused)
           (https://github.com/rrnewton/hermit/issues/3745)
-        cpio-roundtrip: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
         wget-localhost: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
-        curl-localhost: >-
           Its first verify run on liteinst failed in the second local survey
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
           execve of a further program image returned EOPNOTSUPP (exec refused)
@@ -454,11 +388,6 @@ corpus:
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
           execve of a further program image returned EOPNOTSUPP (exec refused)
           (https://github.com/rrnewton/hermit/issues/3745)
-        cut: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
         tee: >-
           Its first verify run on liteinst failed in the second local survey
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
@@ -469,42 +398,12 @@ corpus:
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
           execve of a further program image returned EOPNOTSUPP (exec refused)
           (https://github.com/rrnewton/hermit/issues/3745)
-        comm: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
         join: >-
           Its first verify run on liteinst failed in the second local survey
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
           execve of a further program image returned EOPNOTSUPP (exec refused)
           (https://github.com/rrnewton/hermit/issues/3745)
-        find: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
-        env: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
         printenv: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
-        factor: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
-        dd: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
-        df: >-
           Its first verify run on liteinst failed in the second local survey
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
           execve of a further program image returned EOPNOTSUPP (exec refused)
@@ -554,11 +453,6 @@ corpus:
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
           execve of a further program image returned EOPNOTSUPP (exec refused)
           (https://github.com/rrnewton/hermit/issues/3745)
-        expand: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
         unexpand: >-
           Its first verify run on liteinst failed in the second local survey
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
@@ -604,22 +498,7 @@ corpus:
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
           execve of a further program image returned EOPNOTSUPP (exec refused)
           (https://github.com/rrnewton/hermit/issues/3745)
-        chrt: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
-        flock: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
         logger: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
-        column: >-
           Its first verify run on liteinst failed in the second local survey
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
           execve of a further program image returned EOPNOTSUPP (exec refused)
@@ -679,11 +558,6 @@ corpus:
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
           execve of a further program image returned EOPNOTSUPP (exec refused)
           (https://github.com/rrnewton/hermit/issues/3745)
-        diff: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
         patch: >-
           Its first verify run on liteinst failed in the second local survey
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
@@ -694,27 +568,12 @@ corpus:
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
           execve of a further program image returned EOPNOTSUPP (exec refused)
           (https://github.com/rrnewton/hermit/issues/3745)
-        egrep: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
-        fgrep: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
         sed: >-
           Its first verify run on liteinst failed in the second local survey
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
           execve of a further program image returned EOPNOTSUPP (exec refused)
           (https://github.com/rrnewton/hermit/issues/3745)
         tar: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
-        cp: >-
           Its first verify run on liteinst failed in the second local survey
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
           execve of a further program image returned EOPNOTSUPP (exec refused)
@@ -744,16 +603,6 @@ corpus:
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
           execve of a further program image returned EOPNOTSUPP (exec refused)
           (https://github.com/rrnewton/hermit/issues/3745)
-        chmod: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
-        chown: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
         ln: >-
           Its first verify run on liteinst failed in the second local survey
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
@@ -779,17 +628,7 @@ corpus:
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
           execve of a further program image returned EOPNOTSUPP (exec refused)
           (https://github.com/rrnewton/hermit/issues/3745)
-        fmt: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
         shuf: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
-        csplit: >-
           Its first verify run on liteinst failed in the second local survey
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
           execve of a further program image returned EOPNOTSUPP (exec refused)
@@ -809,11 +648,6 @@ corpus:
           of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
           execve of a further program image returned EOPNOTSUPP (exec refused)
           (https://github.com/rrnewton/hermit/issues/3745)
-        cmp: >-
-          Its first verify run on liteinst failed in the second local survey
-          of 2026-10-08 (release Hermit 81f3e50d, compat fixtures prepared):
-          execve of a further program image returned EOPNOTSUPP (exec refused)
-          (https://github.com/rrnewton/hermit/issues/3745)
     - backend: in-guest-trap
       hermit_args: [--max-timeslice=disabled]
       hermit_args_reason: >-
@@ -823,12 +657,17 @@ corpus:
         local survey on 2026-10-08
         (https://github.com/rrnewton/hermit/issues/3745), while file and
         python3 passed 10 of 10 first attempts in the December pressure
-        campaign, again at Hermit f46ca0e180d3 with Reverie 6978e7aa6ac5
+        campaign, again at Hermit f46ca0e180d3 with Reverie 6978e7aa6ac5.
+        Rows that start another program passed 20 of 20 on 2027-01-02
       rows:
         [
-          arch, b2sum, base32, base64, basename, bash, bracket, cal, cat, cksum, curl,
-          date, df-direct, dirname, du, echo, expr, file, findmnt, free, getopt, groups,
-          head, hostname, id, kill, ls, lsirq, lsmod, lua-direct, md5sum, nproc,
+          addr2line, ar, arch, as, awk, b2sum, base32, base64, basename, basenc, bash, bc,
+          bracket, bzip2, bzip2-roundtrip, c++filt, cal, cargo, cat, chmod, chown, chrt,
+          cksum, cmake, cmp, col, colrm, column, comm, cp, cpio-roundtrip, cpp, crc32,
+          csplit, curl, curl-localhost, cut, date, dc, dd, df, df-direct, diff, diff3,
+          dirname, dos2unix, du, echo, egrep, elfedit, env, envsubst, expand, expr,
+          factor, fallocate, fgrep, file, find, findmnt, flex, flock, fmt, free, getopt,
+          groups, head, hostname, id, kill, ls, lsirq, lsmod, lua-direct, md5sum, nproc,
           numactl-hardware, numastat, numfmt, openssl, perl-direct, pinky, pr, printf, ps,
           pwd, python3, readlink, realpath, sha1sum, sha224sum, sha256sum, sha384sum,
           sha512sum, sleep, stat, sum, sysctl-random-uuid, test, "true", uname, uptime,
@@ -863,22 +702,7 @@ corpus:
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
           prepared): execve of a further program image returned EOPNOTSUPP
           (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        bc: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
         tcl: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        dc: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        awk: >-
           Its first verify run on in-guest-trap failed in the second local
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
           prepared): execve of a further program image returned EOPNOTSUPP
@@ -903,11 +727,6 @@ corpus:
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
           prepared): execve of a further program image returned EOPNOTSUPP
           (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        cargo: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
         clang: >-
           Its first verify run on in-guest-trap failed in the second local
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
@@ -919,11 +738,6 @@ corpus:
           prepared): Hermit refused the run because no guest process reported
           LiteInst statistics (https://github.com/rrnewton/hermit/issues/3745)
         git: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        cmake: >-
           Its first verify run on in-guest-trap failed in the second local
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
           prepared): execve of a further program image returned EOPNOTSUPP
@@ -949,16 +763,6 @@ corpus:
           prepared): execve of a further program image returned EOPNOTSUPP
           (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
         make: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        ar: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        as: >-
           Its first verify run on in-guest-trap failed in the second local
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
           prepared): execve of a further program image returned EOPNOTSUPP
@@ -1003,37 +807,12 @@ corpus:
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
           prepared): execve of a further program image returned EOPNOTSUPP
           (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        addr2line: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        "c++filt": >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        elfedit: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
         gprof: >-
           Its first verify run on in-guest-trap failed in the second local
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
           prepared): execve of a further program image returned EOPNOTSUPP
           (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        cpp: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
         gcov: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        bzip2: >-
           Its first verify run on in-guest-trap failed in the second local
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
           prepared): execve of a further program image returned EOPNOTSUPP
@@ -1058,11 +837,6 @@ corpus:
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
           prepared): execve of a further program image returned EOPNOTSUPP
           (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        bzip2-roundtrip: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
         xz-roundtrip: >-
           Its first verify run on in-guest-trap failed in the second local
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
@@ -1078,17 +852,7 @@ corpus:
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
           prepared): execve of a further program image returned EOPNOTSUPP
           (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        cpio-roundtrip: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
         wget-localhost: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        curl-localhost: >-
           Its first verify run on in-guest-trap failed in the second local
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
           prepared): execve of a further program image returned EOPNOTSUPP
@@ -1113,11 +877,6 @@ corpus:
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
           prepared): execve of a further program image returned EOPNOTSUPP
           (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        cut: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
         tee: >-
           Its first verify run on in-guest-trap failed in the second local
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
@@ -1128,42 +887,12 @@ corpus:
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
           prepared): execve of a further program image returned EOPNOTSUPP
           (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        comm: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
         join: >-
           Its first verify run on in-guest-trap failed in the second local
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
           prepared): execve of a further program image returned EOPNOTSUPP
           (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        find: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        env: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
         printenv: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        factor: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        dd: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        df: >-
           Its first verify run on in-guest-trap failed in the second local
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
           prepared): execve of a further program image returned EOPNOTSUPP
@@ -1213,11 +942,6 @@ corpus:
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
           prepared): execve of a further program image returned EOPNOTSUPP
           (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        expand: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
         unexpand: >-
           Its first verify run on in-guest-trap failed in the second local
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
@@ -1263,22 +987,7 @@ corpus:
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
           prepared): execve of a further program image returned EOPNOTSUPP
           (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        chrt: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        flock: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
         logger: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        column: >-
           Its first verify run on in-guest-trap failed in the second local
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
           prepared): execve of a further program image returned EOPNOTSUPP
@@ -1348,11 +1057,6 @@ corpus:
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
           prepared): execve of a further program image returned EOPNOTSUPP
           (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        diff: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
         patch: >-
           Its first verify run on in-guest-trap failed in the second local
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
@@ -1363,27 +1067,12 @@ corpus:
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
           prepared): execve of a further program image returned EOPNOTSUPP
           (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        egrep: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        fgrep: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
         sed: >-
           Its first verify run on in-guest-trap failed in the second local
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
           prepared): execve of a further program image returned EOPNOTSUPP
           (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
         tar: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        cp: >-
           Its first verify run on in-guest-trap failed in the second local
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
           prepared): execve of a further program image returned EOPNOTSUPP
@@ -1413,16 +1102,6 @@ corpus:
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
           prepared): execve of a further program image returned EOPNOTSUPP
           (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        chmod: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        chown: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
         ln: >-
           Its first verify run on in-guest-trap failed in the second local
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
@@ -1448,17 +1127,7 @@ corpus:
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
           prepared): execve of a further program image returned EOPNOTSUPP
           (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        fmt: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
         shuf: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        csplit: >-
           Its first verify run on in-guest-trap failed in the second local
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
           prepared): execve of a further program image returned EOPNOTSUPP
@@ -1474,11 +1143,6 @@ corpus:
           prepared): execve of a further program image returned EOPNOTSUPP
           (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
         mkfifo: >-
-          Its first verify run on in-guest-trap failed in the second local
-          survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
-          prepared): execve of a further program image returned EOPNOTSUPP
-          (exec refused) (https://github.com/rrnewton/hermit/issues/3745)
-        cmp: >-
           Its first verify run on in-guest-trap failed in the second local
           survey of 2026-10-08 (release Hermit 81f3e50d, compat fixtures
           prepared): execve of a further program image returned EOPNOTSUPP
