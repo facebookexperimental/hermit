@@ -1,0 +1,1 @@
+- `getrusage` now reports a fixed positive `ru_maxrss` on every backend. Detcore once read the peak resident set from the host task carrying the guest's number, so a guest could observe that task and two otherwise identical runs could differ in those eight bytes.

@@ -1,3 +1,12 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+#define _GNU_SOURCE
 // getrusage(RUSAGE_SELF) CPU-accounting determinization parity probe.
 //
 // A process's own resource-usage counters are host-derived state: outside
@@ -13,12 +22,12 @@
 // wait contract already covers; getrusage itself is accepted (it must not
 // spuriously fail), and its CPU accounting must advance deterministically.
 //
-// ru_maxrss is deliberately NOT asserted: peak resident set is a legitimate
-// backend-local memory-footprint number (ptrace, DBT, and KVM each report a
-// different value) and determinizing it is neither required nor claimed.
+// ru_maxrss is a fixed positive value on every backend. Detcore once read
+// it from the host task carrying the guest's number, which put that task's
+// high-water mark on the guest's stack and changed it between runs.
 //
 // The fixture first burns measurable CPU so native and Hermit have nonzero
-// total CPU time. Under Hermit all six checks pass (ok=6). Native typically
+// total CPU time. Under Hermit all seven checks pass (ok=7). Native typically
 // scores ok=5: it also advances CPU time, but exposes host page faults and
 // context switches.
 
@@ -107,10 +116,17 @@ int main(void) {
   // (6) Determinized: voluntary and involuntary context switches are zeroed.
   if (ru.ru_nvcsw == 0 && ru.ru_nivcsw == 0)
     ok++;
+  // (7) Peak RSS is Hermit's fixed value, not a host task's. Native reports
+  // its own footprint, so this holds only under Hermit.
+  struct rusage thread;
+  memset(&thread, 0xaa, sizeof(thread));
+  if (rc == 0 && ru.ru_maxrss == 1024 &&
+      getrusage(RUSAGE_THREAD, &thread) == 0 && thread.ru_maxrss == 1024)
+    ok++;
 
   // Consume acc so the burn loop cannot be optimized away.
   if (acc == 0)
     return 2;
   printf("getrusage ok=%d\n", ok);
-  return ok == 6 ? 0 : 1;
+  return ok == 7 ? 0 : 1;
 }

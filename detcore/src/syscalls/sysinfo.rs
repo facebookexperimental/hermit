@@ -6,7 +6,6 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-use procfs::process::Process;
 use reverie::Error;
 use reverie::Guest;
 use reverie::syscalls;
@@ -38,6 +37,10 @@ fn clock_t_from_ticks(ticks: u64) -> libc::clock_t {
 }
 
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
+/// The peak resident set `getrusage(2)` reports, in kibibytes. Detcore
+/// models no residency, so this stays fixed on every backend rather than
+/// observing a host task.
+const GUEST_PEAK_RSS_KB: u64 = 1024;
 const NANOS_PER_MICROSECOND: u64 = 1_000;
 
 /// Render a logical CPU duration as the `timeval` `getrusage(2)` reports.
@@ -483,11 +486,11 @@ impl<T: RunMode> Detcore<T> {
     /// - `RUSAGE_CHILDREN` — reaped children only, which is exactly what the `children_*`
     ///   fields accumulate on `wait`.
     ///
-    /// `ru_maxrss` is populated for the process/thread cases with the guest's peak resident set
-    /// size so that programs which require a positive maximum RSS (e.g. rr's `rusage` test)
-    /// behave like they do on Linux. This remains a best-effort host-procfs observation on
-    /// backends where [`Guest::pid`] names a host process; it is separate from the configured
-    /// system-wide memory reported by `sysinfo(2)` and virtual `/proc/meminfo`.
+    /// `ru_maxrss` is a fixed positive value for the process/thread cases, so programs which
+    /// require a nonzero maximum RSS (e.g. rr's `rusage` test) behave like they do on Linux.
+    /// Detcore does not model residency, and reading a host task would put that task's peak on
+    /// the guest's stack: under KVM the guest's number named an unrelated host process, whose
+    /// high-water mark changed between two otherwise identical bzip2 runs.
     ///
     /// Page-fault and context-switch counts remain zero: Detcore does not model them, and
     /// synthesizing a plausible-looking number would be worse than reporting none.
@@ -520,7 +523,7 @@ impl<T: RunMode> Detcore<T> {
         // terminated children only; with no such accounting we leave it zero, matching Linux when
         // no child has exited.
         let max_rss_kb = if matches!(who, libc::RUSAGE_SELF | libc::RUSAGE_THREAD) {
-            self.guest_peak_rss_kb(guest) as libc::c_long
+            GUEST_PEAK_RSS_KB as libc::c_long
         } else {
             0
         };
@@ -562,19 +565,6 @@ impl<T: RunMode> Detcore<T> {
         }
 
         Ok(ticks as i64)
-    }
-
-    /// The guest's peak resident set size ("high water mark") in kibibytes, matching the units of
-    /// Linux `getrusage`'s `ru_maxrss`. This reads host procfs through [`Guest::pid`], which only
-    /// identifies the guest process on backends where it names a host process; always returns a
-    /// positive value so guests can rely on a nonzero maximum RSS even if the read fails.
-    fn guest_peak_rss_kb<G: Guest<Self>>(&self, guest: &G) -> u64 {
-        Process::new(guest.pid().as_raw())
-            .and_then(|process| process.status())
-            .ok()
-            .and_then(|status| status.vmhwm.or(status.vmrss))
-            .unwrap_or(0)
-            .max(1)
     }
 
     /// handle sysinfo syscall

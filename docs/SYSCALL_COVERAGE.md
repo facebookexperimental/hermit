@@ -269,8 +269,9 @@ handlers. Timers do not use host time in a normal serialized run:
 - `times` and the user/system times of `getrusage` come from one logical CPU
   accounting, not host scheduler counters (`handle_times` and
   `handle_getrusage` in `detcore/src/syscalls/sysinfo.rs`). `getrusage`'s
-  `ru_maxrss` is still a best-effort host procfs read, and its page-fault and
-  context-switch counts stay zero.
+  `ru_maxrss` is a fixed positive value on every backend,
+  since Detcore models no residency, and its page-fault and context-switch
+  counts stay zero.
 
 ## Terminology And Scope
 
@@ -426,7 +427,7 @@ restart_syscall rt_sigreturn
 | P0 | Modern FD creators/mutators are untracked: `openat2`, `close_range`, `pidfd_open`, `pidfd_getfd`, `memfd_secret`, `fanotify_init`, `io_uring_setup`, and mount-FD APIs. | Detcore's FD type/flags/resource map diverges; later trapped `read`, `write`, `close`, `fcntl`, or polling may fail or use the wrong model. | Trap and update FD bookkeeping, or return a documented deterministic error until modeled. |
 | P0 | `select`, `pselect6`, `ppoll`, `epoll_pwait2`, new futex calls, and `waitid` bypass blocking control. | A guest thread can block in Linux outside Detcore's timed-wait/run-queue model, causing hangs and timing-dependent wake order. | Add nonblocking retry/scheduler adapters matching `poll`, `epoll_wait`, futex, and `wait4`. |
 | P1 | Positioned/vectored and zero-copy I/O bypass deterministic I/O and resource ordering. | Common runtimes, databases, and file servers expose short-I/O, file-offset, pipe, and socket timing differences. | Cover `pread*`, `pwrite*`, `readv`, `sendfile`, `copy_file_range`, `splice`, `tee`, and `vmsplice`, classifying the FD type. |
-| P1 | Timer and accounting residuals outside virtual time (see the post-snapshot policy above). | A POSIX timer notifying with a real-time signal cannot be delivered, `ITIMER_VIRTUAL`/`ITIMER_PROF` are unsupported, CPU-clock POSIX timers count relative expirations (periodic included) on the shared clock instead of task CPU time (an absolute arming is refused only while its expiry is still ahead or it would reload), `SIGEV_THREAD_ID` creation is refused in a nested PID namespace, off the coalescing ptrace path a `SIGEV_THREAD_ID` expiry is refused when another copy of its signal (not its own, which is only an overrun) is pending in the target thread, where Linux queues a second copy, and `getrusage`'s `ru_maxrss` still reads host procfs. | Deliver real-time-signal timer expiries or keep the named refusals; count CPU-clock timers on task CPU time and model the CPU-time interval timers and `ru_maxrss` only for demonstrated workloads. |
+| P1 | Timer and accounting residuals outside virtual time (see the post-snapshot policy above). | A POSIX timer notifying with a real-time signal cannot be delivered, `ITIMER_VIRTUAL`/`ITIMER_PROF` are unsupported, CPU-clock POSIX timers count relative expirations (periodic included) on the shared clock instead of task CPU time (an absolute arming is refused only while its expiry is still ahead or it would reload), `SIGEV_THREAD_ID` creation is refused in a nested PID namespace, off the coalescing ptrace path a `SIGEV_THREAD_ID` expiry is refused when another copy of its signal (not its own, which is only an overrun) is pending in the target thread, where Linux queues a second copy. | Deliver real-time-signal timer expiries or keep the named refusals; count CPU-clock timers on task CPU time and model the CPU-time interval timers only for demonstrated workloads. |
 | P1 | PID/TID and signal-target APIs are not virtualized. | IDs vary across namespace/host conditions and feed `kill`, pidfd, `/proc`, logs, and application protocols. | Define stable virtual IDs and translate syscall arguments/results consistently. |
 | P1 | `ioctl` and `prctl` are command-dependent catch-all holes. | Individual commands expose devices, terminals, CPU features, clocks, namespace state, or alter execution policy. | Inventory commands from representative workloads; explicitly model/allowlist deterministic commands and reject or record the rest. |
 | P2 | System V/POSIX IPC, AIO, and io_uring have no deterministic model. | Blocking, wake order, completion order, IDs, and shared kernel state are uncontrolled. | Start with deterministic rejection for unsupported async engines; add IPC models only for demonstrated workloads. |
@@ -460,8 +461,7 @@ tests plus optimized-build coverage checks.
    time, the nested-PID-namespace and off-coalescing-model
    `SIGEV_THREAD_ID` refusals, the coalescing scheduler's named refusals
    when a signal with pending timer entries stops being observable
-   (`detcore/src/scheduler/posix_timer_coalesce.rs`), and the
-   host-derived `ru_maxrss`.
+   (`detcore/src/scheduler/posix_timer_coalesce.rs`).
 7. **Virtualize process identity (3-6 weeks).** Introduce PID/TID translation
    across getters, signal targets, wait/pidfd, `/proc` interactions, and logs.
    This is broad and should be designed before incremental syscall patches.
