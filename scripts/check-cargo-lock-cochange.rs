@@ -79,28 +79,33 @@
 //! name the pin `reverie.submodule.txt` names). Only
 //! `fb-only/check-pinned-reverie-crates.py --write-record` writes that
 //! record, from the pinned tree it archives out of this repository's
-//! history, and its check mode (run by `fb-only/ci.sh`) verifies the
-//! stored texts byte for byte against that tree. In Hermit's root lock,
+//! history, and its check mode (run by `fb-only/open_source_build.sh`)
+//! verifies the stored texts byte for byte against that tree. In Hermit's root lock,
 //! every path package that is not a Hermit workspace member must be a
 //! package of the pinned Reverie whose pinned manifest the lock still
-//! fits; the members themselves are left to Tier 1. In
+//! fits, and the members' own entries must match their manifests. In
 //! `liteinst-runtime-build/Cargo.lock`, every path package without a
 //! Hermit manifest in the snapshot must be one too. Between a Reverie
 //! dependency change and the repin, no lock could match both Reverie
-//! trees: judged against the in-tree one, a change that no regeneration
-//! could satisfy was refused; judged against the pin, a root lock that
-//! has run ahead of it is refused at its own diff (the 2026-12-10
-//! break: a Reverie change gave `reverie-kvm-core` a `tracing`
+//! trees, and neither judgement belongs on a diff: judged against the
+//! in-tree one, a change that no regeneration could satisfy was
+//! refused, while judged against the pin, a diff that needs a newer
+//! Reverie was refused for a bump it can't make (the 2026-12-10 break
+//! is the shape: a Reverie change gave `reverie-kvm-core` a `tracing`
 //! dependency and moved Hermit's root lock with it while the pin lacked
-//! it, so every locked open-source build failed). That is the
-//! documented order (docs/updating-reverie.md): land the Reverie change
-//! first, then the Hermit change with the repin. Every member of a
-//! nested workspace must be recorded under its current name, so a
-//! renamed Hermit member still refuses. The record is only as true as
-//! the pin check keeps it: `fb-only/ci.sh` runs that check (its
-//! land-blocking cadence is noted there as not yet established) and
-//! also runs `cargo metadata --locked` on liteinst-runtime-build against
-//! the pinned tree. Tier 1's `pre.cargo_lock` probe on the export-shaped
+//! it, so every locked open-source build failed until the pin moved).
+//! So in fbsource the pinned findings are a bump note, printed and
+//! never blocking: this diff can't make the bump, and
+//! `fb-only/open_source_build.sh` judges the pinned shape for real.
+//! That covers a Hermit package's own edges to Reverie packages too.
+//! What still blocks is the rest of the tree's own manifests,
+//! the locks' reachability and membership, and a pin record that
+//! doesn't describe the pin. Every member of a nested workspace must
+//! be recorded under its current name, so a renamed Hermit member
+//! still refuses. The record is only as true as the pin check keeps it:
+//! `fb-only/open_source_build.sh` runs that check and also runs
+//! `cargo metadata --locked` on liteinst-runtime-build against the
+//! pinned tree. Tier 1's `pre.cargo_lock` probe on the export-shaped
 //! tree judges every lock with the real submodule. Without the flag
 //! (the export checkout), `reverie/` is the pin and every rule here
 //! applies to it. Callers: the Makefile target in
@@ -195,7 +200,7 @@ const NESTED_LOCKS: &[&str] = &[LITEINST_LOCK, EXTRACT_LOCK];
 /// in Reverie -> text), and that script's check mode verifies those
 /// texts byte for byte against the pinned tree it materializes.
 /// `--check-tree --reverie-in-tree` judges the pinned Reverie's packages
-/// in Hermit's locks against them.
+/// in Hermit's locks against them, as a bump note.
 const PIN_RECORD: &str = "fb-only/reverie-pin-record.json";
 
 /// The marker that defines Hermit's Reverie pin in fbsource (the export
@@ -256,8 +261,9 @@ fn usage() -> &'static str {
        --reverie-in-tree         reverie/ is fbsource's in-tree Reverie, not\n\
                                  Hermit's pin: Reverie manifests then do not\n\
                                  oblige liteinst-runtime-build/Cargo.lock,\n\
-                                 and --check-tree judges the pinned Reverie's\n\
-                                 packages against the manifests in\n\
+                                 and --check-tree reports what the locks\n\
+                                 don't fit about the pinned Reverie as a\n\
+                                 non-blocking bump note, judged against\n\
                                  fb-only/reverie-pin-record.json, which\n\
                                  must name reverie.submodule.txt's pin\n\
        --repo PATH               Hermit checkout (default: git root)\n\
@@ -1529,6 +1535,31 @@ fn fingerprint_mismatch(
     patches: &[ManifestDep],
     switched_on: Option<&BTreeSet<String>>,
 ) -> Option<String> {
+    fingerprint_mismatch_except(
+        manifest,
+        workspace,
+        locked,
+        lock,
+        include_dev,
+        patches,
+        switched_on,
+        &BTreeSet::new(),
+    )
+}
+
+/// `fingerprint_mismatch`, leaving out the dependencies on the packages
+/// in `except`, whether the manifest or the lock names them.
+#[allow(clippy::too_many_arguments)]
+fn fingerprint_mismatch_except(
+    manifest: &Manifest,
+    workspace: Option<&Manifest>,
+    locked: &LockedPackage,
+    lock: &Lockfile,
+    include_dev: bool,
+    patches: &[ManifestDep],
+    switched_on: Option<&BTreeSet<String>>,
+    except: &BTreeSet<String>,
+) -> Option<String> {
     let unreadable = manifest
         .unreadable
         .first()
@@ -1561,8 +1592,13 @@ fn fingerprint_mismatch(
             locked.version
         ));
     }
-    let resolved = resolved_deps(manifest, workspace, include_dev);
-    let mut edges: Vec<&LockedDep> = locked.deps.iter().collect();
+    let mut resolved = resolved_deps(manifest, workspace, include_dev);
+    resolved.retain(|package, _| !except.contains(package));
+    let mut edges: Vec<&LockedDep> = locked
+        .deps
+        .iter()
+        .filter(|dep| !except.contains(&dep.name))
+        .collect();
     edges.sort_by(|a, b| a.name.cmp(&b.name));
     for edge in edges {
         let Some(declared) = resolved.get(&edge.name) else {
@@ -1910,6 +1946,7 @@ impl PinnedReverie {
             return Err("its \"manifests\" field is empty".to_string());
         }
         let mut parsed = BTreeMap::new();
+        let mut named: BTreeMap<String, String> = BTreeMap::new();
         for (rel, text) in entries {
             let Json::Str(text) = text else {
                 return Err(format!("manifests entry {rel:?} is not a string"));
@@ -1923,7 +1960,18 @@ impl PinnedReverie {
                     "manifests key {rel:?} is not a relative Cargo.toml path"
                 ));
             }
-            parsed.insert(format!("reverie/{rel}"), parse_manifest(text));
+            let manifest = parse_manifest(text);
+            let first = manifest
+                .name
+                .clone()
+                .and_then(|name| named.insert(name, rel.clone()));
+            if let Some(first) = first {
+                return Err(format!(
+                    "package {} is named by more than one manifest ({first}, {rel})",
+                    manifest.name.as_deref().unwrap_or_default()
+                ));
+            }
+            parsed.insert(format!("reverie/{rel}"), manifest);
         }
         let pin = fields
             .iter()
@@ -2446,12 +2494,33 @@ fn pinned_reverie(
 /// many path packages it judged against the tree's manifests and
 /// against the pinned Reverie's.
 struct TreeVerdict {
+    /// Refusals that block: the tree's own manifests, and in a Hermit
+    /// checkout the pinned Reverie too, since `reverie/` is the pin
+    /// there and the locks must fit it.
     stale: Vec<String>,
-    /// How many refusals name a package judged against the pinned Reverie.
-    stale_pinned: usize,
+    /// With an in-tree Reverie, what the locks don't fit about the pin.
+    /// A note, never a refusal: a tree that needs a newer Reverie
+    /// needs a pin bump, and blocking the diff that noticed doesn't
+    /// get the bump done. `fb-only/open_source_build.sh` judges the
+    /// pinned shape for real. A finding about the pin record itself
+    /// isn't one of these: it blocks, because only the diff that moves
+    /// the pin can cause it.
+    bump_notes: Vec<String>,
     judged: usize,
     judged_pinned: usize,
     pinned_source: String,
+}
+
+impl TreeVerdict {
+    /// File one finding: pinned findings in fbsource are the bump
+    /// note, everything else blocks.
+    fn record(&mut self, reverie: ReverieSource, pinned: bool, line: String) {
+        if pinned && reverie == ReverieSource::InTree {
+            self.bump_notes.push(line);
+        } else {
+            self.stale.push(line);
+        }
+    }
 }
 
 /// Judge every lockfile of the tree against the manifests of the
@@ -2464,9 +2533,10 @@ struct TreeVerdict {
 /// not a Hermit package must be one of the pin's); the features the
 /// lock's resolution switches on are worked out over those manifests;
 /// and each package's lock entry must match its manifest exactly, the
-/// switched-on optional dependencies included. Hermit's own members in
-/// the root lock are left to Tier 1. Every package is judged; one
-/// refusal never hides another.
+/// switched-on optional dependencies included. Every package is judged,
+/// Hermit's own members in the root lock too, because `fb-only/ci.sh`
+/// lets its copies of the locks follow the in-tree Reverie and so no
+/// longer refuses a stale one. One refusal never hides another.
 fn judge_tree(repo: &Path, reverie: ReverieSource) -> Result<TreeVerdict, String> {
     let read = |path: &str| read_tree_file(repo, path);
     let root_lock = load_lock(repo, HERMIT_LOCK)?;
@@ -2492,6 +2562,15 @@ fn judge_tree(repo: &Path, reverie: ReverieSource) -> Result<TreeVerdict, String
         .enumerate()
         .filter_map(|(idx, (_path, manifest, _root))| manifest.name.clone().map(|name| (name, idx)))
         .collect();
+    let none = BTreeSet::new();
+    // Every package name of either Reverie, the tree's and the pin's.
+    let reverie_packages: BTreeSet<String> = manifests
+        .iter()
+        .map(|(path, manifest, _root)| (path, manifest))
+        .chain(pinned.manifests.iter())
+        .filter(|(path, _manifest)| path.starts_with("reverie/"))
+        .filter_map(|(_path, manifest)| manifest.name.clone())
+        .collect();
     eprintln!(
         "Scope: checking {} manifest(s) and {} pinned Reverie manifest(s) from {} against {} \
          lockfile(s).",
@@ -2502,7 +2581,7 @@ fn judge_tree(repo: &Path, reverie: ReverieSource) -> Result<TreeVerdict, String
     );
     let mut verdict = TreeVerdict {
         stale: Vec::new(),
-        stale_pinned: 0,
+        bump_notes: Vec::new(),
         judged: 0,
         judged_pinned: 0,
         pinned_source: pinned.source.clone(),
@@ -2511,6 +2590,7 @@ fn judge_tree(repo: &Path, reverie: ReverieSource) -> Result<TreeVerdict, String
         .chain(nested.iter().map(|(path, lock)| (*path, lock)));
     for (lock_path, lock) in locks {
         let ws_root = lock_root_manifest(lock_path);
+        let follows_pin = lock_path == HERMIT_LOCK || records_pinned_reverie(reverie, lock_path);
         let members: BTreeSet<&str> = manifests
             .iter()
             .filter(|(_path, _manifest, root)| root == ws_root)
@@ -2558,10 +2638,11 @@ fn judge_tree(repo: &Path, reverie: ReverieSource) -> Result<TreeVerdict, String
                         pinned: true,
                     },
                     Err(reason) => {
-                        verdict.stale_pinned += 1;
-                        verdict
-                            .stale
-                            .push(format!("  {} (in {lock_path}) {reason}", pkg.name));
+                        verdict.record(
+                            reverie,
+                            true,
+                            format!("  {} (in {lock_path}) {reason}", pkg.name),
+                        );
                         continue;
                     }
                 }
@@ -2614,36 +2695,50 @@ fn judge_tree(repo: &Path, reverie: ReverieSource) -> Result<TreeVerdict, String
                     "  {label}: cannot read `{entry}`: this lint reads basic (double-quoted) \
                      TOML strings only"
                 ));
-                verdict.stale_pinned += usize::from(source.pinned);
                 continue;
             }
             if !on.unknown.is_empty() {
                 let unknown: Vec<&str> = on.unknown.iter().map(String::as_str).collect();
-                verdict.stale.push(format!(
-                    "  {label}: switches on or is asked for feature(s) it does not declare: {}",
-                    unknown.join(", ")
-                ));
-                verdict.stale_pinned += usize::from(source.pinned);
-            }
-            if lock_path == HERMIT_LOCK && source.member {
-                continue;
+                verdict.record(
+                    reverie,
+                    source.pinned,
+                    format!(
+                        "  {label}: switches on or is asked for feature(s) it does not \
+                         declare: {}",
+                        unknown.join(", ")
+                    ),
+                );
             }
             if source.pinned {
                 verdict.judged_pinned += 1;
             } else {
                 verdict.judged += 1;
             }
-            if let Some(reason) = fingerprint_mismatch(
-                source.manifest,
-                source.workspace,
-                pkg,
-                lock,
-                source.member,
-                &patches,
-                complete.then(|| switched_packages(on, edges)).as_ref(),
-            ) {
-                verdict.stale_pinned += usize::from(source.pinned);
-                verdict.stale.push(format!("  {label}: {reason}"));
+            let enabled = complete.then(|| switched_packages(on, edges));
+            let mismatch = |except: &BTreeSet<String>| {
+                fingerprint_mismatch_except(
+                    source.manifest,
+                    source.workspace,
+                    pkg,
+                    lock,
+                    source.member,
+                    &patches,
+                    enabled.as_ref(),
+                    except,
+                )
+            };
+            // A Hermit package's own edges to Reverie follow the pin too,
+            // so they are judged apart: nothing else it gets wrong can
+            // hide behind them, and they alone never block in fbsource.
+            let apart = if follows_pin && !source.pinned {
+                &reverie_packages
+            } else {
+                &none
+            };
+            if let Some(reason) = mismatch(apart) {
+                verdict.record(reverie, source.pinned, format!("  {label}: {reason}"));
+            } else if let Some(reason) = mismatch(&none) {
+                verdict.record(reverie, true, format!("  {label}: {reason}"));
             }
         }
     }
@@ -2654,14 +2749,37 @@ fn judge_tree(repo: &Path, reverie: ReverieSource) -> Result<TreeVerdict, String
 /// manifests they record (`judge_tree`). This is the fbsource contract
 /// gate's mode: Buck supplies a declared snapshot instead of a changed
 /// set. With an in-tree Reverie, the snapshot carries the pin record,
-/// whose pinned manifests judge the pinned Reverie's packages.
+/// whose pinned manifests judge the pinned Reverie's packages as a
+/// bump note only (`TreeVerdict::bump_notes`); the record itself must
+/// still describe the pin, since a damaged record isn't a lagging
+/// pin and nothing downstream can judge the pinned shape without it.
 fn check_tree(repo: &Path, reverie: ReverieSource) -> Result<i32, String> {
     let verdict = judge_tree(repo, reverie)?;
+    if !verdict.bump_notes.is_empty() {
+        eprintln!(
+            "NEEDS A PIN BUMP (not blocking): {} pinned-Reverie finding(s) in Hermit's \
+             locks. This diff doesn't wait for the bump, but the open-source build stays \
+             broken until the pin moves. fb-only/open_source_build.sh judges the pinned \
+             shape:",
+            verdict.bump_notes.len()
+        );
+        for line in &verdict.bump_notes {
+            eprintln!("{line}");
+        }
+        eprintln!();
+    }
     if verdict.stale.is_empty() {
         println!(
-            "OK: every lockfile matches its manifests ({} path packages judged against the \
-             tree's manifests, {} against the pinned Reverie's from {}).",
-            verdict.judged, verdict.judged_pinned, verdict.pinned_source
+            "OK: {} ({} path packages judged against the tree's manifests, {} against the \
+             pinned Reverie's from {}).",
+            if verdict.bump_notes.is_empty() {
+                "every lockfile matches its manifests"
+            } else {
+                "nothing blocks this diff, but the pin needs the bump named above"
+            },
+            verdict.judged,
+            verdict.judged_pinned,
+            verdict.pinned_source
         );
         return Ok(0);
     }
@@ -2675,13 +2793,11 @@ fn check_tree(repo: &Path, reverie: ReverieSource) -> Result<i32, String> {
          at that root) and include them. Tier 1 \
          (`cargo metadata --locked`) remains the full freshness proof."
     );
-    if verdict.stale_pinned > 0 {
+    if reverie == ReverieSource::Pinned {
         eprintln!(
             "A package judged against the pinned Reverie is resolved by the export from the \
              reverie submodule at the pin, so {HERMIT_LOCK} and {LITEINST_LOCK} are regenerated \
-             on the export-shaped tree at the pin, never against an in-tree Reverie. When the \
-             change needs a Reverie change the pin lacks, land the Reverie change first, then \
-             the Hermit change together with the repin (docs/updating-reverie.md)."
+             on the export-shaped tree at the pin (docs/updating-reverie.md)."
         );
     }
     Ok(1)
@@ -4389,30 +4505,32 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
         let verdict = judge_tree(&repo, ReverieSource::InTree).expect("tree check runs");
         assert_eq!(
             (verdict.judged, verdict.judged_pinned),
-            (4, 4),
-            "four Hermit-side and four pinned path packages are judged"
+            (5, 4),
+            "five Hermit-side and four pinned path packages are judged"
         );
 
-        // The pinned packages are judged, not excused: a pin record whose
-        // reverie-memory declares zerocopy refuses both locks, by name.
+        // The pinned packages are judged, not excused, but they don't
+        // block: a pin record whose reverie-memory declares zerocopy
+        // names both locks in the bump note.
         write(
             "fb-only/reverie-pin-record.json",
             &pinned_record("zerocopy = { version = \"0.8.63\", features = [\"derive\"] }\n"),
         );
         let verdict = judge_tree(&repo, ReverieSource::InTree).expect("tree check runs");
         assert_eq!(
-            verdict.stale,
+            verdict.bump_notes,
             [
                 "  reverie-memory (in Cargo.lock) vs pinned reverie/reverie-memory/Cargo.toml: \
                  new dependency zerocopy is not in the lock",
                 "  reverie-memory (in liteinst-runtime-build/Cargo.lock) vs pinned \
                  reverie/reverie-memory/Cargo.toml: new dependency zerocopy is not in the lock",
             ],
-            "a lock that no longer fits the pinned manifest must refuse, naming it"
+            "a lock that no longer fits the pinned manifest must be named"
         );
         assert_eq!(
             check_tree(&repo, ReverieSource::InTree).expect("tree check runs"),
-            1
+            0,
+            "pinned findings need a bump, not a blocked diff"
         );
         write("fb-only/reverie-pin-record.json", &pinned_record(""));
 
@@ -4856,28 +4974,28 @@ name = \"not-a-package\"\n";
         tree
     }
 
-    /// The red case. Hermit's root lock records tracing under
+    /// The bump-note case. Hermit's root lock records tracing under
     /// reverie-kvm-core, which the in-tree Reverie declares but the
     /// pinned Reverie (the one the export builds against) does not, so
-    /// every locked open-source build fails. The in-tree mode judges the
-    /// root lock's pinned-Reverie packages against the pin record and
-    /// must refuse.
+    /// locked open-source builds fail until the pin moves. The in-tree
+    /// mode names it against the pin record and doesn't block, because
+    /// this diff can't make the bump.
     #[test]
     fn in_tree_root_lock_is_judged_against_the_pin_record() {
         let tree = kvm_snapshot("kvm-red", true, false);
         assert_eq!(
             check_tree(&tree.root, ReverieSource::InTree).expect("tree check runs"),
-            1,
-            "a root-lock edge the pinned manifest lacks must refuse"
+            0,
+            "a root-lock edge the pinned manifest lacks needs a bump"
         );
         let verdict = judge_tree(&tree.root, ReverieSource::InTree).expect("tree check runs");
         assert_eq!(
-            verdict.stale,
+            verdict.bump_notes,
             [
                 "  reverie-kvm-core (in Cargo.lock) vs pinned reverie/reverie-kvm-core/Cargo.toml: \
                  locked dependency tracing is no longer declared"
             ],
-            "the refusal names the package and the dependency"
+            "the note names the package and the dependency"
         );
         assert_eq!(verdict.judged_pinned, 2, "both pinned packages are judged");
     }
@@ -4908,7 +5026,7 @@ name = \"not-a-package\"\n";
             );
         }
         // reverie-core's optional serde, locked although no feature the
-        // resolution switches on enables it: refused. With the member
+        // resolution switches on enables it: noted. With the member
         // switching reverie-core's serde feature on, the same lock passes.
         let tree = kvm_snapshot("kvm-serde", false, false);
         let lock = kvm_root_lock(false)
@@ -4926,7 +5044,7 @@ name = \"not-a-package\"\n";
         tree.write("Cargo.lock", &lock);
         let verdict = judge_tree(&tree.root, ReverieSource::InTree).expect("tree check runs");
         assert_eq!(
-            verdict.stale,
+            verdict.bump_notes,
             [
                 "  reverie-core (in Cargo.lock) vs pinned reverie/reverie/Cargo.toml: locked \
               dependency serde is optional, and no feature the lock's resolution switches on \
@@ -4951,16 +5069,19 @@ name = \"not-a-package\"\n";
             0,
             "a locked optional dependency a member's feature switches on passes"
         );
-        // Dropping the target-specific raw-cpuid from the lock refuses:
-        // the lock records every target's dependencies.
+        // Dropping the target-specific raw-cpuid from the lock is noted:
+        // the lock records every target's dependencies. This lock also
+        // lacks the member's own edge to reverie-core.
         tree.write(
             "Cargo.lock",
             &kvm_root_lock(false).replace(" \"raw-cpuid\",\n]", "]"),
         );
         let verdict = judge_tree(&tree.root, ReverieSource::InTree).expect("tree check runs");
         assert_eq!(
-            verdict.stale,
+            verdict.bump_notes,
             [
+                "  hermit-run-kvm/Cargo.toml vs Cargo.lock: new dependency reverie-core is not in the \
+              lock",
                 "  reverie-core (in Cargo.lock) vs pinned reverie/reverie/Cargo.toml: \
               new dependency raw-cpuid is not in the lock"
             ]
@@ -4980,7 +5101,7 @@ name = \"not-a-package\"\n";
         );
         let verdict = judge_tree(&tree.root, ReverieSource::InTree).expect("tree check runs");
         assert_eq!(
-            verdict.stale,
+            verdict.bump_notes,
             [
                 "  reverie-core (in Cargo.lock) vs pinned reverie/reverie/Cargo.toml: \
                  new dependency raw-cpuid is not in the lock",
@@ -4988,10 +5109,10 @@ name = \"not-a-package\"\n";
                  locked dependency tracing is no longer declared",
             ]
         );
-        assert_eq!(verdict.stale_pinned, 2);
+        assert!(verdict.stale.is_empty(), "the bump note doesn't block");
         assert_eq!(
             check_tree(&tree.root, ReverieSource::InTree).expect("tree check runs"),
-            1
+            0
         );
         // One fault seen from two packages: reverie-core takes its
         // version from the pinned workspace root (`version.workspace =
@@ -5007,7 +5128,7 @@ name = \"not-a-package\"\n";
         );
         let verdict = judge_tree(&tree.root, ReverieSource::InTree).expect("tree check runs");
         assert_eq!(
-            verdict.stale,
+            verdict.bump_notes,
             [
                 "  reverie-core (in Cargo.lock) vs pinned reverie/reverie/Cargo.toml: \
                  package version 0.5.7 != locked 0.5.6",
@@ -5083,11 +5204,11 @@ name = \"not-a-package\"\n";
         // Two pinned packages in each of the two locks.
         assert_eq!(verdict.judged_pinned, 4);
         // The in-tree Reverie declares tracing; the pin does not. A nested
-        // lock that followed the in-tree Reverie refuses by name.
+        // lock that followed the in-tree Reverie is noted by name.
         tree.write("liteinst-runtime-build/Cargo.lock", &nested_lock(true));
         let verdict = judge_tree(&tree.root, ReverieSource::InTree).expect("tree check runs");
         assert_eq!(
-            verdict.stale,
+            verdict.bump_notes,
             [
                 "  reverie-kvm-core (in liteinst-runtime-build/Cargo.lock) vs pinned \
               reverie/reverie-kvm-core/Cargo.toml: locked dependency tracing is no longer declared"
@@ -5095,9 +5216,95 @@ name = \"not-a-package\"\n";
         );
     }
 
+    /// A Hermit member's manifest edit needs its root lock entry in the
+    /// same diff, in both modes: a dependency, and a version.
+    #[test]
+    fn hermit_root_members_are_judged_against_the_root_lock() {
+        for mode in BOTH {
+            for (edit, reason) in [
+                (
+                    "version = \"0.5.8\"\n\n[dependencies]\nserde_yaml = \"0.9\"\n",
+                    "new dependency serde_yaml is not in the lock",
+                ),
+                (
+                    "version = \"0.5.9\"\n\n[dependencies]\n",
+                    "package version 0.5.9 != locked 0.5.8",
+                ),
+            ] {
+                let tree = kvm_snapshot("member-stale", false, false);
+                if mode == ReverieSource::Pinned {
+                    for (rel, text) in pinned_kvm_manifests(false) {
+                        tree.write(&format!("reverie/{rel}"), &text);
+                    }
+                }
+                tree.write(
+                    "hermit-run-kvm/Cargo.toml",
+                    &format!(
+                        "[package]\nname = \"hermit-run-kvm\"\n{edit}\
+                         reverie-kvm-core.workspace = true\n"
+                    ),
+                );
+                let verdict = judge_tree(&tree.root, mode).expect("tree check runs");
+                assert_eq!(
+                    verdict.stale,
+                    [format!(
+                        "  hermit-run-kvm/Cargo.toml vs Cargo.lock: {reason}"
+                    )],
+                    "{mode:?}"
+                );
+                assert_eq!(check_tree(&tree.root, mode).expect("tree check runs"), 1);
+            }
+        }
+    }
+
+    /// A Hermit member that starts using a Reverie crate the pin lacks
+    /// needs a bump, whether or not its lock already names the crate. A
+    /// second, unrelated stale edge of the same member still blocks.
+    #[test]
+    fn a_reverie_crate_newer_than_the_pin_is_a_note() {
+        let tree = kvm_snapshot("member-new-crate", false, false);
+        let member = |extra: &str| {
+            format!(
+                "[package]\nname = \"hermit-run-kvm\"\nversion = \"0.5.8\"\n\n[dependencies]\n\
+                 reverie-kvm-core.workspace = true\n\
+                 reverie-new = {{ version = \"0.5.7\", path = \"../reverie/reverie-new\" }}\n{extra}"
+            )
+        };
+        let root = pinned_kvm_manifests(true)[0]
+            .1
+            .replace("members = [\n", "members = [\n    \"reverie-new\",\n");
+        tree.write("reverie/Cargo.toml", &root);
+        tree.write(
+            "reverie/reverie-new/Cargo.toml",
+            "[package]\nname = \"reverie-new\"\nversion = \"0.5.7\"\n",
+        );
+        tree.write("hermit-run-kvm/Cargo.toml", &member(""));
+        let verdict = judge_tree(&tree.root, ReverieSource::InTree).expect("tree check runs");
+        assert!(verdict.stale.is_empty(), "{:?}", verdict.stale);
+        assert_eq!(
+            verdict.bump_notes,
+            [
+                "  hermit-run-kvm/Cargo.toml vs Cargo.lock: new dependency reverie-new is not in \
+              the lock"
+            ]
+        );
+        tree.write(
+            "hermit-run-kvm/Cargo.toml",
+            &member("serde_yaml = \"0.9\"\n"),
+        );
+        let verdict = judge_tree(&tree.root, ReverieSource::InTree).expect("tree check runs");
+        assert_eq!(
+            verdict.stale,
+            [
+                "  hermit-run-kvm/Cargo.toml vs Cargo.lock: new dependency serde_yaml is not in \
+              the lock"
+            ]
+        );
+    }
+
     /// The in-tree mode reads the pin record and fails closed on a
     /// missing, damaged or incomplete one; a pinned package the record
-    /// lacks, or names twice, is refused by name.
+    /// lacks is noted by name, and a record that names one twice is refused.
     #[test]
     fn pin_record_problems_fail_closed_by_name() {
         let tree = kvm_snapshot("kvm-record", false, false);
@@ -5149,7 +5356,7 @@ name = \"not-a-package\"\n";
         );
         let verdict = judge_tree(&tree.root, ReverieSource::InTree).expect("tree check runs");
         assert_eq!(
-            verdict.stale,
+            verdict.bump_notes,
             [
                 "  reverie-core (in Cargo.lock) is not a package of the pinned Reverie \
               (the pin record fb-only/reverie-pin-record.json)"
@@ -5165,10 +5372,11 @@ name = \"not-a-package\"\n";
                 ("reverie-kvm-core/Cargo.toml", &pinned[2].1),
             ]),
         );
-        let verdict = judge_tree(&tree.root, ReverieSource::InTree).expect("tree check runs");
-        assert_eq!(verdict.stale.len(), 1, "{:?}", verdict.stale);
+        let error = check_tree(&tree.root, ReverieSource::InTree).expect_err("must refuse");
         assert!(
-            verdict.stale[0].contains("reverie-core (in Cargo.lock) is named by more than one")
+            error.contains("is unusable")
+                && error.contains("package reverie-core is named by more than one manifest"),
+            "{error}"
         );
         tree.write("fb-only/reverie-pin-record.json", &good);
         assert_eq!(
@@ -5323,7 +5531,8 @@ name = \"not-a-package\"\n";
 
     /// R1 red, the seat's reproduction: a feature the member switches on
     /// turns on reverie-c at the pin, but the lock lacks it (and the
-    /// reverse). Cargo refuses both locks; so must the gate, in both modes.
+    /// reverse). Cargo refuses both locks; a Hermit checkout refuses
+    /// them here too, while fbsource puts them in the bump note.
     #[test]
     fn feature_switched_optional_edges_are_judged_both_ways() {
         let tree = feature_snapshot(
@@ -5334,8 +5543,8 @@ name = \"not-a-package\"\n";
         for mode in BOTH {
             assert_eq!(
                 check_tree(&tree.root, mode).expect("tree check runs"),
-                1,
-                "a switched-on optional edge missing from the lock must refuse ({mode:?})"
+                i32::from(mode == ReverieSource::Pinned),
+                "a switched-on optional edge missing from the lock must block only in a Hermit checkout ({mode:?})"
             );
         }
         let tree = feature_snapshot(
@@ -5346,8 +5555,8 @@ name = \"not-a-package\"\n";
         for mode in BOTH {
             assert_eq!(
                 check_tree(&tree.root, mode).expect("tree check runs"),
-                1,
-                "a locked optional edge no enabled feature switches on must refuse ({mode:?})"
+                i32::from(mode == ReverieSource::Pinned),
+                "a locked optional edge no enabled feature switches on must block only in a Hermit checkout ({mode:?})"
             );
         }
     }
@@ -5443,9 +5652,16 @@ name = \"not-a-package\"\n";
         }
     }
 
-    /// The refusal lines of both modes for a feature fixture.
+    /// Every finding of both modes for a feature fixture, blocking and
+    /// bump note together: these cases test the judgement, while the
+    /// exit-code cases test which half blocks.
     fn stale_both(tree: &Snapshot) -> [Vec<String>; 2] {
-        BOTH.map(|mode| judge_tree(&tree.root, mode).expect("tree check runs").stale)
+        BOTH.map(|mode| {
+            let verdict = judge_tree(&tree.root, mode).expect("tree check runs");
+            let mut lines = verdict.stale;
+            lines.extend(verdict.bump_notes);
+            lines
+        })
     }
 
     const B_LABEL: &str = "  reverie-b (in Cargo.lock) vs pinned reverie/reverie-b/Cargo.toml";
