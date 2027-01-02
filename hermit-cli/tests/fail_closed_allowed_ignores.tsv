@@ -20,7 +20,7 @@ app_strict_verify	sqlite_query_is_deterministic_under_strict_verify	e2e requires
 command_strict_verify	common_commands_are_deterministic_under_strict_verify	requires PMU, mount namespaces, and the standard command suite
 command_strict_verify	python_getrandom_is_deterministic_under_strict_verify	e2e requires PMU, mount namespaces, and /usr/bin/python3
 command_strict_verify	python_prlimit64_query_is_deterministic_under_strict_verify	e2e requires PMU, mount namespaces, and /usr/bin/python3
-epoll_determinism	notification_control_syscalls_reach_strict_verify_l2	e2e requires PMU and mount namespaces
+epoll_determinism	notification_control_syscalls_reach_strict_verify_l2	e2e requires Hermit and mount namespaces; the timeslice is disabled, so Detcore uses no branch count; selected by test.ignored_syscall_regressions
 frontier_app_benchmarks	http_server_is_nondeterministic_natively_and_l2_under_hermit	requires PMU, mount namespaces, and Python 3
 frontier_app_benchmarks	http_server_session_is_nondeterministic_natively_and_l2_under_hermit	occasional long-lived HTTP server/client session; requires namespaces, curl, and Python 3
 frontier_app_benchmarks	redis_commands_are_nondeterministic_natively_and_l2_under_hermit	requires PMU, mount namespaces, redis-server, and redis-cli
@@ -40,9 +40,10 @@ language_runtime_determinism	ruby_thread_prctls_are_supported_in_fail_closed_mod
 leveldb	focused_leveldb_tests_are_deterministic_under_strict	needs the pinned LevelDB fixture in HERMIT_LEVELDB_BUILD_DIR, which ordinary runners never build; run with --run-ignored only
 leveldb	full_leveldb_suite_is_deterministic_under_strict	full LevelDB suite contains long concurrent and randomized stress cases
 leveldb	leveldb_env_posix_is_deterministic_under_strict	repeated fork+exec close-on-exec checks are slow under ptrace
+prodcons_determinism	prodcons_reaches_strict_verify_l2	e2e requires Hermit and mount namespaces; the timeslice is disabled, so Detcore uses no branch count; selected by test.ignored_syscall_regressions
 python_stdlib	strict_python_stdlib_is_deterministic	requires system CPython with its full Lib/test package
-random_determinism	random_sources_are_deterministic_under_strict_verify	e2e requires PMU and mount namespaces
-rcx_canonicalization	rcx_r11_are_canonical_and_deterministic_under_strict	e2e requires PMU and mount namespaces
+random_determinism	random_sources_are_deterministic_under_strict_verify	e2e requires Hermit and mount namespaces; the timeslice is disabled, so Detcore uses no branch count; selected by test.ignored_syscall_regressions
+rcx_canonicalization	rcx_r11_are_canonical_and_deterministic_under_strict	e2e requires Hermit and mount namespaces; the timeslice is disabled, so Detcore uses no branch count; selected by test.ignored_syscall_regressions
 redis_strict	redis_source_build_and_extended_suite_under_strict_hermit	downloads and builds pinned Redis, then runs the extended strict suite
 relaxed_flag_matrix	meaningful_flag_combinations_run_without_crashing	occasional exhaustive relaxed-mode flag matrix requires mount namespaces
 rr_suite	rr_args	ptrace-heavy rr program; requires PMU branch counters and working mount namespaces

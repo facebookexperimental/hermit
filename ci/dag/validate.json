@@ -27198,13 +27198,13 @@
     {
       "group": "test",
       "job": "ignored_syscall_regressions",
-      "desc": "Portable ignored syscall regressions (epoll_determinism, rcx_canonicalization)",
+      "desc": "Portable ignored syscall regressions (epoll_determinism, prodcons_determinism, random_determinism, rcx_canonicalization)",
       "description": "MEMORY RECALIBRATED 2026-08-25 (task remeasure_the_fourteen_stale): five current exact-command cgroup samples peaked at 268689408 bytes; the larger 1774698496-byte historical completed peak governs. The 2-GiB baseline rounds above that floor and the 4-GiB hard cap adds 2 GiB of headroom. See ai_docs/dag-memory-caps-recalibration-20260825.md.",
       "labels": [
         "full",
         "portable"
       ],
-      "cmd": "./ci/hermetic/run-in-pinned-root.sh --src . --out ignored/hermetic/split --src-rw --cargo-home ignored/hermetic/split/cargo --env CARGO_BUILD_JOBS --env CI --env DAGRUN_STEP_STARTED_MONOTONIC_NS --env DAGRUN_TEST_COUNTS_PATH --env E2E_BUILD_ROOT --env E2E_KERNEL_VERSION --env E2E_MACHINE_SHORTNAME --env E2E_PARITY_POST_PASS --env E2E_PARITY_SELECT --env E2E_RESULT_ROOT --env E2E_RUN_ID --env HERMIT_CENSUS_BASE_COMMIT --env HERMIT_CENSUS_BASE_DIR --env HERMIT_CENSUS_BASE_LISTED_IDS --env HERMIT_CENSUS_DROPPED_FILE --env HERMIT_E2E_EMPTY_WORKDIR --env HERMIT_E2E_FAIL_FAST --env HERMIT_EPOCH --env HERMIT_NEXTEST_FAIL_FAST --env HERMIT_NEXTEST_FILTER_EXPR --env HERMIT_NEXTEST_RESULTS_SCHEMA --env HERMIT_NEXTEST_SELECTED_CASES --env HERMIT_PREPARED_NEXTEST_REQUIRED --env HERMIT_TEST_CPU_TIMEOUT_MULTIPLIER --env HERMIT_TEST_WALL_TIMEOUT_MULTIPLIER --env HERMIT_VALIDATE_BUCK2 --env HERMIT_VALIDATE_BUCK_DOTSLASH --env HERMIT_VALIDATE_BUILD_MODE --env HERMIT_VALIDATE_HOST_CAPABILITY_PRESENT --env HERMIT_VALIDATE_RELEASE_BUILD_MODE --env L4_REPS --env NEXTEST_PREPARED_BUILD_SELECTION --env NEXTEST_TEST_THREADS --env PR_NUMBER --env RUST_MIN_STACK --env SUPER_REPETITIONS --env THIRD_PARTY_BUILD_JOBS --env VALIDATE_RUN_STATE --env VALIDATE_VERBOSITY -- bash -c '/src/ci/hermetic/assert-no-network.sh && /src/ci/hermetic/assert-build-dependencies.sh && hermit_payload=$1 && shift && if [ \"$#\" -gt 0 ]; then printf -v hermit_extra '\\'' %q'\\'' \"$@\"; hermit_payload+=$hermit_extra; fi && exec bash -c \"$hermit_payload\"' bash 'export PATH=\"$PWD/ci/rust-script-bin:$PATH\"; export HERMIT_RUST_SCRIPT_ARTIFACT_ROOT=\"$PWD/target/ci/rust-scripts\"; export HERMIT_PREBUILT_RUST_SCRIPTS_REQUIRED=1; ./ci/run-with-core-build.sh ./ci/run-nextest-counted.sh ${CI:+--profile ci} -p hermit-run --features liteinst --test epoll_determinism --test rcx_canonicalization -j 1 -- --ignored'",
+      "cmd": "./ci/hermetic/run-in-pinned-root.sh --src . --out ignored/hermetic/split --src-rw --cargo-home ignored/hermetic/split/cargo --env CARGO_BUILD_JOBS --env CI --env DAGRUN_STEP_STARTED_MONOTONIC_NS --env DAGRUN_TEST_COUNTS_PATH --env E2E_BUILD_ROOT --env E2E_KERNEL_VERSION --env E2E_MACHINE_SHORTNAME --env E2E_PARITY_POST_PASS --env E2E_PARITY_SELECT --env E2E_RESULT_ROOT --env E2E_RUN_ID --env HERMIT_CENSUS_BASE_COMMIT --env HERMIT_CENSUS_BASE_DIR --env HERMIT_CENSUS_BASE_LISTED_IDS --env HERMIT_CENSUS_DROPPED_FILE --env HERMIT_E2E_EMPTY_WORKDIR --env HERMIT_E2E_FAIL_FAST --env HERMIT_EPOCH --env HERMIT_NEXTEST_FAIL_FAST --env HERMIT_NEXTEST_FILTER_EXPR --env HERMIT_NEXTEST_RESULTS_SCHEMA --env HERMIT_NEXTEST_SELECTED_CASES --env HERMIT_PREPARED_NEXTEST_REQUIRED --env HERMIT_TEST_CPU_TIMEOUT_MULTIPLIER --env HERMIT_TEST_WALL_TIMEOUT_MULTIPLIER --env HERMIT_VALIDATE_BUCK2 --env HERMIT_VALIDATE_BUCK_DOTSLASH --env HERMIT_VALIDATE_BUILD_MODE --env HERMIT_VALIDATE_HOST_CAPABILITY_PRESENT --env HERMIT_VALIDATE_RELEASE_BUILD_MODE --env L4_REPS --env NEXTEST_PREPARED_BUILD_SELECTION --env NEXTEST_TEST_THREADS --env PR_NUMBER --env RUST_MIN_STACK --env SUPER_REPETITIONS --env THIRD_PARTY_BUILD_JOBS --env VALIDATE_RUN_STATE --env VALIDATE_VERBOSITY -- bash -c '/src/ci/hermetic/assert-no-network.sh && /src/ci/hermetic/assert-build-dependencies.sh && hermit_payload=$1 && shift && if [ \"$#\" -gt 0 ]; then printf -v hermit_extra '\\'' %q'\\'' \"$@\"; hermit_payload+=$hermit_extra; fi && exec bash -c \"$hermit_payload\"' bash 'export PATH=\"$PWD/ci/rust-script-bin:$PATH\"; export HERMIT_RUST_SCRIPT_ARTIFACT_ROOT=\"$PWD/target/ci/rust-scripts\"; export HERMIT_PREBUILT_RUST_SCRIPTS_REQUIRED=1; ./ci/run-with-core-build.sh ./ci/run-nextest-counted.sh ${CI:+--profile ci} -p hermit-run --features liteinst --test epoll_determinism --test prodcons_determinism --test random_determinism --test rcx_canonicalization -j 1 -- --ignored'",
       "result_manifests": [
         {
           "kind": "structured-test-results",
@@ -27215,6 +27215,8 @@
       ],
       "integration_test_binaries": [
         "epoll_determinism",
+        "prodcons_determinism",
+        "random_determinism",
         "rcx_canonicalization"
       ],
       "deps": [
@@ -27229,7 +27231,7 @@
         "HERMIT_E2E_EMPTY_WORKDIR": "/test",
         "HERMIT_NEXTEST_RESULTS_SCHEMA": "5",
         "HERMIT_PREPARED_NEXTEST_REQUIRED": "1",
-        "NEXTEST_PREPARED_BUILD_SELECTION": "[\"-p\",\"hermit-run\",\"--features\",\"liteinst\",\"--test\",\"epoll_determinism\",\"--test\",\"rcx_canonicalization\"]"
+        "NEXTEST_PREPARED_BUILD_SELECTION": "[\"-p\",\"hermit-run\",\"--features\",\"liteinst\",\"--test\",\"epoll_determinism\",\"--test\",\"prodcons_determinism\",\"--test\",\"random_determinism\",\"--test\",\"rcx_canonicalization\"]"
       },
       "networkonly": false,
       "engine_only": false,
@@ -45400,12 +45402,12 @@
     {
       "group": "test",
       "job": "ignored_syscall_regressions_on_host",
-      "desc": "Portable ignored syscall regressions (epoll_determinism, rcx_canonicalization)",
+      "desc": "Portable ignored syscall regressions (epoll_determinism, prodcons_determinism, random_determinism, rcx_canonicalization)",
       "description": "MEMORY RECALIBRATED 2026-08-25 (task remeasure_the_fourteen_stale): five current exact-command cgroup samples peaked at 268689408 bytes; the larger 1774698496-byte historical completed peak governs. The 2-GiB baseline rounds above that floor and the 4-GiB hard cap adds 2 GiB of headroom. See ai_docs/dag-memory-caps-recalibration-20260825.md.",
       "labels": [
         "hosted-portable"
       ],
-      "cmd": "export PATH=\"$PWD/ci/rust-script-bin:$PATH\"; export HERMIT_RUST_SCRIPT_ARTIFACT_ROOT=\"$PWD/target/ci/rust-scripts\"; export HERMIT_PREBUILT_RUST_SCRIPTS_REQUIRED=1; ./ci/run-with-core-build.sh ./ci/run-nextest-counted.sh ${CI:+--profile ci} -p hermit-run --features liteinst --test epoll_determinism --test rcx_canonicalization -j 1 -- --ignored",
+      "cmd": "export PATH=\"$PWD/ci/rust-script-bin:$PATH\"; export HERMIT_RUST_SCRIPT_ARTIFACT_ROOT=\"$PWD/target/ci/rust-scripts\"; export HERMIT_PREBUILT_RUST_SCRIPTS_REQUIRED=1; ./ci/run-with-core-build.sh ./ci/run-nextest-counted.sh ${CI:+--profile ci} -p hermit-run --features liteinst --test epoll_determinism --test prodcons_determinism --test random_determinism --test rcx_canonicalization -j 1 -- --ignored",
       "result_manifests": [
         {
           "kind": "structured-test-results",
@@ -45416,6 +45418,8 @@
       ],
       "integration_test_binaries": [
         "epoll_determinism",
+        "prodcons_determinism",
+        "random_determinism",
         "rcx_canonicalization"
       ],
       "deps": [
@@ -45427,7 +45431,7 @@
       "env": {
         "HERMIT_NEXTEST_RESULTS_SCHEMA": "5",
         "HERMIT_PREPARED_NEXTEST_REQUIRED": "1",
-        "NEXTEST_PREPARED_BUILD_SELECTION": "[\"-p\",\"hermit-run\",\"--features\",\"liteinst\",\"--test\",\"epoll_determinism\",\"--test\",\"rcx_canonicalization\"]"
+        "NEXTEST_PREPARED_BUILD_SELECTION": "[\"-p\",\"hermit-run\",\"--features\",\"liteinst\",\"--test\",\"epoll_determinism\",\"--test\",\"prodcons_determinism\",\"--test\",\"random_determinism\",\"--test\",\"rcx_canonicalization\"]"
       },
       "networkonly": false,
       "engine_only": false,

@@ -789,6 +789,10 @@ pub(super) fn for_step(tag: &str) -> Option<&'static [&'static str]> {
             "--test",
             "epoll_determinism",
             "--test",
+            "prodcons_determinism",
+            "--test",
+            "random_determinism",
+            "--test",
             "rcx_canonicalization",
         ]),
         "test.rr_suite_contract" => Some(&[

@@ -3968,18 +3968,20 @@ const STATIC_STEPS: &[StaticStepSpec] = &[
     StaticStepSpec {
         group: r########"test"########,
         job: r########"ignored_syscall_regressions"########,
-        desc: r########"Portable ignored syscall regressions (epoll_determinism, rcx_canonicalization)"########,
+        desc: r########"Portable ignored syscall regressions (epoll_determinism, prodcons_determinism, random_determinism, rcx_canonicalization)"########,
         description: r########"MEMORY RECALIBRATED 2026-08-25 (task remeasure_the_fourteen_stale): five current exact-command cgroup samples peaked at 268689408 bytes; the larger 1774698496-byte historical completed peak governs. The 2-GiB baseline rounds above that floor and the 4-GiB hard cap adds 2 GiB of headroom. See ai_docs/dag-memory-caps-recalibration-20260825.md."########,
         labels: &[
             r########"full"########,
             r########"hosted-portable"########,
             r########"portable"########,
         ],
-        cmd: r########"export PATH="$PWD/ci/rust-script-bin:$PATH"; export HERMIT_RUST_SCRIPT_ARTIFACT_ROOT="$PWD/target/ci/rust-scripts"; export HERMIT_PREBUILT_RUST_SCRIPTS_REQUIRED=1; ./ci/run-with-core-build.sh ./ci/run-nextest-counted.sh ${CI:+--profile ci} -p hermit-run --features liteinst --test epoll_determinism --test rcx_canonicalization -j 1 -- --ignored"########,
+        cmd: r########"export PATH="$PWD/ci/rust-script-bin:$PATH"; export HERMIT_RUST_SCRIPT_ARTIFACT_ROOT="$PWD/target/ci/rust-scripts"; export HERMIT_PREBUILT_RUST_SCRIPTS_REQUIRED=1; ./ci/run-with-core-build.sh ./ci/run-nextest-counted.sh ${CI:+--profile ci} -p hermit-run --features liteinst --test epoll_determinism --test prodcons_determinism --test random_determinism --test rcx_canonicalization -j 1 -- --ignored"########,
         cmdtype: CmdType::Unknown,
         manifest: None,
         integration_test_binaries: Some(&[
             r########"epoll_determinism"########,
+            r########"prodcons_determinism"########,
+            r########"random_determinism"########,
             r########"rcx_canonicalization"########,
         ]),
         deps: &[
