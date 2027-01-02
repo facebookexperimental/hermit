@@ -5563,6 +5563,12 @@
       "why": "This included Rust module builds the probes, runs the bounded native executor and Hermit command, and retains input, output and cleanup evidence for the full isolation checker."
     },
     {
+      "disposition": "special-driver",
+      "path": "tests/isolation/driver_tests.rs",
+      "runner": "Cargo isolation_driver test in test.regular_crates and Buck isolation_driver-unittest",
+      "why": "This entry point declares the isolation driver once so a test binary compiles the driver's and the assertion path's unit tests, which conformance.rs running as a program never compiled."
+    },
+    {
       "disposition": "support-data",
       "path": "tests/isolation/expected-mismatches.tsv",
       "runner": "tests/isolation/conformance.rs --expected",

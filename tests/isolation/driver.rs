@@ -36,7 +36,13 @@ use hermit_manifest_plan::canonical_verdict::ComparedLogScope;
 use hermit_manifest_plan::canonical_verdict::Verdict as VerificationVerdict;
 use hermit_manifest_plan::canonical_verdict::VerificationReport;
 
-#[path = "../../hermit-cli/tests/common/backend_isolation.rs"]
+// buck_build is set only by the Buck target, which maps this file in.
+#[allow(unexpected_cfgs)]
+#[cfg_attr(
+    not(buck_build),
+    path = "../../hermit-cli/tests/common/backend_isolation.rs"
+)]
+#[cfg_attr(buck_build, path = "../mapped/hermit-cli/backend_isolation.rs")]
 pub mod conformance;
 
 use conformance::Assertion;

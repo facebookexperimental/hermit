@@ -57,7 +57,7 @@
   ],
   "footprints": [
     {
-      "_why": "@generated: Cargo package `hermit-manifest-plan`; reverse-dependent closure: hermit-manifest-plan.",
+      "_why": "@generated: Cargo package `hermit-manifest-plan`; reverse-dependent closure: hermetic_infra_hermit_tests, hermit-manifest-plan.",
       "nodes": [
         "build.workspace_on_host",
         "check.unsafe_census",

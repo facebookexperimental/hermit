@@ -258,7 +258,6 @@ unreached hermit-cli/src/e9patch/publication_tests.rs 0
 unreached hermit-cli/src/sabre_bootstrap.rs 32
 unreached hermit-cli/src/sabre_bootstrap_user_access_tests.rs 6
 unreached hermit-cli/src/sabre_ptrace.rs 20
-unreached hermit-cli/tests/common/backend_isolation.rs 0
 unreached hermit-cli/tests/common/dbt_placement_probe.rs 0
 unreached hermit-cli/tests/common/host_fact_v3_verdict.rs 0
 unreached hermit-cli/tests/common/mapping_capture_live.rs 1
@@ -329,7 +328,6 @@ unreached shim/third-party/rust/top/main.rs 0
 unreached tests/chaos/cas_sequence_sweep_control.rs 1
 unreached tests/e2e/language-runtimes/rust-hashmap-iteration.rs 0
 unreached tests/isolation/conformance.rs 4
-unreached tests/isolation/driver.rs 0
 unreached tests/manifest-cli.rs 0
 outside . 20
 outside ci/manifest-plan 164
