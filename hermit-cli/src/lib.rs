@@ -3969,8 +3969,7 @@ async fn run_kvm(
     // same synthetic identity that the namespace-backed ptrace path exposes.
     // TODO-HUMAN-REVIEW(PR-998): Review KVM UTS namespace parity.
     config.has_uts_namespace = false;
-    let mut backend = reverie_kvm::KvmBackend::new_with_stdin(KVM_GUEST_MEMORY_BYTES, stdin)
-        .map_err(|error| anyhow!("failed to initialize reverie-kvm: {error}"))?;
+    let mut backend = kvm_processor::backend(KVM_GUEST_MEMORY_BYTES, stdin)?;
     // If the binary installed its VM-teardown helper sink before the
     // container clone, every backend in this run's guest tree hands its
     // VM destruction to the helper process instead of waiting out the
