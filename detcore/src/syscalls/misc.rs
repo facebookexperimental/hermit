@@ -100,6 +100,25 @@ fn seccomp_result(op: u32, flags: u32, has_args: bool) -> Result<i64, Errno> {
     Err(Errno::EOPNOTSUPP)
 }
 
+/// The same answer `seccomp_result` and the prctl handler give in steady
+/// state, declared to a backend that carries a successor image across the
+/// interval before its runtime is installed: TSYNC
+/// admitted, `EINVAL` for flags outside it, `EFAULT` for a null program,
+/// `EOPNOTSUPP` for the install itself, and `ENOSYS` for `PR_SET_SECCOMP`,
+/// which is not a supported prctl option.
+pub(crate) fn exec_filter_install_answer() -> reverie::FilterInstallAnswer {
+    reverie::FilterInstallAnswer::Declared(
+        reverie::DeclaredFilterInstallAnswer::new(
+            SECCOMP_FILTER_FLAG_TSYNC,
+            Errno::EINVAL,
+            Errno::EFAULT,
+            Errno::EOPNOTSUPP,
+            Errno::ENOSYS,
+        )
+        .expect("the declared errnos are Linux errnos"),
+    )
+}
+
 /// Whether Detcore sends parent-death signals itself
 /// (https://github.com/rrnewton/hermit/issues/4440): only where a thread's
 /// exit reaches the scheduler in order (sequentialized threads), and the

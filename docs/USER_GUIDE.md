@@ -276,8 +276,11 @@ refuses a LiteInst run unless `--max-timeslice=disabled` is given. It also
 refuses `--verify`, because the in-guest Tool does not forward its records to
 Hermit yet, and `--timeout`, `--skid-margin` and `--gdbserver`. It refuses guest programs it cannot monitor: statically linked,
 set-user-ID or non-x86-64 programs, programs with a `DT_PREINIT_ARRAY`, and
-anything other than a regular file. A guest may `fork`, and `vfork` runs as a
-copying fork; creating a thread and `exec` are not supported yet.
+anything other than a regular file. A guest may `fork`, and `vfork` and
+`posix_spawn` run as a copying fork: what the child writes before its `exec`
+stays in its own copy. A guest may `exec` another dynamically linked program,
+which then runs under the same backend; Hermit refuses, by name, the `exec` of
+a statically linked one. Creating a thread is not supported yet.
 
 A guest process leaves the host some time after Hermit grants its exit, so
 Hermit selects no other guest's turn until the process has physically gone.

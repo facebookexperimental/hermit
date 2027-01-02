@@ -348,6 +348,9 @@ pub const HOSTED_PORTABLE_EXCLUDED_BACKENDS: &[&str] = &["kvm", "liteinst", "in-
 pub const HOSTED_PORTABLE_CPUID_FAULTING_CLI_TESTS: &[&str] = &[
     "first_instruction_cpuid::ptrace_intercepts_cpuid_at_the_first_image_instruction",
     "liteinst_backend_stats_report_the_guests_own_dispatch_paths",
+    "liteinst_in_guest_programs::in_guest_backends_end_a_run_whose_program_skips_the_runtime_by_name",
+    "liteinst_in_guest_programs::in_guest_backends_run_every_form_of_execveat",
+    "liteinst_in_guest_programs::in_guest_backends_run_the_programs_a_shell_starts",
     "liteinst_in_guest_programs::in_guest_trap_dispatch_record_reports_no_patched_sites",
     "liteinst_in_guest_programs::in_guest_trap_keeps_site_patching_off_whatever_a_guest_library_does",
     "liteinst_in_guest_programs::in_guest_trap_refuses_by_name_the_sigalrm_pipe_reads_slice_2_does_not_place",
@@ -395,7 +398,7 @@ pub const HOSTED_PORTABLE_CPUID_FAULTING_CLI_TESTS: &[&str] = &[
     "liteinst_in_guest_programs::liteinst_in_guest_python_random_example",
     "liteinst_in_guest_programs::liteinst_in_guest_reads_a_plain_file_on_a_fuse_filesystem",
     "liteinst_in_guest_programs::liteinst_in_guest_refuses_a_guest_that_opens_dev_fuse",
-    "liteinst_in_guest_programs::liteinst_in_guest_refuses_exec_and_thread_creation_by_name",
+    "liteinst_in_guest_programs::liteinst_in_guest_refuses_a_static_exec_and_thread_creation_by_name",
     "liteinst_in_guest_programs::liteinst_in_guest_reserved_group_sends_stay_refused_by_name",
     "liteinst_in_guest_programs::liteinst_in_guest_reserved_sends_keep_linuxs_siginfo_answers",
     "liteinst_in_guest_programs::liteinst_in_guest_reserved_sends_to_exited_targets_keep_linuxs_answers",

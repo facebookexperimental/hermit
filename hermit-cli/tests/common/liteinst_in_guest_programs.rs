@@ -75,6 +75,7 @@ static LITEINST_COMPAT_FIXTURE: OnceLock<PathBuf> = OnceLock::new();
 static LITEINST_SEMANTIC_FIXTURE: OnceLock<PathBuf> = OnceLock::new();
 static LITEINST_COMPRESSED_FIXTURES: OnceLock<[PathBuf; 2]> = OnceLock::new();
 static MODE_PROBE: OnceLock<PathBuf> = OnceLock::new();
+static STATIC_EXIT_GUEST: OnceLock<PathBuf> = OnceLock::new();
 
 const COMPAT_FIXTURE_CONTENT: &[u8] = b"liteinst compatibility fixture\n";
 const COMPAT_FIXTURE_SHA256: &str =
@@ -220,9 +221,9 @@ fn compressed_fixtures() -> &'static [PathBuf; 2] {
 // TODO-HUMAN-REVIEW(liteinst-c2-hermit): Review running a Nix wrapper's ELF directly.
 /// The ELF that runs when `program` is executed. Nix installs some programs
 /// (gzip in the pinned validation root) as a `#!` shell wrapper that execs
-/// `.<name>-wrapped` beside it. In-guest LiteInst does not support execve yet,
-/// so a wrapper would fail at that exec; run the wrapped ELF directly. An
-/// ordinary ELF program is returned unchanged.
+/// `.<name>-wrapped` beside it. Run the wrapped ELF directly, so that these
+/// tests start one program image, as they do where the program is an ordinary
+/// ELF, which is returned unchanged.
 fn elf_program(program: &Path) -> PathBuf {
     fn is_elf(path: &Path) -> bool {
         let mut magic = [0_u8; 4];
@@ -3527,23 +3528,251 @@ fn run_constructor_mutation_guest(backend: &str, mode: &str) -> Output {
     )
 }
 
-/// An exec and a thread creation, which the in-guest runtime cannot perform,
-/// end the run as Hermit's named policy refusal (exit 122) on both in-guest
-/// backends, naming the call and the backend's reason. Before, the exec failed
-/// in the guest with EOPNOTSUPP, which Linux never returns for a valid exec,
-/// and the run went on to the guest's own exit status; and the refused thread
-/// ended the run with no reason (liteinst) or as missing LiteInst statistics
-/// (in-guest-trap), because the fail-closed exit runs inside the guest
-/// process. The shell runs `/bin/true` in a forked child, which execs it.
+/// The programs a shell starts run under both in-guest backends. The shell
+/// forks a child that executes each program, and at the end replaces itself
+/// with the last one, so the run covers an exec by a child and by the first
+/// process. The programs' output and exit status reach the shell, which goes
+/// on after the exec of a program that doesn't exist.
+///
+/// Each clock reading is made by a new program image, and shows that Detcore
+/// runs in it, with the state the process had before the exec: the readings
+/// lie within a minute of the run's epoch, where the host's clock does not,
+/// and each is later than the one before, which a clock that starts over in
+/// the new image would not be. `--verify --verify-strict` runs the guest twice
+/// and requires the same output and the same records.
 #[test]
-fn liteinst_in_guest_refuses_exec_and_thread_creation_by_name() {
+fn in_guest_backends_run_the_programs_a_shell_starts() {
     let _guard = hermit_run_guard();
+    const EPOCH_NANOSECONDS: u64 = 1_767_225_600_000_000_000;
+    const MINUTE_NANOSECONDS: u64 = 60_000_000_000;
+    let scratch = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let listed = scratch.path().join("listed");
+    fs::create_dir(&listed).unwrap();
+    for name in ["alpha", "beta"] {
+        fs::write(listed.join(name), "").unwrap();
+    }
+    for (backend, selected) in [
+        ("liteinst", IN_GUEST_SELECTED),
+        ("in-guest-trap", IN_GUEST_TRAP_SELECTED),
+    ] {
+        let report_path = scratch.path().join(format!("{backend}.json"));
+        let output = super::hermit_test::hermit_output(
+            "hermit run",
+            Command::new(hermit_binary())
+                .args(["--log=info", "--backend", backend, "run"])
+                .arg(format!("--epoch={VIRTUAL_TIME_EPOCH}"))
+                .args([
+                    "--max-timeslice=disabled",
+                    "--strict",
+                    "--base-env=minimal",
+                    "--verify",
+                    "--verify-strict",
+                ])
+                .arg(format!("--verify-json={}", report_path.display()))
+                .arg(format!("--workdir={}", listed.display()))
+                .args(["--", "/bin/sh", "-c"])
+                .arg(
+                    "/bin/ls; /bin/date +%s%N; /bin/date +%s%N; \
+                     /bin/sh -c 'exit 7'; echo \"status $?\"; \
+                     /bin/no-such-program 2>&-; echo \"status $?\"; \
+                     exec /bin/date +%s%N",
+                )
+                .env_remove("RUST_LOG")
+                .env_remove("HERMIT_LOG")
+                .env_remove("HERMIT_LOG_FILE")
+                .env_remove("REVERIE_LITEINST_SITE_PATCHING")
+                .stdin(Stdio::null()),
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{backend}: {:?}\nstdout={stdout}\nstderr={stderr}",
+            output.status
+        );
+        assert!(
+            stderr.lines().any(|line| line == selected),
+            "{backend}: {stderr}"
+        );
+
+        let lines = stdout.lines().collect::<Vec<_>>();
+        let [
+            "alpha",
+            "beta",
+            first,
+            second,
+            "status 7",
+            "status 127",
+            last,
+        ] = lines[..]
+        else {
+            panic!("{backend}: unexpected guest output:\n{stdout}\nstderr={stderr}");
+        };
+        let clocks = [first, second, last].map(|line| {
+            line.parse::<u64>()
+                .unwrap_or_else(|error| panic!("{backend}: {line:?}: {error}"))
+        });
+        assert!(
+            clocks.iter().all(|clock| {
+                (EPOCH_NANOSECONDS..EPOCH_NANOSECONDS + MINUTE_NANOSECONDS).contains(clock)
+            }),
+            "{backend}: a program read a clock that is not the run's: {clocks:?}"
+        );
+        assert!(
+            clocks[0] < clocks[1] && clocks[1] < clocks[2],
+            "{backend}: the clock did not continue across an exec: {clocks:?}"
+        );
+
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(&report_path).expect("--verify-json report")).unwrap();
+        assert!(
+            report["verified"] == true
+                && report["bitwise_parity"] == true
+                && report["verdict"] == "matched"
+                && report["comparison"]["compare_logs"] == true,
+            "{backend}: {report}"
+        );
+    }
+}
+
+/// Compiles the C program `source` with `flags` into `name`, in a directory of
+/// this test process.
+fn compile_exec_guest(name: &str, source: &Path, flags: &[&str]) -> PathBuf {
+    let build_root = process_build_root("in-guest-exec");
+    fs::create_dir_all(&build_root).expect("failed to create the exec guest directory");
+    let guest = build_root.join(name);
+    let compiled = Command::new("cc")
+        .args(["-O1", "-Wall", "-Wextra", "-Werror"])
+        .arg(source)
+        .args(flags)
+        .arg("-o")
+        .arg(&guest)
+        .output()
+        .expect("failed to compile the exec guest");
+    assert!(compiled.status.success(), "{name}: {compiled:?}");
+    guest
+}
+
+fn run_exec_guest(backend: &str, program: &Path, args: &[&str]) -> Output {
+    super::hermit_test::hermit_output(
+        "hermit run",
+        Command::new(hermit_binary())
+            .args(["--log=error", "--backend", backend, "run"])
+            .args(["--max-timeslice=disabled", "--strict", "--base-env=minimal"])
+            .arg("--")
+            .arg(program)
+            .args(args)
+            .env_remove("REVERIE_LITEINST_SITE_PATCHING")
+            .stdin(Stdio::null()),
+    )
+}
+
+/// Every form of `execveat` in `tests/fixtures/exec_forms.c` gives a guest of
+/// both in-guest backends what Linux gives the program natively.
+#[test]
+fn in_guest_backends_run_every_form_of_execveat() {
+    let _guard = hermit_run_guard();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/exec_forms.c");
+    let guest = compile_exec_guest("exec_forms", &source, &[]);
+    let native = Command::new(&guest)
+        .output()
+        .expect("run the guest natively");
+    let expected = "below a directory descriptor\n\
+                    child exit 0\n\
+                    missing: -1, errno 2\n\
+                    named by an empty path\n";
+    assert_eq!(String::from_utf8_lossy(&native.stdout), expected, "native");
+    for backend in ["liteinst", "in-guest-trap"] {
+        let output = run_exec_guest(backend, &guest, &[]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{backend}: {:?}: {stderr}",
+            output.status
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            expected,
+            "{backend}: {stderr}"
+        );
+    }
+}
+
+/// A program whose own loader doesn't load the runtime runs outside Detcore to
+/// its end, since only the end shows that no runtime started in it. Its output
+/// has happened by then. The run then fails as Hermit's own failure, naming
+/// the process and the reason, and the shell that started it doesn't go on.
+#[test]
+fn in_guest_backends_end_a_run_whose_program_skips_the_runtime_by_name() {
+    let _guard = hermit_run_guard();
+    let sources = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let program = sources.path().join("program.c");
+    fs::write(&program, "int main(void) { return 0; }\n").unwrap();
+    // The kernel starts a program at its interpreter, and this one exits.
+    let interpreter = static_exit_guest().display();
+    let guest = compile_exec_guest(
+        "own_loader",
+        &program,
+        &[&format!("-Wl,--dynamic-linker={interpreter}")],
+    );
+    let script = format!("{}; echo \"after $?\"", guest.display());
+    for backend in ["liteinst", "in-guest-trap"] {
+        let output = run_exec_guest(backend, Path::new("/bin/sh"), &["-c", &script]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(detcore_model::HERMIT_INTERNAL_FAILURE_EXIT),
+            "{backend}: {stderr}"
+        );
+        assert!(
+            stderr.contains("the image it executed died before its runtime started")
+                && stderr.contains("so it ran outside the runtime"),
+            "{backend}: {stderr}"
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "{backend}: the guest went on: {output:?}"
+        );
+    }
+}
+
+/// A program with no program interpreter, so that no loader starts a runtime
+/// in it. It exits 7 if it ever runs.
+fn static_exit_guest() -> &'static Path {
+    STATIC_EXIT_GUEST.get_or_init(|| {
+        let sources = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let source = sources.path().join("static_exit.c");
+        fs::write(
+            &source,
+            "void _start(void) {\n\
+             \x20 __asm__ volatile(\"syscall\" : : \"a\"(231), \"D\"(7) : \"rcx\", \"r11\", \"memory\");\n\
+             \x20 __builtin_unreachable();\n\
+             }\n",
+        )
+        .expect("failed to write the static guest");
+        compile_exec_guest("static_exit", &source, &["-static", "-nostdlib"])
+    })
+}
+
+/// An exec of a statically linked program and a thread creation, which the
+/// in-guest runtime cannot perform, end the run as Hermit's named policy
+/// refusal (exit 122) on both in-guest backends, naming the call or the
+/// process and the backend's reason. Neither may fail in the guest with an
+/// error Linux never returns for it, or end the run with no reason
+/// (liteinst) or as missing LiteInst statistics (in-guest-trap), because the
+/// fail-closed exit runs inside the guest process. The shell runs the static
+/// program in a forked child, which execs it, and the shell does not go on.
+#[test]
+fn liteinst_in_guest_refuses_a_static_exec_and_thread_creation_by_name() {
+    let _guard = hermit_run_guard();
+    let static_exec = format!("{}; echo after", static_exit_guest().display());
     let cases: [(&str, &[&str], &str, &str); 2] = [
         (
             "/bin/sh",
-            &["-c", "/bin/true; echo after"],
-            "refuses this run: execve",
-            "the in-guest backend cannot replace the process image",
+            &["-c", &static_exec],
+            // The runtime refuses it before the exec, or the launcher at it.
+            "refuse",
+            "the new image has no program interpreter (PT_INTERP)",
         ),
         (
             "/usr/bin/python3",
@@ -3554,7 +3783,7 @@ fn liteinst_in_guest_refuses_exec_and_thread_creation_by_name() {
                 "import threading; t = threading.Thread(target=print); t.start(); t.join()",
             ],
             "refuses this run: clone",
-            "the in-guest backend cannot create a thread or a vfork child",
+            "this run does not admit guest threads",
         ),
     ];
     for backend in ["liteinst", "in-guest-trap"] {
@@ -3585,6 +3814,10 @@ fn liteinst_in_guest_refuses_exec_and_thread_creation_by_name() {
                 "{backend} {program}: {stderr}"
             );
             assert!(stderr.contains(reason), "{backend} {program}: {stderr}");
+            assert!(
+                output.stdout.is_empty(),
+                "{backend} {program}: the guest went on: {output:?}"
+            );
             assert!(
                 !stderr.contains("exited without deregistering")
                     && !stderr.contains("no guest process reported LiteInst statistics"),

@@ -35,6 +35,7 @@ use sha2::Sha256;
 use crate::Config;
 use crate::Detcore;
 use crate::FileMetadata;
+use crate::RunMode;
 use crate::ThreadState;
 /// The concrete empty subtool supported by this first typed snapshot domain.
 pub use crate::record_or_replay::NoopTool;
@@ -284,9 +285,10 @@ impl DetcoreExecSnapshotV2 {
 /// Validate actual old state before `FileMetadata::for_exec` drops capabilities.
 ///
 /// This is an explicit inactive API; it is not an added ordinary syscall hook.
-pub fn validate_old_native_exec_cut(
-    tool: &Detcore<crate::SeededMode>,
-    thread: &ThreadState<crate::SeededMode>,
+/// Generic over the run mode: it reads only the Tool's detpid and Config.
+pub fn validate_old_native_exec_cut<M: RunMode>(
+    tool: &Detcore<M>,
+    thread: &ThreadState<M>,
     binding: &NativeExecCutBinding,
 ) -> Result<NativeExecPreparationReceipt, NativeExecCutError> {
     binding.validate()?;
@@ -315,6 +317,28 @@ pub fn capture_prepared_native_exec<'a>(
     binding: &NativeExecCutBinding,
     receipt: &'a NativeExecPreparationReceipt,
 ) -> Result<DetcoreExecSnapshotRefV2<'a>, NativeExecCutError> {
+    check_prepared_cut(tool, thread, binding, receipt)?;
+    Ok(DetcoreExecSnapshotRefV2 {
+        version: DETCORE_EXEC_SNAPSHOT_VERSION,
+        dettid: binding.dettid,
+        detpid: binding.detpid,
+        prepared_mm: binding.prepared_mm(),
+        config_digest: binding.config_digest,
+        tool,
+        thread,
+        _receipt: receipt,
+    })
+}
+
+/// The prepared cut's checks, shared by the native capture and the exec
+/// handoff: the receipt's old table unchanged and no longer the thread's, the
+/// Tool and thread bound, and the replacement state prepared.
+fn check_prepared_cut<M: RunMode>(
+    tool: &Detcore<M>,
+    thread: &ThreadState<M>,
+    binding: &NativeExecCutBinding,
+    receipt: &NativeExecPreparationReceipt,
+) -> Result<(), NativeExecCutError> {
     binding.validate()?;
     if receipt.binding != *binding {
         return Err(NativeExecCutError::Identity("preparation receipt"));
@@ -329,17 +353,203 @@ pub fn capture_prepared_native_exec<'a>(
         ));
     }
     validate_tool_and_thread(tool, thread, binding)?;
-    thread.validate_prepared_native_exec_cut(binding)?;
-    Ok(DetcoreExecSnapshotRefV2 {
+    thread.validate_prepared_native_exec_cut(binding)
+}
+
+/// What an image an exec started claims about the cut it continues
+/// (attach-around-exec): the binding fields it cannot read from its own task
+/// or Config, from the handoff its predecessor's Detcore produced. Its
+/// `MarkPastFirstExecve` carries the claim, and the coordinator checks every
+/// field against its own sources before that image takes a turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecCutClaim {
+    /// The old image's memory incarnation.
+    pub old_mm: MmId,
+    /// The old image's descriptor-table incarnation.
+    pub old_files: FilesId,
+    /// The digest of the old image's Config.
+    pub config_digest: [u8; 32],
+}
+
+/// The Tool half of an exec handoff: a Detcore's own fields, its sub-tool
+/// written as the empty `NoopTool`, which `check_stateless_sub_tool` admits
+/// only when the sub-tool's own encoding is just as empty. Field order and
+/// representation are `Detcore<SeededMode>`'s, so the bytes decode as a
+/// [`DetcoreExecSnapshotV2`].
+#[derive(Serialize)]
+struct ExecHandoffTool<'a> {
+    detpid: DetPid,
+    cfg: &'a Config,
+    record_or_replay: NoopTool,
+}
+
+/// A borrowed exec handoff snapshot for any Detcore whose sub-tool carries no
+/// state; encoded byte for byte as [`DetcoreExecSnapshotRefV2`] encodes the
+/// same state of a `Detcore<SeededMode>`.
+#[derive(Serialize)]
+#[serde(bound = "")]
+struct ExecHandoffSnapshot<'a, M: RunMode> {
+    version: u16,
+    dettid: DetTid,
+    detpid: DetPid,
+    prepared_mm: MmId,
+    config_digest: [u8; 32],
+    tool: ExecHandoffTool<'a>,
+    thread: &'a ThreadState<M>,
+}
+
+/// The bytes an exec hands its successor image: the claim and the snapshot.
+#[derive(Serialize, Deserialize)]
+struct ExecHandoffPayload {
+    claim: ExecCutClaim,
+    snapshot: Vec<u8>,
+    /// Serde-skipped credential state the snapshot cannot carry, staged by
+    /// the exec handler before the prepared cut: the effective ids Linux
+    /// gives the new image, the permitted set when the exec started, and
+    /// whether Detcore holds a parent-death signal. Without them the
+    /// successor's first callback cannot run `commit_creds`' comparison.
+    exec_effective_ids: Option<(u32, u32)>,
+    exec_permitted_before: Option<u64>,
+    holds_parent_death_signal: bool,
+}
+
+/// The largest exec handoff payload: the snapshot bound and its framing.
+const MAX_EXEC_HANDOFF_BYTES: usize = MAX_SNAPSHOT_BYTES + 4096;
+
+/// The snapshot writes the sub-tool as the empty `NoopTool` and its thread
+/// state as encoded: both must be empty, or its state is not in the snapshot,
+/// so the new image would run without it. A sub-tool type with no data has
+/// nothing to lose; a thread state must encode to no bytes, so that the
+/// encoding equals `ThreadState<SeededMode>`'s, which the successor decodes.
+fn check_stateless_sub_tool<M: RunMode>(thread: &ThreadState<M>) -> Result<(), NativeExecCutError> {
+    // A choice policy with data (a controlled run's in-process session
+    // handle) is serde-skipped, so a successor cannot reconstruct it; a
+    // seeded policy is a unit struct with nothing to lose.
+    if std::mem::size_of::<M::Choices>() != 0 {
+        return Err(NativeExecCutError::Configuration(
+            "the run's scheduling-choice policy holds state the snapshot does not carry (a \
+             controlled run), so the new image would run without its choice session",
+        ));
+    }
+    if thread.watch.due_epoch != 0 || thread.watch.armed_epoch != 0 {
+        return Err(NativeExecCutError::LiveCapability(
+            "--watch watchpoints do not cross an exec handoff",
+        ));
+    }
+    let state_is_empty =
+        bincode::serde::encode_to_vec(&thread.record_or_replay, bincode::config::legacy())
+            .is_ok_and(|bytes| bytes.is_empty());
+    if std::mem::size_of::<M::RecordReplay>() != 0 || !state_is_empty {
+        return Err(NativeExecCutError::Configuration(
+            "the record or replay sub-tool's state is not in the snapshot, so the new image \
+             would run without it",
+        ));
+    }
+    Ok(())
+}
+
+/// Encode the exec handoff of a prepared cut (attach-around-exec), for the
+/// backend to hand the image the exec starts (`Guest::set_exec_handoff`).
+/// Runs the prepared cut's checks first. The caller keeps the exclusive
+/// dispatch and the receipt from [`validate_old_native_exec_cut`].
+pub fn encode_exec_handoff<M: RunMode>(
+    tool: &Detcore<M>,
+    thread: &ThreadState<M>,
+    binding: &NativeExecCutBinding,
+    receipt: &NativeExecPreparationReceipt,
+) -> Result<Vec<u8>, NativeExecCutError> {
+    check_stateless_sub_tool::<M>(thread)?;
+    check_prepared_cut(tool, thread, binding, receipt)?;
+    let snapshot = ExecHandoffSnapshot {
         version: DETCORE_EXEC_SNAPSHOT_VERSION,
         dettid: binding.dettid,
         detpid: binding.detpid,
         prepared_mm: binding.prepared_mm(),
         config_digest: binding.config_digest,
-        tool,
+        tool: ExecHandoffTool {
+            detpid: tool.detpid,
+            cfg: &tool.cfg,
+            record_or_replay: NoopTool,
+        },
         thread,
-        _receipt: receipt,
-    })
+    };
+    let snapshot = bincode::serde::encode_to_vec(&snapshot, bincode::config::legacy())
+        .map_err(|_| NativeExecCutError::PreparedState("snapshot encoding"))?;
+    if snapshot.len() > MAX_SNAPSHOT_BYTES {
+        return Err(NativeExecCutError::PreparedState("sealed snapshot bounds"));
+    }
+    let payload = ExecHandoffPayload {
+        claim: ExecCutClaim {
+            old_mm: binding.old_mm,
+            old_files: binding.old_files,
+            config_digest: binding.config_digest,
+        },
+        snapshot,
+        exec_effective_ids: thread.exec_effective_ids,
+        exec_permitted_before: thread.exec_permitted_before,
+        holds_parent_death_signal: thread.holds_parent_death_signal,
+    };
+    bincode::serde::encode_to_vec(&payload, bincode::config::legacy())
+        .map_err(|_| NativeExecCutError::PreparedState("handoff encoding"))
+}
+
+/// Restore the root of an image an exec started from the handoff its
+/// predecessor's Detcore encoded ([`encode_exec_handoff`]), before the image
+/// runs anything (attach-around-exec).
+///
+/// `pid` and `tid` are the live task's, read through the backend's trusted
+/// gate, and `config` is this image's own (the coordinator's); the claim
+/// gives the old incarnations, which the coordinator checks at the image's
+/// `MarkPastFirstExecve` edge (the claim is kept in the state for it). The
+/// payload is bounded and decoded exactly, then validated as the native cut
+/// is ([`DetcoreExecSnapshotV2::into_validated_parts`]). Emits the
+/// successor's first record.
+pub fn restore_exec_handoff(
+    bytes: &[u8],
+    config: &Config,
+    pid: i32,
+    tid: i32,
+    state: &mut ThreadState<crate::SeededMode>,
+) -> Result<ExecCutClaim, NativeExecCutError> {
+    let (payload, used): (ExecHandoffPayload, usize) = bincode::serde::decode_from_slice(
+        bytes,
+        bincode::config::legacy().with_limit::<MAX_EXEC_HANDOFF_BYTES>(),
+    )
+    .map_err(|_| NativeExecCutError::PreparedState("handoff encoding"))?;
+    if used != bytes.len() {
+        return Err(NativeExecCutError::PreparedState("handoff trailing bytes"));
+    }
+    let (snapshot, used): (DetcoreExecSnapshotV2, usize) = bincode::serde::decode_from_slice(
+        &payload.snapshot,
+        bincode::config::legacy().with_limit::<MAX_SNAPSHOT_BYTES>(),
+    )
+    .map_err(|_| NativeExecCutError::PreparedState("snapshot encoding"))?;
+    if used != payload.snapshot.len() {
+        return Err(NativeExecCutError::PreparedState("snapshot trailing bytes"));
+    }
+    let binding = NativeExecCutBinding {
+        dettid: DetTid::from_raw(pid),
+        detpid: DetPid::from_raw(pid),
+        physical_tid: tid,
+        old_mm: payload.claim.old_mm,
+        old_files: payload.claim.old_files,
+        config_digest: payload.claim.config_digest,
+    };
+    let (_tool, thread) = snapshot.into_validated_parts(&binding, config)?;
+    *state = thread;
+    state.exec_effective_ids = payload.exec_effective_ids;
+    state.exec_permitted_before = payload.exec_permitted_before;
+    state.holds_parent_death_signal = payload.holds_parent_death_signal;
+    state.exec_cut_claim = Some(payload.claim);
+    // No handoff length here: the snapshot carries the config, whose mount
+    // provenance lists hidden host mounts, so its length moves when unrelated
+    // host mounts come and go between the two runs of a verification.
+    crate::detlog!(
+        "[exec_handoff, dtid {}] successor restored: cut accepted, prepared mm {:?}",
+        pid,
+        binding.prepared_mm()
+    );
+    Ok(payload.claim)
 }
 
 /// Compare the final actual prepared state directly against already sealed
@@ -399,9 +609,9 @@ fn compare_encoding<T: Serialize + ?Sized>(
     Ok(())
 }
 
-fn validate_tool_and_thread(
-    tool: &Detcore<crate::SeededMode>,
-    thread: &ThreadState<crate::SeededMode>,
+fn validate_tool_and_thread<M: RunMode>(
+    tool: &Detcore<M>,
+    thread: &ThreadState<M>,
     binding: &NativeExecCutBinding,
 ) -> Result<(), NativeExecCutError> {
     if tool.detpid != binding.detpid {
@@ -624,6 +834,266 @@ pub(crate) mod tests {
         snapshot: &mut DetcoreExecSnapshotV2,
     ) -> &mut ThreadState<crate::SeededMode> {
         &mut snapshot.thread
+    }
+
+    // Where guest thread IDs name host tasks (ptrace, in-guest LiteInst), a
+    // thread carries no backend physical_tid: its own ID names the task that
+    // runs the exec, and only that task binds.
+    #[test]
+    fn native_exec_direct_id_thread_binds_its_own_id_as_the_physical_task() {
+        let (tool, mut thread, mut binding) = fixture();
+        thread.physical_tid = None;
+        binding.physical_tid = binding.dettid.as_raw();
+        validate_old_native_exec_cut(&tool, &thread, &binding).unwrap();
+        binding.physical_tid = binding.dettid.as_raw() + 1;
+        assert_eq!(
+            validate_old_native_exec_cut(&tool, &thread, &binding).unwrap_err(),
+            NativeExecCutError::Identity("ThreadState IDs")
+        );
+        // A thread whose backend supplies its own physical ID (DBT) binds only
+        // that task, never the one its guest ID would name.
+        thread.physical_tid = Some(4242);
+        binding.physical_tid = binding.dettid.as_raw();
+        assert_ne!(binding.physical_tid, 4242);
+        assert_eq!(
+            validate_old_native_exec_cut(&tool, &thread, &binding).unwrap_err(),
+            NativeExecCutError::Identity("ThreadState IDs")
+        );
+        binding.physical_tid = 4242;
+        validate_old_native_exec_cut(&tool, &thread, &binding).unwrap();
+    }
+
+    // Under a backend that owns process signal control (KVM), guest threads
+    // are not host tasks: a thread without a backend physical_tid binds no
+    // physical task, even one numbered like its guest ID.
+    #[test]
+    fn native_exec_without_direct_ids_binds_only_the_backend_physical_tid() {
+        let (mut tool, mut thread, mut binding) = fixture();
+        tool.cfg.backend.provides_process_signal_control = true;
+        binding.config_digest = native_exec_config_digest(&tool.cfg).unwrap();
+        validate_old_native_exec_cut(&tool, &thread, &binding).unwrap();
+        thread.physical_tid = None;
+        binding.physical_tid = binding.dettid.as_raw();
+        assert_eq!(
+            validate_old_native_exec_cut(&tool, &thread, &binding).unwrap_err(),
+            NativeExecCutError::Identity("ThreadState IDs")
+        );
+        // A backend physical_tid binds only itself.
+        thread.physical_tid = Some(4242);
+        binding.physical_tid = 4243;
+        assert_eq!(
+            validate_old_native_exec_cut(&tool, &thread, &binding).unwrap_err(),
+            NativeExecCutError::Identity("ThreadState IDs")
+        );
+    }
+
+    /// A record or replay sub-tool with state, which the exec snapshot does
+    /// not carry.
+    #[derive(Debug, Default, Serialize, Deserialize)]
+    struct CountingTool(u64);
+
+    #[reverie::tool]
+    impl reverie::Tool for CountingTool {
+        type GlobalState = crate::tool_global::GlobalState;
+        type ThreadState = u64;
+
+        fn stream_role() -> reverie::ToolStreamRole {
+            reverie::ToolStreamRole::Plain
+        }
+
+        fn native_mm_ownership(_cfg: &Config) -> reverie::NativeMmOwnership {
+            reverie::NativeMmOwnership::ManagedRuntimeOnly
+        }
+
+        fn subscriptions(_cfg: &Config) -> reverie::Subscription {
+            reverie::Subscription::none()
+        }
+    }
+
+    // D-1: for the empty sub-tool, the generic producer's snapshot is byte
+    // for byte the native capture's, and the claim is the binding's.
+    #[test]
+    fn exec_handoff_snapshot_equals_the_native_capture_byte_for_byte() {
+        let (tool, mut thread, binding) = fixture();
+        let receipt = validate_old_native_exec_cut(&tool, &thread, &binding).unwrap();
+        prepare(&mut thread, &binding);
+        let native = encoded(&tool, &thread, &binding, &receipt);
+        let handoff = encode_exec_handoff(&tool, &thread, &binding, &receipt).unwrap();
+        let (payload, used): (ExecHandoffPayload, usize) =
+            bincode::serde::decode_from_slice(&handoff, bincode::config::legacy()).unwrap();
+        assert_eq!(used, handoff.len());
+        assert_eq!(payload.snapshot, native);
+        assert_eq!(
+            payload.claim,
+            ExecCutClaim {
+                old_mm: binding.old_mm,
+                old_files: binding.old_files,
+                config_digest: binding.config_digest,
+            }
+        );
+    }
+
+    // D-1: a sub-tool with state is refused by name, whatever its thread
+    // state's value; the empty one is admitted.
+    #[test]
+    fn exec_handoff_refuses_a_sub_tool_with_state() {
+        let (tool, thread, _) = fixture();
+        assert_eq!(
+            check_stateless_sub_tool::<crate::SeededMode>(&thread),
+            Ok(())
+        );
+        for value in [0_u64, 7] {
+            let counting = ThreadState::<crate::SeededMode<CountingTool>>::new(
+                thread.dettid,
+                &tool.cfg,
+                value,
+            );
+            assert_eq!(
+                check_stateless_sub_tool::<crate::SeededMode<CountingTool>>(&counting),
+                Err(NativeExecCutError::Configuration(
+                    "the record or replay sub-tool's state is not in the snapshot, so the new \
+                     image would run without it",
+                ))
+            );
+        }
+    }
+
+    // The successor restores exactly the prepared state from the handoff,
+    // keeps the claim for its MarkPastFirstExecve, and refuses another task,
+    // another Config and trailing bytes.
+    #[test]
+    fn exec_handoff_restores_the_prepared_root_and_keeps_the_claim() {
+        let (tool, mut thread, mut binding) = fixture();
+        // A direct-ID thread, as in-guest LiteInst runs it.
+        thread.physical_tid = None;
+        binding.physical_tid = binding.dettid.as_raw();
+        let receipt = validate_old_native_exec_cut(&tool, &thread, &binding).unwrap();
+        prepare(&mut thread, &binding);
+        let handoff = encode_exec_handoff(&tool, &thread, &binding, &receipt).unwrap();
+        let id = binding.dettid.as_raw();
+        let fresh = || ThreadState::new(binding.dettid, &tool.cfg, ());
+        let mut successor = fresh();
+        let claim = restore_exec_handoff(&handoff, &tool.cfg, id, id, &mut successor).unwrap();
+        assert_eq!(state_bytes(&successor), state_bytes(&thread));
+        assert_eq!(successor.exec_cut_claim, Some(claim));
+        assert!(restore_exec_handoff(&handoff, &tool.cfg, id + 1, id + 1, &mut fresh()).is_err());
+        assert!(restore_exec_handoff(&handoff, &tool.cfg, id, id + 1, &mut fresh()).is_err());
+        let other = Config {
+            rng_seed: Some(18),
+            ..tool.cfg.clone()
+        };
+        assert_eq!(
+            restore_exec_handoff(&handoff, &other, id, id, &mut fresh()).unwrap_err(),
+            NativeExecCutError::ConfigDigest
+        );
+        let mut longer = handoff.clone();
+        longer.push(0);
+        assert!(restore_exec_handoff(&longer, &tool.cfg, id, id, &mut fresh()).is_err());
+    }
+
+    /// Collects the DETLOG successor records of one restore. "Sometimes"
+    /// for every callsite, as the other capture subscribers here do, so a
+    /// subscriber on another test thread cannot leave the INFO callsite
+    /// cached as never.
+    #[derive(Clone, Default)]
+    struct SuccessorLog(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for SuccessorLog {
+        fn register_callsite(
+            &self,
+            _: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::sometimes()
+        }
+        fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+            Some(tracing::level_filters::LevelFilter::INFO)
+        }
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::INFO
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Message(Option<String>);
+            impl tracing::field::Visit for Message {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0 = Some(format!("{value:?}"));
+                    }
+                }
+            }
+            let mut message = Message(None);
+            event.record(&mut message);
+            if let Some(message) = message.0
+                && message.contains("DETLOG")
+                && message.contains("successor restored")
+            {
+                self.0.lock().unwrap().push(message);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    // The successor's DETLOG record doesn't move when the handoff's length
+    // does. The snapshot carries the Config, whose mount provenance lists
+    // hidden host mounts, so one more hidden mount on the host makes the
+    // handoff 24 bytes longer: eight of mount identity order and sixteen of
+    // hidden ancestors. The guest sees neither, and the two runs of a
+    // verification are separate containers on a host whose mounts come and
+    // go, so a record carrying the length diverges on its own. Seven census
+    // cells did exactly that (2026-12-31).
+    #[test]
+    fn exec_handoff_successor_record_ignores_hidden_host_mounts() {
+        // `sometimes()` doesn't cover a parallel test visiting this
+        // callsite with no subscriber first: tracing caches that
+        // interest process-wide and the record never arrives. The
+        // teardown oracles run in their own process for the same
+        // reason, and a retry would only hide it.
+        if !crate::scheduler::exec_teardown_tests::in_isolated_log_test(
+            module_path!(),
+            "exec_handoff_successor_record_ignores_hidden_host_mounts",
+        ) {
+            return;
+        }
+        let restore = |hidden: bool| {
+            let (mut tool, mut thread, mut binding) = fixture();
+            thread.physical_tid = None;
+            binding.physical_tid = binding.dettid.as_raw();
+            tool.cfg.container_mount_table =
+                Some(detcore_model::container_mounts::ContainerMountTable {
+                    mounts: Vec::new(),
+                    hidden_ancestors: if hidden { vec![(9_001, 1)] } else { Vec::new() },
+                });
+            if hidden {
+                tool.cfg.mountinfo_mount_ids.push(9_001);
+            }
+            binding.config_digest = native_exec_config_digest(&tool.cfg).unwrap();
+            let receipt = validate_old_native_exec_cut(&tool, &thread, &binding).unwrap();
+            prepare(&mut thread, &binding);
+            let handoff = encode_exec_handoff(&tool, &thread, &binding, &receipt).unwrap();
+            let id = binding.dettid.as_raw();
+            let log = SuccessorLog::default();
+            let mut successor = ThreadState::new(binding.dettid, &tool.cfg, ());
+            tracing::subscriber::with_default(log.clone(), || {
+                restore_exec_handoff(&handoff, &tool.cfg, id, id, &mut successor).unwrap()
+            });
+            let records = log.0.lock().unwrap().clone();
+            (handoff.len(), records)
+        };
+        let (plain_bytes, plain) = restore(false);
+        let (hidden_bytes, hidden) = restore(true);
+        // The host difference is real, and it's the census's own 24 bytes.
+        assert_eq!(hidden_bytes, plain_bytes + 24);
+        assert_eq!(plain.len(), 1, "{plain:?}");
+        assert_eq!(hidden, plain);
     }
 
     #[test]

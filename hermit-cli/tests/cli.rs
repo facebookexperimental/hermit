@@ -8294,20 +8294,6 @@ const PROCFS_NOT_YET: &[(&str, &str, &str)] = &[
          symbolic link, with EACCES, as for the positioned reads",
     ),
     (
-        "a_record_sequence_an_exec_keeps_reads_as_linux_on_every_backend",
-        "liteinst, in-guest-trap",
-        "the in-guest backend refuses the run by name at the child's execve (\"execve and \
-         execveat are not forwarded\", exit 122, measured 2026-10-31), the limit \
-         https://github.com/rrnewton/hermit/issues/4476 records",
-    ),
-    (
-        "a_record_sequence_an_exec_keeps_reads_as_linux_on_every_backend (opened by the kernel)",
-        "liteinst, in-guest-trap",
-        "the in-guest backend refuses the run by name at the child's execve (\"execve and \
-         execveat are not forwarded\", exit 122, measured 2026-10-31), the limit \
-         https://github.com/rrnewton/hermit/issues/4476 records",
-    ),
-    (
         "a_record_sequence_an_exec_keeps_reads_as_linux_on_every_backend (opened by the kernel)",
         "kvm",
         "KVM's provider refuses every /proc spelling the kernel would open, through .. or a \
@@ -60030,8 +60016,7 @@ fn run_kvm_timerfd_virtual_masked_waits_is_refused_by_name() {
 // time slices (it cannot deliver a preemption timer yet), so abstime, waits
 // and epoll-pwait2 fail exactly as on ptrace with
 // `--max-timeslice=disabled`, and epollet reports its timers in that
-// configuration's order. exec is refused by LiteInst itself (the in-guest
-// backend does not forward execve yet).
+// configuration's order.
 #[test]
 fn run_liteinst_timerfd_virtual_catchup() {
     timerfd_virtual_time::verify("liteinst", "catchup", timerfd_virtual_time::CATCHUP);

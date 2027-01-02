@@ -596,6 +596,14 @@ pub struct ExecFdState {
     /// kernel's link. `None` leaves the new image without a record.
     #[serde(default)]
     pub(crate) exe: Option<crate::exec_record::ExecRecord>,
+    /// The descriptor-table identity of the image that prepares the exec,
+    /// which the coordinator records at `PrepareExec` (in its
+    /// `PendingExecState`): its own source for the table an exec handoff
+    /// claims at the successor's `MarkPastFirstExecve` edge
+    /// (`crate::native_exec::ExecCutClaim`). Never set in a response; not
+    /// traced.
+    #[serde(default)]
+    pub(crate) exec_cut_files: Option<detcore_model::fd::FilesId>,
 }
 
 /// Written out, not derived, so that the `--pipe-wake-latency` fields are
@@ -7483,6 +7491,14 @@ pub struct ThreadState<T: RunMode = SeededMode> {
     #[serde(default)]
     pub physical_tid: Option<i32>,
 
+    /// Set only on the root of an image restored from an exec handoff
+    /// (attach-around-exec, `crate::native_exec::restore_exec_handoff`): the
+    /// cut it claims to continue, which its `MarkPastFirstExecve` carries for
+    /// the coordinator to check against its own sources. Never serialized: a
+    /// snapshot never carries it.
+    #[serde(skip)]
+    pub(crate) exec_cut_claim: Option<crate::native_exec::ExecCutClaim>,
+
     /// Backend lifetime retained for consuming signal effects after retirement.
     #[serde(default)]
     pub(crate) signal_task_identity: Option<reverie::SignalTaskIdentity>,
@@ -8505,6 +8521,7 @@ where
             thread_start_entered: self.thread_start_entered,
             vfork_origin: self.vfork_origin,
             physical_tid: self.physical_tid,
+            exec_cut_claim: self.exec_cut_claim,
             signal_task_identity: self.signal_task_identity,
             open_file_creator: self.open_file_creator,
             receive_geometry: Clone::clone(&self.receive_geometry),
@@ -8798,9 +8815,20 @@ impl<T: crate::RunMode> ThreadState<T> {
         use crate::native_exec::NativeExecCutError;
         use crate::native_exec::try_native_exec_lock;
 
-        if self.dettid != binding.dettid
-            || self.detpid != Some(binding.detpid)
-            || self.physical_tid != Some(binding.physical_tid)
+        // The physical thread that runs the exec: where guest thread IDs name
+        // host tasks (`guest_tids_name_host_tasks`: ptrace, in-guest LiteInst),
+        // the guest's own ID is that task's, and no backend ID stands beside
+        // it; otherwise only the backend's own `physical_tid` names it, and a
+        // thread without one binds no physical task.
+        let physical_matches = if crate::procfs_inode::guest_tids_name_host_tasks(
+            &config.backend,
+            self.physical_tid,
+        ) {
+            binding.physical_tid == self.dettid.as_raw()
+        } else {
+            self.physical_tid == Some(binding.physical_tid)
+        };
+        if self.dettid != binding.dettid || self.detpid != Some(binding.detpid) || !physical_matches
         {
             return Err(NativeExecCutError::Identity("ThreadState IDs"));
         }
@@ -8834,6 +8862,13 @@ impl<T: crate::RunMode> ThreadState<T> {
         }
         if self.clone_flags.is_some() || self.pending_vfork.is_some() {
             return Err(NativeExecCutError::LiveCapability("clone/vfork"));
+        }
+        // Serde-skipped transients of one call: neither can be live inside an
+        // exec handler, and the cut says so rather than assuming it.
+        if self.pty_read.is_some() || self.staged_clone3_under.is_some() {
+            return Err(NativeExecCutError::LiveCapability(
+                "pty read / staged clone3 transient",
+            ));
         }
         if self.own_signal_turn_hold.is_some()
             || self.sigalrm_handled
@@ -9380,6 +9415,7 @@ impl<T: crate::RunMode> ThreadState<T> {
             thread_start_entered: false,
             vfork_origin: None, // The root thread.
             physical_tid: None,
+            exec_cut_claim: None,
             signal_task_identity: None,
             open_file_creator: None,
             receive_geometry: None,

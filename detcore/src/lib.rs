@@ -6730,6 +6730,7 @@ impl<T: RunMode> Tool for Detcore<T> {
                         None
                     },
                     physical_tid: None,
+                    exec_cut_claim: None,
                     signal_task_identity: None,
                     open_file_creator: None,
                     receive_geometry: None,

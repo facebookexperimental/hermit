@@ -120,9 +120,11 @@ mod tests {
     /// 2b slice 2b-3; 42 on its old base, then 43, 47 and 49 at its rebases onto
     /// 2b-1, 51 on S2b's unlanded head, 52 at its rebase onto main's 51, and
     /// mechanically 53 at its rebase onto main's 52).
-    /// The table below records the landed history; the reservation list
-    /// is unchanged.
-    const RESERVED_GLOBAL_RPC_REVISIONS: &[u32] = &[33, 34, 35, 36, 37, 38, 39, 42, 43, 44];
+    /// The table below records the landed history. 80 and 81 are
+    /// D141796291's boundary, fence and realtime revision and its
+    /// continuation turn, which aren't on this base yet, so the exec
+    /// handoff above them is 82.
+    const RESERVED_GLOBAL_RPC_REVISIONS: &[u32] = &[33, 34, 35, 36, 37, 38, 39, 42, 43, 44, 80, 81];
 
     /// Every revision of the global RPC, oldest first, with the digest of the
     /// code of its two enums and its `Resources` payload. A change to any of
@@ -612,6 +614,13 @@ mod tests {
         // its variants by position. after(78); digest computed at this
         // head with the revision test's own rule.
         (79, "f45e6f4bc5133e0a", "5ee97f3678ed0832"),
+        // The exec handoff (attach-around-exec): ExecFdState::exec_cut_files
+        // and the ExecCutClaim MarkPastFirstExecve carries (domain 21).
+        // Carried as 80 at domain 20; 80 and 81 are D141796291's, which
+        // also digests EXEC_FD_STATE_WIRE at domain 20, so both numbers
+        // move here and the digest is recomputed with the revision test's
+        // own rule. after(79), skipping the reserved 80 and 81.
+        (82, "d5e661dd13080042", "5ee97f3678ed0832"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
@@ -793,6 +802,11 @@ mod tests {
     /// `TASK_STAT_FACTS_WIRE` (minibeads dh-uxyyj).
     const CHILD_WAIT_SNAPSHOT_WIRE: [&str; 1] = ["pub struct ChildWaitSnapshot {"];
 
+    /// The claim `MarkPastFirstExecve` carries for an image restored from an
+    /// exec handoff, in native_exec.rs (revision 82, domain 21): bincode
+    /// encodes its fields by position, and the in-guest runtimes send it.
+    const EXEC_CUT_CLAIM_WIRE: [&str; 1] = ["pub struct ExecCutClaim {"];
+
     /// The lines of code of the item `source` declares, unindented, on the
     /// line `header`: the attributes just above it (its derives and serde
     /// attributes decide its encoding), the header, and its body through
@@ -886,6 +900,7 @@ mod tests {
         let file_time_update = wire_items(source, &FILE_TIME_UPDATE_WIRE);
         let rendered_file = wire_items(include_str!("procfs/listing.rs"), &RENDERED_FILE_WIRE);
         let child_wait_snapshot = wire_items(include_str!("types.rs"), &CHILD_WAIT_SNAPSHOT_WIRE);
+        let exec_cut_claim = wire_items(include_str!("native_exec.rs"), &EXEC_CUT_CLAIM_WIRE);
         let sched_answers = [
             wire_items(source, &SCHED_ANSWER_WIRE),
             wire_items(scheduler, &SCHED_VALUE_WIRE),
@@ -910,6 +925,7 @@ mod tests {
             (16, file_time_update.as_bytes()),
             (17, rendered_file.as_bytes()),
             (19, child_wait_snapshot.as_bytes()),
+            (21, exec_cut_claim.as_bytes()),
         ])
     }
 

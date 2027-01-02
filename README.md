@@ -279,8 +279,9 @@ The in-guest runtime cannot deliver Detcore's preemption timer yet, so Hermit
 refuses the run unless `--max-timeslice=disabled` is given. It also refuses
 `--verify`, `--timeout`, `--skid-margin` and `--gdbserver`, and guest programs
 it cannot monitor: statically linked, set-user-ID or non-x86-64 programs, programs with a `DT_PREINIT_ARRAY`, and
-anything other than a regular file. A guest may `fork`, and `vfork` runs as a copying fork; creating
-a thread and `exec` are not supported yet. The default Hermit namespace path is
+anything other than a regular file. A guest may `fork`, `vfork` and `posix_spawn` (each
+runs as a copying fork), and may `exec` another dynamically linked program; creating a thread is not
+supported yet. The default Hermit namespace path is
 supported; `--no-namespace` remains an explicit option for trusted guests.
 
 `--backend=in-guest-trap` is the same in-guest runtime with syscall site
