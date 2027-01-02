@@ -8392,6 +8392,73 @@ fn record_sigtimedwait_ends_for_a_caught_sigchld_from_a_child_exit_default_mode(
     record_sigtimedwait_child_exit_mode("default");
 }
 
+/// A replayed `rt_sigsuspend` whose timer SIGCHLD stops it before it runs
+/// ends with EINTR and its handler runs once, as on Linux. The race probe
+/// delays the backgrounded call by 400 ms in replay, so the signal always
+/// arrives first and the tracer holds it; replay used to retry the wait,
+/// which then slept for a wakeup the held signal could no longer send and
+/// was refused by name after 30 seconds.
+#[test]
+fn a_sigsuspend_a_timer_signal_stops_before_it_runs_replays_with_eintr() {
+    let _guard = hermit_record_lock();
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("hermit-cli should be inside the repository");
+    let build = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("failed to create the guest build directory");
+    let guest = build.path().join("replay_held_signal");
+    let output = Command::new("cc")
+        .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror", "-pthread"])
+        .arg(repository.join("tests/c/replay_held_signal.c"))
+        .arg("-o")
+        .arg(&guest)
+        .output()
+        .expect("failed to compile the replay_held_signal guest");
+    assert!(
+        output.status.success(),
+        "guest compilation failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let data_dir = tempfile::tempdir().expect("failed to create Hermit recording directory");
+    let mut record = Command::new("timeout");
+    record
+        .args(["--kill-after=5s", "45s"])
+        .arg(env!("CARGO_BIN_EXE_hermit"))
+        .args([
+            "--log=off",
+            "--backend=ptrace",
+            "record",
+            "start",
+            "--strict",
+            "--record-timeout=30",
+        ])
+        .arg(format!("--data-dir={}", data_dir.path().display()))
+        .arg("--")
+        .arg(&guest)
+        .arg("u");
+    let recorded = command_output(record, "held-signal sigsuspend recording");
+    let mut replay = Command::new("timeout");
+    replay
+        .env("HERMIT_RACE_PROBE", "bg_pre_call=400")
+        .env("HERMIT_RACE_PROBE_SEED", "1")
+        .args(["--kill-after=5s", "45s"])
+        .arg(env!("CARGO_BIN_EXE_hermit"))
+        .args(["--backend=ptrace", "replay", "--autopilot"])
+        .arg(format!("--data-dir={}", data_dir.path().display()));
+    let replayed = command_output(replay, "held-signal sigsuspend replay");
+    assert!(
+        String::from_utf8_lossy(&replayed.stderr).contains("race_probe: HERMIT_RACE_PROBE="),
+        "the race probe must be on, or this test would pass without the fix:\n{}",
+        String::from_utf8_lossy(&replayed.stderr)
+    );
+    assert_eq!(recorded.stdout, replayed.stdout);
+    assert!(
+        String::from_utf8_lossy(&replayed.stdout).contains("u r=-1 errno=4 handlers=1 timer"),
+        "the wait must end with EINTR and one timer handler:\n{}",
+        String::from_utf8_lossy(&replayed.stdout)
+    );
+}
+
 /// `tests/c/sigchld_bookkeeping.c`, built as every
 /// `record_a_childs_sigchld_that_wakes_a_sleep_*` case runs it; the returned
 /// directory owns the guest, so the caller keeps it alive.

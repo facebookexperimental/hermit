@@ -2188,10 +2188,17 @@ impl<H: RecordHost> Tool for ReplayerWithHost<H> {
                 Ok(self.handle_pidfd_getfd(guest, syscall).await?)
             }
             // As in the recorder: Detcore forwards syscalls outside
-            // the tools' subscription too; execute them live. Only
-            // the subscribed set is answered from the recording (the
-            // agreement test in hermit-record guards that set).
-            unsupported => return Ok(guest.inject_with_retry(unsupported).await?),
+            // the tools' subscription too; execute them live, once.
+            // Only the subscribed set is answered from the recording
+            // (the agreement test in hermit-record guards that set).
+            //
+            // Retrying here hangs. A signal can stop the guest's own
+            // call before it runs, and the tracer holds that signal
+            // rather than leaving it pending, so a retried wait sleeps
+            // for a wakeup nothing can still send. Returning
+            // `ERESTARTSYS` lets Detcore apply Linux's restart rules,
+            // which is what recording already does.
+            unsupported => return Ok(guest.inject(unsupported).await?),
         }?)
     }
 

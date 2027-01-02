@@ -2857,6 +2857,12 @@
       "why": "tests/c/replay_epoch_probe.c is compiled and exercised by hermit-cli/tests/clock_determinism.rs and hermit-cli/tests/cli.rs: two spinning threads plus eight absolute CLOCK_REALTIME samples prove that a preemption or schedule replay started without --epoch reuses the recording's virtual-time epoch and reproduces the recorded samples, that a contradicting explicit epoch is refused before the guest runs, and (PMU hosts, privileged-test.pmu_cli_cases) that a --chaos recording's absolute preemption points replay without the \"Cannot set end of timeslice\" panic or a \"HERMIT_SKID_OVERSHOOT preemption replay\" report (https://github.com/rrnewton/hermit/issues/3411, https://github.com/rrnewton/hermit/issues/3413)"
     },
     {
+      "disposition": "guest-fixture",
+      "path": "tests/c/replay_held_signal.c",
+      "runner": "hermit-cli/tests/record_replay.rs",
+      "why": "tests/c/replay_held_signal.c is owned by hermit-cli/tests/record_replay.rs: the Rust test a_sigsuspend_a_timer_signal_stops_before_it_runs_replays_with_eintr compiles this guest, whose thread waits in rt_sigsuspend with its own mask equal to the wait's while a timer sends SIGCHLD, records it, and replays it with the backgrounded call delayed by the race probe; it remains a guest fixture because a generic manifest cannot delay one replay or assert the exact EINTR line."
+    },
+    {
       "disposition": "manifest-test",
       "path": "tests/c/request_key_enosys.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false)",
