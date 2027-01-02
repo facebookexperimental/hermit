@@ -2172,7 +2172,7 @@ impl GlobalState {
         if spawn_scheduler {
             // The production coordinator: registrations made by this
             // run's guests from here on stamp this token.
-            CURRENT_RUN_TOKEN.store(run_token, std::sync::atomic::Ordering::SeqCst);
+            publish_current_run_token(run_token);
         }
         Self {
             run_token,
@@ -3961,6 +3961,21 @@ static CURRENT_RUN_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 
 fn current_run_token() -> u64 {
     CURRENT_RUN_TOKEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Publish `token` as the run this process is serving
+/// (`GlobalState::initialize`, the only production writer). In a test
+/// binary the store takes `RUN_TOKEN_TEST_LOCK`, so a test that builds
+/// a production coordinator (`init_global_state`, or
+/// `initialize(_, true)`) can't land its token between a capture
+/// test's set and its registration. Putting the lock here rather than
+/// at the callers is the point: the capture tests already held it,
+/// and the tests that raced them were exactly the ones that reached
+/// this store without knowing the lock existed.
+fn publish_current_run_token(token: u64) {
+    #[cfg(test)]
+    let _guard = run_token_test_guard();
+    CURRENT_RUN_TOKEN.store(token, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[cfg(test)]
@@ -19286,7 +19301,6 @@ mod tests {
     use crate::scheduler::SchedResponse;
     use crate::scheduler::SchedValue;
     use crate::scheduler::ThreadNextTurn;
-    use crate::tool_global::run_token_test_guard;
     use crate::tool_local::ExecFdBlockingOverrides;
     use crate::tool_local::ExecFdState;
     use crate::types::DetPid;
@@ -29932,15 +29946,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::await_holding_lock,
-        reason = "run-token guard serializes registry tests; held deliberately across await points under test"
-    )]
     async fn abnormal_cleanup_cancels_an_unstarted_scheduler() {
-        // `initialize(_, true)` publishes the process-wide run token:
-        // serialize it with the capture tests' setters (same lock), so a
-        // parallel registration cannot be stamped with this token.
-        let _run_token_guard = run_token_test_guard();
         let config = Config {
             sequentialize_threads: true,
             ..Config::default()
@@ -29960,14 +29966,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::await_holding_lock,
-        reason = "run-token guard serializes registry tests; held deliberately across await points under test"
-    )]
     async fn abnormal_cleanup_cancels_a_registered_scheduler() {
-        // See `abnormal_cleanup_cancels_an_unstarted_scheduler`: the
-        // initializer's token publication takes the same test lock.
-        let _run_token_guard = run_token_test_guard();
         let config = Config {
             sequentialize_threads: true,
             ..Config::default()
@@ -33216,9 +33215,26 @@ mod foreign_capture_tests {
     /// Parallel token setters cannot cross-stamp a registration: each
     /// setter holds the token lock for its whole set/register/capture
     /// scope, so a registration is stamped with its own run's token
-    /// and only that run's capture answers it.
+    /// and only that run's capture answers it. A fifth thread publishes
+    /// tokens the way a production coordinator does
+    /// (`publish_current_run_token`, behind `init_global_state`),
+    /// because that writer used to take no lock at all and turned two
+    /// capture cases into `EOPNOTSUPP` whenever a test that built a
+    /// coordinator ran beside them.
     #[test]
     fn parallel_run_token_setters_do_not_cross_stamp_registrations() {
+        let setters_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let publisher = {
+            let setters_done = std::sync::Arc::clone(&setters_done);
+            std::thread::spawn(move || {
+                let mut round = 0_u64;
+                while !setters_done.load(std::sync::atomic::Ordering::SeqCst) {
+                    publish_current_run_token(980_000 + round);
+                    round += 1;
+                    std::thread::yield_now();
+                }
+            })
+        };
         let handles: Vec<_> = (0..4)
             .map(|run| {
                 std::thread::spawn(move || {
@@ -33248,8 +33264,11 @@ mod foreign_capture_tests {
                 })
             })
             .collect();
-        for handle in handles {
-            handle.join().expect("setter thread completes");
+        let setters: Vec<_> = handles.into_iter().map(|handle| handle.join()).collect();
+        setters_done.store(true, std::sync::atomic::Ordering::SeqCst);
+        publisher.join().expect("publisher thread completes");
+        for setter in setters {
+            setter.expect("setter thread completes");
         }
     }
 

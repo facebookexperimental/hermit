@@ -250,14 +250,7 @@ async fn backend_failure_ends_quiescence_without_another_request() {
 }
 
 #[tokio::test]
-#[expect(
-    clippy::await_holding_lock,
-    reason = "run-token guard serializes registry tests; held deliberately across await points under test"
-)]
 async fn backend_failure_completes_unstarted_daemon_without_aborting_it() {
-    // `initialize(_, true)` publishes the process-wide run token:
-    // take the same guard as the capture tests (W6).
-    let _run_token_guard = run_token_test_guard();
     let config = Config {
         sequentialize_threads: true,
         ..Config::default()
@@ -278,12 +271,7 @@ async fn backend_failure_completes_unstarted_daemon_without_aborting_it() {
 }
 
 #[tokio::test]
-#[expect(
-    clippy::await_holding_lock,
-    reason = "run-token guard serializes registry tests; held deliberately across await points under test"
-)]
 async fn backend_failure_completes_registered_daemon_without_another_request() {
-    let _run_token_guard = run_token_test_guard();
     let config = Config {
         sequentialize_threads: true,
         ..Config::default()
@@ -651,12 +639,7 @@ async fn dbt_missing_physical_id_start_preserves_tombstone_deregistration_accoun
 }
 
 #[tokio::test]
-#[expect(
-    clippy::await_holding_lock,
-    reason = "run-token guard serializes registry tests; held deliberately across await points under test"
-)]
 async fn backend_failure_cleanup_does_not_build_an_invalid_run_summary() {
-    let _run_token_guard = run_token_test_guard();
     let config = Config {
         sequentialize_threads: true,
         ..Config::default()
