@@ -190,6 +190,15 @@ enum PlaceholderObject {
     Placeholder,
 }
 
+/// What a stat target names of the placeholder surface, before any metadata
+/// is rendered for it ([`Detcore::placeholder_target`]).
+enum PlaceholderNamed {
+    /// A directory Detcore serves, with the descriptor that is it, if any.
+    Directory(PlaceholderDirectory, Option<RawFd>),
+    /// The caller's `/proc/self` or `/proc/thread-self` link itself.
+    SelectorLink(PathBuf),
+}
+
 /// The directory an open names.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum OpenedDirectory {
@@ -4613,6 +4622,26 @@ impl<T: RunMode> Detcore<T> {
         guest: &mut G,
         target: StatTarget<'_>,
     ) -> Result<Option<DetStat>, Error> {
+        match self.placeholder_target(guest, target).await? {
+            Some(PlaceholderNamed::Directory(directory, object)) => Ok(Some(
+                self.placeholder_metadata(guest, &directory, object).await?,
+            )),
+            Some(PlaceholderNamed::SelectorLink(link)) => {
+                Ok(Some(self.selector_link_metadata(guest, &link).await?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// What `target` names of the placeholder surface
+    /// ([`Self::placeholder_stat`]'s decision), without rendering metadata
+    /// for it, so a call that only needs to know whether it reaches a served
+    /// directory marks no snapshot on the way.
+    async fn placeholder_target<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        target: StatTarget<'_>,
+    ) -> Result<Option<PlaceholderNamed>, Error> {
         if !Self::serves_placeholders(guest) {
             return Ok(None);
         }
@@ -4648,21 +4677,17 @@ impl<T: RunMode> Detcore<T> {
                     && let Some(link) = Self::own_selector_link(guest, &spelling, links).await
                 {
                     let link = link?;
-                    return Ok(Some(self.selector_link_metadata(guest, &link).await?));
+                    return Ok(Some(PlaceholderNamed::SelectorLink(link)));
                 }
                 if let Some(directory) = Self::own_task_directory(guest, &spelling, links).await {
                     let (kind, process, thread) = directory?;
                     let binding = self
                         .task_directory_binding(guest, kind, (process, thread))
                         .await;
-                    return Ok(Some(
-                        self.placeholder_metadata(
-                            guest,
-                            &PlaceholderDirectory::Task(binding),
-                            None,
-                        )
-                        .await?,
-                    ));
+                    return Ok(Some(PlaceholderNamed::Directory(
+                        PlaceholderDirectory::Task(binding),
+                        None,
+                    )));
                 }
                 let directory = match fd_directory::classify(&spelling, (pid, tid)) {
                     Some(table) => {
@@ -4725,9 +4750,7 @@ impl<T: RunMode> Detcore<T> {
                 return Ok(None);
             }
         };
-        Ok(Some(
-            self.placeholder_metadata(guest, &directory, object).await?,
-        ))
+        Ok(Some(PlaceholderNamed::Directory(directory, object)))
     }
 
     /// The named refusal of `sysno` for `reason` (ARCHITECTURE.md rule 6),
@@ -5199,10 +5222,12 @@ impl<T: RunMode> Detcore<T> {
     ///   its root and is in no nested PID namespace), and otherwise a refusal
     ///   by name: either way the working directory changes only if the call
     ///   succeeds, as Linux's `fchdir` changes it;
-    /// - on the placeholder (KVM): an injected `chdir` to the directory's
-    ///   path, which the backend resolves (KVM's executor refuses a working
-    ///   directory on procfs with `EACCES`, as it does for the guest's own
-    ///   `chdir("/proc")`).
+    /// - on the placeholder (KVM): `EACCES` from Detcore itself, which is
+    ///   what KVM's executor gives a working directory on procfs. The
+    ///   directory's canonical path must never go to the backend, because it
+    ///   names a guest process id and the host would answer for an unrelated
+    ///   process, or for none at all. A synthetic working directory that
+    ///   lets the call succeed, as Linux does, is separate work.
     ///
     /// A descriptor directory whose task is gone (or whose numbers another
     /// task holds now) is one Linux still enters, a directory below which no
@@ -5279,6 +5304,7 @@ impl<T: RunMode> Detcore<T> {
                     Err(errno) => Err(errno.into()),
                 }
             }
+            (PlaceholderObject::Placeholder, _) => Err(Errno::EACCES.into()),
             _ => {
                 let canonical = directory.canonical();
                 Self::inject_chdir(guest, canonical.as_os_str().as_bytes())
@@ -5286,6 +5312,48 @@ impl<T: RunMode> Detcore<T> {
                     .map_err(Into::into)
             }
         })
+    }
+
+    /// A guest `chdir` whose path reaches a directory Detcore serves on a
+    /// placeholder, on the placeholder backend: the same `EACCES`
+    /// [`Self::enter_placeholder`] gives, decided by the stat decision that
+    /// already knows every spelling, bare descriptor links included. The
+    /// path must not go to the backend in any spelling, because a canonical
+    /// one names a guest process id. `None` for every other call and path,
+    /// including one too long or unreadable, which the backend refuses as
+    /// Linux does before any lookup.
+    pub(crate) async fn answer_placeholder_chdir<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: &Syscall,
+    ) -> Option<Result<i64, Error>> {
+        if call.number() != Sysno::chdir
+            || Self::placeholder_object(guest) != PlaceholderObject::Placeholder
+            || !Self::serves_placeholders(guest)
+        {
+            return None;
+        }
+        let pointer = PathPtr::from_ptr(call.into_parts().1.arg0 as *const libc::c_char)?;
+        let path = pointer.read(&guest.memory()).ok()?;
+        if path.as_os_str().is_empty() || path.as_os_str().as_bytes().len() >= PATH_LIMIT {
+            return None;
+        }
+        match self
+            .placeholder_target(
+                guest,
+                StatTarget::Path {
+                    dirfd: libc::AT_FDCWD,
+                    path: Some(pointer),
+                    follow: true,
+                },
+            )
+            .await
+        {
+            Ok(Some(PlaceholderNamed::Directory(..))) => Some(Err(Errno::EACCES.into())),
+            Ok(Some(PlaceholderNamed::SelectorLink(_))) => None,
+            Ok(None) => None,
+            Err(error) => Some(Err(error)),
+        }
     }
 
     /// One injected `chdir(path)`, with the path staged on Reverie's guest
@@ -9834,5 +9902,128 @@ mod tests {
         }
         assert!(unasked.is_empty(), "answered but never asked: {unasked:?}");
         assert!(answered > 40, "{answered} calls answered");
+    }
+
+    /// A KVM-like thread whose process table says its task exists.
+    fn placeholder_thread() -> crate::syscall_hot_path_tests::InjectGuest<crate::SeededMode> {
+        let mut guest = crate::syscall_hot_path_tests::InjectGuest::<crate::SeededMode>::new(Err(
+            Errno::ENOENT,
+        ));
+        guest.config = crate::Config {
+            directory_placeholder: Some(PathBuf::from("/placeholder")),
+            ..crate::Config::default()
+        }
+        .with_backend(|backend| backend.provides_process_signal_control = true);
+        let tid = guest.tid().as_raw();
+        guest.thread_state_mut().detpid = Some(crate::types::DetPid::from_raw(tid));
+        guest.with_procfs_task_answer(crate::procfs::listing::ProcfsTaskAnswer {
+            exists: true,
+            without_mm: false,
+            process_incarnation: 1,
+            thread_incarnation: None,
+            mm: None,
+            runtime_private_memory: None,
+            leader: None,
+        })
+    }
+
+    /// Entering a rendered directory on the placeholder backend is the
+    /// executor's `EACCES`, decided by Detcore alone. It must not inject a
+    /// `chdir` to the canonical path: that path names a guest process id, so
+    /// the host would answer for an unrelated process, or for none at all.
+    #[test]
+    fn entering_a_rendered_directory_never_asks_the_host_about_a_guest_pid() {
+        futures::executor::block_on(async {
+            let tool = crate::syscall_hot_path_tests::detcore::<crate::SeededMode>();
+            let mut guest = placeholder_thread();
+            let tid = guest.tid().as_raw();
+            let directories = [
+                PlaceholderDirectory::Root,
+                PlaceholderDirectory::Descriptors(DescriptorDirectoryBinding {
+                    table: DescriptorDirectoryTable::Process,
+                    pid: 3,
+                    tid,
+                    process_incarnation: 1,
+                    thread_incarnation: None,
+                    device: 0,
+                    files: None,
+                }),
+            ];
+            for directory in directories {
+                let answer = tool.enter_placeholder(&mut guest, 3, &directory).await;
+                assert!(
+                    matches!(answer, Some(Err(Error::Errno(Errno::EACCES)))),
+                    "{}: {answer:?}",
+                    directory.canonical().display()
+                );
+                assert!(guest.injected().is_empty(), "{:?}", guest.injected());
+            }
+        });
+    }
+
+    /// The same answer for a guest `chdir`, by every spelling the stat
+    /// decision knows: `/proc`, the caller's descriptor directory by number
+    /// and through `self`, and a bare descriptor link to it. An ordinary
+    /// directory stays the backend's.
+    #[test]
+    fn a_chdir_to_a_rendered_directory_never_reaches_the_backend() {
+        futures::executor::block_on(async {
+            let tool = crate::syscall_hot_path_tests::detcore::<crate::SeededMode>();
+            let mut guest = placeholder_thread();
+            let tid = guest.tid().as_raw();
+            guest
+                .thread_state_mut()
+                .add_fd(
+                    9,
+                    OFlag::O_RDONLY | OFlag::O_DIRECTORY,
+                    FdType::Regular,
+                    None,
+                )
+                .unwrap();
+            guest
+                .thread_state()
+                .with_detfd(9, |detfd| {
+                    detfd.set_placeholder(PlaceholderState {
+                        directory: PlaceholderDirectory::Descriptors(DescriptorDirectoryBinding {
+                            table: DescriptorDirectoryTable::Process,
+                            pid: tid,
+                            tid,
+                            process_incarnation: 1,
+                            thread_incarnation: None,
+                            device: 0,
+                            files: None,
+                        }),
+                        tag: None,
+                        position: 0,
+                        path_only: false,
+                    });
+                })
+                .unwrap();
+            for (path, rendered) in [
+                ("/proc".to_string(), true),
+                ("/proc/self".to_string(), true),
+                ("/proc/self/fd".to_string(), true),
+                (format!("/proc/{tid}/fd"), true),
+                ("/proc/self/fd/9".to_string(), true),
+                ("/tmp".to_string(), false),
+                ("/proc/self/status".to_string(), false),
+            ] {
+                let path = std::ffi::CString::new(path.as_str()).unwrap();
+                let call = Syscall::Chdir(
+                    syscalls::Chdir::new().with_path(PathPtr::from_ptr(path.as_ptr())),
+                );
+                let answer = tool.answer_placeholder_chdir(&mut guest, &call).await;
+                if rendered {
+                    assert!(
+                        matches!(answer, Some(Err(Error::Errno(Errno::EACCES)))),
+                        "{}: {answer:?}",
+                        path.to_string_lossy()
+                    );
+                } else {
+                    assert!(answer.is_none(), "{}: {answer:?}", path.to_string_lossy());
+                }
+                assert!(guest.injected().is_empty(), "{:?}", guest.injected());
+            }
+        });
     }
 }

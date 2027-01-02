@@ -7982,6 +7982,13 @@ impl<T: RunMode> Tool for Detcore<T> {
                 && let Some(answer) = Box::pin(self.answer_placeholder_call(guest, &call)).await
             {
                 Some(answer)
+            } else if sigalrm_refusal.is_none()
+                && call.number() == Sysno::chdir
+                && let Some(answer) = Box::pin(self.answer_placeholder_chdir(guest, &call)).await
+            {
+                // A `chdir` to a rendered directory, which no spelling of
+                // may reach the backend (`descriptor_directory`).
+                Some(answer)
             } else if sigalrm_refusal.is_none() {
                 match self
                     .refuse_procfs_name_outside_level(guest, &call)

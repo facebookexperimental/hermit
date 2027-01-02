@@ -1,0 +1,2 @@
+- On KVM and the fused processor, `fchdir` and `chdir` to a rendered `/proc` directory now give the same `EACCES` every time. Detcore used to ask the backend to resolve a path naming a guest process id, so an unrelated host process could change the answer.
+  - Entering such a directory still doesn't succeed as it does on Linux; that needs a working directory Detcore tracks itself.
