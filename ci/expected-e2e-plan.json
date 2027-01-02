@@ -46443,6 +46443,1032 @@
       ],
       "test": "c-programs/directory-exec-inherit",
       "timeout_seconds": 180
+    },
+    {
+      "backend": "in-guest-trap",
+      "category": "applications",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "git"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "applications/git-repository-workflow",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "liteinst",
+      "category": "applications",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "git"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "applications/git-repository-workflow",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "in-guest-trap",
+      "category": "c-programs",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "cc"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "c-programs/dbt-exec-failure",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "liteinst",
+      "category": "c-programs",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "cc"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "c-programs/dbt-exec-failure",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "in-guest-trap",
+      "category": "c-programs",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "cc"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "c-programs/dbt-execveat-unsupported",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "liteinst",
+      "category": "c-programs",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "cc"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "c-programs/dbt-execveat-unsupported",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "in-guest-trap",
+      "category": "c-programs",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "cc"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "c-programs/exec-pipe-state",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "liteinst",
+      "category": "c-programs",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "cc"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "c-programs/exec-pipe-state",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "in-guest-trap",
+      "category": "c-programs",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "cc"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "c-programs/fork-exec-pipeline",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "liteinst",
+      "category": "c-programs",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "cc"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "c-programs/fork-exec-pipeline",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "in-guest-trap",
+      "category": "c-programs",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "cc"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "c-programs/random-readv-stream",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "liteinst",
+      "category": "c-programs",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "cc"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "c-programs/random-readv-stream",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "in-guest-trap",
+      "category": "c-programs",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "cc"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "c-programs/record-replay-fd-close",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "liteinst",
+      "category": "c-programs",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "cc"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "c-programs/record-replay-fd-close",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "in-guest-trap",
+      "category": "c-programs",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "cc"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "c-programs/sigaltstack-state",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "liteinst",
+      "category": "c-programs",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "cc"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "c-programs/sigaltstack-state",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "in-guest-trap",
+      "category": "data-handling",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "data-handling/archive-roundtrip",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "liteinst",
+      "category": "data-handling",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "data-handling/archive-roundtrip",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "in-guest-trap",
+      "category": "data-handling",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "data-handling/dd-partial-transfers",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "liteinst",
+      "category": "data-handling",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "data-handling/dd-partial-transfers",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "in-guest-trap",
+      "category": "data-handling",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "jq"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "data-handling/jq-json-transform",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "liteinst",
+      "category": "data-handling",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "jq"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "data-handling/jq-json-transform",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "in-guest-trap",
+      "category": "data-handling",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "data-handling/shell-pipeline",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "liteinst",
+      "category": "data-handling",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "data-handling/shell-pipeline",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "in-guest-trap",
+      "category": "data-handling",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "sqlite3"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "data-handling/sqlite-query-determinism",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "liteinst",
+      "category": "data-handling",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "sqlite3"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "data-handling/sqlite-query-determinism",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "in-guest-trap",
+      "category": "determinism-stress",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "bash"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "determinism-stress/example-race",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "liteinst",
+      "category": "determinism-stress",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "bash"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "determinism-stress/example-race",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "in-guest-trap",
+      "category": "determinism-stress",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "cc"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "determinism-stress/process-chains",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "liteinst",
+      "category": "determinism-stress",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "cc"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "determinism-stress/process-chains",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "in-guest-trap",
+      "category": "determinism-stress",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "determinism-stress/thread-output",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "liteinst",
+      "category": "determinism-stress",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "determinism-stress/thread-output",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "in-guest-trap",
+      "category": "language-runtimes",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "bash"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "language-runtimes/bash-loop-pipe-time",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "liteinst",
+      "category": "language-runtimes",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "bash"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "language-runtimes/bash-loop-pipe-time",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "in-guest-trap",
+      "category": "language-runtimes",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "bash"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "language-runtimes/bash-random",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "liteinst",
+      "category": "language-runtimes",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "bash"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "language-runtimes/bash-random",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "in-guest-trap",
+      "category": "language-runtimes",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "cxx"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "language-runtimes/cpp-stl-determinism",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "liteinst",
+      "category": "language-runtimes",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "cxx"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "language-runtimes/cpp-stl-determinism",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "in-guest-trap",
+      "category": "language-runtimes",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "gawk"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "language-runtimes/gawk-random",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "liteinst",
+      "category": "language-runtimes",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "gawk"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "language-runtimes/gawk-random",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "in-guest-trap",
+      "category": "language-runtimes",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "lua5.4"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "language-runtimes/lua-random",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "liteinst",
+      "category": "language-runtimes",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "lua5.4"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "language-runtimes/lua-random",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "in-guest-trap",
+      "category": "language-runtimes",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "m4"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "language-runtimes/m4-macro-mkstemp",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "liteinst",
+      "category": "language-runtimes",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "m4"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "language-runtimes/m4-macro-mkstemp",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "in-guest-trap",
+      "category": "language-runtimes",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "perl"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "language-runtimes/perl-hash-order",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "liteinst",
+      "category": "language-runtimes",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "perl"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "language-runtimes/perl-hash-order",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "in-guest-trap",
+      "category": "language-runtimes",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "perl"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "language-runtimes/perl-io-subprocess-time",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "liteinst",
+      "category": "language-runtimes",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "portable",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "userns",
+        "ptrace",
+        "perl"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "language-runtimes/perl-io-subprocess-time",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "in-guest-trap",
+      "category": "applications",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "privileged",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "kvm",
+        "python3"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "applications/kvm-python-examples",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "liteinst",
+      "category": "applications",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "privileged",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "kvm",
+        "python3"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "applications/kvm-python-examples",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "in-guest-trap",
+      "category": "applications",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "privileged",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "kvm"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "applications/kvm-shell-environment",
+      "timeout_seconds": 180
+    },
+    {
+      "backend": "liteinst",
+      "category": "applications",
+      "classification": "required",
+      "cpu_timeout_seconds": 22,
+      "lane": "privileged",
+      "mode": "verify",
+      "requires": [
+        "linux",
+        "x86_64",
+        "kvm"
+      ],
+      "requires_host_capabilities": [
+        "cpuid-faulting"
+      ],
+      "test": "applications/kvm-shell-environment",
+      "timeout_seconds": 180
     }
   ],
   "schema": 1

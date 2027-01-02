@@ -468,6 +468,8 @@ fn exact_rng_population(cells: &[CellIdentity], count: usize) -> bool {
         ("verify", "ptrace"),
         // The DBT verify cell moved to its DynamoRIO owner with the split.
         ("verify", "kvm"),
+        ("verify", "in-guest-trap"),
+        ("verify", "liteinst"),
         ("replay", "ptrace"),
     ]
     .map(|(mode, backend)| CellIdentity {
@@ -709,9 +711,9 @@ fn generated_plan_populations_preserve_command_policy() {
         .filter(|(_, cell)| cell.test == "c-programs/random-readv-stream")
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
-    // verify@ptrace, verify@kvm and replay@ptrace; verify@dbt moved to its
-    // DynamoRIO owner with the split.
-    assert_eq!(rng.len(), 3);
+    // verify@ptrace, verify@kvm, verify@in-guest-trap, verify@liteinst and
+    // replay@ptrace; verify@dbt moved to its DynamoRIO owner with the split.
+    assert_eq!(rng.len(), 5);
     let mut renamed = raw_expected.clone();
     renamed[rng[0]].test = "c-programs/wrong-rng-identity".into();
     assert!(!exact_rng_population(&renamed, total));

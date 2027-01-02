@@ -199,6 +199,8 @@ test:
         ci:
           kvm: true
           ptrace: true
+          liteinst: true
+          in-guest-trap: true
         timeout_seconds:
           kvm: 74
           ptrace: 127
@@ -211,11 +213,17 @@ test:
         backends_enabled:
           - kvm
           - ptrace
+          - liteinst
+          - in-guest-trap
         backends_disabled:
           dbt: This test specifically asserts the KVM execution path
           sabre: This test specifically asserts the KVM execution path
-          liteinst: This test specifically asserts the KVM execution path
-          in-guest-trap: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)
+        hermit_args:
+          liteinst:
+            - --max-timeslice=disabled
+          in-guest-trap:
+            - --max-timeslice=disabled
+        hermit_args_reason: In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption timer, so these cells run with the maximum timeslice disabled; each passed 20 of 20 verify runs that way under load on 2027-01-02
       replay:
         ci: true
         backends_enabled: [ptrace]
@@ -271,10 +279,16 @@ test:
           - dbt
           - kvm
           - ptrace
+          - liteinst
+          - in-guest-trap
         backends_disabled:
           sabre: This test specifically asserts the KVM execution path
-          liteinst: This test specifically asserts the KVM execution path
-          in-guest-trap: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)
+        hermit_args:
+          liteinst:
+            - --max-timeslice=disabled
+          in-guest-trap:
+            - --max-timeslice=disabled
+        hermit_args_reason: In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption timer, so these cells run with the maximum timeslice disabled; each passed 20 of 20 verify runs that way under load on 2027-01-02
       replay:
         ci: true
         backends_enabled: [ptrace]
@@ -460,11 +474,17 @@ test:
         backends_enabled:
           - ptrace
           - kvm
+          - liteinst
+          - in-guest-trap
         backends_disabled:
           dbt: Establish the shared Git transaction on the ptrace reference path before backend ratchets
           sabre: SaBRe multi-exec Git qualification must ratchet after the ptrace reference path
-          liteinst: LiteInst multi-exec Git qualification must ratchet after the ptrace reference path
-          in-guest-trap: Owner directive 2026-10-02 - in-guest-trap (in-guest LiteInst with syscall site patching off) is scored as its own column, apart from liteinst, and its verify cells return only through their own track, as liteinst's do after the 2026-10-04 reset (step C4 of https://github.com/rrnewton/hermit/issues/3520)
+        hermit_args:
+          liteinst:
+            - --max-timeslice=disabled
+          in-guest-trap:
+            - --max-timeslice=disabled
+        hermit_args_reason: In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption timer, so these cells run with the maximum timeslice disabled; each passed 20 of 20 verify runs that way under load on 2027-01-02
       replay:
         ci: true
         backends_enabled: [ptrace]

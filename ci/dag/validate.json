@@ -1214,7 +1214,21 @@
           "category": "applications",
           "test": "applications/git-repository-workflow",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "applications",
+          "test": "applications/git-repository-workflow",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "applications",
+          "test": "applications/git-repository-workflow",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -2184,7 +2198,21 @@
           "category": "c-programs",
           "test": "c-programs/dbt-exec-failure",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/dbt-exec-failure",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/dbt-exec-failure",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -2205,7 +2233,21 @@
           "category": "c-programs",
           "test": "c-programs/dbt-execveat-unsupported",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/dbt-execveat-unsupported",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/dbt-execveat-unsupported",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -2674,7 +2716,21 @@
           "category": "c-programs",
           "test": "c-programs/exec-pipe-state",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/exec-pipe-state",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/exec-pipe-state",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -3038,7 +3094,21 @@
           "category": "c-programs",
           "test": "c-programs/fork-exec-pipeline",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/fork-exec-pipeline",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/fork-exec-pipeline",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -7476,7 +7546,21 @@
           "category": "c-programs",
           "test": "c-programs/random-readv-stream",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/random-readv-stream",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/random-readv-stream",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -7693,7 +7777,21 @@
           "category": "c-programs",
           "test": "c-programs/record-replay-fd-close",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/record-replay-fd-close",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/record-replay-fd-close",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -8729,7 +8827,21 @@
           "category": "c-programs",
           "test": "c-programs/sigaltstack-state",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/sigaltstack-state",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/sigaltstack-state",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -22637,7 +22749,21 @@
           "category": "data-handling",
           "test": "data-handling/archive-roundtrip",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "data-handling",
+          "test": "data-handling/archive-roundtrip",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "data-handling",
+          "test": "data-handling/archive-roundtrip",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -22658,7 +22784,21 @@
           "category": "data-handling",
           "test": "data-handling/dd-partial-transfers",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "data-handling",
+          "test": "data-handling/dd-partial-transfers",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "data-handling",
+          "test": "data-handling/dd-partial-transfers",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -22679,7 +22819,21 @@
           "category": "data-handling",
           "test": "data-handling/jq-json-transform",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "data-handling",
+          "test": "data-handling/jq-json-transform",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "data-handling",
+          "test": "data-handling/jq-json-transform",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -22700,7 +22854,21 @@
           "category": "data-handling",
           "test": "data-handling/shell-pipeline",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "data-handling",
+          "test": "data-handling/shell-pipeline",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "data-handling",
+          "test": "data-handling/shell-pipeline",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -22721,7 +22889,21 @@
           "category": "data-handling",
           "test": "data-handling/sqlite-query-determinism",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "data-handling",
+          "test": "data-handling/sqlite-query-determinism",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "data-handling",
+          "test": "data-handling/sqlite-query-determinism",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -23264,7 +23446,21 @@
           "category": "determinism-stress",
           "test": "determinism-stress/example-race",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "determinism-stress",
+          "test": "determinism-stress/example-race",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "determinism-stress",
+          "test": "determinism-stress/example-race",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -23320,7 +23516,21 @@
           "category": "determinism-stress",
           "test": "determinism-stress/process-chains",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "determinism-stress",
+          "test": "determinism-stress/process-chains",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "determinism-stress",
+          "test": "determinism-stress/process-chains",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -23397,7 +23607,21 @@
           "category": "determinism-stress",
           "test": "determinism-stress/thread-output",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "determinism-stress",
+          "test": "determinism-stress/thread-output",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "determinism-stress",
+          "test": "determinism-stress/thread-output",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -23473,7 +23697,21 @@
           "category": "language-runtimes",
           "test": "language-runtimes/bash-loop-pipe-time",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/bash-loop-pipe-time",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/bash-loop-pipe-time",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -23494,7 +23732,21 @@
           "category": "language-runtimes",
           "test": "language-runtimes/bash-random",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/bash-random",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/bash-random",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -23515,7 +23767,21 @@
           "category": "language-runtimes",
           "test": "language-runtimes/cpp-stl-determinism",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/cpp-stl-determinism",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/cpp-stl-determinism",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -23571,7 +23837,21 @@
           "category": "language-runtimes",
           "test": "language-runtimes/gawk-random",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/gawk-random",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/gawk-random",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -23599,7 +23879,21 @@
           "category": "language-runtimes",
           "test": "language-runtimes/lua-random",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/lua-random",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/lua-random",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -23620,7 +23914,21 @@
           "category": "language-runtimes",
           "test": "language-runtimes/m4-macro-mkstemp",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/m4-macro-mkstemp",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/m4-macro-mkstemp",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -23662,7 +23970,21 @@
           "category": "language-runtimes",
           "test": "language-runtimes/perl-hash-order",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/perl-hash-order",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/perl-hash-order",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -23683,7 +24005,21 @@
           "category": "language-runtimes",
           "test": "language-runtimes/perl-io-subprocess-time",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/perl-io-subprocess-time",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/perl-io-subprocess-time",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -28312,7 +28648,21 @@
           "category": "applications",
           "test": "applications/kvm-python-examples",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "privileged",
+          "category": "applications",
+          "test": "applications/kvm-python-examples",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "privileged",
+          "category": "applications",
+          "test": "applications/kvm-python-examples",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "privileged",
@@ -28333,7 +28683,21 @@
           "category": "applications",
           "test": "applications/kvm-shell-environment",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "privileged",
+          "category": "applications",
+          "test": "applications/kvm-shell-environment",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "privileged",
+          "category": "applications",
+          "test": "applications/kvm-shell-environment",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "privileged",
@@ -33240,7 +33604,21 @@
           "category": "applications",
           "test": "applications/kvm-python-examples",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "privileged",
+          "category": "applications",
+          "test": "applications/kvm-python-examples",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "privileged",
+          "category": "applications",
+          "test": "applications/kvm-python-examples",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "privileged",
@@ -33261,7 +33639,21 @@
           "category": "applications",
           "test": "applications/kvm-shell-environment",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "privileged",
+          "category": "applications",
+          "test": "applications/kvm-shell-environment",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "privileged",
+          "category": "applications",
+          "test": "applications/kvm-shell-environment",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "privileged",
@@ -43661,7 +44053,21 @@
           "category": "applications",
           "test": "applications/kvm-python-examples",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "privileged",
+          "category": "applications",
+          "test": "applications/kvm-python-examples",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "privileged",
+          "category": "applications",
+          "test": "applications/kvm-python-examples",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "privileged",
@@ -43682,7 +44088,21 @@
           "category": "applications",
           "test": "applications/kvm-shell-environment",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "privileged",
+          "category": "applications",
+          "test": "applications/kvm-shell-environment",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "privileged",
+          "category": "applications",
+          "test": "applications/kvm-shell-environment",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "privileged",
@@ -45713,7 +46133,21 @@
           "category": "applications",
           "test": "applications/git-repository-workflow",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "applications",
+          "test": "applications/git-repository-workflow",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "applications",
+          "test": "applications/git-repository-workflow",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -46624,7 +47058,21 @@
           "category": "c-programs",
           "test": "c-programs/dbt-exec-failure",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/dbt-exec-failure",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/dbt-exec-failure",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -46645,7 +47093,21 @@
           "category": "c-programs",
           "test": "c-programs/dbt-execveat-unsupported",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/dbt-execveat-unsupported",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/dbt-execveat-unsupported",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -47114,7 +47576,21 @@
           "category": "c-programs",
           "test": "c-programs/exec-pipe-state",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/exec-pipe-state",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/exec-pipe-state",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -47478,7 +47954,21 @@
           "category": "c-programs",
           "test": "c-programs/fork-exec-pipeline",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/fork-exec-pipeline",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/fork-exec-pipeline",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -51916,7 +52406,21 @@
           "category": "c-programs",
           "test": "c-programs/random-readv-stream",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/random-readv-stream",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/random-readv-stream",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -52133,7 +52637,21 @@
           "category": "c-programs",
           "test": "c-programs/record-replay-fd-close",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/record-replay-fd-close",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/record-replay-fd-close",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -53169,7 +53687,21 @@
           "category": "c-programs",
           "test": "c-programs/sigaltstack-state",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/sigaltstack-state",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/sigaltstack-state",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -60856,7 +61388,21 @@
           "category": "data-handling",
           "test": "data-handling/archive-roundtrip",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "data-handling",
+          "test": "data-handling/archive-roundtrip",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "data-handling",
+          "test": "data-handling/archive-roundtrip",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -60877,7 +61423,21 @@
           "category": "data-handling",
           "test": "data-handling/dd-partial-transfers",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "data-handling",
+          "test": "data-handling/dd-partial-transfers",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "data-handling",
+          "test": "data-handling/dd-partial-transfers",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -60898,7 +61458,21 @@
           "category": "data-handling",
           "test": "data-handling/jq-json-transform",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "data-handling",
+          "test": "data-handling/jq-json-transform",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "data-handling",
+          "test": "data-handling/jq-json-transform",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -60919,7 +61493,21 @@
           "category": "data-handling",
           "test": "data-handling/shell-pipeline",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "data-handling",
+          "test": "data-handling/shell-pipeline",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "data-handling",
+          "test": "data-handling/shell-pipeline",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -60940,7 +61528,21 @@
           "category": "data-handling",
           "test": "data-handling/sqlite-query-determinism",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "data-handling",
+          "test": "data-handling/sqlite-query-determinism",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "data-handling",
+          "test": "data-handling/sqlite-query-determinism",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -61459,7 +62061,21 @@
           "category": "determinism-stress",
           "test": "determinism-stress/example-race",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "determinism-stress",
+          "test": "determinism-stress/example-race",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "determinism-stress",
+          "test": "determinism-stress/example-race",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -61515,7 +62131,21 @@
           "category": "determinism-stress",
           "test": "determinism-stress/process-chains",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "determinism-stress",
+          "test": "determinism-stress/process-chains",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "determinism-stress",
+          "test": "determinism-stress/process-chains",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -61592,7 +62222,21 @@
           "category": "determinism-stress",
           "test": "determinism-stress/thread-output",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "determinism-stress",
+          "test": "determinism-stress/thread-output",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "determinism-stress",
+          "test": "determinism-stress/thread-output",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -61660,7 +62304,21 @@
           "category": "language-runtimes",
           "test": "language-runtimes/bash-loop-pipe-time",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/bash-loop-pipe-time",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/bash-loop-pipe-time",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -61681,7 +62339,21 @@
           "category": "language-runtimes",
           "test": "language-runtimes/bash-random",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/bash-random",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/bash-random",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -61702,7 +62374,21 @@
           "category": "language-runtimes",
           "test": "language-runtimes/cpp-stl-determinism",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/cpp-stl-determinism",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/cpp-stl-determinism",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -61758,7 +62444,21 @@
           "category": "language-runtimes",
           "test": "language-runtimes/gawk-random",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/gawk-random",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/gawk-random",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -61786,7 +62486,21 @@
           "category": "language-runtimes",
           "test": "language-runtimes/lua-random",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/lua-random",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/lua-random",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -61807,7 +62521,21 @@
           "category": "language-runtimes",
           "test": "language-runtimes/m4-macro-mkstemp",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/m4-macro-mkstemp",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/m4-macro-mkstemp",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -61849,7 +62577,21 @@
           "category": "language-runtimes",
           "test": "language-runtimes/perl-hash-order",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/perl-hash-order",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/perl-hash-order",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -61870,7 +62612,21 @@
           "category": "language-runtimes",
           "test": "language-runtimes/perl-io-subprocess-time",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/perl-io-subprocess-time",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "portable",
+          "category": "language-runtimes",
+          "test": "language-runtimes/perl-io-subprocess-time",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "portable",
@@ -63442,7 +64198,21 @@
           "category": "applications",
           "test": "applications/kvm-python-examples",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "privileged",
+          "category": "applications",
+          "test": "applications/kvm-python-examples",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "privileged",
+          "category": "applications",
+          "test": "applications/kvm-python-examples",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "privileged",
@@ -63463,7 +64233,21 @@
           "category": "applications",
           "test": "applications/kvm-shell-environment",
           "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "privileged",
+          "category": "applications",
+          "test": "applications/kvm-shell-environment",
+          "mode": "verify",
           "backend": "kvm"
+        },
+        {
+          "lane": "privileged",
+          "category": "applications",
+          "test": "applications/kvm-shell-environment",
+          "mode": "verify",
+          "backend": "liteinst"
         },
         {
           "lane": "privileged",

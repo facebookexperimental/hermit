@@ -157,14 +157,13 @@ corpus:
         below (https://github.com/rrnewton/hermit/issues/3520)
       rows:
         [
-          arch, b2sum, base32, base64, basename, bash, bracket, cal, cat, cksum,
-          curl, date, df-direct, dirname, du, echo, expr, file, findmnt, free, getopt,
-          groups, head, hostname, id, kill, ls, lsirq, lsmod,
-          lua-direct, md5sum, mpstat-softirqs, nproc, numactl-hardware, numastat, numfmt,
-          openssl, perl-direct, pidstat-disk, pinky, pr, printf, ps, pwd, python3, readlink, realpath,
-          sha1sum, sha224sum, sha256sum, sha384sum, sha512sum, sleep, stat, sum,
-          sysctl-random-uuid, test, "true", uname, uptime, users, vmstat,
-          vmstat-disk, wc, wc-lines, whoami
+          arch, b2sum, base32, base64, basename, bash, bracket, cal, cat, cksum, curl,
+          date, df-direct, dirname, du, echo, expr, file, findmnt, free, getopt, groups,
+          head, hostname, id, kill, ls, lsirq, lsmod, lua-direct, md5sum, mpstat-softirqs,
+          nproc, numactl-hardware, numastat, numfmt, openssl, perl-direct, pidstat-disk,
+          pinky, pr, printf, ps, pwd, python3, readlink, realpath, sha1sum, sha224sum,
+          sha256sum, sha384sum, sha512sum, sleep, stat, sum, sysctl-random-uuid, test,
+          "true", uname, uptime, users, vmstat, vmstat-disk, wc, wc-lines, whoami
         ]
       # These settings belong to exactly these two LiteInst cells. Other rows
       # and backends retain their existing environments and interception
@@ -827,14 +826,13 @@ corpus:
         campaign, again at Hermit f46ca0e180d3 with Reverie 6978e7aa6ac5
       rows:
         [
-          arch, b2sum, base32, base64, basename, bash, bracket, cal, cat, cksum,
-          curl, date, df-direct, dirname, du, echo, expr, file, findmnt, free, getopt,
-          groups, head, hostname, id, kill, ls, lsirq, lsmod,
-          lua-direct, md5sum, nproc, numactl-hardware, numastat, numfmt,
-          openssl, perl-direct, pinky, pr, printf, ps, pwd, python3, readlink, realpath,
-          sha1sum, sha224sum, sha256sum, sha384sum, sha512sum, sleep, stat, sum,
-          sysctl-random-uuid, test, "true", uname, uptime, users, vmstat,
-          vmstat-disk, wc, wc-lines, whoami
+          arch, b2sum, base32, base64, basename, bash, bracket, cal, cat, cksum, curl,
+          date, df-direct, dirname, du, echo, expr, file, findmnt, free, getopt, groups,
+          head, hostname, id, kill, ls, lsirq, lsmod, lua-direct, md5sum, nproc,
+          numactl-hardware, numastat, numfmt, openssl, perl-direct, pinky, pr, printf, ps,
+          pwd, python3, readlink, realpath, sha1sum, sha224sum, sha256sum, sha384sum,
+          sha512sum, sleep, stat, sum, sysctl-random-uuid, test, "true", uname, uptime,
+          users, vmstat, vmstat-disk, wc, wc-lines, whoami
         ]
       disabled_reason: >-
         Did not pass 10 of 10 verify runs on in-guest-trap with the maximum

@@ -13719,13 +13719,15 @@ pub fn check_shipped_plan_matches_the_frozen_timeout_calibration_partition(
     // https://github.com/rrnewton/hermit/pull/3231 qualifies three new
     // cells without revising the frozen calibration or any timeout override.
     // DBT verification now joins after whole-fixture qualification, with
-    // the same default bounds and no calibration change.
+    // the same default bounds and no calibration change. Its liteinst and
+    // in-guest-trap verify cells join on 2027-01-02, from twenty clean
+    // in-guest verify runs each under load, again with the default bounds.
     for population in [&required, &enabled] {
         let rng = population
             .iter()
             .filter(|cell| cell.id.test == "c-programs/random-readv-stream")
             .collect::<Vec<_>>();
-        assert_eq!(rng.len(), 4);
+        assert_eq!(rng.len(), 6);
         assert_eq!(
             rng.iter()
                 .map(|cell| (cell.id.mode.as_str(), cell.id.backend.as_deref()))
@@ -13734,6 +13736,8 @@ pub fn check_shipped_plan_matches_the_frozen_timeout_calibration_partition(
                 ("verify", Some("ptrace")),
                 ("verify", Some("dbt")),
                 ("verify", Some("kvm")),
+                ("verify", Some("in-guest-trap")),
+                ("verify", Some("liteinst")),
                 ("replay", Some("ptrace")),
             ])
         );
