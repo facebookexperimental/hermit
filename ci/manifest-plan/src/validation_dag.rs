@@ -3884,6 +3884,16 @@ fn materialize_pinned_root(cfg: &mut DagConfig) -> Result<(), String> {
             step.env
                 .insert("HERMIT_E2E_EMPTY_WORKDIR".into(), "/test".into());
         }
+        // Only compile steps may mount the Kache store. Test and e2e steps
+        // run the candidate's code, and code under test must never be able
+        // to change an entry another run then trusts.
+        if matches!(
+            step.group.as_str(),
+            "build" | "privileged-build" | "setup" | "lint" | "doc" | "compatprep"
+        ) || step.tag() == "quick.build"
+        {
+            step.env.insert("HERMIT_KACHE_COMPILE".into(), "1".into());
+        }
         step.deps = step
             .deps
             .iter()
@@ -4061,6 +4071,8 @@ fn materialize_pinned_root(cfg: &mut DagConfig) -> Result<(), String> {
         twin.deps.dedup();
         twin.env
             .insert("HERMIT_E2E_EMPTY_WORKDIR".into(), "/test".into());
+        // Producers compile by construction; see the compile-only rule above.
+        twin.env.insert("HERMIT_KACHE_COMPILE".into(), "1".into());
         // Only the trailing `nextest-binaries.rs prepare` needs the prebuilt
         // rust-script tools, so the Cargo half starts without them. The
         // packaged-LiteInst finalizer in the prepare half reuses the ordinary
