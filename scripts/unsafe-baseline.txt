@@ -5,7 +5,7 @@
 # directions, and a fall is locked in with write.
 # Each `outside` line is a package's production unsafe tokens outside its
 # unsafe module (src/unsafe.rs or src/unsafe/); `.` holds files no package
-# directory contains. It is a ceiling: no justification raises it, and a new
+# directory contains. It is a ceiling: no justification raises it; a real fall may move with --moved, and check validates moved lines against the base, and a new
 # package with unsafe outside its unsafe module is a raise. New unsafe goes
 # into the package's unsafe module. The per-file lines of files outside it are
 # information, so a site may move between them.
