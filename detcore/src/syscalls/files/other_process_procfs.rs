@@ -494,6 +494,19 @@ fn xattr_name_error<M: MemoryAccess>(memory: &M, address: usize) -> Option<Errno
 /// flags, and any execveat flag or directory descriptor, as it does whatever
 /// the path: those are its gaps, not checks Linux makes, and its answer
 /// stands (<https://github.com/rrnewton/reverie/issues/1222>).
+/// Whether a `statx` or `newfstatat` names its descriptor itself, where
+/// Linux looks at no unknown flag: AT_EMPTY_PATH beside a descriptor and
+/// a pathname that's empty or NULL, which `getname_maybe_null` takes for
+/// the same thing (fs/namei.c:225-242 at v6.17; measured on Linux 7.1,
+/// unknown flags included). AT_FDCWD isn't a descriptor, so the working
+/// directory still goes through the flag check, and a number below zero
+/// that isn't AT_FDCWD doesn't reach the descriptor form either.
+fn descriptor_itself<M: MemoryAccess>(memory: &M, dirfd: usize, path: usize, flags: i32) -> bool {
+    flags & libc::AT_EMPTY_PATH != 0
+        && dirfd as i32 >= 0
+        && (path == 0 || guest_string_length(memory, path, 1) == Ok(Some(0)))
+}
+
 fn linux_answer_before_the_walk<M: MemoryAccess>(
     memory: &M,
     sysno: Sysno,
@@ -556,9 +569,7 @@ fn linux_answer_before_the_walk<M: MemoryAccess>(
                 | libc::AT_NO_AUTOMOUNT
                 | libc::AT_EMPTY_PATH
                 | libc::AT_STATX_SYNC_TYPE;
-            let the_descriptor = flags & libc::AT_EMPTY_PATH != 0
-                && values[0] as i32 >= 0
-                && guest_string_length(memory, values[1], 1) == Ok(Some(0));
+            let the_descriptor = descriptor_itself(memory, values[0], values[1], flags);
             let refused = mask & libc::STATX__RESERVED as u32 != 0
                 || flags & libc::AT_STATX_SYNC_TYPE == libc::AT_STATX_SYNC_TYPE
                 || (!the_descriptor && flags & !known != 0);
@@ -672,12 +683,17 @@ pub(super) fn arguments_refused_before_the_walk<M: MemoryAccess>(
         Sysno::fchownat => flag(4) & !(libc::AT_SYMLINK_NOFOLLOW | libc::AT_EMPTY_PATH) != 0,
         Sysno::linkat => flag(4) & !(libc::AT_SYMLINK_FOLLOW | libc::AT_EMPTY_PATH) != 0,
         crate::arch::FSTATAT => {
-            flag(3)
-                & !(libc::AT_SYMLINK_NOFOLLOW
-                    | libc::AT_NO_AUTOMOUNT
-                    | libc::AT_EMPTY_PATH
-                    | libc::AT_STATX_SYNC_TYPE)
-                != 0
+            // On the descriptor itself Linux looks at no flag at all,
+            // as `statx` doesn't, so an unknown one beside AT_EMPTY_PATH
+            // and an empty or NULL pathname isn't its EINVAL.
+            let empty = descriptor_itself(memory, values[0], values[1], flag(3));
+            !empty
+                && flag(3)
+                    & !(libc::AT_SYMLINK_NOFOLLOW
+                        | libc::AT_NO_AUTOMOUNT
+                        | libc::AT_EMPTY_PATH
+                        | libc::AT_STATX_SYNC_TYPE)
+                    != 0
         }
         _ => false,
     };
@@ -1654,6 +1670,51 @@ mod tests {
             Some(Err(Errno::EINVAL))
         );
         assert_eq!(statx(3, BASE, 0x4000_0000, 0), Some(Err(Errno::EINVAL)));
+        // A NULL pathname is the empty one here, unknown flag and all,
+        // and a closed number still reaches the descriptor form, where
+        // the kernel answers EBADF rather than EINVAL.
+        assert_eq!(statx(3, 0, empty | 0x8000, 0), None);
+        assert_eq!(statx(999, 0, empty | 0x8000, 0), None);
+        assert_eq!(
+            statx(libc::AT_FDCWD, 0, empty | 0x8000, 0),
+            Some(Err(Errno::EINVAL))
+        );
+        assert_eq!(statx(-5, 0, empty | 0x8000, 0), Some(Err(Errno::EINVAL)));
+        assert_eq!(statx(3, 0, 0x8000, 0), Some(Err(Errno::EINVAL)));
+    }
+
+    /// `newfstatat` takes the same NULL pathname `statx` does, which the
+    /// walk used to skip whole, and Linux looks at no unknown flag on
+    /// the descriptor itself for either call.
+    #[test]
+    fn decides_newfstatat_for_a_descriptor() {
+        let memory = Pages::holding(&[(0, b"\0"), (16, b"cmdline\0")]);
+        let fstatat = |dirfd: i32, path: usize, flags: i32| {
+            arguments_refused_before_the_walk(
+                &memory,
+                crate::arch::FSTATAT,
+                &[dirfd as usize, path, BASE, flags as usize, 0, 0],
+            )
+        };
+        let empty = libc::AT_EMPTY_PATH;
+        assert_eq!(fstatat(3, 0, empty), None);
+        assert_eq!(fstatat(3, 0, empty | 0x8000), None);
+        assert_eq!(fstatat(999, 0, empty | 0x8000), None);
+        assert_eq!(fstatat(3, BASE, empty | 0x8000), None);
+        assert_eq!(
+            fstatat(libc::AT_FDCWD, 0, empty | 0x8000),
+            Some(Err(Errno::EINVAL))
+        );
+        assert_eq!(
+            fstatat(libc::AT_FDCWD, BASE, empty | 0x8000),
+            Some(Err(Errno::EINVAL))
+        );
+        assert_eq!(fstatat(-5, 0, empty | 0x8000), Some(Err(Errno::EINVAL)));
+        assert_eq!(
+            fstatat(3, BASE + 16, empty | 0x8000),
+            Some(Err(Errno::EINVAL))
+        );
+        assert_eq!(fstatat(3, 0, 0x8000), Some(Err(Errno::EINVAL)));
     }
 
     /// `utime`'s times and `utimes`' two `timeval`s, read before the walk:

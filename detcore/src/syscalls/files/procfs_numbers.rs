@@ -110,7 +110,7 @@ impl<T: RunMode> Detcore<T> {
     /// the init's, matter ([`ids::Lookup`]). `None` where the tool has no
     /// view of the guest's descriptors, and for a directory that was
     /// removed.
-    fn relative_base<G: Guest<Self>>(guest: &G, dirfd: i32) -> Option<PathBuf> {
+    pub(super) fn relative_base<G: Guest<Self>>(guest: &G, dirfd: i32) -> Option<PathBuf> {
         if !guest.config().backend.tool_shares_guest_descriptor_table {
             return None;
         }
@@ -142,7 +142,7 @@ impl<T: RunMode> Detcore<T> {
     /// again. Where it cannot be opened, the kernel's lookup of the same
     /// components fails too, so the rest stays as it is. `None` where no
     /// number changes.
-    async fn kernel_spelling<G: Guest<Self>>(
+    pub(super) async fn kernel_spelling<G: Guest<Self>>(
         guest: &mut G,
         dirfd: i32,
         base: Option<PathBuf>,
