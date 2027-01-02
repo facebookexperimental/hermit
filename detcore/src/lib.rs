@@ -815,6 +815,7 @@ use crate::syscall_classification::is_privileged_observation_refused_syscall;
 use crate::syscall_classification::is_process_isolation_refused_syscall;
 use crate::syscall_classification::is_remap_file_pages_enosys_syscall;
 use crate::syscall_classification::is_unimplemented_enosys_syscall;
+use crate::syscall_classification::is_unmodeled_attribute_syscall;
 use crate::syscall_classification::is_unsupported_async_ipc_syscall;
 use crate::syscall_classification::is_zero_copy_pipe_syscall;
 use crate::syscall_classification::unshare_answer;
@@ -8461,6 +8462,20 @@ impl<T: RunMode> Tool for Detcore<T> {
                     Err(Error::Errno(Errno::ENOSYS))
                 }
                 // AUTONOMOUS-BOT-IMPLEMENTED
+                // TODO-HUMAN-REVIEW(#4071): The `*xattrat` and `file_*attr`
+                // calls aren't modeled, and each one looks a pathname up, so
+                // they can't keep the unsupported policy: that flag forwarded
+                // them to the host, past a walk that has no operands for them,
+                // and an attribute came back from below the init's working
+                // directory. A fixed ENOSYS before any argument is looked at
+                // sends callers to the `*xattr` calls Detcore does walk
+                // (`is_unmodeled_attribute_syscall`).
+                SyscallClassification::Determinized
+                    if is_unmodeled_attribute_syscall(call.number()) =>
+                {
+                    Err(Error::Errno(Errno::ENOSYS))
+                }
+                // AUTONOMOUS-BOT-IMPLEMENTED
                 // TODO-HUMAN-REVIEW(#787): BATCH 38. The credential-setting family
                 // (setuid/setgid and their re-/res-/fs- variants, and setgroups) is
                 // untyped (Syscall::Other) in the pinned Reverie. Detcore presents a
@@ -8992,14 +9007,11 @@ impl<T: RunMode> Tool for Detcore<T> {
                     Syscall::EpollPwait(s) => self.handle_epoll_pwait(guest, s).await,
                     #[cfg(target_arch = "x86_64")]
                     Syscall::EpollWait(s) => self.handle_epoll_wait(guest, s).await,
-                    #[cfg(target_arch = "x86_64")]
-                    Syscall::EpollWaitOld(s) => panic!(
-                        "Not handling deprecated syscall: {}",
-                        s.display(&guest.memory())
-                    ),
                     // AUTONOMOUS-BOT-IMPLEMENTED
                     // TODO-HUMAN-REVIEW(#549)
-                    // The obsolete x86_64 entry point is absent from modern Linux kernels.
+                    // Obsolete x86_64 entry points absent from modern Linux kernels.
+                    #[cfg(target_arch = "x86_64")]
+                    Syscall::EpollWaitOld(_) => Err(Error::Errno(Errno::ENOSYS)),
                     #[cfg(target_arch = "x86_64")]
                     Syscall::EpollCtlOld(_) => Err(Error::Errno(Errno::ENOSYS)),
 
@@ -10115,24 +10127,27 @@ mod subscription_tests {
     }
 
     /// The last row of the pinned table is the one a `Sysno::iter()` sweep
-    /// drops. `file_setattr` is Unsupported, so without the fix it would
-    /// execute natively against the host under `--passthru-opt` — which is the
-    /// default for `hermit record` and `hermit replay` — instead of being
-    /// reported and failing closed.
+    /// drops. `file_setattr` is Determinized and refused in every
+    /// configuration, because it looks a pathname up and Detcore doesn't
+    /// model it, so without the fix it would execute natively against the
+    /// host under `--passthru-opt` instead of meeting its fixed `ENOSYS`.
     #[test]
     fn passthru_opt_covers_the_final_row_of_the_pinned_table() {
         let last = Sysno::last();
         // Guard the premise: if the table endpoint moves, this test must be
         // re-derived rather than silently passing on a different syscall.
         assert_eq!(last, Sysno::file_setattr);
-        assert!(crate::is_unsupported_syscall(last));
+        assert!(crate::is_determinized_syscall(last));
+        assert!(syscall_classification::is_unconditionally_refused_syscall(
+            last
+        ));
         // The bug this pins: the final row is absent from `Sysno::iter()`.
         assert!(!Sysno::iter().any(|sysno| sysno == last));
 
         let subscriptions = <Detcore as Tool>::subscriptions(&strict_config(true));
         assert!(
             subscriptions.iter_syscalls().any(|sysno| sysno == last),
-            "{last} must be intercepted under passthru_opt; it is unsupported"
+            "{last} must be intercepted under passthru_opt; it is refused in every configuration"
         );
     }
 
@@ -10153,6 +10168,9 @@ mod subscription_tests {
         }
     }
 
+    /// The whole Unsupported set, which the six attribute calls left when
+    /// they took a fixed `ENOSYS`: none of what remains looks a name up, so
+    /// the unsupported policy can't forward a pathname to the host.
     #[test]
     fn passthru_opt_intercepts_every_unsupported_syscall() {
         let subscriptions = <Detcore as Tool>::subscriptions(&strict_config(true));
@@ -10169,12 +10187,6 @@ mod subscription_tests {
                 #[cfg(target_arch = "x86_64")]
                 Sysno::uprobe,
                 Sysno::mseal,
-                Sysno::setxattrat,
-                Sysno::getxattrat,
-                Sysno::listxattrat,
-                Sysno::removexattrat,
-                Sysno::file_getattr,
-                Sysno::file_setattr,
             ]
         );
         for syscall in unsupported {

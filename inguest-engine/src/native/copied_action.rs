@@ -907,7 +907,6 @@ mod tests {
         "epoll_pwait",
         "epoll_pwait2",
         "epoll_wait",
-        "epoll_wait_old",
         "eventfd",
         "eventfd2",
         "execve",

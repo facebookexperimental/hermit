@@ -189,7 +189,7 @@ pub(super) fn path_operands(sysno: Sysno) -> Option<&'static [(Option<usize>, us
         | Sysno::fchownat
         | Sysno::utimensat => &[(Some(0), 1)],
         #[cfg(target_arch = "x86_64")]
-        Sysno::newfstatat | Sysno::futimesat => &[(Some(0), 1)],
+        Sysno::newfstatat => &[(Some(0), 1)],
         #[cfg(target_arch = "aarch64")]
         Sysno::fstatat => &[(Some(0), 1)],
         #[cfg(target_arch = "x86_64")]
@@ -2238,6 +2238,9 @@ mod tests {
         ] {
             assert!(looked_up(refused).is_none(), "{refused}");
         }
+        // ENOSYS for every file, so no walk may answer it first.
+        #[cfg(target_arch = "x86_64")]
+        assert!(looked_up(Sysno::futimesat).is_none());
     }
 
     #[test]

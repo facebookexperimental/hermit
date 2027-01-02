@@ -239,7 +239,10 @@ fn relative_operands(sysno: Sysno) -> &'static [(usize, usize)] {
         | Sysno::fchownat
         | Sysno::utimensat
         | Sysno::name_to_handle_at => &[(0, 1)],
-        // x86_64 only: aarch64 has no futimesat (utimensat above).
+        // x86_64 only: aarch64 has no futimesat (utimensat above). Unreachable
+        // in dispatch, and kept only so the seam tables stay a census of the
+        // calls that name a path: Detcore answers every futimesat ENOSYS, and
+        // `answer_placeholder_call` never selects it either.
         #[cfg(target_arch = "x86_64")]
         Sysno::futimesat => &[(0, 1)],
         Sysno::symlinkat => &[(1, 2)],

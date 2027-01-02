@@ -1333,6 +1333,10 @@ mod event_tests {
         // injection boundary while returning the same ENOSYS as the handler:
         // errno alone must not hide a forwarding regression.
         io_uring_injections: Option<usize>,
+        // Enabled only by the refused-bucket dispatch sweep. Every number
+        // injected, so the sweep can tell the guest's own call reaching the
+        // host from a probe Detcore made on its own behalf.
+        refusal_injections: Option<Vec<Sysno>>,
         polls: Mutex<Vec<u32>>,
         /// `Resources::backend_runtime_bootstrap` of each resource request,
         /// in the order the requests arrive.
@@ -1611,6 +1615,13 @@ mod event_tests {
 
         async fn inject<S: SyscallInfo>(&mut self, syscall: S) -> Result<i64, Errno> {
             let (number, args) = syscall.into_parts();
+            if let Some(injected) = &mut self.refusal_injections {
+                injected.push(number);
+                // No host syscall, and the same ENOSYS several arms answer:
+                // an errno alone must not hide a forwarding regression, which
+                // is what the recorded numbers are for.
+                return Err(Errno::ENOSYS);
+            }
             if let Some(probe) = &mut self.pairing_probe {
                 probe.calls.push((number, args.arg0 as i32));
                 match Syscall::from_raw(number, args) {
@@ -1818,6 +1829,7 @@ mod event_tests {
             injected_iovecs: Vec::new(),
             injected_zero_reads: 0,
             io_uring_injections: None,
+            refusal_injections: None,
             polls: Mutex::new(Vec::new()),
             request_marks: Mutex::new(Vec::new()),
             releases: Mutex::new(0),
@@ -1900,6 +1912,90 @@ mod event_tests {
                 // forwarding through that other kernel boundary also fails.
             }
         }
+    }
+
+    /// The dispatch half of the lookup census in `syscall_classification`.
+    /// A predicate doesn't prove dispatch kept an arm behind it, and a
+    /// refused call whose arm someone deleted would fall to a typed handler
+    /// or to the host while the partition still passed. So every call in the
+    /// refused bucket goes through the real `handle_syscall_event` with the
+    /// compatibility opt-out on, which is the configuration that forwarded
+    /// the attribute six, and none of them may inject the guest's call.
+    ///
+    /// `copy_file_range` is the only one that reaches the pre-dispatch file
+    /// checks at all, since the prefilter admits a call for naming a
+    /// descriptor and the rest of the bucket names none; the test holds that
+    /// premise rather than assuming it, and gives that one the fixture's
+    /// modeled descriptor on both sides, so the placeholder and
+    /// authentication checks have nothing to probe. The recorded injections
+    /// are compared by number, so a harmless probe wouldn't read as the
+    /// guest's call, and `tail_inject` panics unconditionally, which covers
+    /// forwarding through the other kernel boundary.
+    ///
+    /// `unshare(0)` keeps its documented success, since dispatch answers
+    /// that call from its flags alone. Everything else answers one of the
+    /// three fixed errnos the arms use, which is deliberately not a table
+    /// transcribed beside them: which errno a family chose is its own
+    /// handler's test, and what this one owes the census is that Detcore
+    /// answered at all.
+    #[tokio::test(flavor = "current_thread")]
+    async fn every_refused_syscall_is_answered_without_injecting_it() {
+        let refused: Vec<Sysno> = crate::all_pinned_syscalls()
+            .filter(|sysno| {
+                crate::syscall_classification::is_unconditionally_refused_syscall(*sysno)
+            })
+            .collect();
+        assert!(refused.contains(&Sysno::file_setattr));
+        assert!(refused.contains(&Sysno::unshare));
+        assert_eq!(
+            refused
+                .iter()
+                .copied()
+                .filter(|sysno| crate::syscalls::may_name_file_or_descriptor(*sysno))
+                .collect::<Vec<_>>(),
+            vec![Sysno::copy_file_range],
+            "another refused call reaches the pre-dispatch file checks, so it \
+             needs arguments those checks can decide before this sweep means \
+             anything for it"
+        );
+
+        let mut failures = Vec::new();
+        for sysno in refused {
+            let (_tool, mut guest) = event_guest(FdType::Regular, None);
+            guest.config.panic_on_unsupported_syscalls = false;
+            guest.refusal_injections = Some(Vec::new());
+            let tool = <Detcore as Tool>::new(guest.pid(), &guest.config);
+            let args = if sysno == Sysno::copy_file_range {
+                SyscallArgs::new(FD as usize, 0, FD as usize, 0, 0, 0)
+            } else {
+                SyscallArgs::new(0, 0, 0, 0, 0, 0)
+            };
+            let result = tool
+                .handle_syscall_event(&mut guest, Syscall::from_raw(sysno, args))
+                .await;
+            let injected = guest.refusal_injections.take().unwrap_or_default();
+            if injected.contains(&sysno) {
+                failures.push(format!("{sysno}: injected the guest's call {injected:?}"));
+            }
+            let answered = if sysno == Sysno::unshare {
+                matches!(result, Ok(0))
+            } else {
+                matches!(
+                    result,
+                    Err(Error::Errno(
+                        Errno::ENOSYS | Errno::EPERM | Errno::EOPNOTSUPP
+                    ))
+                )
+            };
+            if !answered {
+                failures.push(format!("{sysno}: {result:?}"));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "the refused bucket isn't answered by dispatch alone:\n  {}",
+            failures.join("\n  ")
+        );
     }
 
     /// A happens-before program with one posthook anchor, `p`, on the

@@ -705,6 +705,19 @@ pub(crate) const fn classify_syscall(sysno: Sysno) -> SyscallClassification {
         // the pinned Reverie, so the dispatcher matches on the Sysno before the
         // typed match below.
         | Sysno::openat2
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(#4071): The six attribute calls below take a
+        // directory descriptor and a pathname, so leaving them Unsupported
+        // forwarded them to the host under `--allow-unsupported-syscalls`,
+        // past a walk that has no operands for them. Detcore doesn't model
+        // them, and they keep the fixed ENOSYS of the families around them
+        // (`is_unmodeled_attribute_syscall`).
+        | Sysno::file_getattr
+        | Sysno::file_setattr
+        | Sysno::getxattrat
+        | Sysno::listxattrat
+        | Sysno::removexattrat
+        | Sysno::setxattrat
         | Sysno::setuid
         | Sysno::setgid
         | Sysno::setresuid
@@ -961,15 +974,7 @@ pub(crate) const fn classify_syscall(sysno: Sysno) -> SyscallClassification {
         // --panic-on-unsupported-syscalls stops at the first use.
         // AUTONOMOUS-BOT-IMPLEMENTED
         // TODO-HUMAN-REVIEW(PR-643): Review issue-backed unsupported classifications.
-        Sysno::restart_syscall
-        | Sysno::file_getattr
-        | Sysno::file_setattr
-        | Sysno::getxattrat
-        | Sysno::listxattrat
-        | Sysno::mseal
-        | Sysno::removexattrat
-        | Sysno::setxattrat
-        => SyscallClassification::Unsupported,
+        Sysno::restart_syscall | Sysno::mseal => SyscallClassification::Unsupported,
         #[cfg(target_arch = "x86_64")]
         Sysno::uprobe | Sysno::uretprobe => SyscallClassification::Unsupported,
         // ===== END UNSUPPORTED SYSCALLS =====
@@ -1663,6 +1668,34 @@ pub(crate) const fn is_host_kernel_probe_syscall(sysno: Sysno) -> bool {
 }
 
 // AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(#4071): The unmodeled attribute calls and the lookup census.
+/// The `*xattrat` and `file_*attr` calls, which Detcore doesn't model at all.
+///
+/// Each one takes a directory descriptor and a pathname -- an empty one with
+/// `AT_EMPTY_PATH` included -- so each one looks a name up in the kernel.
+/// While they were `Unsupported`, `--allow-unsupported-syscalls` forwarded them
+/// to the host, and none of them was in the foreign-task walk's path operands:
+/// an attribute came back from below the init's working directory, and a live
+/// task's `environ` answered differently from an absent one. Walking them would
+/// work too, but their argument shapes differ from each other and nobody needs
+/// that machinery for calls with no handler, so they get what the neighbouring
+/// families already get, a fixed `ENOSYS` before any argument is looked at.
+/// Callers fall back to the `*xattr` calls Detcore does walk, which is the same
+/// fallback a kernel without these numbers gives them. The pinned table has them
+/// on both architectures, at the end of each.
+pub(crate) const fn is_unmodeled_attribute_syscall(sysno: Sysno) -> bool {
+    matches!(
+        sysno,
+        Sysno::file_getattr
+            | Sysno::file_setattr
+            | Sysno::getxattrat
+            | Sysno::listxattrat
+            | Sysno::removexattrat
+            | Sysno::setxattrat
+    )
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-978): Review the aggregate deterministic-refusal
 // boundary used to enforce the same fixed refusal in backends that execute
 // guest syscalls outside Detcore's `handle_syscall_event` dispatcher.
@@ -1709,6 +1742,7 @@ pub(crate) const fn is_deterministically_refused_syscall(sysno: Sysno) -> bool {
         || is_host_security_identity_probe_syscall(sysno)
         || is_optional_memory_feature_syscall(sysno)
         || is_host_kernel_probe_syscall(sysno)
+        || is_unmodeled_attribute_syscall(sysno)
         || match sysno {
             Sysno::openat2
             | Sysno::copy_file_range
@@ -1718,9 +1752,28 @@ pub(crate) const fn is_deterministically_refused_syscall(sysno: Sysno) -> bool {
             | Sysno::io_uring_register
             | Sysno::name_to_handle_at => true,
             #[cfg(target_arch = "x86_64")]
-            Sysno::futimesat | Sysno::epoll_ctl_old => true,
+            Sysno::futimesat | Sysno::epoll_ctl_old | Sysno::epoll_wait_old => true,
             _ => false,
         }
+}
+
+/// Whether Detcore answers `sysno` itself in every configuration, without a
+/// host lookup and whatever the compatibility opt-out says.
+///
+/// This is [`is_deterministically_refused_syscall`] less the seven calls that
+/// opt-out forwards -- `rseq`, the zero-copy pipe three and the keyring three --
+/// which is the distinction a boundary that shouldn't depend on
+/// `--allow-unsupported-syscalls` has to draw. The lookup census below is its
+/// consumer: a call in here needs no walk, because the kernel never sees its
+/// pathname, its descriptor or its arguments at all. `unshare` is why the name
+/// says less than it might. Dispatch answers it from its flags alone, with `0`
+/// for a mask of nothing and `EINVAL` for a bit no flag uses, so it isn't
+/// refused in every form; it still never reaches the host, which is the
+/// property the census wants.
+#[cfg(test)]
+pub(crate) const fn is_unconditionally_refused_syscall(sysno: Sysno) -> bool {
+    is_deterministically_refused_syscall(sysno)
+        && !is_strict_only_deterministic_refusal_syscall(sysno)
 }
 
 #[cfg(test)]
@@ -1837,6 +1890,8 @@ mod tests {
         "fchown",
         "fchownat",
         "fcntl",
+        "file_getattr",
+        "file_setattr",
         "finit_module",
         "flock",
         #[cfg(target_arch = "x86_64")]
@@ -1888,6 +1943,7 @@ mod tests {
         "gettid",
         "gettimeofday",
         "getuid",
+        "getxattrat",
         "init_module",
         "inotify_add_watch",
         #[cfg(target_arch = "x86_64")]
@@ -1924,6 +1980,7 @@ mod tests {
         "lchown",
         "listen",
         "listmount",
+        "listxattrat",
         "lookup_dcookie",
         "lseek",
         "lsm_get_self_attr",
@@ -2021,6 +2078,7 @@ mod tests {
         "recvmmsg_time64",
         "recvmsg",
         "remap_file_pages",
+        "removexattrat",
         "request_key",
         "rseq",
         "rt_sigaction",
@@ -2080,6 +2138,7 @@ mod tests {
         "setsockopt",
         "settimeofday",
         "setuid",
+        "setxattrat",
         "shmat",
         "shmctl",
         "shmdt",
@@ -2244,14 +2303,8 @@ mod tests {
 
     /// Syscalls with no deterministic implementation, using the configured fallback.
     const UNSUPPORTED_SYSCALLS: &[&str] = &[
-        "file_getattr",
-        "file_setattr",
-        "getxattrat",
-        "listxattrat",
         "mseal",
-        "removexattrat",
         "restart_syscall",
-        "setxattrat",
         #[cfg(target_arch = "x86_64")]
         "uprobe",
         #[cfg(target_arch = "x86_64")]
@@ -2629,13 +2682,11 @@ mod tests {
     fn disposition_rows(
         name: &str,
         staged: &std::collections::BTreeSet<String>,
-        family_a: &std::collections::BTreeSet<&str>,
         afunix: &std::collections::BTreeSet<&str>,
         refused: &std::collections::BTreeSet<&str>,
         excluded: &std::collections::BTreeSet<&str>,
     ) -> usize {
         usize::from(staged.contains(name) && name != "openat2")
-            + usize::from(family_a.contains(name))
             + usize::from(afunix.contains(name))
             + usize::from(refused.contains(name))
             + usize::from(excluded.contains(name))
@@ -2646,7 +2697,6 @@ mod tests {
     fn candidate_row_failures(
         candidates: &std::collections::BTreeSet<String>,
         staged: &std::collections::BTreeSet<String>,
-        family_a: &std::collections::BTreeSet<&str>,
         afunix: &std::collections::BTreeSet<&str>,
         refused: &std::collections::BTreeSet<&str>,
         excluded: &std::collections::BTreeSet<&str>,
@@ -2654,7 +2704,7 @@ mod tests {
         let mut unrowed = Vec::new();
         let mut doubled = Vec::new();
         for name in candidates {
-            let rows = disposition_rows(name, staged, family_a, afunix, refused, excluded);
+            let rows = disposition_rows(name, staged, afunix, refused, excluded);
             if rows == 0 {
                 unrowed.push(name.clone());
             }
@@ -2729,30 +2779,30 @@ mod tests {
             "utimensat",
             "utimes",
         ];
-        // Pinned Unsupported today, staged by the family-A (dirfd,path)
-        // seam in Diff2 (v4 §7); forwarded in normal mode until then.
-        const FAMILY_A: &[&str] = &[
-            "file_getattr",
-            "file_setattr",
-            "getxattrat",
-            "listxattrat",
-            "removexattrat",
-            "setxattrat",
-        ];
         // sockaddr sun_path family (untyped operand; v4 §7 AF_UNIX row).
         const AFUNIX: &[&str] = &["bind", "connect", "sendmmsg", "sendmsg", "sendto"];
         // Refused by classification or by named fdlink refusal; no seam.
+        // The six attribute calls used to have a row of their own here, which
+        // said in so many words that they were forwarded in normal mode, and
+        // the census passed anyway because a hand list had given them one.
+        // They're refused in every configuration now, and the check below
+        // that every candidate is walked or refused is what keeps a row from
+        // standing in for a disposition again.
         const REFUSED: &[&str] = &[
             "acct",
             "bpf",
             "fanotify_mark",
+            "file_getattr",
+            "file_setattr",
             "fsconfig",
             "fsmount",
             "fsopen",
             "fspick",
+            "getxattrat",
             "io_uring_enter",
             "io_uring_register",
             "io_uring_setup",
+            "listxattrat",
             "mount",
             "mount_setattr",
             "move_mount",
@@ -2760,6 +2810,8 @@ mod tests {
             "open_tree_attr",
             "pivot_root",
             "quotactl",
+            "removexattrat",
+            "setxattrat",
             "swapoff",
             "swapon",
             "umount2",
@@ -2779,7 +2831,6 @@ mod tests {
             "fdlink staged set differs from the reviewed Detcore seam-table membership"
         );
 
-        let family_a: BTreeSet<&str> = FAMILY_A.iter().copied().collect();
         let afunix: BTreeSet<&str> = AFUNIX.iter().copied().collect();
         let refused: BTreeSet<&str> = REFUSED.iter().copied().collect();
         let excluded: BTreeSet<&str> = EXCLUDED.iter().copied().collect();
@@ -2791,7 +2842,6 @@ mod tests {
         for sysno in all_pinned_syscalls() {
             let name = sysno.to_string();
             let rows = usize::from(staged_set.contains(name.as_str()) && name != "openat2")
-                + usize::from(family_a.contains(name.as_str()))
                 + usize::from(afunix.contains(name.as_str()))
                 + usize::from(refused.contains(name.as_str()))
                 + usize::from(excluded.contains(name.as_str()));
@@ -2849,14 +2899,8 @@ mod tests {
             );
         }
         let staged_names: BTreeSet<String> = staged.iter().cloned().collect();
-        let (candidate_unrowed, candidate_double) = candidate_row_failures(
-            &candidates,
-            &staged_names,
-            &family_a,
-            &afunix,
-            &refused,
-            &excluded,
-        );
+        let (candidate_unrowed, candidate_double) =
+            candidate_row_failures(&candidates, &staged_names, &afunix, &refused, &excluded);
         assert!(
             candidate_unrowed.is_empty(),
             "fdlink census candidates with no disposition row: {candidate_unrowed:?}"
@@ -2879,9 +2923,8 @@ mod tests {
         // Every hand-list name must resolve to a pinned sysno.
         let pinned_names: BTreeSet<String> = all_pinned_syscalls().map(|s| s.to_string()).collect();
         let mut hand_unknown: Vec<&str> = Vec::new();
-        for name in FAMILY_A
+        for name in AFUNIX
             .iter()
-            .chain(AFUNIX)
             .chain(REFUSED)
             .chain(EXCLUDED)
             .chain(EXPECTED_STAGED)
@@ -2925,9 +2968,8 @@ mod tests {
         );
         assert!(unrowed.is_empty(), "fdlink census unrowed: {unrowed:?}");
         eprintln!(
-            "fdlink census (Detcore seam-table buckets; openat2 is guard-excluded, chroot is a scoped refusal in Diff2): seam_staged={} family_a={} afunix={} refused={} excluded={} covered={}",
+            "fdlink census (Detcore seam-table buckets; openat2 is guard-excluded, chroot is a scoped refusal in Diff2): seam_staged={} afunix={} refused={} excluded={} covered={}",
             staged.len(),
-            FAMILY_A.len(),
             AFUNIX.len(),
             REFUSED.len(),
             EXCLUDED.len(),
@@ -2946,7 +2988,7 @@ mod tests {
         let staged: BTreeSet<String> = ["alpha"].iter().map(ToString::to_string).collect();
         let empty: BTreeSet<&str> = BTreeSet::new();
         let (unrowed, doubled) =
-            candidate_row_failures(&candidates, &staged, &empty, &empty, &empty, &empty);
+            candidate_row_failures(&candidates, &staged, &empty, &empty, &empty);
         assert_eq!(unrowed, vec!["beta".to_string()]);
         assert!(doubled.is_empty());
     }
@@ -4180,6 +4222,8 @@ mod tests {
             Sysno::io_uring_register,
             #[cfg(target_arch = "x86_64")]
             Sysno::epoll_ctl_old,
+            #[cfg(target_arch = "x86_64")]
+            Sysno::epoll_wait_old,
         ];
         for sysno in refused_members {
             assert!(
