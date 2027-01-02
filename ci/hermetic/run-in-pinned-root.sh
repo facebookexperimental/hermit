@@ -74,6 +74,20 @@
 # --env, the directory is mounted at /dagrun-artifact-ready so an in-container
 # producer can atomically publish the signal file the host scheduler polls
 # while the producer continues running.
+#
+# CI_HUB_KACHE_WRAPPER, CI_HUB_KACHE_STORE and CI_HUB_KACHE_SHIMS turn on the
+# host's Kache compiler cache for every Rust and C/C++ compile in the
+# container; ci-hub sets all three or none, and a partial or missing set
+# refuses here rather than compiling uncached under a cache claim. The
+# pinned wrapper goes in read-only, the store writable (its daemon socket
+# lives under store/run and the daemon itself stays a host unit), and the
+# compiler-name shims read-only. Path remapping stays off in every form:
+# file!() keeps /src paths exactly as a cold build writes them, and build
+# scripts run for real. The container still has no network; Kache is local
+# only here, and its keys cover the image's compiler, flags and sources.
+# HERMIT_KACHE_COMPILE=1 marks the compile steps the plan allows the
+# cache in, and CI_HUB_KACHE_READONLY optionally names a second store a
+# candidate reads but never writes, mounted read-only with run/ hidden.
 
 set -euo pipefail
 
@@ -733,6 +747,102 @@ fi
 env_args=()
 extra_mounts=()
 device_args=()
+
+# Kache, when ci-hub asks for it (see the header). All three paths or none:
+# a wrapper without its store would auto-start a daemon inside one node's
+# container, and a store without shims would cache Rust while every C/C++
+# compile quietly stayed cold.
+kache_wrapper=${CI_HUB_KACHE_WRAPPER:-}
+kache_store=${CI_HUB_KACHE_STORE:-}
+kache_shims=${CI_HUB_KACHE_SHIMS:-}
+if [[ -n $kache_wrapper$kache_store$kache_shims && ${HERMIT_KACHE_COMPILE:-} == 1 ]]; then
+    [[ -n $kache_wrapper && -n $kache_store && -n $kache_shims ]] || {
+        echo "run-in-pinned-root: CI_HUB_KACHE_WRAPPER, CI_HUB_KACHE_STORE and CI_HUB_KACHE_SHIMS go together" >&2
+        exit 2
+    }
+    for kache_path in "$kache_wrapper" "$kache_store" "$kache_shims"; do
+        [[ $kache_path == /* && $kache_path != *[,$'\t\r\n']* ]] || {
+            echo "run-in-pinned-root: Kache path '$kache_path' is not an absolute path Podman can represent exactly" >&2
+            exit 2
+        }
+    done
+    [[ -f $kache_wrapper && -x $kache_wrapper && ! -L $kache_wrapper ]] || {
+        echo "run-in-pinned-root: CI_HUB_KACHE_WRAPPER is not a real executable file: $kache_wrapper" >&2
+        exit 2
+    }
+    if [[ -n ${CI_HUB_KACHE_SHA256:-} ]]; then
+        kache_actual=$(sha256sum -- "$kache_wrapper")
+        kache_actual=${kache_actual%% *}
+        [[ $kache_actual == "$CI_HUB_KACHE_SHA256" ]] || {
+            echo "run-in-pinned-root: Kache wrapper sha256 $kache_actual is not the pinned $CI_HUB_KACHE_SHA256" >&2
+            exit 2
+        }
+    fi
+    # A killed daemon leaves its socket file, so connect to it. A plain
+    # connection costs nothing; "kache daemon status" leaves real work
+    # inside the daemon, and a few hundred of those once grew it to 587
+    # threads and load 496 (2027-01-02).
+    if ! timeout 5 python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])' \
+            "$kache_store/run/daemon.sock" 2>/dev/null; then
+        # A missing cache means a slower run, not a red one.
+        echo "run-in-pinned-root: kache off for this node (daemon at $kache_store/run didn't answer); compiling uncached" >&2
+        kache_wrapper=""
+    fi
+    if [[ -n $kache_wrapper ]]; then
+    # The client locates kache-engine beside itself even when a daemon
+    # already answers, so the engine rides in read-only too; it never runs
+    # in here, because the socket above is the host daemon's.
+    kache_engine=${kache_wrapper%/*}/kache-engine
+    [[ -f $kache_engine && -x $kache_engine && ! -L $kache_engine ]] || {
+        echo "run-in-pinned-root: no kache-engine beside the wrapper: $kache_engine" >&2
+        exit 2
+    }
+    [[ -d $kache_shims && -e $kache_shims/cc && -e $kache_shims/c++ ]] || {
+        echo "run-in-pinned-root: CI_HUB_KACHE_SHIMS holds no cc/c++ shims: $kache_shims" >&2
+        exit 2
+    }
+    # Same absolute paths inside as out: the daemon is a host process, and a
+    # client naming /run/... for a store the daemon knows by its host path
+    # would be two stores in one conversation.
+    extra_mounts+=(
+        --mount "type=bind,source=$kache_wrapper,destination=$kache_wrapper,ro=true"
+        --mount "type=bind,source=$kache_engine,destination=$kache_engine,ro=true"
+        --mount "type=bind,source=$kache_store,destination=$kache_store"
+        --mount "type=bind,source=$kache_shims,destination=$kache_shims,ro=true"
+    )
+    if [[ -n ${CI_HUB_KACHE_READONLY:-} ]] && { [[ $CI_HUB_KACHE_READONLY != /* || $CI_HUB_KACHE_READONLY == *[,$'\t\r\n']* ]] || [[ ! -d $CI_HUB_KACHE_READONLY ]]; }; then
+        # A missing shared store means a slower run, not a red one.
+        echo "run-in-pinned-root: kache read-only store '$CI_HUB_KACHE_READONLY' is missing or unrepresentable; compiling with only the private store" >&2
+        CI_HUB_KACHE_READONLY=""
+    fi
+    if [[ -n ${CI_HUB_KACHE_READONLY:-} ]]; then
+        # A candidate reads what main built and writes only its own store.
+        # The shared store goes in read-only with its run/ hidden, because
+        # the daemon's socket lives there and build scripts are candidate code.
+        extra_mounts+=(
+            --mount "type=bind,source=$CI_HUB_KACHE_READONLY,destination=$CI_HUB_KACHE_READONLY,ro=true"
+            --mount "type=tmpfs,destination=$CI_HUB_KACHE_READONLY/run,notmpcopyup"
+        )
+        env_args+=(-e "KACHE_READONLY_STORE=$CI_HUB_KACHE_READONLY")
+    fi
+    # One line in every node's log, so a warm run says so where its times are.
+    echo "run-in-pinned-root: kache on (store $kache_store, wrapper sha256 ${CI_HUB_KACHE_SHA256:-unpinned}, path remap off)" >&2
+    env_args+=(
+        -e "RUSTC_WRAPPER=$kache_wrapper"
+        -e "KACHE_CACHE_DIR=$kache_store"
+        -e "KACHE_RUNTIME_DIR=$kache_store/run"
+        -e "KACHE_CONFIG=$kache_store/kache.toml"
+        -e KACHE_LOCAL_ONLY=1
+        -e KACHE_RUSTC_PATH_NORMALIZE=0
+        -e KACHE_CC_PATH_NORMALIZE=0
+        -e KACHE_BUILD_SCRIPT_CACHE=0
+        -e "CC=$kache_shims/cc"
+        -e "CXX=$kache_shims/c++"
+        -e "HOST_CC=$kache_shims/cc"
+        -e "HOST_CXX=$kache_shims/c++"
+    )
+    fi
+fi
 if [[ -e /dev/kvm ]]; then
     device_args+=(--device /dev/kvm)
 fi

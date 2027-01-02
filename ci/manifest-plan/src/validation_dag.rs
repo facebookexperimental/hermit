@@ -1889,7 +1889,7 @@ fn cohort_pinned_step(spec: CohortPinnedStep) -> Result<Step, String> {
     // dag_from_json refuses a dependency no step in its own document
     // declares, and these producers depend on nodes of the full graph.
     let text = format!(
-        r#"{{"description":"{name} pinned producer","steps":[{{"group":"build","job":{job},"desc":{desc},"description":{description},"cmd":{cmd},"deps":[],"env":{{"HERMIT_E2E_EMPTY_WORKDIR":"/test",{cohort_env}:{slug},"CARGO_TARGET_DIR":{target_dir}}},"labels":{labels},"result_manifests":[],"timeout":{timeout},"cpu_timeout":{cpu_timeout},"jobs_flag":"","jobs_env":"CARGO_BUILD_JOBS","hint":{{"est_duration_s":{est_duration_s},"rss_baseline_bytes":15032385536,"hard_mem_max_bytes":19327352832,"classification":"cpu-bound","preferred_inner_jobs":32}},"fail_fast_family":{family}}}]}}"#,
+        r#"{{"description":"{name} pinned producer","steps":[{{"group":"build","job":{job},"desc":{desc},"description":{description},"cmd":{cmd},"deps":[],"env":{{"HERMIT_E2E_EMPTY_WORKDIR":"/test","HERMIT_KACHE_COMPILE":"1",{cohort_env}:{slug},"CARGO_TARGET_DIR":{target_dir}}},"labels":{labels},"result_manifests":[],"timeout":{timeout},"cpu_timeout":{cpu_timeout},"jobs_flag":"","jobs_env":"CARGO_BUILD_JOBS","hint":{{"est_duration_s":{est_duration_s},"rss_baseline_bytes":15032385536,"hard_mem_max_bytes":19327352832,"classification":"cpu-bound","preferred_inner_jobs":32}},"fail_fast_family":{family}}}]}}"#,
         job = serde_json::to_string(job).expect("constant is serializable"),
         desc = serde_json::to_string(desc).expect("constant is serializable"),
         description = serde_json::to_string(description).expect("constant is serializable"),
@@ -3912,6 +3912,17 @@ fn materialize_pinned_root(cfg: &mut DagConfig) -> Result<(), String> {
             step.env
                 .insert("HERMIT_E2E_EMPTY_WORKDIR".into(), "/test".into());
         }
+        // Only compile steps may mount the Kache store. Test and e2e steps
+        // run the candidate's code, and code under test must never be able
+        // to change an entry another run then trusts.
+        if matches!(
+            step.group.as_str(),
+            "build" | "privileged-build" | "setup" | "lint" | "doc" | "compatprep"
+        ) && step.tag() != "doc.doctests"
+            || step.tag() == "quick.build"
+        {
+            step.env.insert("HERMIT_KACHE_COMPILE".into(), "1".into());
+        }
         step.deps = step
             .deps
             .iter()
@@ -4089,6 +4100,8 @@ fn materialize_pinned_root(cfg: &mut DagConfig) -> Result<(), String> {
         twin.deps.dedup();
         twin.env
             .insert("HERMIT_E2E_EMPTY_WORKDIR".into(), "/test".into());
+        // Producers compile by construction; see the compile-only rule above.
+        twin.env.insert("HERMIT_KACHE_COMPILE".into(), "1".into());
         // Only the trailing `nextest-binaries.rs prepare` needs the prebuilt
         // rust-script tools, so the Cargo half starts without them. The
         // packaged-LiteInst finalizer in the prepare half reuses the ordinary
