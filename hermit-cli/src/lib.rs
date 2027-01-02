@@ -838,6 +838,31 @@ fn standard_stream_aliases(fds: [Option<std::os::fd::RawFd>; 3]) -> Option<[u8; 
     Some(aliases)
 }
 
+/// What the launcher can prove about descriptor `fd`, one it hands a KVM
+/// guest as a standard stream, where the descriptor is not on procfs
+/// (`detcore::OrdinaryStandardStream`). It asks the descriptor itself:
+/// `fstatfs` names the filesystem of the open file description whatever
+/// spelling or bind mount reached it, as the ptrace tool-side proof asks
+/// an `O_PATH` open of the guest's `/proc/<tid>/fd/<fd>` link, and
+/// `F_GETFL` gives the description's status flags. `None` where the
+/// descriptor is on procfs, closed, or won't answer, so Detcore takes
+/// its injected route for that stream and refuses, adopts or answers
+/// `EBADF` exactly as it did before. Nothing here injects a call into
+/// the guest, and the guest's close-on-exec bit is the executor's own
+/// model, which starts every standard stream clear.
+#[cfg_attr(
+    not(target_arch = "x86_64"),
+    allow(
+        dead_code,
+        reason = "only the x86_64 KVM launch proves its standard streams"
+    )
+)]
+fn ordinary_standard_stream(fd: std::os::fd::RawFd) -> Option<detcore::OrdinaryStandardStream> {
+    let (filesystem, status_flags) = crate::r#unsafe::descriptor_filesystem_and_status_flags(fd)?;
+    (filesystem != libc::PROC_SUPER_MAGIC)
+        .then_some(detcore::OrdinaryStandardStream { status_flags })
+}
+
 fn ensure_kvm_stdin_reserved() -> io::Result<()> {
     let mut reservation = KVM_STDIN_RESERVATION
         .lock()
@@ -3807,6 +3832,32 @@ async fn run_kvm(
     } else {
         standard_stream_aliases([stdin.as_ref().map(AsRawFd::as_raw_fd), Some(1), Some(2)])
     };
+    // Which of those streams aren't on procfs, with their status flags, so
+    // Detcore authenticates an ordinary launch descriptor without injecting
+    // a call into the guest, as ptrace does from host `/proc`
+    // (`DetConfig::ordinary_standard_streams`). A captured output stream is
+    // the executor's own capture pipe: a pipe by construction, starting at
+    // `O_WRONLY`, as its `fstat` and `F_GETFL` answers model it. The other
+    // streams are the descriptors in hand here, the reserved stdin and this
+    // process's own output and error.
+    let captured = detcore::OrdinaryStandardStream {
+        status_flags: libc::O_WRONLY,
+    };
+    config.ordinary_standard_streams = Some([
+        stdin
+            .as_ref()
+            .and_then(|stdin| ordinary_standard_stream(stdin.as_raw_fd())),
+        if capture_output {
+            Some(captured)
+        } else {
+            ordinary_standard_stream(libc::STDOUT_FILENO)
+        },
+        if capture_output {
+            Some(captured)
+        } else {
+            ordinary_standard_stream(libc::STDERR_FILENO)
+        },
+    ]);
     // Lazy fallback: `unwrap_or(std::env::current_dir()?)` would evaluate
     // the host cwd even when the command carries one, and inside an
     // --image chroot that cwd is unreachable, so getcwd fails ENOENT.

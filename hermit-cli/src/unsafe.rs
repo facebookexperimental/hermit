@@ -89,3 +89,25 @@ pub(crate) fn read_once(fd: RawFd, buffer: &mut [u8]) -> std::io::Result<usize> 
     let read = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
     usize::try_from(read).map_err(|_| std::io::Error::last_os_error())
 }
+
+/// The filesystem and status flags of descriptor `fd`'s open file
+/// description, as `fstatfs(2)` (`f_type`) and `F_GETFL` answer for the
+/// descriptor itself, whatever spelling or bind mount reached it. `None`
+/// where the descriptor is closed or won't answer, so the caller treats it
+/// as unproved rather than ordinary.
+pub(crate) fn descriptor_filesystem_and_status_flags(fd: RawFd) -> Option<(i64, i32)> {
+    // SAFETY: fstatfs only reads the descriptor's filesystem into a buffer
+    // this call owns, which starts zeroed, and F_GETFL only reads its
+    // status flags. Neither call keeps a pointer.
+    unsafe {
+        let mut statfs: libc::statfs = std::mem::zeroed();
+        if libc::fstatfs(fd, &mut statfs) != 0 {
+            return None;
+        }
+        let status_flags = libc::fcntl(fd, libc::F_GETFL);
+        if status_flags < 0 {
+            return None;
+        }
+        Some((statfs.f_type, status_flags))
+    }
+}

@@ -372,6 +372,20 @@ impl ReplayExitAccounting {
     }
 }
 
+/// What the launcher proved about one standard stream it handed the guest,
+/// where the stream is not on procfs: the status flags of its open file
+/// description (`F_GETFL`) as the launcher handed it over. The launcher
+/// asks the descriptor itself for its filesystem (`fstatfs`, whose
+/// `f_type` is not `PROC_SUPER_MAGIC`), so a bind mount, a changed root
+/// or a spelling cannot make a procfs object look ordinary. A captured
+/// output stream is the KVM executor's own capture pipe, which is a pipe
+/// by construction and starts at `O_WRONLY`.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, Eq, PartialEq)]
+pub struct OrdinaryStandardStream {
+    /// The `F_GETFL` status flags of the stream's open file description.
+    pub status_flags: i32,
+}
+
 /// Configuration options for detcore.
 #[derive(Debug, Serialize, Deserialize, Clone, Parser)]
 #[clap(group(clap::ArgGroup::new("choice_source").args(["choice_tape", "choice_controller"])))]
@@ -1595,6 +1609,24 @@ pub struct Config {
     #[serde(default)]
     #[clap(skip)]
     pub standard_stream_aliases: Option<[u8; 3]>,
+
+    /// **Internal:** For each standard stream 0, 1 and 2, what the launcher
+    /// proved about it where it is not on procfs
+    /// ([`OrdinaryStandardStream`]); `None` for a stream that is on procfs,
+    /// closed, or one the launcher could not ask, and for the whole field
+    /// where no launcher asked. Set only for KVM, whose guest threads are
+    /// not host tasks, so Detcore cannot read a launch descriptor from host
+    /// `/proc` as it does on ptrace. Without this the first call that named
+    /// a launch descriptor injected an `fstat` and two `fcntl` probes into
+    /// the KVM guest that ptrace never made, and the two backends' logs
+    /// diverged on nearly every program. A stream with no proof here takes
+    /// that injected route still, so a procfs launch descriptor is refused
+    /// or adopted exactly as before, and a closed one keeps Linux's answer.
+    /// The DBT backend's runtime reads the frozen legacy form
+    /// ([`to_legacy_backend_json`]), which leaves this field out.
+    #[serde(default)]
+    #[clap(skip)]
+    pub ordinary_standard_streams: Option<[Option<OrdinaryStandardStream>; 3]>,
 
     /// **Internal:** Path to the replay data folder.
     #[clap(skip)]
@@ -5031,8 +5063,9 @@ mod legacy_backend_json {
     // reads as absent, its serde default.
     /// `replay_continue_fairly` came after it too; only the scheduler reads
     /// it, so it is never written and reads as false.
-    /// `standard_stream_aliases` came after it too, and is set only for KVM;
-    /// it is never written and reads as unset.
+    /// `standard_stream_aliases` and `ordinary_standard_streams` came after
+    /// it too, and are set only for KVM; they are never written and read as
+    /// unset.
     /// `sleep_registration` too: the scheduler registers sleeps, not the
     /// runtime, so it is never written and reads as unset.
     /// `rewrite_exclusives_unmarked` came after it as well: the CLI rewrites
@@ -5141,6 +5174,7 @@ mod legacy_backend_json {
         "access_trace_max_bytes",
         "replay_continue_fairly",
         "standard_stream_aliases",
+        "ordinary_standard_streams",
         "rewrite_exclusives_unmarked",
         "rewrite_exclusives_in_memory",
         "rewrite_exclusives_overlay",
@@ -5369,6 +5403,7 @@ mod legacy_backend_json {
                     | "access_trace_max_records"
                     | "access_trace_max_bytes"
                     | "standard_stream_aliases"
+                    | "ordinary_standard_streams"
                     | "post_crash_timeslice"
                     | "property_snapshot"
                     | "choice_tape"
@@ -5736,6 +5771,7 @@ mod legacy_backend_json {
                 | "guest_ids"
                 | "detlog_anon"
                 | "standard_stream_aliases"
+                | "ordinary_standard_streams"
                 | "rewrite_exclusives_unmarked" => Ok(()),
                 "access_trace"
                 | "access_trace_from"
@@ -6834,6 +6870,7 @@ mod tests {
                 | "guest_ids"
                 | "detlog_anon"
                 | "standard_stream_aliases"
+                | "ordinary_standard_streams"
                 | "rewrite_exclusives_unmarked" => {}
                 "access_trace"
                 | "access_trace_from"

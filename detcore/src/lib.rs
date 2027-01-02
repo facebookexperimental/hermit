@@ -149,6 +149,73 @@ pub fn keep_host_status_files_open() {
     crate::syscalls::keep_status_files_open();
 }
 
+static OUTER_PROC_ROOT: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+
+/// Store an `O_CLOEXEC` handle to the outer host `/proc` opened before
+/// entering the container's PID namespace, so Detcore and `GlobalState` in
+/// container PID 1 can prove Hermit's own supervisor PID/TIDs and the calling
+/// guest's outer PID/TID on any pre-existing outer `proc` bind mount (#4071).
+/// Call only from Hermit's container init process (never from an in-guest
+/// runtime).
+pub fn set_outer_proc_root(file: std::fs::File) {
+    let _ = OUTER_PROC_ROOT.set(file);
+}
+
+/// Raw descriptor of the pre-namespace outer `/proc` directory held by
+/// container PID 1, if armed by [`set_outer_proc_root`].
+#[allow(
+    dead_code,
+    reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+)]
+pub(crate) fn outer_proc_root_fd() -> Option<std::os::fd::RawFd> {
+    use std::os::fd::AsRawFd;
+    OUTER_PROC_ROOT.get().map(AsRawFd::as_raw_fd)
+}
+
+/// Superblock device (`st_dev`) of the pre-namespace outer `/proc` directory
+/// held by container PID 1, if armed by [`set_outer_proc_root`]. Outer procfs
+/// classification only trusts superblocks whose `st_dev` matches this proved
+/// superblock (never an unproved ancestor-namespace `/proc` mount).
+///
+/// Only a device a metadata call actually gave is held. Caching the first
+/// answer, `None` included, was worse than caching a failure: the first
+/// call can come before anything arms the handle, and then arming it never
+/// matters again. The walk doesn't need a stronger answer than `None`
+/// here. An armed handle with no proved device gets no RPC fallback
+/// (`proved_outer_proc_dev`), so the superblock classifies
+/// `UnprovedForeign` and every caller refuses it as unproved, and
+/// `classify_outer_procfs` can't prove the supervisor's ids either.
+#[allow(
+    dead_code,
+    reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+)]
+pub(crate) fn outer_proc_root_dev() -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    static OUTER_PROC_DEV: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    // Before the cache, so an unarmed call leaves nothing behind.
+    let file = OUTER_PROC_ROOT.get()?;
+    cached_proved_dev(&OUTER_PROC_DEV, || {
+        file.metadata().ok().map(|meta| meta.dev())
+    })
+}
+
+/// The device `probe` proves, held in `cache` once it has proved one. A
+/// failed probe isn't held, so the next caller asks again.
+#[allow(
+    dead_code,
+    reason = "the foreign-task walk layers above this one call it; the wiring layer removes this"
+)]
+pub(crate) fn cached_proved_dev(
+    cache: &std::sync::OnceLock<u64>,
+    probe: impl FnOnce() -> Option<u64>,
+) -> Option<u64> {
+    if let Some(device) = cache.get() {
+        return Some(*device);
+    }
+    let device = probe()?;
+    Some(*cache.get_or_init(|| device))
+}
+
 /// Whether a run on the backend whose capabilities are `backend` needs the
 /// placeholder directory hermit-cli mounts for Detcore
 /// (`Config::directory_placeholder`): where the guest's procfs is not the
@@ -180,6 +247,7 @@ pub use config::FatalCoreCapture;
 pub use config::InheritedSeccomp;
 pub use config::LITEINST_CONFIG_FINGERPRINT_ENV;
 pub use config::LaunchImage;
+pub use config::OrdinaryStandardStream;
 pub use config::RcbClockClaim;
 pub use config::ReplayExitAccounting;
 pub use config::RunsPostFork;

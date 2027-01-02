@@ -701,7 +701,26 @@ where
     // launch it makes (`hermit::proc_mem_probe`). Every CLI container is
     // cloned here: run, record, replay and verification alike.
     hermit::proc_mem_probe::arm();
-    let state = Rc::new(RefCell::new((guards, work)));
+    // Hold an `O_CLOEXEC` handle to the outer host `/proc` before cloning into
+    // a new PID namespace so container PID 1 (Detcore / GlobalState) can prove
+    // Hermit's own supervisor PID/TIDs in any pre-existing outer `proc` bind
+    // mount (`WalkedIdentity::OuterProcfs`, #4071). `O_CLOEXEC` ensures no
+    // exec'd guest ever inherits this handle.
+    let outer_proc = if private_pid_namespace {
+        match std::fs::File::open("/proc") {
+            Ok(file) => Some(file),
+            Err(err) => {
+                tracing::warn!(
+                    "could not open pre-namespace /proc before cloning container ({err}); \
+                     pre-existing outer procfs bind mounts will fail closed"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let state = Rc::new(RefCell::new((guards, work, outer_proc)));
     let mut factory = {
         let state = Rc::clone(&state);
         move || {
@@ -716,7 +735,10 @@ where
                     alarm = Some(super::run_timeout::RunTimeoutFallback::arm(after)?);
                 }
                 let mut state = state.borrow_mut();
-                let (guards, work) = &mut *state;
+                let (guards, work, outer_proc) = &mut *state;
+                if let Some(dir) = outer_proc.take() {
+                    detcore::set_outer_proc_root(dir);
+                }
                 work(guards)
             });
             let unresolved = result
@@ -833,7 +855,7 @@ where
             let state = Rc::try_unwrap(state)
                 .ok()
                 .expect("the original factory was dropped");
-            let (guards, _) = state.into_inner();
+            let (guards, _, _) = state.into_inner();
             Ok((value, guards))
         }
         OwnedFinalize::Pending(cleanup) => {

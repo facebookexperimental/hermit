@@ -1774,6 +1774,7 @@ fn record_or_replay_config_with_timer_support(
         // A recording runs in a PID namespace of its own.
         guest_ids: detcore::GuestIds::Namespace,
         standard_stream_aliases: None,
+        ordinary_standard_streams: None,
         // The path to the directory where syscalls will be recorded.
         replay_data: Some(data.to_path_buf()),
         // The replay launcher mints this run's account at spawn.
