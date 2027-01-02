@@ -2385,6 +2385,34 @@
         {
           "lane": "portable",
           "category": "c-programs",
+          "test": "c-programs/directory-exec-inherit",
+          "mode": "replay",
+          "backend": "ptrace"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/directory-exec-inherit",
+          "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/directory-exec-inherit",
+          "mode": "verify",
+          "backend": "liteinst"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/directory-exec-inherit",
+          "mode": "verify",
+          "backend": "ptrace"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
           "test": "c-programs/dup-shared-offset",
           "mode": "replay",
           "backend": "ptrace"
@@ -29114,6 +29142,13 @@
         {
           "lane": "portable",
           "category": "c-programs",
+          "test": "c-programs/directory-exec-inherit",
+          "mode": "verify",
+          "backend": "ptrace"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
           "test": "c-programs/dup-shared-offset",
           "mode": "verify",
           "backend": "ptrace"
@@ -34772,6 +34807,20 @@
           "lane": "portable",
           "category": "c-programs",
           "test": "c-programs/dbt-wait-lifecycle",
+          "mode": "verify",
+          "backend": "ptrace"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/directory-exec-inherit",
+          "mode": "replay",
+          "backend": "ptrace"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/directory-exec-inherit",
           "mode": "verify",
           "backend": "ptrace"
         },
@@ -46776,6 +46825,34 @@
           "lane": "portable",
           "category": "c-programs",
           "test": "c-programs/dbt-wait-lifecycle",
+          "mode": "verify",
+          "backend": "ptrace"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/directory-exec-inherit",
+          "mode": "replay",
+          "backend": "ptrace"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/directory-exec-inherit",
+          "mode": "verify",
+          "backend": "in-guest-trap"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/directory-exec-inherit",
+          "mode": "verify",
+          "backend": "liteinst"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/directory-exec-inherit",
           "mode": "verify",
           "backend": "ptrace"
         },

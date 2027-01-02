@@ -8,59 +8,59 @@
   "population_rule": "Every manifest test whose ptrace verify cell full validation selects (Population::Required), crossed with every candidate backend (dbt, in-guest-trap, kvm, liteinst, sabre). A candidate whose verify cell is disabled, enabled but not selected, red, refused or missing is in the population and scores 0. A cell whose ptrace reference left no usable golden log is outside it and is counted apart.",
   "counts": {
     "all": {
-      "cells": 1535,
-      "applicable": 1259,
-      "selectable": 1019,
-      "population": 1525,
-      "population_candidate_selected": 1019,
+      "cells": 1540,
+      "applicable": 1261,
+      "selectable": 1021,
+      "population": 1530,
+      "population_candidate_selected": 1021,
       "population_candidate_not_selected": 240,
-      "population_candidate_disabled": 266
+      "population_candidate_disabled": 269
     },
     "by_backend": {
       "dbt": {
-        "cells": 307,
+        "cells": 308,
         "applicable": 267,
         "selectable": 266,
-        "population": 305,
+        "population": 306,
         "population_candidate_selected": 266,
         "population_candidate_not_selected": 1,
-        "population_candidate_disabled": 38
+        "population_candidate_disabled": 39
       },
       "in-guest-trap": {
-        "cells": 307,
-        "applicable": 228,
-        "selectable": 228,
-        "population": 305,
-        "population_candidate_selected": 228,
+        "cells": 308,
+        "applicable": 229,
+        "selectable": 229,
+        "population": 306,
+        "population_candidate_selected": 229,
         "population_candidate_not_selected": 0,
         "population_candidate_disabled": 77
       },
       "kvm": {
-        "cells": 307,
+        "cells": 308,
         "applicable": 298,
         "selectable": 298,
-        "population": 305,
+        "population": 306,
         "population_candidate_selected": 298,
         "population_candidate_not_selected": 0,
-        "population_candidate_disabled": 7
+        "population_candidate_disabled": 8
       },
       "liteinst": {
-        "cells": 307,
-        "applicable": 227,
-        "selectable": 227,
-        "population": 305,
-        "population_candidate_selected": 227,
+        "cells": 308,
+        "applicable": 228,
+        "selectable": 228,
+        "population": 306,
+        "population_candidate_selected": 228,
         "population_candidate_not_selected": 0,
         "population_candidate_disabled": 78
       },
       "sabre": {
-        "cells": 307,
+        "cells": 308,
         "applicable": 239,
         "selectable": 0,
-        "population": 305,
+        "population": 306,
         "population_candidate_selected": 0,
         "population_candidate_not_selected": 239,
-        "population_candidate_disabled": 66
+        "population_candidate_disabled": 67
       }
     }
   },
@@ -225,6 +225,11 @@
     {"test_id":"c-programs/dbt-wait-lifecycle","backend":"kvm","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"c-programs/dbt-wait-lifecycle","backend":"liteinst","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: liteinst verify is disabled: Owner reset 2026-10-04 - the ptrace-owned LiteInst hybrid is being replaced by in-guest Detcore, and LiteInst cells return only on the new architecture (https://github.com/rrnewton/hermit/issues/3745, step 1 of https://github.com/rrnewton/hermit/issues/3520)"},
     {"test_id":"c-programs/dbt-wait-lifecycle","backend":"sabre","category":"c-programs","applicable":true,"selectable":false,"selected":true,"reason":"in the population, scored 0 unless run: sabre verify is not selected by full validation: Only the archived-nightly run type selects this cell, by its manifest label; full validation does not."},
+    {"test_id":"c-programs/directory-exec-inherit","backend":"dbt","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: dbt verify is disabled: Directory stream semantics have not been qualified on DBT"},
+    {"test_id":"c-programs/directory-exec-inherit","backend":"in-guest-trap","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
+    {"test_id":"c-programs/directory-exec-inherit","backend":"kvm","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: kvm verify is disabled: Directory stream semantics have not been qualified on KVM"},
+    {"test_id":"c-programs/directory-exec-inherit","backend":"liteinst","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
+    {"test_id":"c-programs/directory-exec-inherit","backend":"sabre","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: sabre verify is disabled: Directory stream semantics have not been qualified on SaBRe"},
     {"test_id":"c-programs/dup-shared-offset","backend":"dbt","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"c-programs/dup-shared-offset","backend":"in-guest-trap","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"c-programs/dup-shared-offset","backend":"kvm","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},

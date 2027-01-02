@@ -22641,3 +22641,63 @@ test:
           sabre: No custom edge-case arguments have been calibrated for this C guest
           liteinst: No custom edge-case arguments have been calibrated for this C guest
           in-guest-trap: No custom edge-case arguments have been calibrated for in-guest-trap
+  - id: c-programs/directory-exec-inherit
+    description: Private directories of 20 and 2,000 names list identically, sorted with virtual inodes; the exec and inherited-descriptor cases join once attach-around-exec lands
+    lane: portable
+    requires: [linux, x86_64, userns, ptrace, cc]
+    occasional: false
+    program: tests/c/directory_exec_inherit.c
+    observation: {status: true, stdout: true, stderr: false, artifacts: []}
+    modes:
+      verify:
+        ci: true
+        backends_enabled: [ptrace, liteinst, in-guest-trap]
+        backends_disabled:
+          dbt: Directory stream semantics have not been qualified on DBT
+          kvm: Directory stream semantics have not been qualified on KVM
+          sabre: Directory stream semantics have not been qualified on SaBRe
+        hermit_args:
+          liteinst: [--max-timeslice=disabled]
+          in-guest-trap: [--max-timeslice=disabled]
+        hermit_args_reason: In-guest LiteInst (liteinst and in-guest-trap) refuses a preemption timer, so these cells run with the maximum timeslice disabled
+      naked:
+        ci: false
+        ci_disabled_reason: 'NOT-EXERCISED: native directory order is the filesystem''s, so there is no naked oracle.'
+        backends_enabled: []
+        backends_disabled:
+          native: Native listing order and inodes are the host's
+      replay:
+        ci: true
+        backends_enabled: [ptrace]
+        backends_disabled:
+          dbt: Record/replay is unsupported by DBT
+          kvm: Record/replay is unsupported by KVM
+          sabre: Record/replay is unsupported by SaBRe
+          liteinst: Record/replay is unsupported by LiteInst
+          in-guest-trap: Record/replay is unsupported by in-guest LiteInst, which in-guest-trap runs with syscall site patching off
+        # A recording keeps the host's directory order and replay reproduces
+        # it, so replay checks fidelity with the guest's report-only form.
+        guest_args:
+          ptrace: [--report-order]
+      chaos:
+        ci: false
+        ci_disabled_reason: 'NOT-EXERCISED: single-threaded guest with no schedule-diversity oracle.'
+        backends_enabled: []
+        backends_disabled:
+          ptrace: Chaos scheduling is only meaningful for guests with an explicit schedule-diversity oracle
+          dbt: Chaos scheduling is unsupported by DBT
+          kvm: Chaos scheduling is unsupported by KVM
+          sabre: Chaos scheduling is unsupported by SaBRe
+          liteinst: Chaos scheduling is unsupported by LiteInst
+          in-guest-trap: Chaos scheduling is unsupported by in-guest LiteInst, which in-guest-trap runs with syscall site patching off
+      custom:
+        ci: false
+        ci_disabled_reason: 'NOT-EXERCISED: no custom edge-case arguments have been calibrated for this C guest.'
+        backends_enabled: []
+        backends_disabled:
+          ptrace: No custom edge-case arguments have been calibrated for this C guest
+          dbt: No custom edge-case arguments have been calibrated for this C guest
+          kvm: No custom edge-case arguments have been calibrated for this C guest
+          sabre: No custom edge-case arguments have been calibrated for this C guest
+          liteinst: No custom edge-case arguments have been calibrated for this C guest
+          in-guest-trap: No custom edge-case arguments have been calibrated for in-guest-trap

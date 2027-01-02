@@ -194,6 +194,10 @@ c-programs/dbt-wait-lifecycle replay ptrace
 c-programs/dbt-wait-lifecycle verify dbt
 c-programs/dbt-wait-lifecycle verify kvm
 c-programs/dbt-wait-lifecycle verify ptrace
+c-programs/directory-exec-inherit replay ptrace
+c-programs/directory-exec-inherit verify in-guest-trap
+c-programs/directory-exec-inherit verify liteinst
+c-programs/directory-exec-inherit verify ptrace
 c-programs/dup-shared-offset replay ptrace
 c-programs/dup-shared-offset verify dbt
 c-programs/dup-shared-offset verify in-guest-trap

@@ -505,6 +505,12 @@
       "why": "tests/c/dir_mtime_entries.c is owned by hermit-cli/tests/utimensat_mtime.rs: Guest that creates, links, removes and renames names (open with O_CREAT, creat, rename within and across directories, over a name and between two links of one file, RENAME_EXCHANGE, link, unlink, mkdir, rmdir, symlink, mknod, the *at forms, O_TMPFILE and its linkat, each call also made raw through syscall(2)) and checks with lstat that each directory whose entries changed, and each new object, reads an mtime between clock reads taken around the call, while the other test directory, the working directory, a renamed object, a write to an existing name, a rename or exchange between two links of one file, an O_TMPFILE open and failed calls keep their mtime (https://github.com/facebookexperimental/hermit/issues/433). It passes natively, and the Rust integration test runs it natively, under hermit run --strict --verify --verify-strict, requiring bitwise parity with compared INFO messages, and under hermit record start --verify. Driven only by its own integration test, so it is a test-owned guest fixture rather than a manifest-discovered CI program."
     },
     {
+      "disposition": "manifest-test",
+      "path": "tests/c/directory_exec_inherit.c",
+      "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml",
+      "why": "c-programs/directory-exec-inherit lists private directories directly, and through an exec and an inherited descriptor once attach-around-exec lands"
+    },
+    {
       "disposition": "guest-fixture",
       "path": "tests/c/directory_size.c",
       "runner": "hermit-cli/tests/cli.rs",

@@ -6569,7 +6569,10 @@ mod tests {
         // c-programs/pty-gptpeer (TIOCGPTPEER peer registration,
         // https://github.com/rrnewton/hermit/issues/555) adds one row per
         // candidate backend: 4695.
-        assert_eq!(parsed.cells.len(), 4695);
+        // c-programs/directory-exec-inherit (private directories listing as
+        // one exact sorted stream, D141887729) adds one row per candidate
+        // backend: 4700.
+        assert_eq!(parsed.cells.len(), 4700);
         assert_eq!(parsed.schema, PARITY_CELLS_SCHEMA);
         // Per-shard size bound: the original single file asserted it must
         // stay well under 2 MiB (1,536 KiB in the assert; the 2 MiB figure
